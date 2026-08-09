@@ -1121,12 +1121,13 @@ public final class AppStore: ConflictArbiter {
     /// Serialized owner of Claude subscription refresh and browser login.
     private let claudeCredentialBroker: ClaudeCredentialBroker?
     private let codexCredentialBroker: CodexCredentialBroker?
+    private let grokCredentialBroker: GrokCredentialBroker?
     /// Runs remote sign-in attempts a device begins over the wire (remote agent sign-in,
     /// docs/REMOTE_AGENT_LOGIN.md) — the brokers do the OAuth; this correlates challenge ↔
     /// callback per requestID and enforces one flow per provider. Ignored by observation
     /// (it's plumbing, not UI state — and `@Observable` rejects `lazy` otherwise).
     @ObservationIgnored private lazy var agentLoginCoordinator = AgentLoginCoordinator(
-        claude: claudeCredentialBroker, codex: codexCredentialBroker)
+        claude: claudeCredentialBroker, codex: codexCredentialBroker, grok: grokCredentialBroker)
     /// The macOS-guest VM orchestrator (Apple `Virtualization`), for the `mac_vm_exec` tool and the
     /// Virtual Machines settings panel. `nil` in tests / host-only setups. See docs/MACOS_VM.md.
     let macVMManager: MacVMManager?
@@ -1935,6 +1936,8 @@ public final class AppStore: ConflictArbiter {
     public private(set) var claudeLoginInProgress = false
     /// True while Nucleic is driving a Codex (ChatGPT) browser sign-in.
     public private(set) var codexLoginInProgress = false
+    /// True while Nucleic is driving a Grok (x.ai) browser sign-in.
+    public private(set) var grokLoginInProgress = false
     /// The ChatGPT plan advertised by the current Codex OAuth login (`plus`, `pro`, …). This is
     /// account metadata decoded from `~/.codex/auth.json`, never inferred from quota size. Unknown
     /// and API-key auth stay nil so plan-gated UI is fail-closed.
@@ -2660,6 +2663,7 @@ public final class AppStore: ConflictArbiter {
         containerManager: ContainerManager? = nil,
         claudeCredentialBroker: ClaudeCredentialBroker? = nil,
         codexCredentialBroker: CodexCredentialBroker? = nil,
+        grokCredentialBroker: GrokCredentialBroker? = nil,
         macVMManager: MacVMManager? = nil,
         conflictCoordinator: ConflictCoordinator? = nil,
         nashEventLog: NashEventLog? = nil,
@@ -2680,6 +2684,7 @@ public final class AppStore: ConflictArbiter {
         self.containerManager = containerManager
         self.claudeCredentialBroker = claudeCredentialBroker
         self.codexCredentialBroker = codexCredentialBroker
+        self.grokCredentialBroker = grokCredentialBroker
         self.macVMManager = macVMManager
         self.conflictCoordinator = conflictCoordinator
         self.githubService = githubService
@@ -2755,15 +2760,42 @@ public final class AppStore: ConflictArbiter {
         codexSubscriptionPlan = codexSubscriptionPlanProvider()
     }
 
-    /// Sign in for whichever provider backs `backend`, through Nucleic's mediated OAuth. Claude and
-    /// Codex are the two subscription providers Nucleic can drive; anything else is a no-op (its CLI
-    /// owns its own auth). Used by the in-chat "Log in" rows and Settings › Agents.
+    /// Sign in to Grok (x.ai subscription) through Nucleic's own OAuth flow (PKCE + an ephemeral
+    /// loopback redirect capture). No external `grok login` terminal step; the resulting
+    /// `~/.grok/auth.json` is the file every container reads and the Covalence mesh propagates,
+    /// and the CLI hot-reloads it, so a signed-out chat recovers on the next message.
+    public func loginGrok() async {
+        guard !grokLoginInProgress else { return }
+        guard let grokCredentialBroker else {
+            lastError = "Grok sign-in is unavailable in this build."
+            return
+        }
+        grokLoginInProgress = true
+        defer { grokLoginInProgress = false }
+
+        await noteToOpenSession("Opening Grok sign-in in your browser\u{2026}", icon: "key.fill")
+        switch await grokCredentialBroker.loginInteractively() {
+        case .connected:
+            await noteToOpenSession(
+                "Grok sign-in complete \u{2014} retry your message to continue.", icon: "checkmark.seal.fill")
+            await rebroadcastAgentAuthStatus()
+        case .failed(let message):
+            lastError = message
+            await noteToOpenSession(message, icon: "exclamationmark.triangle.fill")
+        }
+    }
+
+    /// Sign in for whichever provider backs `backend`, through Nucleic's mediated OAuth. Claude,
+    /// Codex, and Grok are the subscription providers Nucleic can drive; anything else is a no-op
+    /// (its CLI owns its own auth). Used by the in-chat "Log in" rows and Settings › Agents.
     public func login(forBackend backend: BackendID) async {
         switch backend {
         case .codex, .codexExec:
             await loginCodex()
         case .claudeCode:
             await loginClaude()
+        case .grok:
+            await loginGrok()
         default:
             break
         }
@@ -16194,7 +16226,8 @@ extension AppStore: SyncHostBridge {
             // Claude/Codex OAuth flow for a device when the matching broker was constructed
             // (the app and nucleicd both construct them; tests may not). Which providers
             // exactly rides per-provider in the `agentAuthStatus` push.
-            canBrokerAgentLogin: claudeCredentialBroker != nil || codexCredentialBroker != nil,
+            canBrokerAgentLogin: claudeCredentialBroker != nil || codexCredentialBroker != nil
+                || grokCredentialBroker != nil,
             // Mesh-wide credential deletion (REMOTE_AGENT_LOGIN follow-up): every
             // AppStore-backed host lands `credentialRevoke` — a runner clears its landed files,
             // a cockpit Mac its Keychain stores — records the tombstone, and fans it out.
@@ -16261,11 +16294,11 @@ extension AppStore: SyncHostBridge {
     }
 
     /// The host's per-provider install/auth state for the `agentAuthStatus` push — Settings ▸
-    /// Agents, projected onto the wire. Claude/Codex additionally advertise whether THIS host
+    /// Agents, projected onto the wire. Claude/Codex/Grok additionally advertise whether THIS host
     /// can broker their remote sign-in (the device's "Sign in" button gates on it).
     public func providerAuthStatuses() async -> [WireProviderAuthStatus] {
         let probed = await ProviderAvailability.probeAll()
-        // Which auth source backs Claude/Codex ("oauth" | "apiKey") — the row's chip, and the
+        // Which auth source backs Claude/Codex/Grok ("oauth" | "apiKey") — the row's chip, and the
         // implicit ack when a phone-set key lands (REMOTE_AGENT_LOGIN §8). Keychain/file reads
         // hop off the main actor, like every other credential touch.
         let methods = await Task.detached(priority: .userInitiated) { () -> [BackendID: String] in
@@ -16286,6 +16319,14 @@ extension AppStore: SyncHostBridge {
             } else if present(env["OPENAI_API_KEY"]) || present(CodexControlAPIKeyStore.load()) {
                 methods[.codex] = "apiKey"
             }
+            // Grok reads the credential rather than just testing for the file: `auth.json` can
+            // hold only the legacy web-login scope the CLI ignores, which is not a login.
+            if GrokAuthFile.hasHostLogin() {
+                methods[.grok] = "oauth"
+            } else if present(env["XAI_API_KEY"]) || present(env["GROK_CODE_XAI_API_KEY"])
+                || present(XAIControlAPIKeyStore.load()) {
+                methods[.grok] = "apiKey"
+            }
             return methods
         }.value
         return probed.map { status in
@@ -16298,6 +16339,9 @@ extension AppStore: SyncHostBridge {
             case .codex, .codexExec:
                 provider = .codex
                 canBroker = codexCredentialBroker != nil
+            case .grok:
+                provider = .grok
+                canBroker = grokCredentialBroker != nil
             default:
                 provider = AgentLoginProvider(rawValue: status.backend.rawValue)
                 canBroker = false
@@ -16317,7 +16361,8 @@ extension AppStore: SyncHostBridge {
         let deviceLabel = pairedDevices.first { $0.deviceID == deviceID }?.label
             ?? "A paired device"
         let providerLabel = provider == .claude ? "Claude"
-            : provider == .codex ? "Codex" : provider.rawValue
+            : provider == .codex ? "Codex"
+            : provider == .grok ? "Grok" : provider.rawValue
         await noteToOpenSession(
             "\(deviceLabel) signed in to \(providerLabel) on this host.", icon: "key.fill")
         await rebroadcastAgentAuthStatus()

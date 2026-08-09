@@ -2222,6 +2222,8 @@ private struct ControlSettingsTab: View {
     private var authMode = ControlAuthMode.oauth.rawValue
     @AppStorage(ContainerServiceSettings.codexControlAuthModeKey)
     private var codexAuthMode = ControlAuthMode.oauth.rawValue
+    @AppStorage(ContainerServiceSettings.grokControlAuthModeKey)
+    private var grokAuthMode = ControlAuthMode.oauth.rawValue
     @AppStorage(ContainerServiceSettings.splitControlContainersByBackendKey)
     private var splitContainersByBackend = false
     @AppStorage(ContainerServiceSettings.memoryManagementKey)
@@ -2237,6 +2239,9 @@ private struct ControlSettingsTab: View {
     /// Codex API-key draft + saved-state, siblings of the Claude ones above.
     @State private var codexAPIKeyDraft = ""
     @State private var codexKeySaved = CodexControlAPIKeyStore.hasKey
+    /// Grok (xAI) API-key draft + saved-state, the third sibling.
+    @State private var grokAPIKeyDraft = ""
+    @State private var grokKeySaved = XAIControlAPIKeyStore.hasKey
 
     /// True while a force-recreation is in flight, to disable the button and show progress.
     @State private var recreating = false
@@ -2375,6 +2380,52 @@ private struct ControlSettingsTab: View {
                             kind: .codexAuth, label: "Codex sign-in")
                     }
                 }
+
+                Picker("Authenticate Grok with", selection: $grokAuthMode) {
+                    Text("x.ai subscription (OAuth)").tag(ControlAuthMode.oauth.rawValue)
+                    Text("xAI API key").tag(ControlAuthMode.apiKey.rawValue)
+                }
+
+                if grokAuthMode == ControlAuthMode.apiKey.rawValue {
+                    SecureField("xai-…", text: $grokAPIKeyDraft)
+                    HStack(spacing: 10) {
+                        Button("Save Key") {
+                            if XAIControlAPIKeyStore.save(grokAPIKeyDraft) { grokKeySaved = XAIControlAPIKeyStore.hasKey }
+                            grokAPIKeyDraft = ""
+                        }
+                        .disabled(grokAPIKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        if grokKeySaved {
+                            Button("Clear", role: .destructive) {
+                                XAIControlAPIKeyStore.clear()
+                                grokKeySaved = false
+                            }
+                            Label("Key saved", systemImage: "checkmark.seal.fill")
+                                .foregroundStyle(.green).font(.caption)
+                        }
+                    }
+                    Text("Grok prefers a stored sign-in over an API key, so this mode also keeps `~/.grok/auth.json` out of the sandbox \u{2014} the key is what authenticates.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if grokKeySaved {
+                        Button("Delete key on all devices…", role: .destructive) {
+                            pendingMeshDelete = MeshCredentialDelete(
+                                kind: .xaiAPIKey, label: "xAI API key")
+                        }
+                    }
+                } else {
+                    HStack(spacing: 10) {
+                        Button(store.grokLoginInProgress ? "Signing in\u{2026}" : "Sign in to Grok") {
+                            Task { await store.loginGrok() }
+                        }
+                        .disabled(store.grokLoginInProgress)
+                        if store.grokLoginInProgress { ProgressView().controlSize(.small) }
+                    }
+                    Text("Nucleic signs you in through your browser and writes `~/.grok/auth.json` \u{2014} no separate `grok login` terminal step. The login is kept in sync after each turn and shared to your other devices over Covalence.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Button("Sign out of Grok on all devices…", role: .destructive) {
+                        pendingMeshDelete = MeshCredentialDelete(
+                            kind: .grokAuth, label: "Grok sign-in")
+                    }
+                }
             }
             .confirmationDialog(
                 "Delete the \(pendingMeshDelete?.label ?? "credential") from every device in your mesh?",
@@ -2389,6 +2440,7 @@ private struct ControlSettingsTab: View {
                         await store.revokeCredentialMeshWide(target.kind)
                         keySaved = ControlAPIKeyStore.hasKey
                         codexKeySaved = CodexControlAPIKeyStore.hasKey
+                        grokKeySaved = XAIControlAPIKeyStore.hasKey
                     }
                 }
                 Button("Cancel", role: .cancel) { pendingMeshDelete = nil }
@@ -2735,11 +2787,11 @@ private struct AgentsSettingsTab: View {
             + "Apple Intelligence, and the small-model escalation. \(lane)"
     }
 
-    /// Providers Nucleic can sign in for via its mediated OAuth — Claude and Codex. Others own their
-    /// own auth, so no in-app button is offered for them.
+    /// Providers Nucleic can sign in for via its mediated OAuth — Claude, Codex, and Grok. Others
+    /// own their own auth, so no in-app button is offered for them.
     private static func canLogIn(_ backend: BackendID) -> Bool {
         switch backend {
-        case .claudeCode, .codex, .codexExec: return true
+        case .claudeCode, .codex, .codexExec, .grok: return true
         default: return false
         }
     }

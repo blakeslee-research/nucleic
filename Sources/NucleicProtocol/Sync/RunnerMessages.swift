@@ -222,6 +222,10 @@ public struct CredentialKind: RawRepresentable, Sendable, Codable, Equatable, Ha
     public static let codexAuth = CredentialKind(rawValue: "codex-auth")
     public static let openAIAPIKey = CredentialKind(rawValue: "openai-api-key")
     public static let grokConfig = CredentialKind(rawValue: "grok-config")
+    /// `~/.grok/auth.json` — the actual x.ai subscription credential. Distinct from
+    /// ``grokConfig``, which mirrors `config.toml` (model prefs, no secret) and so can't
+    /// credential anything on its own.
+    public static let grokAuth = CredentialKind(rawValue: "grok-auth")
     public static let xaiAPIKey = CredentialKind(rawValue: "xai-api-key")
     public static let githubToken = CredentialKind(rawValue: "github-token")
     /// The user's whole Managed Git identity (Settings ▸ Git): the auth mode, its secret(s) —

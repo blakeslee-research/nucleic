@@ -74,8 +74,12 @@ public enum ProviderAvailability {
               }),
             Probe(backend: .grok, name: "Grok", executable: "grok",
               isAuthenticated: {
+                  // An API key, else a subscription login `grok` would actually select. NOT the
+                  // presence of `.grok/config.toml`: running `grok` even once writes that file, so
+                  // it reported "Connected" for a signed-out CLI. `hasHostLogin` reads the real
+                  // credential and applies the CLI's own selection rule (see `GrokAuthFile`).
                   envKeyPresent("XAI_API_KEY") || envKeyPresent("GROK_CODE_XAI_API_KEY")
-                      || credentialFileExists(".grok/config.toml")
+                      || GrokAuthFile.hasHostLogin()
               }),
     ]
         // The ACP wrapper agents share one probe shape driven by their profile:

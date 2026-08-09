@@ -975,9 +975,13 @@ struct TranscriptRow: View, Equatable {
             || m.contains("failed to authenticate")
             || m.contains("unauthorized")
             || m.contains("not logged in")
+            // Grok's signed-out turn: "Not signed in. To authenticate without a browser, run:
+            // grok login --device-code …" — the whole text arrives as one error message.
+            || m.contains("not signed in")
             || m.contains("please run /login")
             || m.contains("please run `/login`")
             || m.contains("run /login")
+            || m.contains("run `grok login`")
     }
 
     /// Whether an event, rendered on its own, is an auth-failure "log in" prompt row (either an

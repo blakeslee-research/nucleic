@@ -16,13 +16,15 @@ public struct AgentLoginProvider: RawRepresentable, Sendable, Codable, Equatable
 
     public static let claude = AgentLoginProvider(rawValue: "claude")
     public static let codex = AgentLoginProvider(rawValue: "codex")
+    public static let grok = AgentLoginProvider(rawValue: "grok")
 
     /// The provider that brokers sign-in for `backend` — nil when that backend's CLI owns its
-    /// own auth (Grok/ACP agents). Drives the in-chat "Sign in" affordance on auth failures.
+    /// own auth (the ACP agents). Drives the in-chat "Sign in" affordance on auth failures.
     public static func forBackend(_ backend: BackendID) -> AgentLoginProvider? {
         switch backend {
         case .claudeCode: .claude
         case .codex, .codexExec: .codex
+        case .grok: .grok
         default: nil
         }
     }

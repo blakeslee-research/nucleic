@@ -296,7 +296,9 @@ the wiring, decoder, approval bridge, and tests are hermetic:
 - **Phase 4 — auth & containers.** Blank-`XAI_API_KEY` purge added to `NucleicApp` init. Container
   support is no longer deferred: `.grok` sessions seed a container agent home from the host `.grok`
   and run in their own control container, with the hook reaching the approval server over the
-  vsock control plane (§5 Phase 4).
+  vsock control plane (§5 Phase 4). Nucleic now also *originates* the login rather than only
+  inheriting it — OAuth broker, signed-out detection, remote sign-in, mesh propagation, and the
+  xAI API-key path are §6.3.
 - **Phase 5 — catalog & effort.** `grok-4.5` and `grok-build` expose low/medium/high reasoning.
   The selected value is passed directly as `--reasoning-effort`; legacy Auto and Orchestra values
   resolve to high for CLI compatibility.
@@ -346,6 +348,82 @@ nothing can be *pushed*. Usage is therefore **polled like Claude's**, on the sam
 
 **Drift signal:** if the response shape changes, the card simply stops appearing rather than
 showing a wrong number — check `fromBillingResponse` against a fresh `curl` of the endpoint.
+
+### 6.3 Sign-in (2026-08-09)
+
+Grok reached parity with Claude and Codex: Nucleic detects the signed-out state, brokers the
+OAuth flow itself (no `grok login`, no terminal), persists the credential, can be driven from the
+iPhone, and spreads the result across the credential mesh. Four defects closed at once — the
+auth-error classifier didn't match Grok's message, the availability probe read `config.toml` (a
+file that exists merely because `grok` *ran*) as proof of login, `login(forBackend:)` fell through
+to `default: break` for `.grok`, and there was no `grok-auth` credential kind.
+
+**The OAuth flow** ([`GrokOAuth`](../Sources/NucleicCore/Grok/GrokOAuth.swift)) is a byte-for-byte
+copy of what the CLI itself performs — public-client Authorization-Code + PKCE (S256) against the
+grok CLI's own client:
+
+| | |
+|---|---|
+| issuer | `https://auth.x.ai` |
+| authorize | `https://auth.x.ai/oauth2/authorize` |
+| token | `https://auth.x.ai/oauth2/token` (`token_endpoint_auth_methods_supported` includes `none`) |
+| client_id | `b1a00492-073a-47ea-816f-4c329264a828` |
+| redirect | `http://127.0.0.1:<ephemeral>/callback` — **any** loopback port, RFC 8252 |
+| extra query items | `state`, `nonce`, `referrer=grok-build` |
+| scopes | `openid profile email offline_access grok-cli:access api:access conversations:read conversations:write workspaces:read workspaces:write` |
+
+There is **no paste-code fallback** (x.ai publishes no console-redirect equivalent), so a device
+that can't bind a loopback port fails the attempt with a clear message instead of degrading.
+
+**`~/.grok/auth.json`** (0600, relocatable via `GROK_HOME`) is a map keyed by
+`{issuer}::{client_id}` — `https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828`, exposed as
+`GrokOAuth.scopeID` / `GrokCredentialFormat.xaiScopeID`. The older
+`https://accounts.x.ai/sign-in` key in grok's own docs is the *legacy WebLogin scope*, which the
+current CLI strips. Ground truth, probed against the CLI's own loader with throwaway tokens in an
+isolated `GROK_HOME`:
+
+- The entry deserializes into a 24-field Rust struct. Exactly four fields are **required** —
+  `key`, `create_time`, `user_id`, `auth_mode` — and serde errors if any is absent. Everything
+  else defaults, and unknown fields are tolerated.
+- **`auth_mode` must be `oidc`.** Of the five variants (`grok | web_login | oidc | external |
+  api_key`), only `oidc`/`external`/`api_key` are selectable; `grok`/`web_login` are filtered as
+  legacy grok.com web sessions and the CLI behaves as signed out.
+- `create_time` and `expires_at` must be **RFC 3339 strings**; an integer epoch is rejected.
+- `oidc_issuer` + `oidc_client_id` gate refresh — without them the CLI logs
+  `oidc try_refresh skipped: missing fields` and the credential simply dies at expiry.
+
+[`GrokAuthFile`](../Sources/NucleicCore/Grok/GrokAuthFile.swift) therefore **merges rather than
+replaces**: it parses any existing file, swaps only our scope's entry (preserving unknown fields
+inside it), and leaves every foreign issuer entry alone, so an enterprise or OIDC entry survives a
+Nucleic sign-in. Writes take grok's own `auth.json.lock` flock and land 0600 via
+`SecretFile.restrictToOwner`. `expires_at` is the newest-wins freshness stamp. The
+`NUCLEIC_DISABLE_LOGIN_SYNC=1` kill switch disables the whole persister, as it does for Codex.
+The pure comparators live in `NucleicProtocol/Sync/CredentialFreshness.swift`
+(`GrokCredentialFormat`) so the iOS `PhoneCredentialVault` reconciles by the same rules.
+
+**Validate before persisting.** `GrokCredentialBroker` proves a freshly-exchanged token is live
+(`GrokUsageFetcher.fetch`, the same `GET /billing?format=credits` §6.2 polls) before anything
+touches disk; a 401/403 fails the sign-in with a message instead of writing a dud. The check is an
+injectable `CredentialCheck` closure so tests exercise the flow without calling x.ai.
+
+**Surfaces.** In-chat "Log in" on the Mac (`TranscriptRow.isAuthError` now matches Grok's
+`Not signed in.` message); Settings ▸ Agents reports Connected from `~/.grok/auth.json`, never
+`config.toml`; Settings ▸ Nucleic Control gains an "Authenticate Grok with: subscription / xAI API
+key" picker backed by `XAIControlAPIKeyStore`; remote sign-in from the iPhone rides the existing
+`agentLoginBegin`/`agentLoginCallback` verbs with no new capability bit
+([REMOTE_AGENT_LOGIN.md](REMOTE_AGENT_LOGIN.md) §3); and the new `grok-auth` `CredentialKind`
+lands to `~/.grok/auth.json` on runners and mirrors back, so one sign-in credentials the mesh and
+"sign out on all devices" revokes it everywhere ([COVALENCE_RUNNER.md](COVALENCE_RUNNER.md) §6).
+
+**API-key mode removes `auth.json`.** Grok's auth precedence is *per-model key → stored session
+token → `XAI_API_KEY`*, so setting the env var is not enough: a stale session token would win.
+When Nucleic Control's Grok mode is `apiKey`, `SessionController` adds `auth.json` to the seeding
+skip list *and* deletes any container-side copy, then sets `XAI_API_KEY` from the store — exactly
+what the Codex branch does for the same reason.
+
+**Container token rotation.** Grok refreshes in the per-session container copy, which then
+diverges from the host. `GrokAuthFile.copyIfNewer` provides the host→container push and
+`SessionController.syncGrokLoginBack()` the post-turn write-back, mirroring Codex.
 
 ---
 

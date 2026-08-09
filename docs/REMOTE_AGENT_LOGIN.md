@@ -1,6 +1,7 @@
 # Nucleic — Remote Agent Sign-In (iOS → Mac / Cloud Runner)
 
-> **Status (2026-07-18): M1–M6 built; live vendor E2E pending.** Design for signing in to agent CLIs (Claude, Codex) **from the iPhone
+> **Status (2026-08-09): M1–M6 built; Grok added as a third brokered provider; live vendor E2E
+> pending.** Design for signing in to agent CLIs (Claude, Codex, Grok) **from the iPhone
 > app**, with the OAuth flow *brokered by* a mesh host — either a connected Mac or a Covalence
 > Cloud Runner — and the resulting credential propagated to every other mesh member by the
 > existing credential mesh. Closes the gap called out in [CLOUD_RUNTIME.md](CLOUD_RUNTIME.md)
@@ -21,7 +22,8 @@
 >   one flow per provider, cancellation-handler backstop. ConnectionHandler dispatches the
 >   three verbs off its serial loop; `SyncHost` pushes `agentAuthStatus` post-hello and fans
 >   out changes; AppStore rebroadcasts after local logins too and notes remote sign-ins.
->   Tests: `AgentLoginCoordinatorTests` (E2E through the real Codex broker, fake transport).
+>   Tests: `AgentLoginCoordinatorTests` (E2E through the real Codex and Grok brokers, fake
+>   transport).
 > - **Runner** (`Sources/nucleicd/Nucleicd.swift`): brokers constructed remote-only; a
 >   first-landed login propagates via the existing digest-gated mirror-back sweep (its digest
 >   table starts empty per boot, so first-landing counts as change — no new hook needed).
@@ -44,7 +46,8 @@
 >   `credentialProvision`; the phone never stores the key.
 >
 > - **Phone as credential HOLDER + mesh-wide key deletion (the spun-out follow-up), built.**
->   iOS `PhoneCredentialVault` (actor): the two mirrorable kinds (claude-oauth, codex-auth)
+>   iOS `PhoneCredentialVault` (actor): the mirrorable kinds (claude-oauth, codex-auth,
+>   grok-auth)
 >   at rest under ChaChaPoly with a device-local key, SE-P-256-wrapped where available
 >   (`kSecAttrTokenIDSecureEnclave`); the Curve25519 sealing keypair is Keychain-held — the SE
 >   protects only the at-rest wrap (CLOUD_RUNTIME §5 honesty rule). The phone gossips a
@@ -62,7 +65,8 @@
 >   stone covering it), and suppression is judged on the credential's own clock, never the
 >   mirror-back's "now" wire stamp. Landing a stone: runner deletes the landed file + unsets
 >   the env var (`RunnerCredentialVault.remove`); a Mac clears
->   `ClaudeLoginKeychain`/`~/.codex/auth.json`/`ControlAPIKeyStore`/`CodexControlAPIKeyStore`
+>   `ClaudeLoginKeychain`/`~/.codex/auth.json`/`~/.grok/auth.json`/`ControlAPIKeyStore`/
+>   `CodexControlAPIKeyStore`/`XAIControlAPIKeyStore`
 >   (`CredentialProvider.applyTombstones` + `CredentialTombstoneStore`); everyone rebroadcasts
 >   `agentAuthStatus` (the implicit ack). UI: iOS Agent Accounts row context menu ("Sign Out /
 >   Delete API Key on All Devices…"), Mac Settings ▸ Nucleic Control ("Sign out of … on all
@@ -92,9 +96,10 @@
    `credentialNeeded`/`credentialProvision` + newest-wins reconciliation) spreads it to the
    other members. No new propagation machinery.
 
-Providers in scope: **Claude** (subscription OAuth) and **Codex** (ChatGPT OAuth). API keys
+Providers in scope: **Claude** (subscription OAuth), **Codex** (ChatGPT OAuth), and **Grok**
+(x.ai OAuth — added 2026-08-09; see §3's port-negotiation note for how it differs). API keys
 (Anthropic/OpenAI/xAI) are a first-class adjacent path (§8) per CLOUD_RUNTIME §7.3's ToS
-posture. Grok/ACP agents stay env-key-only.
+posture. ACP agents stay env-key-only.
 
 ## 1. What already exists (the load-bearing inventory)
 
@@ -107,6 +112,10 @@ posture. Grok/ACP agents stay env-key-only.
   - `CodexOAuth` (`Sources/NucleicCore/Codex/CodexOAuth.swift`): PKCE against
     `auth.openai.com`, client only permits the **fixed** redirect
     `http://localhost:1455/auth/callback` (`loopbackPort = 1455`). No paste fallback exists.
+  - `GrokOAuth` (`Sources/NucleicCore/Grok/GrokOAuth.swift`): PKCE against `auth.x.ai`, the
+    grok CLI's own public client (`b1a00492-…`), **any** ephemeral 127.0.0.1 port per RFC 8252
+    (`redirectURI(port:)`, path `/callback`). Carries the CLI's extra `nonce` and
+    `referrer=grok-build` query items. No paste fallback exists.
   - Both flows' pure surfaces (URL building, exchange parsing) are injectable-transport and
     unit-tested; both compile on Linux (`FoundationNetworking`/`Crypto` guards). The
     *loopback* is `#if canImport(Network)` — absent on Linux, which today makes runner-local
@@ -169,7 +178,9 @@ New file mirroring `RunnerMessages.swift` conventions (tolerant `init(from:)`, C
 tested on Linux).
 
 ```swift
-public enum AgentLoginProvider: String { case claude, codex }
+// Shipped as a raw-string-backed struct, not an enum, so an unknown provider from a newer peer
+// decodes instead of throwing: .claude, .codex, .grok.
+public struct AgentLoginProvider: RawRepresentable { /* claude, codex, grok */ }
 
 /// How the phone should capture the vendor redirect for this attempt.
 public enum AgentLoginCapture {
@@ -193,8 +204,9 @@ case agentAuthStatus([WireProviderAuthStatus])    // push, see §7
 - **Capability bit**: `WireCapabilities.canBrokerAgentLogin` (`WireMessages.swift:130` struct;
   stored prop + `decodeIfPresent ?? false`, same contract as `canMintPairingCode`). Set by the
   Mac app and by `nucleicd` when the matching broker is constructible. The *provider list* the
-  host can broker rides `agentAuthStatus` (§7), not the bit, so adding Grok later needs no new
-  capability.
+  host can broker rides `agentAuthStatus` (§7), not the bit — which is what let **Grok** join in
+  2026-08 with no new capability bit and no new verb: a `.grok` raw value, a third broker in
+  `AgentLoginCoordinator`, done.
 - **Scope**: `.control` required (same gate as `startChat`/`createProject`) in the
   `ConnectionHandler.swift:395` switch.
 - **Port negotiation**: the phone binds *before* asking — `agentLoginBegin.boundLoopbackPort`
@@ -202,7 +214,12 @@ case agentAuthStatus([WireProviderAuthStatus])    // push, see §7
   the port and the host answers `agentLoginResult{ok:false, message:"port busy"}` (retry
   affordance phone-side). Claude accepts any localhost port, so the host builds the authorize
   URL against the phone's bound port when present, else falls back to `consoleRedirect` +
-  `.pasteCode`.
+  `.pasteCode`. **Grok** also accepts any 127.0.0.1 port (RFC 8252), so it always builds the
+  authorize URL against the phone's bound port and always answers
+  `.loopback(port: <that port>, path: "/callback")` — but unlike Claude it has **no paste-code
+  fallback**: x.ai publishes no console-redirect equivalent, so a device that couldn't bind
+  anything gets a clear failure ("Nucleic couldn't listen for the redirect…") rather than a
+  degraded flow.
 - **State handling**: phone forwards `state` verbatim; host verifies `state == pkce.state`
   (exactly what `loginInteractively()` does at `ClaudeCredentialBroker.swift:195`).
 - One in-flight attempt per (provider, host); `requestID` is one-shot; host expires the PKCE
@@ -241,12 +258,14 @@ protocol AgentLoginDriver: Sendable {
 
 ## 5. Runner side (`nucleicd`)
 
-- Construct both brokers at boot (no `openURL`/`promptForCode` — remote-only). Advertise
+- Construct all three brokers at boot (no `openURL`/`promptForCode` — remote-only). Advertise
   `canBrokerAgentLogin` iff the provider CLI is present in the image (it is:
   `containers/nucleic-runner` carries claude/codex/grok).
 - Persistence on Linux already goes to the exact vault landing paths
   (`ClaudeLoginKeychain` `#else` branch → `~/.claude/.credentials.json`;
-  `CodexCredentialBroker.persist` → `~/.codex/auth.json` 0600). The 30 s digest-gated
+  `CodexCredentialBroker.persist` → `~/.codex/auth.json` 0600;
+  `GrokCredentialBroker.persist` → `GrokAuthFile.write` → `~/.grok/auth.json` 0600,
+  `GROK_HOME`-relocatable and merge-preserving). The 30 s digest-gated
   mirror-back sweep (`Nucleicd.swift:228`) then pushes `credentialUpdate` to every device —
   **so signing in against a runner automatically credentials the user's Macs and other
   runners.** Verify the sweep treats a *first* landing (not just rotation) as a change; add

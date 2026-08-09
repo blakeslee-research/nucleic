@@ -2919,7 +2919,7 @@ struct SessionDetailView: View {
             // Revert is a transcript rewrite, so it's only offered while idle — never mid-turn
             // (the controller also refuses then) and never in an archived chat.
             onRevert: (isBusy || isArchived) ? nil : { revertSeq = $0 },
-            onLogin: startClaudeLogin,
+            onLogin: startAgentLogin,
             onOpenVMMonitor: { panels.revealVMMonitor() },
             // Peer-owned execs run on the owner, where there is no remote Skip command yet.
             onSkip: (isArchived || store.openHostID != nil)
@@ -4193,16 +4193,13 @@ struct SessionDetailView: View {
         Task { await store.noteToOpenSession("Revealed worktree in Finder", icon: "folder") }
     }
 
-    /// Start the browser sign-in for this chat's provider through Nucleic's credential broker —
-    /// Codex (ChatGPT) for the Codex backends, Claude otherwise. The provider's browser page is
-    /// theirs; no terminal or manual CLI command is exposed.
-    private func startClaudeLogin() {
-        switch session?.backend {
-        case .codex, .codexExec:
-            Task { await store.loginCodex() }
-        default:
-            Task { await store.loginClaude() }
-        }
+    /// Start the browser sign-in for this chat's provider through Nucleic's credential broker.
+    /// The provider's browser page is theirs; no terminal or manual CLI command is exposed.
+    /// `store.login(forBackend:)` owns the provider mapping, so a backend Nucleic can't broker is
+    /// a no-op here rather than silently starting the *wrong* provider's flow.
+    private func startAgentLogin() {
+        guard let backend = session?.backend else { return }
+        Task { await store.login(forBackend: backend) }
     }
 
     private func copyToClipboard(_ string: String?, note: String) {

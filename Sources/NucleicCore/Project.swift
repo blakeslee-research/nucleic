@@ -565,6 +565,21 @@ public enum ContainerServiceSettings {
             ?? .oauth
     }
 
+    /// How Nucleic Control container sessions authenticate `grok` — the host x.ai-subscription
+    /// login (OAuth, default; kept in sync host↔container by ``GrokAuthFile``) or a user-supplied
+    /// xAI API key (`XAIControlAPIKeyStore`, forwarded as `XAI_API_KEY`).
+    ///
+    /// Unlike Claude and Codex, picking the key mode is not just "set the env var": grok's auth
+    /// precedence is per-model key → **stored session token** → `XAI_API_KEY`, so a seeded
+    /// `auth.json` would silently outrank the key. ``SessionController`` therefore withholds
+    /// `auth.json` from the container entirely in this mode.
+    public static let grokControlAuthModeKey = "nucleic.container.control.grok.authMode"
+
+    public static var grokControlAuthMode: ControlAuthMode {
+        ControlAuthMode(rawValue: defaults.string(forKey: grokControlAuthModeKey) ?? "")
+            ?? .oauth
+    }
+
     /// When on, each agent family gets its *own* shared Nucleic Control container instead of all
     /// piling into the one `nucleic-control`. The model families can otherwise turn competitive in
     /// a shared sandbox — killing each other's processes ("agenticide") — so this isolates them into

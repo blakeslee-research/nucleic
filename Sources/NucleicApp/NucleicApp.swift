@@ -91,6 +91,13 @@ struct NucleicApp: App {
                 openURL: { url in
                     Task { @MainActor in NSWorkspace.shared.open(url) }
                 })
+            // Grok (x.ai) sign-in — same Nucleic-mediated OAuth, writing ~/.grok/auth.json. x.ai
+            // registers an RFC 8252 loopback redirect, so the port is ephemeral; also no paste
+            // fallback (x.ai has no console-redirect page to paste from).
+            let grokCredentialBroker = GrokCredentialBroker(
+                openURL: { url in
+                    Task { @MainActor in NSWorkspace.shared.open(url) }
+                })
             let macVMManager = MacVMManager()
             // Shared conflict coordinator: every backend consults it from the edit gate.
             // MCP tool; the store registers itself as its arbiter at startup (see `.task`).
@@ -105,6 +112,7 @@ struct NucleicApp: App {
                 containerManager: containerManager,
                 claudeCredentialBroker: claudeCredentialBroker,
                 codexCredentialBroker: codexCredentialBroker,
+                grokCredentialBroker: grokCredentialBroker,
                 macVMManager: macVMManager, conflictCoordinator: conflictCoordinator,
                 githubService: githubService
             ) { session in

@@ -2592,6 +2592,7 @@ final class RemoteStore: ObservableObject {
         switch provider {
         case .claude: kind = .anthropicAPIKey
         case .codex: kind = .openAIAPIKey
+        case .grok: kind = .xaiAPIKey
         default: return false
         }
         guard !trimmed.isEmpty,

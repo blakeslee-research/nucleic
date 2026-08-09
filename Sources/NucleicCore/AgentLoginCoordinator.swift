@@ -77,6 +77,7 @@ public actor AgentLoginCoordinator {
 
     private let claude: ClaudeCredentialBroker?
     private let codex: CodexCredentialBroker?
+    private let grok: GrokCredentialBroker?
     /// How long a pushed challenge stays answerable — mirrored to the device as `expiresAt`.
     /// The brokers' own login timeout is the enforcement; this is the advertised value.
     private let challengeTTL: TimeInterval
@@ -87,11 +88,13 @@ public actor AgentLoginCoordinator {
 
     public init(
         claude: ClaudeCredentialBroker?, codex: CodexCredentialBroker?,
+        grok: GrokCredentialBroker? = nil,
         challengeTTL: TimeInterval = 10 * 60,
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.claude = claude
         self.codex = codex
+        self.grok = grok
         self.challengeTTL = challengeTTL
         self.now = now
     }
@@ -102,6 +105,7 @@ public actor AgentLoginCoordinator {
         var providers: [AgentLoginProvider] = []
         if claude != nil { providers.append(.claude) }
         if codex != nil { providers.append(.codex) }
+        if grok != nil { providers.append(.grok) }
         return providers
     }
 
@@ -150,6 +154,17 @@ public actor AgentLoginCoordinator {
                 break
             }
             switch await codex.loginRemotely(
+                boundLoopbackPort: request.boundLoopbackPort, capture: capture)
+            {
+            case .connected: failure = nil
+            case .failed(let message): failure = message
+            }
+        case .grok:
+            guard let grok else {
+                failure = "Grok sign-in is unavailable on this host."
+                break
+            }
+            switch await grok.loginRemotely(
                 boundLoopbackPort: request.boundLoopbackPort, capture: capture)
             {
             case .connected: failure = nil

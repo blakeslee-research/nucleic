@@ -30,9 +30,9 @@ import Security
 actor PhoneCredentialVault {
     static let shared = PhoneCredentialVault()
 
-    /// The kinds the phone holds — the two rotating OAuth logins, matching
+    /// The kinds the phone holds — the rotating OAuth logins, matching
     /// `RunnerCredentialVault.mirrorableKinds`. Static keys are never stored on the phone.
-    static let mirrorableKinds: [CredentialKind] = [.claudeOAuth, .codexAuth]
+    static let mirrorableKinds: [CredentialKind] = [.claudeOAuth, .codexAuth, .grokAuth]
 
     // MARK: - Contents
 
@@ -148,6 +148,11 @@ actor PhoneCredentialVault {
                 guard CodexCredentialFormat.shouldReplace(candidate: json, current: current)
                 else { continue }
                 stamp = CodexCredentialFormat.lastRefresh(json)
+                    .map(Date.init(timeIntervalSince1970:)) ?? record.updatedAt
+            case .grokAuth:
+                guard GrokCredentialFormat.shouldReplace(candidate: json, current: current)
+                else { continue }
+                stamp = GrokCredentialFormat.expiresAt(json)
                     .map(Date.init(timeIntervalSince1970:)) ?? record.updatedAt
             default:
                 continue

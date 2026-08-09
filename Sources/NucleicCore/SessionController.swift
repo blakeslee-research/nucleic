@@ -900,6 +900,7 @@ public actor SessionController {
         // escape hatch forwards a static `OPENAI_API_KEY` (below) and deliberately keeps that shared
         // token OUT of the container so host and container can't revoke each other's rotation.
         let codexAPIKey: String? = Self.codexControlUsesAPIKey ? CodexControlAPIKeyStore.load() : nil
+        let xaiAPIKey: String? = Self.grokControlUsesAPIKey ? XAIControlAPIKeyStore.load() : nil
         let external = ExternalAgentIntegrationSettings.enabledIntegrations(for: session.model)
         switch session.backend {
         case .claudeCode:
@@ -927,10 +928,26 @@ public actor SessionController {
                 CodexAuthFile.copyIfNewer(from: hostAuth, to: containerAuth)
             }
         case .grok:
+            let containerGrokAuth = (writableHost as NSString).appendingPathComponent(".grok/auth.json")
             var skipped: Set<String> = ["sessions", "logs"]
             if external.contains(.skills) == false { skipped.insert("skills") }
             if external.contains(.plugins) == false { skipped.insert("plugins") }
-            Self.seedAgentHome(hostDir: ".grok", skipping: skipped, into: writableHost)
+            if xaiAPIKey != nil {
+                // API-key auth: seed the rest of `~/.grok` (config, skills…) but never the
+                // subscription login. Grok's precedence is per-model key → **stored session
+                // token** → `XAI_API_KEY`, so an `auth.json` left by a prior OAuth turn would
+                // silently outrank the key the user just configured — it has to go.
+                skipped.insert("auth.json")
+                Self.seedAgentHome(hostDir: ".grok", skipping: skipped, into: writableHost)
+                try? FileManager.default.removeItem(atPath: containerGrokAuth)
+            } else {
+                Self.seedAgentHome(hostDir: ".grok", skipping: skipped, into: writableHost)
+                // Push the freshest host login in before the turn — `grok` rotates its access
+                // token in place, and `syncGrokLoginBack()` carries any in-container rotation
+                // back afterwards. (LOGIN SYNC.)
+                GrokAuthFile.copyIfNewer(
+                    from: GrokAuthFile.hostAuthFileURL.path, to: containerGrokAuth)
+            }
         case .opencode, .openclaw, .hermes, .cursorAgent, .acp:
             // ACP wrapper agents store auth as plain files under `$HOME`. Seed
             // each of the agent's known home dirs so a sandboxed run authenticates as the user.
@@ -957,9 +974,12 @@ public actor SessionController {
         // mediated login — and, never having been captured/sealed, it can't be reproduced on the
         // machines the mesh transfers credentials to. Managed keys flow through `CredentialProvider`.
         //
-        // Grok and the ACP wrapper agents still authenticate only via their own
-        // env keys today (no in-Nucleic store yet), so those remain forwarded — outside the
-        // Claude/Codex OAuth policy.
+        // Grok now has the same mediated pair (the seeded `~/.grok/auth.json` above, or
+        // `XAIControlAPIKeyStore` below), but its ambient keys stay forwarded for the OAuth mode:
+        // grok's precedence puts the seeded session token ABOVE `XAI_API_KEY`, so a stray host key
+        // can't shadow the mediated login the way it would for Claude/Codex — it only serves as a
+        // fallback when there is no login at all. The ACP wrapper agents still authenticate only
+        // via their own env keys (no in-Nucleic store yet).
         for key in [
             "XAI_API_KEY", "GROK_CODE_XAI_API_KEY",
             "OPENCODE_API_KEY", "CURSOR_API_KEY", "HERMES_API_KEY", "NOUS_API_KEY",
@@ -974,6 +994,14 @@ public actor SessionController {
         if let codexAPIKey {
             env["OPENAI_API_KEY"] = codexAPIKey
             env["CODEX_API_KEY"] = codexAPIKey
+        }
+        // Grok API-key auth mode: the stored key overrides whatever env forwarding found, and is
+        // why the seeding above withheld `auth.json` (a stored session token outranks
+        // `XAI_API_KEY`). The per-model variable is overridden too — it outranks *both*, so an
+        // ambient one forwarded above would otherwise beat the key the user configured here.
+        if let xaiAPIKey {
+            env["XAI_API_KEY"] = xaiAPIKey
+            env["GROK_CODE_XAI_API_KEY"] = xaiAPIKey
         }
 
         let name: String
@@ -1185,6 +1213,25 @@ public actor SessionController {
         let container = (claudeHomePath() as NSString).appendingPathComponent(".codex/auth.json")
         let host = (NSHomeDirectory() as NSString).appendingPathComponent(".codex/auth.json")
         CodexAuthFile.copyIfNewer(from: container, to: host)
+    }
+
+    /// Whether Nucleic Control's Grok sessions authenticate with a stored xAI API key instead of the
+    /// host x.ai subscription login. Same "mode selected AND a key actually saved" rule as Codex, so
+    /// a half-configured mode falls back to OAuth rather than breaking auth outright.
+    static var grokControlUsesAPIKey: Bool {
+        ContainerServiceSettings.grokControlAuthMode == .apiKey && XAIControlAPIKeyStore.hasKey
+    }
+
+    /// After a containerized Grok turn, propagate the sandbox's login back to the host's
+    /// `~/.grok/auth.json` when it's newer — the containerized `grok` refreshes its access token in
+    /// place and pushes `expires_at` forward, so without this the fresher token stays trapped in the
+    /// container copy while the host keeps an expiring one. The Grok counterpart to
+    /// ``syncCodexLoginBack()``; gated to sandboxed Grok OAuth sessions (host runs use `~/.grok`
+    /// directly, and API-key mode has no login to reconcile). See ``GrokAuthFile``.
+    private func syncGrokLoginBack() {
+        guard session.backend == .grok, isSandboxed, !Self.grokControlUsesAPIKey else { return }
+        let container = (claudeHomePath() as NSString).appendingPathComponent(".grok/auth.json")
+        GrokAuthFile.copyIfNewer(from: container, to: GrokAuthFile.hostAuthFileURL.path)
     }
 
     /// Seed a per-session agent home for Codex/Grok: copy the host's `~/<dirName>` (`.codex` /
@@ -2742,6 +2789,7 @@ public actor SessionController {
         // turns have no refresh token and make the Claude half a no-op; Codex still rotates in-run.
         syncClaudeLoginBack()
         syncCodexLoginBack()
+        syncGrokLoginBack()
         if conversational {
             // Follow-ups that arrived mid-close run now — never dropped. (Guarded on
             // non-terminal so messages queued just as the session is shutting down or

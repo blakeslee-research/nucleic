@@ -67,6 +67,28 @@ import NucleicProtocol
             authFileURL: authFileURL)
     }
 
+    /// A Grok broker whose exchange is stubbed and whose liveness probe is skipped — the real one
+    /// calls x.ai, which a test must not do (a fake bearer would come back 401 and fail the flow).
+    private func grokBroker(
+        authFileURL: URL, timeoutNanos: UInt64 = 10 * 1_000_000_000
+    ) -> GrokCredentialBroker {
+        let header = GrokOAuth.base64URL(Data(#"{"alg":"none"}"#.utf8))
+        let payload = GrokOAuth.base64URL(
+            try! JSONSerialization.data(withJSONObject: ["sub": "user-1", "email": "pilot@x.ai"]))
+        let body = try! JSONSerialization.data(withJSONObject: [
+            "access_token": "grok-acc", "refresh_token": "grok-ref",
+            "id_token": "\(header).\(payload).sig", "expires_in": 3_600,
+        ])
+        return GrokCredentialBroker(
+            oauth: GrokOAuth(transport: { request in
+                (body, HTTPURLResponse(
+                    url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            }),
+            validate: { _ in nil },
+            loginTimeoutNanos: timeoutNanos,
+            authFileURL: authFileURL)
+    }
+
     private func tempAuthFile() -> URL {
         FileManager.default.temporaryDirectory
             .appendingPathComponent("agent-login-\(UUID().uuidString)")
@@ -108,6 +130,88 @@ import NucleicProtocol
         let mode = try FileManager.default.attributesOfItem(
             atPath: authFile.path)[.posixPermissions] as? NSNumber
         #expect(mode?.uint16Value == 0o600)
+    }
+
+    /// The Grok half, end to end. Unlike Codex — which pins one registered port — x.ai takes any
+    /// RFC 8252 loopback, so the challenge must echo back whatever port the *device* bound, and the
+    /// exchange must be against that same redirect (x.ai binds the code to it).
+    @Test func grokFlowEndToEndOnTheDevicesOwnPort() async throws {
+        let authFile = tempAuthFile()
+        defer { try? FileManager.default.removeItem(at: authFile.deletingLastPathComponent()) }
+        let coordinator = AgentLoginCoordinator(
+            claude: nil, codex: nil, grok: grokBroker(authFileURL: authFile))
+        let outbox = Outbox()
+
+        let run = Task {
+            await coordinator.run(
+                WireAgentLoginBegin(requestID: "g1", provider: .grok, boundLoopbackPort: 51_234),
+                send: { await outbox.append($0) })
+        }
+
+        _ = await outbox.waitFor(count: 1)
+        let challenge = try #require(await outbox.challenge)
+        #expect(challenge.requestID == "g1")
+        #expect(challenge.capture == .loopback(port: 51_234, path: "/callback"))
+        #expect(challenge.authorizeURL.hasPrefix("https://auth.x.ai/oauth2/authorize"))
+        let items = URLComponents(string: challenge.authorizeURL)?.queryItems ?? []
+        #expect(items.first { $0.name == "redirect_uri" }?.value
+            == "http://127.0.0.1:51234/callback")
+        let state = try #require(state(fromAuthorizeURL: challenge.authorizeURL))
+
+        await coordinator.deliverCallback(WireAgentLoginCallback(
+            requestID: "g1", code: "authcode", state: state))
+
+        #expect(await run.value)
+        #expect(await outbox.result?.succeeded == true)
+        // The credential landed where every grok session and the mesh read it, 0600.
+        let json = try String(contentsOf: authFile, encoding: .utf8)
+        #expect(GrokAuthFile.isValidLogin(json))
+        #expect(GrokAuthFile.accountLabel(json) == "pilot@x.ai")
+        let mode = try FileManager.default.attributesOfItem(
+            atPath: authFile.path)[.posixPermissions] as? NSNumber
+        #expect(mode?.uint16Value == 0o600)
+    }
+
+    /// x.ai has no console-redirect equivalent to Claude's paste-code fallback, so a device that
+    /// couldn't bind a loopback fails the attempt with a clear message rather than pushing a
+    /// challenge it can never complete.
+    @Test func grokRequiresTheDeviceToHaveBoundAPort() async throws {
+        let coordinator = AgentLoginCoordinator(
+            claude: nil, codex: nil, grok: grokBroker(authFileURL: tempAuthFile()))
+        let outbox = Outbox()
+        let ok = await coordinator.run(
+            WireAgentLoginBegin(requestID: "g1", provider: .grok, boundLoopbackPort: nil),
+            send: { await outbox.append($0) })
+        #expect(!ok)
+        #expect(await outbox.result?.error?.contains("listen for the redirect") == true)
+        #expect(await outbox.challenge == nil)
+    }
+
+    @Test func grokIsBrokerableOnlyWhenItsBrokerIsPresent() {
+        let withGrok = AgentLoginCoordinator(
+            claude: nil, codex: nil, grok: grokBroker(authFileURL: tempAuthFile()))
+        #expect(withGrok.brokerableProviders == [.grok])
+        // A host built without the broker (or an older one) advertises it as unbrokerable, so the
+        // device shows no "Sign in" affordance instead of starting a flow that can't finish.
+        #expect(AgentLoginCoordinator(claude: nil, codex: nil).brokerableProviders.isEmpty)
+    }
+
+    @Test func grokStateMismatchFailsWithoutPersisting() async throws {
+        let authFile = tempAuthFile()
+        let coordinator = AgentLoginCoordinator(
+            claude: nil, codex: nil, grok: grokBroker(authFileURL: authFile))
+        let outbox = Outbox()
+        let run = Task {
+            await coordinator.run(
+                WireAgentLoginBegin(requestID: "g1", provider: .grok, boundLoopbackPort: 51_234),
+                send: { await outbox.append($0) })
+        }
+        _ = await outbox.waitFor(count: 1)
+        await coordinator.deliverCallback(WireAgentLoginCallback(
+            requestID: "g1", code: "authcode", state: "forged"))
+        #expect(!(await run.value))
+        #expect(await outbox.result?.error?.contains("did not match") == true)
+        #expect(!FileManager.default.fileExists(atPath: authFile.path))
     }
 
     @Test func codexRequiresTheFixedPort() async throws {

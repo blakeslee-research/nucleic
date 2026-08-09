@@ -94,12 +94,14 @@ public struct RunnerCredentialVault: Sendable {
         let mirrorable: Bool
     }
 
-    /// The kinds the runner knows how to land. Claude/Codex are file-native rotating logins;
-    /// the GitHub token + the three API keys land to a nucleic-owned file AND an env var (the
-    /// value spawned agents read); Grok is a file-native config.
+    /// The kinds the runner knows how to land. Claude/Codex/Grok are file-native rotating
+    /// logins; the GitHub token + the three API keys land to a nucleic-owned file AND an env var
+    /// (the value spawned agents read); `grokConfig` is Grok's non-secret model config, which
+    /// rides alongside its credential but can't authenticate anything on its own.
     static let landings: [Landing] = [
         Landing(kind: .claudeOAuth, relativePath: ".claude/.credentials.json", envVar: nil, mirrorable: true),
         Landing(kind: .codexAuth, relativePath: ".codex/auth.json", envVar: nil, mirrorable: true),
+        Landing(kind: .grokAuth, relativePath: ".grok/auth.json", envVar: nil, mirrorable: true),
         Landing(kind: .grokConfig, relativePath: ".grok/config.toml", envVar: nil, mirrorable: false),
         Landing(kind: .githubToken, relativePath: ".nucleic/github-token", envVar: "GITHUB_TOKEN", mirrorable: false),
         Landing(kind: .anthropicAPIKey, relativePath: ".nucleic/anthropic-api-key", envVar: "ANTHROPIC_API_KEY", mirrorable: false),
@@ -251,7 +253,7 @@ public struct RunnerCredentialVault: Sendable {
     // MARK: - Mirror-back (runner → device, the syncClaudeLoginBack analogue)
 
     /// The kinds whose in-place refresh the runner mirrors back to devices — the rotating OAuth
-    /// logins (Claude ~daily, Codex on its own cadence). Static keys and file configs don't
+    /// logins (Claude ~daily, Codex and Grok on their own cadence). Static keys and file configs don't
     /// rotate, so a change there flows the other way (device→runner). Derived from the table.
     public static let mirrorableKinds: [CredentialKind] =
         landings.filter(\.mirrorable).map(\.kind)
