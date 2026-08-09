@@ -2782,9 +2782,9 @@ private struct AgentsSettingsTab: View {
         let lane = resolved.map { "Currently classifying with \(ModelCatalog.displayName($0.sku))." }
             ?? "No provider for this choice is connected, so classification stays on this Mac "
                 + "until you sign in to one."
-        return "The bundled on-device classifier still decides every prompt it's sure of. "
-            + "Anything it isn't goes to the cloud model instead of the keyword heuristic, "
-            + "Apple Intelligence, and the small-model escalation. \(lane)"
+        return "Keyword matching and the bundled on-device classifier still decide every prompt "
+            + "they're sure of, with no wait. Anything they aren't goes to the cloud model "
+            + "instead of Apple Intelligence and the small-model escalation. \(lane)"
     }
 
     /// Providers Nucleic can sign in for via its mediated OAuth — Claude, Codex, and Grok. Others

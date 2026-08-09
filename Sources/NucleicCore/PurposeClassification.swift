@@ -21,12 +21,16 @@ public protocol PurposeModelClassifying: Sendable {
 /// 5. The heuristic's best guess (ultimately `PurposeVerdict.general`, routed mid-tier).
 ///
 /// **With the cloud lane on** (Settings → Agents → Intelligence, off by default):
-/// 1. `PurposeMLClassifier` — still first, and still preferred: it is faster, free, private, and
+/// 1. `HeuristicPurposeClassifier` — unchanged: a HIGH keyword verdict is still final, and no
+///    model runs. The lane spawns a CLI per settled draft, which is orders of magnitude slower
+///    than a keyword match; on prompts this unambiguous the round trip buys no better label, and
+///    the wait is the one thing the user notices.
+/// 2. `PurposeMLClassifier` — still preferred over the lane: it is faster, free, private, and
 ///    trained for exactly this label set. But only a HIGH verdict is final now.
-/// 2. The cloud model — everything the local classifier couldn't call with high confidence. It
-///    stands in for the keyword heuristic, AFM, *and* the one-shot escalation, all of which the
-///    user has effectively said they'd rather not decide routing with.
-/// 3. Those local layers remain only as the offline fallback, for when the lane can't serve.
+/// 3. The cloud model — everything neither local layer could call with high confidence. It stands
+///    in for the heuristic's *uncertain* verdicts, AFM, *and* the one-shot escalation, all of
+///    which the user has effectively said they'd rather not decide routing with.
+/// 4. AFM and the escalation remain only as the offline fallback, for when the lane can't serve.
 ///
 /// The damage bound is unchanged in both modes: a misroute can still never cross more than one
 /// cost tier (`IntelligenceRoutingTests`), because that invariant lives in the routing matrix
@@ -46,17 +50,17 @@ public enum LayeredPurposeClassifier {
         escalation: (any IntelligenceProviding)?
     ) async -> PurposeVerdict {
         let heuristic = HeuristicPurposeClassifier.classify(text)
-        // An explicit adversarial framing survives every mode. No layer below can answer with
-        // this label (it's outside `classifiable`), so deferring to one wouldn't be a second
-        // opinion — it would silently drop the stance the user stated and route the pass as an
-        // ordinary review.
-        if heuristic.purpose == .adversarialReview, heuristic.confidence == .high {
-            return heuristic
-        }
-        // Locally, an unambiguous keyword verdict is final and no model runs at all. With the
-        // cloud lane on, the heuristic is demoted to a fallback: prompts it merely pattern-matches
-        // are precisely the ones the user opted into a real model for.
-        if cloud == nil, heuristic.confidence == .high { return heuristic }
+        // An unambiguous keyword verdict is final in every mode, and no model runs at all.
+        // Locally that is a cost argument; with the cloud lane on it is a latency one — the lane
+        // spawns a CLI per settled draft, and on a prompt this definite that wait buys no better
+        // label than the match already in hand. What the lane is *for* is everything below HIGH.
+        //
+        // An explicitly adversarial framing rides the same rule and needs it most: no layer below
+        // can answer with `adversarialReview` (it's outside `classifiable`), so deferring to one
+        // wouldn't be a second opinion — it would silently drop the stance the user stated and
+        // route the pass as an ordinary review. Any future re-demotion of the heuristic under the
+        // cloud lane has to carve that case back out.
+        if heuristic.confidence == .high { return heuristic }
         guard text.count >= minModelLength else { return heuristic }
 
         let local = await modelClassifier?.classify(prompt: text)

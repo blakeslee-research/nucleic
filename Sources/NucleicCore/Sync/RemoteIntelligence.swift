@@ -183,9 +183,11 @@ extension AppStore {
 
     /// The purpose a remote-originated prompt routes on. With the cloud lane off this is exactly
     /// what it has always been — the sub-millisecond heuristic. With it on, the same ladder the
-    /// Mac's composer uses runs here: the bundled model first, the cloud model for what it can't
-    /// call confidently. AFM and the agent-CLI escalation are deliberately not in this ladder —
-    /// they are the *composer's* patience, spent against a debounce timer, not a waiting phone.
+    /// Mac's composer uses runs here: the heuristic still answers outright when it is sure (so the
+    /// definite prompts cost a phone no round trip at all), then the bundled model, then the cloud
+    /// model for what neither could call confidently. AFM and the agent-CLI escalation are
+    /// deliberately not in this ladder — they are the *composer's* patience, spent against a
+    /// debounce timer, not a waiting phone.
     private func remotePurpose(of prompt: String) async -> PurposeVerdict {
         guard let cloud = CloudPurposeClassifier.resolved(connected: connectedProviders) else {
             return HeuristicPurposeClassifier.classify(prompt)
