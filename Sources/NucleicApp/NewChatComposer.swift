@@ -70,7 +70,15 @@ struct NewChatComposer: View {
     @State private var preComposerOverrideIntelligenceLevel: IntelligenceLevel?
     @State private var branches: [String] = []
     @State private var selectedBranch: String?
-    @State private var useWorktree = true
+    /// Whether the chat cuts its own worktree. `auto` (the default) hands the answer to
+    /// `WorktreeNecessity`, which reuses the purpose classifier already running on the draft:
+    /// a chat that only reads the code skips the checkout, anything that might write gets one.
+    /// Persisted like the project pick, so pinning it on/off survives reopening the composer.
+    @AppStorage("nucleic.newchat.worktreeMode") private var worktreeModeRaw = WorktreeMode.auto.rawValue
+    /// Whether another live session in the selected project is already running in the main
+    /// checkout — a veto on skipping the worktree (`WorktreeNecessity.decide`). Refreshed with
+    /// the branch load; the send path re-reads it for the decision that actually counts.
+    @State private var mainCheckoutBusy = false
     /// Covalence (mesh work queue): run the new chat Here (false) or on Covalence (true) — auto-routed
     /// to the best eligible host on the mesh *other than this Mac*, and kept on the optimal host
     /// between turns. Shown only when a connected peer could actually take it.
@@ -331,17 +339,7 @@ struct NewChatComposer: View {
                     // wire start uses the owner's defaults).
                     if selectedProject?.nvrsionActive != true && !isRemoteProject {
                         branchMenu
-                        Toggle(isOn: $useWorktree) {
-                            Label("Worktree", systemImage: "arrow.triangle.branch")
-                        }
-                        .toggleStyle(.checkbox)
-                        // Pin to its natural width like every sibling control in this row;
-                        // without it the checkbox toggle is the one flexible child, so an
-                        // over-budget row compresses it and wraps "Worktree" vertically.
-                        .fixedSize()
-                        .help(useWorktree
-                            ? "Run on an isolated worktree branched from \(effectiveBranch)."
-                            : "Run directly in the main checkout on \(effectiveBranch) — no isolation.")
+                        worktreeMenu
                     }
                     // The destination (Here/Covalence) selector sits inline here only for the
                     // pinned home bar; the floating panel renders it on the row's trailing edge in
@@ -501,9 +499,16 @@ struct NewChatComposer: View {
     }
 
     private func loadBranches() async {
-        guard let project = selectedProject else { branches = []; return }
+        guard let project = selectedProject else {
+            branches = []
+            mainCheckoutBusy = false
+            return
+        }
         branches = await store.branches(in: project)
         if let current = selectedBranch, !branches.contains(current) { selectedBranch = nil }
+        // Cached here purely so the worktree control's label can be read synchronously from
+        // `body`; `start()` asks again for the decision that actually creates the chat.
+        mainCheckoutBusy = await store.hasLiveMainCheckoutSession(in: project)
     }
 
     /// Base branch a new chat would start from: the explicit pick, else the
@@ -1244,6 +1249,69 @@ struct NewChatComposer: View {
         .help("Base branch the new chat starts from")
     }
 
+    private var worktreeMode: WorktreeMode {
+        WorktreeMode(rawValue: worktreeModeRaw) ?? .auto
+    }
+
+    /// The worktree decision as it stands *right now*, for the control's label and tooltip.
+    ///
+    /// Previewed from the classifier's latest published verdict rather than `resolveForSend`, so
+    /// the label can be read synchronously from `body`. It can therefore lag the authoritative
+    /// decision `start()` computes by one debounce tick (or by a change to `mainCheckoutBusy`
+    /// since the branch load) — which only ever moves the label, never the chat: send re-decides.
+    private var previewedWorktreeDecision: WorktreeDecision {
+        WorktreeNecessity.decide(
+            mode: worktreeMode, verdict: purposeService?.verdict, prompt: routingPrompt,
+            attachmentCount: attachments.count, autoShip: effectiveShip,
+            orchestra: orchestraSelected, mainCheckoutBusy: mainCheckoutBusy)
+    }
+
+    /// Auto / Worktree / No worktree. Replaces the old always-on checkbox: the default no longer
+    /// cuts a checkout for chats that just read the code, and the two pinned states stay for when
+    /// the user knows better than the classifier.
+    private var worktreeMenu: some View {
+        let decision = previewedWorktreeDecision
+        return Menu {
+            ForEach(WorktreeMode.allCases, id: \.self) { mode in
+                Button {
+                    worktreeModeRaw = mode.rawValue
+                } label: {
+                    choiceLabel(mode.displayName, isSelected: mode == worktreeMode,
+                                isDefault: mode == .auto)
+                }
+            }
+        } label: {
+            // Same icon + text + chevron shape as the branch and project selectors either side.
+            // In Auto the label names the *resolved* answer ("Auto · none"), so the row always
+            // says what pressing Send will actually do.
+            HStack(spacing: 4) {
+                Image(systemName: decision.useWorktree
+                    ? "arrow.triangle.branch" : "point.3.connected.trianglepath.dotted")
+                Text(worktreeMenuLabel(decision))
+                Image(systemName: "chevron.down").font(.caption2)
+            }
+        }
+        .menuStyle(.button)
+        .menuIndicator(.hidden)
+        // Pin to its natural width like every sibling control in this row; without it this is the
+        // one flexible child, so an over-budget row compresses it and wraps the label vertically.
+        .fixedSize()
+        .foregroundStyle(decision.useWorktree ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
+        .help(worktreeHelp(decision))
+    }
+
+    private func worktreeMenuLabel(_ decision: WorktreeDecision) -> String {
+        guard decision.automatic else { return worktreeMode.displayName }
+        return decision.useWorktree ? "Auto · worktree" : "Auto · none"
+    }
+
+    private func worktreeHelp(_ decision: WorktreeDecision) -> String {
+        let outcome = decision.useWorktree
+            ? "Runs on an isolated worktree branched from \(effectiveBranch)."
+            : "Runs directly in the main checkout on \(effectiveBranch) — no isolation."
+        return "\(decision.reason)\n\(outcome)"
+    }
+
     /// Whether quota-aware routing has a usable destination. Orchestra and either manual
     /// selection mode own their model choice, so only a fully automatic route is gated here.
     private var routedRouteAvailable: Bool {
@@ -1306,7 +1374,11 @@ struct NewChatComposer: View {
             projectID: ephemeralMode ? nil : selectedSummary?.id.rawValue,
             projectName: ephemeralMode ? nil : selectedSummary?.name,
             branch: branchChoiceApplies ? effectiveBranch : nil,
-            useWorktree: branchChoiceApplies ? useWorktree : nil,
+            // Both forms: `worktreeMode` is what a pull restores, while the legacy Bool keeps the
+            // stash readable by a build that predates the tri-state (and by the viewer's chip).
+            useWorktree: branchChoiceApplies
+                ? (worktreeMode == .auto ? nil : worktreeMode == .always) : nil,
+            worktreeMode: branchChoiceApplies ? worktreeMode : nil,
             intelligence: intelligenceRoutingActive && !hasRoutedManualSelection
                 && composerModelOverride == nil
                 ? intelligenceLevel : nil,
@@ -1351,7 +1423,13 @@ struct NewChatComposer: View {
         if let branch = settings.branch, projectChanged || branches.contains(branch) {
             selectedBranch = branch
         }
-        if let worktree = settings.useWorktree { useWorktree = worktree }
+        // Prefer the tri-state; an entry stashed before it existed carries only the old checkbox,
+        // whose `true` meant "the default", which is now Auto rather than a pin.
+        if let mode = settings.worktreeMode {
+            worktreeModeRaw = mode.rawValue
+        } else if settings.useWorktree == false {
+            worktreeModeRaw = WorktreeMode.never.rawValue
+        }
         if let level = settings.intelligence {
             // Routing was in force, so clear any manual pins that would suspend it.
             intelligenceLevel = level
@@ -1502,13 +1580,21 @@ struct NewChatComposer: View {
         guard let project = selectedProject, !trimmed.isEmpty || !attachments.isEmpty else { return }
         // Hand the staged attachments to the start Task and clear the composer immediately.
         let staged = attachments
+        // Captured before the composer is cleared below — the worktree decision is made inside the
+        // start Task (it awaits the classifier and the store), by which point these are gone.
+        let decisionPrompt = routingPrompt
+        // Where the control is hidden (nvrsion, ephemeral, remote) the chat's checkout isn't the
+        // composer's to choose — `createSession` picks the shared trunk or a scratch dir and ignores
+        // the flag — so keep the historical `true` rather than showing a decision that means nothing.
+        let mode = branchChoiceApplies ? worktreeMode : .always
+        let stagedCount = staged.count
         draft = ""
         attachments = []
         let text = SingularityPreparation.prepare(trimmed)
         let base = GitRef(effectiveBranch)
-        let worktree = useWorktree
         let auto = effectiveAuto
         let ship = effectiveShip
+        let orchestra = orchestraSelected
         // The inline home bar always reveals the new chat; the floating panel follows into the new
         // session on ⌘Return and stays put (background) on ⌘⇧Return.
         let reveal = !floating || !background
@@ -1527,6 +1613,22 @@ struct NewChatComposer: View {
                 model: picked?.model, effort: picked?.effort, auto: auto, autoShip: ship)
             : nil
         Task {
+            // The authoritative worktree decision, made here rather than from the menu's label:
+            // both inputs need an await. `resolveForSend` returns the classifier's verdict with its
+            // own ≤400 ms grace (usually a cache hit, since the draft stopped changing when the user
+            // reached for Send), and the busy-checkout check is asked fresh — the cached copy behind
+            // the label is a frame or two old. The label can therefore disagree with this by one
+            // debounce tick; this is the one that creates the chat.
+            // A pinned mode answers without either input, so don't pay for them.
+            let verdict = mode == .auto ? await purposeService?.resolveForSend(text) : nil
+            let busy: Bool
+            if mode == .auto { busy = await store.hasLiveMainCheckoutSession(in: project) }
+            else { busy = false }
+            let decision = WorktreeNecessity.decide(
+                mode: mode, verdict: verdict, prompt: decisionPrompt,
+                attachmentCount: stagedCount, autoShip: ship, orchestra: orchestra,
+                mainCheckoutBusy: busy)
+            let worktree = decision.useWorktree
             // Read each attachment's bytes off the main thread — media can be large.
             let pending = await Task.detached { staged.compactMap { try? $0.pending() } }.value
             if let picked {

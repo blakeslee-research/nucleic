@@ -43,7 +43,12 @@ struct StashedComposerSettings: Codable, Equatable {
     /// resolves — a peer Mac that's offline, or a project since removed.
     var projectName: String?
     var branch: String?
+    /// The pre-tri-state worktree checkbox. Kept for entries stashed before `worktreeMode` existed:
+    /// they decode with `worktreeMode == nil`, and `apply` falls back to this. New entries write
+    /// both, so a stash pulled by an older build still restores something sensible.
     var useWorktree: Bool?
+    /// Auto / pinned-on / pinned-off, as the composer's worktree menu had it.
+    var worktreeMode: WorktreeMode?
     /// The Intelligence slider's stop, when routing was driving the chat. Restored in
     /// preference to a concrete model/effort, which is what routing exists to choose.
     var intelligence: IntelligenceLevel?
@@ -62,6 +67,7 @@ struct StashedComposerSettings: Codable, Equatable {
 
     var isEmpty: Bool {
         projectID == nil && projectName == nil && branch == nil && useWorktree == nil
+            && worktreeMode == nil
             && intelligence == nil && orchestra == nil && model == nil && effort == nil
             && auto == nil && ship == nil && runOnMesh == nil && ephemeral == nil
     }
@@ -708,7 +714,14 @@ private struct PromptStashRow: View {
                     chip("folder", project)
                 }
                 if let branch = settings.branch { chip("arrow.triangle.branch", branch) }
-                if settings.useWorktree == false { chip("point.3.connected.trianglepath.dotted", "no worktree") }
+                // Auto is the default and decides itself at send, so it earns no chip; only a
+                // deliberate pin is worth repeating back. Entries stashed before the tri-state
+                // existed carry the plain Bool instead.
+                switch settings.worktreeMode ?? (settings.useWorktree == false ? .never : nil) {
+                case .never: chip("point.3.connected.trianglepath.dotted", "no worktree")
+                case .always: chip("arrow.triangle.branch", "worktree")
+                case .auto, nil: EmptyView()
+                }
                 if settings.orchestra == true {
                     chip(OrchestraStyle.symbol, "Orchestra")
                 } else if let level = settings.intelligence {

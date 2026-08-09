@@ -9059,6 +9059,23 @@ public final class AppStore: ConflictArbiter {
         return nil
     }
 
+    /// Whether a live session in `project` is already running **in the project's main checkout**
+    /// rather than a worktree of its own. The new-chat composer's automatic worktree decision
+    /// (`WorktreeNecessity`) treats this as a veto: two agents sharing one checkout is precisely
+    /// the interference a worktree exists to prevent, so the second chat gets one even when its
+    /// prompt reads as read-only. Scans controllers like `liveSession(whoseBranchIs:)` — the same
+    /// shallow set, and asked once per send.
+    public func hasLiveMainCheckoutSession(in project: Project) async -> Bool {
+        for (_, controller) in controllers {
+            let session = await controller.snapshot.session
+            guard session.projectID == project.id, !session.archived,
+                  !session.status.isTerminal
+            else { continue }
+            if await controller.hasWorktree == false { return true }
+        }
+        return false
+    }
+
     /// Create a worktree, open a transcript, spawn a (conversational) controller, and
     /// persist. If `prompt` is non-empty the first turn starts immediately; otherwise
     /// the session waits for the user's first message (PLAN M1).
