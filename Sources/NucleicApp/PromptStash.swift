@@ -430,18 +430,32 @@ struct PromptStashViewer: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var expanded: Set<UUID> = []
-    /// Live height of the row list, measured from the stack itself. A `ScrollView` proposes
-    /// no ideal height of its own, so left to size itself inside a popover it collapses to a
-    /// sliver regardless of how few rows it holds; measuring the content and pinning the
-    /// scroll view to `min(content, ceiling)` makes the viewer grow with what's in it and only
-    /// start scrolling once it's genuinely tall.
+    /// Ideal height of the row list. A `ScrollView` proposes no ideal height of its own, so
+    /// left to size itself inside a popover it collapses to a sliver regardless of how few rows
+    /// it holds; measuring the content stack and pinning the scroll view to
+    /// `min(content, ceiling)` makes the viewer grow with what's in it and only start scrolling
+    /// once it's genuinely tall.
+    ///
+    /// Two freezes lived here before:
+    /// 1. Writing the measured height back with an implicit animation live-resized the
+    ///    `NSPopover` every frame — the same wedge class as the old ⌘N sheet on macOS 26/27
+    ///    (see `NewChatComposerOverlay`).
+    /// 2. Accepting every sub-point geometry change (scrollbar appear/disappear reflowing
+    ///    text) turned measure→frame→measure into a main-thread spin. Heights are applied
+    ///    without animation, clamped, and ignored below an epsilon.
     @State private var listHeight: CGFloat = 0
+    /// Once the list has hit the ceiling, further content-height growth cannot change the
+    /// frame — lock the resolved height so a scrollbar-induced reflow cannot oscillate it.
+    @State private var listHeightLockedAtCeiling = false
 
     private let stash = PromptStash.shared
 
     /// How tall the list may grow before it scrolls instead — enough for several expanded rows
     /// without the popover running off a laptop screen.
     private let listCeiling: CGFloat = 420
+    private static let viewerWidth: CGFloat = 420
+    /// Ignore sub-point jitter; real row changes are tens of points.
+    private static let heightEpsilon: CGFloat = 1
 
     var body: some View {
         VStack(spacing: 0) {
@@ -467,20 +481,54 @@ struct PromptStashViewer: View {
                             if prompt.id != stash.prompts.last?.id { Divider() }
                         }
                     }
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { listHeight = $0 }
+                    // Content inside a ScrollView is proposed unbounded height, so this is the
+                    // ideal stack height — not the framed viewport. Safe to read; unsafe to
+                    // write back animated or without hysteresis (see `listHeight` docs).
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                        applyMeasuredListHeight(height)
+                    }
                 }
-                .frame(height: min(max(listHeight, 1), listCeiling))
+                .frame(height: resolvedListHeight)
             }
         }
-        .frame(width: 420)
+        .frame(width: Self.viewerWidth)
         // Deepen the popover's glass in dark mode: the system material alone reads washed-out
         // over a dark transcript, and the rows' secondary text with it.
         .background(colorScheme == .dark ? Color.black.opacity(0.32) : .clear)
-        .animation(.snappy(duration: 0.28), value: stash.prompts)
+        // Identity-only: comparing the full `StashedPrompt` array would re-animate on any
+        // field change and is wasted work while the popover is open.
+        .animation(.snappy(duration: 0.28), value: stash.prompts.map(\.id))
         .animation(.snappy(duration: 0.28), value: expanded)
-        // The measured height arrives a frame after the content changes, so give it its own
-        // animation — otherwise the popover snaps to its new size after the rows have moved.
-        .animation(.snappy(duration: 0.28), value: listHeight)
+        // Expanding/collapsing a row changes ideal height; re-measure may unlock the ceiling.
+        .onChange(of: expanded) { _, _ in listHeightLockedAtCeiling = false }
+        .onChange(of: stash.prompts.map(\.id)) { _, _ in listHeightLockedAtCeiling = false }
+    }
+
+    private var resolvedListHeight: CGFloat {
+        // Before the first geometry pass lands, seed from a collapsed-row estimate so the
+        // popover never opens as a 1pt sliver and then jumps — even an un-animated jump of
+        // that magnitude forces a second content-size negotiation with AppKit.
+        let measured = listHeight > 0 ? listHeight : CGFloat(stash.count) * 64
+        return min(max(measured, 1), listCeiling)
+    }
+
+    /// Apply a measured ideal height without re-entering layout every sub-point, and without
+    /// animation (see the `listHeight` comment — animated popover resize freezes the app).
+    private func applyMeasuredListHeight(_ height: CGFloat) {
+        if listHeightLockedAtCeiling {
+            // Still unlock if the content has shrunk back under the ceiling (delete / collapse).
+            guard height < listCeiling - Self.heightEpsilon else { return }
+            listHeightLockedAtCeiling = false
+        }
+        guard abs(height - listHeight) > Self.heightEpsilon else { return }
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            listHeight = height
+            if height >= listCeiling - Self.heightEpsilon {
+                listHeightLockedAtCeiling = true
+            }
+        }
     }
 
     private var header: some View {

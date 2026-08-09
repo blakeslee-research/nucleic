@@ -4,7 +4,8 @@ import os
 import NucleicExceptionGuard
 
 /// A `.popover` stand-in that survives the macOS 27 beta's stale-autofill ViewBridge crash
-/// (canary build 968, `nucleic-canary-2026-08-01-230701.ips`).
+/// (canary build 968, `nucleic-canary-2026-08-01-230701.ips`) and does not freeze the app when
+/// its content self-sizes after open (prompt stash viewer).
 ///
 /// The OS bug: the password-autofill completion list AppKit attaches to secure text fields
 /// (Settings has four) is a remote view served by `SafariPlatformSupport.Helper`, and on the
@@ -19,12 +20,17 @@ import NucleicExceptionGuard
 /// SwiftUI's own `.popover` presents from inside the AppKit layout pass (`NSHostingView.layout` → `PopoverBridge` → `NSPopover.show`),
 /// where any exception is unconditionally fatal — `+[NSApplication _crashOnException:]`.
 ///
-/// So this presenter changes two things, either of which alone is not enough:
+/// So this presenter changes three things, any of which alone is not enough:
 ///   • it drives an `NSPopover` itself from a plain run-loop turn, never from layout, so a
 ///     throw is survivable at all;
 ///   • it makes the `show` call through the `NucleicExceptionGuard` ObjC shim (Swift cannot
 ///     catch `NSException`), and retries once — the broken ViewBridge service terminates
-///     itself after the first throw (per the unified log), so the retry lands.
+///     itself after the first throw (per the unified log), so the retry lands;
+///   • it never mutates a shown popover's `rootView` synchronously from `updateNSView`, keeps
+///     `animates = false`, and uses intrinsic-content-size hosting — so a self-sizing content
+///     tree (measure height → grow popover → parent layout → `updateNSView`) cannot re-enter
+///     AppKit layout on the same turn and pin the main thread. That freeze showed up opening
+///     the prompt stash; same class of wedge as the old ⌘N sheet on macOS 26/27.
 ///
 /// Presentation behavior matches the `.popover` it replaces: transient (clicking anywhere
 /// else closes it), anchored to the modified view, `arrowEdge` naming the anchor edge the
@@ -89,11 +95,32 @@ private struct GuardedPopoverAnchor<Content: View>: NSViewRepresentable {
         /// SwiftUI's render), so the actual `show` hops to the next run-loop turn — this keeps
         /// a second update in between from queueing a duplicate.
         private var showPending = false
+        /// Coalesces content refreshes while the popover is already up: every parent body
+        /// re-evaluation calls `present`, but only the latest content needs to land, and never
+        /// from inside the layout pass that produced it (see `present`).
+        private var contentRefreshPending = false
+        private var pendingContent: Content?
 
         func present(from anchor: NSView, edge: NSRectEdge, content: Content) {
             if let popover, popover.isShown {
-                // Already up — just flow the latest SwiftUI content through.
-                (popover.contentViewController as? NSHostingController<Content>)?.rootView = content
+                // Already up — flow the latest SwiftUI content through on the *next* turn,
+                // never synchronously from `updateNSView`. Replacing `rootView` during the
+                // parent's layout pass re-enters AppKit layout (popover content size → window
+                // layout → `updateNSView` again) and can pin the main thread when the content
+                // is also self-sizing (the stash viewer's measured list height).
+                pendingContent = content
+                guard !contentRefreshPending else { return }
+                contentRefreshPending = true
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.contentRefreshPending = false
+                    guard let popover = self.popover, popover.isShown,
+                          let content = self.pendingContent,
+                          let hosting = popover.contentViewController as? NSHostingController<Content>
+                    else { return }
+                    self.pendingContent = nil
+                    hosting.rootView = content
+                }
                 return
             }
             guard !showPending else { return }
@@ -113,11 +140,20 @@ private struct GuardedPopoverAnchor<Content: View>: NSViewRepresentable {
             let popover = self.popover ?? {
                 let created = NSPopover()
                 created.behavior = .transient
+                // Live-animated show/resize of an `NSPopover` hosting self-sizing SwiftUI is
+                // the same wedge class as the old ⌘N sheet on macOS 26/27 (window size freezes
+                // while layout keeps chasing the animated ideal). Instant presentation keeps
+                // content-size updates to one discrete step per content change.
+                created.animates = false
                 created.delegate = self
                 self.popover = created
                 return created
             }()
-            popover.contentViewController = NSHostingController(rootView: content)
+            let hosting = NSHostingController(rootView: content)
+            // Let the SwiftUI tree publish its intrinsic size; without this the popover can
+            // stick at a stale contentSize after the stash list measures itself.
+            hosting.sizingOptions = [.intrinsicContentSize]
+            popover.contentViewController = hosting
             let exception = NUCCatchException {
                 popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: edge)
             }
@@ -152,6 +188,8 @@ private struct GuardedPopoverAnchor<Content: View>: NSViewRepresentable {
 
         func dismiss() {
             showPending = false
+            contentRefreshPending = false
+            pendingContent = nil
             guard let popover, popover.isShown else { return }
             popover.close()
         }
@@ -159,6 +197,8 @@ private struct GuardedPopoverAnchor<Content: View>: NSViewRepresentable {
         nonisolated func popoverDidClose(_ notification: Notification) {
             MainActor.assumeIsolated {
                 showPending = false
+                contentRefreshPending = false
+                pendingContent = nil
                 setPresented(false)
             }
         }
