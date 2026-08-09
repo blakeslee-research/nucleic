@@ -1,18 +1,22 @@
 import NucleicCore
 import SwiftUI
 
-// The shared status vocabulary for delegated work. The transcript's subagent cards spoke it
-// first (Working / Done / Failed in the orchestra gold); the Subagents panel and the composer's
+// The shared status vocabulary for delegated work. The transcript's worker cards spoke it
+// first (Working / Done / Failed in the orchestra gold); the Workers panel and the composer's
 // working bar now say the same thing about the same workers, so the three surfaces can't drift
 // into three different words for one state.
 
-/// The lifecycle state of a spawned subagent — from its `Task`/`nucleic_subagent` tool result
-/// inside a transcript card (see `SubagentRunState.init(result:)` in `TranscriptRow`), or from
-/// the worker session's own summary anywhere the session is what we have.
-enum SubagentRunState: Equatable {
+/// The lifecycle state of a spawned worker — from its `nucleic_worker` tool result inside a
+/// transcript card (see `WorkerRunState.init(result:)` in `TranscriptRow`), or from the worker
+/// session's own summary anywhere the session is what we have.
+///
+/// The provider's own `Task`/`Agent` subagents borrow this vocabulary too. They aren't workers —
+/// they have no session of ours to look at — but Working / Done / Failed is the same three-state
+/// question about them, and one word per state across both card kinds is the point.
+enum WorkerRunState: Equatable {
     case running, done, failed
 
-    /// A worker session's lifecycle mapped onto the three states. Subagents run one turn: once
+    /// A worker session's lifecycle mapped onto the three states. Workers run one turn: once
     /// that turn stops at `.awaitingInput`, the worker is done rather than an interactive chat
     /// waiting for another prompt.
     init(summary: SessionSummary) {
@@ -34,7 +38,7 @@ enum SubagentRunState: Equatable {
     var isRunning: Bool { if case .running = self { true } else { false } }
 
     /// Status tint: done/failed reuse the shared palette so they match the rest of the app;
-    /// a still-running subagent glows in the orchestra gold.
+    /// a still-running worker glows in the orchestra gold.
     func color(_ palette: AppPalette) -> Color {
         switch self {
         case .running: AppTheme.orchestra
@@ -44,11 +48,11 @@ enum SubagentRunState: Equatable {
     }
 }
 
-/// A small leading status glyph for a subagent — a gold spinner while it works, a green
+/// A small leading status glyph for a worker — a gold spinner while it works, a green
 /// check or red cross once it settles.
-struct SubagentStatusGlyph: View {
+struct WorkerStatusGlyph: View {
     @Environment(\.appPalette) private var palette
-    let state: SubagentRunState
+    let state: WorkerRunState
 
     var body: some View {
         Group {
@@ -63,14 +67,14 @@ struct SubagentStatusGlyph: View {
     }
 }
 
-/// A status pill (spinner / check / cross + word) for the header of a subagent card.
-struct SubagentStatusChip: View {
+/// A status pill (spinner / check / cross + word) for the header of a worker card.
+struct WorkerStatusChip: View {
     @Environment(\.appPalette) private var palette
-    let state: SubagentRunState
+    let state: WorkerRunState
 
     var body: some View {
         HStack(spacing: 4) {
-            SubagentStatusGlyph(state: state).frame(width: 14)
+            WorkerStatusGlyph(state: state).frame(width: 14)
             Text(state.label)
         }
         .font(.caption2.weight(.medium))
@@ -80,11 +84,11 @@ struct SubagentStatusChip: View {
     }
 }
 
-/// How a set of worker sessions is doing, as counts — what the Subagents panel puts in its
+/// How a set of worker sessions is doing, as counts — what the Workers panel puts in its
 /// header and what the composer's working bar reports while a fan-out is in flight.
 ///
 /// `Sendable`/`Equatable` so it can drive a SwiftUI `.animation(_:value:)` without re-deriving.
-struct SubagentProgress: Equatable, Sendable {
+struct WorkerProgress: Equatable, Sendable {
     var running = 0
     var done = 0
     var failed = 0
@@ -112,14 +116,14 @@ struct SubagentProgress: Equatable, Sendable {
         if running > 0 { parts.append("\(running) working") }
         if done > 0 { parts.append("\(done) done") }
         if failed > 0 { parts.append("\(failed) failed") }
-        if parts.isEmpty { parts.append("no subagents") }
+        if parts.isEmpty { parts.append("no workers") }
         return parts.joined(separator: " · ")
     }
 
     /// Every worker in the list, whenever it ran.
     init(_ summaries: [SessionSummary]) {
         for summary in summaries {
-            switch SubagentRunState(summary: summary) {
+            switch WorkerRunState(summary: summary) {
             case .running:
                 running += 1
                 if summary.needsAttention { blocked += 1 }
@@ -131,16 +135,43 @@ struct SubagentProgress: Equatable, Sendable {
 
     private init() {}
 
-    /// Just the wave still in flight: the workers created at or after the *earliest* one that's
-    /// still running. A long-lived chat accumulates every worker it ever spawned, and counting
-    /// those would report "2 working · 47 done" for a fan-out of three — a progress number that
-    /// only ever goes up is no progress number at all.
+    /// Just the wave still in flight: the trailing run of workers whose activity chains together
+    /// without a quiet gap, ending at whichever workers are still running. A long-lived chat
+    /// accumulates every worker it ever spawned, and counting those would report "2 working · 47
+    /// done" for a fan-out of three — a progress number that only ever goes up is no progress
+    /// number at all.
+    ///
+    /// This is deliberately *not* "workers created at or after the earliest still-running one":
+    /// under a concurrency cap, siblings spawned in the same burst settle out of order, and once
+    /// the earliest-launched among them finishes, that boundary would slide past its already-done
+    /// siblings and silently drop them from the count — a fan-out of five reporting "2 of 5" would
+    /// reset to "0 of 2" the moment a third worker landed, with nothing having actually changed.
+    /// Chaining on temporal proximity instead keeps a finished sibling in the wave as long as
+    /// nothing went quiet before the next one picked up.
     ///
     /// Returns an all-zero (inactive) progress when nothing is running.
-    static func currentWave(_ summaries: [SessionSummary]) -> SubagentProgress {
-        let running = summaries.filter { SubagentRunState(summary: $0).isRunning }
-        guard let start = running.map(\.createdAt).min() else { return SubagentProgress() }
-        return SubagentProgress(summaries.filter { $0.createdAt >= start })
+    static func currentWave(_ summaries: [SessionSummary]) -> WorkerProgress {
+        let sorted = summaries.sorted { $0.createdAt < $1.createdAt }
+        guard !sorted.isEmpty, sorted.contains(where: { WorkerRunState(summary: $0).isRunning })
+        else { return WorkerProgress() }
+
+        // A worker starts a new wave once its launch trails every worker seen so far by more than
+        // this grace period — i.e. the fan-out went quiet before picking back up. Comfortably
+        // longer than any real concurrency-queue delay between siblings spawned in one burst, but
+        // short enough to still separate a genuinely later, unrelated fan-out.
+        let grace: TimeInterval = 60
+        var waveStart = sorted.startIndex
+        var waveEnd = sorted[waveStart].updatedAt
+        for index in sorted.indices.dropFirst() {
+            let worker = sorted[index]
+            if worker.createdAt > waveEnd.addingTimeInterval(grace) {
+                waveStart = index
+                waveEnd = worker.updatedAt
+            } else {
+                waveEnd = max(waveEnd, worker.updatedAt)
+            }
+        }
+        return WorkerProgress(Array(sorted[waveStart...]))
     }
 }
 
@@ -148,7 +179,7 @@ struct SubagentProgress: Equatable, Sendable {
 /// lock events in each worker transcript even though the supervisor owns the actual lock, so this
 /// is a durable UI fallback when the lock queue's transient worker-keyed banner state is reconciled
 /// under the supervisor id.
-struct SubagentLockWaitPresentation: Equatable, Identifiable, Sendable {
+struct WorkerLockWaitPresentation: Equatable, Identifiable, Sendable {
     let id: SessionID
     let title: String
     let paths: [String]

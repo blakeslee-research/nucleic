@@ -63,15 +63,23 @@ struct PaneledChatView: View {
             worktreeName
         case .editor:
             fileSelection.selected.map { ($0.path as NSString).lastPathComponent } ?? "No file open"
-        case .subagents:
-            subagentsSubtitle
+        case .workers:
+            workersSubtitle
         case .nashViewer:
             nashViewerSubtitle
         case .plan:
-            PlanPanel.latestPlan(
-                events: store.openTranscript, approvals: store.openApprovals) == nil
-                ? "No plan presented" : "Current proposal"
+            planSubtitle
         }
+    }
+
+    /// The Plan header's status line. A plan still waiting on Accept / Revise / Deny says so —
+    /// the panel carries those buttons, so the header is what tells the user they're live.
+    private var planSubtitle: String {
+        guard PlanPanel.latestPlan(
+            events: store.openTranscript, approvals: store.openApprovals) != nil
+        else { return "No plan presented" }
+        let pending = store.openApprovals.contains { PlanReview.isPlanTool($0.toolName) }
+        return pending ? "Awaiting your review" : "Current proposal"
     }
 
     /// The Nash Viewer header's status line: how many shell emissions this chat has produced (the
@@ -97,14 +105,17 @@ struct PaneledChatView: View {
         return "\(emissions) · \(NashEventLog.formatBytes(bytes)) intercepted"
     }
 
-    /// The Subagents header's status line: a live count of the workers this chat has spawned.
-    private var subagentsSubtitle: String {
+    /// The Workers header's status line: a live count of the workers this chat has spawned.
+    /// Anchored the same way the panel body is — for a worker session that's the root of its
+    /// lineage, not the worker itself — so the header never disagrees with what's shown below it.
+    private var workersSubtitle: String {
         guard let id = session?.id else { return "No chat open" }
-        let count = store.subagentSummaries(for: id).count
+        let anchor = store.workerAnchor(for: id)
+        let count = store.workerSummaries(for: anchor).count
         switch count {
-        case 0: return "No subagents"
-        case 1: return "1 subagent"
-        default: return "\(count) subagents"
+        case 0: return "No workers"
+        case 1: return "1 worker"
+        default: return "\(count) workers"
         }
     }
 
@@ -113,7 +124,7 @@ struct PaneledChatView: View {
     private func headerAccessory(for kind: PanelKind) -> AnyView {
         switch kind {
         case .editor: AnyView(EditorHeaderControls())
-        case .fileExplorer, .terminal, .vmMonitor, .subagents, .nashViewer, .plan:
+        case .fileExplorer, .terminal, .vmMonitor, .workers, .nashViewer, .plan:
             AnyView(EmptyView())
         }
     }

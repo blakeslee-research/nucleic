@@ -541,7 +541,7 @@ public actor ClaudeCodeBackend: AgentBackend {
     ///   pinned to Node's max delay (~24.8 days, the largest `setTimeout` accepts before it wraps).
     ///   The unbounded per-call wait does NOT strand server-side work when the run dies first:
     ///   `teardownRun()`'s token unregister (and any connection close) cancels the approval
-    ///   server's in-flight handler tasks — most importantly parked/running `nucleic_subagent`
+    ///   server's in-flight handler tasks — most importantly parked/running `nucleic_worker`
     ///   spawns, which would otherwise hold Orchestra worker slots for a dead supervisor.
     ///
     /// * `MCP_TIMEOUT` — the initial server *connection/handshake*, which involves no human. Pinning
@@ -682,6 +682,16 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// find and tree-kill exactly that command. An entry exists only between the alert firing and its
     /// resolution (kill/dismiss/exit/resume).
     private var stalledHostHandles: [String: any ProcessHandle] = [:]
+    /// Whether a confirmed hang should be reaped without asking. Set per run from
+    /// ``RunSpec/isUnattendedOrchestraRun``: an Orchestra supervisor and its machine-spawned workers
+    /// have no one watching their transcript, so the Kill button would go unanswered and the wedged
+    /// command would hold the fan-out until the wall-clock ceiling. Ordinary chats keep the
+    /// interactive alert (Kill / keep waiting) — a human is right there to judge it.
+    private var autoKillStalledHostCommands = false
+    /// Stall ids this backend killed on its own, drained by the ``runOnHost`` call that owns each so
+    /// its tool result explains the termination. The transcript note lands for the user; without
+    /// this the *agent* would see only a signalled exit code and no reason for it.
+    private var autoKilledStalls: Set<String> = []
     /// Name of the container the current run executes in (for the `finished` callback).
     private var activeContainerName: String?
     #if os(macOS)
@@ -723,11 +733,11 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// Whether the current run is in auto-approve mode (set per run). Edit tools are routed
     /// through us even in auto mode for a conflict pre-check; on no-conflict they auto-allow.
     private var autoApprove = false
-    /// When set, native Claude Task/Agent spawns are blocked so subagent creation goes through
-    /// Nucleic's managed `nucleic_subagent` tool, where model selection and lifecycle are enforced and
+    /// When set, native Claude Task/Agent spawns are blocked so delegation goes through
+    /// Nucleic's managed `nucleic_worker` tool, where model selection and lifecycle are enforced and
     /// each worker is an observed session. True for every Orchestra supervisor (even if its Nucleic
     /// spawner is temporarily unavailable, so the mode fails closed) and for a Control-project run
-    /// with the blocking subagent spawner.
+    /// with the blocking worker spawner.
     private var blockNativeSubagentSpawns = false
     /// Set once the user picks "Allow for this session" on a `host_exec` prompt, so further host
     /// commands this session run without re-prompting (HOST_EXEC). Auto-approve never sets this —
@@ -912,6 +922,11 @@ public actor ClaudeCodeBackend: AgentBackend {
 
     /// Register the host, VM, computer-use, lifecycle, and disposable-container MCP tools.
     func registerPlatformTools(on server: MCPApprovalServer, token: String, run: RunSpec) async {
+        // Hang policy for this run's host commands: an unattended Orchestra run (supervisor or
+        // machine-spawned worker) reaps a confirmed-wedged command itself rather than raising an
+        // alert no one is there to answer. Refreshed every run, so a chat that leaves Orchestra
+        // mode goes back to the interactive alert on its next turn.
+        autoKillStalledHostCommands = run.isUnattendedOrchestraRun
         // Purpose-built host-file import. The handler is a one-off user gate and can only write
         // below this run's worktree; it never grants the agent a host shell.
         await server.registerCopyArtifact(token: token) { [weak self] call in
@@ -1027,10 +1042,11 @@ public actor ClaudeCodeBackend: AgentBackend {
         // Orchestra worker bridge: the fan-out tool creates Nucleic sessions instead of opaque
         // provider-native background tasks, so Nucleic enforces the configured worker model and
         // observes the worker lifecycle/transcript like any other chat.
-        if run.orchestraActive, let spawner = run.orchestraSubagentSpawner {
-            await server.registerOrchestraSubagent(token: token) { call in
-                let request = OrchestraSubagentRequest(
+        if run.orchestraActive, let spawner = run.orchestraWorkerSpawner {
+            await server.registerOrchestraWorker(token: token) { call in
+                let request = OrchestraWorkerRequest(
                     task: call.task, prompt: call.prompt, batch: call.batch, files: call.files,
+                    intent: call.intent,
                     rebindWorkerID: call.rebindWorkerID.map(SessionID.init(rawValue:)))
                 return await spawner(request)
             }
@@ -1045,15 +1061,15 @@ public actor ClaudeCodeBackend: AgentBackend {
                 return await planHandler(request)
             }
         }
-        // Managed-subagent bridge (non-Orchestra, Nucleic Control projects): the same
-        // `nucleic_subagent` tool in its BLOCKING shape — the call runs a worker session to
+        // Managed-worker bridge (non-Orchestra, Nucleic Control projects): the same
+        // `nucleic_worker` tool in its BLOCKING shape — the call runs a worker session to
         // completion and returns its final reply inline, a drop-in for the native Task/Agent tool
         // (which is denied while this is active). Registered on the same handler slot as the
         // Orchestra spawner; the two are mutually exclusive per run, and the absence of a
         // `supervise` handler is what makes the tool advertise its blocking description.
-        else if let blockingSpawner = run.blockingSubagentSpawner {
-            await server.registerOrchestraSubagent(token: token) { call in
-                let request = OrchestraSubagentRequest(task: call.task, prompt: call.prompt)
+        else if let blockingSpawner = run.blockingWorkerSpawner {
+            await server.registerOrchestraWorker(token: token) { call in
+                let request = OrchestraWorkerRequest(task: call.task, prompt: call.prompt)
                 return await blockingSpawner(request)
             }
         }
@@ -1090,13 +1106,23 @@ public actor ClaudeCodeBackend: AgentBackend {
         if run.orchestraActive, let replyToWorker = run.orchestraReplyToWorkerHandler {
             await server.registerOrchestraReplyToWorker(token: token) { call in
                 let request = OrchestraReplyRequest(
-                    workerID: SessionID(rawValue: call.workerID), reply: call.reply)
+                    workerID: SessionID(rawValue: call.workerID), reply: call.reply,
+                    files: call.files, scopeMode: call.scopeMode)
                 return await replyToWorker(request)
             }
         }
         if run.orchestraActive, let archiveSubsession = run.orchestraArchiveSubsessionHandler {
             await server.registerOrchestraArchiveSubsession(token: token) { workerID in
                 await archiveSubsession(SessionID(rawValue: workerID))
+            }
+        }
+        if run.orchestraActive, let updateWorker = run.orchestraUpdateWorkerHandler {
+            await server.registerOrchestraUpdateWorker(token: token) { call in
+                let request = OrchestraWorkerUpdateRequest(
+                    workerID: SessionID(rawValue: call.workerID), files: call.files,
+                    scopeMode: call.scopeMode, batch: call.batch,
+                    batchPurpose: call.batchPurpose)
+                return await updateWorker(request)
             }
         }
         // Worker-side bridge: `nucleic_ask_supervisor`. Present ONLY for a machine-spawned worker
@@ -1115,6 +1141,12 @@ public actor ClaudeCodeBackend: AgentBackend {
                 send: { request in await mesh.send(request) },
                 subscribe: { topic in await mesh.subscribe(topic) },
                 waitForMessage: { topic, timeout in await mesh.waitForMessage(topic, timeout) })
+        }
+        // Project knowledge-graph bridge: `nucleic_knowledge_search` / `_get` / `_add` / `_edit`.
+        // One registration serves all four, so a session either has the project's graph or has none
+        // of the tools. Present only when the app wired this run to a project-backed store.
+        if let knowledge = run.knowledge {
+            await server.registerKnowledge(token: token, handlers: knowledge)
         }
         // Monitor bridge: `nucleic_monitor` — arm a background watch whose output re-invokes this
         // session as fresh turns (the working replacement for the blocked provider-native `Monitor`).
@@ -1146,7 +1178,15 @@ public actor ClaudeCodeBackend: AgentBackend {
     public nonisolated func resume(_ resume: ResumeSpec) -> AsyncThrowingStream<AgentEvent, Error> {
         var args = ["--resume", resume.backendSessionID]
         if resume.fork { args.append("--fork-session") }
-        let run = RunSpec(
+        return makeStream(run: Self.runSpec(forResume: resume), resumeArgs: args)
+    }
+
+    /// The `RunSpec` a resumed turn runs as. Every capability the CLI does not persist across
+    /// `--resume` has to be re-derived from the `ResumeSpec` here, so this mapping is the resume
+    /// path's whole contract with the launch-argument assembly below; it is a separate function so
+    /// tests can assert on it without spawning a CLI.
+    static func runSpec(forResume resume: ResumeSpec) -> RunSpec {
+        RunSpec(
             sessionID: resume.sessionID,
             worktree: resume.worktree,
             prompt: resume.prompt ?? AgentInput(parts: []),
@@ -1161,17 +1201,33 @@ public actor ClaudeCodeBackend: AgentBackend {
             allowLinuxVMComputer: resume.allowLinuxVMComputer,
             allowAgentContainers: resume.allowAgentContainers,
             orchestraActive: resume.orchestraActive,
-            orchestraSubagentSpawner: resume.orchestraSubagentSpawner,
-            blockingSubagentSpawner: resume.blockingSubagentSpawner,
+            orchestraWorkerSpawner: resume.orchestraWorkerSpawner,
+            blockingWorkerSpawner: resume.blockingWorkerSpawner,
             orchestraPlanHandler: resume.orchestraPlanHandler,
             orchestraSuperviseHandler: resume.orchestraSuperviseHandler,
             orchestraReplyToWorkerHandler: resume.orchestraReplyToWorkerHandler,
             orchestraArchiveSubsessionHandler: resume.orchestraArchiveSubsessionHandler,
+            orchestraUpdateWorkerHandler: resume.orchestraUpdateWorkerHandler,
             orchestraAskSupervisorHandler: resume.orchestraAskSupervisorHandler,
             meshMessaging: resume.meshMessaging,
+            knowledge: resume.knowledge,
             monitorEventSink: resume.monitorEventSink,
             appendSystemPrompt: resume.appendSystemPrompt)
-        return makeStream(run: run, resumeArgs: args)
+    }
+
+    /// The knowledge-graph tool names a run contributes to `--allowedTools`.
+    ///
+    /// Gated on the same `run.knowledge` condition as the single `registerKnowledge` call, so the
+    /// advertised set and the allowlist can never disagree. Re-applied on every turn — including
+    /// resumed ones — because the CLI does not persist `--allowedTools` across `--resume`.
+    static func knowledgeAllowedToolNames(for run: RunSpec) -> [String] {
+        guard run.knowledge != nil else { return [] }
+        return [
+            MCPApprovalServer.qualifiedKnowledgeSearchToolName,
+            MCPApprovalServer.qualifiedKnowledgeGetToolName,
+            MCPApprovalServer.qualifiedKnowledgeAddToolName,
+            MCPApprovalServer.qualifiedKnowledgeEditToolName,
+        ]
     }
 
     public func send(_ input: AgentInput) async throws {
@@ -1601,17 +1657,21 @@ public actor ClaudeCodeBackend: AgentBackend {
             if run.allowAgentContainers, containerManager != nil {
                 allowedTools.append(MCPApprovalServer.qualifiedLinuxContainerToolName)
             }
-            // Orchestra: pre-allow only Nucleic's managed subagent tool. Native Task/Agent are
+            // Orchestra: pre-allow only Nucleic's managed worker tool. Native Task/Agent are
             // deliberately not pre-allowed here, so worker spawning flows through Nucleic where the
-            // app can enforce the configured worker model and observe the worker lifecycle.
-            if run.orchestraActive, run.orchestraSubagentSpawner != nil {
-                allowedTools.append(MCPApprovalServer.qualifiedOrchestraSubagentToolName)
+            // app can enforce the configured worker model and observe the worker lifecycle. The
+            // pre-rename name rides along so a session resumed from an older transcript — which may
+            // still call the tool by that name — reaches the same handler instead of being prompted.
+            if run.orchestraActive, run.orchestraWorkerSpawner != nil {
+                allowedTools.append(MCPApprovalServer.qualifiedOrchestraWorkerToolName)
+                allowedTools.append(MCPApprovalServer.qualifiedLegacyOrchestraWorkerToolName)
             }
-            // Blocking managed subagent (non-Orchestra Control run): pre-allow the same tool so its
+            // Blocking managed worker (non-Orchestra Control run): pre-allow the same tool so its
             // calls reach our handler directly, and so native Task/Agent (deliberately not pre-allowed)
-            // still routes through the permission path where we deny it toward `nucleic_subagent`.
-            else if run.blockingSubagentSpawner != nil {
-                allowedTools.append(MCPApprovalServer.qualifiedOrchestraSubagentToolName)
+            // still routes through the permission path where we deny it toward `nucleic_worker`.
+            else if run.blockingWorkerSpawner != nil {
+                allowedTools.append(MCPApprovalServer.qualifiedOrchestraWorkerToolName)
+                allowedTools.append(MCPApprovalServer.qualifiedLegacyOrchestraWorkerToolName)
             }
             // Plan delegation — pre-allowed on the same terms as the spawner it dispatches through.
             if run.orchestraActive, run.orchestraPlanHandler != nil {
@@ -1636,6 +1696,9 @@ public actor ClaudeCodeBackend: AgentBackend {
             if run.orchestraActive, run.orchestraArchiveSubsessionHandler != nil {
                 allowedTools.append(MCPApprovalServer.qualifiedOrchestraArchiveSubsessionToolName)
             }
+            if run.orchestraActive, run.orchestraUpdateWorkerHandler != nil {
+                allowedTools.append(MCPApprovalServer.qualifiedOrchestraUpdateWorkerToolName)
+            }
             // Worker-side ask tool — pre-allowed for a machine-spawned worker.
             if run.orchestraAskSupervisorHandler != nil {
                 allowedTools.append(MCPApprovalServer.qualifiedOrchestraAskSupervisorToolName)
@@ -1647,6 +1710,10 @@ public actor ClaudeCodeBackend: AgentBackend {
                 allowedTools.append(MCPApprovalServer.qualifiedMeshSubscribeTopicToolName)
                 allowedTools.append(MCPApprovalServer.qualifiedMeshWaitForMessageToolName)
             }
+            // Knowledge-graph tools — pre-allowed with no gating (they only touch the app-owned
+            // per-project store). Gated on the same `run.knowledge` condition as the single
+            // registration above, so the advertised set and the allowlist can never disagree.
+            allowedTools += Self.knowledgeAllowedToolNames(for: run)
             // Pre-allow `nucleic_monitor` so an arm request reaches our handler directly (it only
             // starts a benign, agent-chosen watch; the handler is the sole gate). Re-applied each
             // turn since the CLI doesn't persist `--allowedTools` across `--resume`.
@@ -1874,7 +1941,7 @@ public actor ClaudeCodeBackend: AgentBackend {
                     // Turn the otherwise-silent background-wait cutoff (see `printBackgroundWaitEnv`)
                     // into a visible note. Unreachable while we pin the ceiling to 0, but a finite
                     // override (RunSpec.extraEnv) or a future CLI default would otherwise drop the
-                    // abandoned subagents' work without a trace.
+                    // abandoned workers' work without a trace.
                     if Self.isBackgroundWaitCutoff(text) {
                         await self?.reportBackgroundWaitCutoff()
                     }
@@ -2320,10 +2387,19 @@ public actor ClaudeCodeBackend: AgentBackend {
 
         if blockNativeSubagentSpawns, call.toolName == "Task" || call.toolName == "Agent" {
             return .deny(message:
-                "Subagent spawning must go through Nucleic's `nucleic_subagent` tool so Nucleic can "
-                    + "run the worker as an observed session (shown in the Subagents panel) and enforce "
-                    + "the configured worker model. Call `nucleic_subagent` with a short task label and "
+                "Delegation must go through Nucleic's `nucleic_worker` tool so Nucleic can "
+                    + "run the worker as an observed session (shown in the Workers panel) and enforce "
+                    + "the configured worker model. Call `nucleic_worker` with a short task label and "
                     + "a complete, self-contained worker prompt — it works just like the Task tool.")
+        }
+
+        // Misrouted-prompt guard (docs/PROJECT_MISROUTE.md): the first touch of a file belonging to
+        // a *different* Nucleic project means the prompt was almost certainly typed in the wrong
+        // project. Refuse the call — ahead of the locks, the always-rule cache and auto-approve, so
+        // nothing can wave it through — while the store raises the in-composer card and halts the
+        // run. It fires on reads too, which is what makes the halt land before any edit.
+        if let match = await projectMisrouteMatch(call) {
+            return .deny(message: ProjectMisroutePrompt.denial(match: match))
         }
 
         // Raw-shell writes take real locks instead of being refused (docs/NASH.md §5.2). A shell
@@ -2368,20 +2444,29 @@ public actor ClaudeCodeBackend: AgentBackend {
                 sessionID: sessionID ?? SessionID(rawValue: "unknown"), task: "", files: editPaths,
                 toolUseID: call.toolUseID)
             switch outcome.resolution {
-            // A refusal that carries its own notice states a specific reason (today: an Orchestra
-            // worker reaching outside its assigned file scope, LOCKING §11.3) — prefer it over the
-            // generic contention text, which would send the agent looking for a conflict that
-            // isn't there.
+            // A refusal that carries its own notice states a specific reason (an Orchestra worker
+            // reaching outside its assigned file scope, LOCKING §11.3; an update-on-grant merge
+            // conflict, §4.5) — prefer it over the generic contention text, which would send the
+            // agent looking for a conflict that isn't there.
+            //
+            // Neither branch below tells the agent to *stop*: real contention never reaches here
+            // (`acquire` parks the call until the holder's work lands, which is the behavior we
+            // want), so these two only fire on a user's own decision. A "stop now" is a directive
+            // the agent obeys literally, ending a turn that could still do the rest of its work.
             case .deferred:
                 if let notice = outcome.denialNotice { return .deny(message: notice) }
                 return .deny(message:
-                    "This edit conflicts with another active Nucleic agent and was added to the "
-                        + "to-do list. Stop now and do not edit — tell the user it was deferred.")
+                    "This edit was not applied: it overlaps work another active Nucleic agent has "
+                        + "in progress, and the user filed it on Nucleic's to-do list to be handled "
+                        + "later. Leave these files as they are and carry on with the rest of your "
+                        + "task, then tell the user this edit was deferred.")
             case .cancelled:
                 if let notice = outcome.denialNotice { return .deny(message: notice) }
                 return .deny(message:
-                    "This edit conflicts with another active Nucleic agent and the user cancelled "
-                        + "it. Stop now and do not edit.")
+                    "This edit was not applied: it overlaps work another active Nucleic agent has "
+                        + "in progress, and the user declined it. Leave these files as they are and "
+                        + "carry on with the rest of your task, then tell the user this edit was "
+                        + "declined.")
             case .proceed, .noConflict:
                 // Lock granted (or nothing to lock). If update-on-grant pulled a parent change into a
                 // file this edit targets, block THIS edit once with the re-ground notice (the scoped
@@ -2435,6 +2520,22 @@ public actor ClaudeCodeBackend: AgentBackend {
             handle?.sendSignal(SIGINT)
         }
         return ClaudeDecisionMapping.reply(for: resolved.decision, originalInput: call.input)
+    }
+
+    /// Ask the store whether this call reaches into another Nucleic project — the misrouted-prompt
+    /// guard (docs/PROJECT_MISROUTE.md). Named tools hand over their path arguments directly; Bash
+    /// goes through `WorktreeMutationGuard`'s parse, which reads the pipeline rather than guessing
+    /// at an argument name. Fail-open: no coordinator, no session, or nothing named → `nil`.
+    private func projectMisrouteMatch(
+        _ call: MCPApprovalServer.ApprovalCall
+    ) async -> ProjectMisrouteMatch? {
+        guard let conflictCoordinator, let sessionID else { return nil }
+        if call.toolName == "Bash", let command = call.input["command"]?.stringValue {
+            return await conflictCoordinator.checkProjectScope(
+                sessionID: sessionID, command: command, workdir: agentShellWorkdir)
+        }
+        let paths = RiskClassifier.referencedPaths(toolName: call.toolName, input: call.input)
+        return await conflictCoordinator.checkProjectScope(sessionID: sessionID, paths: paths)
     }
 
     /// Reject provider-native tools whose completion is delivered as an unsolicited message to the
@@ -3065,6 +3166,29 @@ public actor ClaudeCodeBackend: AgentBackend {
         }
     }
 
+    /// Kill every armed monitor because the *user* said so — the composer's Stop button on a chat
+    /// parked "Monitoring…" (``AgentBackend/stopArmedMonitors()``). Same teardown as
+    /// ``teardownMonitors()``, and silent for the same reason: the session isn't going away, but the
+    /// person ending the wait is looking right at the chat, so re-invoking the agent to tell it the
+    /// watches are gone would spend a whole turn on something the next thing they type will say
+    /// anyway. Parked administrative notices go with them — they were only waiting for another watch
+    /// to carry them out, and with none left they'd sit until the backstop fires and buy a turn to
+    /// report a wait that is already over. Returns each stopped watch's description so the host can
+    /// name them in the transcript.
+    public func stopArmedMonitors() async -> [String] {
+        pendingNoticeTask?.cancel()
+        pendingNoticeTask = nil
+        pendingMonitorNotices.removeAll()
+        var stopped: [String] = []
+        for id in Array(activeMonitors.keys) {  // snapshot: each claim mutates `activeMonitors`
+            guard let run = claimMonitor(id: id) else { continue }
+            await terminateMonitorSource(run)
+            await releaseMonitorContainer(run)
+            stopped.append(run.description)
+        }
+        return stopped
+    }
+
     // MARK: - Host exec bridge (HOST_EXEC)
 
     /// Review and import one host file into the agent worktree. This deliberately does not consult
@@ -3122,7 +3246,9 @@ public actor ClaudeCodeBackend: AgentBackend {
             switch outcome.resolution {
             case .deferred, .cancelled:
                 return .denied(message: outcome.denialNotice
-                    ?? "The artifact destination conflicts with another active agent.")
+                    ?? "This copy was not made: its destination overlaps work another active "
+                        + "Nucleic agent has in progress, and the user declined it. Leave that path "
+                        + "as it is and carry on with the rest of your task.")
             case .proceed, .noConflict:
                 if let notice = outcome.refreshNotice { return .denied(message: notice) }
             }
@@ -4501,7 +4627,9 @@ public actor ClaudeCodeBackend: AgentBackend {
             // Watch for a hang: if this command goes silent with near-zero CPU, raise an in-transcript
             // alert with a Kill button (``reportHostStall``) so the user isn't stuck waiting out the
             // 30-minute wall-clock timeout below. The monitor never touches the process — it only
-            // observes and reports; the Kill button (``resolveProcessStall``) does the tree-kill.
+            // observes and reports; the Kill button (``resolveProcessStall``) does the tree-kill. The
+            // one exception is an unattended Orchestra run, where `reportHostStall` reaps the tree
+            // itself because there is no user in front of that transcript to press the button.
             let stallID = UUID().uuidString
             let stallLabel = Self.hostCommandLabel(command)
             let cpuSampler: (@Sendable () -> UInt64)?
@@ -4540,6 +4668,9 @@ public actor ClaudeCodeBackend: AgentBackend {
                 stallMonitor.cancel()
                 resolveHostStallInternal(
                     stallID: stallID, resolution: StallResolution.exited.rawValue)
+                // Runs after the return value is built, so the auto-kill note below still sees its
+                // entry; this only keeps the set from growing on the paths that don't drain it.
+                autoKilledStalls.remove(stallID)
             }
 
             // Drain both pipes concurrently so a full stderr buffer can't deadlock stdout.
@@ -4557,7 +4688,9 @@ public actor ClaudeCodeBackend: AgentBackend {
             // has independently confirmed wedged — output-silent AND under both the CPU and disk-I/O
             // thresholds, sustained. A command that is merely slow gets another window, re-checked on the
             // same terms, for as long as it keeps doing work; the user still sees the stall alert (with
-            // its Kill button) and Stop, which are the interactive ways out.
+            // its Kill button) and Stop, which are the interactive ways out. On an unattended Orchestra
+            // run the alert has already done the reaping, so this ceiling is only ever the backstop for
+            // a command whose stall was never confirmed.
             let timeout = configuration.hostCommandTimeoutNanos
             var waited: UInt64 = 0
             var window = timeout
@@ -4583,6 +4716,17 @@ public actor ClaudeCodeBackend: AgentBackend {
             }
             let code = await handle.wait()
             let (stdout, stderr) = await (out, err)
+            // If the hang policy reaped this command (unattended Orchestra run), say so — otherwise
+            // the agent sees a signalled exit with no cause and reads it as its own command failing.
+            if autoKilledStalls.remove(stallID) != nil {
+                let note = "… host command went idle — no output and near-zero CPU and disk I/O — so "
+                    + "it was treated as wedged and terminated automatically (its process tree was "
+                    + "killed). Nothing partial was salvaged. Re-run with a narrower scope, or use a "
+                    + "command that reports progress so a slow run isn't mistaken for a hung one."
+                return .ran(
+                    exitCode: code, stdout: stdout,
+                    stderr: stderr.isEmpty ? note : stderr + "\n" + note)
+            }
             return .ran(exitCode: code, stdout: stdout, stderr: stderr)
         } catch {
             return .ran(
@@ -4627,12 +4771,35 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// The stall monitor observed this host command go silent + idle-CPU: raise the in-transcript
     /// alert (a distinct note the UI renders with a Kill button) and remember the handle so the Kill
     /// button can find it. Runs on the actor (the monitor hops here).
+    ///
+    /// On an unattended Orchestra run (``autoKillStalledHostCommands``) there is no Kill button to
+    /// press — the supervisor and its workers run machine-to-machine — so the verdict the monitor
+    /// already reached is acted on directly: the process tree is reaped here and the note lands
+    /// pre-resolved, never opening an alert that would sit unanswered while the fan-out waits.
     private func reportHostStall(
         stallID: String, label: String, handle: any ProcessHandle, idleSeconds: Int
     ) {
         guard stalledHostHandles[stallID] == nil else { return }  // already alerted (re-arm no-op)
-        stalledHostHandles[stallID] = handle
         let pidCount = 1 + hostDescendantPIDs(of: handle.processID).count
+        guard !autoKillStalledHostCommands else {
+            // Same detached, self-bounding SIGTERM→SIGKILL over the whole tree the Kill button uses.
+            // `runOnHost`'s `waitForExit` then returns and drains `autoKilledStalls` to tell the
+            // agent why its command died.
+            autoKilledStalls.insert(stallID)
+            Task { await handle.terminateTree() }
+            emit(
+                .note(NoteEvent(
+                    text: "Host command “\(label)” looks hung — no output for \(idleSeconds)s and "
+                        + "near-zero CPU and disk I/O. Nothing is watching this Orchestra run, so "
+                        + "its process tree was killed automatically.",
+                    icon: "xmark.octagon",
+                    processStall: ProcessStallNote(
+                        id: stallID, label: label, pidCount: pidCount, idleSeconds: idleSeconds,
+                        resolution: "killed"))),
+                nativeType: nil)
+            return
+        }
+        stalledHostHandles[stallID] = handle
         let text = "Host command “\(label)” looks hung — no output for \(idleSeconds)s and near-zero "
             + "CPU. It may be wedged; kill it, or keep waiting."
         emit(

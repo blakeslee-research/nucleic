@@ -4,7 +4,7 @@ import Testing
 
 @testable import NucleicCore
 
-/// `SessionActivity` is the Subagents panel's live line — what a worker is doing right now, folded
+/// `SessionActivity` is the Workers panel's live line — what a worker is doing right now, folded
 /// out of the same event batch the store already ingests. These pin the fold (which events move the
 /// reading, which leave it alone, and when it clears) and the vocabulary the line is built from,
 /// since a wrong reading here is a row that quietly lies about a worker's state.
@@ -125,7 +125,7 @@ struct SessionActivityTests {
         #expect(SessionActivity.verb(forTool: "Write") == "Writing")
         #expect(SessionActivity.verb(forTool: "Grep") == "Searching")
         #expect(SessionActivity.verb(forTool: "mcp__nucleic__mac_vm_exec") == "Running on a macOS VM")
-        #expect(SessionActivity.verb(forTool: "mcp__nucleic__nucleic_supervise") == "Waiting on subagents")
+        #expect(SessionActivity.verb(forTool: "mcp__nucleic__nucleic_supervise") == "Waiting on workers")
         #expect(SessionActivity.verb(forTool: "Whatever") == "Running Whatever")
     }
 

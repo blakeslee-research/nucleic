@@ -16,8 +16,9 @@ actor OrchestraWorkerCoordinator {
 
     private struct WorkerHandle {
         let task: String
-        /// The batch this worker was dispatched in, or nil when dispatched outside one.
-        let batch: String?
+        /// The batch this worker was dispatched in, or nil when dispatched outside one. Mutable so
+        /// the supervisor can regroup a still-running worker with `reassign` (LOCKING §11.5).
+        var batch: String?
         var state: WorkerState
         /// Set while the worker is parked in `nucleic_ask_supervisor` awaiting the supervisor's reply.
         var pendingQuestion: CheckedContinuation<OrchestraAskSupervisorResult, Never>?
@@ -70,6 +71,29 @@ actor OrchestraWorkerCoordinator {
             handles[workerID] = WorkerHandle(
                 task: task, batch: batch, state: .running, pendingQuestion: nil)
         }
+    }
+
+    /// Move a still-running worker into `batch` (LOCKING §11.5), so a supervisor that re-planned
+    /// after reading one group's results can wait on the right set with `nucleic_supervise {batch}`.
+    /// Returns false when the worker has no live handle — it was never registered, or it already
+    /// reported and was pruned at drain time, and either way there is nothing left to regroup.
+    ///
+    /// Cumulative `batchTallies` are deliberately *not* moved with it: only a running worker can be
+    /// reassigned, and a running worker has contributed to no tally yet, so the old batch's history
+    /// stays true and the new batch's counts start from this worker's own outcome.
+    func reassign(workerID: SessionID, batch: String) -> Bool {
+        guard var handle = handles[workerID], handle.state == .running else { return false }
+        if batchTallies[batch] == nil {
+            batchTallies[batch] = BatchTally()
+            batchOrder.append(batch)
+        }
+        handle.batch = batch
+        handles[workerID] = handle
+        // Losing its last runner can make the OLD batch complete. A supervisor parked in
+        // `supervise(batch: old)` is waiting on a condition that just became true without any event
+        // firing, so re-evaluate it now rather than leaving it hanging until unrelated work reports.
+        wakeSuperviseWaiters()
+        return true
     }
 
     /// The worker finished successfully — surface its final output as a `completed` event.
@@ -163,7 +187,7 @@ actor OrchestraWorkerCoordinator {
         }
         handles[workerID]?.pendingQuestion = nil
         cont.resume(returning: .answered(reply))
-        return .ok
+        return .ok()
     }
 
     // MARK: Supervisor drive loop (`nucleic_supervise`)

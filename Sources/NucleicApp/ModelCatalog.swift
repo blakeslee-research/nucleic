@@ -112,7 +112,7 @@ enum ModelCatalog {
 
     /// The "orchestra" orchestration mode (`OrchestrationMode`). It rides in the effort menu
     /// like a level, but it isn't an API effort — it pairs `xhigh` with standing consent to
-    /// fan work out to parallel subagents. Kept out of `efforts` (the canonical API levels) so
+    /// fan work out to parallel workers. Kept out of `efforts` (the canonical API levels) so
     /// it can be presented separately, below a divider, with its own purple treatment.
     static let orchestraEffort = OrchestrationMode.effortSentinel
 
@@ -141,7 +141,7 @@ enum ModelCatalog {
     /// One-line description of what orchestra does, for the menu item's help tooltip.
     static let orchestraBlurb =
         "Orchestra: maximum-effort orchestration. Runs at xhigh and lets the agent fan work "
-        + "out to parallel subagents on its own for thorough, verified results (uses more tokens)."
+        + "out to parallel workers on its own for thorough, verified results (uses more tokens)."
 
     /// Why Orchestra may be unavailable: it's a Nucleic Control capability (the hardened,
     /// sandboxed path), so it's only offered for projects under Nucleic Control. Shown as the
@@ -258,8 +258,8 @@ enum ModelCatalog {
     static let intelligentWorkerDisplayName = "Intelligent"
 
     static let intelligentWorkerBlurb =
-        "Classifies each worker's task and routes it to the model that suits it, so a quick fix "
-        + "runs cheap and a hard subtask runs strong."
+        "Routes each worker to the model that suits its task — from the purpose and effort the "
+        + "supervisor states for it — so a quick fix runs cheap and a hard subtask runs strong."
 
     /// Workers default to Intelligent: a fan-out's subtasks vary far more in difficulty than one
     /// chat's turns do, so per-task routing is a better default than any single pinned SKU.
@@ -355,6 +355,9 @@ enum ModelCatalog {
     /// Whether Intelligence-routed chats may offer an in-place handover when their work drifts
     /// to a purpose whose routing lane uses a different model. Dark-shipped off by default.
     static let contextSwitchEnabledKey = "nucleic.contextSwitchEnabled"
+    /// Whether a chat halts and offers to restart elsewhere when the agent reaches into another
+    /// registered project's files (docs/PROJECT_MISROUTE.md). On by default.
+    static let projectMisrouteEnabledKey = "nucleic.projectMisrouteEnabled"
     /// The Intelligence level new chats start on (raw `IntelligenceLevel` 1–5).
     static let defaultIntelligenceLevelKey = "nucleic.defaultIntelligenceLevel"
     /// Restrict Intelligence routing to a single provider (`BackendID` raw value; "" = any
@@ -394,6 +397,10 @@ enum ModelCatalog {
     }
     static var storedContextSwitchEnabled: Bool {
         UserDefaults.standard.object(forKey: contextSwitchEnabledKey) as? Bool ?? false
+    }
+    /// On unless explicitly turned off, like the Intelligence slider above.
+    static var storedProjectMisrouteEnabled: Bool {
+        UserDefaults.standard.object(forKey: projectMisrouteEnabledKey) as? Bool ?? true
     }
     static var storedDefaultIntelligenceLevel: IntelligenceLevel {
         IntelligenceLevel(rawValue: UserDefaults.standard.integer(forKey: defaultIntelligenceLevelKey))

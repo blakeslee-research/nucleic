@@ -10,8 +10,13 @@ property of a live `git diff` (`AppStore.gatherActiveWork` over `SessionControll
 worktrees** (a session whose parent is another session) and the cascade behavior that keeps
 the tree consistent as work lands upward.
 
-**Status:** design draft. Amends WORKTREE_MANAGER §1 (adds a parent pointer; "one session ↔
-one worktree ↔ one branch" still holds) and §4, and RUNTIME §4 (two new tables). Git commands
+**Status:** shipped; doc updated 2026-08-07. The system is live — the actor is
+`CarbonLockManager` (`Sources/NucleicCore/Carbon/CarbonLockManager.swift:119`) and the parent
+pointer landed as migration `v14-parent-refs`. Amends WORKTREE_MANAGER §1 (adds a parent
+pointer; "one session ↔ one worktree ↔ one branch" still holds) and §4. (Lock state itself is
+*not* a SQLite table: it lives in Carbon's replicated per-domain lock ledger — see the
+amendment below — so the "two new tables" this line once promised RUNTIME §4 never landed;
+`v14-parent-refs` added the parent columns to `session` instead.) Git commands
 are spelled out so the plumbing is reviewable; the Swift surface (§7) is the stable contract.
 
 > **Amended 2026-07-21 — the locking system moves into Carbon and becomes mesh-wide.** See
@@ -543,7 +548,8 @@ grant(S, files):                        # `files` = the edit's locked set
         result = updateWorktree(S, ref)   ≡  best-effort `git merge <ref>` in S.worktree  (local; no fetch)
         switch result:
             case .clean:        continue                       # worktree now reflects ref
-            case .conflicted:   keep S's locks; mark S .updateConflict (paused); surface; STOP
+            case .conflicted:   `git merge --abort`; keep S's locks; mark S .updateConflict;
+                                surface + denialNotice; stop reconciling
             case .dirtyRefusal: leave worktree; proceed on current base (still re-grounded by `moved`)
     if moved is empty:  resume S with .granted                       # agent's files didn't move
     else:               resume S with .grantedNeedsReground(files: moved, diff: scoped patch)
@@ -595,6 +601,19 @@ grant(S, files):                        # `files` = the edit's locked set
   **paused holding its lock** — it does not proceed and does not release until the human (or a
   follow-up agent turn) resolves it. This satisfies "once a session receives the lock, update
   its worktree to capture/propagate changes," with a safe failure mode.
+- **Conflict carries its own `denialNotice` (2026-08-07).** The refusal reaches the agent as
+  `.cancelled`, which is the *same* resolution a user's "Cancel" produces — so without a notice
+  every gate in §4.6 fell through to its generic contention text and told the agent its edit
+  "conflicts with another active Nucleic agent, and the user cancelled it — stop now and do not
+  edit." Every clause is false here: the lock was **granted**, the session still holds it, no
+  sibling is contending, and nobody cancelled anything. Claude agents obey the "stop" literally and
+  abandon the turn, reporting a phantom cancellation (the reported symptom). `updateConflictNotice`
+  is the `denialNotice` twin of the re-ground notice and says what actually happened, opens with the
+  same *expected and recoverable — do not stop* framing, and — because `updateFromParent` runs
+  `git merge --abort` before reporting, leaving a clean tree with no conflict markers and no
+  `MERGE_HEAD` — tells the agent to **redo** the merge (`git merge <parentRef>`, resolve, commit)
+  rather than to "resolve in the worktree", which pointed at a tree that had already been rolled
+  back. The lock is still held, so the retry after reconciling re-grants instantly.
 
 ### 4.6 Edit-gate surface
 
@@ -619,7 +638,20 @@ and its worker file scopes (§11.3) are implemented entirely inside it: `arbitra
 lock owner before it acquires anything, and refuses an out-of-scope path before that. The outcome
 gained a second optional field, `denialNotice`, so a refusal can carry precise agent-facing text
 the way `refreshNotice` carries the re-ground diff; every gate below prefers it over its own
-generic contention message.
+generic contention message. Two refusals now set it — an out-of-scope Orchestra worker (§11.3) and
+an update-on-grant merge conflict (§4.5) — and both exist for the same reason: `.cancelled` is also
+what a user's "Cancel" returns, so a refusal that *isn't* contention has to say so itself or be
+misdescribed by the fallback.
+
+**No denial tells the agent to stop (2026-08-07).** Contention never reaches a denial at all —
+`acquire` parks the call until the holder's work lands, and a Claude agent waiting indefinitely on a
+lock is exactly the intended behavior. So every message an agent can actually read here is either a
+*user's own decision* (defer/cancel) or a *recoverable merge*, and in both cases the rest of the turn
+is still worth doing. A "stop now and do not edit" is a directive the agent obeys literally, costing
+the whole turn over one file; the generic texts instead name what didn't happen, say what to tell the
+user, and end with "carry on with the rest of your task". (The asymmetry that surfaced this: Codex
+agents wait briefly and then proceed regardless, so the wording only ever mattered for the agents
+that honor it.) Asserted in `LockDenialWordingTests`.
 
 **Raw-shell writes acquire through the same seam (2026-07-28; NASH §5.6).** The structured edit
 tools are no longer the only callers. A Bash command that authors a worktree file (`echo … > f`,
@@ -840,12 +872,14 @@ same landed-sweep that reconstruction gets for free.)
 
 ## 7. Swift surface (the stable contract)
 
-*(2026-07-21: home is now `Sources/NucleicCore/Carbon/CarbonLockManager.swift`; the contract
+*(2026-07-21: home is now `Sources/NucleicCore/Carbon/CarbonLockManager.swift`, and the actor
+is named `CarbonLockManager` (`CarbonLockManager.swift:119`); the contract
 below is unchanged, plus ledger-append/fold collaborators and the authority proxy —
-CARBON_SHARDING §17.5, §17.7.)*
+CARBON_SHARDING §17.5, §17.7. Elsewhere in this doc `LockManager` names the *role*, not the
+Swift type.)*
 
 ```swift
-public actor LockManager {
+public actor CarbonLockManager {
     // Wiring (set once by AppStore, mirrors MergeQueue.setIntegrator).
     public func setCollaborators(
         context: @escaping @Sendable (SessionID) async -> LockContext?,
@@ -896,7 +930,8 @@ diff/UI and as the basis of `hasLanded`, not as the lock authority.
 - **Lock queue viewer:** the existing holders/waiters view, now per-domain, reading
   `snapshot(domain:)`. "Blocked by" links resolve within the domain.
 - **Update-on-grant conflict / pause:** reuse the autoship-conflict surface (transcript note +
-  sidebar "needs attention") for `.updateConflict`; offer "resolve in worktree" or "hand to a
+  sidebar "needs attention") for `.updateConflict`; offer "redo the merge in the worktree" (the
+  reported merge was aborted, so there is nothing half-resolved to finish — §4.5) or "hand to a
   new agent turn" (WORKTREE_MANAGER §9.5 conflict-to-agent loop).
 - **Create-child flow:** parent picker in the new-session sheet + "New child session…" action.
 - **iOS parity (SYNC_PROTOCOL):** sync `parentRef`, `parentSessionID`, and per-domain lock
@@ -953,7 +988,7 @@ CARBON_SHARDING §17.4.)*
 
 Built on the existing hermetic git-temp-repo harness (`AppStoreTests`, `AutoshipMergeTests`,
 `MergeQueueTests`, `ConflictDetectorTests`). New: `LockManagerTests`, `NestedWorktreeTests`,
-`OrchestraSupervisorLockTests`, `SubagentHandoffTests`.
+`OrchestraSupervisorLockTests`, `WorkerHandoffTests`.
 
 | # | Scenario | Asserts |
 | --- | --- | --- |
@@ -968,7 +1003,7 @@ Built on the existing hermetic git-temp-repo harness (`AppStoreTests`, `Autoship
 | 9 | Residue can't pin | Untracked junk present, file landed → released |
 | 10 | Parent isolation | Sessions in domains "dev" vs "main" editing same path → no contention |
 | 11 | Update-on-grant clean | Granted waiter's worktree contains parent's latest before it proceeds |
-| 12 | Update-on-grant conflict | Conflicting parent advance → lock held, session paused, surfaced |
+| 12 | Update-on-grant conflict | Conflicting parent advance → lock held, session paused, surfaced. The agent's refusal carries a `denialNotice` naming the conflicted files and the `git merge <parentRef>` that redoes the rolled-back merge — never the generic contention text, and never a stop directive (§4.5) |
 | 13 | Cascade re-target | Parent merges → child's `parentRef`/domain rewritten to grandparent |
 | 14 | Lock migration on re-target | Child's held locks carried to grandparent domain; contended delta queued |
 | 15 | Persistence/reconcile | Locks + queue survive restart; landed-during-downtime locks reaped; order preserved |
@@ -977,11 +1012,13 @@ Built on the existing hermetic git-temp-repo harness (`AppStoreTests`, `Autoship
 | 18 | **Codex edit acquires** (2026-07-30) | A `PreToolUse` `apply_patch` call locks the envelope's paths before the patch applies; a contended path parks the tool call and it proceeds once the holder's work lands |
 | 18b | **Orchestra siblings share a file** (2026-08-05) | Two workers of one supervisor editing the same path both proceed with no queue; the lock is recorded against the **supervisor**, and an unrelated chat in the domain still queues behind it (§11.1) |
 | 18c | Orchestra scope refusal | A worker editing a path outside its assigned `files` comes back `.cancelled` with a `denialNotice` naming the refused path and restating the assignment, and nothing is locked for it; a directory scope covers files beneath it; a worker with no scope is unrestricted. The relay is asserted at the shared shell gate (`arbitrateShellWrites` prefers the notice over the contention text on both refusal shapes); the six provider gates repeat that one pattern (§11.3) |
+| 18c-2 | **Orchestra scope widening** (2026-08-07) | A supervisor's `nucleic_reply_to_worker` carrying `files` re-scopes the parked worker *before* it resumes, so the edit refused by 18c now arbitrates clean and the worker's original entries survive; `scope_mode:"replace"` drops them instead; `nucleic_update_worker` does the same for a worker that isn't asking, and moves a running worker between batches (waking a `supervise(batch:)` waiter whose batch just lost its last runner). A worker of a *different* supervisor, a worker with no live run task, and a batch change on a sequence step are each denied (§11.5) |
 | 18d | Orchestra release fail-closed | A supervisor whose turn ended with live workers keeps its locks; a worker reaching Done or later archived by `archive_subsession` releases nothing (it held nothing) (§11.1) |
 | 18e | Orchestra worktree inheritance | A spawned worker's `worktreePath`/`branch`/`parentRef`/`rootRef` equal its supervisor's, its `baseSHA` is `nil`, and no worktree is cut for it — so discard/reclaim paths skip it (§11.1) |
 | 18f | **Subagent work goes home** (2026-08-05) | A blocking subagent's edit is in the *parent's* worktree, on the parent's branch, when its run returns, and the parent's tool result says where it landed; the worker forked from the parent branch with `shipBranch`/`parentRef`/`rootRef`/`parentSessionID` wired to it; a subagent that edited nothing merges nothing; an inheriting Orchestra worker's handoff is a no-op even with edits in the shared checkout; a parent branch that moved under the subagent yields a reported conflict with both branches intact and the parent's tree clean (§11.4) |
 | 19 | Codex gate fail-closed | A wired hook whose gate is unreachable / answers 401 denies the call (patch NOT applied, model told to retry); an unwired hook allows |
 | 20 | **Re-routed edit still acquires** (2026-08-04) | The same edit written any other way — `apply_patch <<'EOF'` in a shell command, `cp`/`mv` over the file, `git restore` of it, `python3 -c "open(…,'w')"`, `bash -c` around any of them — locks the same paths the structured edit would; what still can't be named (`git apply`, `cp -r`, a runtime-built path) is denied, not waved through |
+| 21 | **No denial says "stop"** (2026-08-07) | Every generic `.deferred`/`.cancelled` text — at the shared shell gate and the Codex patch gate, and matched at the Claude/Grok edit gates — names what didn't happen, says what to tell the user, and ends "carry on with the rest of your task", with no stop directive anywhere; a refusal carrying a `denialNotice` is relayed verbatim instead (§4.6) |
 
 ---
 
@@ -1059,7 +1096,7 @@ files: [{ path: "Sources/NucleicCore/AppStore.swift", region: "the arbitrate fun
 
 `path` is a worktree-relative file the worker may modify; `region` is what in that file the
 worker owns, in the supervisor's own words. It rides on `nucleic_delegate_plan`'s per-task object
-and on the supervisor's `nucleic_subagent` (the blocking, non-Orchestra subagent shape doesn't
+and on the supervisor's `nucleic_worker` (the blocking, non-Orchestra subagent shape doesn't
 take it — it locks under its own session as any chat does). `OrchestraFileScope` carries it
 through `Backend.swift`; a bare string is accepted in place of an object and read as
 "the whole file".
@@ -1092,7 +1129,8 @@ Every gate in §4.6 prefers `denialNotice` over its own generic "another agent h
 `GrokBuildBackend`, `GrokACPBackend`, and `ConflictCoordinator.arbitrateShellWrites` for raw-shell
 writes. So the refusal reaches the worker the same way whatever provider it runs and whichever
 way it tried to write the file — the single-chokepoint property of §4.6 is what makes one check
-cover them all.
+cover them all. The update-on-grant conflict notice (§4.5) rides the same field through the same
+six gates.
 
 The scope is cleared when the worker's run task finishes, alongside its run-task entry.
 
@@ -1102,13 +1140,13 @@ The scope is cleared when the worker's run task finishes, alongside its run-task
 ends.** A subagent session is archived a line after it finishes; anything it wrote that is not in
 the parent's tree by then is stranded on a branch nothing will ever open again. So there is one
 guarantee for both spawn shapes — the parent ends up holding the work — reached two different
-ways, decided in one place, `AppStore.landSubagentWork(_:)`:
+ways, decided in one place, `AppStore.landWorkerWork(_:)`:
 
 - **It shares the parent's checkout** — the Orchestra worker (§11.1, `inheritWorktreeFrom`). Its
   edits are already in the supervisor's worktree, on the supervisor's branch. There is no branch
-  of its own to merge and nothing to report: `landSubagentWork` returns `nil`. This is the
+  of its own to merge and nothing to report: `landWorkerWork` returns `nil`. This is the
   structural half of the guarantee, and it is why the inheritance is not a convenience.
-- **It cut its own worktree** — the blocking subagent (`runBlockingSubagent`), including one an
+- **It cut its own worktree** — the blocking subagent (`runBlockingWorker`), including one an
   Orchestra worker spawned in turn. It forks from the parent chat's branch and squash-merges back
   into it: `base:` and `shipBranch:` are both the parent's branch at creation.
 
@@ -1121,7 +1159,7 @@ project that ships to `staging` would send its subagents' work to `staging` too.
 parent's branch as `base` also makes the worker a nested child in the lock model (§3.2) — same
 `rootRef`, so it contends with its parent's tree rather than forming a tree of its own.
 
-The merge goes through the same `MergeQueue` autoship uses, tagged `ShipKind.subagentHandoff`.
+The merge goes through the same `MergeQueue` autoship uses, tagged `ShipKind.workerHandoff`.
 The queue gives it what autoship gets: FIFO per target, so several subagents coming home to one
 parent land one at a time against the live tip, and `GitWorktreeManager.integrate` semantics, so
 the merge happens in the target branch's *own checkout* (the parent's worktree), local dirt is
@@ -1134,8 +1172,8 @@ checkout of its own. The Control gate and the non-empty-footprint check still ap
 
 Two ordering rules make it work:
 
-1. **Ship before archive.** Every ship path skips an archived session, so `landSubagentWork` runs
-   *before* `setSessionArchived` in `runBlockingSubagent`, `runOrchestraWorker`, and
+1. **Ship before archive.** Every ship path skips an archived session, so `landWorkerWork` runs
+   *before* `setSessionArchived` in `runBlockingWorker`, `runOrchestraWorker`, and
    `runReboundOrchestraWorker`.
 2. **Land on every ending.** Completed, errored, or interrupted — a worker that made edits and
    then failed still made them. Handing them to the parent, which can read, keep, or revert them,
@@ -1152,6 +1190,99 @@ so the parent's uncommitted work is not visible to it and can conflict with the 
 strictly better than the previous behaviour (fork from the project default, then abandon the
 branch), and the conflict is reported rather than resolved — the two-worktree shape is the
 non-Orchestra one, where the parent is idle while the subagent runs anyway.
+
+### 11.5 Widening a scope mid-run (2026-08-07)
+
+**A scope is not write-once.** §11.3's refusal tells the worker to ask its supervisor for the file
+rather than route around the block — but for that to be more than advice, the supervisor has to be
+able to say yes in a way the machine hears. It couldn't: `orchestraWorkerScopes` was written only
+at spawn and at re-bind, and re-bind requires the worker to be *between turns*, which a worker
+parked in `nucleic_ask_supervisor` is not. A supervisor answering "yes, go ahead" in prose changed
+nothing, the worker's retry hit the same refusal, and the pair could loop until the turn ended.
+
+Two supervisor-only tools close it, both landing in `AppStore.updateOrchestraWorker`:
+
+- **`nucleic_reply_to_worker` takes `files`** — the grant rides along with the answer, for the
+  worker that is asking. This is the common case.
+- **`nucleic_update_worker`** — `worker_id` plus `files` and/or `batch`, for a worker that hasn't
+  asked but that the supervisor has decided needs a different scope or group.
+
+The rules:
+
+- **`path` enforcement is unchanged.** A grant edits the same `orchestraWorkerScopes` entry
+  §11.3 reads; it adds no new gate and removes none. `region` stays advisory prose.
+- **Only the supervisor that spawned the worker may change it**, checked against
+  `spawnedBySessionID` in the database — knowing a worker's id is not enough.
+- **Additive by default.** `scope_mode: "replace"` sets the scope outright, which is the only way
+  to *narrow* a worker; `add` unions on the normalized path, so re-naming a path rewords its
+  `region` instead of duplicating the entry (`AppStore.mergedOrchestraScope`).
+- **The grant is applied before the worker resumes.** `coordinator.reply` resumes the parked
+  continuation and the worker's next move is usually to retry the refused edit, so granting after
+  replying would race it against a stale map. A reply that grants also appends
+  `orchestraScopeBriefing` of the worker's *full* new scope, in the wording it was briefed with —
+  otherwise the worker has no way to learn what it now holds.
+- **A settled worker is refused.** Scopes are cleared when the run task ends (§11.3), so a change
+  there would be a silent no-op; the denial points at re-binding with `nucleic_worker` instead.
+- **A sequence step cannot change batch.** Its coordinator batch name *is* the chain name that
+  `nucleic_supervise {sequenceName}` waits on. Its scope can still change.
+
+Batch reassignment (`OrchestraWorkerCoordinator.reassign`) moves only a *running* worker, so it has
+contributed to no `batchTallies` yet and the old batch's history stays true. It wakes the supervise
+waiters, because losing its last runner can make the OLD batch complete — a supervisor parked in
+`supervise(batch: old)` would otherwise hang on a condition that became true with no event. The
+placement is persisted through `SessionController.setOrchestraBatch`, reusing a sibling's
+`OrchestraBatchPlacement.id` when the name already exists so the Subagents panel (which groups on
+the id) folds the row into the existing group.
+
+This is a coordination affordance, not a privilege escalation, and so has no human approval gate:
+the supervisor already holds every lock in the fan-out (§11.1) and its workers already write into
+its checkout, so a grant only redistributes access the supervisor has all along — exactly like the
+`files` it named at spawn time.
+
+### 11.6 One worker, one task (2026-08-07)
+
+**A worker chat is only ever re-bound to continue its own task.** Re-bind exists because
+`OrchestraWorkerCoordinator` is torn down at the end of every supervisor turn: a worker that
+outlives that turn — through a host crash, a chat restart, or simply a supervisor that came back
+for its answer — has a live conversation but no live supervision channel, and passing its
+`worker_id` to `nucleic_subagent` re-registers it. What it is *not* is a way to spend a worker's
+accumulated context on the next piece of work. A supervisor that has read a worker's transcript is
+strongly drawn to do exactly that — the worker already has the file open, already knows the
+subsystem, and spawning costs a model call — and the result is one long-lived chat accreting
+unrelated tasks, with the write scope, batch tally, and Subagents row of the first one.
+
+So the task label is the worker's identity:
+
+- **It is recorded at spawn and never rewritten.** `Session.orchestraTask` (column
+  `session.orchestra_task`, migration `v41-orchestra-task`) holds the label exactly as the
+  supervisor wrote it, trimmed. It is persisted rather than derived from the session title because
+  the title is a display concern the user may edit, while this is a contract — and because re-bind
+  exists to survive a crash, so the check has to outlive the in-memory coordinator that a crash
+  destroys.
+- **A re-bind must name the same task.** `AppStore.rebindOrchestraSubagent` compares the incoming
+  `task` against it and denies a mismatch, quoting the original label back and pointing at spawning
+  a new worker with the context it needs in its prompt. An empty label is refused for the same
+  reason: it names nothing.
+- **The comparison is equality under light normalization** (`AppStore.sameOrchestraTask`:
+  whitespace collapsed, case folded). Whitespace and capitalization are how the *same* label gets
+  retyped, so tolerating them avoids refusing a genuine recovery over a stray capital. Nothing
+  fuzzier — "similar enough" matching is precisely the recycling this rule exists to stop, and a
+  refusal is cheap.
+- **Workers spawned before the column existed fall back to their title.** Their `orchestra_task` is
+  NULL, so the gate compares `orchestraWorkerTitle(for: task)` against the stored title — the same
+  label produced that title — which keeps a fan-out that was in flight across the upgrade
+  recoverable.
+
+A worker that returns stays available for a direct follow-up on that same task (its patch broke the
+build, its report needs one thing clarified); that is continuing the task, not starting another.
+Everything else — a new request, a follow-on decision, an event arriving mid-run, the obvious next
+step in the same file — gets a newly created worker.
+
+Mechanical enforcement can only key on task identity, so a supervisor could still pass the *same*
+label with a prompt about different work. The prompt wording carries that last mile:
+`OrchestrationMode.consentPrompt` and the `nucleic_subagent` tool description both state the rule,
+and both say the check exists — a model that knows a mismatched label is refused spawns a new
+worker rather than relabeling to slip past it.
 
 ---
 

@@ -1,5 +1,9 @@
 # Nucleic — Plan
 
+> **Historical planning document (as of 2026-08-07).** This is the original milestone record, kept
+> as-is for provenance. It is superseded by the shipping code and `docs/` — where they disagree, the
+> code is right.
+
 A macOS app (codename **Nucleic**) that runs multiple Claude Code / Codex sessions in
 parallel, each isolated in its own git worktree + branch, with a SwiftUI cockpit to start,
 watch, approve, and merge them. A companion iPhone app connects to the Mac as a remote

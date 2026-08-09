@@ -47,7 +47,7 @@ struct IntelligenceRouteLine: View {
     /// which the rail above already shows. Orchestra states its mode rather than a pair — the
     /// supervisor model isn't the interesting fact there.
     private var summary: String {
-        if orchestra { return "Parallel subagents" }
+        if orchestra { return "Parallel workers" }
         if let unavailableReason { return unavailableReason.localizedCapitalized }
         guard let model, let effort else { return "" }
         return "\(modelCatalog.displayName(model)) · "

@@ -1,19 +1,25 @@
 # Nucleic — Agent Backend Protocol (v0)
 
-The contract every coding-agent CLI is normalized into. Both backends (Claude Code, Codex)
-and the entire Mac↔iPhone sync layer depend on this, so it is specified tightly here and the
-per-CLI quirks are pushed down into adapters.
+The contract every coding-agent CLI is normalized into. Every backend and the entire
+Mac↔iPhone sync layer depend on this, so it is specified tightly here and the per-CLI quirks
+are pushed down into adapters.
 
-**Status:** design draft. CLI-specific field shapes below are validated-against-docs but
-some are version-dependent and flagged `⚠︎ validate`. The *normalized* types (our side) are
-the stable contract; adapters absorb CLI churn.
+**Five concrete backends** implement it today, behind **nine `BackendID` cases**
+(`NucleicProtocol/CoreIdentifiers.swift`): `ClaudeCodeBackend` (`.claudeCode`),
+`CodexAppServerBackend` (`.codex`), `CodexExecBackend` (`.codexExec`), `GrokBuildBackend`
+(`.grok`), and a generic `ACPBackend` shared by the five ACP ids — `.opencode`, `.openclaw`,
+`.hermes`, `.cursorAgent`, and the user-configured `.acp`. §7 maps each.
+
+**Status:** shipped; doc updated 2026-08-07. CLI-specific field shapes below are
+validated-against-docs but some are version-dependent and flagged `⚠︎ validate`. The
+*normalized* types (our side) are the stable contract; adapters absorb CLI churn.
 
 ---
 
 ## 1. Design goals & invariants
 
-1. **One event model, two (or N) CLIs.** Adapters translate native output → `AgentEvent`.
-   Nothing above the adapter knows whether it's talking to Claude or Codex.
+1. **One event model, N CLIs.** Adapters translate native output → `AgentEvent`.
+   Nothing above the adapter knows whether it's talking to Claude, Codex, Grok, or an ACP agent.
 2. **The local transcript is the source of truth.** Every `AgentEvent` is appended to our
    own JSONL as it is produced. The UI renders from that, never from re-reading the CLI's
    native transcript. Native session files are used only to drive *resume* and as a recovery
@@ -32,7 +38,7 @@ the stable contract; adapters absorb CLI churn.
 
 ```swift
 protocol AgentBackend: Sendable {
-    static var id: BackendID { get }                 // .claudeCode | .codex
+    static var id: BackendID { get }                 // one of the nine BackendID cases
     var capabilities: BackendCapabilities { get }
 
     /// Begin a fresh run in a prepared worktree. Returns the live event stream.
@@ -135,6 +141,7 @@ struct AgentEvent: Sendable, Codable {
 extension AgentEvent {
     enum Kind: Sendable, Codable {
         case sessionStarted(SessionStarted)
+        case userText(TextChunk)           // the user turn we injected; CLIs don't echo input
         case assistantText(TextChunk)      // partial or complete assistant prose
         case thinking(TextChunk)           // reasoning / thinking
         case toolCallStarted(ToolCall)     // id + name known; input may be empty/partial
@@ -145,13 +152,19 @@ extension AgentEvent {
         case approvalRequested(ApprovalRequest)
         case approvalResolved(ApprovalResolved) // echoed for the transcript
         case usage(Usage)
+        case rateLimit(RateLimit)           // provider rate-limit window snapshot
+        case codexUsage(CodexUsage)         // Codex/ChatGPT-subscription quota; telemetry, hidden
         case turnCompleted(TurnCompleted)
         case runFinished(RunFinished)
         case error(AgentError)
+        case note(NoteEvent)                // app chatter (git action, host-command wait), muted
         case raw(Raw)                       // unrecognized native event, passthrough
     }
 }
 ```
+
+The live enum is `Sources/NucleicProtocol/AgentEvent.swift` (`Equatable`, with a `tag` string
+used as the `Codable` discriminator and in logs/metrics).
 
 ### 3.1 Payloads
 
@@ -258,7 +271,13 @@ struct ApprovalRequest: Codable, Identifiable {
     let createdAt: Date
 }
 
-enum Risk: String, Codable { case readOnly, write, execute, network, destructive, unknown }
+enum Risk: String, Codable {
+    case readOnly, write, execute, network, destructive, unknown
+    case hostExec                          // run on the host, outside the sandbox (HOST_EXEC)
+
+    /// The high-trust gates no remote surface may allow without the app's biometric card.
+    var isHigh: Bool { self == .destructive || self == .network || self == .hostExec }
+}
 
 enum AlwaysScope: String, Codable {
     case session                       // this tool, this session
@@ -294,11 +313,15 @@ emphasis and any auto-policy; it never *decides* on its own in interactive mode.
 - **`destructive` requests are never auto-answered.** The UI offers no "Allow always" on a
   destructive call, and `ApprovalCoordinator.cachedDecision` refuses to satisfy one from a
   pre-existing broader rule — every destructive action is a deliberate, one-off `Allow`.
+- **`Risk.isHigh` (`destructive | network | hostExec`) gates the remote quick-resolve paths.**
+  The notification's inline Allow, the Live Activity button, and the approval App Intents all
+  check it, so none of them is a softer gate than the app's biometric card.
 
 ### 4.1 Approval mapping per backend
 
 Both columns are **source-confirmed** (ADAPTERS §1.2 / §2.4). Claude's reply is the JSON object
-*stringified* inside an MCP text content block; Codex's is a JSON-RPC result.
+*stringified* inside an MCP text content block; Codex's is a JSON-RPC result. Grok's
+`PreToolUse` hook reply and the ACP `session/request_permission` result are mapped in §7.4/§7.5.
 
 | Normalized `Decision` | Claude (`--permission-prompt-tool` reply, JSON-stringified) | Codex app-server (`requestApproval` result) |
 | --- | --- | --- |
@@ -419,7 +442,34 @@ events from `seq+1`. We never depend on the CLI to re-emit history. If our file 
 
 - **Spawn:** `codex exec --json [-o last.txt] [--sandbox …] [--ask-for-approval never|untrusted]
   [-m] [-C <wd>]`; resume via `codex exec resume <id>`.
-- Same item taxonomy as app-server for events; **no approval channel** (§4.2).
+- Same item taxonomy as app-server for events; **no approval channel** (§4.2) — a gated call
+  fails closed. It does still get the full Nucleic MCP tool set, so tool parity with the
+  app-server path holds; only the *interactive* approval round-trip is absent.
+
+### 7.4 Grok adapter (`.grok`)
+
+- **Spawn:** `grok -p <prompt> --output-format streaming-json --reasoning-effort <level>`;
+  follow-ups add `--resume <sessionID>`. **Not ACP** — a first-class headless CLI with its own
+  streaming-JSON dialect.
+- **Approvals:** Grok's blocking **`PreToolUse` hook**, served over HTTP by the same
+  `MCPApprovalServer` that hosts Claude's `approve` tool (`registerPreToolUse`); the hook call
+  blocks until the UI/phone resolves, then returns the mapped decision.
+- **Sandbox:** containerized runs supported — the agent home is seeded from `~/.grok` and the
+  control plane rides vsock (GROK_ADAPTER §6).
+- Details: [GROK_ADAPTER.md](GROK_ADAPTER.md), ADAPTERS §5–6.
+
+### 7.5 ACP adapter (`.opencode` / `.openclaw` / `.hermes` / `.cursorAgent` / `.acp`)
+
+- **Spawn:** the agent's own ACP mode over stdio (`opencode acp`, `hermes acp`,
+  `cursor-agent acp`, `openclaw acp`, or a user-configured executable) speaking **JSON-RPC 2.0**;
+  handshake is `initialize` → optional `authenticate` → `session/new`.
+- **Approvals:** the agent's server→client **`session/request_permission`** request →
+  `approvalRequested`, bridged through the same `ApprovalCoordinator` seam.
+- **Resume:** per-turn process, like the Codex backends — each follow-up spawns fresh and
+  **`session/load`s** the same session id, degrading to a new session if the agent doesn't
+  advertise `loadSession`.
+- **Host-only today**, because no built-in profile sets `supportsContainerizedRuns`
+  (`ACP/ACPAgent.swift`). One generic `public actor ACPBackend` serves all five ids.
 
 ---
 
@@ -433,12 +483,16 @@ events from `seq+1`. We never depend on the CLI to re-emit history. If our file 
 
 ## 9. Open questions
 
-1. **Claude permission-tool reply keys** — confirm `behavior`/`message`/`updatedInput` vs
-   `decision`/`reason` against the shipping `claude`; adjust adapter only.
-2. **Codex input rewrite** — can app-server amendments express arbitrary command edits, or do
-   we set `canModifyToolInput=false` for Codex and hide "edit & allow" in the UI?
-3. **Follow-up mid-turn** — does each backend accept a queued user turn while `running`, or
-   only at `awaitingInput`? Sets `followUpWhileRunning`.
-4. **Partial streaming cost** — default `--include-partial-messages` on (snappier UI, more
-   events to persist/sync) vs off (coarser, cheaper). Likely on for local, throttled for
-   iPhone sync.
+1. **Claude permission-tool reply keys** — **settled**: `behavior`/`message`/`updatedInput`, as
+   the ✅ note in §4.1 records. Confirmed against the shipping `claude`; no adapter change needed.
+2. **Codex input rewrite** — **settled: no.** Both Codex backends ship
+   `canModifyToolInput = false` (`CodexAppServerBackend.swift`, `CodexExecBackend.swift`) and the
+   UI hides "edit & allow"; Grok and ACP are also `false`, so Claude is the only backend that
+   offers it.
+3. **Follow-up mid-turn** — **settled: no, for every backend.** All five set
+   `followUpWhileRunning = false`; a queued turn waits for `awaitingInput`.
+4. **Partial streaming cost** — **settled as a per-run configuration knob**, not a global
+   default: `ClaudeCodeBackend.Configuration.includePartialMessages` (default `false`) decides whether
+   `--include-partial-messages` is passed, and the decoder handles both stream shapes either way
+   (`ClaudeStreamDecoder`). The sync-side throttling this question anticipated is
+   SYNC_PROTOCOL's per-subscriber verbosity.

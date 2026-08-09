@@ -1,13 +1,22 @@
 # Nucleic — Backend Adapter Internals (v0)
 
-Message-by-message design for the two production adapters that implement `AgentBackend`
-([BACKEND_PROTOCOL](BACKEND_PROTOCOL.md)): **ClaudeCodeAdapter** (stream-json + an in-process
-MCP approval server) and **CodexAppServerAdapter** (JSON-RPC), plus the **CodexExecAdapter**
-fallback. This is the deepest layer; everything here is adapter-private and absorbs CLI churn.
+Message-by-message design for the production adapters that implement `AgentBackend`
+([BACKEND_PROTOCOL](BACKEND_PROTOCOL.md)). There are **five**, behind nine `BackendID` cases:
+
+| § | Adapter | Wire |
+| --- | --- | --- |
+| §1 | `ClaudeCodeBackend` | stream-json stdout + an in-process MCP approval server |
+| §2 | `CodexAppServerBackend` | JSON-RPC 2.0 over stdio (duplex) |
+| §3 | `CodexExecBackend` | `codex exec --json` JSONL, unattended fallback |
+| [GROK_ADAPTER](GROK_ADAPTER.md) | `GrokBuildBackend` | `grok -p` streaming-json + an HTTP `PreToolUse` hook |
+| §5 | `ACPBackend` | Agent Client Protocol — opencode / openclaw / hermes / cursorAgent / custom |
+
+This is the deepest layer; everything here is adapter-private and absorbs CLI churn.
 
 **Confidence key:** ✅ documented/stable · 🟡 observed/SDK-derived, pin before shipping ·
-🔴 inferred, **the M0 spike must capture a real sample**. Treat 🔴/🟡 as the validation
-backlog, not as fact.
+🔴 inferred, needs a real sample. All five adapters ship and are live-validated; the residual
+🟡 marks are **drift risk on the next CLI upgrade**, not unbuilt work. Read them as "re-record
+the fixture when the version moves," not as a validation backlog.
 
 > **Source-validation pass (2026-06-11).** Most former 🔴/🟡 items are now resolved against
 > primary sources and retagged ✅ inline. Key resolutions:
@@ -23,7 +32,11 @@ backlog, not as fact.
 > - **Codex exec** — CONFIRMED from `codex-rs/exec/src/exec_events.rs` (rust-v0.139.0): the
 >   exec JSONL surface is **snake_case** and distinct from app-server's camelCase.
 >
-> The genuinely residual unknowns (need a live capture, not docs) are listed in §6.
+> The genuinely residual unknowns (need a live capture, not docs) are listed per adapter in
+> §1.6, §2.8, and §3. §1.6 and §2.8 were since closed by live captures committed under
+> `fixtures/claude/2.1.167/`, `fixtures/codex-appserver/{0.141.0,0.146.0}/`, and
+> `fixtures/codex-exec/0.141.0/`; §3's fail-closed-approval path is the one still uncaptured
+> (the exec fixture set is a single happy-path turn).
 
 ---
 
@@ -31,7 +44,7 @@ backlog, not as fact.
 
 ### 0.1 ProcessHost contract
 
-Both adapters spawn through `ProcessHost` (RUNTIME §3):
+Every adapter spawns through `ProcessHost` (RUNTIME §3):
 
 ```swift
 struct ProcessSpec { let executable: String; let args: [String]; let cwd: String
@@ -205,7 +218,7 @@ additional `stream_event` partials interleave (🟡). The adapter handles both.
   so the adapter emits `runFinished(outcome:.interrupted)` itself.
 - **shutdown:** close stdin, `SIGTERM`, await exit, tear down the MCP token.
 
-### 1.6 Claude validation backlog
+### 1.6 Claude validation status (closed)
 - ✅ **Resolved:** permission `approve` request + response schema (§1.2); `--mcp-config` accepts
   **both inline JSON strings and file paths**, and the `http` server entry with `headers`
   (Bearer) is the documented shape (`type:"http"`, `url`, `headers`); `sse` is deprecated.
@@ -392,7 +405,7 @@ LOCKING §4.6 for the semantics, trust model (a **root-owned** `/etc/codex/manag
 hook is `managed`/auto-trusted and the agent can't delete it), and failure posture (unwired → allow;
 wired-but-unanswerable → deny).
 
-### 2.8 Codex app-server validation backlog
+### 2.8 Codex app-server validation status (closed; pin per version)
 - ✅ **Resolved:** all method names, params, approval decision enums, event taxonomy, token
   usage, interrupt, resume — confirmed from source at commit `7a19b14`.
 - 🟡 **Pin per version:** the schema is versioned and some methods are gated behind
@@ -429,10 +442,12 @@ wired-but-unanswerable → deny).
 > correlation exists and still runs, but as a second gate, because the approval itself almost never
 > fires).
 >
-> **Not yet built (follow-ups):** persistent-connection `turn/steer`; auto-approve wiring for
-> Codex (the app-server backend currently always runs `approvalPolicy:on-request`); and the edit gate
-> for **host** (unsandboxed) Codex runs, which start no control server at all — the same boundary the
-> `git`/`gh` interceptors have (NASH §1).
+> **Not yet built (follow-ups)** — re-verified against source 2026-08-07, all three still open:
+> persistent-connection `turn/steer` (only referenced in comments; `followUpWhileRunning = false`);
+> auto-approve wiring for Codex (`Configuration.approvalPolicy` defaults to `"on-request"` and
+> nothing constructs it otherwise); and the edit gate for **host** (unsandboxed) Codex runs —
+> `registerPreToolUse` sits inside the `controlServer` branch, so a host run starts no control
+> server and gets no hook, the same boundary the `git`/`gh` interceptors have (NASH §1).
 
 ---
 
@@ -512,23 +527,33 @@ OpenClaw is the one built-in profile that is not a self-contained harness. `open
 
 Headless runners configure the same profile with `NUCLEIC_ACP_EXECUTABLE` and `NUCLEIC_ACP_ARGUMENTS`. Generic executables run on the host unless a compiled profile explicitly declares that the binary is included in Nucleic’s sandbox image. The stable wire identity is `BackendID.acp`, and the model selector SKU is `acp-agent`.
 
+**Where the code is.** One generic `public actor ACPBackend` serves every profile, and it still
+lives at `Sources/NucleicCore/Grok/GrokACPBackend.swift` — a legacy filename from when ACP was
+first explored as the Grok path. Grok does *not* use it (the file header says so at :13); Grok
+runs `GrokBuildBackend`. Profiles are `ACPAgent` in `Sources/NucleicCore/ACP/ACPAgent.swift`.
+Every ACP run is host-only today for a single mechanical reason: `ACPAgent.supportsContainerizedRuns`
+defaults to `false` (:45) and no built-in profile overrides it (:66-103), so `SessionController`'s
+containerization check never fires for them.
+
 ---
 
 ## 6. Summary of cross-adapter symmetry
 
 Despite wildly different wire formats, everything converges by design:
 
-| Concern | Claude | Codex app-server | Grok (`-p`) | Above the adapter |
-| --- | --- | --- | --- | --- |
-| Transport | NDJSON stdout + HTTP-MCP callback | JSON-RPC stdio (duplex) | streaming-json stdout + HTTP hook | — |
-| Approval trigger | MCP `tools/call(approve)` | `…/requestApproval` request | `PreToolUse` hook | `ApprovalCoordinator.await` |
-| Edit gate (lock acquire) | `canUseTool` on every `Edit`/`Write`/`Bash` | `PreToolUse` hook on every `apply_patch`/`Bash` (§2.7) | `PreToolUse` on edit-class calls | `ConflictCoordinator.arbitrate` |
-| Approval reply | `{behavior,…}` text | `{decision}` result | `{decision: allow\|deny}` hook output | one `Decision` |
-| Events | message/stream_event | thread/turn/item | thought/text/tool/usage/end | one `AgentEvent` stream |
-| Interrupt | SIGINT | `turn/interrupt {threadId,turnId}` | SIGINT | `interrupt()` |
-| Resume | `--resume <id>` | `thread/resume {threadId}` | `--resume <id>` | `ResumeSpec` |
+| Concern | Claude | Codex app-server | Codex exec (§3) | Grok (`-p`) | ACP (§5) | Above the adapter |
+| --- | --- | --- | --- | --- | --- | --- |
+| Transport | NDJSON stdout + HTTP-MCP callback | JSON-RPC stdio (duplex) | JSONL stdout, snake_case (one-shot) | streaming-json stdout + HTTP hook | JSON-RPC 2.0 over NDJSON stdio | — |
+| Approval trigger | MCP `tools/call(approve)` | `…/requestApproval` request | **none** — fail-closed | `PreToolUse` hook | `session/request_permission` | `ApprovalCoordinator.await` |
+| Edit gate (lock acquire) | `canUseTool` on every `Edit`/`Write`/`Bash` | `PreToolUse` hook on every `apply_patch`/`Bash` (§2.7) | same `PreToolUse` hook / `CodexToolGate` | `PreToolUse` on edit-class calls | edit-class `session/request_permission` | `ConflictCoordinator.arbitrate` |
+| Approval reply | `{behavior,…}` text | `{decision}` result | n/a (`toolResult(isError)`) | `{decision: allow\|deny}` hook output | `{outcome:{outcome:"selected",optionId}}` | one `Decision` |
+| Events | message/stream_event | thread/turn/item | `thread.started`/`item.*` (dotted) | thought/text/tool/usage/end | `session/update` notifications | one `AgentEvent` stream |
+| Interrupt | SIGINT | `turn/interrupt {threadId,turnId}` | SIGINT → group SIGKILL | SIGINT | `session/cancel` notification | `interrupt()` |
+| Resume | `--resume <id>` | `thread/resume {threadId}` | `codex exec resume <id>` | `--resume <id>` | `session/load` (cap-checked) | `ResumeSpec` |
+| Containerized runs | ✅ | ✅ | ✅ | ✅ | ✗ host-only (§5) | `RunSpec.container` |
 
 All cells above are source-confirmed (Claude via SDK docs/`.d.ts`; Codex via repo source at
-`7a19b14`; Grok via the installed CLI's headless and hook documentation).
+`7a19b14`; Grok via the installed CLI's headless and hook documentation; ACP from
+`GrokACPBackend.swift`/`ACPAgent.swift`).
 The `ApprovalCoordinator.await(...) -> Decision` suspension point is the single seam that makes
 these completely different approval mechanisms look identical to the rest of the app.

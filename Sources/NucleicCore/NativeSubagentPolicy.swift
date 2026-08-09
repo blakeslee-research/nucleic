@@ -12,7 +12,7 @@ enum NativeSubagentPolicy {
     /// successfully this turn. Controlled ordinary/worker chats also use the blocking Nucleic
     /// spawner and therefore keep the existing native-tool block.
     static func applies(to run: RunSpec) -> Bool {
-        run.orchestraActive || run.blockingSubagentSpawner != nil
+        run.orchestraActive || run.blockingWorkerSpawner != nil
     }
 
     /// Claude Code's current and legacy names for its built-in subagent spawn tool.

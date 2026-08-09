@@ -5,6 +5,26 @@ import NucleicProtocol
 /// Mac transcript. Assistant/user prose as Markdown bubbles, tool calls as collapsible cards,
 /// Orchestra spawns in gold, plus the informational rows (usage/cost, rate limits, turn
 /// boundaries, run outcome) the older remote dropped.
+/// One *displayed* transcript row: a projected item, or a gathered run of lock notes.
+///
+/// The gathering exists for the Orchestra supervisor case, where lock notes have no edit card to
+/// fold onto and each arrives as its own row — a fan-out over thirty files buried the conversation
+/// under thirty near-identical lines. Gathered, they render through the same `LockLinesSection`
+/// that a folded card uses, so a lock reads the same wherever it lands: spelled out while the
+/// trail is short, a one-line digest that expands per file once it isn't.
+struct TranscriptDisplayRowView: View {
+    let row: TranscriptDisplayRow
+
+    var body: some View {
+        switch row.kind {
+        case .item(let item):
+            TranscriptRow(item: item)
+        case .lockRun(let locks):
+            LockLinesSection(locks: locks)
+        }
+    }
+}
+
 struct TranscriptRow: View {
     let item: TranscriptItem
 
@@ -17,7 +37,7 @@ struct TranscriptRow: View {
         case .tool(let group):
             // A completed AskUserQuestion reads as a pretty "You answered" Q&A card; a git-commit
             // pipeline as a structured commit card; a host_exec call as a host card (purpose +
-            // command + breakdown); a lone subagent spawn as its own gold subagent card; every
+            // command + breakdown); a lone worker or subagent spawn as its own gold delegation card; every
             // other tool — and an as-yet-unanswered question — is a plain collapsible card. Mirrors
             // the Mac's `toolRow` routing so each family reads the same on both platforms.
             if group.isOrchestration {
@@ -34,7 +54,7 @@ struct TranscriptRow: View {
                 ToolCallCard(group: group)
             }
         case .toolBlock(let groups):
-            // A run made entirely of subagent spawns is a multi-agent fan-out — the gold
+            // A run made entirely of delegation spawns is a multi-agent fan-out — the gold
             // orchestration card; any other run is one contiguous tool block.
             if groups.allSatisfy(\.isOrchestration) {
                 OrchestrationCard(groups: groups)
@@ -385,21 +405,8 @@ struct RunFinishedRow: View {
 }
 
 extension JSONValue {
-    /// Human-readable tool-result text: a plain string, the joined text of an MCP content array,
-    /// or the canonical JSON as a last resort. Mirrors the Mac's `TranscriptRow.resultText`, so an
-    /// answered-question card and a git-commit card read the result the same way on both platforms.
-    var resultText: String {
-        if let string = stringValue { return string }
-        if let array = arrayValue {
-            let texts = array.compactMap { $0["text"]?.stringValue }
-            if !texts.isEmpty { return texts.joined(separator: "\n") }
-        }
-        let canonical = canonicalString()
-        return canonical == "null" ? "" : canonical
-    }
-
-    // (`compactSummary` — the one-line gist — lives in TranscriptProjection.swift, which builds
-    // standalone as the host-testable NucleicRemoteProjection SwiftPM target and needs it there.)
+    // (`resultText` and `compactSummary` live in TranscriptProjection.swift, which builds
+    // standalone as the host-testable NucleicRemoteProjection SwiftPM target and needs them there.)
 
     /// The full, **untruncated** content of a tool input for the approval card —
     /// the user must see exactly what they are granting before allowing. Unlike

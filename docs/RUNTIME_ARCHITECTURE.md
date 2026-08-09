@@ -5,7 +5,7 @@ model, [SYNC_PROTOCOL](SYNC_PROTOCOL.md) projects it to the phone, [WORKTREE_MAN
 owns the git side. This doc defines the **object graph, the single-writer event pipeline, the
 persistence schema, and the concurrency model** that wire them together on the Mac host.
 
-**Status:** design draft. Targets Swift 6 strict concurrency.
+**Status:** shipped; doc updated 2026-08-07. Swift 6 strict concurrency.
 
 ---
 
@@ -19,17 +19,17 @@ persistence schema, and the concurrency model** that wire them together on the M
                                  ▼                                                 ▼
                    ┌──────── SessionController (actor) ────────┐         WorktreeManager (actor)
    one per live    │  the hub for ONE session:                 │         ProcessHost (actor)
-   session         │   • AgentBackend (adapter + child proc)   │         SyncServer (actor)
-                   │   • Worktree handle                       │         NotificationService
+   session         │   • AgentBackend (adapter + child proc)   │         SyncHost (actor)
+                   │   • Worktree handle                       │         PushRelayClient (actor)
                    │   • TranscriptWriter (assigns canon seq)  │         Database (GRDB pool)
                    │   • ApprovalCoordinator                   │
                    │   • derived Session status                │
                    │   • fan-out to subscribers ──────────────┼──▶ UI (MainActor view models)
-                   └───────────────────────────────────────────┘  └▶ SyncServer ─▶ iPhone clients
+                   └───────────────────────────────────────────┘  └▶ SyncHost ─▶ iPhone clients
 ```
 
 The **SessionController is the only writer** of a session's state. Everyone else (UI,
-SyncServer, DB) *subscribes*. This single-writer rule is what makes ordering, persistence, and
+SyncHost, DB) *subscribes*. This single-writer rule is what makes ordering, persistence, and
 multi-client sync consistent without locks scattered everywhere.
 
 ---
@@ -45,9 +45,9 @@ AgentBackend.start() ──AsyncThrowingStream<AgentEvent>──▶ SessionContr
                                           2. update derived Session.status (state machine)
                                           3. persist metadata delta to GRDB (status, lastSeq, diffstat)
                                           4. yield to in-process subscribers (UI)
-                                          5. SyncServer.broadcast(event, perSubscriberVerbosity)
+                                          5. SyncHost.broadcast(event, perSubscriberVerbosity)
                                           6. if status ∈ {awaitingApproval, awaitingInput}
-                                                 → NotificationService.notify
+                                                 → PushRelayClient → APNs (SYNC §6)
 ```
 
 ### 2.1 Canonical `seq` (reconciles BACKEND_PROTOCOL §3)
@@ -63,7 +63,7 @@ writer.)
 ### 2.2 Backpressure
 
 `ingest` is an actor-serialized async call; the backend stream is consumed in a single task.
-If a slow consumer (a phone on cellular) can't keep up, that's absorbed in `SyncServer`'s
+If a slow consumer (a phone on cellular) can't keep up, that's absorbed in `SyncHost`'s
 per-subscriber buffering + verbosity coalescing (SYNC_PROTOCOL §5.5) — never by blocking the
 writer. The transcript and UI always get the full firehose.
 
@@ -78,13 +78,13 @@ writer. The transcript and UI always get the full firehose.
 | `TranscriptWriter` | `actor` (one per session) | Append-only JSONL, assigns canonical `seq`, fsync policy. |
 | `TranscriptReader` | value/service | Reads JSONL for resume + history paging (by `seq` offset). |
 | `ApprovalCoordinator` | `actor` (one per session) | Holds outstanding `ApprovalRequest`s; bridges the backend's blocked approval waiter (Claude MCP call / Codex JSON-RPC request) to UI+sync; enforces first-responder-wins. |
-| `WorktreeManager` | `actor` | Git/worktree ops; per-repo structural lock (WORKTREE_MANAGER §1). |
+| `GitWorktreeManager` | `actor` (conforms to `WorktreeManaging`) | Git/worktree ops; per-repo structural lock (WORKTREE_MANAGER §1). |
 | `MergeQueue` | `actor` | Autoship: serializes finished sessions' merges per target branch; FIFO + per-session dedupe; reports status (§3.1). |
 | `ProcessHost` | `actor` | Spawns/monitors child processes, line-buffered stdio, signal delivery, lifecycle. |
 | `ContainerManager` | `actor` | Sandbox lifecycle *policy*: per-container busy ref-counts, idle timers, teardown, shared-control-container naming. Drives `ContainerEngine`. |
 | `ContainerEngine` | `actor` | In-process container runtime on Apple's `containerization` framework (the mechanism `ContainerManager` drives): one shared VM manager (bundled kernel + vminitd), image store, `vmnet` network, and a registry of live `LinuxContainer`s. Daemonless → VMs are bounded by the app process; `reconcile` is on-disk GC. An agent run is an `exec` whose vsock stdio is adapted to `ProcessHandle` (`ContainerizedProcessHandle`), so backends drive it exactly like a host spawn. |
-| `SyncServer` | `actor` | `SecureChannel`s to clients, subscription registry, per-subscriber broadcast/throttle. |
-| `NotificationService` | `@MainActor` facade | Local notifications now; APNs later (SYNC_PROTOCOL §6). |
+| `SyncHost` | `actor` (`Sync/SyncHost.swift`) | `SecureChannel`s to clients, subscription registry, per-subscriber broadcast/throttle. |
+| `PushRelayClient` | `actor` (`Sync/PushRelayClient.swift`) | Out-of-band notification of a backgrounded phone: posts APNs alert / Live Activity payloads through the edge worker (SYNC_PROTOCOL §6). There is no host-local notification service — the Mac's own attention-getting is the app UI. |
 | `Database` | GRDB `DatabasePool` | WAL-mode SQLite; metadata only (transcripts live in JSONL). |
 
 UI never touches an `AgentBackend` or `git` directly — it sends intents to the
@@ -128,76 +128,33 @@ the project's default branch the moment its work is done — no human babysittin
 ## 4. Persistence schema (GRDB / SQLite, WAL)
 
 Metadata + indices in SQLite; **event bodies stay in transcript JSONL** (BACKEND_PROTOCOL §6).
-SQLite stores what must be *queried* (lists, status, resume pointers, pairing).
+SQLite stores what must be *queried* (lists, status, resume pointers, queues, caches).
 
-```sql
--- Registered repos
-CREATE TABLE project (
-  id            TEXT PRIMARY KEY,         -- uuid
-  name          TEXT NOT NULL,
-  root_path     TEXT NOT NULL,
-  default_branch TEXT NOT NULL,
-  default_backend TEXT,                   -- 'claudeCode' | 'codex'
-  worktree_base TEXT,                     -- override; null → default sibling dir
-  setup_script  TEXT,
-  setup_policy  TEXT NOT NULL DEFAULT 'block',  -- 'block' | 'warn'
-  approval_defaults JSON,
-  created_at    DATETIME NOT NULL
-);
+The schema is **defined by code, not by this doc**: `Sources/NucleicCore/Persistence/GRDBMetadataStore.swift`
+holds a `DatabaseMigrator` whose migrations run `v1` → `v40-orchestra-batches`. Read that file
+for exact columns; each `CREATE TABLE` carries a comment explaining why the table exists. The
+ten tables it creates:
 
--- One agent run
-CREATE TABLE session (
-  id            TEXT PRIMARY KEY,         -- OUR SessionID
-  project_id    TEXT NOT NULL REFERENCES project(id),
-  backend       TEXT NOT NULL,
-  backend_session_id TEXT,                -- native id for --resume
-  title         TEXT NOT NULL,
-  status        TEXT NOT NULL,            -- state machine value
-  worktree_path TEXT,
-  branch        TEXT,
-  base_sha      TEXT,
-  model         TEXT,
-  last_seq      INTEGER NOT NULL DEFAULT 0,
-  transcript_path TEXT NOT NULL,
-  native_transcript_path TEXT,
-  diff_files    INTEGER, diff_added INTEGER, diff_removed INTEGER,
-  ahead         INTEGER, behind INTEGER,
-  created_at    DATETIME NOT NULL,
-  updated_at    DATETIME NOT NULL
-);
-CREATE INDEX idx_session_project ON session(project_id, updated_at);
+| Table | Migration | What it holds |
+| --- | --- | --- |
+| `project` | v1 | Registered repos: root path, default branch/backend, worktree base, setup script + policy. `default_backend` (and `session.backend`) store a raw `BackendID`, which is now nine cases — `claudeCode`, `codex`, `codexExec`, `grok`, `opencode`, `hermes`, `cursorAgent`, `openclaw`, `acp` (`NucleicProtocol/CoreIdentifiers.swift`). |
+| `session` | v1 | One agent run: backend + native resume id, status, worktree/branch/base SHA, model, `last_seq`, transcript paths, diffstat. Most later migrations are `ALTER TABLE session` columns (effort, flags, summary, autoship, nvrsion, keywords, revert epoch, PR link, orchestra sequence/batch…). |
+| `approval` | v1 | The live approval queue (resolved history lives in the transcript). |
+| `todo` | v5 | Cross-project to-dos, with triage state. |
+| `session_activity` | v21 | Derived per-session rollup (message count + per-day histogram) so the dashboard renders from a query. Pure cache. |
+| `session_transfer` | v23 | The in-flight mesh-transfer lock — one row per active transfer, reconciled on relaunch. |
+| `cast_event` | v27 | Mesh casts published here and mirrored from peers; the primary key *is* the mesh-wide cast identity. |
+| `mesh_dispatch` | v28 | Durable queue of chats parked for a mesh runner that wasn't free yet. |
+| `tool_summary` | v34 | Cached on-device-model tool-call summary lines, keyed by `tool_call_id`. Pure cache. |
+| `nash_event` | v35 | Nash build/run telemetry events (retention-swept, `AUTOINCREMENT` id). |
 
--- Outstanding approvals (resolved ones live in the transcript; this is the live queue)
-CREATE TABLE approval (
-  id            TEXT PRIMARY KEY,
-  session_id    TEXT NOT NULL REFERENCES session(id),
-  tool_call_id  TEXT,
-  tool_name     TEXT NOT NULL,
-  risk          TEXT NOT NULL,
-  input         JSON NOT NULL,
-  created_at    DATETIME NOT NULL,
-  resolved_at   DATETIME,                 -- null while pending
-  decision      JSON, decided_by TEXT
-);
-CREATE INDEX idx_approval_pending ON approval(session_id) WHERE resolved_at IS NULL;
+Two things this doc once listed as tables are **not** in SQLite:
 
--- "Always allow" rules, per session (BACKEND_PROTOCOL §4)
-CREATE TABLE always_rule (
-  id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES session(id),
-  scope TEXT NOT NULL, tool_name TEXT, pattern TEXT, created_at DATETIME NOT NULL
-);
-
--- Paired devices for sync (SYNC_PROTOCOL §4)
-CREATE TABLE device (
-  id            TEXT PRIMARY KEY,         -- device identity fingerprint
-  label         TEXT NOT NULL,
-  public_key    BLOB NOT NULL,            -- pinned identity key
-  scope         TEXT NOT NULL DEFAULT 'approve',  -- 'view'|'approve'|'control'
-  push_token    TEXT,
-  paired_at     DATETIME NOT NULL,
-  last_seen_at  DATETIME
-);
-```
+- **"Always allow" rules** are per-session and in-memory only — `alwaysRules` on
+  `ApprovalCoordinator` (`ApprovalCoordinator.swift:38`). They die with the session by design.
+- **Paired devices** live in a JSON file, not a `device` table — `Sync/FilePairedDeviceStore.swift`.
+  (Its header explains why the store had to become durable: an in-memory store forgot every pin
+  across a host relaunch and rejected the phone's next reconnect.)
 
 Private keys live in **Keychain / Secure Enclave**, never in SQLite. Transcript files live
 under `Application Support/Nucleic/sessions/<id>/transcript.jsonl`.
@@ -206,12 +163,14 @@ under `Application Support/Nucleic/sessions/<id>/transcript.jsonl`.
 
 ## 5. Approval bridging (the tricky bit)
 
-The two backends block a waiter when a tool is gated; the `ApprovalCoordinator` is what they
-await:
+Every backend blocks a waiter when a tool is gated; the `ApprovalCoordinator` is the one seam
+they all await, whatever their native trigger (BACKEND_PROTOCOL §7):
 
 ```
 Claude:  MCP `approve` tool invoked ─┐
 Codex:   JSON-RPC requestApproval ───┤
+Grok:    HTTP PreToolUse hook ───────┤
+ACP:     session/request_permission ─┤
                                      ▼
               ApprovalCoordinator.await(request) -> Decision   (suspends)
                        │ emits AgentEvent.approvalRequested (into the pipeline §2)
@@ -224,7 +183,7 @@ Codex:   JSON-RPC requestApproval ───┤
                        └ emits approvalResolved into the pipeline (echo, dismiss everywhere)
 ```
 
-`always_rule` is consulted *before* surfacing: a matching rule auto-resolves without ever
+The coordinator's in-memory always-rules are consulted *before* surfacing: a matching rule auto-resolves without ever
 emitting `approvalRequested` to humans (matching the normalized "always allow" semantics even
 where the CLI re-asks every time).
 
@@ -258,14 +217,20 @@ where the CLI re-asks every time).
 
 ## 8. Open questions
 
-1. **UI observation transport** — `@Observable` snapshot diffing vs. an explicit
-   `AsyncStream<SessionStateDelta>` per open session. Leaning `@Observable` for the summary
-   list + a scoped event stream for the open transcript (avoids re-diffing huge transcripts).
-2. **fsync policy** — per-line fsync (durable, slower) vs. batched + fsync on status
-   transitions. Leaning batched, fsync at turn boundaries and on approval persistence.
-3. **Transcript compaction** — long sessions' JSONL can grow large; do we snapshot/segment
-   (e.g. one file per N events) for faster paging, and prune partial-delta events after a
-   message finalizes?
-4. **Single shared `SessionController` vs. per-session process supervision** — confirm the
-   crash of one child process can never take down sibling sessions (process isolation via
-   `ProcessHost` says yes; verify in the M2 parallel milestone).
+1. **UI observation transport** — ~~`@Observable` snapshot diffing vs. an explicit
+   `AsyncStream<SessionStateDelta>` per open session.~~ **Settled** as the leaning said:
+   `@Observable` for the summary list, a scoped stream for the open transcript. The cost the
+   question anticipated (re-diffing huge transcripts) was then attacked separately by the
+   stable-prefix projector — `IncrementalTranscriptProjection.swift`, see
+   TRANSCRIPT_INCREMENTAL_PROJECTION.md and MAIN_THREAD_PERFORMANCE_PLAN.md.
+2. **fsync policy** — ~~per-line fsync vs. batched.~~ **Settled: batched.** `TranscriptWriter.sync()`
+   is the durability point, called at turn boundaries and on approval persistence
+   (`Transcript.swift:209`). The writer also runs on its own serial queue rather than the
+   cooperative pool, precisely because a stalling `synchronize()` must not park a pool thread.
+3. **Transcript compaction** — still open. Long sessions' JSONL can grow large; do we
+   snapshot/segment (e.g. one file per N events) for faster paging, and prune partial-delta
+   events after a message finalizes? No segmentation exists today; the render index
+   (`TranscriptRenderIndex`) and the incremental projector took the pressure off paging instead.
+4. **Single shared `SessionController` vs. per-session process supervision** — **settled** by
+   shipping: one controller per session, each child process isolated behind `ProcessHost`, and
+   parallel sessions run routinely. A crashed child ends its own session only.

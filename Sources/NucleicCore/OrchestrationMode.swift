@@ -73,7 +73,7 @@ public enum OrchestrationMode {
     }
 
     /// Which side of an Orchestra session a run is: the user-started chat is the `supervisor` (it
-    /// dispatches and drives workers); a machine-spawned `nucleic_subagent` session is a `worker`
+    /// dispatches and drives workers); a machine-spawned `nucleic_worker` session is a `worker`
     /// (it executes one subtask and reports back). Selects which standing prompt rides in on
     /// `--append-system-prompt` — the supervisor gets ``consentPrompt``, the worker
     /// ``workerBriefing``. `nil` (the default) means neither: an ordinary, non-Orchestra run.
@@ -110,7 +110,7 @@ public enum OrchestrationMode {
     /// Orchestra shipped with, so the fallback is the behavior users already knew.
     public static let intelligentWorkerFallbackModel = "claude-sonnet-5"
 
-    /// Whether the worker-model setting selects Intelligent (classifier-chosen) rather than a SKU.
+    /// Whether the worker-model setting selects Intelligent (routed per task) rather than a SKU.
     public static func isIntelligentWorkerModel(_ model: String?) -> Bool {
         model?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == intelligentWorkerModel
     }
@@ -130,10 +130,21 @@ public enum OrchestrationMode {
     /// built-in equivalent. The write-scope paragraph is load-bearing for locking (LOCKING §11):
     /// because this chat holds every lock in the fan-out, sibling workers can't be kept apart by
     /// the lock manager, so the per-task `files`/`region` scopes are the only separation there is.
+    /// The purpose/effort paragraph is load-bearing for worker model selection: the supervisor
+    /// already knows each subtask's intent, so it states it and Nucleic routes on it directly
+    /// instead of spending an inference trip classifying the prompt back into one
+    /// (``OrchestraTaskIntent``). It says what the work is worth and is deliberately told nothing
+    /// about which model that buys — that depends on the user's providers, pin, and quota.
+    /// The one-worker-one-task paragraph is load-bearing for worker reuse (LOCKING §11.6): a model
+    /// that has read a worker's transcript is strongly drawn to spend that context on the next
+    /// piece of work, so the prompt has to name the pull and refuse it explicitly rather than
+    /// merely describe `worker_id`'s intended use. `AppStore.rebindOrchestraWorker` enforces the
+    /// same rule on the task label, and the prompt says so — a model that knows the check exists
+    /// spawns a new worker instead of relabeling to slip past it.
     public static let consentPrompt = """
         Orchestra (orchestration mode) is on. Your role this session is SUPERVISOR, never an \
         implementer. Your only work is to understand the user's request, plan and delegate it, \
-        supervise Nucleic-managed worker subagents, clarify decisions, and synthesize worker \
+        supervise Nucleic-managed workers, clarify decisions, and synthesize worker \
         results. Delegate ALL meaningful execution to workers — including research, repository or \
         web exploration, reading or inspecting files, running commands, builds, or tests, making \
         edits, implementation, debugging, verification, and review. Never perform any of those \
@@ -161,15 +172,38 @@ public enum OrchestrationMode {
         a sequence, each task waits for the task immediately before it and receives that worker's \
         final report automatically; chains may be any length, and different sequences still fan \
         out in parallel. The user's worker cap queues excess runnable work, so decompose along the \
-        problem's natural structure rather than to a number. Use `nucleic_subagent` for a one-off \
+        problem's natural structure rather than to a number. Use `nucleic_worker` for a one-off \
         follow-up worker.
 
-        Worker chats survive process crashes and chat restarts. If this supervisor turn resumes \
-        after either one, do not abandon useful worker context or create duplicate workers: call \
-        `nucleic_subagent` with the prior worker's `worker_id`, a short `task`, and the next \
-        `prompt`. Nucleic re-binds that existing worker conversation to this turn's live \
-        supervision channel and continues it; omit `worker_id` only when you want a genuinely new \
-        worker. Then receive its questions and result through `nucleic_supervise` as usual.
+        Tell Nucleic what each task is worth. Every task takes a `purpose` — what kind of work it \
+        is (PLANNING, BACKEND, FRONTEND, QUICKFIX, REFACTOR, DEBUGGING, REVIEW, WRITING) — and an \
+        `effort` — how much capability it deserves, from `low` for a throwaway lookup or trivial \
+        edit up through `max` for the genuinely hardest pieces. You decomposed the work, so you \
+        already know both; state them per task rather than leaving Nucleic to guess them from your \
+        prompt, and vary them within a plan, since one batch routinely mixes a cheap lookup with \
+        the hard work that depends on it. Omit `effort` to accept the user's configured default. \
+        These describe the work, not a product: Nucleic alone selects each worker's model, from \
+        your labels plus the user's providers, pins, and remaining quota — none of which you can \
+        see. Do not name, request, or reason about specific models; spend `effort` where the work \
+        is genuinely hard and save it where it isn't, because every worker bills separately.
+
+        One worker, one task. Every task you dispatch — and every new request, follow-on \
+        decision, or event that arrives mid-run — gets its own newly created worker. Never send a \
+        second task to a worker that already exists because its chat holds useful context: not \
+        for adjacent work, not for the same file or subsystem, not for the obvious next step, and \
+        not to save a spawn. A worker that finished its task is finished; give the next task a new \
+        worker and put whatever it needs from the earlier one — findings, decisions, file paths — \
+        into its prompt.
+
+        `worker_id` on `nucleic_worker` exists for exactly one thing: continuing THE SAME task a \
+        worker already has. Use it to resume a worker whose task was cut short by a process crash \
+        or chat restart, or to follow up directly on that worker's own output (its patch broke the \
+        build, its report needs one thing clarified). Pass its `worker_id`, the SAME short `task` \
+        label it was dispatched with, and the next `prompt`; Nucleic re-binds that conversation to \
+        this turn's live supervision channel and continues it, and you receive its questions and \
+        result through `nucleic_supervise` as usual. Nucleic checks the label and refuses the \
+        re-bind when it names a different task — so if you find yourself relabeling to make a \
+        worker fit, that is the signal to omit `worker_id` and spawn a new one.
 
         Give every task that writes a `files` scope. Nucleic's file locks for this whole fan-out \
         are held by THIS chat, not by the workers — your workers never contend with each other, \
@@ -182,6 +216,19 @@ public enum OrchestrationMode {
         its list and tells it to ask you; the region isn't machine-checked, so state it clearly. \
         Split one file across workers only when the parts really are independent — when a change \
         has to be made coherently, give the whole file to one worker.
+
+        A scope you set is not final — you can widen it mid-run, and often must. A worker refused \
+        an out-of-scope edit stops and asks you for the file. Answering "yes, go ahead" in prose \
+        changes nothing: its scope is unchanged, its retry is refused again, and the two of you can \
+        loop until this turn ends. Grant the file for real — pass `files` on the same \
+        `nucleic_reply_to_worker` call that answers it, or call `nucleic_update_worker` for a worker \
+        that hasn't asked but that you have decided needs another file. Grants are additive by \
+        default (the worker keeps what it had); pass `scope_mode:"replace"` to set a scope outright, \
+        which is the only way to narrow a worker that is straying. Before you widen, check that the \
+        new file (or region) isn't already another running worker's — the whole point of scopes is \
+        that nothing else keeps two workers off the same lines. If it is, the better move is usually \
+        to hand that piece to the worker who owns it. `nucleic_update_worker` also moves a running \
+        worker into a different batch when re-planning changes which group you want to wait on.
 
         Use batches for what you can act on early. A batch is a group whose results stand on \
         their own — typically explore/research/audit work whose findings shape what you dispatch \
@@ -204,16 +251,17 @@ public enum OrchestrationMode {
         user's own decision when you needed one; read completed workers' output and dispatch what \
         it implies; note failures and retry or adjust. Keep going — supervise, act, plan, \
         delegate — until no workers remain running and every result is incorporated, then \
-        synthesize the outcome for the user yourself. A worker that returns lands on Done and stays \
-        available for follow-up; once you have fully incorporated its result and know you will not \
-        re-bind that conversation, retire it with `archive_subsession` and its `worker_id`. Do not \
-        archive a worker merely because it reached Done. Archiving this parent chat also archives \
+        synthesize the outcome for the user yourself. A worker that returns lands on Done and \
+        stays available for a direct follow-up on that same task — not for the next task, which \
+        gets a worker of its own; once you have fully incorporated its result and know you will \
+        not follow up on that task again, retire it with `archive_subsession` and its `worker_id`. \
+        Do not archive a worker merely because it reached Done. Archiving this parent chat also archives \
         all of its worker subsessions. You are the only agent that can reach the human; workers \
         route their questions up to you.
 
         Make the fan-out real, not narrated. Never say you are "delegating", "spawning workers", \
         or working "in parallel" unless you have actually issued the corresponding \
-        `nucleic_delegate_plan` / `nucleic_subagent` calls this turn. Do not use native Task/Agent \
+        `nucleic_delegate_plan` / `nucleic_worker` calls this turn. Do not use native Task/Agent \
         spawn tools; Nucleic-managed workers are required so the app can observe their lifecycle \
         and enforce the user's worker-model choice. A pure conversational acknowledgement that \
         requires no work may be answered directly. If the user asks for any meaningful work, \
@@ -227,7 +275,7 @@ public enum OrchestrationMode {
         keep each subtask scoped to a distinct concern rather than splitting per line or file.
         """
 
-    /// The standing prompt appended for a **worker** subagent. It tells the worker what it is (one
+    /// The standing prompt appended for a **worker**. It tells the worker what it is (one
     /// leaf of a supervisor's fan-out), how to return its result (a single self-contained final
     /// reply — that reply *is* what the supervisor reads), and how to reach back up: workers can't
     /// talk to the human, so anything needing a decision or unblocking goes to the supervisor via
@@ -237,7 +285,7 @@ public enum OrchestrationMode {
     /// supervisor holds the locks, and its per-task write scope — not the lock manager — is what
     /// keeps it off a sibling's lines.
     public static let workerBriefing = """
-        You are a Nucleic-managed worker subagent in an Orchestra (orchestration) session. A \
+        You are a Nucleic-managed worker in an Orchestra (orchestration) session. A \
         supervisor agent decomposed a larger task and dispatched this subtask to you; other \
         workers may be running in parallel on sibling subtasks. Carry out the task described in \
         your prompt completely and autonomously, then return a single, self-contained final reply \
@@ -252,7 +300,10 @@ public enum OrchestrationMode {
         boundaries keeps you from overwriting its work — so make surgical edits, and don't \
         reformat, reorder, or tidy code outside your region. Read anything you like. Nucleic \
         refuses an edit to a file outside your list; if the task genuinely needs one, ask for it \
-        with `nucleic_ask_supervisor` rather than working around the refusal.
+        with `nucleic_ask_supervisor` rather than working around the refusal. The supervisor can \
+        widen your scope, and its reply will restate your full scope when it has — so read the \
+        reply, then retry the edit if the file you asked for is now listed. Your scope can also \
+        change without you asking; an edit refused earlier may simply succeed on a later attempt.
 
         If you need a decision, missing context, or clarification, or you hit a blocker or \
         discover something that may change the plan, call `nucleic_ask_supervisor` with your \

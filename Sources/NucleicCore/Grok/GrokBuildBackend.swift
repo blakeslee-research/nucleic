@@ -103,12 +103,13 @@ public actor GrokBuildBackend: AgentBackend {
             allowLinuxVMComputer: resume.allowLinuxVMComputer,
             allowAgentContainers: resume.allowAgentContainers,
             orchestraActive: resume.orchestraActive,
-            orchestraSubagentSpawner: resume.orchestraSubagentSpawner,
-            blockingSubagentSpawner: resume.blockingSubagentSpawner,
+            orchestraWorkerSpawner: resume.orchestraWorkerSpawner,
+            blockingWorkerSpawner: resume.blockingWorkerSpawner,
             orchestraPlanHandler: resume.orchestraPlanHandler,
             orchestraSuperviseHandler: resume.orchestraSuperviseHandler,
             orchestraReplyToWorkerHandler: resume.orchestraReplyToWorkerHandler,
             orchestraArchiveSubsessionHandler: resume.orchestraArchiveSubsessionHandler,
+            orchestraUpdateWorkerHandler: resume.orchestraUpdateWorkerHandler,
             orchestraAskSupervisorHandler: resume.orchestraAskSupervisorHandler,
             meshMessaging: resume.meshMessaging, monitorEventSink: resume.monitorEventSink,
             appendSystemPrompt: resume.appendSystemPrompt)
@@ -359,6 +360,25 @@ public actor GrokBuildBackend: AgentBackend {
         let toolName = normalized.name
         let input = normalized.input
 
+        // Misrouted-prompt guard (docs/PROJECT_MISROUTE.md), ahead of the locks: a call that reaches
+        // into another Nucleic project means the prompt was typed in the wrong project, so refuse it
+        // and let the store raise the card and halt the run. Reads count, which is what puts the
+        // halt before any edit.
+        if let conflictCoordinator, let sessionID {
+            let match: ProjectMisrouteMatch?
+            if toolName == "Bash", let command = input["command"]?.stringValue {
+                match = await conflictCoordinator.checkProjectScope(
+                    sessionID: sessionID, command: command, workdir: call.cwd ?? agentWorkdir)
+            } else {
+                match = await conflictCoordinator.checkProjectScope(
+                    sessionID: sessionID,
+                    paths: RiskClassifier.referencedPaths(toolName: toolName, input: input))
+            }
+            if let match {
+                return .deny(reason: ProjectMisroutePrompt.denial(match: match))
+            }
+        }
+
         if toolName == "Bash", let command = input["command"]?.stringValue {
             let clearance: ShellWriteClearance
             if let conflictCoordinator {
@@ -380,13 +400,22 @@ public actor GrokBuildBackend: AgentBackend {
                 files: paths, toolUseID: call.toolUseID)
             switch result.resolution {
             // A refusal with its own notice (an Orchestra worker outside its file scope,
-            // LOCKING §11.3) states the real reason; prefer it over the contention wording.
+            // LOCKING §11.3; an update-on-grant merge conflict, §4.5) states the real reason;
+            // prefer it over the contention wording.
             case .deferred:
                 if let notice = result.denialNotice { return .deny(reason: notice) }
-                return .deny(reason: "This edit conflicts with another active Nucleic agent.")
+                return .deny(reason:
+                    "This edit was not applied: it overlaps work another active Nucleic agent has "
+                        + "in progress, and the user filed it on Nucleic's to-do list to be handled "
+                        + "later. Leave these files as they are and carry on with the rest of your "
+                        + "task, then tell the user this edit was deferred.")
             case .cancelled:
                 if let notice = result.denialNotice { return .deny(reason: notice) }
-                return .deny(reason: "The conflicting edit was cancelled by the user.")
+                return .deny(reason:
+                    "This edit was not applied: it overlaps work another active Nucleic agent has "
+                        + "in progress, and the user declined it. Leave these files as they are and "
+                        + "carry on with the rest of your task, then tell the user this edit was "
+                        + "declined.")
             case .proceed, .noConflict:
                 if let notice = result.refreshNotice { return .deny(reason: notice) }
             }

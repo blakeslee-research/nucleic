@@ -107,18 +107,26 @@ struct ToolGroup: Equatable {
 
     struct FilePatch: Equatable { let path: String; let change: FileChange.ChangeKind }
 
-    /// Nucleic's own Orchestra worker spawn — the qualified `nucleic_subagent` MCP wire name.
+    /// Nucleic's own Orchestra worker spawn — the qualified `nucleic_worker` MCP wire name.
     /// Unlike a `Task` subagent, a worker runs as its own observed session, so it carries no
     /// nested `children` here; its card shows the final output it returned instead.
-    static let orchestraSubagentToolName = "mcp__nucleic__nucleic_subagent"
+    static let orchestraWorkerToolName = "mcp__nucleic__nucleic_worker"
+    /// The pre-rename wire name for the same spawn, still matched so worker cards in transcripts
+    /// recorded before the rename keep their gold card instead of falling back to a generic row.
+    static let legacyOrchestraWorkerToolName = "mcp__nucleic__nucleic_subagent"
     /// The supervisor's blocking worker-event drain. Holder-level Orchestra lock notes that have
     /// no edit card in the parent transcript fold onto this card.
     static let orchestraSuperviseToolName = "mcp__nucleic__nucleic_supervise"
 
-    /// Subagent orchestration — a `Task`/`Agent` spawn or a `nucleic_subagent` worker — gets the
-    /// gold card treatment, like the Mac.
+    /// Whether this call is a Nucleic-managed worker spawn, under either wire name.
+    var isManagedWorker: Bool {
+        name == Self.orchestraWorkerToolName || name == Self.legacyOrchestraWorkerToolName
+    }
+
+    /// Delegation — a `Task`/`Agent` subagent spawn or a `nucleic_worker` worker — gets the gold
+    /// card treatment, like the Mac.
     var isOrchestration: Bool {
-        name == "Task" || name == "Agent" || name == Self.orchestraSubagentToolName
+        name == "Task" || name == "Agent" || isManagedWorker
     }
     var isAskUserQuestion: Bool { AskUserQuestion.matches(toolName: name) }
     var isExitPlanMode: Bool { PlanReview.isPlanTool(name) }
@@ -698,9 +706,28 @@ extension JSONValue {
         }
     }
 
+    /// Human-readable tool-result text: a plain string, the joined text of an MCP content array,
+    /// or the canonical JSON as a last resort. Mirrors the Mac's `TranscriptRow.resultText`, so an
+    /// answered-question card and a git-commit card read the result the same way on both platforms.
+    /// Lives here rather than with the row views so the pure presentation helpers (which unwrap the
+    /// `{exit_code, stdout, stderr}` envelope out of an MCP content array) can reach it.
+    var resultText: String {
+        if let string = stringValue { return string }
+        if let array = arrayValue {
+            let texts = array.compactMap { $0["text"]?.stringValue }
+            if !texts.isEmpty { return texts.joined(separator: "\n") }
+        }
+        let canonical = canonicalString()
+        return canonical == "null" ? "" : canonical
+    }
+
     /// A one-line gist of a tool input/result for the collapsed row. Lives here (not with the
     /// row views) because the projection folds it into `.raw` bodies, and this file also builds
     /// standalone as the host-testable `NucleicRemoteProjection` SwiftPM target.
+    ///
+    /// Deliberately unchanged for objects it doesn't recognise (a sorted list of key names): the
+    /// projection bakes it into `.raw` bodies that the cross-platform ABI carries verbatim. Row
+    /// views want `ToolDetail.gist` instead, which says what the call actually does.
     var compactSummary: String {
         switch self {
         case .string(let s): return s

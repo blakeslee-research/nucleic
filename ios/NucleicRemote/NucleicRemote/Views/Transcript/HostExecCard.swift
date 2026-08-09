@@ -28,11 +28,14 @@ struct HostExecToolCard: View {
     private var command: String { group.hostCommand ?? group.input.compactSummary }
     /// The breakdown is parsed from the command string alone — never from anything the agent said.
     private var parsed: HostCommandSummary.Summary? { HostCommandSummary.summary(for: command) }
-    private var output: String? {
-        let text = group.result?.compactSummary ?? ""
-        return text.isEmpty ? nil : text
+    /// `host_exec` returns `{exit_code, stdout, stderr}`, so the card shows the exit status and
+    /// each stream rather than a one-line gist of the envelope — which, for an object it doesn't
+    /// recognise, rendered the *key names*: a failed build read "exit_code, stderr, stdout".
+    private var hasOutput: Bool {
+        guard let result = group.result else { return false }
+        if SandboxExecResult(result) != nil { return true }
+        return !result.resultText.isEmpty
     }
-    private var hasOutput: Bool { output != nil }
 
     /// Whether the parse carries structure worth revealing (a working dir, more than one step, or
     /// any flags/args/env) — so a richer command is expandable even before it has output.
@@ -62,9 +65,8 @@ struct HostExecToolCard: View {
                     Divider().overlay(Color.primary.opacity(0.06))
                     HostCommandBreakdown(summary: parsed, showPurpose: false)
                 }
-                if let output {
-                    ToolHostBlock(label: group.isError ? "Error" : "Output",
-                                  text: output, danger: group.isError)
+                if let result = group.result {
+                    ToolResultSection(result: result, isError: group.isError)
                 }
             }
         }
@@ -298,22 +300,5 @@ struct HostCommandBreakdown: View {
     }
 }
 
-/// A labeled block of monospaced text for a host call's output — mirrors the transcript's other
-/// tool blocks, bounded in height and selectable.
-private struct ToolHostBlock: View {
-    let label: String
-    let text: String
-    var danger: Bool = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(label.uppercased()).font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
-            Text(text)
-                .font(.caption.monospaced())
-                .foregroundStyle(danger ? Palette.danger : .secondary)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .frame(maxHeight: 220)
-        }
-    }
-}
+// (A host call's output renders through the shared `ToolResultSection` / `ToolOutputBlock` in
+// ToolGroupRow.swift, so it reads the same as every other tool's.)

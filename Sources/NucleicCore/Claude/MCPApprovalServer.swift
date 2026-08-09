@@ -381,28 +381,34 @@ public actor MCPApprovalServer {
         }
     }
 
-    /// A Nucleic-managed Orchestra subagent request. Unlike Claude's native `Task` tool, this
+    /// A Nucleic-managed Orchestra worker request. Unlike Claude's native `Task` tool, this
     /// creates an ordinary Nucleic session so the app owns the worker lifecycle, transcript,
     /// sandbox/control routing, and model selection.
-    public struct OrchestraSubagentCall: Sendable {
+    public struct OrchestraWorkerCall: Sendable {
         public let task: String
         public let prompt: String
         /// Optional batch this worker joins, so the supervisor can wait on the group with
         /// `nucleic_supervise`'s `batch` argument.
         public let batch: String?
         /// The files (and the region of each) the supervisor is allowing this worker to modify.
-        /// Empty = unscoped. Supervisor-only: the blocking subagent shape never advertises it.
+        /// Empty = unscoped. Supervisor-only: the blocking worker shape never advertises it.
         public let files: [OrchestraFileScope]
+        /// What the supervisor says this subtask is for and how much it deserves — the model
+        /// routing key (``OrchestraTaskIntent``). Supervisor-only, and `.unspecified` when the
+        /// supervisor named neither.
+        public let intent: OrchestraTaskIntent
         /// Existing worker chat to continue after a crash/restart. Nil creates a fresh worker.
         public let rebindWorkerID: String?
         public init(
             task: String, prompt: String, batch: String? = nil, files: [OrchestraFileScope] = [],
+            intent: OrchestraTaskIntent = .unspecified,
             rebindWorkerID: String? = nil
         ) {
             self.task = task
             self.prompt = prompt
             self.batch = batch
             self.files = files
+            self.intent = intent
             self.rebindWorkerID = rebindWorkerID
         }
     }
@@ -452,9 +458,39 @@ public actor MCPApprovalServer {
     public struct OrchestraReplyToWorkerCall: Sendable {
         public let workerID: String
         public let reply: String
-        public init(workerID: String, reply: String) {
+        /// Optional write-scope grant delivered with the answer (LOCKING §11.5) — how a supervisor
+        /// unblocks a worker that asked for a file it isn't scoped to. Empty for a plain answer.
+        public let files: [OrchestraFileScope]
+        public let scopeMode: OrchestraScopeMode
+        public init(
+            workerID: String, reply: String, files: [OrchestraFileScope] = [],
+            scopeMode: OrchestraScopeMode = .add
+        ) {
             self.workerID = workerID
             self.reply = reply
+            self.files = files
+            self.scopeMode = scopeMode
+        }
+    }
+
+    /// A supervisor's `nucleic_update_worker` call: re-scope and/or regroup a worker that is running
+    /// right now, without waiting for it to ask (LOCKING §11.5).
+    public struct OrchestraUpdateWorkerCall: Sendable {
+        public let workerID: String
+        public let files: [OrchestraFileScope]
+        public let scopeMode: OrchestraScopeMode
+        public let batch: String?
+        public let batchPurpose: String?
+        public init(
+            workerID: String, files: [OrchestraFileScope] = [],
+            scopeMode: OrchestraScopeMode = .add, batch: String? = nil,
+            batchPurpose: String? = nil
+        ) {
+            self.workerID = workerID
+            self.files = files
+            self.scopeMode = scopeMode
+            self.batch = batch
+            self.batchPurpose = batchPurpose
         }
     }
 
@@ -762,7 +798,7 @@ public actor MCPApprovalServer {
     public typealias MacVMClearNotificationsHandler = @Sendable (MacVMClearNotificationsCall) async -> MacVMExecReply
     public typealias MacVMOperatorHandler = @Sendable (MacVMOperatorCall) async -> MacVMOperatorReply
     public typealias ContainerToolHandler = @Sendable (ContainerToolCall) async -> ContainerToolReply
-    public typealias OrchestraSubagentHandler = @Sendable (OrchestraSubagentCall) async -> OrchestraSubagentResult
+    public typealias OrchestraWorkerHandler = @Sendable (OrchestraWorkerCall) async -> OrchestraWorkerResult
     /// Supervisor-side: `nucleic_delegate_plan` — spawns a worker for every task in the plan.
     public typealias OrchestraPlanServerHandler = @Sendable (OrchestraPlanCall) async -> OrchestraPlanResult
     /// `nucleic_ask_user` — surfaces the questions to the human and blocks for their answer.
@@ -777,6 +813,9 @@ public actor MCPApprovalServer {
     /// Supervisor-side: `archive_subsession` — retires one settled worker chat by id.
     public typealias OrchestraArchiveSubsessionServerHandler =
         @Sendable (String) async -> OrchestraArchiveSubsessionResult
+    /// Supervisor-side: `nucleic_update_worker` — re-scopes or regroups a live worker.
+    public typealias OrchestraUpdateWorkerServerHandler =
+        @Sendable (OrchestraUpdateWorkerCall) async -> OrchestraWorkerUpdateResult
     /// Worker-side: `nucleic_ask_supervisor` — routes a question to the supervisor and blocks for the reply.
     public typealias OrchestraAskSupervisorServerHandler = @Sendable (OrchestraAskSupervisorCall) async -> OrchestraAskSupervisorResult
     /// Mesh messaging: `nucleic_send_message` — publish an app-level message onto the mesh
@@ -919,15 +958,27 @@ public actor MCPApprovalServer {
     public static let linuxVMControlToolName = "linux_vm_control"
     /// Fully-qualified name — the Linux-VM sibling of ``qualifiedMacVMControlToolName``.
     public static let qualifiedLinuxVMControlToolName = "mcp__nucleic__linux_vm_control"
-    public static let orchestraSubagentToolName = "nucleic_subagent"
+    public static let orchestraWorkerToolName = "nucleic_worker"
     /// Fully-qualified name — pre-allowed in Orchestra so spawning goes through Nucleic's handler.
-    public static let qualifiedOrchestraSubagentToolName = "mcp__nucleic__nucleic_subagent"
+    public static let qualifiedOrchestraWorkerToolName = "mcp__nucleic__nucleic_worker"
+    /// The pre-rename wire name for the same tool. Never advertised, but still accepted on dispatch
+    /// and still matched by the transcript renderers, so worker cards in transcripts recorded before
+    /// the rename keep their dedicated card and saved permission rules keep matching.
+    public static let legacyOrchestraWorkerToolName = "nucleic_subagent"
+    public static let qualifiedLegacyOrchestraWorkerToolName = "mcp__nucleic__nucleic_subagent"
+
+    /// Whether `name` is the fully-qualified worker-spawn tool under *either* wire name. Every
+    /// renderer and grouping predicate goes through this rather than comparing to one constant, so
+    /// a transcript recorded before the rename still gets the worker card instead of a generic row.
+    public static func isQualifiedOrchestraWorkerTool(_ name: String) -> Bool {
+        name == qualifiedOrchestraWorkerToolName || name == qualifiedLegacyOrchestraWorkerToolName
+    }
     /// Submit a whole batched delegation plan in one call; Nucleic spawns a worker per task.
     public static let orchestraPlanToolName = "nucleic_delegate_plan"
     public static let qualifiedOrchestraPlanToolName = "mcp__nucleic__nucleic_delegate_plan"
 
     /// JSON Schema for a delegated task's `files` write scope, shared by `nucleic_delegate_plan`'s
-    /// per-task object and the supervisor's `nucleic_subagent` (LOCKING §11.2). Orchestra file locks
+    /// per-task object and the supervisor's `nucleic_worker` (LOCKING §11.2). Orchestra file locks
     /// belong to the supervisor, so sibling workers never block each other — this list is what keeps
     /// two of them off the same lines, and `path` is enforced at the worker's edit gate.
     static let fileScopeSchema: JSONValue = .object([
@@ -965,6 +1016,69 @@ public actor MCPApprovalServer {
             "required": .array([.string("path")]),
         ]),
     ])
+    /// JSON Schema for a delegated task's `purpose` — the supervisor's own statement of what the
+    /// subtask is, and half the key Nucleic routes the worker's model on (``OrchestraTaskIntent``).
+    /// Shared by `nucleic_delegate_plan`'s per-task object and the supervisor's `nucleic_worker`
+    /// so the two can't drift.
+    ///
+    /// The supervisor is asked for intent and told, in the description, that it does not choose the
+    /// model. That is not politeness — the mapping depends on the user's connected providers, their
+    /// pinned lane, and live quota, none of which the supervisor can see, and naming SKUs would
+    /// invite it to optimize for a model instead of describing the work. Nothing here reveals which
+    /// model any pair produces (see `IntelligenceRouter`).
+    ///
+    /// `GENERAL` is not offered: a supervisor with no strong signal should omit the field, which
+    /// falls back to classifying the task text, rather than pin the deliberately mid-tier general row.
+    static let taskPurposeSchema: JSONValue = .object([
+        "type": .string("string"),
+        "enum": .array(PromptPurpose.classifiable.map { .string($0.classifierToken) }),
+        "description": .string(
+            "What kind of work this task IS — the single best fit: PLANNING (architecture, "
+                + "design, strategy), BACKEND (server, API, data, algorithms), FRONTEND (UI, "
+                + "views, styling), QUICKFIX (a typo, a one-liner, a contained tweak), REFACTOR "
+                + "(restructuring with no behavior change), DEBUGGING (diagnosing a failure), "
+                + "REVIEW (reading, explaining, auditing, exploring, researching), WRITING "
+                + "(docs and prose). You decomposed the work, so you already know this; state it "
+                + "rather than making Nucleic infer it from your prompt. Nucleic picks the "
+                + "worker's model from it — you do not choose models, and the same label can "
+                + "resolve differently depending on the user's providers and quota."),
+    ])
+    /// JSON Schema for a delegated task's `effort` — the other half of the routing key: how much
+    /// capability the supervisor thinks the subtask deserves.
+    ///
+    /// It deliberately reuses the API-effort words every model already knows rather than Nucleic's
+    /// internal level names; ``IntelligenceLevel/effortToken`` maps them back onto the routing ladder.
+    /// Like `purpose`, it says how much the work is worth and never which model that buys.
+    static let taskEffortSchema: JSONValue = .object([
+        "type": .string("string"),
+        "enum": .array(IntelligenceLevel.allCases.map { .string($0.effortToken) }),
+        "description": .string(
+            "How much capability this task deserves — low for throwaway lookups and trivial "
+                + "edits, medium for routine work, high for ordinary substantive work, xhigh "
+                + "for hard or far-reaching work, max for the genuinely hardest pieces. This is "
+                + "a budget for THIS subtask, not your own effort: spend it where the work is "
+                + "hard and save it where it isn't, since every worker bills separately. It "
+                + "combines with `purpose` to select the worker's model and its reasoning "
+                + "level; omit to use the user's configured default."),
+    ])
+    /// The intent pair as a property map, for merging into a property map built at runtime. They sit
+    /// beside `task`/`prompt` as plain per-task fields rather than nested under a key of their own.
+    static let taskIntentProperties: [String: JSONValue] = [
+        "purpose": taskPurposeSchema, "effort": taskEffortSchema,
+    ]
+
+    /// JSON Schema for how a mid-run scope grant folds into what the worker already holds
+    /// (LOCKING §11.5), shared by `nucleic_reply_to_worker` and `nucleic_update_worker`.
+    static let scopeModeSchema: JSONValue = .object([
+        "type": .string("string"),
+        "enum": .array([.string("add"), .string("replace")]),
+        "description": .string(
+            "How `files` combines with the worker's current scope. \"add\" (default) grants these "
+                + "on top of what it already holds — the right choice for unblocking a refused "
+                + "edit. \"replace\" makes `files` the worker's entire scope, which is how you "
+                + "NARROW a worker or reassign it to different work; anything not listed is then "
+                + "refused."),
+    ])
     /// Provider-neutral counterpart to Claude Code's built-in `AskUserQuestion`: ask the human a
     /// multiple-choice question and block for their answer. Available on every provider, so an
     /// orchestrator can clarify intent regardless of which model is driving.
@@ -982,6 +1096,10 @@ public actor MCPApprovalServer {
     /// Supervisor explicitly retires a settled worker subsession after consuming its result.
     public static let orchestraArchiveSubsessionToolName = "archive_subsession"
     public static let qualifiedOrchestraArchiveSubsessionToolName = "mcp__nucleic__archive_subsession"
+    /// Supervisor widens (or reassigns) a running worker's write scope, and/or moves it between
+    /// batches — the mid-run counterpart to the `files` it named at spawn time.
+    public static let orchestraUpdateWorkerToolName = "nucleic_update_worker"
+    public static let qualifiedOrchestraUpdateWorkerToolName = "mcp__nucleic__nucleic_update_worker"
     /// Worker asks its supervisor and blocks for the reply.
     public static let orchestraAskSupervisorToolName = "nucleic_ask_supervisor"
     public static let qualifiedOrchestraAskSupervisorToolName = "mcp__nucleic__nucleic_ask_supervisor"
@@ -998,6 +1116,24 @@ public actor MCPApprovalServer {
     /// working replacement for the provider-native `Monitor`, which Nucleic blocks).
     public static let monitorToolName = "nucleic_monitor"
     public static let qualifiedMonitorToolName = "mcp__nucleic__nucleic_monitor"
+    /// Project knowledge graph: read the graph — free-text search, or the whole-graph overview when
+    /// the query is omitted. All four knowledge tools gate on ONE registration
+    /// (``registerKnowledge(token:handlers:)``), so a session either has the graph or has none of it.
+    public static let knowledgeSearchToolName = "nucleic_knowledge_search"
+    public static let qualifiedKnowledgeSearchToolName = "mcp__nucleic__nucleic_knowledge_search"
+    /// Project knowledge graph: fetch named entities in full (observations with editable ids,
+    /// relations both ways, anchors).
+    public static let knowledgeGetToolName = "nucleic_knowledge_get"
+    public static let qualifiedKnowledgeGetToolName = "mcp__nucleic__nucleic_knowledge_get"
+    /// Project knowledge graph: append entities, observations, anchors, and relations.
+    public static let knowledgeAddToolName = "nucleic_knowledge_add"
+    public static let qualifiedKnowledgeAddToolName = "mcp__nucleic__nucleic_knowledge_add"
+    /// Project knowledge graph: curate — rename, reclassify, retract, delete.
+    public static let knowledgeEditToolName = "nucleic_knowledge_edit"
+    public static let qualifiedKnowledgeEditToolName = "mcp__nucleic__nucleic_knowledge_edit"
+    /// The `.denied` message every knowledge tool returns for a token with no graph registered.
+    /// Shared so a direct call to a hidden tool reads the same whichever of the four it was.
+    static let knowledgeUnavailableMessage = "Project knowledge tools are not enabled in this session."
 
     private var controlTransport: ControlSocketServer?
     /// In-flight TCP bind, so concurrent `start(host:)` callers (the default once sessions share one
@@ -1024,7 +1160,7 @@ public actor MCPApprovalServer {
     private var linuxVMComputerHandlers: [String: MacVMComputerHandler] = [:]
     private var linuxVMComputerBatchHandlers: [String: MacVMComputerBatchHandler] = [:]
     private var linuxContainerHandlers: [String: ContainerToolHandler] = [:]
-    private var orchestraSubagentHandlers: [String: OrchestraSubagentHandler] = [:]
+    private var orchestraWorkerHandlers: [String: OrchestraWorkerHandler] = [:]
     private var orchestraPlanHandlers: [String: OrchestraPlanServerHandler] = [:]
     private var askUserHandlers: [String: AskUserServerHandler] = [:]
     private var planReviewHandlers: [String: PlanReviewServerHandler] = [:]
@@ -1032,6 +1168,7 @@ public actor MCPApprovalServer {
     private var orchestraReplyToWorkerHandlers: [String: OrchestraReplyToWorkerServerHandler] = [:]
     private var orchestraArchiveSubsessionHandlers:
         [String: OrchestraArchiveSubsessionServerHandler] = [:]
+    private var orchestraUpdateWorkerHandlers: [String: OrchestraUpdateWorkerServerHandler] = [:]
     private var orchestraAskSupervisorHandlers: [String: OrchestraAskSupervisorServerHandler] = [:]
     private var meshSendMessageHandlers: [String: MeshSendMessageHandler] = [:]
     private var meshSubscribeTopicHandlers: [String: MeshSubscribeTopicHandler] = [:]
@@ -1039,6 +1176,9 @@ public actor MCPApprovalServer {
     private var monitorHandlers: [String: MonitorHandler] = [:]
     private var macVMControlHandlers: [String: VMControlHandler] = [:]
     private var linuxVMControlHandlers: [String: VMControlHandler] = [:]
+    /// ONE bundle serving all four `nucleic_knowledge_*` tools — the graph is a single capability, so
+    /// a session that can read it can also write it, and none of the four exist without it.
+    private var knowledgeHandlers: [String: KnowledgeToolHandlers] = [:]
     private var gitReportHandlers: [String: GitReportHandler] = [:]
     private var ghReportHandlers: [String: GhReportHandler] = [:]
     private var commandReportHandlers: [String: CommandReportHandler] = [:]
@@ -1057,7 +1197,7 @@ public actor MCPApprovalServer {
     private var skipHandlers: [String: [UUID: @Sendable () -> Void]] = [:]
     /// How often an SSE-streamed `tools/call` response emits a keepalive comment while its handler
     /// is still running. A gated tool call can block for many minutes (a human answering `approve`,
-    /// a `nucleic_subagent` spawn awaiting a whole worker session); the spawned CLI's HTTP client
+    /// a `nucleic_worker` spawn awaiting a whole worker session); the spawned CLI's HTTP client
     /// (Node/undici) aborts a request whose response stays byte-silent past its ~300s
     /// headers/body timeout — a layer *below* the MCP SDK, so the pinned `MCP_TOOL_TIMEOUT` never
     /// governs it. Emitting a keepalive well under that ceiling keeps the client's timeout (and
@@ -1159,11 +1299,12 @@ public actor MCPApprovalServer {
         macVMExecHandlers.removeAll()
         macVMComputerHandlers.removeAll()
         macVMOperatorHandlers.removeAll()
-        orchestraSubagentHandlers.removeAll()
+        orchestraWorkerHandlers.removeAll()
         gitReportHandlers.removeAll()
         ghReportHandlers.removeAll()
         commandReportHandlers.removeAll()
         shellReportHandlers.removeAll()
+        knowledgeHandlers.removeAll()
         skipHandlers.removeAll()
     }
 
@@ -1250,10 +1391,10 @@ public actor MCPApprovalServer {
         linuxContainerHandlers[token] = handler
     }
 
-    /// Register the per-session Nucleic-managed Orchestra subagent handler. Registering it advertises
-    /// `nucleic_subagent` and routes worker spawning back into the app instead of Claude's native Task.
-    public func registerOrchestraSubagent(token: String, handler: @escaping OrchestraSubagentHandler) {
-        orchestraSubagentHandlers[token] = handler
+    /// Register the per-session Nucleic-managed Orchestra worker handler. Registering it advertises
+    /// `nucleic_worker` and routes worker spawning back into the app instead of Claude's native Task.
+    public func registerOrchestraWorker(token: String, handler: @escaping OrchestraWorkerHandler) {
+        orchestraWorkerHandlers[token] = handler
     }
 
     /// Register the supervisor-side `nucleic_delegate_plan` handler — advertises the tool and routes a
@@ -1300,6 +1441,14 @@ public actor MCPApprovalServer {
         orchestraArchiveSubsessionHandlers[token] = handler
     }
 
+    /// Register the supervisor-side `nucleic_update_worker` handler — advertises the tool that
+    /// changes a live worker's write scope or batch (LOCKING §11.5). Supervisor runs only.
+    public func registerOrchestraUpdateWorker(
+        token: String, handler: @escaping OrchestraUpdateWorkerServerHandler
+    ) {
+        orchestraUpdateWorkerHandlers[token] = handler
+    }
+
     /// Register the worker-side `nucleic_ask_supervisor` handler — advertises the tool and, on call,
     /// routes the worker's question to its supervisor and blocks until the supervisor replies (or the
     /// supervisor's run ends). Registered only for machine-spawned worker sessions.
@@ -1321,6 +1470,15 @@ public actor MCPApprovalServer {
         meshSendMessageHandlers[token] = send
         meshSubscribeTopicHandlers[token] = subscribe
         meshWaitForMessageHandlers[token] = waitForMessage
+    }
+
+    /// Register the project knowledge-graph handlers — advertises `nucleic_knowledge_search` /
+    /// `_get` / `_add` / `_edit` and routes them to the per-project store. One registration gates all
+    /// four (the closest precedent is ``registerMeshMessaging(token:send:subscribe:waitForMessage:)``,
+    /// which likewise serves several tool names from one bundle): a session that may read the graph
+    /// may also write it, and a session with no graph sees none of the tools at all.
+    public func registerKnowledge(token: String, handlers: KnowledgeToolHandlers) {
+        knowledgeHandlers[token] = handlers
     }
 
     /// Register the per-session `nucleic_monitor` handler — advertises the tool and routes an
@@ -1419,7 +1577,7 @@ public actor MCPApprovalServer {
     }
 
     public func unregister(token: String) {
-        // The token's run is over: unwind its suspended calls first (a parked `nucleic_subagent`
+        // The token's run is over: unwind its suspended calls first (a parked `nucleic_worker`
         // spawn, a dangling `approve`) so nothing keeps working on behalf of the dead run. The
         // connection may well stay open — on a shared control-container server it carries other
         // sessions' traffic — so token unregistration, not connection close, is this signal.
@@ -1435,13 +1593,14 @@ public actor MCPApprovalServer {
         linuxVMExecHandlers.removeValue(forKey: token)
         linuxVMComputerHandlers.removeValue(forKey: token)
         linuxContainerHandlers.removeValue(forKey: token)
-        orchestraSubagentHandlers.removeValue(forKey: token)
+        orchestraWorkerHandlers.removeValue(forKey: token)
         orchestraPlanHandlers.removeValue(forKey: token)
         askUserHandlers.removeValue(forKey: token)
         planReviewHandlers.removeValue(forKey: token)
         orchestraSuperviseHandlers.removeValue(forKey: token)
         orchestraReplyToWorkerHandlers.removeValue(forKey: token)
         orchestraArchiveSubsessionHandlers.removeValue(forKey: token)
+        orchestraUpdateWorkerHandlers.removeValue(forKey: token)
         orchestraAskSupervisorHandlers.removeValue(forKey: token)
         meshSendMessageHandlers.removeValue(forKey: token)
         meshSubscribeTopicHandlers.removeValue(forKey: token)
@@ -1449,6 +1608,7 @@ public actor MCPApprovalServer {
         monitorHandlers.removeValue(forKey: token)
         macVMControlHandlers.removeValue(forKey: token)
         linuxVMControlHandlers.removeValue(forKey: token)
+        knowledgeHandlers.removeValue(forKey: token)
         gitReportHandlers.removeValue(forKey: token)
         ghReportHandlers.removeValue(forKey: token)
         commandReportHandlers.removeValue(forKey: token)
@@ -1586,16 +1746,18 @@ public actor MCPApprovalServer {
             || macVMClearNotificationsHandlers[token] != nil
             || macVMOperatorHandlers[token] != nil || linuxVMExecHandlers[token] != nil
             || linuxVMComputerHandlers[token] != nil || linuxContainerHandlers[token] != nil
-            || orchestraSubagentHandlers[token] != nil
+            || orchestraWorkerHandlers[token] != nil
             || orchestraPlanHandlers[token] != nil
             || askUserHandlers[token] != nil
             || planReviewHandlers[token] != nil
             || orchestraSuperviseHandlers[token] != nil
             || orchestraReplyToWorkerHandlers[token] != nil
             || orchestraArchiveSubsessionHandlers[token] != nil
+            || orchestraUpdateWorkerHandlers[token] != nil
             || orchestraAskSupervisorHandlers[token] != nil
             || macVMControlHandlers[token] != nil
             || linuxVMControlHandlers[token] != nil
+            || knowledgeHandlers[token] != nil
     }
 
     private func handle(_ request: HTTPRequest) async -> HTTPResponse {
@@ -2226,15 +2388,15 @@ public actor MCPApprovalServer {
                         ]),
                     ]))
             }
-            // Advertise nucleic_subagent whenever a subagent handler is registered — for an Orchestra
+            // Advertise nucleic_worker whenever a worker handler is registered — for an Orchestra
             // supervisor (non-blocking, driven via nucleic_supervise) or for a Control-project blocking
-            // subagent run. The two are told apart by whether a `supervise` handler is registered: only
+            // worker run. The two are told apart by whether a `supervise` handler is registered: only
             // the supervisor has one, so its absence means this is the blocking (Task-drop-in) shape,
             // which gets a matching description.
-            if orchestraSubagentHandlers[token] != nil {
+            if orchestraWorkerHandlers[token] != nil {
                 let isSupervisor = orchestraSuperviseHandlers[token] != nil
                 let description = isSupervisor
-                    ? ("Spawn ONE Nucleic-managed worker subagent for Orchestra — the single-task "
+                    ? ("Spawn ONE Nucleic-managed worker for Orchestra — the single-task "
                         + "sibling of `nucleic_delegate_plan` (prefer the plan tool to dispatch a "
                         + "whole decomposition at once; use this for a one-off follow-up worker). "
                         + "Use either instead of native Task/Agent tools: Nucleic creates an "
@@ -2242,27 +2404,37 @@ public actor MCPApprovalServer {
                         + "worker model, and routes it through Nucleic Control/sandboxing, tracking "
                         + "its transcript and approvals. NON-BLOCKING: it returns as soon as the "
                         + "worker starts, with a `worker_id` to track it — it does NOT wait "
-                        + "for the worker to finish. To continue one of THIS supervisor chat's "
-                        + "existing worker conversations after a system crash or chat restart, pass "
-                        + "its prior `worker_id`; Nucleic re-binds that chat to the new live "
-                        + "supervision channel and sends `prompt` as its next turn instead of "
-                        + "creating a blank worker. Otherwise omit `worker_id`. Pass `task`: a short "
+                        + "for the worker to finish. ONE WORKER, ONE TASK: every task, and every "
+                        + "new request or event that arrives mid-run, gets its own newly created "
+                        + "worker — never a second task to a worker that already exists, however "
+                        + "related the work (same file, same subsystem, obvious next step). "
+                        + "`worker_id` continues THE SAME task a worker already has and nothing "
+                        + "else: pass one of THIS supervisor chat's prior `worker_id`s, with the "
+                        + "SAME `task` label it was dispatched with, to resume a task cut short by "
+                        + "a crash or chat restart or to follow up directly on that worker's own "
+                        + "output; Nucleic re-binds that chat to the new live supervision channel "
+                        + "and sends `prompt` as its next turn instead of creating a blank worker. "
+                        + "A re-bind naming a different task is REFUSED — spawn a new worker for it "
+                        + "and put whatever it needs from the earlier one in its prompt. Otherwise "
+                        + "omit `worker_id`. Pass `task`: a short "
                         + "label, and `prompt`: "
                         + "the complete self-contained instructions the worker should execute; "
                         + "`files`: the write scope it is allowed (required for any worker that "
                         + "will edit code — this chat holds its locks, so the scope is what keeps "
-                        + "concurrent workers in one file apart); optionally `batch` to group it "
-                        + "with siblings you want to wait on "
+                        + "concurrent workers in one file apart); `purpose` and `effort`: what "
+                        + "kind of work this is and how much capability it deserves, from which "
+                        + "Nucleic picks the worker's model (you never name a model); optionally "
+                        + "`batch` to group it with siblings you want to wait on "
                         + "together. For independent subtasks, issue multiple calls in one message "
                         + "to fan out (bounded by the user's worker cap). After dispatching, call "
                         + "`nucleic_supervise` to receive worker questions and results, and "
                         + "`nucleic_reply_to_worker` to answer questions. Returns "
                         + "{ok, worker_id, status:\"running\", title, model} or "
                         + "{denied:true, message}.")
-                    : ("Spawn a Nucleic-managed worker subagent to carry out a delegated subtask. "
+                    : ("Spawn a Nucleic-managed worker to carry out a delegated subtask. "
                         + "Use this instead of the native Task/Agent tools (which are disabled): "
                         + "Nucleic runs the worker as an ordinary observed session — shown in the "
-                        + "Subagents panel with its own transcript and approvals — using the "
+                        + "Workers panel with its own transcript and approvals — using the "
                         + "configured worker model. BLOCKING: the call runs the worker to completion "
                         + "and returns its final report inline, so use it exactly like a Task "
                         + "subagent. Pass `task`: a short label, and `prompt`: the complete, "
@@ -2277,9 +2449,9 @@ public actor MCPApprovalServer {
                         + "{denied:true, message}.")
                 // The write-scope argument is a supervisor-only contract: an Orchestra supervisor
                 // holds its workers' file locks, so it must say what each worker may touch
-                // (LOCKING §11). The blocking subagent shape locks under its own session as before,
+                // (LOCKING §11). The blocking worker shape locks under its own session as before,
                 // so it doesn't advertise `files`.
-                var subagentProperties: [String: JSONValue] = [
+                var workerProperties: [String: JSONValue] = [
                     "task": .object([
                         "type": .string("string"),
                         "description": .string("Short label for the worker session."),
@@ -2297,25 +2469,53 @@ public actor MCPApprovalServer {
                                 + "on the group's results while other batches run."),
                     ]),
                 ]
+                // `purpose`/`effort` are supervisor-only for the same structural reason: the
+                // supervisor decomposed the work and can state each subtask's intent directly, so
+                // Nucleic routes the worker's model from it instead of re-deriving one by
+                // classifying the prompt. A blocking worker is spawned by a worker that inherits
+                // its parent's model, so the shape has nothing to route and doesn't advertise them.
                 if isSupervisor {
-                    subagentProperties["files"] = Self.fileScopeSchema
-                    subagentProperties["worker_id"] = .object([
+                    workerProperties["files"] = Self.fileScopeSchema
+                    workerProperties.merge(Self.taskIntentProperties) { current, _ in current }
+                    // For a supervisor the label is not just a caption: it is the worker's
+                    // identity, and the only thing a later re-bind is checked against
+                    // (LOCKING §11.6). Say so here as well as under `worker_id`, since this is
+                    // the field being filled in at spawn time, long before the re-bind exists.
+                    workerProperties["task"] = .object([
                         "type": .string("string"),
                         "description": .string(
-                            "Optional id of an existing worker chat spawned by this supervisor. "
-                                + "Pass it after a crash/restart to continue that worker's existing "
-                                + "conversation and re-bind it to this supervision loop; omit to "
-                                + "create a new worker."),
+                            "Short label for the worker session, naming the one task it is being "
+                                + "dispatched for. It is that worker's identity for the rest of "
+                                + "its life: re-binding it later with `worker_id` requires this "
+                                + "same label."),
+                    ])
+                    workerProperties["worker_id"] = .object([
+                        "type": .string("string"),
+                        "description": .string(
+                            "Optional id of an existing worker chat spawned by this supervisor, to "
+                                + "continue THE SAME task it already has — resuming a task cut "
+                                + "short by a crash or chat restart, or following up directly on "
+                                + "that worker's own output. Pass the SAME `task` label it was "
+                                + "dispatched with: Nucleic refuses the re-bind when `task` names "
+                                + "different work, and a worker is never reused for a second task "
+                                + "however related. Omit to create a new worker — which is what "
+                                + "every new task and event gets."),
                     ])
                 }
+                // `purpose` is required of a supervisor: stating it is the whole point of asking,
+                // and an omission silently costs an inference trip to classify prose we were
+                // already handed. `effort` stays optional — omitting it is a real answer ("use the
+                // user's default budget"), unlike omitting what the task is for.
+                var workerRequired: [JSONValue] = [.string("task"), .string("prompt")]
+                if isSupervisor { workerRequired.append(.string("purpose")) }
                 tools.append(
                     .object([
-                        "name": .string(Self.orchestraSubagentToolName),
+                        "name": .string(Self.orchestraWorkerToolName),
                         "description": .string(description),
                         // Claude Code executes an MCP tool call concurrently with its siblings only
                         // when the tool advertises `readOnlyHint` (its MCP adapter maps
                         // isConcurrencySafe directly to that annotation; there is no separate
-                        // concurrency hint). Without it, several nucleic_subagent calls in one
+                        // concurrency hint). Without it, several nucleic_worker calls in one
                         // assistant block run strictly one-at-a-time — serializing the whole
                         // fan-out. Spawning is not literally read-only, but the hint is safe here:
                         // the tool is pre-allowed (--allowedTools), so it never rides the
@@ -2325,13 +2525,13 @@ public actor MCPApprovalServer {
                         "annotations": .object(["readOnlyHint": .bool(true)]),
                         "inputSchema": .object([
                             "type": .string("object"),
-                            "properties": .object(subagentProperties),
-                            "required": .array([.string("task"), .string("prompt")]),
+                            "properties": .object(workerProperties),
+                            "required": .array(workerRequired),
                         ]),
                     ]))
             }
             // Plan submission — the supervisor's primary dispatch path. Advertised alongside
-            // nucleic_subagent for a supervisor run only (a blocking-subagent run has no plan handler).
+            // nucleic_worker for a supervisor run only (a blocking-worker run has no plan handler).
             // readOnlyHint for the same reason the spawn tool carries it: it is pre-allowed, and it may
             // be issued beside other calls in one block.
             if orchestraPlanHandlers[token] != nil {
@@ -2343,7 +2543,8 @@ public actor MCPApprovalServer {
                                 + "to fan work out in Orchestra. Pass `plan` (your plan in prose, shown "
                                 + "to the user), plus `batches` for independent tasks and/or `sequences` "
                                 + "for ordered chains; both contain {name, purpose, tasks:[{task, prompt, "
-                                + "files}]}. Every task becomes an observed worker session immediately. "
+                                + "files, purpose, effort}]}. Every task becomes an observed worker "
+                                + "session immediately. "
                                 + "Batch workers run independently. Within a sequence, only its first "
                                 + "worker runs immediately; each later worker waits for the one before "
                                 + "it and receives that worker's terminal report in its prompt. Sequences "
@@ -2356,12 +2557,18 @@ public actor MCPApprovalServer {
                                 + "dispatch next. Wait for one with `nucleic_supervise` {batch:\"name\"}: "
                                 + "you are woken when that whole group has reported, while the other "
                                 + "batches keep running, and you may then submit another plan (or call "
-                                + "`nucleic_subagent`) based on what it found. Each `prompt` must be "
+                                + "`nucleic_worker`) based on what it found. Each `prompt` must be "
                                 + "complete and self-contained; a dependent sequence task additionally "
                                 + "receives its predecessor's report — and "
                                 + "each writing task needs a `files` write scope, since this chat "
                                 + "holds the file locks on its workers' behalf and the scope is what "
                                 + "keeps two workers in one file off each other's lines. "
+                                + "Give every task its own `purpose` (what kind of work it is) and, "
+                                + "where it differs from the user's default, an `effort` (how much "
+                                + "capability it deserves): Nucleic selects each worker's model from "
+                                + "that pair, per task, so a throwaway lookup and the hard piece it "
+                                + "feeds can run on different models in one plan. You state what the "
+                                + "work is worth; you never name a model. "
                                 + "Returns {denied:true, message} if the plan carries no usable tasks."),
                         "annotations": .object(["readOnlyHint": .bool(true)]),
                         "inputSchema": .object([
@@ -2412,9 +2619,12 @@ public actor MCPApprovalServer {
                                                                     + "for this worker."),
                                                         ]),
                                                         "files": Self.fileScopeSchema,
+                                                        "purpose": Self.taskPurposeSchema,
+                                                        "effort": Self.taskEffortSchema,
                                                     ]),
                                                     "required": .array([
                                                         .string("task"), .string("prompt"),
+                                                        .string("purpose"),
                                                     ]),
                                                 ]),
                                             ]),
@@ -2435,7 +2645,7 @@ public actor MCPApprovalServer {
                                                 "type": .string("string"),
                                                 "description": .string(
                                                     "Short sequence name; it labels the connected "
-                                                        + "chain in the Subagents panel."),
+                                                        + "chain in the Workers panel."),
                                             ]),
                                             "purpose": .object([
                                                 "type": .string("string"),
@@ -2463,9 +2673,12 @@ public actor MCPApprovalServer {
                                                                     + "step's report is injected automatically."),
                                                         ]),
                                                         "files": Self.fileScopeSchema,
+                                                        "purpose": Self.taskPurposeSchema,
+                                                        "effort": Self.taskEffortSchema,
                                                     ]),
                                                     "required": .array([
                                                         .string("task"), .string("prompt"),
+                                                        .string("purpose"),
                                                     ]),
                                                 ]),
                                             ]),
@@ -2576,7 +2789,10 @@ public actor MCPApprovalServer {
                         "description": .string(
                             "Present a complete Markdown plan to the USER and BLOCK for their review "
                                 + "before implementation. Use this when planning is complete and user "
-                                + "approval is required. Pass the full plan in `plan`. Nucleic shows it "
+                                + "approval is required. Pass the full plan in `plan`, opening it with "
+                                + "a `## Goal` section that states the outcome in a sentence or two: "
+                                + "the transcript card collapses to that Goal, so a plan without one "
+                                + "sits in the transcript at full length. Nucleic shows the plan "
                                 + "in the composer and Plan side panel with Accept, Revise, and Deny. "
                                 + "Returns decision=`approved`, `revise` (with feedback), or `denied`. "
                                 + "Only begin implementation after `approved`; on `revise`, update the "
@@ -2587,7 +2803,8 @@ public actor MCPApprovalServer {
                                 "plan": .object([
                                     "type": .string("string"),
                                     "description": .string(
-                                        "The complete proposed plan in Markdown, including validation "
+                                        "The complete proposed plan in Markdown, starting with a "
+                                            + "`## Goal` section, and including validation "
                                             + "and important risks or tradeoffs."),
                                 ]),
                             ]),
@@ -2595,7 +2812,7 @@ public actor MCPApprovalServer {
                         ]),
                     ]))
             }
-            // Supervisor drive loop — advertised alongside nucleic_subagent. No readOnlyHint: this is
+            // Supervisor drive loop — advertised alongside nucleic_worker. No readOnlyHint: this is
             // the single serializing wait the supervisor blocks on, not a concurrent sibling call.
             if orchestraSuperviseHandlers[token] != nil {
                 tools.append(
@@ -2641,7 +2858,16 @@ public actor MCPApprovalServer {
                                 + "the question event) and `reply` (your answer/decision — relay the "
                                 + "user's choice here if you escalated via AskUserQuestion). The worker "
                                 + "resumes with your reply. Returns {ok:true} or {ok:false, message} if "
-                                + "no worker with that id is currently waiting."),
+                                + "no worker with that id is currently waiting.\n\nIf the worker asked "
+                                + "for a file it is not scoped to, answering \"yes, go ahead\" in prose "
+                                + "changes NOTHING — its write scope is unchanged and its retry is "
+                                + "refused again, which can loop until your turn ends. To actually "
+                                + "grant it, pass `files` on THIS call: the scope is applied before the "
+                                + "worker resumes, and your reply restates its full new scope. Grants "
+                                + "are additive (the worker keeps what it had) unless you pass "
+                                + "`scope_mode:\"replace\"`. Keep same-file scopes disjoint across "
+                                + "workers when you widen one — that discipline is all that keeps two "
+                                + "workers off each other's lines."),
                         "inputSchema": .object([
                             "type": .string("object"),
                             "properties": .object([
@@ -2653,8 +2879,65 @@ public actor MCPApprovalServer {
                                     "type": .string("string"),
                                     "description": .string("Your answer to the worker's question."),
                                 ]),
+                                "files": Self.fileScopeSchema,
+                                "scope_mode": Self.scopeModeSchema,
                             ]),
                             "required": .array([.string("worker_id"), .string("reply")]),
+                        ]),
+                    ]))
+            }
+            // Supervisor re-scopes or regroups a worker that is running right now.
+            if orchestraUpdateWorkerHandlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.orchestraUpdateWorkerToolName),
+                        "description": .string(
+                            "Change a RUNNING worker's write scope and/or its batch, without waiting "
+                                + "for it to ask you. Pass `worker_id` plus `files` (the paths to "
+                                + "grant) and/or `batch` (the group to move it into).\n\nUse this when "
+                                + "you decide a worker needs another file — because you re-read the "
+                                + "plan, or because a sibling's result changed what this one must "
+                                + "touch — but it has not paused to ask. A worker that IS paused in "
+                                + "`nucleic_ask_supervisor` should be granted on the "
+                                + "`nucleic_reply_to_worker` call instead, so the grant and the answer "
+                                + "arrive together.\n\n`files` is additive by default: the worker "
+                                + "keeps its current scope and gains these. Pass "
+                                + "`scope_mode:\"replace\"` to set the scope outright — the only way "
+                                + "to NARROW a worker that is straying. Naming a path already in scope "
+                                + "with a new `region` rewords that entry rather than duplicating "
+                                + "it.\n\nThe change takes effect on the worker's next edit; there is "
+                                + "no channel to tell it mid-turn, so it learns the new scope from its "
+                                + "next attempt succeeding (or from your reply, if it asks). A worker "
+                                + "with no run in flight is refused — re-bind it with "
+                                + "`nucleic_worker` (its `worker_id` plus new `files`) instead. A "
+                                + "step of a sequence cannot change batch. Returns {ok, worker_id, "
+                                + "scope, batch} or {ok:false, message}."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "worker_id": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "The running worker to change, from the spawn ack or a "
+                                            + "`nucleic_supervise` event."),
+                                ]),
+                                "files": Self.fileScopeSchema,
+                                "scope_mode": Self.scopeModeSchema,
+                                "batch": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "Move the worker into this batch, so `nucleic_supervise` "
+                                            + "waiting on that name waits for this worker too. Omit "
+                                            + "to leave its grouping alone."),
+                                ]),
+                                "batch_purpose": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "What that batch is for, shown beside its name. Only used "
+                                            + "when `batch` names a group that doesn't exist yet."),
+                                ]),
+                            ]),
+                            "required": .array([.string("worker_id")]),
                         ]),
                     ]))
             }
@@ -2891,6 +3174,353 @@ public actor MCPApprovalServer {
                     name: Self.linuxVMControlToolName, osLabel: "Linux",
                     sibling: Self.linuxVMExecToolName, capped: false))
             }
+            // The project knowledge graph — all four tools ride ONE registration, so they appear and
+            // disappear together. The descriptions are where the doctrine lives: search before you
+            // grep, and write back what you learned.
+            if knowledgeHandlers[token] != nil {
+                tools.append(
+                    .object([
+                        "name": .string(Self.knowledgeSearchToolName),
+                        "description": .string(
+                            "Search this project's shared KNOWLEDGE GRAPH — durable notes about how "
+                                + "the project works, written by earlier agent sessions (including "
+                                + "your own past runs) and carried forward for you. QUERY THIS "
+                                + "FIRST, before repo-wide grep/glob exploration, whenever you need "
+                                + "to understand how something in this project works, where a "
+                                + "component lives, why a decision was made, or what gotcha bit the "
+                                + "last session: a hit here costs one call and replaces a long dig "
+                                + "through the tree. Omit `query` (or pass an empty one) to get the "
+                                + "OVERVIEW instead of matches — a digest of the graph plus the full "
+                                + "index of entity names by type, which is how you orient yourself "
+                                + "before you know what to ask for. Narrow with `entity_type`, or "
+                                + "with `path` to ask \"what do we already know about this file?\". "
+                                + "Each match carries the entity's name, type, matching "
+                                + "observations (with ids), anchor paths, and counts; use "
+                                + "`nucleic_knowledge_get` to pull a promising entity in full. If "
+                                + "the graph returns nothing relevant, that is not a dead end — "
+                                + "fall back to ordinary search of the code, AND THEN WRITE WHAT "
+                                + "YOU LEARNED BACK with `nucleic_knowledge_add`, so the next "
+                                + "session does not repeat the dig you just did."),
+                        // Read-only, so the CLI may run it concurrently with sibling calls — the
+                        // whole point of "search first" is that it costs nothing to try.
+                        "annotations": .object(["readOnlyHint": .bool(true)]),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "query": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "Free text matched against entity names and observation "
+                                            + "text. OMIT or leave empty for the whole-graph "
+                                            + "overview (digest + type index)."),
+                                ]),
+                                "entity_type": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "Restrict to entities of this type, e.g. \"component\", "
+                                            + "\"decision\", \"convention\". The overview lists the "
+                                            + "types this project actually uses."),
+                                ]),
+                                "path": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "Restrict to entities anchored to a repo-relative path "
+                                            + "containing this string — the \"what do we know about "
+                                            + "this file or directory?\" query."),
+                                ]),
+                                "limit": .object([
+                                    "type": .string("integer"),
+                                    "description": .string(
+                                        "Maximum matches to return (1–100, default 20). Values "
+                                            + "outside the range are clamped, not refused."),
+                                ]),
+                            ]),
+                        ]),
+                    ]))
+                tools.append(
+                    .object([
+                        "name": .string(Self.knowledgeGetToolName),
+                        "description": .string(
+                            "Fetch entities from this project's knowledge graph IN FULL, by name — "
+                                + "the follow-up to a `nucleic_knowledge_search` hit, which only "
+                                + "summarizes. Each found entity returns every observation with the "
+                                + "`id` you need to correct it later via `nucleic_knowledge_edit`, "
+                                + "every relation at either end with the neighbor's name, type and "
+                                + "direction (so you can walk the graph by name in a follow-up "
+                                + "call), and every file anchor with its detail — start reading "
+                                + "code at those anchors rather than searching for the file "
+                                + "yourself. Pass several names at once; entries come back in "
+                                + "request order. A name that does not exist is NOT an error: it "
+                                + "returns `found:false` with the nearest existing names as "
+                                + "`suggestions`, so a near miss should be retried with the "
+                                + "suggested spelling before you conclude nothing is recorded."),
+                        "annotations": .object(["readOnlyHint": .bool(true)]),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "names": .object([
+                                    "type": .string("array"),
+                                    "items": .object(["type": .string("string")]),
+                                    "description": .string(
+                                        "Exact entity names to fetch, as reported by "
+                                            + "`nucleic_knowledge_search`."),
+                                ])
+                            ]),
+                            "required": .array([.string("names")]),
+                        ]),
+                    ]))
+                tools.append(
+                    .object([
+                        "name": .string(Self.knowledgeAddToolName),
+                        "description": .string(
+                            "Record what you learned about this project in the shared knowledge "
+                                + "graph, so the next session starts where you finished. Store "
+                                + "DURABLE, NON-OBVIOUS knowledge: what a component is and where it "
+                                + "lives, an invariant the code relies on, why a design decision "
+                                + "went the way it did, a gotcha that cost you an hour, a "
+                                + "convention the repo follows. Do NOT store transient task state "
+                                + "(\"fixed the test\"), your todo list, or anything a reader "
+                                + "trivially derives from opening one file. Write observations as "
+                                + "ATOMIC facts — one claim per string — because a later session "
+                                + "retracts them one at a time. Anchor entities to the "
+                                + "repo-relative files they describe, and link them with typed "
+                                + "relations (\"MergeQueue\" —serializes→ \"WorktreeMerge\"); a "
+                                + "relation endpoint that does not exist yet is created for you. "
+                                + "Adding is safe and idempotent: an exact-duplicate observation "
+                                + "and a duplicate relation are skipped, and an entity that already "
+                                + "exists is EXTENDED, never overwritten — `type` applies only when "
+                                + "the entity is created, so a careless add cannot reclassify the "
+                                + "graph (use `nucleic_knowledge_edit` for that). The reply reports "
+                                + "exactly what was created, extended, auto-created, and skipped. "
+                                + "Prefer adding a little as you go over saving it all for the end "
+                                + "of the session."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "entities": .object([
+                                    "type": .string("array"),
+                                    "description": .string(
+                                        "Entities to create or extend. An entity with no usable "
+                                            + "`name` is skipped."),
+                                    "items": .object([
+                                        "type": .string("object"),
+                                        "properties": .object([
+                                            "name": .object([
+                                                "type": .string("string"),
+                                                "description": .string(
+                                                    "The entity's unique handle in this project, "
+                                                        + "e.g. \"MergeQueue\". Reuse the existing "
+                                                        + "name to extend an entity."),
+                                            ]),
+                                            "type": .object([
+                                                "type": .string("string"),
+                                                "description": .string(
+                                                    "Free-form lowercase classifier — "
+                                                        + "\"component\", \"decision\", "
+                                                        + "\"convention\", \"person\". Applied ONLY "
+                                                        + "when the entity is created; it never "
+                                                        + "reclassifies an existing entity."),
+                                            ]),
+                                            "observations": .object([
+                                                "type": .string("array"),
+                                                "items": .object(["type": .string("string")]),
+                                                "description": .string(
+                                                    "Atomic, durable facts — one claim per string. "
+                                                        + "Exact duplicates are skipped. Blank "
+                                                        + "strings are dropped."),
+                                            ]),
+                                            "anchors": .object([
+                                                "type": .string("array"),
+                                                "description": .string(
+                                                    "Repo files this entity is about, so a later "
+                                                        + "search by `path` finds it."),
+                                                "items": .object([
+                                                    "type": .string("object"),
+                                                    "properties": .object([
+                                                        "path": .object([
+                                                            "type": .string("string"),
+                                                            "description": .string(
+                                                                "Repo-relative path, e.g. "
+                                                                    + "\"Sources/App/Store.swift\"."),
+                                                        ]),
+                                                        "detail": .object([
+                                                            "type": .string("string"),
+                                                            "description": .string(
+                                                                "Optional note about WHAT in that "
+                                                                    + "file matters — a symbol, a "
+                                                                    + "section."),
+                                                        ]),
+                                                    ]),
+                                                    "required": .array([.string("path")]),
+                                                ]),
+                                            ]),
+                                        ]),
+                                        "required": .array([.string("name")]),
+                                    ]),
+                                ]),
+                                "relations": .object([
+                                    "type": .string("array"),
+                                    "description": .string(
+                                        "Typed directed edges. Either endpoint that does not exist "
+                                            + "is auto-created, so you never need a separate call "
+                                            + "for the endpoints. Duplicate edges are skipped. An "
+                                            + "entry missing `from`, `to`, or `type` is skipped."),
+                                    "items": .object([
+                                        "type": .string("object"),
+                                        "properties": .object([
+                                            "from": .object([
+                                                "type": .string("string"),
+                                                "description": .string("Source entity name."),
+                                            ]),
+                                            "to": .object([
+                                                "type": .string("string"),
+                                                "description": .string("Target entity name."),
+                                            ]),
+                                            "type": .object([
+                                                "type": .string("string"),
+                                                "description": .string(
+                                                    "The verb, read from `from` to `to` — "
+                                                        + "\"depends_on\", \"serializes\", "
+                                                        + "\"supersedes\"."),
+                                            ]),
+                                        ]),
+                                        "required": .array([
+                                            .string("from"), .string("to"), .string("type"),
+                                        ]),
+                                    ]),
+                                ]),
+                            ]),
+                        ]),
+                    ]))
+                tools.append(
+                    .object([
+                        "name": .string(Self.knowledgeEditToolName),
+                        "description": .string(
+                            "CURATE this project's knowledge graph: correct what went stale, retract "
+                                + "what turned out wrong, and delete what no longer exists. This is "
+                                + "the counterpart to `nucleic_knowledge_add` — add appends, edit "
+                                + "changes and removes. When you discover that a recorded fact is "
+                                + "now false, FIX THE OBSERVATION rather than adding a contradicting "
+                                + "one; a graph full of mutually contradictory claims is worse than "
+                                + "no graph, because the next session cannot tell which claim won. "
+                                + "Observations are addressed by the `id` "
+                                + "`nucleic_knowledge_search`/`_get` handed you, entities by name. "
+                                + "`delete_entity` CASCADES — it takes the entity's observations, "
+                                + "its anchors, and every relation at either end — so prefer "
+                                + "renaming or reclassifying when the thing still exists under "
+                                + "another guise. Operations are applied IN ORDER and reported "
+                                + "individually: a failure (a stale id, a name that moved) does not "
+                                + "abandon the operations after it, so read every entry of "
+                                + "`operations` in the reply rather than just `ok`. An operation "
+                                + "whose `op` is unrecognized, or that omits a field that `op` "
+                                + "requires, is DROPPED before execution — its siblings still run, "
+                                + "and the outcome list will be shorter than the batch you sent; if "
+                                + "NOTHING in the batch is readable the whole call is denied with a "
+                                + "message rather than reported as a vacuous success."),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "operations": .object([
+                                    "type": .string("array"),
+                                    "description": .string(
+                                        "The mutations to apply, in order. Each object is "
+                                            + "discriminated by `op`: `rename_entity` {name, "
+                                            + "new_name} keeps observations/relations/anchors; "
+                                            + "`set_entity_type` {name, type} reclassifies; "
+                                            + "`delete_entity` {name} removes the entity AND "
+                                            + "everything hanging off it; `update_observation` "
+                                            + "{id, text} rewrites one fact in place; "
+                                            + "`delete_observation` {id} retracts one fact; "
+                                            + "`delete_relation` {from, to, type} removes one "
+                                            + "directed edge (all three must match); `add_anchor` "
+                                            + "{entity, path, detail?} ties an entity to a file; "
+                                            + "`remove_anchor` {entity, path} unties it."),
+                                    "items": .object([
+                                        "type": .string("object"),
+                                        "properties": .object([
+                                            "op": .object([
+                                                "type": .string("string"),
+                                                "enum": .array([
+                                                    .string("rename_entity"),
+                                                    .string("set_entity_type"),
+                                                    .string("delete_entity"),
+                                                    .string("update_observation"),
+                                                    .string("delete_observation"),
+                                                    .string("delete_relation"),
+                                                    .string("add_anchor"),
+                                                    .string("remove_anchor"),
+                                                ]),
+                                                "description": .string(
+                                                    "Which mutation this object is."),
+                                            ]),
+                                            "name": .object([
+                                                "type": .string("string"),
+                                                "description": .string(
+                                                    "Entity name — for rename_entity, "
+                                                        + "set_entity_type, delete_entity."),
+                                            ]),
+                                            "new_name": .object([
+                                                "type": .string("string"),
+                                                "description": .string(
+                                                    "The new name — rename_entity only. Fails if "
+                                                        + "already taken."),
+                                            ]),
+                                            "type": .object([
+                                                "type": .string("string"),
+                                                "description": .string(
+                                                    "The new classifier for set_entity_type, or the "
+                                                        + "relation type for delete_relation."),
+                                            ]),
+                                            "id": .object([
+                                                "type": .string("integer"),
+                                                "description": .string(
+                                                    "Observation id from a search/get reply — "
+                                                        + "update_observation, "
+                                                        + "delete_observation."),
+                                            ]),
+                                            "text": .object([
+                                                "type": .string("string"),
+                                                "description": .string(
+                                                    "Replacement observation text — "
+                                                        + "update_observation only."),
+                                            ]),
+                                            "from": .object([
+                                                "type": .string("string"),
+                                                "description": .string(
+                                                    "Source entity — delete_relation only."),
+                                            ]),
+                                            "to": .object([
+                                                "type": .string("string"),
+                                                "description": .string(
+                                                    "Target entity — delete_relation only."),
+                                            ]),
+                                            "entity": .object([
+                                                "type": .string("string"),
+                                                "description": .string(
+                                                    "Entity the anchor hangs off — add_anchor, "
+                                                        + "remove_anchor."),
+                                            ]),
+                                            "path": .object([
+                                                "type": .string("string"),
+                                                "description": .string(
+                                                    "Repo-relative anchor path — add_anchor, "
+                                                        + "remove_anchor."),
+                                            ]),
+                                            "detail": .object([
+                                                "type": .string("string"),
+                                                "description": .string(
+                                                    "Optional note on the anchor — add_anchor "
+                                                        + "only."),
+                                            ]),
+                                        ]),
+                                        "required": .array([.string("op")]),
+                                    ]),
+                                ])
+                            ]),
+                            "required": .array([.string("operations")]),
+                        ]),
+                    ]))
+            }
             return rpcResult(id: id, result: .object(["tools": .array(tools)]))
 
         case "tools/call":
@@ -3105,21 +3735,24 @@ public actor MCPApprovalServer {
                 let reply = await linuxContainerHandler(call)
                 return toolResult(id: id, text: reply.wireJSON())
 
-            case Self.orchestraSubagentToolName:
-                let call = OrchestraSubagentCall(
+            // Both names dispatch here: a CLI resumed against a transcript recorded before the
+            // rename can still call the tool by its old name.
+            case Self.orchestraWorkerToolName, Self.legacyOrchestraWorkerToolName:
+                let call = OrchestraWorkerCall(
                     task: arguments?["task"]?.stringValue ?? "",
                     prompt: arguments?["prompt"]?.stringValue ?? "",
                     batch: Self.trimmedNonEmpty(arguments?["batch"]?.stringValue),
                     files: Self.parseFileScopes(arguments?["files"]),
+                    intent: Self.parseTaskIntent(arguments),
                     rebindWorkerID: Self.trimmedNonEmpty(arguments?["worker_id"]?.stringValue))
-                guard let orchestraSubagentHandler = orchestraSubagentHandlers[token] else {
+                guard let orchestraWorkerHandler = orchestraWorkerHandlers[token] else {
                     return toolResult(
                         id: id,
-                        text: OrchestraSubagentResult.denied(
-                            message: "Nucleic-managed Orchestra subagents are not enabled.")
+                        text: OrchestraWorkerResult.denied(
+                            message: "Nucleic-managed Orchestra workers are not enabled.")
                             .wireJSON())
                 }
-                let reply = await orchestraSubagentHandler(call)
+                let reply = await orchestraWorkerHandler(call)
                 return toolResult(id: id, text: reply.wireJSON())
 
             case Self.orchestraPlanToolName:
@@ -3192,7 +3825,9 @@ public actor MCPApprovalServer {
             case Self.orchestraReplyToWorkerToolName:
                 let call = OrchestraReplyToWorkerCall(
                     workerID: arguments?["worker_id"]?.stringValue ?? "",
-                    reply: arguments?["reply"]?.stringValue ?? "")
+                    reply: arguments?["reply"]?.stringValue ?? "",
+                    files: Self.parseFileScopes(arguments?["files"]),
+                    scopeMode: OrchestraScopeMode.parse(arguments?["scope_mode"]?.stringValue))
                 guard let replyHandler = orchestraReplyToWorkerHandlers[token] else {
                     return toolResult(
                         id: id,
@@ -3213,6 +3848,23 @@ public actor MCPApprovalServer {
                             .wireJSON())
                 }
                 let reply = await archiveHandler(workerID)
+                return toolResult(id: id, text: reply.wireJSON())
+
+            case Self.orchestraUpdateWorkerToolName:
+                let call = OrchestraUpdateWorkerCall(
+                    workerID: arguments?["worker_id"]?.stringValue ?? "",
+                    files: Self.parseFileScopes(arguments?["files"]),
+                    scopeMode: OrchestraScopeMode.parse(arguments?["scope_mode"]?.stringValue),
+                    batch: Self.trimmedNonEmpty(arguments?["batch"]?.stringValue),
+                    batchPurpose: Self.trimmedNonEmpty(arguments?["batch_purpose"]?.stringValue))
+                guard let updateHandler = orchestraUpdateWorkerHandlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: OrchestraWorkerUpdateResult.denied(
+                            message: "Orchestra supervision is not enabled for this session.")
+                            .wireJSON())
+                }
+                let reply = await updateHandler(call)
                 return toolResult(id: id, text: reply.wireJSON())
 
             case Self.orchestraAskSupervisorToolName:
@@ -3294,6 +3946,65 @@ public actor MCPApprovalServer {
                 }
                 let reply = await linuxVMControlHandler(call)
                 return toolResult(id: id, text: reply.wireJSON())
+
+            case Self.knowledgeSearchToolName:
+                let request = Self.parseKnowledgeSearchRequest(arguments)
+                guard let handlers = knowledgeHandlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: KnowledgeSearchReply.denied(message: Self.knowledgeUnavailableMessage)
+                            .wireJSON())
+                }
+                return toolResult(id: id, text: await handlers.search(request).wireJSON())
+
+            case Self.knowledgeGetToolName:
+                let request = Self.parseKnowledgeGetRequest(arguments)
+                guard let handlers = knowledgeHandlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: KnowledgeGetReply.denied(message: Self.knowledgeUnavailableMessage)
+                            .wireJSON())
+                }
+                return toolResult(id: id, text: await handlers.get(request).wireJSON())
+
+            case Self.knowledgeAddToolName:
+                let request = Self.parseKnowledgeAddRequest(arguments)
+                guard let handlers = knowledgeHandlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: KnowledgeAddReply.denied(message: Self.knowledgeUnavailableMessage)
+                            .wireJSON())
+                }
+                return toolResult(id: id, text: await handlers.add(request).wireJSON())
+
+            case Self.knowledgeEditToolName:
+                let request = Self.parseKnowledgeEditRequest(arguments)
+                guard let handlers = knowledgeHandlers[token] else {
+                    return toolResult(
+                        id: id,
+                        text: KnowledgeEditReply.denied(message: Self.knowledgeUnavailableMessage)
+                            .wireJSON())
+                }
+                // A batch whose operations were ALL unreadable would otherwise reach the store as an
+                // empty request and come back `{"ok":true,"applied_count":0}` — a success the agent
+                // would believe. Deny it instead, and say why (the tool description promises this).
+                if request.operations.isEmpty {
+                    // Distinguish the two ways a batch arrives empty: no `operations` array at all
+                    // (a single op flattened to the top level) is a shape mistake, and telling that
+                    // caller its entries "were missing `op`" invites the identical retry. An empty
+                    // array has no entries to have been unusable, so it reads as the shape mistake
+                    // too.
+                    let carriedOperations = !(arguments?["operations"]?.arrayValue ?? []).isEmpty
+                    return toolResult(
+                        id: id,
+                        text: KnowledgeEditReply.denied(
+                            message: carriedOperations
+                                ? "No usable operations: every entry was missing `op`, named an "
+                                    + "unknown `op`, or omitted a field that op requires."
+                                : "`operations` must be a non-empty array of edit operations — wrap "
+                                    + "each op object in the `operations` array.").wireJSON())
+                }
+                return toolResult(id: id, text: await handlers.edit(request).wireJSON())
 
             default:
                 return rpcError(id: id, code: -32602, message: "Unknown tool")
@@ -3796,7 +4507,8 @@ public actor MCPApprovalServer {
                 guard let prompt = trimmedNonEmpty(element["prompt"]?.stringValue) else { return nil }
                 let label = trimmedNonEmpty(element["task"]?.stringValue) ?? "Delegated task"
                 return OrchestraPlanTask(
-                    task: label, prompt: prompt, files: parseFileScopes(element["files"]))
+                    task: label, prompt: prompt, files: parseFileScopes(element["files"]),
+                    intent: parseTaskIntent(element))
             }
         }
         var batches: [OrchestraPlanBatch] = []
@@ -3823,6 +4535,24 @@ public actor MCPApprovalServer {
             plan: arguments?["plan"]?.stringValue ?? "", batches: batches, sequences: sequences)
     }
 
+    /// Parse a delegated task's `purpose`/`effort` — the supervisor's own statement of what the
+    /// subtask is for and how much capability it deserves, which routes the worker's model
+    /// (``OrchestraTaskIntent``). Reads them off the task object (a plan task) or the call arguments
+    /// (a lone `nucleic_worker`); the two carry identical keys.
+    ///
+    /// Tolerant like the rest of the plan parse, and for the same reason plus one more: an
+    /// unrecognized label must fall back to classifying the task text, never fail the spawn or land
+    /// on some arbitrary purpose. `GENERAL` is off-menu here as everywhere — a supervisor that means
+    /// "no strong signal" should omit the field, which routes through the classifier rather than
+    /// pinning the deliberately mid-tier general row.
+    static func parseTaskIntent(_ raw: JSONValue?) -> OrchestraTaskIntent {
+        OrchestraTaskIntent(
+            purpose: trimmedNonEmpty(raw?["purpose"]?.stringValue)
+                .flatMap(PromptPurpose.fromClassifierToken),
+            level: trimmedNonEmpty(raw?["effort"]?.stringValue)
+                .flatMap(IntelligenceLevel.fromEffortToken))
+    }
+
     /// Parse a task's `files` write scope (LOCKING §11.2). Tolerant like the rest of the plan parse:
     /// a bare string element (`"Sources/App/Store.swift"`) is accepted as a whole-file scope, an
     /// object element takes `{path, region}`, and an entry with no usable `path` is dropped rather
@@ -3837,6 +4567,127 @@ public actor MCPApprovalServer {
             return OrchestraFileScope(
                 path: path, region: trimmedNonEmpty(element["region"]?.stringValue))
         }
+    }
+
+    // MARK: - Knowledge-graph argument parsing
+
+    /// Parse a `nucleic_knowledge_search` call. Every field is optional: an absent or blank `query`
+    /// is overview mode (``KnowledgeSearchRequest/isOverview``), and an absent `limit` takes the
+    /// contract's default. Clamping is *delegated* — ``KnowledgeSearchRequest/init`` pins the value
+    /// into ``KnowledgeSearchRequest/limitRange``, so a model that asks for 5000 or 0 gets a usable
+    /// page rather than a refusal, and the clamp lives in exactly one place.
+    static func parseKnowledgeSearchRequest(_ arguments: JSONValue?) -> KnowledgeSearchRequest {
+        KnowledgeSearchRequest(
+            query: trimmedNonEmpty(arguments?["query"]?.stringValue),
+            entityType: trimmedNonEmpty(arguments?["entity_type"]?.stringValue),
+            path: trimmedNonEmpty(arguments?["path"]?.stringValue),
+            limit: arguments?["limit"]?.intValue ?? KnowledgeSearchRequest.defaultLimit)
+    }
+
+    /// Parse a `nucleic_knowledge_get` call. Names are trimmed and blanks dropped, so
+    /// `{"names":["MergeQueue","  "]}` asks about one entity rather than about the empty string.
+    static func parseKnowledgeGetRequest(_ arguments: JSONValue?) -> KnowledgeGetRequest {
+        KnowledgeGetRequest(
+            names: (arguments?["names"]?.arrayValue ?? []).compactMap {
+                trimmedNonEmpty($0.stringValue)
+            })
+    }
+
+    /// Parse a `nucleic_knowledge_add` call. Lenient in the same spirit as ``parseFileScopes(_:)``:
+    /// an entity with no usable `name`, an observation that is blank, an anchor with no `path`, and a
+    /// relation missing any of `from`/`to`/`type` are each dropped rather than failing the whole call
+    /// — one malformed element must not cost the agent the rest of a batch it got right. Everything
+    /// is trimmed; `type` is nil when absent so the store applies its own fallback (and, per the
+    /// contract, only on creation).
+    static func parseKnowledgeAddRequest(_ arguments: JSONValue?) -> KnowledgeAddRequest {
+        let entities = (arguments?["entities"]?.arrayValue ?? [])
+            .compactMap { element -> KnowledgeEntityUpsert? in
+                guard let name = trimmedNonEmpty(element["name"]?.stringValue) else { return nil }
+                let observations = (element["observations"]?.arrayValue ?? [])
+                    .compactMap { trimmedNonEmpty($0.stringValue) }
+                let anchors = (element["anchors"]?.arrayValue ?? [])
+                    .compactMap { raw -> KnowledgeAnchorUpsert? in
+                        guard let path = trimmedNonEmpty(raw["path"]?.stringValue) else {
+                            return nil
+                        }
+                        return KnowledgeAnchorUpsert(
+                            path: path, detail: trimmedNonEmpty(raw["detail"]?.stringValue))
+                    }
+                return KnowledgeEntityUpsert(
+                    name: name, type: trimmedNonEmpty(element["type"]?.stringValue),
+                    observations: observations, anchors: anchors)
+            }
+        let relations = (arguments?["relations"]?.arrayValue ?? [])
+            .compactMap { element -> KnowledgeRelationUpsert? in
+                guard let from = trimmedNonEmpty(element["from"]?.stringValue),
+                    let to = trimmedNonEmpty(element["to"]?.stringValue),
+                    let type = trimmedNonEmpty(element["type"]?.stringValue)
+                else { return nil }
+                return KnowledgeRelationUpsert(from: from, to: to, type: type)
+            }
+        return KnowledgeAddRequest(entities: entities, relations: relations)
+    }
+
+    /// Parse a `nucleic_knowledge_edit` call into ``KnowledgeEditOperation`` values, discriminated by
+    /// the `op` field.
+    ///
+    /// **Lenient-drop, then deny if nothing survives.** An operation with an unknown `op`, or missing
+    /// a field that op requires, is dropped — the sibling operations in the batch still run, which is
+    /// the whole point of per-operation outcomes. Dropping silently would be worse than useless
+    /// though, so the *caller* turns a wholly-unreadable batch (nothing parsed, from a request that
+    /// carried operations) into a `.denied` reply rather than an empty success; the tool description
+    /// says so, so a model that mistypes one `op` sees either a short outcome list or an explicit
+    /// refusal, never a fabricated "all applied".
+    static func parseKnowledgeEditRequest(_ arguments: JSONValue?) -> KnowledgeEditRequest {
+        let operations = (arguments?["operations"]?.arrayValue ?? [])
+            .compactMap { element -> KnowledgeEditOperation? in
+                switch trimmedNonEmpty(element["op"]?.stringValue) {
+                case "rename_entity":
+                    guard let name = trimmedNonEmpty(element["name"]?.stringValue),
+                        let newName = trimmedNonEmpty(element["new_name"]?.stringValue)
+                    else { return nil }
+                    return .renameEntity(name: name, newName: newName)
+                case "set_entity_type":
+                    guard let name = trimmedNonEmpty(element["name"]?.stringValue),
+                        let type = trimmedNonEmpty(element["type"]?.stringValue)
+                    else { return nil }
+                    return .setEntityType(name: name, type: type)
+                case "delete_entity":
+                    guard let name = trimmedNonEmpty(element["name"]?.stringValue) else {
+                        return nil
+                    }
+                    return .deleteEntity(name: name)
+                case "update_observation":
+                    guard let id = element["id"]?.intValue,
+                        let text = trimmedNonEmpty(element["text"]?.stringValue)
+                    else { return nil }
+                    return .updateObservation(id: Int64(id), text: text)
+                case "delete_observation":
+                    guard let id = element["id"]?.intValue else { return nil }
+                    return .deleteObservation(id: Int64(id))
+                case "delete_relation":
+                    guard let from = trimmedNonEmpty(element["from"]?.stringValue),
+                        let to = trimmedNonEmpty(element["to"]?.stringValue),
+                        let type = trimmedNonEmpty(element["type"]?.stringValue)
+                    else { return nil }
+                    return .deleteRelation(from: from, to: to, type: type)
+                case "add_anchor":
+                    guard let entity = trimmedNonEmpty(element["entity"]?.stringValue),
+                        let path = trimmedNonEmpty(element["path"]?.stringValue)
+                    else { return nil }
+                    return .addAnchor(
+                        entity: entity, path: path,
+                        detail: trimmedNonEmpty(element["detail"]?.stringValue))
+                case "remove_anchor":
+                    guard let entity = trimmedNonEmpty(element["entity"]?.stringValue),
+                        let path = trimmedNonEmpty(element["path"]?.stringValue)
+                    else { return nil }
+                    return .removeAnchor(entity: entity, path: path)
+                default:
+                    return nil
+                }
+            }
+        return KnowledgeEditRequest(operations: operations)
     }
 
     private func toolResult(id: JSONValue, text: String) -> HTTPResponse {

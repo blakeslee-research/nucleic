@@ -104,7 +104,7 @@ extension AppStore {
             defaultLevel: defaultIntelligenceLevel.rawValue,
             orchestraDisplayName: "Orchestra",
             orchestraBlurb:
-                "Max, plus managed subagents: the work fans out to parallel workers and one "
+                "Max, plus managed workers: the work fans out in parallel and one "
                 + "supervisor pulls the results together. Nucleic Control projects only.",
             // The per-project half of the gate (`WireProject.isNucleicControlled`) is checked on
             // the device; this is the host-wide half — whether the constellation exists here at

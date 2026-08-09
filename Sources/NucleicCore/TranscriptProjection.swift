@@ -83,11 +83,29 @@ public enum TranscriptItem: Identifiable, Sendable {
         return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    /// Items that draw no visible row in the default conversation: advanced-detail events and
-    /// an empty `.thinking` block.
+    /// A clean turn end that only paused for an armed background watch (`nucleic_monitor`) — the
+    /// agent ended its turn to be re-invoked when the watch fires, not because the work was done.
+    ///
+    /// It draws no row. "Run completed" is a lie here: nothing completed, and a checkered flag every
+    /// time a watch is armed turns one ongoing task into a scrollback full of false endings. The
+    /// state it *does* represent is live rather than historical — the chat is monitoring *now* — so
+    /// it belongs in the composer's glass (the "Monitoring…" card), where it can retire the moment
+    /// the watch does, instead of as a permanent line in the record.
+    ///
+    /// Only a *clean* end is dropped. An errored or interrupted turn keeps its row: what happened to
+    /// that turn is the news, and an armed watch doesn't make it less so.
+    var isBackgroundWaitEnd: Bool {
+        guard case .event(let event) = self, case .runFinished(let finished) = event.kind,
+              finished.waitingOnBackground
+        else { return false }
+        return finished.outcome == .completed || finished.outcome == .maxTurns
+    }
+
+    /// Items that draw no visible row in the default conversation: advanced-detail events, an empty
+    /// `.thinking` block, and a turn end that only paused for a background watch.
     /// These must not break a run of tool calls when coalescing: an invisible row
     /// sitting between two calls would otherwise split them into two cards with a gap.
-    var rendersNothing: Bool { isDebug || isEmptyThinking }
+    var rendersNothing: Bool { isDebug || isEmptyThinking || isBackgroundWaitEnd }
 }
 
 /// One tool call within a coalesced group (or a subagent's child list): the call, its result,
@@ -402,7 +420,7 @@ public enum TranscriptProjection {
                     // Orchestra workers write in the supervisor's checkout and the supervisor is
                     // the lock holder. Their edit cards live in separate worker transcripts, so a
                     // lock note in the supervisor chat has no path-matching edit here. Keep that
-                    // lifecycle inside the conversation's `Supervising subagents` card: prefer the
+                    // lifecycle inside the conversation's `Supervising workers` card: prefer the
                     // supervise call already in flight, then a following call in the same live
                     // tail, then the latest one sealed in an earlier segment.
                     for j in stride(from: i - 1, through: 0, by: -1) {
@@ -564,13 +582,13 @@ public enum TranscriptProjection {
         call.name == "Task" || call.name == "Agent"
     }
 
-    /// Whether `call` renders as subagent orchestration — a `Task`/`Agent` spawn *or* Nucleic's
-    /// own `nucleic_subagent` worker spawn. This is the run-boundary predicate `coalesceToolRuns`
-    /// uses so a subagent card never coalesces into a mixed group, and it mirrors the view's
-    /// fan-out gate (`TranscriptRow.isSubagentCall`) exactly — worker spawns included — so the two
-    /// never disagree on what counts as orchestration.
+    /// Whether `call` renders as delegation — a `Task`/`Agent` subagent spawn *or* Nucleic's own
+    /// `nucleic_worker` spawn. This is the run-boundary predicate `coalesceToolRuns` uses so a
+    /// delegation card never coalesces into a mixed group, and it mirrors the view's fan-out gate
+    /// (`TranscriptRow.isSubagentCall`) exactly — worker spawns included — so the two never
+    /// disagree on what counts as orchestration.
     static func groupsAsSubagent(_ call: ToolCall) -> Bool {
-        isSubagentSpawn(call) || call.name == MCPApprovalServer.qualifiedOrchestraSubagentToolName
+        isSubagentSpawn(call) || MCPApprovalServer.isQualifiedOrchestraWorkerTool(call.name)
     }
 
     /// Worker/supervisor channel calls have structured transcript cards (question, answer, and a
@@ -909,7 +927,10 @@ public enum TranscriptProjection {
         // the upserts, so a *streaming* thinking item is judged on its accumulated text
         // rather than on the empty first delta. Debug rows stay: they're real rows under
         // "advanced detail", and the view filters them out when it hides them.
-        return items.filter { !$0.isEmptyThinking }
+        // A turn that ended only to wait on an armed watch goes with it, and for the same reason:
+        // it draws nothing (see `isBackgroundWaitEnd`), so leaving it in would spend a gap saying
+        // "Run completed" invisibly. The live version of that state is the composer's card.
+        return items.filter { !$0.isEmptyThinking && !$0.isBackgroundWaitEnd }
     }
 
     /// The cumulative + per-ping token estimate of a Claude `system/thinking_tokens`

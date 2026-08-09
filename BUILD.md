@@ -174,8 +174,11 @@ a proper macOS `.app` (Info.plist, the SwiftPM resource bundles inside
 product name, so the process name (`nucleic` / `nucleic-rc` / `nucleic-beta` /
 `nucleic-canary` / `nucleic-local`) is preserved when launched from the bundle.
 
-Env overrides: `NUCLEIC_VERSION` sets `CFBundleShortVersionString` (default `0.1.0`);
-`CFBundleVersion` is the commit count (`git rev-list --count HEAD`); `NUCLEIC_SIGN_ID`
+Versions come from `./VERSION` (KEY=value, bumped per release by `scripts/bump-version.sh`; today
+`NUCLEIC_MARKETING_VERSION=0.6.2`, `NUCLEIC_BUILD_NUMBER=974`) — that file is the source of truth
+`scripts/package-app.sh` reads. Env overrides still win for one-off builds: `NUCLEIC_VERSION` sets
+`CFBundleShortVersionString` and `NUCLEIC_BUILD` sets `CFBundleVersion`; a checkout with no
+`VERSION` file falls back to `0.1.0` + the commit count (`git rev-list --count HEAD`). `NUCLEIC_SIGN_ID`
 sets the codesign identity (default `-`, ad-hoc). Drop an icon at `Resources/AppIcon.icon`
 (themed Icon Composer package) or `Resources/AppIcon.icns` (legacy flat) to have it bundled.
 A channel can override the generic icon so its build is visually distinct — highest priority
@@ -250,9 +253,13 @@ Apple's `container` CLI is built on) — in-process, no external CLI or daemon. 
     `ProjectSandbox.kernelImage`, then run the **Publish sandbox kernel** workflow (Actions tab) with
     the matching tag; on the first publish set the package's visibility (Public for anonymous pulls).
     `scripts/fetch-kernel.sh` + bundling remain *optional* (offline/dev fast-path only).
-  - **vminitd initfs**: pulled from `ghcr.io/apple/containerization/vminit` (the tag in
-    `ContainerEngine.vminitReference` MUST match the pinned framework version), materialized to a
-    cached ext4. No cross-compile.
+  - **vminitd initfs**: pulled from `ghcr.io/abkslm/vminit` — our **custom** guest image
+    (`ContainerEngine.vminitReference`, currently `0.34.0-nucleic5`: `0.34.0` is the upstream vminit
+    version it replaces, `-nucleicN` our guest-patch revision), built locally with
+    `make vminit-image` and pushed with `make vminit-image-push`. The upstream version prefix MUST
+    match the vendored framework version. Materialized to a cached ext4. No cross-compile at app
+    build time (the guest cross-build happens in `make vminit-image`, after a one-time
+    `make vminit-image-prep`).
   - **Sandbox image**: built in **CI** from `containers/nucleic-sandbox/Dockerfile` and pushed to
     `ghcr.io/<owner>/nucleic-sandbox` by `.github/workflows/sandbox-image.yml`; the app pulls +
     unpacks it on first use and caches the rootfs. Keep the workflow's `IMAGE_TAG` in lockstep with
@@ -271,10 +278,15 @@ Apple's `container` CLI is built on) — in-process, no external CLI or daemon. 
   next launch (the per-container rootfs clone persists, so recreation skips the re-pull and
   re-seeding). Launch-time reconcile is on-disk GC, not orphan-VM reaping.
 
-> Pre-1.0 dependency: `containerization` is pinned to an exact commit in `Package.swift` (tag
-> `0.34.0`). When bumping it, also bump `ContainerEngine.vminitReference` to the matching
-> `vminit:<version>` (host framework and guest vminitd must speak the same vsock protocol) and
-> re-verify the API (all framework calls are centralized in `ContainerEngine`).
+> Pre-1.0 dependency: `containerization` is **vendored**, not pulled — `Package.swift` references it
+> as `.package(path: "third_party/containerization")`, a local copy of upstream commit `6b7b42ca`
+> carrying our own patches — a numbered host- and guest-side list, the first being
+> `LinuxContainer.Configuration` forwarding `vmExtensions` so we can attach a
+> memory balloon; see [`third_party/containerization/PATCHES.md`](third_party/containerization/PATCHES.md).
+> To bump it, re-vendor the new upstream commit and re-apply the patches, also rebuild/bump
+> `ContainerEngine.vminitReference` to the matching `vminit:<version>-nucleicN` (host framework and
+> guest vminitd must speak the same vsock protocol) and re-verify the API (all framework calls are
+> centralized in `ContainerEngine`/`MemoryBalloon`).
 
 ### Verified end-to-end (Step-0 spike)
 

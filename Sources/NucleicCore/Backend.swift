@@ -230,7 +230,7 @@ public struct ContainerSpec: Sendable, Equatable {
 }
 
 
-// MARK: - Nucleic-managed Orchestra subagents
+// MARK: - Nucleic-managed Orchestra workers
 
 /// One file an Orchestra worker is allowed to modify, and the part of it the supervisor's plan
 /// assigns to that worker (LOCKING §11).
@@ -261,34 +261,86 @@ public struct OrchestraFileScope: Sendable, Equatable {
     public var briefingLine: String {
         region.map { "- \(path) — \($0)" } ?? "- \(path) — the whole file"
     }
+
+    /// The scope entry as the supervisor reads it back off a tool result — the same `{path, region}`
+    /// shape it submits, so what it sends and what it sees agree.
+    public func wireJSON() -> JSONValue {
+        var object: [String: JSONValue] = ["path": .string(path)]
+        if let region, !region.isEmpty { object["region"] = .string(region) }
+        return .object(object)
+    }
 }
 
-/// A single Orchestra worker spawn, as requested by the agent's `nucleic_subagent` tool call.
+/// What a delegated task is *for* and how much capability it deserves, **as stated by the
+/// supervisor that wrote it** — the routing key for Intelligent worker selection.
+///
+/// The supervisor decomposed the work, so it already knows each subtask's intent. Classifying its
+/// own prose back into a purpose spends an inference trip re-deriving something we were told, and
+/// can only lose fidelity against the original. So the supervisor states it directly and
+/// `AppStore.orchestraWorkerSelection` skips `HeuristicPurposeClassifier` entirely.
+///
+/// It states intent, never a model. `purpose` and `level` are exactly the two inputs
+/// `IntelligenceRouter` routes on, and the supervisor is deliberately never shown the matrix that
+/// turns them into a SKU: which model a purpose at a level buys depends on the user's providers,
+/// pins, and live quota, all of which have to stay with the router — and a supervisor that could
+/// reason about SKUs would start optimizing for them instead of describing the work. `level`
+/// arrives from the supervisor as an effort token (see ``IntelligenceLevel/effortToken``).
+///
+/// Both fields are optional: a supervisor that omits them — or names something off-menu, or isn't
+/// the one dispatching at all — falls back to exactly the old behavior, classifying the task text
+/// and routing at the Settings-wide default level.
+public struct OrchestraTaskIntent: Sendable, Equatable {
+    /// The supervisor's own label for the subtask, or nil when it named none.
+    public let purpose: PromptPurpose?
+    /// How much capability the supervisor thinks the subtask deserves, or nil for the
+    /// Settings-wide default level.
+    public let level: IntelligenceLevel?
+
+    /// Nothing stated — route exactly as Orchestra did before the supervisor could say.
+    public static let unspecified = OrchestraTaskIntent()
+
+    public init(purpose: PromptPurpose? = nil, level: IntelligenceLevel? = nil) {
+        self.purpose = purpose
+        self.level = level
+    }
+}
+
+/// A single Orchestra worker spawn, as requested by the agent's `nucleic_worker` tool call.
 /// `task` is the short label shown in the UI; `prompt` is the full instruction for the worker.
 /// `batch` names the group this worker belongs to, so the supervisor can wait on — and act on — one
 /// group's results while the rest keep running (`nucleic_supervise`'s `batch` argument). `nil` for a
 /// worker dispatched outside any batch. `files` is the worker's write scope (see
 /// ``OrchestraFileScope``); empty means the supervisor named no scope, and the worker is trusted
-/// with the whole tree exactly as it was before scopes existed.
-public struct OrchestraSubagentRequest: Sendable, Equatable {
+/// with the whole tree exactly as it was before scopes existed. `intent` is the supervisor's
+/// statement of what this subtask is for (see ``OrchestraTaskIntent``), which routes the worker's
+/// model when the user's worker setting is Intelligent.
+public struct OrchestraWorkerRequest: Sendable, Equatable {
     public let task: String
     public let prompt: String
     public let batch: String?
     public let files: [OrchestraFileScope]
+    public let intent: OrchestraTaskIntent
     /// An existing worker chat to continue instead of creating a new one. Orchestra supervisors use
     /// this after a host crash or supervisor-chat restart: the worker keeps its native conversation
     /// context and transcript, but is registered in the supervisor's new live coordinator before its
     /// next turn starts. `nil` is the ordinary fresh-spawn path.
+    ///
+    /// Only ever continues the task that worker already has — `task` must name it, and
+    /// `AppStore.rebindOrchestraWorker` refuses the re-bind otherwise (LOCKING §11.6). A second,
+    /// merely-related task is new work and gets a new worker, so this is not a way to spend an
+    /// existing worker's accumulated context.
     public let rebindWorkerID: SessionID?
 
     public init(
         task: String, prompt: String, batch: String? = nil, files: [OrchestraFileScope] = [],
+        intent: OrchestraTaskIntent = .unspecified,
         rebindWorkerID: SessionID? = nil
     ) {
         self.task = task
         self.prompt = prompt
         self.batch = batch
         self.files = files
+        self.intent = intent
         self.rebindWorkerID = rebindWorkerID
     }
 }
@@ -296,18 +348,26 @@ public struct OrchestraSubagentRequest: Sendable, Equatable {
 // MARK: - Orchestra delegation plans
 
 /// One delegated task in an Orchestra plan: the same (label, instructions) pair a single
-/// `nucleic_subagent` call carries, submitted as part of a batch rather than one call at a time.
+/// `nucleic_worker` call carries, submitted as part of a batch rather than one call at a time.
 public struct OrchestraPlanTask: Sendable, Equatable {
     public let task: String
     public let prompt: String
     /// The files (and the region of each) this task's worker may modify — see ``OrchestraFileScope``.
     /// Empty when the supervisor named none.
     public let files: [OrchestraFileScope]
+    /// What this task is for and how much it deserves, in the supervisor's words — see
+    /// ``OrchestraTaskIntent``. Per task, not per group: one batch routinely mixes a throwaway
+    /// lookup with the work that depends on it.
+    public let intent: OrchestraTaskIntent
 
-    public init(task: String, prompt: String, files: [OrchestraFileScope] = []) {
+    public init(
+        task: String, prompt: String, files: [OrchestraFileScope] = [],
+        intent: OrchestraTaskIntent = .unspecified
+    ) {
         self.task = task
         self.prompt = prompt
         self.files = files
+        self.intent = intent
     }
 }
 
@@ -330,7 +390,7 @@ public struct OrchestraPlanBatch: Sendable, Equatable {
 }
 
 /// How one worker session sits inside an independent delegation-plan batch. Stored with the
-/// session so the Subagents panel can reconstruct a plan's parallel groups after relaunch,
+/// session so the Workers panel can reconstruct a plan's parallel groups after relaunch,
 /// rather than relying on the supervisor's transient tool result.
 public struct OrchestraBatchPlacement: Sendable, Codable, Equatable {
     /// Unique per submitted batch; display names are intentionally allowed to repeat across plans.
@@ -394,7 +454,7 @@ public struct OrchestraPlanRequest: Sendable, Equatable {
     }
 }
 
-/// How one worker session sits inside a plan sequence. Stored with the session so the Subagents
+/// How one worker session sits inside a plan sequence. Stored with the session so the Workers
 /// panel can reconstruct the chain after relaunch, rather than relying on a transient tool result.
 public struct OrchestraSequencePlacement: Sendable, Codable, Equatable {
     /// Unique per submitted sequence; display names are intentionally allowed to repeat.
@@ -523,23 +583,23 @@ public enum OrchestraPlanResult: Sendable, Equatable {
     }
 }
 
-/// The result of a `nucleic_subagent` spawn, serialized back to the caller via ``wireJSON()``.
+/// The result of a `nucleic_worker` spawn, serialized back to the caller via ``wireJSON()``.
 ///
 /// Two spawn shapes share this type:
 /// - **Orchestra (supervisor)**: **non-blocking** — the tool returns `.spawned` as soon as the worker
 ///   is registered and started, so the supervisor gets a `worker_id` to track (and drive via
 ///   `nucleic_supervise` / `nucleic_reply_to_worker`) rather than the worker's final output; the
 ///   worker's completion, failure, and questions arrive later as ``OrchestraWorkerEvent``s.
-/// - **Managed subagent (non-Orchestra, Control projects)**: **blocking** — the tool runs the worker
+/// - **Managed worker (non-Orchestra, Control projects)**: **blocking** — the tool runs the worker
 ///   to completion and returns `.completed` with the worker's final reply inline, a drop-in for the
-///   provider-native `Task`/`Agent` subagent (which Nucleic blocks so every subagent is an observed
-///   session that shows in the Subagents panel).
+///   provider-native `Task`/`Agent` subagent (which Nucleic blocks so every delegation is an observed
+///   session that shows in the Workers panel).
 ///
 /// `denied` means the spawn was refused (feature off / app unavailable / worker errored).
-public enum OrchestraSubagentResult: Sendable, Equatable {
+public enum OrchestraWorkerResult: Sendable, Equatable {
     case denied(message: String)
     case spawned(workerID: SessionID, title: String, model: String?)
-    /// A blocking subagent that ran to completion; `output` is the worker's final reply, returned
+    /// A blocking worker that ran to completion; `output` is the worker's final reply, returned
     /// inline as the tool result so the caller reads it like a `Task` subagent's report.
     case completed(workerID: SessionID, title: String, model: String?, output: String)
 
@@ -709,29 +769,124 @@ public struct OrchestraSuperviseResult: Sendable, Equatable {
     }
 }
 
+/// How a supervisor-supplied `files` list combines with the scope a worker already has (LOCKING
+/// §11.5). `add` is the default everywhere: a supervisor answering "yes, you may also edit X" names
+/// only X, and must not thereby revoke the files it assigned the worker in the first place.
+public enum OrchestraScopeMode: Sendable, Equatable {
+    /// Union the supplied files into the worker's existing scope.
+    case add
+    /// The supplied files become the worker's entire scope — an explicit reassignment.
+    case replace
+
+    /// Parse the tool's `scope_mode` argument. Anything unrecognized (including nil) is `add`, the
+    /// safe direction: a typo widens rather than silently stripping a worker's assignment.
+    public static func parse(_ raw: String?) -> OrchestraScopeMode {
+        raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "replace"
+            ? .replace : .add
+    }
+
+    public var wireName: String {
+        switch self {
+        case .add: "add"
+        case .replace: "replace"
+        }
+    }
+}
+
 /// A supervisor's answer to a worker's `nucleic_ask_supervisor`, addressed by `workerID`.
+///
+/// `files` is the scope change riding along with the answer (LOCKING §11.5). A worker that asked
+/// because Nucleic refused an out-of-scope edit cannot be unblocked by prose: the answer has to
+/// change `AppStore.orchestraWorkerScopes`, or the worker's retry is refused identically. Empty =
+/// no scope change, the original shape of this request.
 public struct OrchestraReplyRequest: Sendable, Equatable {
     public let workerID: SessionID
     public let reply: String
+    public let files: [OrchestraFileScope]
+    public let scopeMode: OrchestraScopeMode
 
-    public init(workerID: SessionID, reply: String) {
+    public init(
+        workerID: SessionID, reply: String, files: [OrchestraFileScope] = [],
+        scopeMode: OrchestraScopeMode = .add
+    ) {
         self.workerID = workerID
         self.reply = reply
+        self.files = files
+        self.scopeMode = scopeMode
     }
 }
 
 /// The outcome of a `nucleic_reply_to_worker` call: `ok` when the reply reached a waiting worker,
 /// `unknown` when no worker with that id is currently awaiting an answer (already answered, finished,
 /// or a bad id).
+///
+/// `ok`'s `grantedScope` is the worker's **complete** scope after any change the reply carried — not
+/// just the delta — so the supervisor reads back the state it just created rather than having to
+/// reconstruct it. Empty when the reply changed no scope.
 public enum OrchestraReplyResult: Sendable, Equatable {
-    case ok
+    case ok(grantedScope: [OrchestraFileScope] = [])
     case unknown(message: String)
 
     public func wireJSON() -> String {
         switch self {
-        case .ok:
-            return JSONValue.object(["ok": .bool(true)]).canonicalString()
+        case .ok(let grantedScope):
+            var object: [String: JSONValue] = ["ok": .bool(true)]
+            if !grantedScope.isEmpty {
+                object["scope"] = .array(grantedScope.map { $0.wireJSON() })
+            }
+            return JSONValue.object(object).canonicalString()
         case .unknown(let message):
+            return JSONValue.object([
+                "ok": .bool(false),
+                "message": .string(message),
+            ]).canonicalString()
+        }
+    }
+}
+
+/// A supervisor's `nucleic_update_worker` call: change the parameters a live worker runs under
+/// (LOCKING §11.5). Every field is optional beyond `workerID`; a call that changes nothing is
+/// answered with the worker's current state rather than an error.
+public struct OrchestraWorkerUpdateRequest: Sendable, Equatable {
+    public let workerID: SessionID
+    /// The scope change. Empty leaves the worker's scope untouched.
+    public let files: [OrchestraFileScope]
+    public let scopeMode: OrchestraScopeMode
+    /// A batch to move this worker into, so `nucleic_supervise {batch}` waits on the right group
+    /// after a re-plan. `nil` leaves it where it is.
+    public let batch: String?
+    /// The moved-into batch's purpose, used only when that batch is new to this fan-out.
+    public let batchPurpose: String?
+
+    public init(
+        workerID: SessionID, files: [OrchestraFileScope] = [],
+        scopeMode: OrchestraScopeMode = .add, batch: String? = nil, batchPurpose: String? = nil
+    ) {
+        self.workerID = workerID
+        self.files = files
+        self.scopeMode = scopeMode
+        self.batch = batch
+        self.batchPurpose = batchPurpose
+    }
+}
+
+/// The outcome of `nucleic_update_worker`. `updated` reports the worker's full post-change state so
+/// the supervisor never has to track the merge itself.
+public enum OrchestraWorkerUpdateResult: Sendable, Equatable {
+    case updated(workerID: SessionID, files: [OrchestraFileScope], batch: String?)
+    case denied(message: String)
+
+    public func wireJSON() -> String {
+        switch self {
+        case .updated(let workerID, let files, let batch):
+            var object: [String: JSONValue] = [
+                "ok": .bool(true),
+                "worker_id": .string(workerID.rawValue),
+                "scope": .array(files.map { $0.wireJSON() }),
+            ]
+            if let batch { object["batch"] = .string(batch) }
+            return JSONValue.object(object).canonicalString()
+        case .denied(let message):
             return JSONValue.object([
                 "ok": .bool(false),
                 "message": .string(message),
@@ -894,8 +1049,8 @@ public enum PlanReviewResult: Sendable, Equatable {
 }
 
 /// Spawns a worker for the supervisor and returns immediately with a tracking id (non-blocking).
-public typealias OrchestraSubagentSpawner =
-    @MainActor @Sendable (OrchestraSubagentRequest) async -> OrchestraSubagentResult
+public typealias OrchestraWorkerSpawner =
+    @MainActor @Sendable (OrchestraWorkerRequest) async -> OrchestraWorkerResult
 
 /// Submits a whole delegation plan: Nucleic spawns every task in every batch and reports the
 /// worker ids per batch. Non-blocking, like the single spawner.
@@ -914,6 +1069,11 @@ public typealias OrchestraReplyToWorkerHandler =
 /// Supervisor side: archives one of its settled worker subsessions after incorporating the result.
 public typealias OrchestraArchiveSubsessionHandler =
     @MainActor @Sendable (SessionID) async -> OrchestraArchiveSubsessionResult
+
+/// Supervisor side: changes what a still-running worker is allowed to do — its write scope, and the
+/// batch it is grouped under (LOCKING §11.5).
+public typealias OrchestraUpdateWorkerHandler =
+    @MainActor @Sendable (OrchestraWorkerUpdateRequest) async -> OrchestraWorkerUpdateResult
 
 /// Worker side: routes a worker's question up to its supervisor and blocks until the reply.
 /// Injected only for machine-spawned worker sessions; its presence is what marks a run as a worker.
@@ -1007,31 +1167,33 @@ public struct RunSpec: Sendable {
     public let allowAgentContainers: Bool
     /// Orchestra (orchestration mode) is in effect for this run — the user selected it AND the
     /// project is under Nucleic Control (`SessionController.orchestraActive`). The Claude backend
-    /// uses it to expose Nucleic's managed subagent tool; other backends ignore it. The fan-out
+    /// uses it to expose Nucleic's managed worker tool; other backends ignore it. The fan-out
     /// consent itself rides in separately on `appendSystemPrompt`.
     public let orchestraActive: Bool
-    /// Nucleic-managed subagent spawner for Orchestra. When present, the backend exposes a
+    /// Nucleic-managed worker spawner for Orchestra. When present, the backend exposes a
     /// Nucleic MCP tool whose calls create ordinary observed Nucleic sessions using the configured
     /// worker model, rather than letting the provider's opaque background subagent mechanism choose.
-    public let orchestraSubagentSpawner: OrchestraSubagentSpawner?
-    /// Nucleic-managed **blocking** subagent spawner, used outside Orchestra on Nucleic Control
-    /// projects. When present, the backend exposes the same `nucleic_subagent` MCP tool but in its
+    public let orchestraWorkerSpawner: OrchestraWorkerSpawner?
+    /// Nucleic-managed **blocking** worker spawner, used outside Orchestra on Nucleic Control
+    /// projects. When present, the backend exposes the same `nucleic_worker` MCP tool but in its
     /// blocking shape (the call runs a worker session to completion and returns its final reply
-    /// inline) and blocks the provider-native `Task`/`Agent` tools — so every subagent is an observed
-    /// Nucleic session that shows in the Subagents panel. Mutually exclusive with
-    /// `orchestraSubagentSpawner` (a run is either an Orchestra supervisor or a blocking-subagent run).
-    public let blockingSubagentSpawner: OrchestraSubagentSpawner?
+    /// inline) and blocks the provider-native `Task`/`Agent` tools — so every delegation is an observed
+    /// Nucleic session that shows in the Workers panel. Mutually exclusive with
+    /// `orchestraWorkerSpawner` (a run is either an Orchestra supervisor or a blocking-worker run).
+    public let blockingWorkerSpawner: OrchestraWorkerSpawner?
     /// Supervisor-side Orchestra plan handler: exposes `nucleic_delegate_plan`, which takes the
     /// orchestrator's whole batched task list in one call and spawns a worker per task. Present
-    /// alongside `orchestraSubagentSpawner` for a supervisor run.
+    /// alongside `orchestraWorkerSpawner` for a supervisor run.
     public let orchestraPlanHandler: OrchestraPlanHandler?
     /// Supervisor-side Orchestra drive handler: exposes `nucleic_supervise` (drain worker events).
-    /// Present alongside `orchestraSubagentSpawner` for a supervisor run.
+    /// Present alongside `orchestraWorkerSpawner` for a supervisor run.
     public let orchestraSuperviseHandler: OrchestraSuperviseHandler?
     /// Supervisor-side Orchestra reply handler: exposes `nucleic_reply_to_worker`.
     public let orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler?
     /// Supervisor-side explicit worker retirement: exposes `archive_subsession`.
     public let orchestraArchiveSubsessionHandler: OrchestraArchiveSubsessionHandler?
+    /// Supervisor-side live worker reconfiguration: exposes `nucleic_update_worker`.
+    public let orchestraUpdateWorkerHandler: OrchestraUpdateWorkerHandler?
     /// Worker-side Orchestra handler: exposes `nucleic_ask_supervisor`. Present *only* for a
     /// machine-spawned worker run — its presence is what tells the backend this run is a worker.
     public let orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler?
@@ -1040,6 +1202,10 @@ public struct RunSpec: Sendable {
     /// app-level messages with sessions/devices across the mesh, host-mediated (provenance is
     /// stamped host-side). Present only when the user enabled agent messaging in Settings.
     public let meshMessaging: MeshMessagingHandlers?
+    /// Project knowledge-graph bridge. When present, the backend exposes `nucleic_knowledge_search`
+    /// / `_get` / `_add` / `_edit` and routes them to this project's store; nil means the session has
+    /// no project-backed knowledge graph and sees none of the four tools.
+    public let knowledge: KnowledgeToolHandlers?
     /// Monitor event delivery bridge. When present, the backend exposes the `nucleic_monitor` tool
     /// (a working replacement for the provider-native `Monitor`, which is blocked) and calls this
     /// sink to re-invoke the session whenever an armed monitor fires. See `MonitorEventSink`.
@@ -1066,14 +1232,16 @@ public struct RunSpec: Sendable {
         allowLinuxVMComputer: Bool = false,
         allowAgentContainers: Bool = false,
         orchestraActive: Bool = false,
-        orchestraSubagentSpawner: OrchestraSubagentSpawner? = nil,
-        blockingSubagentSpawner: OrchestraSubagentSpawner? = nil,
+        orchestraWorkerSpawner: OrchestraWorkerSpawner? = nil,
+        blockingWorkerSpawner: OrchestraWorkerSpawner? = nil,
         orchestraPlanHandler: OrchestraPlanHandler? = nil,
         orchestraSuperviseHandler: OrchestraSuperviseHandler? = nil,
         orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler? = nil,
         orchestraArchiveSubsessionHandler: OrchestraArchiveSubsessionHandler? = nil,
+        orchestraUpdateWorkerHandler: OrchestraUpdateWorkerHandler? = nil,
         orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
         meshMessaging: MeshMessagingHandlers? = nil,
+        knowledge: KnowledgeToolHandlers? = nil,
         monitorEventSink: MonitorEventSink? = nil,
         mcpConfigPath: URL? = nil,
         appendSystemPrompt: String? = nil,
@@ -1096,19 +1264,32 @@ public struct RunSpec: Sendable {
         self.allowLinuxVMComputer = allowLinuxVMComputer
         self.allowAgentContainers = allowAgentContainers
         self.orchestraActive = orchestraActive
-        self.orchestraSubagentSpawner = orchestraSubagentSpawner
-        self.blockingSubagentSpawner = blockingSubagentSpawner
+        self.orchestraWorkerSpawner = orchestraWorkerSpawner
+        self.blockingWorkerSpawner = blockingWorkerSpawner
         self.orchestraPlanHandler = orchestraPlanHandler
         self.orchestraSuperviseHandler = orchestraSuperviseHandler
         self.orchestraReplyToWorkerHandler = orchestraReplyToWorkerHandler
         self.orchestraArchiveSubsessionHandler = orchestraArchiveSubsessionHandler
+        self.orchestraUpdateWorkerHandler = orchestraUpdateWorkerHandler
         self.orchestraAskSupervisorHandler = orchestraAskSupervisorHandler
         self.meshMessaging = meshMessaging
+        self.knowledge = knowledge
         self.monitorEventSink = monitorEventSink
         self.mcpConfigPath = mcpConfigPath
         self.appendSystemPrompt = appendSystemPrompt
         self.extraEnv = extraEnv
         self.extraArgs = extraArgs
+    }
+
+    /// Whether this run is machine-driven Orchestra rather than a chat a human is watching: an
+    /// active supervisor (`orchestraActive`), or a machine-spawned worker — the ask-supervisor
+    /// handler is injected only for one, so its presence is the worker marker. Both sides run
+    /// unattended, which is why hang handling keys off this: an in-transcript "looks hung" alert
+    /// waiting on a Kill button nobody is looking at would hold the whole fan-out until the
+    /// wall-clock ceiling, so a confirmed-wedged host command is reaped automatically instead
+    /// (see `ClaudeCodeBackend.reportHostStall`).
+    public var isUnattendedOrchestraRun: Bool {
+        orchestraActive || orchestraAskSupervisorHandler != nil
     }
 }
 
@@ -1142,22 +1323,26 @@ public struct ResumeSpec: Sendable {
     /// across `--resume`), since every follow-up Claude turn is a fresh single-shot `--resume` run.
     /// See `RunSpec.orchestraActive`.
     public let orchestraActive: Bool
-    /// Nucleic-managed subagent spawner for this resumed turn. See `RunSpec`.
-    public let orchestraSubagentSpawner: OrchestraSubagentSpawner?
-    /// Nucleic-managed **blocking** subagent spawner for this resumed turn, re-applied each turn (the
-    /// CLI doesn't persist `--allowedTools` across `--resume`). See `RunSpec.blockingSubagentSpawner`.
-    public let blockingSubagentSpawner: OrchestraSubagentSpawner?
+    /// Nucleic-managed worker spawner for this resumed turn. See `RunSpec`.
+    public let orchestraWorkerSpawner: OrchestraWorkerSpawner?
+    /// Nucleic-managed **blocking** worker spawner for this resumed turn, re-applied each turn (the
+    /// CLI doesn't persist `--allowedTools` across `--resume`). See `RunSpec.blockingWorkerSpawner`.
+    public let blockingWorkerSpawner: OrchestraWorkerSpawner?
     /// Supervisor-side plan handler for this resumed turn, re-applied each turn. See `RunSpec`.
     public let orchestraPlanHandler: OrchestraPlanHandler?
     /// Supervisor-side drive/reply handlers for this resumed turn, re-applied each turn. See `RunSpec`.
     public let orchestraSuperviseHandler: OrchestraSuperviseHandler?
     public let orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler?
     public let orchestraArchiveSubsessionHandler: OrchestraArchiveSubsessionHandler?
+    public let orchestraUpdateWorkerHandler: OrchestraUpdateWorkerHandler?
     /// Worker-side ask handler for this resumed turn (present only for worker sessions). See `RunSpec`.
     public let orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler?
     /// Mesh messaging tool bridge for this resumed turn, re-applied each turn (the CLI doesn't
     /// persist `--allowedTools` across `--resume`). See `RunSpec.meshMessaging`.
     public let meshMessaging: MeshMessagingHandlers?
+    /// Project knowledge-graph bridge for this resumed turn, re-applied each turn (the CLI doesn't
+    /// persist `--allowedTools` across `--resume`). See `RunSpec.knowledge`.
+    public let knowledge: KnowledgeToolHandlers?
     /// Monitor event delivery bridge for this resumed turn, re-applied each turn (the CLI doesn't
     /// persist `--allowedTools` across `--resume`). See `RunSpec.monitorEventSink`.
     public let monitorEventSink: MonitorEventSink?
@@ -1173,14 +1358,16 @@ public struct ResumeSpec: Sendable {
         allowMacVMComputer: Bool = false, allowLinuxVMExec: Bool = false,
         allowLinuxVMComputer: Bool = false, allowAgentContainers: Bool = false,
         orchestraActive: Bool = false,
-        orchestraSubagentSpawner: OrchestraSubagentSpawner? = nil,
-        blockingSubagentSpawner: OrchestraSubagentSpawner? = nil,
+        orchestraWorkerSpawner: OrchestraWorkerSpawner? = nil,
+        blockingWorkerSpawner: OrchestraWorkerSpawner? = nil,
         orchestraPlanHandler: OrchestraPlanHandler? = nil,
         orchestraSuperviseHandler: OrchestraSuperviseHandler? = nil,
         orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler? = nil,
         orchestraArchiveSubsessionHandler: OrchestraArchiveSubsessionHandler? = nil,
+        orchestraUpdateWorkerHandler: OrchestraUpdateWorkerHandler? = nil,
         orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
         meshMessaging: MeshMessagingHandlers? = nil,
+        knowledge: KnowledgeToolHandlers? = nil,
         monitorEventSink: MonitorEventSink? = nil,
         appendSystemPrompt: String? = nil
     ) {
@@ -1200,14 +1387,16 @@ public struct ResumeSpec: Sendable {
         self.allowLinuxVMComputer = allowLinuxVMComputer
         self.allowAgentContainers = allowAgentContainers
         self.orchestraActive = orchestraActive
-        self.orchestraSubagentSpawner = orchestraSubagentSpawner
-        self.blockingSubagentSpawner = blockingSubagentSpawner
+        self.orchestraWorkerSpawner = orchestraWorkerSpawner
+        self.blockingWorkerSpawner = blockingWorkerSpawner
         self.orchestraPlanHandler = orchestraPlanHandler
         self.orchestraSuperviseHandler = orchestraSuperviseHandler
         self.orchestraReplyToWorkerHandler = orchestraReplyToWorkerHandler
         self.orchestraArchiveSubsessionHandler = orchestraArchiveSubsessionHandler
+        self.orchestraUpdateWorkerHandler = orchestraUpdateWorkerHandler
         self.orchestraAskSupervisorHandler = orchestraAskSupervisorHandler
         self.meshMessaging = meshMessaging
+        self.knowledge = knowledge
         self.monitorEventSink = monitorEventSink
         self.appendSystemPrompt = appendSystemPrompt
     }
@@ -1250,6 +1439,14 @@ public protocol AgentBackend: Sendable {
     /// backend).
     func resolveProcessStall(stallID: String, kill: Bool) async
 
+    /// Tear down every background watch (`nucleic_monitor`) this session has armed, returning each
+    /// stopped watch's label. This is the user's deliberate end to a wait: a turn that ended with a
+    /// watch armed leaves the chat parked "Monitoring…" until the watch fires, and this is the Stop
+    /// that ends it. Silent by design — the person pressing Stop is looking at the chat, so waking
+    /// the agent for a turn that only says "your watches were stopped" buys nothing. Returns an
+    /// empty array when nothing was armed.
+    func stopArmedMonitors() async -> [String]
+
     /// Terminate the process/connection and release resources.
     func shutdown() async
 }
@@ -1262,6 +1459,10 @@ extension AgentBackend {
     /// Default: no host-command stall alerts to resolve. Backends that don't run host commands
     /// inherit this no-op.
     public func resolveProcessStall(stallID: String, kill: Bool) async {}
+
+    /// Default: nothing armed. Only the Claude backend owns `nucleic_monitor` watches; every other
+    /// backend inherits this no-op.
+    public func stopArmedMonitors() async -> [String] { [] }
 }
 
 public enum BackendError: Error, Sendable {

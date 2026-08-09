@@ -2,19 +2,26 @@
 
 Cloudflare Worker for Nucleic's cloud edge. See `docs/CLOUD_INFRA.md` for the full design.
 
-- **Phase A (now):** `POST /v1/heartbeat` — anonymous **DAI** (daily active installs) heartbeat →
-  Workers Analytics Engine (`nucleic_dai`). Indexed by a random install UUID, so it counts
-  installs, not users. `GET /health` for a liveness check.
-- **Phase B/C (later):** WebSocket relay (Durable Object `Room`) + APNS approval push. The relay
-  also writes a true daily-active-**user** metric (`nucleic_relay_dau`), indexed by `roomId` ≈
-  account — see [Relay DAU](#relay-dau) below.
+All three phases are **live in this one Worker** (`src/index.ts` routes by path):
+
+- **Phase A — telemetry:** `POST /v1/heartbeat` — anonymous **DAI** (daily active installs)
+  heartbeat → Workers Analytics Engine (`nucleic_dai`). Indexed by a random install UUID, so it
+  counts installs, not users. `GET /health` for a liveness check. (`src/heartbeat.ts`)
+- **Phase B — relay:** the WebSocket relay on the `Room` Durable Object, with device enrollment
+  and the membership/connection token ladder. (`src/room.ts`, `src/relayEnroll.ts`,
+  `src/relayToken.ts`.) It also writes a true daily-active-**user** metric
+  (`nucleic_relay_dau`), indexed by `roomId` ≈ account — see [Relay DAU](#relay-dau) below.
+- **Phase C — push:** APNS approval wakes, Live Activity start/update, and reconnect nudges.
+  (`src/push.ts`, `src/apns.ts`.)
+- Plus the **trusted-tester** application flow (`src/testers.ts`), documented at the end.
 
 ## Develop
 
 ```sh
 npm install
 npm run typecheck      # tsc --noEmit
-npm test               # vitest — unit tests for the payload validator
+npm test               # node --test over test/*.ts — heartbeat, relay tokens + enroll,
+                       #   room, push, apns, testers
 npm run check          # wrangler deploy --dry-run (bundles, no upload, no auth)
 npm run dev            # local server at http://localhost:8787
 ```
@@ -32,9 +39,15 @@ curl -i -XPOST http://localhost:8787/v1/heartbeat \
 
 ## Provision (one-time, Cloudflare dashboard / API)
 
-1. Ensure the **`blakeslee.xyz` zone** is on this account (the `routes` custom domain needs it).
-2. Deploy: `npm run deploy` — provisions `api.nucleic.blakeslee.xyz` + cert and creates the
-   `nucleic_dai` (and, once the relay is live, `nucleic_relay_dau`) dataset on first write.
+Bindings in `wrangler.jsonc`: AE datasets `NUCLEIC_DAI` + `NUCLEIC_RELAY_DAU`; the `ROOMS`
+Durable Object namespace (SQLite-backed `Room`); KV `NUCLEIC_RELAY_TOKENS`,
+`NUCLEIC_PUSH_TOKENS`, `NUCLEIC_TESTER_APPS`; the `OWNER_EMAIL` `send_email` binding; and both
+custom-domain routes (`api.` and `relay.nucleic.blakeslee.xyz`) onto this one Worker. Steps 1–2
+below cover the base; the relay/APNS and tester secrets have their own sections.
+
+1. Ensure the **`blakeslee.xyz` zone** is on this account (the `routes` custom domains need it).
+2. Deploy: `npm run deploy` — provisions both custom domains + certs and creates the `nucleic_dai`
+   and `nucleic_relay_dau` datasets on first write.
 3. Query DAI — daily active **installs** (AE SQL API), e.g. last 30 days split by platform:
 
    ```sql
@@ -60,7 +73,7 @@ curl -i -XPOST http://localhost:8787/v1/heartbeat \
 | `arch` | `blob6` |
 | `locale` | `blob7` |
 
-## Relay + APNS (Phase B/C)
+## Relay + APNS (Phase B/C — shipped)
 
 The relay is **E2EE-opaque**: binary WebSocket frames are forwarded byte-for-byte and never
 inspected (Noise runs end-to-end through it). A separate *text* control plane carries non-secret
@@ -98,6 +111,13 @@ ORDER BY d
 | `POST /v1/relay/revoke` | `RELAY_ADMIN_SECRET` | Revoke a device on unpair (`{deviceId}`) |
 | `POST /v1/push/notify` | `RELAY_ADMIN_SECRET` | Out-of-band APNS wake for `{deviceId}` |
 
+The Worker has grown past this table; `src/index.ts` is the authoritative route list. Also live:
+`POST /v1/relay/enroll/challenge` + `/v1/relay/enroll` (proof-of-possession — the host proves it
+holds the X25519 static key its `roomId` derives from before it may mint tokens), `POST
+/v1/relay/roomlog` (the room's structural event trail for the host's mesh-log export), `POST
+/v1/host/enroll` and `/v1/push/register` (device push-token registration), and `POST
+/v1/push/clear`, `/v1/push/liveActivity`, `/v1/push/liveActivityAdopt`, `/v1/push/reconnect`.
+
 Control-plane frames (text JSON over the room socket):
 - phone → relay: `{"t":"register","pushToken":"<hex>","env":"sandbox|production"}`
 - host → relay: `{"t":"wake","deviceId":"<id>"}` — pushes only if that device's socket is absent
@@ -110,8 +130,9 @@ Control-plane frames (text JSON over the room socket):
 2. **Relay secrets:** `wrangler secret put RELAY_TOKEN_SECRET` (random 32+ bytes), `RELAY_ADMIN_SECRET`.
 3. **APNS:** create a `.p8` auth key (Apple Developer → Keys, Push enabled), then
    `wrangler secret put APNS_KEY_P8` (paste the PEM), `APNS_KEY_ID`, `APNS_TEAM_ID` (`L7UDTQ6F5W`),
-   `APNS_TOPIC` (`xyz.blakeslee.nucleic.remote`), `APNS_ENV` (`sandbox` for TestFlight/dev, `production` for App Store).
-4. Enable **Push Notifications** on the `xyz.blakeslee.nucleic.remote` App ID; ship the iOS app with `aps-environment`.
+   `APNS_TOPIC` (`xyz.blakeslee.nucleic-remote` — the app's real bundle id; a mistyped topic is
+   silently undeliverable), `APNS_ENV` (`sandbox` for TestFlight/dev, `production` for App Store).
+4. Enable **Push Notifications** on the `xyz.blakeslee.nucleic-remote` App ID; ship the iOS app with `aps-environment`.
 5. `npm run deploy` (creates the `Room` DO on first deploy).
 
 ### Smoke test (after deploy)

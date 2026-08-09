@@ -173,12 +173,13 @@ public actor ACPBackend: AgentBackend {
             allowLinuxVMComputer: resume.allowLinuxVMComputer,
             allowAgentContainers: resume.allowAgentContainers,
             orchestraActive: resume.orchestraActive,
-            orchestraSubagentSpawner: resume.orchestraSubagentSpawner,
-            blockingSubagentSpawner: resume.blockingSubagentSpawner,
+            orchestraWorkerSpawner: resume.orchestraWorkerSpawner,
+            blockingWorkerSpawner: resume.blockingWorkerSpawner,
             orchestraPlanHandler: resume.orchestraPlanHandler,
             orchestraSuperviseHandler: resume.orchestraSuperviseHandler,
             orchestraReplyToWorkerHandler: resume.orchestraReplyToWorkerHandler,
             orchestraArchiveSubsessionHandler: resume.orchestraArchiveSubsessionHandler,
+            orchestraUpdateWorkerHandler: resume.orchestraUpdateWorkerHandler,
             orchestraAskSupervisorHandler: resume.orchestraAskSupervisorHandler,
             meshMessaging: resume.meshMessaging,
             appendSystemPrompt: resume.appendSystemPrompt)
@@ -749,6 +750,25 @@ public actor ACPBackend: AgentBackend {
         func reply(_ decision: Decision) async {
             let outcome = GrokACPDecisionMapping.permissionOutcome(for: decision, options: options)
             try? await rpc.reply(to: request.id, result: .object(["outcome": outcome]))
+        }
+
+        // Misrouted-prompt guard (docs/PROJECT_MISROUTE.md), ahead of the locks and the auto-allows:
+        // a call reaching into another Nucleic project means the prompt was typed in the wrong
+        // project, so refuse it and let the store raise the card and halt the run.
+        if let conflictCoordinator, let sessionID {
+            let match: ProjectMisrouteMatch?
+            if toolName == "Bash", let command = input["command"]?.stringValue {
+                match = await conflictCoordinator.checkProjectScope(
+                    sessionID: sessionID, command: command, workdir: agentShellWorkdir)
+            } else {
+                match = await conflictCoordinator.checkProjectScope(
+                    sessionID: sessionID,
+                    paths: RiskClassifier.referencedPaths(toolName: toolName, input: input))
+            }
+            if let match {
+                await reply(.deny(reason: ProjectMisroutePrompt.denial(match: match)))
+                return
+            }
         }
 
         // Raw-shell writes take real locks instead of being refused (shared with Claude/Codex;

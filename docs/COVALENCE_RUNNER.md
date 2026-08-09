@@ -277,6 +277,11 @@
 
 ## 1. Thesis
 
+**Covalence Cloud** is the product name this ships under — what the app calls the feature in
+`Settings ▸ Covalence ▸ Covalence Cloud` (`RemoteAccessView.swift:160,192-193`) and what the
+dispatch surfaces say. A *runner* is one instance of it; use "Covalence Cloud" for the feature
+and "runner" for the host, as the code does.
+
 A runner is **just another mesh host**. `PeerKind.cloud` already exists, `PeerCapabilities
 {canHost, canRunAgents}` already describe it, the relay (live at
 `relay.nucleic.blakeslee.xyz`) already routes to any host that enrolls with proof-of-possession

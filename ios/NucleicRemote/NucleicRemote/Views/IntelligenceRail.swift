@@ -527,7 +527,7 @@ struct IntelligenceRail: View {
             + "thorough results and cost more. Swipe up or down to change it."
         if orchestraAvailable {
             hint += " The stop past \(catalog.displayName(forLevel: maxRawLevel)) is "
-                + "\(catalog.orchestraDisplayName), which fans work out to parallel subagents."
+                + "\(catalog.orchestraDisplayName), which fans work out to parallel workers."
         }
         return hint
     }

@@ -1,5 +1,10 @@
 import Foundation
 
+/// Reads the project knowledge graph's digest, already rendered as briefing text. `nil` means the
+/// digest could not be read this turn — the caller simply omits the section rather than blocking
+/// the run on a store that isn't answering.
+public typealias KnowledgeDigestProvider = @Sendable () async -> String?
+
 /// The hub for ONE session and the **single writer** of its state (RUNTIME §1-2).
 ///
 /// It consumes the backend's `AgentEvent` stream on one task, stamps each event
@@ -27,23 +32,26 @@ public actor SessionController {
     /// store failure never corrupts the canonical transcript or the live fan-out.
     private let metadataStore: (any SessionMetadataStore)?
     /// Optional Nucleic-managed worker spawner for Orchestra. The app supplies this so the
-    /// backend's MCP tool can create ordinary observed Nucleic sessions for subagents.
-    private let orchestraSubagentSpawner: OrchestraSubagentSpawner?
-    /// Optional Nucleic-managed **blocking** subagent spawner. Supplied for every session; exposed as
-    /// the `nucleic_subagent` tool (blocking shape) only when this session is on a Nucleic Control
-    /// project and is NOT an active Orchestra supervisor — see `activeBlockingSubagentSpawner`. Lets
-    /// ordinary (non-Orchestra) sessions route their subagents through observed Nucleic sessions too.
-    private let blockingSubagentSpawner: OrchestraSubagentSpawner?
+    /// backend's MCP tool can create ordinary observed Nucleic sessions for workers.
+    private let orchestraWorkerSpawner: OrchestraWorkerSpawner?
+    /// Optional Nucleic-managed **blocking** worker spawner. Supplied for every session; exposed as
+    /// the `nucleic_worker` tool (blocking shape) only when this session is on a Nucleic Control
+    /// project and is NOT an active Orchestra supervisor — see `activeBlockingWorkerSpawner`. Lets
+    /// ordinary (non-Orchestra) sessions route their delegated work through observed Nucleic sessions too.
+    private let blockingWorkerSpawner: OrchestraWorkerSpawner?
     /// Supervisor-side Orchestra plan handler — exposed as `nucleic_delegate_plan` while this session
     /// is an active supervisor. Takes the orchestrator's whole batched task list and spawns a worker
     /// per task. Supplied for every session; gated by `orchestraActive` like the spawner.
     private let orchestraPlanHandler: OrchestraPlanHandler?
     /// Supervisor-side Orchestra drive/reply handlers — exposed as `nucleic_supervise` /
     /// `nucleic_reply_to_worker` while this session is an active supervisor. Supplied for every
-    /// session; gated by `orchestraActive` like `orchestraSubagentSpawner`.
+    /// session; gated by `orchestraActive` like `orchestraWorkerSpawner`.
     private let orchestraSuperviseHandler: OrchestraSuperviseHandler?
     private let orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler?
     private let orchestraArchiveSubsessionHandler: OrchestraArchiveSubsessionHandler?
+    /// Supervisor-side: change a LIVE worker's write scope or batch (`nucleic_update_worker`,
+    /// LOCKING §11.5), so a worker refused an out-of-scope edit can be unblocked mid-run.
+    private let orchestraUpdateWorkerHandler: OrchestraUpdateWorkerHandler?
     /// Worker-side Orchestra handler — exposed as `nucleic_ask_supervisor`. Supplied ONLY for a
     /// machine-spawned worker session, so its presence is what marks this run as a worker (it drives
     /// both the worker briefing and the tool). See `orchestraRole`.
@@ -56,6 +64,14 @@ public actor SessionController {
     /// when supplied. The app supplies it unconditionally; the backend uses it to re-invoke this
     /// session as a fresh turn when an armed monitor fires. See `MonitorEventSink`.
     private let monitorEventSink: MonitorEventSink?
+    /// Project knowledge-graph tool bridge — exposed as `nucleic_knowledge_search` / `_get` /
+    /// `_add` / `_edit` on every run when supplied. The app supplies it for any chat on a real,
+    /// persisted project; a Scratch chat gets `nil` and sees none of the four tools.
+    private let knowledgeHandlers: KnowledgeToolHandlers?
+    /// Reads the project graph's digest for the environment briefing, rendered ready to append.
+    /// Supplied alongside ``knowledgeHandlers``; returns `nil` when the digest can't be read, which
+    /// simply omits the section for that turn.
+    private let knowledgeDigestProvider: KnowledgeDigestProvider?
     /// App-wide serialized Claude OAuth broker. Nil in tests and host-only configurations.
     private let claudeCredentialBroker: ClaudeCredentialBroker?
 
@@ -115,15 +131,18 @@ public actor SessionController {
         worktree: Worktree? = nil,
         metadataStore: (any SessionMetadataStore)? = nil,
         conversational: Bool = false,
-        orchestraSubagentSpawner: OrchestraSubagentSpawner? = nil,
-        blockingSubagentSpawner: OrchestraSubagentSpawner? = nil,
+        orchestraWorkerSpawner: OrchestraWorkerSpawner? = nil,
+        blockingWorkerSpawner: OrchestraWorkerSpawner? = nil,
         orchestraPlanHandler: OrchestraPlanHandler? = nil,
         orchestraSuperviseHandler: OrchestraSuperviseHandler? = nil,
         orchestraReplyToWorkerHandler: OrchestraReplyToWorkerHandler? = nil,
         orchestraArchiveSubsessionHandler: OrchestraArchiveSubsessionHandler? = nil,
+        orchestraUpdateWorkerHandler: OrchestraUpdateWorkerHandler? = nil,
         orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
         meshMessagingHandlers: MeshMessagingHandlers? = nil,
         monitorEventSink: MonitorEventSink? = nil,
+        knowledgeHandlers: KnowledgeToolHandlers? = nil,
+        knowledgeDigestProvider: KnowledgeDigestProvider? = nil,
         claudeCredentialBroker: ClaudeCredentialBroker? = nil,
         initialHistory: [AgentEvent] = [],
         initialPendingApprovals: [ApprovalRequest] = [],
@@ -137,15 +156,18 @@ public actor SessionController {
         self.worktree = worktree
         self.metadataStore = metadataStore
         self.conversational = conversational
-        self.orchestraSubagentSpawner = orchestraSubagentSpawner
-        self.blockingSubagentSpawner = blockingSubagentSpawner
+        self.orchestraWorkerSpawner = orchestraWorkerSpawner
+        self.blockingWorkerSpawner = blockingWorkerSpawner
         self.orchestraPlanHandler = orchestraPlanHandler
         self.orchestraSuperviseHandler = orchestraSuperviseHandler
         self.orchestraReplyToWorkerHandler = orchestraReplyToWorkerHandler
         self.orchestraArchiveSubsessionHandler = orchestraArchiveSubsessionHandler
+        self.orchestraUpdateWorkerHandler = orchestraUpdateWorkerHandler
         self.orchestraAskSupervisorHandler = orchestraAskSupervisorHandler
         self.meshMessagingHandlers = meshMessagingHandlers
         self.monitorEventSink = monitorEventSink
+        self.knowledgeHandlers = knowledgeHandlers
+        self.knowledgeDigestProvider = knowledgeDigestProvider
         self.claudeCredentialBroker = claudeCredentialBroker
         self.history = initialHistory  // replayed transcript for a resumed session
         self.latestContextSwitchDividerSeq = initialHistory.last(
@@ -389,26 +411,26 @@ public actor SessionController {
         return nil
     }
 
-    /// The subagent spawner to hand the backend this turn: the injected `orchestraSubagentSpawner`
+    /// The worker spawner to hand the backend this turn: the injected `orchestraWorkerSpawner`
     /// only while Orchestra is active (selected, on a Control project), otherwise `nil` so the
-    /// backend exposes no `nucleic_subagent` tool. Gated by `orchestraActive` for the same reason.
-    private var activeOrchestraSubagentSpawner: OrchestraSubagentSpawner? {
-        orchestraActive ? orchestraSubagentSpawner : nil
+    /// backend exposes no `nucleic_worker` tool. Gated by `orchestraActive` for the same reason.
+    private var activeOrchestraWorkerSpawner: OrchestraWorkerSpawner? {
+        orchestraActive ? orchestraWorkerSpawner : nil
     }
 
-    /// The **blocking** subagent spawner to hand the backend this turn — exposed as the
-    /// `nucleic_subagent` tool (blocking shape, a native-Task drop-in) on any Nucleic Control run that
-    /// is NOT an active Orchestra supervisor. That covers ordinary chats (so their subagents become
-    /// observed Nucleic sessions in the Subagents panel) and worker sessions (so a worker's own nested
-    /// subagents are managed too). `nil` for an active supervisor (it uses the non-blocking spawner
+    /// The **blocking** worker spawner to hand the backend this turn — exposed as the
+    /// `nucleic_worker` tool (blocking shape, a native-Task drop-in) on any Nucleic Control run that
+    /// is NOT an active Orchestra supervisor. That covers ordinary chats (so their delegated work becomes
+    /// observed Nucleic sessions in the Workers panel) and worker sessions (so a worker's own nested
+    /// delegations are managed too). `nil` for an active supervisor (it uses the non-blocking spawner
     /// with the supervise loop) and off-Control (native Task/Agent stay untouched there).
-    private var activeBlockingSubagentSpawner: OrchestraSubagentSpawner? {
+    private var activeBlockingWorkerSpawner: OrchestraWorkerSpawner? {
         guard project?.isNucleicControlled == true, !orchestraActive else { return nil }
-        return blockingSubagentSpawner
+        return blockingWorkerSpawner
     }
 
     /// The supervisor-side drive/reply handlers to hand the backend this turn — exposed only while
-    /// Orchestra is active, alongside the subagent spawner.
+    /// Orchestra is active, alongside the worker spawner.
     private var activeOrchestraPlanHandler: OrchestraPlanHandler? {
         orchestraActive ? orchestraPlanHandler : nil
     }
@@ -421,16 +443,28 @@ public actor SessionController {
     private var activeOrchestraArchiveSubsessionHandler: OrchestraArchiveSubsessionHandler? {
         orchestraActive ? orchestraArchiveSubsessionHandler : nil
     }
+    private var activeOrchestraUpdateWorkerHandler: OrchestraUpdateWorkerHandler? {
+        orchestraActive ? orchestraUpdateWorkerHandler : nil
+    }
 
     /// The system prompt appended to a run: the sandbox build guidance (when sandboxed), the
-    /// nvrsion version-control guidance (when this chat edits the shared trunk), and — for an
-    /// Orchestra run — the standing prompt for its role (the supervisor's consent or the worker's
-    /// briefing). Re-applied on every start / resume because the CLI doesn't persist
+    /// nvrsion version-control guidance (when this chat edits the shared trunk), the project
+    /// knowledge-graph briefing (when this chat has a graph), and — for an Orchestra run — the
+    /// standing prompt for its role (the supervisor's consent or the worker's briefing).
+    /// Re-applied on every start / resume because the CLI doesn't persist
     /// `--append-system-prompt`, which keeps these in effect as the per-turn reminders.
-    private var appendedSystemPrompt: String? {
-        // Build + version-control guidance both describe this run's environment; join them as the
-        // `environment` paragraph(s) the orchestration combiner appends the role prompt after.
-        let environment = [environmentSystemPrompt, nvrsionSystemPrompt]
+    ///
+    /// `knowledgeBriefing` is passed in rather than read here because fetching the digest is
+    /// asynchronous and this is not: the callers take it at the same async point they prepare the
+    /// container spec (``knowledgeBriefingText()``).
+    private func appendedSystemPrompt(knowledgeBriefing: String? = nil) -> String? {
+        // Build + version-control guidance and the knowledge digest all describe this run's
+        // environment; join them as the `environment` paragraph(s) the orchestration combiner
+        // appends the role prompt after.
+        let environment = [
+            environmentSystemPrompt, nvrsionSystemPrompt,
+            Self.knowledgeSystemPrompt(briefing: knowledgeBriefing),
+        ]
             .compactMap { $0 }
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             .joined(separator: "\n\n")
@@ -438,6 +472,30 @@ public actor SessionController {
             environment: environment.isEmpty ? nil : environment,
             role: orchestraRole)
     }
+
+    /// The knowledge-graph paragraph of the environment briefing, or `nil` when there is nothing to
+    /// say. `KnowledgeDigest.renderBriefing()` already names the tools and carries the doctrine —
+    /// including for an empty graph, which is exactly the case that most needs telling — so this
+    /// adds no framing of its own beyond making the paragraph its own block. A `nil` or blank
+    /// briefing (the digest fetch failed) omits the section entirely; nothing here can throw or
+    /// block a turn.
+    static func knowledgeSystemPrompt(briefing: String?) -> String? {
+        guard let briefing, !briefing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return nil }
+        return briefing
+    }
+
+    /// Fetch this turn's knowledge briefing, or `nil` when the session has no graph or the store
+    /// doesn't answer in time. Bounded by ``knowledgeDigestTimeout`` for the same reason the
+    /// provider swallows its errors: a wedged SQLite handle must cost the briefing a paragraph, not
+    /// cost the user their turn.
+    private func knowledgeBriefingText() async -> String? {
+        guard knowledgeHandlers != nil, let knowledgeDigestProvider else { return nil }
+        return await withTimeout(Self.knowledgeDigestTimeout) { await knowledgeDigestProvider() }
+    }
+
+    /// How long a turn will wait on the knowledge digest before starting without it.
+    static let knowledgeDigestTimeout: TimeInterval = 3
 
     /// Whether this chat edits the project's shared **nvrsion** trunk (NVRSION) rather than a
     /// private per-session worktree — its working dir *is* the trunk. Mirrors
@@ -1258,10 +1316,31 @@ public actor SessionController {
         session.lastTurnDisposition = nil  // new turn — the prior turn's disposition is stale
         session.updatedAt = now()
         if prompt.plainText?.isEmpty == false { session.lastUserMessageAt = now() }
+        // Echo the user's turn *before* the preparation awaits below, not after them. Preparing a
+        // turn can take seconds (a parent-branch merge, a container spec whose credential broker may
+        // hit the network), and until this lands the transcript is empty — so a chat opened on send
+        // showed a blank pane and the message appeared to arrive late. Routing provenance is
+        // snapshotted here for the same reason it used to be snapshotted below: a model change after
+        // this point must not rewrite what this prompt actually ran with.
+        if let userChunk = prompt.plainText.flatMap({ $0.isEmpty ? nil : makeUserChunk($0) }) {
+            // A new run reopens the fan-out (`consume` does this too, and does it again below): the
+            // echo must reach live subscribers even when a preceding one-shot run closed it.
+            fanoutFinished = false
+            await ingest(synthetic(.userText(userChunk)))
+        }
         await syncParentBeforeRestart(ifLastTurnAutoshipped: restartingAfterAutoship)
         let container = await preparedContainerSpec()
+        // The same async seam the container spec uses: the knowledge digest is read once per turn,
+        // here, and threaded into the (synchronous) briefing assembly below.
+        let knowledgeBriefing = await knowledgeBriefingText()
         preparingTurn = false
-        guard runTask == nil, !session.status.isTerminal else { return }
+        guard runTask == nil, !session.status.isTerminal else {
+            // Abandoning the turn after reopening the fan-out above: with no run to feed them,
+            // subscribers would park forever, so close them — unless another run took over during
+            // the preparation, in which case they are its to finish.
+            if runTask == nil { finishSubscribers() }
+            return
+        }
         let run = RunSpec(
             sessionID: session.id,
             worktree: worktreePath,
@@ -1278,20 +1357,21 @@ public actor SessionController {
             allowLinuxVMComputer: allowsLinuxVMComputer,
             allowAgentContainers: allowsAgentContainers,
             orchestraActive: orchestraActive,
-            orchestraSubagentSpawner: activeOrchestraSubagentSpawner,
-            blockingSubagentSpawner: activeBlockingSubagentSpawner,
+            orchestraWorkerSpawner: activeOrchestraWorkerSpawner,
+            blockingWorkerSpawner: activeBlockingWorkerSpawner,
             orchestraPlanHandler: activeOrchestraPlanHandler,
             orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
             orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
             orchestraArchiveSubsessionHandler: activeOrchestraArchiveSubsessionHandler,
+            orchestraUpdateWorkerHandler: activeOrchestraUpdateWorkerHandler,
             orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
             meshMessaging: meshMessagingHandlers,
+            knowledge: knowledgeHandlers,
             monitorEventSink: monitorEventSink,
-            appendSystemPrompt: appendedSystemPrompt)
-        // Snapshot routing provenance before the asynchronous stream task begins. A slider/model
-        // change after launch must not rewrite what this prompt actually ran with.
-        let userChunk = prompt.plainText.flatMap { $0.isEmpty ? nil : makeUserChunk($0) }
-        consume(backend.start(run), injectingUserChunk: userChunk)
+            appendSystemPrompt: appendedSystemPrompt(knowledgeBriefing: knowledgeBriefing))
+        // The user's turn is already in the transcript (echoed above, before the preparation
+        // awaits), so nothing is injected here.
+        consume(backend.start(run), injectingUserChunk: nil)
     }
 
     /// Reattach to the backend's native session and continue from `lastSeq + 1`.
@@ -1306,6 +1386,7 @@ public actor SessionController {
         session.updatedAt = now()
         await syncParentBeforeRestart(ifLastTurnAutoshipped: restartingAfterAutoship)
         let container = await preparedContainerSpec()
+        let knowledgeBriefing = await knowledgeBriefingText()
         preparingTurn = false
         guard runTask == nil, !session.status.isTerminal else { return }
         let spec = ResumeSpec(
@@ -1320,16 +1401,18 @@ public actor SessionController {
             allowLinuxVMComputer: allowsLinuxVMComputer,
             allowAgentContainers: allowsAgentContainers,
             orchestraActive: orchestraActive,
-            orchestraSubagentSpawner: activeOrchestraSubagentSpawner,
-            blockingSubagentSpawner: activeBlockingSubagentSpawner,
+            orchestraWorkerSpawner: activeOrchestraWorkerSpawner,
+            blockingWorkerSpawner: activeBlockingWorkerSpawner,
             orchestraPlanHandler: activeOrchestraPlanHandler,
             orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
             orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
             orchestraArchiveSubsessionHandler: activeOrchestraArchiveSubsessionHandler,
+            orchestraUpdateWorkerHandler: activeOrchestraUpdateWorkerHandler,
             orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
             meshMessaging: meshMessagingHandlers,
+            knowledge: knowledgeHandlers,
             monitorEventSink: monitorEventSink,
-            appendSystemPrompt: appendedSystemPrompt)
+            appendSystemPrompt: appendedSystemPrompt(knowledgeBriefing: knowledgeBriefing))
         consume(backend.resume(spec), injectingUserChunk: nil)
     }
 
@@ -1489,6 +1572,7 @@ public actor SessionController {
         session.updatedAt = now()
         await syncParentBeforeRestart(ifLastTurnAutoshipped: restartingAfterAutoship)
         let container = await preparedContainerSpec()
+        let knowledgeBriefing = await knowledgeBriefingText()
         preparingTurn = false
         guard runTask == nil, !session.status.isTerminal else { return }
         if let backendSessionID = session.backendSessionID {
@@ -1503,16 +1587,18 @@ public actor SessionController {
                 allowLinuxVMComputer: allowsLinuxVMComputer,
                 allowAgentContainers: allowsAgentContainers,
                 orchestraActive: orchestraActive,
-                orchestraSubagentSpawner: activeOrchestraSubagentSpawner,
-                blockingSubagentSpawner: activeBlockingSubagentSpawner,
+                orchestraWorkerSpawner: activeOrchestraWorkerSpawner,
+                blockingWorkerSpawner: activeBlockingWorkerSpawner,
                 orchestraPlanHandler: activeOrchestraPlanHandler,
                 orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
                 orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
                 orchestraArchiveSubsessionHandler: activeOrchestraArchiveSubsessionHandler,
+                orchestraUpdateWorkerHandler: activeOrchestraUpdateWorkerHandler,
                 orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
                 meshMessaging: meshMessagingHandlers,
+                knowledge: knowledgeHandlers,
                 monitorEventSink: monitorEventSink,
-                appendSystemPrompt: appendedSystemPrompt)
+                appendSystemPrompt: appendedSystemPrompt(knowledgeBriefing: knowledgeBriefing))
             consume(backend.resume(spec), injectingUserChunk: nil)
         } else {
             // No turn has run yet → this message starts the session.
@@ -1527,16 +1613,18 @@ public actor SessionController {
                 allowLinuxVMComputer: allowsLinuxVMComputer,
                 allowAgentContainers: allowsAgentContainers,
                 orchestraActive: orchestraActive,
-                orchestraSubagentSpawner: activeOrchestraSubagentSpawner,
-                blockingSubagentSpawner: activeBlockingSubagentSpawner,
+                orchestraWorkerSpawner: activeOrchestraWorkerSpawner,
+                blockingWorkerSpawner: activeBlockingWorkerSpawner,
                 orchestraPlanHandler: activeOrchestraPlanHandler,
                 orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
                 orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
                 orchestraArchiveSubsessionHandler: activeOrchestraArchiveSubsessionHandler,
+                orchestraUpdateWorkerHandler: activeOrchestraUpdateWorkerHandler,
                 orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
                 meshMessaging: meshMessagingHandlers,
+                knowledge: knowledgeHandlers,
                 monitorEventSink: monitorEventSink,
-                appendSystemPrompt: appendedSystemPrompt)
+                appendSystemPrompt: appendedSystemPrompt(knowledgeBriefing: knowledgeBriefing))
             consume(backend.start(run), injectingUserChunk: nil)
         }
     }
@@ -1904,6 +1992,28 @@ public actor SessionController {
         await backend.resolveProcessStall(stallID: stallID, kill: kill)
     }
 
+    /// End a background wait on the user's say-so: tear down every armed `nucleic_monitor` watch and
+    /// settle the turn that was parked on them. Returns each stopped watch's label (empty when none
+    /// were armed) so the caller can name them in the transcript.
+    ///
+    /// The disposition move is the point. A turn that ended waiting on a watch is stamped
+    /// `.waitingBackground` — "Monitoring…", neither done nor blocked on you — and nothing else would
+    /// ever clear it once the watches are gone: the disposition classifier is skipped for a background
+    /// wait, and the watch that would have re-invoked the agent no longer exists. Re-stamping it
+    /// `.completed` here is what retires the sidebar label and the composer's card. Only that exact
+    /// disposition is touched, so a turn that has since moved on (a new run, a fresh classification)
+    /// is left alone.
+    public func stopBackgroundWatches() async -> [String] {
+        let stopped = await backend.stopArmedMonitors()
+        guard session.status == .awaitingInput,
+              session.lastTurnDisposition == .waitingBackground
+        else { return stopped }
+        session.lastTurnDisposition = .completed
+        session.updatedAt = now()
+        try? await metadataStore?.saveSession(session)
+        return stopped
+    }
+
     // MARK: - Config (applies to subsequent turns)
 
     /// Finish configuring a newly-created chat whose automatic model route was still pending when
@@ -2074,6 +2184,15 @@ public actor SessionController {
         // Autoship can't run without auto-approval (an agent that blocks on every tool
         // call never reaches a clean "done" to ship from); turning auto off turns it off.
         if !auto { session.autoShip = false }
+        session.updatedAt = now()
+        try? await metadataStore?.saveSession(session)
+    }
+
+    /// Move this Orchestra worker into a different batch group (LOCKING §11.5) — the persisted half
+    /// of `OrchestraWorkerCoordinator.reassign`, so the Workers panel regroups the row and the
+    /// change survives a relaunch rather than living only in the supervisor's live coordinator.
+    public func setOrchestraBatch(_ placement: OrchestraBatchPlacement?) async {
+        session.orchestraBatch = placement
         session.updatedAt = now()
         try? await metadataStore?.saveSession(session)
     }

@@ -3,9 +3,14 @@
 Implementation notes for **Grok Build** (xAI's terminal coding agent) as a first-class
 `AgentBackend` alongside Claude Code and Codex.
 
+**Status:** shipped; doc updated 2026-08-07. The adapter is live for both host and containerized
+runs; §§2, 4, 5 are the original plan and are kept for the reasoning, annotated with what actually
+landed. §6 is authoritative for current behavior.
+
 **Confidence key:** ✅ documented/stable · 🟡 observed/SDK-derived, pin before shipping ·
 🔴 inferred, **a live-capture spike must record a real sample** (the M0 methodology —
-see [M0_RESULTS](M0_RESULTS.md)). Treat 🔴/🟡 as the validation backlog, not as fact.
+see [M0_RESULTS](M0_RESULTS.md)). Every 🔴 below has since been settled against the real CLI
+(§6.1) — read the remaining marks as version-drift risk, not as unbuilt work.
 
 ---
 
@@ -29,12 +34,16 @@ see [M0_RESULTS](M0_RESULTS.md)). Treat 🔴/🟡 as the validation backlog, not
 
 The codebase was designed for this. There is a documented
 [`AgentBackend`](../Sources/NucleicCore/Backend.swift) protocol, a `BackendID` enum that already
-anticipates multiple agents
-([`claudeCode`/`codex`/`codexExec`](../Sources/NucleicProtocol/CoreIdentifiers.swift)), a
+anticipates multiple agents (when this was written: `claudeCode`/`codex`/`codexExec`; today nine
+cases — `claudeCode`, `codex`, `codexExec`, `grok`, `opencode`, `openclaw`, `hermes`,
+`cursorAgent`, `acp` — see
+[CoreIdentifiers.swift](../Sources/NucleicProtocol/CoreIdentifiers.swift)), a
 per-session `BackendFactory` seam in `AppStore`, per-project `defaultBackend`
 ([Project.swift](../Sources/NucleicCore/Project.swift)), and an [ADAPTERS](ADAPTERS.md) doc whose
-thesis is "wildly different wire formats converge by design." Codex is already stubbed in the enum
-and Settings as "coming soon"; Grok follows the same paved path.
+thesis is "wildly different wire formats converge by design." Codex was, when this was written,
+stubbed in the enum and Settings as "coming soon"; Grok followed the same paved path. (Both have
+since shipped: `CodexAppServerBackend` and `CodexExecBackend` are real backends, as is
+`GrokBuildBackend`.)
 
 Grok Build is unusually convenient because it deliberately mirrors Claude Code's CLI surface
 (`grok -p --output-format streaming-json`, `--permission-mode default|plan|acceptEdits|…`, MCP
@@ -76,7 +85,11 @@ Docs.
 
 ---
 
-## 2. Validation backlog (🔴 — a live capture must settle these before adapter code)
+## 2. Validation backlog — **settled** (kept for the reasoning)
+
+> All five were settled against the real CLI and are recorded in §6.1; items 1–4 by
+> `grok --help` + live turns (2026-06-21), item 5 by the container seeding that has since shipped
+> (§5 Phase 4). Nothing here is outstanding.
 
 The same five unknowns that the M0 spike settled for Claude, restated for Grok:
 
@@ -137,8 +150,9 @@ approval-callback endpoint, and the catalog/UI/factory glue.
 > coordinator resolves it. `bypassPermissions` avoids a second CLI prompt, while Grok continues
 > to enforce deny rules and hooks.
 
-This determines scope. **Target the interactive hook bridge (Tier A), with a non-interactive
-fallback (Tier B) for v1 if the spike forces it.**
+This determined scope. The plan was to **target the interactive hook bridge (Tier A), with a
+non-interactive fallback (Tier B) if the spike forced it.** Tier A landed; Tier B was never built
+and there is no `BackendID.grokExec`.
 
 - **Tier A — interactive (target).** A generated PreToolUse hook posts each gated tool call to
   Nucleic's existing per-session, bearer-token-gated local HTTP server. The handler suspends on
@@ -210,12 +224,15 @@ samples. **Settle Tier A vs B here.**
   `XAI_API_KEY` in the environment. Add a blank-key guard symmetric to the existing
   `ANTHROPIC_API_KEY` purge in [`NucleicApp` init](../Sources/NucleicApp/NucleicApp.swift) only if
   the spike shows a blank `XAI_API_KEY` causes the same 401-preference problem.
-- **Sandboxed (defer for v1):** generalize
-  [`SessionController.containerSpec`](../Sources/NucleicCore/SessionController.swift) to seed a
-  Grok-home (`~/.grok`) and forward `XAI_API_KEY`/config-dir — the Grok analog of the claude-home
-  seeding. Reasonable to ship Grok **host-only first** and add container support in a follow-up.
-  Settings already has a per-agent auth model
-  ([`ControlAuthMode`](../Sources/NucleicCore/Project.swift)) to extend.
+- **Sandboxed — ✅ shipped** (was "defer for v1"; the follow-up landed). The generalization went
+  in as planned: [`SessionController`](../Sources/NucleicCore/SessionController.swift) seeds the
+  agent home from the host's `.grok` for a `.grok` session (skipping `sessions`/`logs`, and
+  `skills`/`plugins` unless externally allowed) via the same `seedAgentHome` the other backends
+  use; [`ContainerManager`](../Sources/NucleicCore/Container/ContainerManager.swift) maps `.grok`
+  to its own `xaiControlContainerName` control container; and `GrokBuildBackend` brings the
+  container up through `ContainerControlPlane` so the PreToolUse hook reaches the approval server
+  over the relayed vsock socket instead of loopback. Settings' per-agent auth model
+  ([`ControlAuthMode`](../Sources/NucleicCore/Project.swift)) covers it.
 
 ### Phase 5 — Backend-aware model catalog
 - [`ModelCatalog`](../Sources/NucleicApp/ModelCatalog.swift) is Claude-only and global. Refactor
@@ -276,7 +293,10 @@ the wiring, decoder, approval bridge, and tests are hermetic:
   into the worktree, git-excluded, restored/removed at teardown — NOT a CLI flag (an earlier
   `--hooks-config` guess made `grok` exit 2) and NOT a config-dir env (would relocate `~/.grok`
   and break auth).
-- **Phase 4 — auth.** Blank-`XAI_API_KEY` purge added to `NucleicApp` init (host-only v1).
+- **Phase 4 — auth & containers.** Blank-`XAI_API_KEY` purge added to `NucleicApp` init. Container
+  support is no longer deferred: `.grok` sessions seed a container agent home from the host `.grok`
+  and run in their own control container, with the hook reaching the approval server over the
+  vsock control plane (§5 Phase 4).
 - **Phase 5 — catalog & effort.** `grok-4.5` and `grok-build` expose low/medium/high reasoning.
   The selected value is passed directly as `--reasoning-effort`; legacy Auto and Orchestra values
   resolve to high for CLI compatibility.
@@ -335,26 +355,35 @@ showing a wrong number — check `fromBillingResponse` against a fresh `curl` of
   plus catalog/UI/factory glue. The hard infrastructure is reused untouched.
 - **Backward/forward compatible:** the only protocol change is one enum case, which old DBs and
   the iOS client already tolerate.
-- **Biggest risk = the PreToolUse hook contract (Tier A).** If the spike shows it can't carry a
-  synchronous human decision, fall back to Tier B (`ApprovalPolicy.fixed`, like CodexExec) — still
-  ships, lower fidelity.
-- **Suggested first PR:** Phases 0–3 + 6–7, host-only, behind the per-project backend picker.
-  Sandbox (Phase 4 container seeding) as a follow-up; quota (Phase 8) has since shipped.
+- **Biggest risk was the PreToolUse hook contract (Tier A).** It carries a synchronous human
+  decision, so Tier B was never needed.
+- **Shipped shape:** all phases landed. The first PR was Phases 0–3 + 6–7 host-only behind the
+  per-project backend picker; the Phase 4 container follow-up and Phase 8 quota have since shipped
+  too, so Grok now runs host *and* containerized with the same approval, lock, and quota surfaces
+  as Claude and Codex.
 
 ---
 
 ## 8. Fixtures harness
 
-Same shape as [ADAPTERS §4](ADAPTERS.md):
+Planned as the same shape as [ADAPTERS §4](ADAPTERS.md) — a per-CLI-version directory of recorded
+streams plus golden `AgentEvent[]` sidecars. **What actually landed is narrower:**
 
 ```
-fixtures/grok/<version>/
-  01-simple-turn.jsonl          + 01-simple-turn.events.json     (golden AgentEvent[])
-  02-tool-approval.jsonl        + 02…events.json  + hook-call.json / hook-reply.json
-  03-file-change.jsonl          + …
-  04-resume.jsonl               + …
+fixtures/grok/acp/
+  01-simple-turn.jsonl
+  02-file-change.jsonl
 ```
 
-Decoder tests decode the recorded native stream → assert exact `AgentEvent[]` equality, and (for
-approvals) assert the reply bytes the CLI accepts. Re-recording on a CLI upgrade is the
-protocol-drift regression signal.
+- `Tests/NucleicCoreTests/GrokACPDecoderTests.swift` reads those two files (`fixture(_:)` resolves
+  `fixtures/grok/acp/<name>`) and asserts the decoded kinds and payloads. There are no
+  `.events.json` sidecars, no version-stamped directory, and no `hook-call.json` /
+  `hook-reply.json`.
+- The **shipping** streaming-json path is covered without fixture files:
+  `GrokStreamDecoderTests.swift` feeds `GrokStreamDecoder` inline NDJSON literals, and
+  `FakeGrokContractTests.swift` drives the whole backend — real process I/O, session capture, and
+  the blocking PreToolUse approval bridge — against the `fake-grok` CLI.
+
+The intent still holds: decode a recorded native stream → assert exact event equality, and for
+approvals assert the reply bytes the CLI accepts. Re-recording on a CLI upgrade remains the
+protocol-drift regression signal; only the on-disk layout above is authoritative today.

@@ -41,6 +41,31 @@ public enum IntelligenceLevel: Int, CaseIterable, Codable, Sendable, Comparable,
     /// `general` routing row's center cell, so an untouched slider is never a surprise bill.
     public static let fallback = IntelligenceLevel.balanced
 
+    /// The effort-ladder token an agent names this stop by. A level is *not* an API effort
+    /// (see the type comment) — but the two ladders have the same five rungs and mean the same
+    /// thing to a model asked "how much should this subtask get", so an Orchestra supervisor
+    /// states a delegated task's ambition in the effort vocabulary every provider already
+    /// speaks and Nucleic reads it back as a level. That indirection is deliberate: the
+    /// supervisor says how much the work deserves, the router alone says which model that buys.
+    /// `IntelligenceLevelEffortTokenTests` pins these to `EffortLadder.efforts`.
+    public var effortToken: String {
+        switch self {
+        case .quick: return "low"
+        case .light: return "medium"
+        case .balanced: return "high"
+        case .deep: return "xhigh"
+        case .max: return "max"
+        }
+    }
+
+    /// Parse an agent-supplied effort token back into a level (forgiving about case and
+    /// surrounding whitespace). Nil for anything off-ladder, so callers fall back explicitly
+    /// rather than silently landing on a stop the agent didn't ask for.
+    public static func fromEffortToken(_ raw: String) -> IntelligenceLevel? {
+        let token = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return allCases.first { $0.effortToken == token }
+    }
+
     public static func < (lhs: IntelligenceLevel, rhs: IntelligenceLevel) -> Bool {
         lhs.rawValue < rhs.rawValue
     }

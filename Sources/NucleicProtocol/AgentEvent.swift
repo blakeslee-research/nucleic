@@ -270,6 +270,12 @@ public struct Usage: Sendable, Codable, Equatable {
         (inputTokens ?? 0) + (cachedInputTokens ?? 0) + (cacheCreationInputTokens ?? 0)
             + (outputTokens ?? 0) + (reasoningTokens ?? 0)
     }
+
+    /// New input plus output — the narrower figure the chat header's "N tok" readout reports.
+    /// Lives here rather than at each call site because an Orchestra supervisor's header adds its
+    /// workers' spend to its own (see `AppStore.workerTokenRollup(for:)`), and the two tallies
+    /// have to be folded by the same rule or the sum means nothing.
+    public var headerTokens: Int { (inputTokens ?? 0) + (outputTokens ?? 0) }
 }
 
 /// Rate-limit telemetry the CLI emits out of band (`rate_limit_event`, claude

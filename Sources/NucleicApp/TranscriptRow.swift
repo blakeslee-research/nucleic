@@ -116,6 +116,124 @@ struct LockLineRow: View {
     }
 }
 
+/// The whole lock trail folded onto one tool card.
+///
+/// A short trail stays literal — an ordinary edit's waiting → acquired → released on one file
+/// reads better in full than folded to its end state. A long one does not: a supervising turn
+/// holds the lock for every file its workers touch, and one `Locked · <path>` row per event
+/// turned that card into a hundred-line wall of the same eight words. Past `inlineLimit` the
+/// trail collapses to a single summary line ("38 files held · 12 released") that expands into a
+/// `LockDigest`: one entry per path at its latest state, written under its directory so a shared
+/// prefix appears once instead of on every row.
+struct LockLinesSection: View {
+    let locks: [NoteLock]
+    /// Trails at or below this many events render as plain lines (the common edit card).
+    /// The Workers panel passes 0: its column is narrow and stacks every worker, so even a
+    /// one-file trail reads better folded than as three near-identical lines.
+    var inlineLimit: Int = Self.defaultInlineLimit
+    /// Who holds these locks, for the disclosure's tooltip — "this call" on a tool card,
+    /// "this worker" in the Workers panel.
+    var subject: String = "this call"
+    static let defaultInlineLimit = 4
+    @State private var expanded = false
+
+    var body: some View {
+        if locks.count <= inlineLimit {
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach(Array(locks.enumerated()), id: \.offset) { _, lock in
+                    LockLineRow(lock: lock)
+                }
+            }
+        } else {
+            let digest = LockDigest(locks)
+            VStack(alignment: .leading, spacing: 5) {
+                summary(digest)
+                if expanded { LockDigestBody(digest: digest) }
+            }
+        }
+    }
+
+    private func summary(_ digest: LockDigest) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: LockLineStyle.icon(digest.dominantState))
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+                .frame(width: 15)
+            Text(digest.headline)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Image(systemName: "chevron.right")
+                .font(.system(size: 8, weight: .semibold))
+                .foregroundStyle(.tertiary)
+                .rotationEffect(.degrees(expanded ? 90 : 0))
+            Spacer(minLength: 0)
+        }
+        .contentShape(Rectangle())
+        // Deliberately un-animated, like every other transcript disclosure — see `ToolCallRow`'s
+        // tap handler for why a height animation isn't worth its cost here.
+        .onTapGesture { expanded.toggle() }
+        .help(expanded ? "Hide the files \(subject) locked" : "Show the files \(subject) locked")
+    }
+}
+
+/// The expanded lock digest: a block per state, and within it one line per directory carrying
+/// that directory's basenames. A directory holding a single file collapses back to its full path.
+private struct LockDigestBody: View {
+    let digest: LockDigest
+
+    var body: some View {
+        let sections = digest.sections
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(sections, id: \.state) { section in
+                VStack(alignment: .leading, spacing: 3) {
+                    // With one state the summary line above already names it; only a mixed
+                    // trail needs each block labelled.
+                    if sections.count > 1 { heading(section) }
+                    ForEach(section.directories, id: \.directory) { directory in
+                        group(directory)
+                    }
+                }
+            }
+        }
+        .padding(.leading, 21)
+    }
+
+    private func heading(_ section: LockDigest.Section) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: LockLineStyle.icon(section.state))
+                .font(.system(size: 9))
+                .foregroundStyle(.tertiary)
+            Text("\(LockDigest.sectionTitle(section.state)) · \(section.count)")
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private func group(_ directory: LockDigest.Directory) -> some View {
+        if let path = directory.singlePath {
+            Text(path)
+                .font(.system(.caption2, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        } else {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(directory.directory.isEmpty ? "./" : "\(directory.directory)/")
+                    .font(.system(.caption2, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text(directory.files.joined(separator: ", "))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, 10)
+            }
+        }
+    }
+}
+
 /// Constant-height substitute used by the transcript renderer A/B. It deliberately reads no tool
 /// input, result, or child collection; the enclosing `ForEach` retains the production row identity.
 private struct TranscriptBenchmarkCardSkeleton: View {
@@ -181,10 +299,10 @@ struct TranscriptRow: View, Equatable {
     /// give up on the (apparently stuck) call. `nil` hides the button (e.g. archived or peer-owned
     /// sessions). Only a running host/VM exec tool row surfaces it.
     var onSkip: ((ToolCall) -> Void)? = nil
-    /// Invoked when the orchestration card's "view all subagents" button is tapped — reveals the
-    /// Subagents panel, where a plan's whole fan-out is listed. `nil` hides the button (a surface
+    /// Invoked when the orchestration card's "view all workers" button is tapped — reveals the
+    /// Workers panel, where a plan's whole fan-out is listed. `nil` hides the button (a surface
     /// with no panels around it, like the ephemeral chat window). Only the plan card uses it.
-    var onOpenSubagents: (() -> Void)? = nil
+    var onOpenWorkers: (() -> Void)? = nil
 
     /// Row identity for SwiftUI's diff (via `.equatable()` at the transcript's ForEach).
     /// The closure properties make the default structural comparison always-false, so every
@@ -204,7 +322,7 @@ struct TranscriptRow: View, Equatable {
                 && (lhs.onLogin == nil) == (rhs.onLogin == nil)
                 && (lhs.onOpenVMMonitor == nil) == (rhs.onOpenVMMonitor == nil)
                 && (lhs.onSkip == nil) == (rhs.onSkip == nil)
-                && (lhs.onOpenSubagents == nil) == (rhs.onOpenSubagents == nil)
+                && (lhs.onOpenWorkers == nil) == (rhs.onOpenWorkers == nil)
         }
     }
 
@@ -258,7 +376,7 @@ struct TranscriptRow: View, Equatable {
                         OrchestrationPlanCard(
                             call: entry.call, result: entry.result, finished: entry.finished,
                             presentation: cardPresentations.tools[entry.call.toolCallID]?.delegatedPlan,
-                            onOpenSubagents: onOpenSubagents)
+                            onOpenWorkers: onOpenWorkers)
                     }
                 }
                 .modifier(NonResponsePadding())
@@ -269,7 +387,7 @@ struct TranscriptRow: View, Equatable {
                     calls: calls,
                     presentations: cardPresentations.tools,
                     presentation: cardPresentations.groups[id],
-                    onOpenSubagents: onOpenSubagents)
+                    onOpenWorkers: onOpenWorkers)
                     .modifier(NonResponsePadding())
             } else {
                 // The block supplies the single rounded container + padding; its inner
@@ -367,7 +485,7 @@ struct TranscriptRow: View, Equatable {
         } else if let exchange = presentation?.orchestraExchange {
             OrchestraExchangeCard(exchange: exchange)
         } else if let plan = presentation?.plan {
-            ExitPlanModeCard(plan: plan)
+            ExitPlanModeCard(plan: plan, collapsible: true)
         } else if presentation == nil, let card = planCard(call: call) {
             card
         } else if let git = presentation?.gitCommit {
@@ -395,14 +513,14 @@ struct TranscriptRow: View, Equatable {
             card
         } else if DelegatedPlan.isPlanCall(call) {
             // A delegation plan is a fan-out in a single call: it spawns a worker per task across
-            // its batches, so it gets the same "Multiple Subagents" card a Task wave does — built
-            // from the plan's dispatch ack plus each worker session's live state.
+            // its batches, so it gets the same multi-agent card a Task wave does — built from the
+            // plan's dispatch ack plus each worker session's live state.
             OrchestrationPlanCard(
                 call: call, result: result, finished: finished,
                 presentation: presentation?.delegatedPlan,
-                onOpenSubagents: onOpenSubagents)
+                onOpenWorkers: onOpenWorkers)
         } else if Self.isSubagentCall(call) {
-            // A lone subagent spawn renders as its own gold subagent card (type, task, and
+            // A lone delegation renders as its own gold card (type, task, and
             // running/done/failed status), making delegated work read distinctly from the
             // agent's own tool calls. Its inner Read/Bash/Edit stream nests inside, on expand.
             SubagentCard(
@@ -417,14 +535,22 @@ struct TranscriptRow: View, Equatable {
         }
     }
 
-    /// Whether `call` spawns a subagent — Claude Code's `Task` tool (and the `Agent` alias), or
-    /// Nucleic's own `nucleic_subagent` Orchestra worker spawn. These all get the dedicated
-    /// subagent / orchestration cards instead of a generic tool row. A `nucleic_subagent` worker
-    /// runs as its own observed session (surfaced in the Subagents panel), so unlike a `Task` it
-    /// carries no nested `children` here — its card shows the final output it returned instead.
+    /// Whether `call` delegates work — Claude Code's `Task` tool (and the `Agent` alias), or
+    /// Nucleic's own `nucleic_worker` spawn. These all get the dedicated delegation /
+    /// orchestration cards instead of a generic tool row. A `nucleic_worker` worker runs as its
+    /// own observed session (surfaced in the Workers panel), so unlike a `Task` it carries no
+    /// nested `children` here — its card shows the final output it returned instead.
     nonisolated static func isSubagentCall(_ call: ToolCall) -> Bool {
         call.name == "Task" || call.name == "Agent"
-            || call.name == MCPApprovalServer.qualifiedOrchestraSubagentToolName
+            || isManagedWorkerCall(call)
+    }
+
+    /// Whether `call` is specifically a *Nucleic-managed* worker spawn, as opposed to the
+    /// provider's own in-transcript `Task`/`Agent` subagent. The two share cards but not their
+    /// noun: only the managed one is a "Worker" with a session of its own. Matches the pre-rename
+    /// wire name too, so worker cards in older transcripts keep reading as workers.
+    nonisolated static func isManagedWorkerCall(_ call: ToolCall) -> Bool {
+        MCPApprovalServer.isQualifiedOrchestraWorkerTool(call.name)
     }
 
     /// A git commit pipeline renders as the same structured card the approval shows — subject,
@@ -474,12 +600,13 @@ struct TranscriptRow: View, Equatable {
     /// of plan mode, rendered as formatted Markdown rather than the escaped-JSON blob the generic
     /// tool card would show. Nil for any other tool (which keeps the normal row) and for a call
     /// carrying no plan text. The plan is on the call input, so the card shows whether or not the
-    /// user has approved it yet.
+    /// user has approved it yet. In the transcript the card collapses to the plan's Goal section
+    /// (when it states one), so a page-long plan doesn't bury the turns around it.
     private func planCard(call: ToolCall) -> ExitPlanModeCard? {
         guard PlanReview.isPlanTool(call.name),
               let plan = PlanReview.plan(from: call.input)
         else { return nil }
-        return ExitPlanModeCard(plan: plan)
+        return ExitPlanModeCard(plan: plan, collapsible: true)
     }
 
     /// The pretty card for a *completed* AskUserQuestion whose result records the user's
@@ -606,7 +733,8 @@ struct TranscriptRow: View, Equatable {
         case "Read": "doc.text"
         case "Edit", "MultiEdit", "Write", "NotebookEdit": "pencil"
         case "Grep", "Glob": "magnifyingglass"
-        case "Task", "Agent", MCPApprovalServer.qualifiedOrchestraSubagentToolName: "person.2"
+        case "Task", "Agent", MCPApprovalServer.qualifiedOrchestraWorkerToolName,
+            MCPApprovalServer.qualifiedLegacyOrchestraWorkerToolName: "person.2"
         case "WebFetch", "WebSearch": "globe"
         case "TodoWrite", "TaskCreate", "TaskUpdate": "checklist"
         case ExitPlanMode.toolName, PlanReview.toolName, PlanReview.qualifiedToolName:
@@ -631,7 +759,7 @@ struct TranscriptRow: View, Equatable {
     /// paths render relative to `root` (the project working directory) when given.
     ///
     /// The per-tool parsing lives in `SessionActivity.detail(forTool:input:relativeTo:)` — the
-    /// same vocabulary the Subagents panel's live line uses — so a worker's row and its transcript
+    /// same vocabulary the Workers panel's live line uses — so a worker's row and its transcript
     /// name the call the same way. Only the last-resort JSON compaction is app-side: it's a
     /// rendering convenience for a row, not part of what a tool call *is*.
     nonisolated static func toolDetail(
@@ -744,8 +872,16 @@ struct TranscriptRow: View, Equatable {
             // arrives as an errored result carrying the reason in `finalText` — there is no separate
             // `.error` event to catch — so surface the same one-click "Log in" row here rather than a
             // bare "Run errored" line.
-            if finished.outcome == .errored,
-               let text = finished.finalText, Self.isAuthError(text) {
+            if finished.waitingOnBackground,
+               finished.outcome == .completed || finished.outcome == .maxTurns {
+                // Not an ending — the turn only stepped aside for an armed watch, and a checkered
+                // flag every time one is armed fills the scrollback with false finishes. The live
+                // version of this state is the composer's "Monitoring…" card. The projection drops
+                // the item outright (an invisible row still claims its inter-row gap); this covers
+                // the surfaces that render raw events without it.
+                EmptyView()
+            } else if finished.outcome == .errored,
+                      let text = finished.finalText, Self.isAuthError(text) {
                 AuthErrorRow(rawMessage: text, onLogin: onLogin)
             } else {
                 switch finished.outcome {
@@ -1600,13 +1736,9 @@ private struct ToolCallRow: View {
                     expanded.toggle()
                 }
             if !locks.isEmpty {
-                VStack(alignment: .leading, spacing: 2) {
-                    ForEach(Array(locks.enumerated()), id: \.offset) { _, lock in
-                        LockLineRow(lock: lock)
-                    }
-                }
-                .padding(.horizontal, 10)
-                .padding(.bottom, 6)
+                LockLinesSection(locks: locks)
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 6)
             }
             // The full result string is built only here, for the one row actually opened.
             if expanded, let payload = presentation?.payload {
@@ -1829,18 +1961,31 @@ private struct AskUserQuestionResultCard: View {
 /// A worker/supervisor exchange rendered as the conversation it represents instead of the MCP JSON
 /// that transports it. Worker references only occur in the supervisor's chat, where opening the
 /// linked session lets the user inspect the question in context.
+///
+/// Question / reply / update bodies are routinely paragraphs long and a supervised wave carries one
+/// per worker, so — like `SubagentCard` — the card collapses to a single header line by default and
+/// reveals the full exchange on tap. The collapsed line carries the status badge and a one-line
+/// preview so the transcript still reads without expanding anything.
 private struct OrchestraExchangeCard: View {
     @Environment(\.appPalette) private var palette
     @Environment(AppStore.self) private var store
     let exchange: ToolCardPresentation.OrchestraExchange
+
+    @State private var expanded = false
 
     private let accent = AppTheme.orchestra
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
-            Divider().overlay(accent.opacity(0.18))
-            content
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    expanded.toggle()  // un-animated: see ToolCallRow's tap handler
+                }
+            if expanded {
+                Divider().overlay(accent.opacity(0.18))
+                content
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(accent.opacity(0.08))
@@ -1849,12 +1994,31 @@ private struct OrchestraExchangeCard: View {
     }
 
     private var header: some View {
-        HStack(spacing: 8) {
-            Image(systemName: headerIcon)
-                .font(.caption).foregroundStyle(accent).frame(width: 15)
-            Text(headerTitle)
-                .font(.callout.weight(.medium)).foregroundStyle(AppTheme.primaryText)
-            Spacer(minLength: 0)
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Image(systemName: headerIcon)
+                    .font(.caption).foregroundStyle(accent).frame(width: 15)
+                Text(headerTitle)
+                    .font(.callout.weight(.medium)).foregroundStyle(AppTheme.primaryText)
+                if let badge = headerBadge {
+                    Text(badge.text)
+                        .font(.caption)
+                        .foregroundStyle(
+                            badge.danger ? AnyShapeStyle(palette.danger) : AnyShapeStyle(.secondary))
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 6)
+                Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+            if !expanded, let preview = collapsedPreview {
+                Text(preview)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .padding(.leading, 23)
+            }
         }
         .padding(.horizontal, 12).padding(.vertical, 9)
     }
@@ -1862,8 +2026,8 @@ private struct OrchestraExchangeCard: View {
     private var headerTitle: String {
         switch exchange.kind {
         case .askedSupervisor: "Asked supervisor"
-        case .repliedToWorker: "Replied to subagent"
-        case .supervised: "Subagent updates"
+        case .repliedToWorker: "Replied to worker"
+        case .supervised: "Worker updates"
         }
     }
 
@@ -1872,6 +2036,70 @@ private struct OrchestraExchangeCard: View {
         case .askedSupervisor: "questionmark.bubble"
         case .repliedToWorker: "arrowshape.turn.up.left"
         case .supervised: "person.2"
+        }
+    }
+
+    /// The one thing a collapsed card must not hide: whether the exchange is still waiting, failed
+    /// to land, or reported a failure. Counts stand in for the rows a supervised wave hides.
+    private var headerBadge: (text: String, danger: Bool)? {
+        switch exchange.kind {
+        case .askedSupervisor(_, let answer, let unavailable):
+            if unavailable { return ("Supervisor unavailable", true) }
+            return answer == nil ? ("Waiting", false) : nil
+
+        case .repliedToWorker(_, _, _, let delivered, _, let grantedScope):
+            if !delivered { return ("Not delivered", true) }
+            // A widened scope is the badge-worthy part of an otherwise ordinary reply.
+            return grantedScope.isEmpty ? nil : ("Scope \(grantedScope.count)", false)
+
+        case .supervised(let events, let remainingRunning):
+            var parts: [String] = []
+            let failures = events.filter { $0.kind == .failed }.count
+            if !events.isEmpty { parts.append("\(events.count)") }
+            if failures > 0 { parts.append("\(failures) failed") }
+            if remainingRunning > 0 { parts.append("\(remainingRunning) running") }
+            guard !parts.isEmpty else { return nil }
+            return (parts.joined(separator: " · "), failures > 0)
+        }
+    }
+
+    /// A single line standing in for the hidden body — the question asked, the answer sent, or the
+    /// workers a supervised wave heard from.
+    private var collapsedPreview: String? {
+        switch exchange.kind {
+        case .askedSupervisor(let question, _, _):
+            Self.oneLine(question)
+
+        case .repliedToWorker(_, _, let answer, _, _, _):
+            Self.oneLine(answer)
+
+        case .supervised(let events, let remainingRunning):
+            if events.isEmpty {
+                remainingRunning == 0 ? "All workers have reported." : "No new worker updates."
+            } else {
+                Self.oneLine(
+                    events.map { "\($0.task) — \(Self.eventLabel($0.kind).lowercased())" }
+                        .joined(separator: ", "))
+            }
+        }
+    }
+
+    /// Collapses a multi-line body to its first non-empty line for the one-line preview; `Text`
+    /// with `lineLimit(1)` would otherwise show a leading blank line as an empty preview.
+    fileprivate static func oneLine(_ text: String) -> String? {
+        let line = text.split(whereSeparator: \.isNewline)
+            .lazy
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .first { !$0.isEmpty }
+        guard let line, !line.isEmpty else { return nil }
+        return line
+    }
+
+    fileprivate static func eventLabel(_ kind: ToolCardPresentation.OrchestraExchange.Event.Kind) -> String {
+        switch kind {
+        case .question: "Question"
+        case .completed: "Report"
+        case .failed: "Failed"
         }
     }
 
@@ -1889,14 +2117,21 @@ private struct OrchestraExchangeCard: View {
                     .padding(.horizontal, 12).padding(.vertical, 10)
             }
 
-        case .repliedToWorker(let workerID, let question, let answer, let delivered, let message):
-            workerRow(workerID: workerID, fallbackTask: question?.task ?? "Subagent")
+        case .repliedToWorker(
+            let workerID, let question, let answer, let delivered, let message,
+            let grantedScope):
+            workerRow(workerID: workerID, fallbackTask: question?.task ?? "Worker")
             if let question {
                 Divider().overlay(accent.opacity(0.14))
                 exchangeBody(label: "Question", text: question.body)
             }
             Divider().overlay(accent.opacity(0.14))
             exchangeBody(label: delivered ? "Answer" : "Reply not delivered", text: answer)
+            if !grantedScope.isEmpty {
+                Divider().overlay(accent.opacity(0.14))
+                exchangeBody(
+                    label: "Write scope now", text: grantedScope.joined(separator: "\n"))
+            }
             if let message {
                 Divider().overlay(accent.opacity(0.14))
                 exchangeBody(label: "Details", text: message, danger: true)
@@ -1904,36 +2139,17 @@ private struct OrchestraExchangeCard: View {
 
         case .supervised(let events, let remainingRunning):
             if events.isEmpty {
-                Text(remainingRunning == 0 ? "All subagents have reported." : "No new subagent updates.")
+                Text(remainingRunning == 0 ? "All workers have reported." : "No new worker updates.")
                     .font(.callout).foregroundStyle(.secondary)
                     .padding(.horizontal, 12).padding(.vertical, 10)
             } else {
                 ForEach(Array(events.enumerated()), id: \.offset) { index, event in
                     if index > 0 { Divider().overlay(accent.opacity(0.14)) }
-                    eventRow(event)
+                    OrchestraEventRow(
+                        event: event, accent: accent,
+                        workerRow: { AnyView(workerRow(workerID: $0, fallbackTask: $1)) })
                 }
             }
-        }
-    }
-
-    @ViewBuilder
-    private func eventRow(_ event: ToolCardPresentation.OrchestraExchange.Event) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
-            workerRow(workerID: event.workerID, fallbackTask: event.task)
-            exchangeBody(
-                label: eventLabel(event.kind),
-                text: event.body,
-                danger: event.kind == .failed,
-                compact: true)
-        }
-        .padding(.vertical, 9)
-    }
-
-    private func eventLabel(_ kind: ToolCardPresentation.OrchestraExchange.Event.Kind) -> String {
-        switch kind {
-        case .question: "Question"
-        case .completed: "Report"
-        case .failed: "Failed"
         }
     }
 
@@ -1952,7 +2168,7 @@ private struct OrchestraExchangeCard: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("Open this subagent’s session")
+            .help("Open this worker’s session")
             .padding(.horizontal, 12)
         } else {
             Label(fallbackTask, systemImage: "person.crop.circle")
@@ -1966,19 +2182,85 @@ private struct OrchestraExchangeCard: View {
     private func exchangeBody(
         label: String, text: String, danger: Bool = false, compact: Bool = false
     ) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
+        // Bounded like a tool result body: a worker report can be enormous, and an uncapped Text
+        // would stall the visible segment the moment the card is expanded.
+        let (shown, elided) = TranscriptRow.cappedOutput(text)
+        return VStack(alignment: .leading, spacing: 3) {
             Text(label.uppercased())
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(
                     danger ? AnyShapeStyle(palette.danger) : AnyShapeStyle(.secondary))
-            Text(text)
+            Text(shown)
                 .font(compact ? .callout : .body)
                 .foregroundStyle(
                     danger ? AnyShapeStyle(palette.danger) : AnyShapeStyle(AppTheme.primaryText))
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
+            if elided > 0 { TruncatedOutputNote(elided: elided) }
         }
         .padding(.horizontal, 12).padding(.vertical, compact ? 0 : 10)
+    }
+}
+
+/// One event within a "Worker updates" card — a worker's question, report, or failure. A
+/// supervised wave can carry a dozen of these, each a paragraph long, so like the enclosing card
+/// this collapses to a single header line (worker + one-line preview) and reveals the full body
+/// only on tap.
+private struct OrchestraEventRow: View {
+    @Environment(\.appPalette) private var palette
+    let event: ToolCardPresentation.OrchestraExchange.Event
+    let accent: Color
+    let workerRow: (SessionID, String) -> AnyView
+
+    @State private var expanded = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(alignment: .top, spacing: 8) {
+                workerRow(event.workerID, event.task)
+                Spacer(minLength: 6)
+                Text(eventLabel.uppercased())
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(
+                        event.kind == .failed ? AnyShapeStyle(palette.danger) : AnyShapeStyle(.secondary))
+                Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+            .padding(.trailing, 12)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                expanded.toggle()  // un-animated: see ToolCallRow's tap handler
+            }
+            if expanded {
+                exchangeBody
+            } else if let preview = OrchestraExchangeCard.oneLine(event.body) {
+                Text(preview)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .padding(.horizontal, 12)
+            }
+        }
+        .padding(.vertical, 9)
+    }
+
+    private var eventLabel: String { OrchestraExchangeCard.eventLabel(event.kind) }
+
+    private var exchangeBody: some View {
+        // Bounded like a tool result body: a worker report can be enormous, and an uncapped Text
+        // would stall the visible segment the moment the row is expanded.
+        let (shown, elided) = TranscriptRow.cappedOutput(event.body)
+        return VStack(alignment: .leading, spacing: 3) {
+            Text(shown)
+                .font(.callout)
+                .foregroundStyle(
+                    event.kind == .failed ? AnyShapeStyle(palette.danger) : AnyShapeStyle(AppTheme.primaryText))
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+            if elided > 0 { TruncatedOutputNote(elided: elided) }
+        }
+        .padding(.horizontal, 12)
     }
 }
 
@@ -2431,23 +2713,24 @@ private struct NonResponsePadding: ViewModifier {
     }
 }
 
-// MARK: - Subagent & multi-agent cards
+// MARK: - Delegation & multi-agent cards
 //
-// Claude Code spawns subagents through the `Task` tool. Nucleic surfaces that delegated
-// work in the orchestra gold so it reads distinctly from the agent's own tool calls: a
-// lone `Task` becomes a `SubagentCard`, and a parallel wave of them becomes an
-// `OrchestrationCard`. Both build entirely from the existing tool-call/result events
-// (`ToolCall.parentToolCallID` already links a subagent's inner calls to its parent), so
-// no protocol or projection changes are needed.
+// Two things land here: Claude Code's own subagents, spawned through the `Task` tool, and
+// Nucleic's managed workers, spawned through `nucleic_worker`. Both are delegated work, so
+// both get the orchestra gold that sets them apart from the agent's own tool calls: a lone
+// spawn becomes a `SubagentCard` (which names itself Worker or Subagent accordingly), and a
+// parallel wave becomes an `OrchestrationCard`. Both build entirely from the existing
+// tool-call/result events (`ToolCall.parentToolCallID` already links a subagent's inner calls
+// to its parent), so no protocol or projection changes are needed.
 
-/// The lifecycle state of a spawned subagent (defined in `SubagentStatus.swift`, which the
-/// panel and the composer's working bar share), read from its `Task` tool result: no result
+/// The lifecycle state of a spawned agent (defined in `WorkerStatus.swift`, which the
+/// panel and the composer's working bar share), read from its tool result: no result
 /// yet → still working; an error result → failed; otherwise → done. This initializer stays
 /// here because it reads the envelope shapes `Subagent` knows about, which are this file's.
-extension SubagentRunState {
+extension WorkerRunState {
     init(result: ToolResult?) {
         guard let result else { self = .running; return }
-        // A `Task` subagent surfaces failure as an error result. A `nucleic_subagent` worker
+        // A `Task` subagent surfaces failure as an error result. A `nucleic_worker` worker
         // instead returns a *non-error* result whose JSON envelope carries `{"ok": false}` (or
         // `{"denied": true}`) in-band, so read that too — otherwise a failed worker would read
         // as "Done".
@@ -2465,7 +2748,7 @@ private enum Subagent {
         return (raw?.isEmpty == false) ? raw : nil
     }
 
-    /// The one-line task the parent handed the subagent: a `nucleic_subagent` worker's `task`
+    /// The one-line task the parent handed the subagent: a `nucleic_worker` worker's `task`
     /// label, or a `Task` subagent's `description`, falling back to the full `prompt`, then a
     /// generic label.
     static func taskLabel(_ call: ToolCall) -> String {
@@ -2497,7 +2780,7 @@ private enum Subagent {
     static func report(_ result: ToolResult?) -> String? {
         guard let result else { return nil }
         let text = TranscriptRow.resultText(result.content)
-        // A `nucleic_subagent` worker returns a JSON envelope, not prose — surface the worker's
+        // A `nucleic_worker` worker returns a JSON envelope, not prose — surface the worker's
         // actual `output` (or its failure `message`) rather than the raw `{ok,session_id,…}`
         // blob. A `Task` subagent returns prose, which stays untouched. Both keep the
         // `hasReport ⇔ report != nil` invariant: whenever the result has text, this is non-nil.
@@ -2513,7 +2796,7 @@ private enum Subagent {
         return TranscriptRow.resultHasText(result.content)
     }
 
-    /// Whether a `nucleic_subagent` worker result reports failure — a `{"ok": false}` completion
+    /// Whether a `nucleic_worker` worker result reports failure — a `{"ok": false}` completion
     /// or a `{"denied": true}` refusal, both delivered as non-error tool results. False for any
     /// other tool (a `Task` subagent, whose failure is an error result handled separately).
     static func workerFailed(_ result: ToolResult) -> Bool {
@@ -2525,7 +2808,7 @@ private enum Subagent {
         return false
     }
 
-    /// The human-facing text of a `nucleic_subagent` worker envelope — the worker's `output` on
+    /// The human-facing text of a `nucleic_worker` worker envelope — the worker's `output` on
     /// success, or its `message` on failure/denial — or nil when `text` isn't such an envelope
     /// (so a `Task` subagent's prose report falls through unchanged).
     private static func workerText(_ text: String) -> String? {
@@ -2538,7 +2821,7 @@ private enum Subagent {
                   : (envelope["message"] as? String ?? "")
     }
 
-    /// Parses a `nucleic_subagent` result string into its JSON envelope, gated on the envelope's
+    /// Parses a `nucleic_worker` result string into its JSON envelope, gated on the envelope's
     /// signature keys (`ok` / `denied`) so an arbitrary JSON-shaped tool result isn't mistaken
     /// for one. Nil for anything that isn't a worker envelope.
     private static func workerEnvelope(_ text: String) -> [String: Any]? {
@@ -2635,12 +2918,17 @@ private enum DelegatedPlan {
     }
 }
 
-// `SubagentStatusGlyph` and `SubagentStatusChip` live in `SubagentStatus.swift` — the panel and
+// `WorkerStatusGlyph` and `WorkerStatusChip` live in `WorkerStatus.swift` — the panel and
 // the composer's working bar show the same spinner/check/cross for the same worker.
 
-/// One delegated subagent (`Task`), as a gold card: its type and the task it was given, a
-/// live Working / Done / Failed status, and — once it reports back — its findings, collapsed
-/// by default. Mirrors the other transcript cards (GitBlockCard et al.) in the orchestra hue.
+/// One delegated agent, as a gold card: its type and the task it was given, a live
+/// Working / Done / Failed status, and — once it reports back — its findings, collapsed by
+/// default. Mirrors the other transcript cards (GitBlockCard et al.) in the orchestra hue.
+///
+/// Renders both flavors of delegation, and says which: a Nucleic-managed **Worker** (spawned
+/// through `nucleic_worker`, with a session of its own to open) or the provider's own
+/// in-transcript **Subagent** (a `Task`/`Agent` call, which has none). Only the header word
+/// differs — the shape of the thing being reported is identical.
 private struct SubagentCard: View {
     @Environment(\.appPalette) private var palette
     let call: ToolCall
@@ -2654,10 +2942,10 @@ private struct SubagentCard: View {
     @State private var expanded = false
 
     private let accent = AppTheme.orchestra
-    private var state: SubagentRunState {
+    private var state: WorkerRunState {
         guard result != nil else { return .running }
         if let presentation { return presentation.failed ? .failed : .done }
-        return SubagentRunState(result: result)
+        return WorkerRunState(result: result)
     }
     private var report: String? { Subagent.report(result) }
     /// Expandable once there's something to reveal: a captured activity stream, or (for a
@@ -2696,7 +2984,7 @@ private struct SubagentCard: View {
                     .foregroundStyle(accent)
                     .frame(width: 18)
                 HStack(alignment: .firstTextBaseline, spacing: 0) {
-                    Text("Subagent")
+                    Text(TranscriptRow.isManagedWorkerCall(call) ? "Worker" : "Subagent")
                     if let type = presentation?.type ?? Subagent.type(call) {
                         Text(" · \(type)").foregroundStyle(.secondary)
                     }
@@ -2704,7 +2992,7 @@ private struct SubagentCard: View {
                     .font(.body.weight(.semibold))
                     .foregroundStyle(AppTheme.primaryText)
                 Spacer(minLength: 6)
-                SubagentStatusChip(state: state)
+                WorkerStatusChip(state: state)
                 if hasDetail {
                     Image(systemName: expanded ? "chevron.up" : "chevron.down")
                         .font(.caption2).foregroundStyle(.secondary)
@@ -2754,7 +3042,7 @@ private struct SubagentActivityStream: View {
             .padding(.horizontal, 12).padding(.vertical, 6)
             .frame(maxWidth: .infinity, alignment: .leading)
         } else if let fallbackPayload {
-            AsyncToolOutput(payload: fallbackPayload, mode: .subagentReport, markdown: false)
+            AsyncToolOutput(payload: fallbackPayload, mode: .workerReport, markdown: false)
                 .padding(.horizontal, 12).padding(.vertical, 10)
         } else if let fallbackReport {
             // Bounded like a tool result body: a subagent can return a huge report, and an
@@ -2800,36 +3088,47 @@ private struct SubagentActivityStream: View {
     }
 }
 
-/// A multi-agent fan-out: a wave of two or more subagents (`Task` calls) spawned together,
-/// the visual centerpiece of orchestra's orchestration. The header sums up the wave (count +
-/// overall status); each subagent is its own row — a one-line status that expands
-/// independently to reveal that agent's live activity stream and report. Gold throughout to
-/// mark it as orchestration work.
+/// A multi-agent fan-out: a wave of two or more agents spawned together, the visual
+/// centerpiece of orchestra's orchestration. The header sums up the wave (count + overall
+/// status); each agent is its own row — a one-line status that expands independently to
+/// reveal that agent's live activity stream and report. Gold throughout to mark it as
+/// orchestration work.
+///
+/// Like `SubagentCard`, the wave names what it holds: Workers when every call is a
+/// Nucleic-managed spawn, Subagents otherwise (a provider-native `Task` wave, or a mix — a
+/// mixed wave takes the broader word rather than claiming sessions half of it doesn't have).
 private struct OrchestrationCard: View {
     @Environment(\.appPalette) private var palette
     let calls: [ToolEntry]
     let presentations: [String: ToolCardPresentation]
     var presentation: ToolGroupPresentation? = nil
-    var onOpenSubagents: (() -> Void)?
+    var onOpenWorkers: (() -> Void)?
 
     private let accent = AppTheme.orchestra
     /// Match delegated-plan cards: the transcript shows a bounded worker summary and the
-    /// Subagents panel owns the complete fan-out.
+    /// Workers panel owns the complete fan-out.
     private static let inlineLimit = 8
+
+    /// Whether every call in the wave is a Nucleic-managed worker spawn, which is what
+    /// entitles the card to say "Workers".
+    private var allManaged: Bool {
+        calls.allSatisfy { TranscriptRow.isManagedWorkerCall($0.call) }
+    }
+    private var noun: String { allManaged ? "worker" : "subagent" }
 
     /// Overall wave status: failed if any subagent failed, else running if any is still
     /// working, else done.
-    private var overall: SubagentRunState {
+    private var overall: WorkerRunState {
         if let presentation {
             if presentation.failed { return .failed }
             return presentation.completedCount < presentation.callCount ? .running : .done
         }
-        let states = calls.map { entry -> SubagentRunState in
+        let states = calls.map { entry -> WorkerRunState in
             guard entry.result != nil else { return .running }
             if let prepared = presentations[entry.call.toolCallID]?.subagent {
                 return prepared.failed ? .failed : .done
             }
-            return SubagentRunState(result: entry.result)
+            return WorkerRunState(result: entry.result)
         }
         if states.contains(where: { if case .failed = $0 { true } else { false } }) { return .failed }
         if states.contains(where: { if case .running = $0 { true } else { false } }) { return .running }
@@ -2868,33 +3167,33 @@ private struct OrchestrationCard: View {
                 .foregroundStyle(accent)
                 .frame(width: 18)
             VStack(alignment: .leading, spacing: 1) {
-                Text("Multiple Subagents")
+                Text(allManaged ? "Multiple Workers" : "Multiple Subagents")
                     .font(.body.weight(.semibold))
                     .foregroundStyle(AppTheme.primaryText)
-                Text("\(calls.count) subagents · \(doneCount) done")
+                Text("\(calls.count) \(noun)s · \(doneCount) done")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
             Spacer(minLength: 6)
-            SubagentStatusChip(state: overall)
+            WorkerStatusChip(state: overall)
         }
         .padding(.horizontal, 12).padding(.vertical, 10)
     }
 
     private func overflowRow(hidden: Int) -> some View {
         Group {
-            if let onOpenSubagents {
-                Button(action: onOpenSubagents) {
+            if let onOpenWorkers {
+                Button(action: onOpenWorkers) {
                     HStack(spacing: 6) {
                         Image(systemName: "person.2.fill")
-                        Text("View \(hidden) more in Subagents panel")
+                        Text("View \(hidden) more in Workers panel")
                         Spacer(minLength: 0)
                         Image(systemName: "chevron.right").font(.caption2)
                     }
                     .contentShape(Rectangle())
                 }
             } else {
-                Label("\(hidden) more subagents", systemImage: "person.2.fill")
+                Label("\(hidden) more \(noun)s", systemImage: "person.2.fill")
             }
         }
         .font(.caption.weight(.medium))
@@ -2905,7 +3204,7 @@ private struct OrchestrationCard: View {
     }
 }
 
-/// One subagent within a fan-out: a one-line status header (glyph + "Type — task") that
+/// One agent within a fan-out: a one-line status header (glyph + "Type — task") that
 /// expands on tap to reveal that agent's own activity stream — the Read/Bash/Edit/thinking it
 /// produced — and, failing that, its returned report. Each row tracks its own expansion so
 /// agents open independently.
@@ -2916,10 +3215,10 @@ private struct OrchestrationAgentRow: View {
     @State private var expanded = false
 
     private let accent = AppTheme.orchestra
-    private var state: SubagentRunState {
+    private var state: WorkerRunState {
         guard entry.result != nil else { return .running }
         if let presentation { return presentation.failed ? .failed : .done }
-        return SubagentRunState(result: entry.result)
+        return WorkerRunState(result: entry.result)
     }
     private var report: String? { Subagent.report(entry.result) }
     /// O(1) probe (see `SubagentCard.hasDetail`): every agent row of a fan-out evaluates
@@ -2947,7 +3246,7 @@ private struct OrchestrationAgentRow: View {
 
     private var header: some View {
         HStack(alignment: .firstTextBaseline, spacing: 9) {
-            SubagentStatusGlyph(state: state)
+            WorkerStatusGlyph(state: state)
             Text(presentation?.headline ?? Subagent.headline(entry.call))
                 .font(.callout)
                 .foregroundStyle(AppTheme.primaryText)
@@ -2964,7 +3263,7 @@ private struct OrchestrationAgentRow: View {
 }
 
 /// The multi-agent card for a **plan-dispatched** fan-out: one `nucleic_delegate_plan` call that
-/// spawned a whole batched task list at once. Same gold "Multiple Subagents" language as the
+/// spawned a whole batched task list at once. Same gold "Multiple Workers" language as the
 /// `Task`-wave `OrchestrationCard`, but built from a different source — and that difference is the
 /// whole design:
 ///
@@ -2976,7 +3275,7 @@ private struct OrchestrationAgentRow: View {
 ///   supervisor acts on — the card should show the same shape the orchestrator planned in.
 ///
 /// A plan can dispatch far more workers than belong inline, so the list is capped and the remainder
-/// is handed to the Subagents panel, which is built for exactly this (full session rows, live status,
+/// is handed to the Workers panel, which is built for exactly this (full session rows, live status,
 /// scrollable). Tapping any row opens that worker's session.
 private struct OrchestrationPlanCard: View {
     @Environment(\.appPalette) private var palette
@@ -2985,9 +3284,9 @@ private struct OrchestrationPlanCard: View {
     let result: ToolResult?
     let finished: Bool
     var presentation: ToolCardPresentation.DelegatedPlan? = nil
-    /// Opens the Subagents panel; nil hides the "view all" affordance (see `TranscriptRow`'s
-    /// `onOpenSubagents` — the ephemeral chat window has no panels to reveal).
-    var onOpenSubagents: (() -> Void)?
+    /// Opens the Workers panel; nil hides the "view all" affordance (see `TranscriptRow`'s
+    /// `onOpenWorkers` — the ephemeral chat window has no panels to reveal).
+    var onOpenWorkers: (() -> Void)?
 
     /// How many worker rows the card lists before deferring to the panel. Sized to stay a transcript
     /// card rather than a scrolling list of its own. Its rows are eager within the card, so an
@@ -3012,12 +3311,12 @@ private struct OrchestrationPlanCard: View {
     /// session summary, so evaluating it inside a row (or worse, inside a filter closure) would cost
     /// O(workers x summaries) on every streaming update. Same discipline as `Subagent.hasReport`'s
     /// O(1) probe — these cards re-render constantly while a fan-out runs.
-    private var workerStates: [SessionID: SubagentRunState] {
+    private var workerStates: [SessionID: WorkerRunState] {
         let wanted = Set(workers.map(\.sessionID))
         guard !wanted.isEmpty else { return [:] }
-        var out: [SessionID: SubagentRunState] = [:]
+        var out: [SessionID: WorkerRunState] = [:]
         for summary in store.summaries where wanted.contains(summary.id) {
-            out[summary.id] = SubagentRunState(summary: summary)
+            out[summary.id] = WorkerRunState(summary: summary)
         }
         return out
     }
@@ -3025,7 +3324,7 @@ private struct OrchestrationPlanCard: View {
     /// Overall status: a denial or any failed/unspawnable worker fails the card; any worker still
     /// running keeps it working; otherwise done. A dispatch whose result hasn't landed yet is
     /// working — the plan is in flight.
-    private func overall(_ states: [SessionID: SubagentRunState]) -> SubagentRunState {
+    private func overall(_ states: [SessionID: WorkerRunState]) -> WorkerRunState {
         if denial != nil { return .failed }
         guard let batches else { return finished ? .failed : .running }
         if batches.contains(where: { !$0.rejected.isEmpty }) { return .failed }
@@ -3036,7 +3335,7 @@ private struct OrchestrationPlanCard: View {
     }
 
     private func doneCount(
-        _ workers: [PlanWorker], _ states: [SessionID: SubagentRunState]
+        _ workers: [PlanWorker], _ states: [SessionID: WorkerRunState]
     ) -> Int {
         workers.filter {
             if case .done = states[$0.sessionID] ?? .running { return true } else { return false }
@@ -3073,7 +3372,7 @@ private struct OrchestrationPlanCard: View {
     /// plan whose first batch is huge still shows something of the later ones' existence.
     @ViewBuilder
     private func batchList(
-        _ batches: [PlanBatch], states: [SessionID: SubagentRunState]
+        _ batches: [PlanBatch], states: [SessionID: WorkerRunState]
     ) -> some View {
         let total = workers.count
         var budget = Self.inlineLimit
@@ -3095,7 +3394,7 @@ private struct OrchestrationPlanCard: View {
                 rejectedNote(slice.batch.rejected)
             }
         }
-        if hidden > 0 || onOpenSubagents != nil {
+        if hidden > 0 || onOpenWorkers != nil {
             Divider().overlay(accent.opacity(0.18))
             viewAll(hidden: hidden, total: total)
         }
@@ -3103,7 +3402,7 @@ private struct OrchestrationPlanCard: View {
 
     /// A batch's own line: name, purpose, and its progress — the group the supervisor waits on.
     private func batchHeader(
-        _ batch: PlanBatch, states: [SessionID: SubagentRunState], showsCount: Bool
+        _ batch: PlanBatch, states: [SessionID: WorkerRunState], showsCount: Bool
     ) -> some View {
         let done = doneCount(batch.workers, states)
         return HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -3130,9 +3429,9 @@ private struct OrchestrationPlanCard: View {
     /// One dispatched worker: live status glyph + its task label. Tapping opens that worker's own
     /// session — the only place its work is visible, since a plan worker reports to the supervisor
     /// rather than back through this call.
-    private func workerRow(_ worker: PlanWorker, state: SubagentRunState) -> some View {
+    private func workerRow(_ worker: PlanWorker, state: WorkerRunState) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 9) {
-            SubagentStatusGlyph(state: state)
+            WorkerStatusGlyph(state: state)
             Text(worker.task)
                 .font(.callout)
                 .foregroundStyle(AppTheme.primaryText)
@@ -3148,7 +3447,7 @@ private struct OrchestrationPlanCard: View {
             }
             store.openSession(summary)
         }
-        .help("Open this subagent's session")
+        .help("Open this worker's session")
     }
 
     /// Tasks Nucleic could not spawn — surfaced so a short plan doesn't silently read as complete.
@@ -3171,16 +3470,16 @@ private struct OrchestrationPlanCard: View {
     }
 
     /// The overflow affordance: a plan can spawn far more workers than belong in a transcript card,
-    /// so the rest live in the Subagents panel, which this opens.
+    /// so the rest live in the Workers panel, which this opens.
     private func viewAll(hidden: Int, total: Int) -> some View {
         Button {
-            onOpenSubagents?()
+            onOpenWorkers?()
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: "person.2.fill")
                 Text(hidden > 0
-                    ? "View \(hidden) more in Subagents panel"
-                    : "View all \(total) in Subagents panel")
+                    ? "View \(hidden) more in Workers panel"
+                    : "View all \(total) in Workers panel")
                 Spacer(minLength: 0)
                 Image(systemName: "chevron.right").font(.caption2)
             }
@@ -3191,17 +3490,17 @@ private struct OrchestrationPlanCard: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(onOpenSubagents == nil)
+        .disabled(onOpenWorkers == nil)
     }
 
-    private func header(_ states: [SessionID: SubagentRunState]) -> some View {
+    private func header(_ states: [SessionID: WorkerRunState]) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
             Image(systemName: "rectangle.3.group.fill")
                 .font(.body)
                 .foregroundStyle(accent)
                 .frame(width: 18)
             VStack(alignment: .leading, spacing: 1) {
-                Text("Multiple Subagents")
+                Text("Multiple Workers")
                     .font(.body.weight(.semibold))
                     .foregroundStyle(AppTheme.primaryText)
                 Text(subtitle(states))
@@ -3210,22 +3509,22 @@ private struct OrchestrationPlanCard: View {
                     .lineLimit(1)
             }
             Spacer(minLength: 6)
-            SubagentStatusChip(state: overall(states))
+            WorkerStatusChip(state: overall(states))
             Image(systemName: expanded ? "chevron.up" : "chevron.down")
                 .font(.caption2).foregroundStyle(.secondary)
         }
         .padding(.horizontal, 12).padding(.vertical, 10)
     }
 
-    /// "7 subagents · 3 done · 2 batches" — the plan's shape at a glance. Falls back to the plan
+    /// "7 workers · 3 done · 2 batches" — the plan's shape at a glance. Falls back to the plan
     /// prose while the dispatch is still in flight, so the card says something useful immediately.
-    private func subtitle(_ states: [SessionID: SubagentRunState]) -> String {
+    private func subtitle(_ states: [SessionID: WorkerRunState]) -> String {
         guard let batches, !workers.isEmpty else {
             if denial != nil { return "Plan not dispatched" }
             return presentation?.planText ?? DelegatedPlan.planText(call) ?? "Dispatching plan…"
         }
         var parts = [
-            "\(workers.count) subagent\(workers.count == 1 ? "" : "s")",
+            "\(workers.count) worker\(workers.count == 1 ? "" : "s")",
             "\(doneCount(workers, states)) done",
         ]
         if batches.count > 1 { parts.append("\(batches.count) batches") }

@@ -30,7 +30,20 @@ public enum GitError: Error, Sendable, Equatable {
 /// once. stdout and stderr are drained concurrently so a command that fills both
 /// pipe buffers can't deadlock.
 public struct GitRunner: Sendable {
+    /// Whether this runner splices Nucleic's Managed Git credentials into the commands it runs.
+    public enum CredentialPolicy: Sendable, Equatable {
+        /// Every commit/signature/remote operation uses the Managed Git key — or, when the managed
+        /// key is configured but unavailable, no key at all. Never the host's ambient signing key.
+        /// The default, because every `GitRunner` invocation *is* a Nucleic-originated operation.
+        case managed
+        /// Run with whatever the user's environment and gitconfig provide. Only for a command that
+        /// is genuinely acting on the user's behalf rather than Nucleic's.
+        case inherit
+    }
+
     public var executable: String
+    /// See ``CredentialPolicy``. Defaults to `.managed` so a new call site is correct by default.
+    public var credentialPolicy: CredentialPolicy = .managed
 
     /// The dedicated serial queue every fork/exec runs on. Two jobs in one:
     /// (1) `process.run()` blocks in `posix_spawn` for real milliseconds. Executed inline it ran on
@@ -44,8 +57,32 @@ public struct GitRunner: Sendable {
     private static let spawnQueue = DispatchQueue(
         label: "nucleic.gitrunner.spawn", qos: .utility)
 
-    public init(executable: String = "git") {
+    public init(executable: String = "git", credentialPolicy: CredentialPolicy = .managed) {
         self.executable = executable
+        self.credentialPolicy = credentialPolicy
+    }
+
+    /// Resolve the Managed Git credentials this invocation needs, returning the argv/env to actually
+    /// run with and the cleanup that shreds the temp key. A no-op under `.inherit`, for read-only
+    /// git, and when the call site already provisioned explicitly — see ``GitCredentialPolicy``.
+    ///
+    /// Also a no-op when `executable` isn't git. This runner drives `gh` too (`openPullRequest`),
+    /// and the splice emits *git* global options: no `gh` subcommand shares a name with a classified
+    /// git verb today, but `gh -c gpg.format=ssh …` would be a hard failure if one ever did. `gh`'s
+    /// own credential needs are handled explicitly at that call site.
+    /// `resolve` is injectable so a test can tell "the gate refused" from "the resolver had nothing
+    /// to add" — with no Managed Git key configured the real resolver returns its input either way,
+    /// which would make a gate test pass vacuously.
+    func withCredentials(
+        _ args: [String], _ env: [String: String],
+        resolve: (([String], [String: String]) -> (
+            args: [String], env: [String: String], cleanup: @Sendable () -> Void
+        )) = GitCredentialPolicy.resolve
+    ) -> (args: [String], env: [String: String], cleanup: @Sendable () -> Void) {
+        guard credentialPolicy == .managed,
+              (executable as NSString).lastPathComponent == "git"
+        else { return (args, env, {}) }
+        return resolve(args, env)
     }
 
     /// Point `process` at `executable`, resolving a bare name (`"git"`) the way the platform
@@ -94,8 +131,14 @@ public struct GitRunner: Sendable {
         // diff). A `.utility` clamp confined these to efficiency cores and deprioritized their
         // I/O; under a session build/test storm that pushed honest multi-GB operations past
         // the deadline, and every git op in the app died `timedOut` (2026-08-03 canary).
+        // Splice in the Managed Git key before anything reads argv: signing config arrives as
+        // leading `-c` flags, so it must be in place before `pointAtExecutable` and before the
+        // `command` string used in diagnostics. `cleanup` shreds the temp key on every exit path.
+        let (runArgs, runEnv, credCleanup) = withCredentials(args, env)
+        defer { credCleanup() }
+
         let process = Process()
-        try pointAtExecutable(process, args: args, env: env)
+        try pointAtExecutable(process, args: runArgs, env: runEnv)
         process.currentDirectoryURL = URL(fileURLWithPath: cwd)
 
         var environment = ProcessInfo.processInfo.environment
@@ -103,7 +146,7 @@ public struct GitRunner: Sendable {
         // never contend on the index lock for read-only queries.
         environment["GIT_TERMINAL_PROMPT"] = "0"
         environment["GIT_OPTIONAL_LOCKS"] = "0"
-        for (key, value) in env { environment[key] = value }
+        for (key, value) in runEnv { environment[key] = value }
         process.environment = environment
 
         // Termination is delivered via the handler rather than `waitUntilExit()`, which would block
@@ -218,15 +261,20 @@ public struct GitRunner: Sendable {
         stdinFile: URL? = nil, stdoutFile: URL? = nil,
         timeout: TimeInterval = GitRunner.defaultTimeout
     ) async throws -> GitCommandResult {
+        // Same Managed Git splice as `run` — the plumbing this path serves is read-only today, so
+        // this is normally a no-op, but a future writing caller shouldn't have to remember.
+        let (runArgs, runEnv, credCleanup) = withCredentials(args, env)
+        defer { credCleanup() }
+
         // Not QoS-clamped, for the same reason as `run` (see the comment there).
         let process = Process()
-        try pointAtExecutable(process, args: args, env: env)
+        try pointAtExecutable(process, args: runArgs, env: runEnv)
         process.currentDirectoryURL = URL(fileURLWithPath: cwd)
 
         var environment = ProcessInfo.processInfo.environment
         environment["GIT_TERMINAL_PROMPT"] = "0"
         environment["GIT_OPTIONAL_LOCKS"] = "0"
-        for (key, value) in env { environment[key] = value }
+        for (key, value) in runEnv { environment[key] = value }
         process.environment = environment
 
         let termination = TerminationSignal()

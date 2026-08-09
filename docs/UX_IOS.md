@@ -1,11 +1,18 @@
 # Nucleic — iPhone UX (v0)
 
-The phone is a **thin remote client** to the Mac host (SYNC_PROTOCOL): no local git or CLI,
-holds no canonical state, scope **`approve`** in v1. Its whole job: tell you *which session
-needs you* and let you answer — from a notification, a glance, or in the app — wherever you
-are. Everything here is a projection of the same authority the Mac UX renders (UX_MACOS §8).
+The phone is a **thin remote client** to the Mac hosts (SYNC_PROTOCOL): no local git or CLI, and
+it holds no canonical state. Its core job: tell you *which session needs you* and let you answer
+— from a notification, a glance, or in the app — wherever you are. Everything here is a
+projection of the same authority the Mac UX renders (UX_MACOS §8).
 
-**Status:** design draft.
+**Status (2026-08-07):** shipped, well past the "v1 = approve-only, LAN, one Mac" framing this
+doc was drafted against. What actually ships: **two scopes** (`approve` and `control` — the host
+gates every control verb through `ConnectionHandler.requireControl`, and the phone reads its
+granted scope off `Welcome` into `RemoteStore.canControl`), **three transports** (LAN Bonjour,
+tailnet, Covalence relay — plus `.direct`, a runtime hole-punch upgrade of a relay session;
+`SyncTransportHint`), and a **multi-host registry** (`IdentityStore.pairedHosts()`) that the
+phone connects to *all at once*, merging their sessions into one list. Sections below still
+carry their original v1 wording where it hasn't been corrected inline; §2, §6, §10 and §11 have.
 
 ---
 
@@ -19,23 +26,35 @@ are. Everything here is a projection of the same authority the Mac UX renders (U
    Live Activity / a widget — without unlocking into the app.
 4. **Honest about connectivity.** The phone is often disconnected or on a flaky link; stale
    data is always labeled, and actions disable rather than silently fail.
-5. **Risk-gated.** Destructive/network approvals require an extra deliberate step (biometric),
-   matching the Mac's "open detail" friction (UX_MACOS §4).
+5. **Risk-gated.** Destructive/network approvals require an extra deliberate step — today,
+   opening the app (no banner action); biometric on top is still planned (§5.1, §11 Q1). Matches
+   the Mac's "open detail" friction (UX_MACOS §4).
 
 ---
 
-## 2. Capabilities in v1 (scope = approve)
+## 2. Capabilities (by scope)
 
-| Can | Cannot (scope = control, later) |
+Both scopes ship. The host grants one per device at pairing (`Welcome.grantedScope`, capped at
+`.control`) and enforces it per verb; the phone mirrors it into `RemoteStore.canControl` and
+hides what it can't send.
+
+| Scope | Can |
 | --- | --- |
-| View session list + status across projects | Start a new session |
-| Read transcript (read-friendly) | Merge / rebase / squash |
-| Read diff | Discard a session |
-| **Answer approvals** (the point) | Manage projects / pairing-of-others |
-| Send a **follow-up prompt** (unblock `awaitingInput`) | Interrupt a run |
+| `approve` | View the session list + status across projects and hosts; read transcript; read diff (`fetchDiff`); **answer approvals** (the point); send a **follow-up prompt** (`sendInput`) |
+| `control` | Everything above **plus** start a chat (`startChat`), interrupt, integrate (merge/rebase/squash), discard, delete/rename/favorite/archive/mark-done, set a session's model / effort / Intelligence stop / Auto / auto-ship, cancel a queued message, resolve a stalled host command, capture & dispatch todos, create a project (clone + register), mint a pairing code for another device, broker agent sign-in, revoke mesh credentials, sync account settings |
 
-`sendInput` is allowed at `approve` (SYNC §5.1) — typing the next step to unblock a paused
-agent is a core mobile use; structural git actions stay on the Mac until `scope=control` ships.
+`sendInput` is deliberately allowed at `approve` (SYNC §5.1) — typing the next step to unblock a
+paused agent is a core mobile use.
+
+On top of the scope check, most of the newer verbs are **capability-gated**: the phone must not
+send one unless the host advertised the matching bit in `WireCapabilities`
+(`Sources/NucleicProtocol/Sync/WireMessages.swift`), because an older host throws on an unknown
+tag. The bits that gate phone-visible features: `canFetchDiff`, `canCreateProjects`,
+`canMintPairingCode`, `canCast` / `canStreamComposer` (mesh casts + live composer typing),
+`canMarkSessionDone`, `canResolveProcessStall`, `canSyncSettings`, `canBrokerAgentLogin`,
+`canRevokeCredentials`, `canDelegateIntelligence` (the phone *answering* the host's intelligence
+requests), `canRouteIntelligence` (the rail of §4.1), and the Live Activity/push trio
+(`canPushLiveActivity`, `canPushToStartLiveActivity`, `canReceiveForegroundState`).
 
 ---
 
@@ -163,9 +182,10 @@ Lock screen / banner:
 
 - **Low/medium risk** (`readOnly`/`write`/`execute`): inline notification actions resolve
   directly via a background task — no unlock needed beyond the OS's own auth on the action.
-- **High risk** (`destructive`/`network`): the notification has **no inline Allow**. It opens
-  the app to the approval card, which requires **Face ID/Touch ID** before `Allow` is enabled.
-  Deliberate friction mirrors the Mac.
+- **High risk** (`destructive`/`network`): the notification has **no inline Allow** — it uses the
+  action-less category, so the only path is opening the app to the approval card. Deliberate
+  friction mirrors the Mac. (The extra **Face ID/Touch ID** gate on the card is *planned, not
+  built*: nothing in the app uses LocalAuthentication today — §11 Q1.)
 - Payload is minimal (title + reason, no code/diff — SYNC §6); the app pulls the real
   `ApprovalRequest` over the E2EE channel on open.
 
@@ -181,7 +201,7 @@ Lock screen / banner:
 │  ├ this command, this session │
 │  ├ any Bash, this session     │
 │  └ Bash matching `npm *`      │
-│ 🔒 Face ID required           │
+│ 🔒 Face ID required (planned) │
 └───────────────────────────────┘
 ```
 
@@ -213,7 +233,9 @@ The connection chip (and detail action area) reflect transport truth:
 | State | Chip | Behavior |
 | --- | --- | --- |
 | Connected · Direct (LAN) | ● green "Direct (LAN)" | full interactivity, `.full` verbosity allowed |
+| Connected · Tailnet | ● green "Tailnet" | full interactivity; works off the local network |
 | Connected · Relay | ● green "Relay" | full interactivity, default `.coalesced` |
+| Connected · Direct (hole-punched) | ● green "Direct" | a relay session upgraded to a peer-to-peer path (SYNC §3.3) |
 | Reconnecting | ◐ amber | last snapshot shown, **stamped "as of HH:MM"**, actions disabled |
 | Disconnected | ○ gray | read-only stale view; actions disabled with "reconnect to act" |
 | Host asleep / unreachable | ○ "Mac offline" | explains the Mac must be awake (LAN) / relay needed |
@@ -231,8 +253,10 @@ The connection chip (and detail action area) reflect transport truth:
 - **Pair:** Settings → "Add this iPhone" shows instructions; the **Mac displays a QR**, the
   phone scans it (SYNC §4.2). Success → "Paired with <Mac name>." Identity keys live in the
   Secure Enclave.
-- **Biometric gate:** Face ID/Touch ID required for high-risk approvals (§5.1) and, optionally
-  (setting), for *all* approvals and for opening the app.
+- **Biometric gate (planned):** Face ID/Touch ID on high-risk approvals (§5.1) and, optionally,
+  on *all* approvals / app launch. Not built — today the banner's inline `Allow` relies on the
+  OS's `.authenticationRequired` unlock, and high-risk approvals are gated by having to open the
+  app instead.
 - **Revoke:** either side can unpair; the phone shows "This device was removed on the Mac" and
   drops to the pairing screen.
 - **Privacy posture surfaced:** a short note that code/diffs are end-to-end encrypted and the
@@ -267,8 +291,12 @@ host authority.
 
 ## 10. Differences from the Mac (by design)
 
-- **No create / merge / discard / interrupt** (scope `approve`; those are `control`, later).
-- **Notification-first, not window-first**; Live Activity + widget replace the menu-bar item.
+- **Scope, not platform, is the limit.** Create / merge / discard / interrupt are *not* missing
+  from the phone — they're `control`-scope verbs, so an `approve`-scope device hides them and an
+  `approve` device that sends one anyway gets `unauthorized` back. A `control` phone does them.
+- **Notification-first, not window-first**; Live Activity + widget carry the ambient count. (The
+  Mac has no menu-bar item to replace — UX_MACOS §7 — so today the phone is the *only* surface
+  with a real notification.)
 - **Verbosity defaults down** (battery/data) and gates up only when foregrounded on a fast link.
 - **Biometric** on risky approvals; the Mac uses open-detail friction instead.
 
@@ -276,14 +304,23 @@ host authority.
 
 ## 11. Open questions
 
-1. **High-risk on mobile** — biometric-gated in-app `Allow` (proposed) vs. *no* mobile approve
-   for `destructive` at all (force it to the Mac)? Trades convenience against blast radius.
-2. **Follow-up input scope** — keep `sendInput` at `approve`, or is "type a new prompt" really a
-   control action that belongs behind `scope=control`? (Leaning: keep it; it's the natural
-   mobile unblock.)
-3. **Multi-host** — v1 assumes one Mac; when a user pairs two Macs, does the phone show a host
-   switcher or a merged cross-host list?
-4. **Live Activity budget** — one Activity per running session vs. a single aggregate Activity
-   ("3 running, 1 waiting") to respect iOS limits.
-5. **Offline approval queueing** — confirm we never queue an approval to auto-send on reconnect
-   (stale, possibly dangerous); current design refuses and requires a live channel.
+Mostly settled by the shipped push / Live Activity / mesh work; kept here with their answers so
+the reasoning isn't lost.
+
+1. **High-risk on mobile** — *settled: approve in-app, never from the banner.* `destructive`/
+   `network` requests use the action-less notification category, so the only path is opening the
+   app and tapping on the card (`Notifications.swift`, `ApprovalCardView.swift`). The
+   **biometric** half is *not* built — nothing in `ios/` uses LocalAuthentication. What ships
+   instead: the banner's inline `Allow` carries `.authenticationRequired` (the OS's own unlock)
+   for low/medium risk, and high risk gets the open-the-app friction. A true Face ID gate on the
+   card remains open.
+2. **Follow-up input scope** — *settled: kept at `approve`* (`ConnectionHandler` requires only
+   `>= .approve` for `sendInput`), as the leaning predicted.
+3. **Multi-host** — *settled: merged cross-host list, no switcher.* `RemoteStore` keeps one
+   `HostConnection` per entry in `IdentityStore.pairedHosts()`, connects to them all at once, and
+   rebuilds a single aggregate session list; host identity shows on the row and in Mesh info.
+4. **Live Activity budget** — *settled: one aggregate Activity.* `LiveActivitySnapshot` carries a
+   capped `lines` array of the active sessions plus rolled-up diffstat, and the host pushes it
+   (including push-to-start when the app is backgrounded) so the glance stays fresh while locked.
+5. **Offline approval queueing** — *still the design, still enforced:* never queue an approval to
+   auto-send on reconnect; the UI refuses without a live channel.

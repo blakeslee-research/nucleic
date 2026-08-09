@@ -60,7 +60,7 @@ struct SessionDetailView: View {
     /// Orchestra workers are hidden sessions, so their persisted lock lifecycle is polled into the
     /// parent composer. This survives the lock reconciler folding the queue entry onto the
     /// supervisor (the holder of record), which otherwise makes a worker's waiting popup vanish.
-    @State private var subagentLockWaits: [SubagentLockWaitPresentation] = []
+    @State private var workerLockWaits: [WorkerLockWaitPresentation] = []
     /// Drives the composer's orchestra glow, which announces the mode when you switch a chat into
     /// orchestra and then retires once you've actually run a turn under it — a permanent halo
     /// would just be noise. `orchestraGlowSession` ties the flags to the open chat so switching
@@ -494,12 +494,19 @@ struct SessionDetailView: View {
                 await store.refreshContainerDownload()
             }
         }
+        // The workers of a run that finished before this launch never get a controller, so their
+        // spend never streams through the store. Fold their transcripts once when the chat opens
+        // so the header's token count covers the whole run, not just the turns taken since.
+        .task(id: store.openSessionID) {
+            guard store.openHostID == nil, let id = store.openSessionID else { return }
+            await store.refreshWorkerTokenTallies(for: id)
+        }
         // A worker's lock notes are persisted on its own hidden transcript. Poll only while this
         // local chat has an active Orchestra wave; one second is prompt enough for an informational
         // blocker and avoids turning every streamed event into parent-view bookkeeping.
         .task(id: store.openSessionID) {
             while !Task.isCancelled {
-                await refreshSubagentLockWaits()
+                await refreshWorkerLockWaits()
                 try? await Task.sleep(for: .seconds(1))
             }
         }
@@ -827,7 +834,7 @@ struct SessionDetailView: View {
                 }
             }
             // Orchestra is an orchestration mode, not an API level — set it apart below the
-            // canonical efforts (xhigh + standing consent to fan out to parallel subagents).
+            // canonical efforts (xhigh + standing consent to fan out to parallel workers).
             // Switching it affects the next turn and remains gated to Control projects. It goes
             // through the store's Orchestra verb rather than setting an effort, so entering the
             // mode here applies the supervisor model from Settings — the same pair a chat created
@@ -1044,7 +1051,7 @@ struct SessionDetailView: View {
             purpose: routedPurpose,
             level: .max,
             reason: "\(routedPurpose.displayName) · Orchestra — the supervisor from Settings, "
-                + "with managed subagents"))
+                + "with managed workers"))
     }
 
     /// Whether the chat's own lane is inside a reached quota window right now — the
@@ -1638,11 +1645,17 @@ struct SessionDetailView: View {
         projectionCache.value.metadata.lastRunDurationMs
     }
 
-    /// Compact token count, e.g. `1.2k` / `3.4M`.
-    private func formatTokens(_ n: Int) -> String {
-        if n >= 1_000_000 { return String(format: "%.1fM", Double(n) / 1_000_000) }
-        if n >= 1_000 { return String(format: "%.1fk", Double(n) / 1_000) }
-        return "\(n)"
+    /// What this chat's Orchestra workers have spent, or `nil` when it has spawned none. A
+    /// peer-owned chat is excluded for the same reason its Workers panel is: worker lineage isn't
+    /// carried on the wire, so a remote chat's workers aren't ours to count.
+    private var workerTokens: WorkerTokenRollup? {
+        guard store.openHostID == nil, let id = session?.id else { return nil }
+        return store.workerTokenRollup(for: id)
+    }
+
+    /// The header's token readout: this chat's own spend plus its workers'.
+    private var tokenReadout: SessionTokenReadout? {
+        SessionTokenReadout.make(own: sessionTokens, workers: workerTokens)
     }
 
     /// `m:ss` (or `h:mm:ss` past an hour) for an elapsed-seconds value.
@@ -1654,13 +1667,14 @@ struct SessionDetailView: View {
         return String(format: "%d:%02d", s / 60, s % 60)
     }
 
-    /// Running token tally next to the status word.
+    /// Running token tally next to the status word — this chat's own spend plus, in an Orchestra
+    /// chat, everything its workers have spent (see `SessionTokenReadout`).
     @ViewBuilder private var tokenCounter: some View {
-        if let tokens = sessionTokens {
-            Text("\(formatTokens(tokens)) tok")
+        if let readout = tokenReadout {
+            Text(readout.label)
                 .font(.caption.monospaced())
                 .foregroundStyle(.secondary)
-                .help("Total tokens (input + output) used this session")
+                .help(readout.help)
         }
     }
 
@@ -1712,7 +1726,7 @@ struct SessionDetailView: View {
 
     private var header: some View {
         HStack {
-            // A worker chat is reached by clicking into it from its parent's Subagents panel, and
+            // A worker chat is reached by clicking into it from its parent's Workers panel, and
             // it's hidden from the sidebar — so without this there is no way back out except
             // finding the parent by hand. Sits where a navigation back button would.
             if let parent = spawningParent {
@@ -1731,7 +1745,7 @@ struct SessionDetailView: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(session?.title ?? "Session").font(.headline)
-                    if spawningParent != nil { subagentBadge }
+                    if spawningParent != nil { workerBadge }
                 }
                 if let s = session {
                     HStack(spacing: 6) {
@@ -1766,7 +1780,7 @@ struct SessionDetailView: View {
 
     /// The chat that spawned this one, when the open session is an Orchestra worker
     /// (`spawnedBySessionID`). Nil for a user-started chat — which is what hides the back button
-    /// and the badge everywhere else. Subagent lineage isn't carried on the wire, so this only
+    /// and the badge everywhere else. Worker lineage isn't carried on the wire, so this only
     /// ever resolves for a local worker, exactly the one you can navigate to.
     private var spawningParent: SessionSummary? {
         guard let parent = session?.spawnedBySessionID else { return nil }
@@ -1775,8 +1789,8 @@ struct SessionDetailView: View {
 
     /// Names what this chat is, since a worker session otherwise looks like any other chat while
     /// being invisible in the sidebar and owned by a parent turn.
-    private var subagentBadge: some View {
-        Text("Subagent")
+    private var workerBadge: some View {
+        Text("Worker")
             .font(.caption2.weight(.medium))
             .foregroundStyle(AppTheme.orchestra)
             .padding(.horizontal, 6).padding(.vertical, 2)
@@ -2912,7 +2926,7 @@ struct SessionDetailView: View {
                 ? nil
                 : { call in Task { await store.skipOpenSessionToolCall(call) } },
             // A plan can dispatch more workers than its card lists inline.
-            onOpenSubagents: { panels.revealSubagents() })
+            onOpenWorkers: { panels.revealWorkers() })
             .equatable()
             .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -2945,63 +2959,91 @@ struct SessionDetailView: View {
     private var visibleContextSwitchOffer: ContextSwitchOffer? {
         guard !isArchived, store.openHostID == nil,
               store.openApprovals.first == nil, openLockWait == nil,
-              visibleSubagentLockWait == nil, openStall == nil,
+              visibleWorkerLockWait == nil, openStall == nil,
               let sessionID = session?.id,
               let offer = store.openContextSwitchOffer, offer.sessionID == sessionID
         else { return nil }
         return offer
     }
 
+    /// The wrong-project card for this chat (docs/PROJECT_MISROUTE.md). Unlike the Context Switch
+    /// offer this isn't yielded to a permission request: the run is already halted, so there is no
+    /// competing blocker to defer to — the only thing that hides it is the host pane.
+    private var visibleProjectMisroute: ProjectMisrouteAlert? {
+        guard !isArchived, store.openHostID == nil, let sessionID = session?.id,
+              let alert = store.openProjectMisroute, alert.sessionID == sessionID
+        else { return nil }
+        return alert
+    }
+
     /// Whether the composer's reveal slot has anything to show — a permission/question request,
-    /// a hang alert, a lock-contention card, a context-switch offer, a subagent fan-out in
-    /// flight, or any combination.
+    /// a hang alert, a lock-contention card, a context-switch offer, a wrong-project alert, a
+    /// worker fan-out in flight, a background watch being kept, or any combination.
     private var hasComposerRevealContent: Bool {
         store.openApprovals.first != nil || openStall != nil || openLockWait != nil
-            || visibleSubagentLockWait != nil || visibleContextSwitchOffer != nil
-            || visibleSubagentProgress != nil
+            || visibleWorkerLockWait != nil || visibleContextSwitchOffer != nil
+            || visibleProjectMisroute != nil
+            || visibleWorkerProgress != nil || isMonitoring
+    }
+
+    /// Whether this chat's last turn ended parked on an armed background watch (`nucleic_monitor`)
+    /// rather than finished — the state the composer's `MonitoringBar` announces.
+    ///
+    /// Read from exactly the signal the sidebar's "Monitoring…" label reads (`RootView`), so the
+    /// two can't disagree: a chat labelled Monitoring in the list always shows the card when opened,
+    /// and both retire together. It clears on its own the moment the watch fires and re-invokes the
+    /// agent (the status leaves `.awaitingInput`), when the user sends anything (`sendInput` nils
+    /// the disposition), or when they press Stop (`stopBackgroundWatches` re-stamps it `.completed`).
+    ///
+    /// An archived chat is excluded: nothing is armed for a chat that has been put away, and its
+    /// composer is a read-only shell.
+    private var isMonitoring: Bool {
+        guard !isArchived else { return false }
+        return session?.status == .awaitingInput
+            && session?.lastTurnDisposition == .waitingBackground
     }
 
     /// This chat's in-flight Orchestra workers, or nil when none are running.
     ///
-    /// Scoped to the *current wave* (see `SubagentProgress.currentWave`) so a long-lived chat
+    /// Scoped to the *current wave* (see `WorkerProgress.currentWave`) so a long-lived chat
     /// that has spawned workers all afternoon reports on the fan-out happening now. A peer-owned
-    /// chat is excluded: subagent lineage isn't carried on the wire, so a remote chat's workers
+    /// chat is excluded: worker lineage isn't carried on the wire, so a remote chat's workers
     /// aren't ours to count or to open.
-    private var workingSubagents: SubagentProgress? {
+    private var workingWorkers: WorkerProgress? {
         guard !isArchived, store.openHostID == nil, let id = session?.id else { return nil }
-        let progress = SubagentProgress.currentWave(store.subagentSummaries(for: id))
+        let progress = WorkerProgress.currentWave(store.workerSummaries(for: id))
         return progress.isActive ? progress : nil
     }
 
-    /// The in-flight subagent progress to keep visible until the current wave settles.
-    private var visibleSubagentProgress: SubagentProgress? { workingSubagents }
+    /// The in-flight worker progress to keep visible until the current wave settles.
+    private var visibleWorkerProgress: WorkerProgress? { workingWorkers }
 
     /// The oldest worker lock wait is the one shown in the single composer reveal card. A count on
     /// that card represents any additional waiting workers without letting a wide fan-out grow an
     /// unbounded stack of popups.
-    private var visibleSubagentLockWait: SubagentLockWaitPresentation? {
-        subagentLockWaits.first
+    private var visibleWorkerLockWait: WorkerLockWaitPresentation? {
+        workerLockWaits.first
     }
 
-    private func refreshSubagentLockWaits() async {
+    private func refreshWorkerLockWaits() async {
         guard !isArchived, store.openHostID == nil, isOrchestra,
               let sessionID = session?.id
         else {
-            if !subagentLockWaits.isEmpty { subagentLockWaits = [] }
+            if !workerLockWaits.isEmpty { workerLockWaits = [] }
             return
         }
-        let workers = store.subagentSummaries(for: sessionID).filter {
-            SubagentRunState(summary: $0).isRunning
+        let workers = store.workerSummaries(for: sessionID).filter {
+            WorkerRunState(summary: $0).isRunning
         }
-        var waits: [SubagentLockWaitPresentation] = []
+        var waits: [WorkerLockWaitPresentation] = []
         for worker in workers {
-            let events = await store.subagentLockEvents(for: worker.id)
-            if let wait = SubagentLockWaitPresentation(summary: worker, lockEvents: events) {
+            let events = await store.workerLockEvents(for: worker.id)
+            if let wait = WorkerLockWaitPresentation(summary: worker, lockEvents: events) {
                 waits.append(wait)
             }
         }
         guard !Task.isCancelled, store.openSessionID == sessionID else { return }
-        if waits != subagentLockWaits { subagentLockWaits = waits }
+        if waits != workerLockWaits { workerLockWaits = waits }
     }
 
     /// A real trailing element and fixed scroll target. Kept as its own final stack child so the
@@ -3084,7 +3126,7 @@ struct SessionDetailView: View {
 
     /// Turns a tool name into a present-progressive status line — "Read" → "Reading…",
     /// mirroring the past-tense families in `ConversationIntelligence`. The table lives in
-    /// `SessionActivity` because the Subagents panel's per-worker line needs the same words: the
+    /// `SessionActivity` because the Workers panel's per-worker line needs the same words: the
     /// chat you're looking at and the workers listed beside it should describe a `Bash` call
     /// identically.
     private static func gerund(for name: String) -> String {
@@ -3202,12 +3244,19 @@ struct SessionDetailView: View {
                 // Both cards share one reveal slot, stacked, so a lock wait that coincides with a
                 // permission request grows the same glass instead of opening a second surface.
                 VStack(spacing: 8) {
+                    // Also informational, and the calmest thing in this stack: nothing is blocked,
+                    // the chat is simply still on the job. Furthest from the composer for the same
+                    // reason as the workers bar — everything below it wants an answer.
+                    if isMonitoring {
+                        MonitoringBar()
+                            .transition(ComposerMotion.inputTransition(reduceMotion))
+                    }
                     // Informational, so it sits furthest from the composer: anything below it in
                     // this stack is something the turn is actually blocked on.
-                    if let progress = visibleSubagentProgress {
-                        SubagentsWorkingBar(
+                    if let progress = visibleWorkerProgress {
+                        WorkersWorkingBar(
                             progress: progress,
-                            onView: { panels.revealSubagents() })
+                            onView: { panels.revealWorkers() })
                             .transition(ComposerMotion.inputTransition(reduceMotion))
                     }
                     if let offer = visibleContextSwitchOffer {
@@ -3230,14 +3279,31 @@ struct SessionDetailView: View {
                             .id(offer.id)
                             .transition(ComposerMotion.inputTransition(reduceMotion))
                     }
+                    // A prompt that landed in the wrong project (docs/PROJECT_MISROUTE.md). The run
+                    // is already halted, so this is the ask the user has to answer before the chat
+                    // means anything — it sits below the informational cards for that reason.
+                    if let misroute = visibleProjectMisroute {
+                        ProjectMisrouteBar(
+                            alert: misroute,
+                            onRestart: { carry in
+                                Task {
+                                    await store.restartInCorrectProject(
+                                        misroute, carryChanges: carry)
+                                }
+                            },
+                            onStay: { store.dismissProjectMisroute(misroute.sessionID) },
+                            onMute: { store.muteProjectMisroute(misroute.sessionID) })
+                            .id(misroute.id)
+                            .transition(ComposerMotion.inputTransition(reduceMotion))
+                    }
                     // A chat parked in the file-lock queue (or caught in a lock deadlock) must
                     // explain itself where the user is about to type into what looks like a
                     // frozen chat — beside the send button, not buried at the transcript's tail.
-                    if let wait = visibleSubagentLockWait {
-                        SubagentLockWaitBanner(
+                    if let wait = visibleWorkerLockWait {
+                        WorkerLockWaitBanner(
                             wait: wait,
-                            additionalWaiterCount: max(0, subagentLockWaits.count - 1),
-                            onView: { panels.revealSubagents() })
+                            additionalWaiterCount: max(0, workerLockWaits.count - 1),
+                            onView: { panels.revealWorkers() })
                             .transition(ComposerMotion.inputTransition(reduceMotion))
                     }
                     if let wait = openLockWait, let id = session?.id {
@@ -3324,7 +3390,7 @@ struct SessionDetailView: View {
             value: openLockWait != nil)
         .animation(
             transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
-            value: visibleSubagentLockWait?.id)
+            value: visibleWorkerLockWait?.id)
         // As does the hang alert, which can arrive and retire mid-turn on its own.
         .animation(
             transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
@@ -3337,14 +3403,27 @@ struct SessionDetailView: View {
         .animation(
             transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
             value: store.openContextSwitchOffer?.phase)
+        // Same shape for the wrong-project card: identity when the detection changes, phase while
+        // the restart runs in place.
+        .animation(
+            transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
+            value: store.openProjectMisroute?.id)
+        .animation(
+            transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
+            value: store.openProjectMisroute?.phase)
         .animation(
             transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
             value: composerHeight)
-        // The subagent card grows and retires the same glass as a wave starts and finishes; its
+        // The workers bar grows and retires the same glass as a wave starts and finishes; its
         // counts change constantly while it's up, so the animation keys on presence, not content.
         .animation(
             transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
-            value: visibleSubagentProgress != nil)
+            value: visibleWorkerProgress != nil)
+        // The monitoring card arrives as a turn ends and retires when the watch fires or is
+        // stopped — both moments the user is looking at the composer, so both get the spring.
+        .animation(
+            transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
+            value: isMonitoring)
         .padding(.bottom, 12)
         // The one measurement both the transcript's tail spacer and its fade are placed from.
         // The cluster's own growth is a spring (`ComposerMotion.layout`), but this measurement
@@ -3686,6 +3765,19 @@ struct SessionDetailView: View {
                     }
                     .buttonStyle(.plain)
                     .help("Interrupt the running turn")
+                } else if isMonitoring && !canSend && store.openHostID == nil {
+                    // Nothing is running, but the chat isn't finished either — it's holding a watch
+                    // open, and until that fires (or the user types) it will sit here. Stop is the
+                    // deliberate way out, and it belongs in the slot the user already reaches for to
+                    // make a chat stop. Only with an empty draft: the moment there's something to
+                    // send, sending it is the more useful button — and it ends the wait anyway.
+                    // Owner-only: the watches are processes on the host that armed them, so a
+                    // mirrored peer chat keeps its Send button here.
+                    Button { Task { await store.stopOpenSessionMonitors() } } label: {
+                        Image(systemName: "stop.circle.fill").font(.title2)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Stop watching — end the background watches this chat is waiting on")
                 } else {
                     Button(action: send) {
                         SubmitKeyIcon(mode: submitMode)
@@ -3694,7 +3786,9 @@ struct SessionDetailView: View {
                     .help(routedRouteAvailable
                         ? (isBusy
                             ? "Queue this message — it sends when the agent finishes its turn"
-                            : submitMode.detail)
+                            : isMonitoring
+                                ? "Send now — this chat is still watching in the background"
+                                : submitMode.detail)
                         : quotaHoldNote)
                     // Locked while another device is typing here — the mesh-wide "one typer
                     // per session" contract, matching the disabled field beside it.
@@ -4343,7 +4437,9 @@ actor TranscriptProjectionWorker {
             case .turnCompleted(let turn):
                 hasResponse = true
                 if let usage = turn.usage {
-                    tokenTotal += (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0)
+                    // Same rule the store folds worker transcripts by, so the header can add the
+                    // two together (`SessionTokenReadout`).
+                    tokenTotal += usage.headerTokens
                     sawTokens = true
                     if let context = usage.contextInputTokens { contextInputTokens = context }
                 }
@@ -4500,7 +4596,7 @@ private struct TranscriptRenderSegmentView: View, Equatable {
     var onLogin: (() -> Void)?
     var onOpenVMMonitor: (() -> Void)?
     var onSkip: ((ToolCall) -> Void)?
-    var onOpenSubagents: (() -> Void)?
+    var onOpenWorkers: (() -> Void)?
 
     nonisolated static func == (
         lhs: TranscriptRenderSegmentView, rhs: TranscriptRenderSegmentView
@@ -4517,7 +4613,7 @@ private struct TranscriptRenderSegmentView: View, Equatable {
                 && (lhs.onLogin == nil) == (rhs.onLogin == nil)
                 && (lhs.onOpenVMMonitor == nil) == (rhs.onOpenVMMonitor == nil)
                 && (lhs.onSkip == nil) == (rhs.onSkip == nil)
-                && (lhs.onOpenSubagents == nil) == (rhs.onOpenSubagents == nil)
+                && (lhs.onOpenWorkers == nil) == (rhs.onOpenWorkers == nil)
         }
     }
 
@@ -4538,7 +4634,7 @@ private struct TranscriptRenderSegmentView: View, Equatable {
             onLogin: onLogin,
             onOpenVMMonitor: onOpenVMMonitor,
             onSkip: onSkip,
-            onOpenSubagents: onOpenSubagents)
+            onOpenWorkers: onOpenWorkers)
             .equatable()
             .id(item.id)
     }
@@ -4714,11 +4810,173 @@ struct ContextSwitchBar: View {
     }
 }
 
+/// Composer card for a prompt that was almost certainly typed in the wrong project
+/// (docs/PROJECT_MISROUTE.md): the agent reached for a file belonging to another registered
+/// Nucleic project, so the call was refused and the run halted before anything was edited.
+///
+/// The offer is one click — restart this work in the project the prompt was meant for, carrying
+/// the user's own messages verbatim — and it is always dismissible, because a deliberate
+/// cross-project read is a legitimate (if rare) thing to do.
+struct ProjectMisrouteBar: View {
+    @Environment(\.appPalette) private var palette
+
+    let alert: ProjectMisrouteAlert
+    let onRestart: (Bool) -> Void
+    let onStay: () -> Void
+    let onMute: () -> Void
+
+    /// Defaults on: if there are changes to carry, losing them to the discard that follows is the
+    /// worse outcome, and the patch is kept on disk when it can't be applied.
+    @State private var carryChanges = true
+
+    private var targetName: String { alert.match.targetProjectName }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Wrong project?", systemImage: "exclamationmark.arrow.triangle.2.circlepath")
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(palette.accent)
+
+            switch alert.phase {
+            case .offered:
+                offeredContent
+            case .restarting:
+                restartingContent
+            case .failed(let message):
+                failedContent(message)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(palette.accent.opacity(0.10), in: .rect(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(palette.accent.opacity(0.38), lineWidth: 1))
+    }
+
+    private var offeredContent: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(
+                "This chat is running in \(alert.fromProjectName), but the agent went looking in "
+                    + "\(targetName). The run was stopped before anything was edited.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text(alert.match.evidencePath)
+                .font(.caption.monospaced())
+                .lineLimit(1)
+                .truncationMode(.head)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(AppTheme.composerFill, in: .rect(cornerRadius: 8))
+
+            if alert.canCarryChanges {
+                Toggle("Bring my uncommitted changes over", isOn: $carryChanges)
+                    .toggleStyle(.checkbox)
+                    .font(.caption)
+            }
+
+            HStack(spacing: 8) {
+                Menu {
+                    Button("Don't ask again for this chat", action: onMute)
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .frame(width: 20, height: 16)
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .accessibilityLabel("More wrong-project options")
+                Spacer()
+                Button("Stay here", action: onStay)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                Button("Restart in \(targetName)") {
+                    onRestart(alert.canCarryChanges && carryChanges)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .tint(palette.accent)
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+    }
+
+    private var restartingContent: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            ProgressView().controlSize(.small)
+            Text("Starting this over in \(targetName)…")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func failedContent(_ message: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(palette.attention)
+                .fixedSize(horizontal: false, vertical: true)
+            Text("This chat is untouched — nothing was discarded.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button("Dismiss", action: onStay)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+        }
+    }
+}
+
+/// Composer card for a chat parked on an armed background watch (`nucleic_monitor`): the agent
+/// ended its turn not because it was finished but so it can be re-invoked when the watch fires — a
+/// log line matches, a WebSocket frame lands, a poll loop finds what it was waiting for.
+///
+/// Without it that state is invisible from the chat itself. The turn ends, the transcript goes
+/// quiet, and the composer looks exactly like a finished conversation — while a watch is still out
+/// there and the agent will speak again on its own. (The "Run completed" row that used to close
+/// such a turn claimed the opposite of what was true, so it's dropped —
+/// `TranscriptItem.isBackgroundWaitEnd`.) This card is where that wait becomes legible, in the
+/// composer's glass beside the permission prompts, because that's where someone is looking when
+/// they're deciding whether the chat is still alive.
+///
+/// It asks for nothing and carries no controls of its own. The wait ends when the watch fires, when
+/// the user sends the next message, or via the Stop button in the composer's action column beside
+/// it (`AppStore.stopOpenSessionMonitors`) — the same slot that interrupts a running turn, since
+/// this is the same shape of "make it stop".
+struct MonitoringBar: View {
+    @Environment(\.appPalette) private var palette
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Monitoring…", systemImage: "binoculars")
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(palette.active)
+            Text(
+                "This chat is watching something in the background and will pick up on its own "
+                    + "when there's news. You can keep typing — messages send right away.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(AppTheme.composerFill, in: .rect(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(AppTheme.composerStroke, lineWidth: 1))
+    }
+}
+
 /// Composer card for an Orchestra worker whose persisted lock lifecycle is still waiting. The
 /// worker is hidden from the sidebar, so its parent composer must carry this otherwise-invisible
-/// blocker; the Subagents button leads to the detailed worker row and transcript.
-struct SubagentLockWaitBanner: View {
-    let wait: SubagentLockWaitPresentation
+/// blocker; the Workers button leads to the detailed worker row and transcript.
+struct WorkerLockWaitBanner: View {
+    let wait: WorkerLockWaitPresentation
     let additionalWaiterCount: Int
     let onView: () -> Void
 
@@ -4729,14 +4987,14 @@ struct SubagentLockWaitBanner: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Label("Subagent “\(wait.title)” is waiting for file access", systemImage: "hourglass")
+            Label("Worker “\(wait.title)” is waiting for file access", systemImage: "hourglass")
                 .font(.callout.weight(.semibold))
                 .foregroundStyle(AppTheme.orchestra)
             Text(
                 "Waiting for \(fileList). It resumes automatically when the lock becomes available."
                     + (additionalWaiterCount > 0
                         ? " \(additionalWaiterCount) other "
-                            + (additionalWaiterCount == 1 ? "subagent is" : "subagents are")
+                            + (additionalWaiterCount == 1 ? "worker is" : "workers are")
                             + " also waiting."
                         : ""))
                 .font(.caption)
@@ -4745,7 +5003,7 @@ struct SubagentLockWaitBanner: View {
             HStack {
                 Spacer()
                 Button(action: onView) {
-                    Label("View subagents", systemImage: "sidebar.right")
+                    Label("View workers", systemImage: "sidebar.right")
                         .font(.caption.weight(.semibold))
                 }
                 .buttonStyle(.bordered)
@@ -4838,7 +5096,7 @@ struct LockContentionBanner: View {
 /// closes the alert and lets the command run on. The alert also retires itself if the command
 /// starts producing output again or exits before the user answers.
 /// The composer's "your workers are out there" card: shown while this chat has Orchestra
-/// subagents in flight, in the same glass slot as a permission request.
+/// workers in flight, in the same glass slot as a permission request.
 ///
 /// A fan-out is the one kind of work whose progress is invisible from the chat it was launched
 /// from — the parent turn sits blocked in `nucleic_supervise` with nothing to say, while the real
@@ -4848,16 +5106,16 @@ struct LockContentionBanner: View {
 ///
 /// Unlike the other reveal cards it asks for nothing, and it retires by itself when the last
 /// worker settles.
-struct SubagentsWorkingBar: View {
+struct WorkersWorkingBar: View {
     @Environment(\.appPalette) private var palette
-    let progress: SubagentProgress
+    let progress: WorkerProgress
     let onView: () -> Void
 
     private let accent = AppTheme.orchestra
 
     private var headline: String {
         progress.running == 1
-            ? "A subagent is working" : "\(progress.running) subagents are working in parallel"
+            ? "A worker is working" : "\(progress.running) workers are working in parallel"
     }
 
     var body: some View {
@@ -4892,13 +5150,13 @@ struct SubagentsWorkingBar: View {
                     .foregroundStyle(AppTheme.softText)
                 Spacer(minLength: 8)
                 Button(action: onView) {
-                    Label("View subagents", systemImage: "sidebar.right")
+                    Label("View workers", systemImage: "sidebar.right")
                         .font(.caption.weight(.semibold))
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
                 .tint(accent)
-                .help("Open the Subagents panel and watch them work")
+                .help("Open the Workers panel and watch them work")
             }
         }
         .padding(12)
@@ -5175,8 +5433,8 @@ struct ApprovalBar: View {
             HStack(alignment: .top, spacing: 12) {
                 Image(systemName: "pause.circle.fill").foregroundStyle(palette.attention).font(.title)
                 VStack(alignment: .leading, spacing: 2) {
-                    if let subagent = store.subagentTitle(for: request) {
-                        Label("From subagent: \(subagent)", systemImage: "person.2.fill")
+                    if let worker = store.workerTitle(for: request) {
+                        Label("From worker: \(worker)", systemImage: "person.2.fill")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(AppTheme.orchestra)
                     }
@@ -5423,6 +5681,7 @@ private struct ApprovalDetailHeightKey: PreferenceKey {
 struct BoundedComposerReveal: ViewModifier {
     let maxHeight: CGFloat
     @State private var contentHeight: CGFloat = 0
+    @State private var topFadeDepth: CGFloat = 0
 
     func body(content: Content) -> some View {
         ScrollView(.vertical) {
@@ -5446,6 +5705,29 @@ struct BoundedComposerReveal: ViewModifier {
         .defaultScrollAnchor(.bottom)
         .scrollBounceBehavior(.basedOnSize)
         .onPreferenceChange(ComposerRevealContentHeightKey.self) { contentHeight = $0 }
+        // Only the first few points of scroll matter, so the clamp lives in the transform and the
+        // action stops firing once the fade is at depth.
+        .onScrollGeometryChange(for: CGFloat.self) { geometry in
+            ComposerRevealLayout.topFadeDepth(
+                scrollOffset: geometry.contentOffset.y + geometry.contentInsets.top)
+        } action: { _, depth in
+            topFadeDepth = depth
+        }
+        // The overflowing card scrolls up under the card's own top edge. Slicing it there cuts
+        // glyphs in half against the glass; dissolving it instead reads as content passing
+        // *beneath* the edge — the same treatment the transcript gets where it runs under the
+        // floating composer. The fade ramps in over the first few points of scroll, so a card
+        // parked at its top keeps a crisp edge and never looks gratuitously dimmed at rest.
+        .mask(alignment: .top) { revealTopFade }
+    }
+
+    private var revealTopFade: some View {
+        VStack(spacing: 0) {
+            LinearGradient(
+                colors: [.black.opacity(0), .black], startPoint: .top, endPoint: .bottom)
+                .frame(height: topFadeDepth)
+            Color.black
+        }
     }
 }
 
@@ -5454,6 +5736,17 @@ struct BoundedComposerReveal: ViewModifier {
 enum ComposerRevealLayout {
     static func height(contentHeight: CGFloat, maxHeight: CGFloat) -> CGFloat {
         min(max(0, contentHeight), max(0, maxHeight))
+    }
+
+    /// How deep the top dissolve reaches for a given scroll offset. Zero while the card is parked
+    /// at its top (nothing is hidden up there, so nothing should be softened), growing to
+    /// `maxTopFadeDepth` over the first few points of scroll — the fade arrives with the first
+    /// content that goes under the edge rather than snapping on. Overscroll bounce reads negative;
+    /// it clamps to zero.
+    static let maxTopFadeDepth: CGFloat = 22
+
+    static func topFadeDepth(scrollOffset: CGFloat) -> CGFloat {
+        min(maxTopFadeDepth, max(0, scrollOffset))
     }
 }
 
@@ -5512,8 +5805,8 @@ struct AskUserQuestionBar: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            if let subagent = store.subagentTitle(for: request) {
-                Label("From subagent: \(subagent)", systemImage: "person.2.fill")
+            if let worker = store.workerTitle(for: request) {
+                Label("From worker: \(worker)", systemImage: "person.2.fill")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(AppTheme.orchestra)
             }

@@ -191,8 +191,8 @@ struct OrchestraWorkerSlotTests {
         #expect(await store.acquireOrchestraWorkerSlot())  // occupy the only slot
 
         // The spawn returns at once with a worker_id, even though no slot is free.
-        let result = await store.spawnOrchestraSubagent(
-            OrchestraSubagentRequest(task: "scan", prompt: "check it"),
+        let result = await store.spawnOrchestraWorker(
+            OrchestraWorkerRequest(task: "scan", prompt: "check it"),
             parent: parent, project: project)
         guard case .spawned(let workerID, _, _) = result else {
             Issue.record("expected .spawned, got \(result)")
@@ -231,8 +231,8 @@ struct OrchestraWorkerSlotTests {
         let parentID = try await store.createSession(in: project, title: "supervisor", prompt: "")
         let parent = try #require(await store.liveSnapshot(parentID)).session
 
-        let result = await store.spawnOrchestraSubagent(
-            OrchestraSubagentRequest(task: "long job", prompt: "work forever"),
+        let result = await store.spawnOrchestraWorker(
+            OrchestraWorkerRequest(task: "long job", prompt: "work forever"),
             parent: parent, project: project)
         guard case .spawned = result else {
             Issue.record("expected .spawned, got \(result)")
@@ -296,6 +296,68 @@ struct OrchestraWorkerSlotTests {
         #expect(pinned.routing == nil)
     }
 
+    /// The supervisor decomposed the work, so when it states a task's purpose and effort those are
+    /// what route the worker — the classifier is not consulted at all. The task text here is chosen
+    /// to classify *against* the stated intent, so a route matching the supervisor can only mean its
+    /// word won.
+    @Test func supervisorStatedIntentRoutesInsteadOfTheClassifier() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo) { _ in ScriptedBackend { _, _ in } }
+        store.defaultOrchestraWorkerModel = OrchestrationMode.intelligentWorkerModel
+        store.defaultIntelligenceLevel = .light
+        let project = try #require(
+            await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let parentID = try await store.createSession(in: project, title: "supervisor", prompt: "")
+        let parent = try #require(await store.liveSnapshot(parentID)).session
+
+        // Text a classifier reads as a trivial typo fix; the supervisor knows better.
+        let task = "fix typo"
+        let prompt = "Fix the typo in the README heading."
+        let classified = store.orchestraWorkerSelection(
+            task: task, prompt: prompt, parent: parent, fallbackEffort: nil)
+        #expect(classified.routing?.purpose == .quickFix)  // …and it does read it that way
+        #expect(classified.routing?.level == .light)  // omitted effort → the Settings-wide default
+
+        let stated = store.orchestraWorkerSelection(
+            task: task, prompt: prompt, parent: parent, fallbackEffort: nil,
+            intent: OrchestraTaskIntent(purpose: .debugging, level: .max))
+        // Same task text, opposite routing key — the supervisor's word, not the prose, chose it.
+        // (What SKU that key buys is the router's business and depends on the user's connected
+        // providers; `IntelligenceRoutingTests` owns the matrix.)
+        #expect(stated.routing?.purpose == .debugging)
+        #expect(stated.routing?.level == .max)
+
+        // Either field alone is honored; the other still falls back.
+        let purposeOnly = store.orchestraWorkerSelection(
+            task: task, prompt: prompt, parent: parent, fallbackEffort: nil,
+            intent: OrchestraTaskIntent(purpose: .writing))
+        #expect(purposeOnly.routing?.purpose == .writing)
+        #expect(purposeOnly.routing?.level == .light)
+        let levelOnly = store.orchestraWorkerSelection(
+            task: task, prompt: prompt, parent: parent, fallbackEffort: nil,
+            intent: OrchestraTaskIntent(level: .deep))
+        #expect(levelOnly.routing?.purpose == .quickFix)  // back to the classifier
+        #expect(levelOnly.routing?.level == .deep)
+
+        // Stating intent never smuggles a model past the sentinel resolution.
+        for selection in [stated, purposeOnly, levelOnly] {
+            let model = try #require(selection.model)
+            #expect(model != OrchestrationMode.intelligentWorkerModel)
+            #expect(BackendID.forModel(model) != nil)
+        }
+
+        // A pinned worker SKU still wins outright: intent routes Intelligent, it doesn't override
+        // an explicit choice the user made in Settings.
+        store.defaultOrchestraWorkerModel = "claude-haiku-4-5"
+        let pinned = store.orchestraWorkerSelection(
+            task: task, prompt: prompt, parent: parent, fallbackEffort: "low",
+            intent: OrchestraTaskIntent(purpose: .debugging, level: .max))
+        #expect(pinned.model == "claude-haiku-4-5")
+        #expect(pinned.effort == "low")
+        #expect(pinned.routing == nil)
+    }
+
     /// A spawned worker actually runs the routed model — the selection reaches the created session,
     /// not just the return value.
     @Test func spawnedWorkerSessionUsesTheRoutedModel() async throws {
@@ -309,8 +371,8 @@ struct OrchestraWorkerSlotTests {
         let parentID = try await store.createSession(in: project, title: "supervisor", prompt: "")
         let parent = try #require(await store.liveSnapshot(parentID)).session
 
-        let result = await store.spawnOrchestraSubagent(
-            OrchestraSubagentRequest(task: "fix typo", prompt: "Fix the typo in the heading."),
+        let result = await store.spawnOrchestraWorker(
+            OrchestraWorkerRequest(task: "fix typo", prompt: "Fix the typo in the heading."),
             parent: parent, project: project)
         guard case .spawned(let workerID, _, let model) = result else {
             Issue.record("expected .spawned, got \(result)")
@@ -375,7 +437,7 @@ struct OrchestraWorkerSlotTests {
         for workerID in workerIDs {
             #expect(store.summaries.contains { $0.id == workerID })
         }
-        #expect(store.subagentSummaries(for: parentID).count == 3)
+        #expect(store.workerSummaries(for: parentID).count == 3)
 
         // The batch tags reached the coordinator, so a supervise call can wait on one group. Draining
         // reports both batches with the right worker counts.
@@ -507,16 +569,16 @@ struct OrchestraWorkerSlotTests {
             Issue.record("expected .denied when no worker could spawn, got \(blank)")
             return
         }
-        #expect(store.subagentSummaries(for: parentID).isEmpty)
+        #expect(store.workerSummaries(for: parentID).isEmpty)
     }
 
-    // MARK: - The blocking subagent path (non-Orchestra, Control projects)
+    // MARK: - The blocking worker path (non-Orchestra, Control projects)
 
-    /// The non-Orchestra managed subagent is **blocking**: `runBlockingSubagent` runs the worker to
+    /// The non-Orchestra managed worker is **blocking**: `runBlockingWorker` runs the worker to
     /// completion and returns its final reply inline (a drop-in for native Task), then archives the
     /// worker session (nothing resumes it) while keeping its `spawnedBy` link so it rolls up under the
-    /// parent in the Subagents panel.
-    @Test func blockingSubagentRunsToCompletionAndReturnsFinalReply() async throws {
+    /// parent in the Workers panel.
+    @Test func blockingWorkerRunsToCompletionAndReturnsFinalReply() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
         let store = makeStore(repo: repo) { _ in
@@ -532,8 +594,8 @@ struct OrchestraWorkerSlotTests {
         let parentID = try await store.createSession(in: project, title: "chat", prompt: "")
         let parent = try #require(await store.liveSnapshot(parentID)).session
 
-        let result = await store.runBlockingSubagent(
-            OrchestraSubagentRequest(task: "hunt", prompt: "find the bug"),
+        let result = await store.runBlockingWorker(
+            OrchestraWorkerRequest(task: "hunt", prompt: "find the bug"),
             parent: parent, project: project)
 
         guard case .completed(let workerID, let title, _, let output) = result else {
@@ -549,7 +611,7 @@ struct OrchestraWorkerSlotTests {
     }
 
     /// An empty prompt is refused rather than spawning an empty worker.
-    @Test func blockingSubagentDeniesEmptyPrompt() async throws {
+    @Test func blockingWorkerDeniesEmptyPrompt() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
         let store = makeStore(repo: repo) { _ in ScriptedBackend { _, _ in } }
@@ -558,8 +620,8 @@ struct OrchestraWorkerSlotTests {
         let parentID = try await store.createSession(in: project, title: "chat", prompt: "")
         let parent = try #require(await store.liveSnapshot(parentID)).session
 
-        let result = await store.runBlockingSubagent(
-            OrchestraSubagentRequest(task: "noop", prompt: "   "),
+        let result = await store.runBlockingWorker(
+            OrchestraWorkerRequest(task: "noop", prompt: "   "),
             parent: parent, project: project)
         guard case .denied = result else {
             Issue.record("expected .denied, got \(result)")
@@ -568,9 +630,9 @@ struct OrchestraWorkerSlotTests {
     }
 
     /// Enforcement gate: on a Nucleic Control project, an ordinary (non-Orchestra) chat's run exposes
-    /// the blocking subagent spawner — so native Task/Agent is denied toward `nucleic_subagent` — while
+    /// the blocking worker spawner — so native Task/Agent is denied toward `nucleic_worker` — while
     /// the non-blocking Orchestra spawner stays absent (this isn't a supervisor).
-    @Test func controlProjectExposesBlockingSubagentSpawnerNotOrchestra() async throws {
+    @Test func controlProjectExposesBlockingWorkerSpawnerNotOrchestra() async throws {
         let repo = try await GitTestRepo(controlled: true)
         defer { repo.cleanup() }
         let backends = LockedBox([SessionID: ScriptedBackend]())
@@ -587,13 +649,13 @@ struct OrchestraWorkerSlotTests {
         let id = try await store.createSession(in: project, title: "chat", prompt: "go")
         await waitFor { backends.get()[id]?.lastRun != nil }
         let run = try #require(backends.get()[id]?.lastRun)
-        #expect(run.blockingSubagentSpawner != nil)
-        #expect(run.orchestraSubagentSpawner == nil)
+        #expect(run.blockingWorkerSpawner != nil)
+        #expect(run.orchestraWorkerSpawner == nil)
     }
 
     /// Off Nucleic Control, native Task/Agent stay untouched — no blocking spawner is exposed, so
     /// enforcement is scoped to Control projects.
-    @Test func nonControlProjectDoesNotExposeBlockingSubagentSpawner() async throws {
+    @Test func nonControlProjectDoesNotExposeBlockingWorkerSpawner() async throws {
         let repo = try await GitTestRepo()  // plain temp dir → not under the control base
         defer { repo.cleanup() }
         let backends = LockedBox([SessionID: ScriptedBackend]())
@@ -610,6 +672,6 @@ struct OrchestraWorkerSlotTests {
         let id = try await store.createSession(in: project, title: "chat", prompt: "go")
         await waitFor { backends.get()[id]?.lastRun != nil }
         let run = try #require(backends.get()[id]?.lastRun)
-        #expect(run.blockingSubagentSpawner == nil)
+        #expect(run.blockingWorkerSpawner == nil)
     }
 }

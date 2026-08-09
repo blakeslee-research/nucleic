@@ -9,10 +9,22 @@ and the lock releases immediately so the next agent can take the file and re-rea
 It is a *mode*, not a rewrite: it builds directly on the existing `LockManager` acquire path and the
 shared control container. It is **opt-in per project, default off, Beta, and Nucleic-Control-only**.
 
-**Status:** design draft (2026-06-25). Amends [[LOCKING.md]] (a control project with nvrsion on
+**Status:** shipped as **Beta**, opt-in, Nucleic-Control-only (doc updated 2026-08-07). Amends [[LOCKING.md]] (a control project with nvrsion on
 takes the trunk path instead of the worktree-per-session path) and WORKTREE_MANAGER (nvrsion sessions
 create *no* per-session worktree). Git plumbing is spelled out so it's reviewable; the Swift surface
 (§12) is the stable contract.
+
+**Current state.** The design below is implemented, not proposed:
+[`NvrsionTrunk.swift`](../Sources/NucleicCore/NvrsionTrunk.swift) (~992 lines) and
+[`NvrsionReleaseGovernor.swift`](../Sources/NucleicCore/NvrsionReleaseGovernor.swift), with
+`Tests/NucleicCoreTests/NvrsionTrunkTests.swift` + `NvrsionReleaseGovernorTests.swift`;
+persistence via the `v20-nvrsion` migration and per-project `ProjectNvrsion`
+([`Project.swift:181-192`](../Sources/NucleicCore/Project.swift)); the single gate
+`Project.nvrsionActive` = `isNucleicControlled && nvrsion.enabled && usesSharedControlContainer`
+([`Project.swift:1418-1424`](../Sources/NucleicCore/Project.swift)); and the "Use nvrsion for
+new Control projects" toggle under a **BETA** header in Settings ▸ Control
+([`SettingsView.swift:2288-2297`](../Sources/NucleicApp/SettingsView.swift)). Default remains
+off — read the rest of this doc as the spec for what ships.
 
 > **Amended 2026-07-21:** lock state moves into Carbon and is mesh-wide
 > ([CARBON_SHARDING.md](CARBON_SHARDING.md) §17). The nvrsion release path stays host-certain
@@ -44,7 +56,8 @@ early, and moved on — is the slowness this targets.
 The per-session worktree exists to give each agent an isolated copy that can diverge and be merged.
 But if the lock already guarantees **no two sessions edit a file at once** (LOCKING §2.2), and a granted
 session is forced to **re-ground on the latest content before it edits** (the existing
-`grantedNeedsReground` handshake, [LockManager.swift:262](../Sources/NucleicCore/LockManager.swift)),
+`grantedNeedsReground` handshake,
+[CarbonLockManager.swift:31](../Sources/NucleicCore/Carbon/CarbonLockManager.swift)),
 then for the locked file *there is never any divergence to merge*. The isolated copy, the fork point,
 the per-session branch, the nested-worktree cascade (LOCKING §5), and the conflict-resolution flow are
 all machinery for a divergence that, under a per-file lock + re-ground, **cannot occur**.

@@ -6,7 +6,9 @@ key), the runtime is concurrent and event-driven (RUNTIME), and the product hand
 is built so the *captured* native streams that help debug a session are the same *fixtures*
 that pin the golden tests.
 
-**Status:** design draft.
+**Status:** partly shipped; doc updated 2026-08-07. Part B's tiers 0–2 are real and run through
+`make test`; the CI matrix §B.10 once described is **not built** — see that section for what
+actually runs and what remains aspirational.
 
 ---
 
@@ -214,18 +216,42 @@ Gated behind a flag + secrets; **nightly + manual**, never on PR:
   the **drift report**. A changed wire format shows up here first, as a failing nightly, with
   the new capture ready to promote.
 
-### B.10 CI matrix
+### B.10 How the tiers actually run (2026-08-07)
 
-| Tier | When | Needs |
+**There is no CI matrix for the Swift suite.** This section used to describe one; it never
+existed, which made this the most misleading paragraph in the docs. Reality:
+
+- **Swift tests run locally, on demand.** `make test` → `scripts/lib/run-tests.sh`, a `swift test`
+  wrapper that supplies the three things a bare `swift test` lacks: a **deadline**
+  (`NUCLEIC_TEST_TIMEOUT`, default 1200s — the full suite is ~60s, so this is a "something is
+  wedged" bound, not a tuning knob), a **heartbeat** that survives being piped through `grep`
+  (`NUCLEIC_TEST_HEARTBEAT`, default 60s), and an automatic `sample` + hung-test report when the
+  deadline trips. It kills the whole process tree, because `swiftpm-testing-helper` is a *child*
+  of `swift-package` and survives its parent. The wrapper's own header documents the nine-hour
+  wedge that motivated it (2026-08-03).
+- **`.github/workflows/` builds artifacts, not the app.** The seven workflows there —
+  `kernel-image`, `linux-vm-agents`, `naros`, `nash`, `runner-deploy`, `runner-image`,
+  `sandbox-image` — publish the sandbox/VM kernel and images, the narOS apt repo and OCI images,
+  the darwin `nash` binary, and the runner Worker. Several gate on *their own* tests (e.g.
+  `nash.yml` runs the nash + nash-observe suites natively before publishing). None of them
+  builds or tests the macOS app, `NucleicCore`, or `NucleicProtocol`.
+- The Cloudflare halves have their own local targets: `make edge-test`, `make runner-test`.
+
+**Not yet built.** The matrix below is the aspiration this section originally stated as fact.
+Keeping it as a target, explicitly labelled:
+
+| Tier | Would run | Needs |
 | --- | --- | --- |
 | 0 Unit | every push/PR | nothing |
 | 1 Component | every push/PR | git in the runner |
-| 2 Adapter (fake CLIs) | every push/PR | the fake stubs (built in-repo) |
+| 2 Adapter (fake CLIs) | every push/PR | the fake stubs (built in-repo — these *do* exist: `Sources/fake-claude`, `Sources/fake-grok`) |
 | Security / Concurrency / UI snapshot | every push/PR | TSAN job + macOS runner |
 | 3 Live smoke | nightly + manual dispatch | `claude`/`codex` installed, API creds in secrets, token budget |
 
-Also in CI: `swift-format` + the **privacy-lint** (A.2) that fails on `.public` over
-content-derived values, and a strict-concurrency build gate.
+Also aspirational, none of it present today: a `swift-format` gate (there is no `.swift-format`
+config in the repo), the **privacy-lint** (A.2) that would fail on `.public` over content-derived
+values, and a strict-concurrency build gate. The package already builds under Swift 6 strict
+concurrency locally; what's missing is anything that *enforces* it on a push.
 
 ---
 
@@ -243,8 +269,10 @@ real CLI run ──capture (A.5)──▶ native.ndjson + normalized.json
 ```
 
 A debugging capture today is a regression fixture tomorrow; a CLI upgrade that breaks the wire
-format trips `unknown_events_total` in the app *and* the nightly drift diff in CI — the same
-signal from two directions.
+format trips the unknown-event counter in the app *and* the drift diff against the committed
+fixtures (`Tests/NucleicCoreTests/Fixtures`) — the same signal from two directions. The left and
+middle legs run today via `make test`; the right-hand leg is manual, since there is no nightly
+job (§B.10).
 
 ## D. Open questions
 
@@ -254,6 +282,7 @@ signal from two directions.
 2. **Snapshot test stability** — SwiftUI snapshot flakiness across macOS versions; per-OS
    baselines vs. tolerance, or prefer view-model assertions over pixels.
 3. **Live-tier budget** — token cost ceiling per nightly run and which backends/models are in
-   the matrix.
+   the matrix. *Moot until there is a nightly run at all (§B.10); the prior question is whether
+   to stand up a Swift CI job in the first place.*
 4. **Opt-in telemetry shape** — if/when a hosted error/metrics sink exists, the consent model
    and the exact allowlist of fields permitted to leave the device.

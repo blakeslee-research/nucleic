@@ -14,7 +14,7 @@ import NucleicProtocol
 /// tool-block summary lines — routes its label through here so the same call reads the same way
 /// everywhere, and so a new tool is named in exactly one place.
 ///
-/// The Orchestra tools (`nucleic_subagent`, `nucleic_delegate_plan`, `nucleic_supervise`, …) ride
+/// The Orchestra tools (`nucleic_worker`, `nucleic_delegate_plan`, `nucleic_supervise`, …) ride
 /// along for the same reason: they arrive over the same MCP prefix, and a status line reading
 /// "Running mcp__nucleic__nucleic_supervise…" says nothing about the fact that the session is
 /// blocked waiting on its workers. The same goes for the rest of Nucleic's own tool surface that
@@ -65,11 +65,13 @@ public enum SandboxToolDisplay {
         case MCPApprovalServer.linuxVMComputerToolName,
              MCPApprovalServer.linuxVMComputerBatchToolName:    "Linux VM screen"
         case MCPApprovalServer.linuxContainerToolName:          "Linux container"
-        case MCPApprovalServer.orchestraSubagentToolName:       "Subagent"
+        case MCPApprovalServer.orchestraWorkerToolName,
+             MCPApprovalServer.legacyOrchestraWorkerToolName:   "Worker"
         case MCPApprovalServer.orchestraPlanToolName:           "Delegation plan"
-        case MCPApprovalServer.orchestraSuperviseToolName:      "Supervising subagents"
-        case MCPApprovalServer.orchestraReplyToWorkerToolName:  "Reply to subagent"
-        case MCPApprovalServer.orchestraArchiveSubsessionToolName: "Archive subagent"
+        case MCPApprovalServer.orchestraSuperviseToolName:      "Supervising workers"
+        case MCPApprovalServer.orchestraReplyToWorkerToolName:  "Reply to worker"
+        case MCPApprovalServer.orchestraArchiveSubsessionToolName: "Archive worker"
+        case MCPApprovalServer.orchestraUpdateWorkerToolName:  "Update worker"
         case MCPApprovalServer.orchestraAskSupervisorToolName:  "Question for supervisor"
         case MCPApprovalServer.askUserToolName:                 "Question for you"
         case MCPApprovalServer.planReviewToolName:              "Plan review"
@@ -77,6 +79,12 @@ public enum SandboxToolDisplay {
         case MCPApprovalServer.meshSubscribeTopicToolName:      "Mesh topic"
         case MCPApprovalServer.meshWaitForMessageToolName:      "Waiting for a mesh message"
         case MCPApprovalServer.monitorToolName:                 "Monitor"
+        // "project knowledge" rather than "knowledge graph" — the graph is an implementation
+        // detail, what the user cares about is that it's this project's.
+        case MCPApprovalServer.knowledgeSearchToolName:         "Search project knowledge"
+        case MCPApprovalServer.knowledgeGetToolName:            "Read project knowledge"
+        case MCPApprovalServer.knowledgeAddToolName:            "Add project knowledge"
+        case MCPApprovalServer.knowledgeEditToolName:           "Edit project knowledge"
         default:                                                 nil
         }
     }
@@ -109,11 +117,13 @@ public enum SandboxToolDisplay {
         case MCPApprovalServer.linuxVMControlToolName:          "Managing the Linux VM…"
         // The orchestra pair that *blocks* — spawning a worker and draining worker events — says
         // so, since "waiting" is the whole reason the session looks idle while it runs.
-        case MCPApprovalServer.orchestraSubagentToolName:       "Delegating to a subagent…"
-        case MCPApprovalServer.orchestraPlanToolName:           "Delegating a plan to subagents…"
-        case MCPApprovalServer.orchestraSuperviseToolName:      "Waiting on subagents…"
-        case MCPApprovalServer.orchestraReplyToWorkerToolName:  "Replying to a subagent…"
-        case MCPApprovalServer.orchestraArchiveSubsessionToolName: "Archiving a subagent…"
+        case MCPApprovalServer.orchestraWorkerToolName,
+             MCPApprovalServer.legacyOrchestraWorkerToolName:   "Delegating to a worker…"
+        case MCPApprovalServer.orchestraPlanToolName:           "Delegating a plan to workers…"
+        case MCPApprovalServer.orchestraSuperviseToolName:      "Waiting on workers…"
+        case MCPApprovalServer.orchestraReplyToWorkerToolName:  "Replying to a worker…"
+        case MCPApprovalServer.orchestraArchiveSubsessionToolName: "Archiving a worker…"
+        case MCPApprovalServer.orchestraUpdateWorkerToolName:  "Updating a worker…"
         case MCPApprovalServer.orchestraAskSupervisorToolName:  "Asking the supervisor…"
         // Both of these park the session on a human, which is the one thing a "working" row that
         // said "Running…" would hide: nothing is going to move until someone answers.
@@ -125,6 +135,12 @@ public enum SandboxToolDisplay {
         // Arming returns immediately — the watch itself runs outside the turn — so this is a
         // moment, not a wait.
         case MCPApprovalServer.monitorToolName:                 "Arming a monitor…"
+        // All four are local reads and writes against the project's own store — none of them waits
+        // on anything, so they read as momentary work rather than as a block.
+        case MCPApprovalServer.knowledgeSearchToolName:         "Searching project knowledge…"
+        case MCPApprovalServer.knowledgeGetToolName:            "Reading project knowledge…"
+        case MCPApprovalServer.knowledgeAddToolName:            "Adding to project knowledge…"
+        case MCPApprovalServer.knowledgeEditToolName:           "Editing project knowledge…"
         default:                                                 nil
         }
     }
@@ -145,13 +161,18 @@ public enum SandboxToolDisplay {
         case MCPApprovalServer.macVMOperatorToolName:           ("macvmoperator", "Asked you to drive the VM")
         case MCPApprovalServer.macVMControlToolName:            ("macvmcontrol", "Managed the macOS VM")
         case MCPApprovalServer.linuxVMControlToolName:          ("linuxvmcontrol", "Managed the Linux VM")
-        // Shares `Task`/`Agent`'s bucket and verb (see `ConversationIntelligence.familyKind`) so a
-        // turn that spawns workers both ways still reads as one run of subagents.
-        case MCPApprovalServer.orchestraSubagentToolName:       ("task", HeuristicSummary.subagentVerb)
+        // Shares `Task`/`Agent`'s bucket *and* its verb (see `ConversationIntelligence.familyKind`)
+        // so a turn that delegates both ways still reads as one run. The verb stays the native
+        // "subagent" one precisely because the group can be mixed — a managed-worker-only run is
+        // titled from the worker cards themselves, not from this fallback.
+        case MCPApprovalServer.orchestraWorkerToolName,
+             MCPApprovalServer.legacyOrchestraWorkerToolName:
+            ("task", HeuristicSummary.subagentVerb)
         case MCPApprovalServer.orchestraPlanToolName:           ("delegateplan", "Delegated a plan")
-        case MCPApprovalServer.orchestraSuperviseToolName:      ("supervise", "Waited on subagents")
-        case MCPApprovalServer.orchestraReplyToWorkerToolName:  ("replytoworker", "Replied to a subagent")
-        case MCPApprovalServer.orchestraArchiveSubsessionToolName: ("archivesubsession", "Archived a subagent")
+        case MCPApprovalServer.orchestraSuperviseToolName:      ("supervise", "Waited on workers")
+        case MCPApprovalServer.orchestraReplyToWorkerToolName:  ("replytoworker", "Replied to a worker")
+        case MCPApprovalServer.orchestraArchiveSubsessionToolName: ("archivesubsession", "Archived a worker")
+        case MCPApprovalServer.orchestraUpdateWorkerToolName:  ("updateworker", "Updated a worker")
         case MCPApprovalServer.orchestraAskSupervisorToolName:  ("asksupervisor", "Asked the supervisor")
         case MCPApprovalServer.askUserToolName:                 ("askuser", "Asked you")
         case MCPApprovalServer.planReviewToolName:              ("planreview", "Presented a plan")
@@ -159,6 +180,14 @@ public enum SandboxToolDisplay {
         case MCPApprovalServer.meshSubscribeTopicToolName:      ("meshsubscribe", "Subscribed to a topic")
         case MCPApprovalServer.meshWaitForMessageToolName:      ("meshwait", "Waited for a mesh message")
         case MCPApprovalServer.monitorToolName:                 ("monitor", "Armed a monitor")
+        // One bucket for all four, the way `Edit`/`MultiEdit`/`NotebookEdit` share "edit": a turn
+        // that searches, reads and then writes back is one piece of work on one store, and reads as
+        // one headline. A mixed run takes the first call's verb, which is the same trade the edit
+        // family already makes.
+        case MCPApprovalServer.knowledgeSearchToolName:         ("knowledge", "Searched project knowledge")
+        case MCPApprovalServer.knowledgeGetToolName:            ("knowledge", "Read project knowledge")
+        case MCPApprovalServer.knowledgeAddToolName:            ("knowledge", "Added project knowledge")
+        case MCPApprovalServer.knowledgeEditToolName:           ("knowledge", "Edited project knowledge")
         default:                                                 nil
         }
     }
@@ -179,11 +208,13 @@ public enum SandboxToolDisplay {
         case MCPApprovalServer.macVMOperatorToolName:           "hand.raised"
         case MCPApprovalServer.macVMControlToolName,
              MCPApprovalServer.linuxVMControlToolName:          "power"
-        case MCPApprovalServer.orchestraSubagentToolName:       "person.2"
+        case MCPApprovalServer.orchestraWorkerToolName,
+             MCPApprovalServer.legacyOrchestraWorkerToolName:   "person.2"
         case MCPApprovalServer.orchestraPlanToolName:           "person.3.sequence"
         case MCPApprovalServer.orchestraSuperviseToolName:      "eye"
         case MCPApprovalServer.orchestraReplyToWorkerToolName:  "arrowshape.turn.up.left"
         case MCPApprovalServer.orchestraArchiveSubsessionToolName: "archivebox"
+        case MCPApprovalServer.orchestraUpdateWorkerToolName:  "slider.horizontal.3"
         case MCPApprovalServer.orchestraAskSupervisorToolName:  "questionmark.bubble"
         // Distinct from the supervisor's bubble: this one is pointed at a person.
         case MCPApprovalServer.askUserToolName:                 "person.crop.circle.badge.questionmark"
@@ -192,6 +223,12 @@ public enum SandboxToolDisplay {
         case MCPApprovalServer.meshSubscribeTopicToolName:      "dot.radiowaves.left.and.right"
         case MCPApprovalServer.meshWaitForMessageToolName:      "tray.and.arrow.down"
         case MCPApprovalServer.monitorToolName:                 "waveform.path.ecg"
+        // The read pair carries the graph glyph — the connected nodes are the store itself — and the
+        // write pair carries what it does to it, so a write never looks like a lookup.
+        case MCPApprovalServer.knowledgeSearchToolName:         "magnifyingglass"
+        case MCPApprovalServer.knowledgeGetToolName:            "point.3.connected.trianglepath.dotted"
+        case MCPApprovalServer.knowledgeAddToolName:            "note.text.badge.plus"
+        case MCPApprovalServer.knowledgeEditToolName:           "square.and.pencil"
         default:                                                 nil
         }
     }
@@ -249,7 +286,8 @@ public enum SandboxToolDisplay {
 
         // The task label is what the worker was sent off to do — the prompt is the card's body,
         // not its headline.
-        case MCPApprovalServer.orchestraSubagentToolName:
+        case MCPApprovalServer.orchestraWorkerToolName,
+            MCPApprovalServer.legacyOrchestraWorkerToolName:
             return arg("task").map(singleLine)
 
         case MCPApprovalServer.orchestraPlanToolName:
@@ -265,6 +303,19 @@ public enum SandboxToolDisplay {
 
         case MCPApprovalServer.orchestraArchiveSubsessionToolName:
             return arg("worker_id").map(singleLine)
+
+        // Lead with what actually changed — the granted paths, or the new batch — rather than the
+        // worker id, which says nothing about the change.
+        case MCPApprovalServer.orchestraUpdateWorkerToolName:
+            let paths = (input["files"]?.arrayValue ?? []).compactMap {
+                $0.stringValue ?? $0["path"]?.stringValue
+            }
+            let parts = [
+                paths.isEmpty ? nil : paths.joined(separator: ", "),
+                arg("batch").map { "→ batch \(singleLine($0))" },
+            ].compactMap { $0 }
+            return parts.isEmpty
+                ? arg("worker_id").map(singleLine) : parts.joined(separator: " ")
 
         case MCPApprovalServer.orchestraAskSupervisorToolName:
             return arg("question").map(singleLine)
@@ -290,6 +341,22 @@ public enum SandboxToolDisplay {
 
         case MCPApprovalServer.monitorToolName:
             return monitorSummary(input)
+
+        // The query is the whole call. An empty one isn't a degenerate search — it's the documented
+        // way to ask for the overview — so it says so rather than going blank.
+        case MCPApprovalServer.knowledgeSearchToolName:
+            return arg("query").map(singleLine) ?? "overview"
+
+        case MCPApprovalServer.knowledgeGetToolName:
+            return entityNames(input)
+
+        // Writes are shaped as arrays, so the row is what they add rather than the first element of
+        // whichever array happened to be non-empty.
+        case MCPApprovalServer.knowledgeAddToolName:
+            return addSummary(input)
+
+        case MCPApprovalServer.knowledgeEditToolName:
+            return editSummary(input)
 
         default:
             return nil
@@ -462,6 +529,53 @@ public enum SandboxToolDisplay {
         if let command = arg("command") { return "$ \(singleLine(command))" }
         if let url = input["ws"]?["url"]?.stringValue, !url.isEmpty { return url }
         return nil
+    }
+
+    /// The entities a `nucleic_knowledge_get` asked for, joined — the names *are* the call. Accepts
+    /// either the array or a lone `name`, since fetching one entity is the common case.
+    private static func entityNames(_ input: JSONValue) -> String? {
+        let names = (input["names"]?.arrayValue ?? [])
+            .compactMap { ($0.stringValue ?? $0["name"]?.stringValue) }
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !names.isEmpty else {
+            guard let name = input["name"]?.stringValue else { return nil }
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        return clip(names.joined(separator: ", "), limit: 60)
+    }
+
+    /// What a write puts into the graph — "2 entities, 3 relations" — counted per bucket, since the
+    /// arrays are the payload and a single name plucked out of one of them would misrepresent the
+    /// rest. Observations carried inside an entity count toward the observation total, so an add
+    /// that nests them doesn't read as if it wrote none — and so do anchors, which the tool schema
+    /// only ever nests, so counting the top-level bucket alone would report every anchor as zero.
+    private static func addSummary(_ input: JSONValue) -> String? {
+        let entities = input["entities"]?.arrayValue ?? []
+        let nested = entities.reduce(0) { $0 + ($1["observations"]?.arrayValue?.count ?? 0) }
+        let nestedAnchors = entities.reduce(0) { $0 + ($1["anchors"]?.arrayValue?.count ?? 0) }
+        let buckets: [(singular: String, plural: String, count: Int)] = [
+            ("entity", "entities", entities.count),
+            ("observation", "observations",
+             (input["observations"]?.arrayValue?.count ?? 0) + nested),
+            ("relation", "relations", input["relations"]?.arrayValue?.count ?? 0),
+            ("anchor", "anchors",
+             (input["anchors"]?.arrayValue?.count ?? 0) + nestedAnchors),
+        ]
+        let parts = buckets.filter { $0.count > 0 }
+            .map { "\($0.count) \($0.count == 1 ? $0.singular : $0.plural)" }
+        return parts.isEmpty ? nil : parts.joined(separator: ", ")
+    }
+
+    /// An edit as how much it changes — "3 operations". The call carries several independent buckets
+    /// (renames, observation updates, deletions), and which of them a mixed edit used says less in a
+    /// one-line row than how many changes are about to land, so they're summed.
+    private static func editSummary(_ input: JSONValue) -> String? {
+        let operations = (input.objectValue ?? [:]).values
+            .reduce(0) { $0 + ($1.arrayValue?.count ?? 0) }
+        guard operations > 0 else { return nil }
+        return "\(operations) operation\(operations == 1 ? "" : "s")"
     }
 
     /// A VM lifecycle op as a phrase rather than a bare verb, so "suspend" reads as an action

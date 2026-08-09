@@ -1066,8 +1066,12 @@ struct TranscriptList: View {
                 // transcript jitter up and down under a drag. A stable height breaks the loop.
                 // Matches the Mac transcript, for the same reason.
                 VStack(alignment: .leading, spacing: 14) {
-                    ForEach(items) { item in
-                        TranscriptRow(item: item).id(item.id)
+                    // Display rows, not projected items: a supervisor's run of standalone lock
+                    // notes is gathered into one row here rather than taking a full 14pt gap each
+                    // (see `TranscriptDisplay`). Purely presentational — the projection, its
+                    // incremental fold, and the pre-warm above all keep working on `items`.
+                    ForEach(TranscriptDisplay.rows(items)) { row in
+                        TranscriptDisplayRowView(row: row).id(row.id)
                     }
                     // Fixed, zero-content scroll target for "jump to bottom". Scrolling to the last
                     // row's id instead would chase a moving target — the final row's identity

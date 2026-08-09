@@ -75,9 +75,13 @@ struct ToolCardPresentation: Sendable {
     struct OrchestraExchange: Sendable {
         enum Kind: Sendable {
             case askedSupervisor(question: String, answer: String?, unavailable: Bool)
+            /// `grantedScope` is the worker's full write scope after a reply that widened it
+            /// (LOCKING §11.5) — empty for an ordinary answer. Shown because a scope change is
+            /// otherwise invisible in the transcript, and it is the one thing in this exchange that
+            /// alters what a worker is allowed to do to the user's files.
             case repliedToWorker(
                 workerID: SessionID, question: Event?, answer: String,
-                delivered: Bool, message: String?)
+                delivered: Bool, message: String?, grantedScope: [String])
             case supervised(events: [Event], remainingRunning: Int)
         }
 
@@ -139,7 +143,7 @@ struct ToolCardPresentation: Sendable {
 /// in payload size. Only a disclosure task calls `displayBody`, off the main actor, and receives an
 /// already-capped string suitable for `Text`/`MarkdownText`.
 struct ToolPayloadReference: Sendable {
-    enum Mode: Sendable { case ordinary, subagentReport }
+    enum Mode: Sendable { case ordinary, workerReport }
 
     struct DisplayBody: Sendable {
         let text: String
@@ -155,7 +159,7 @@ struct ToolPayloadReference: Sendable {
 
     nonisolated func displayBody(mode: Mode = .ordinary) -> DisplayBody? {
         var text = TranscriptRow.resultText(content)
-        if mode == .subagentReport, let envelope = Self.workerEnvelope(text) {
+        if mode == .workerReport, let envelope = Self.workerEnvelope(text) {
             if envelope.denied {
                 text = envelope.message ?? ""
             } else if let ok = envelope.ok {
@@ -533,7 +537,10 @@ struct TranscriptCardPresentationBuilder {
            let parsed = PlanReview.plan(from: call.input) {
             kind = .plan
             plan = parsed
-            markdown = [parsed.markdown]
+            // A plan that states a Goal renders collapsed to it, so only the goal is Markdown the
+            // mount has to typeset; the body stays cold until the card is expanded. A plan without
+            // a Goal section renders in full, and so is measured and prewarmed in full.
+            markdown = [parsed.goal ?? parsed.markdown]
         }
         if kind == .generic, call.name == "Bash",
            let command = call.input["command"]?.stringValue,
@@ -777,10 +784,17 @@ struct TranscriptCardPresentationBuilder {
             else { return nil }
             let envelope = result.flatMap(orchestraEnvelope)
             let delivered = envelope?["ok"]?.boolValue ?? !(result?.isError ?? false)
+            // Read the granted scope off the RESULT, not the call: the result is the scope the
+            // worker actually ended up with (existing entries plus the grant), which is what the
+            // user cares about, and it is absent when the grant was refused.
+            let granted = (envelope?["scope"]?.arrayValue ?? []).compactMap {
+                nonEmpty($0["path"]?.stringValue)
+            }
             return .init(kind: .repliedToWorker(
                 workerID: SessionID(rawValue: worker), question: replyQuestion, answer: answer,
                 delivered: delivered,
-                message: nonEmpty(envelope?["message"]?.stringValue)))
+                message: nonEmpty(envelope?["message"]?.stringValue),
+                grantedScope: granted))
 
         case MCPApprovalServer.orchestraSuperviseToolName:
             guard let envelope = result.flatMap(orchestraEnvelope),
@@ -818,7 +832,7 @@ struct TranscriptCardPresentationBuilder {
         guard let body = nonEmpty(body) else { return nil }
         return .init(
             workerID: SessionID(rawValue: worker),
-            task: nonEmpty(raw["task"]?.stringValue) ?? "Subagent",
+            task: nonEmpty(raw["task"]?.stringValue) ?? "Worker",
             kind: kind,
             body: body)
     }

@@ -231,7 +231,7 @@ import Testing
         #expect(text == #"{"behavior":"allow","updatedInput":{"command":"rm -rf build/"}}"#)
     }
 
-    @Test func advertisesAndServesOrchestraSubagentOnlyWhenRegistered() async throws {
+    @Test func advertisesAndServesOrchestraWorkerOnlyWhenRegistered() async throws {
         let server = MCPApprovalServer()
         let port = try await server.start()
         defer { Task { await server.stop() } }
@@ -241,19 +241,19 @@ import Testing
             ["jsonrpc": "2.0", "id": 1, "method": "tools/list"], port: port, token: "plain")
         let plainNames = (plainList.body?["result"]?["tools"]?.arrayValue ?? [])
             .compactMap { $0["name"]?.stringValue }
-        #expect(!plainNames.contains("nucleic_subagent"))
+        #expect(!plainNames.contains("nucleic_worker"))
 
         let refused = try await post(
             [
                 "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                "params": ["name": "nucleic_subagent", "arguments": ["task": "scan", "prompt": "check it"]],
+                "params": ["name": "nucleic_worker", "arguments": ["task": "scan", "prompt": "check it"]],
             ], port: port, token: "plain")
         #expect(refused.body?["result"]?["content"]?[0]?["text"]?.stringValue
-            == #"{"denied":true,"message":"Nucleic-managed Orchestra subagents are not enabled."}"#)
+            == #"{"denied":true,"message":"Nucleic-managed Orchestra workers are not enabled."}"#)
 
         let childID = SessionID(rawValue: "child-1")
         await server.register(token: "orchestra") { _ in .deny(message: "n/a") }
-        await server.registerOrchestraSubagent(token: "orchestra") { call in
+        await server.registerOrchestraWorker(token: "orchestra") { call in
             #expect(call.task == "scan")
             #expect(call.prompt == "check it")
             return .spawned(workerID: childID, title: "scan", model: "claude-sonnet-5")
@@ -262,21 +262,57 @@ import Testing
             ["jsonrpc": "2.0", "id": 3, "method": "tools/list"], port: port, token: "orchestra")
         let orchestraTools = orchestraList.body?["result"]?["tools"]?.arrayValue ?? []
         let orchestraNames = orchestraTools.compactMap { $0["name"]?.stringValue }
-        #expect(orchestraNames.contains("nucleic_subagent"))
+        #expect(orchestraNames.contains("nucleic_worker"))
         // The concurrency contract: Claude Code parallelizes an MCP tool's calls only when the
-        // tool advertises `readOnlyHint`. Without it, several nucleic_subagent calls in one
+        // tool advertises `readOnlyHint`. Without it, several nucleic_worker calls in one
         // assistant block execute one-at-a-time and the Orchestra fan-out serializes.
-        let subagentTool = orchestraTools.first { $0["name"]?.stringValue == "nucleic_subagent" }
-        #expect(subagentTool?["annotations"]?["readOnlyHint"] == .bool(true))
+        let workerTool = orchestraTools.first { $0["name"]?.stringValue == "nucleic_worker" }
+        #expect(workerTool?["annotations"]?["readOnlyHint"] == .bool(true))
 
         let call = try await post(
             [
                 "jsonrpc": "2.0", "id": 4, "method": "tools/call",
-                "params": ["name": "nucleic_subagent", "arguments": ["task": "scan", "prompt": "check it"]],
+                "params": ["name": "nucleic_worker", "arguments": ["task": "scan", "prompt": "check it"]],
             ], port: port, token: "orchestra")
         #expect(call.status == 200)
         #expect(call.body?["result"]?["content"]?[0]?["text"]?.stringValue
             == #"{"model":"claude-sonnet-5","ok":true,"status":"running","title":"scan","worker_id":"child-1"}"#)
+    }
+
+    /// The spawn's pre-rename wire name still dispatches. A CLI resumed from a session recorded
+    /// before the Workers rename can have `nucleic_subagent` in its allow-list and in flight; the
+    /// alias is accepted so that call spawns a worker instead of being refused as unknown. It is
+    /// deliberately *not* advertised — new turns only ever learn the current name.
+    @Test func servesTheLegacySpawnNameWithoutAdvertisingIt() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        let childID = SessionID(rawValue: "child-legacy")
+        await server.register(token: "orchestra") { _ in .deny(message: "n/a") }
+        await server.registerOrchestraWorker(token: "orchestra") { call in
+            #expect(call.task == "scan")
+            return .spawned(workerID: childID, title: "scan", model: "claude-sonnet-5")
+        }
+
+        let list = try await post(
+            ["jsonrpc": "2.0", "id": 1, "method": "tools/list"], port: port, token: "orchestra")
+        let names = (list.body?["result"]?["tools"]?.arrayValue ?? [])
+            .compactMap { $0["name"]?.stringValue }
+        #expect(names.contains(MCPApprovalServer.orchestraWorkerToolName))
+        #expect(!names.contains(MCPApprovalServer.legacyOrchestraWorkerToolName))
+
+        let call = try await post(
+            [
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": [
+                    "name": .string(MCPApprovalServer.legacyOrchestraWorkerToolName),
+                    "arguments": ["task": "scan", "prompt": "check it"],
+                ],
+            ], port: port, token: "orchestra")
+        #expect(call.status == 200)
+        #expect(call.body?["result"]?["content"]?[0]?["text"]?.stringValue
+            == #"{"model":"claude-sonnet-5","ok":true,"status":"running","title":"scan","worker_id":"child-legacy"}"#)
     }
 
     /// The plan tool is the supervisor's primary dispatch path: advertised only for a supervisor run,
@@ -394,14 +430,14 @@ import Testing
     /// The write scope is the *only* thing separating two Orchestra workers editing one file (their
     /// locks are the supervisor's, LOCKING §11), so it has to survive the wire: declared on both
     /// dispatch tools, parsed per task, and tolerant of the bare-string form a model will inevitably
-    /// send. It stays off the blocking subagent shape, which locks under its own session.
+    /// send. It stays off the blocking worker shape, which locks under its own session.
     @Test func orchestraDispatchToolsCarryPerWorkerFileScopes() async throws {
         let server = MCPApprovalServer()
         let port = try await server.start()
         defer { Task { await server.stop() } }
 
-        // A supervisor run: subagent + plan + supervise registered together (a `supervise` handler
-        // is what marks the token as the supervisor rather than the blocking-subagent shape).
+        // A supervisor run: worker + plan + supervise registered together (a `supervise` handler
+        // is what marks the token as the supervisor rather than the blocking-worker shape).
         let spawnedScopes = LockedBox<[OrchestraFileScope]>([])
         let reboundWorkerID = LockedBox<String?>(nil)
         let plannedScopes = LockedBox<[[OrchestraFileScope]]>([])
@@ -409,7 +445,7 @@ import Testing
         await server.registerOrchestraSupervise(token: "orchestra") { _ in
             OrchestraSuperviseResult(events: [], remainingRunning: 0)
         }
-        await server.registerOrchestraSubagent(token: "orchestra") { call in
+        await server.registerOrchestraWorker(token: "orchestra") { call in
             spawnedScopes.set(call.files)
             reboundWorkerID.set(call.rebindWorkerID)
             return .spawned(workerID: SessionID(rawValue: "w1"), title: "scan", model: "m")
@@ -429,11 +465,11 @@ import Testing
             ["jsonrpc": "2.0", "id": 1, "method": "tools/list"], port: port, token: "orchestra")
             .body?["result"]?["tools"]?.arrayValue ?? [])
         // Declared on the single-spawn tool…
-        let subagentTool = tools.first { $0["name"]?.stringValue == "nucleic_subagent" }
-        let subagentProps = subagentTool?["inputSchema"]?["properties"]
-        #expect(subagentProps?["files"]?["type"]?.stringValue == "array")
-        #expect(subagentProps?["files"]?["items"]?["properties"]?["region"] != nil)
-        #expect(subagentProps?["worker_id"]?["type"]?.stringValue == "string")
+        let workerTool = tools.first { $0["name"]?.stringValue == "nucleic_worker" }
+        let workerProps = workerTool?["inputSchema"]?["properties"]
+        #expect(workerProps?["files"]?["type"]?.stringValue == "array")
+        #expect(workerProps?["files"]?["items"]?["properties"]?["region"] != nil)
+        #expect(workerProps?["worker_id"]?["type"]?.stringValue == "string")
         // …and on every task of the plan tool, which is the primary dispatch path.
         let planTool = tools.first { $0["name"]?.stringValue == "nucleic_delegate_plan" }
         let batchItems = planTool?["inputSchema"]?["properties"]?["batches"]?["items"]
@@ -445,7 +481,7 @@ import Testing
             [
                 "jsonrpc": "2.0", "id": 2, "method": "tools/call",
                 "params": [
-                    "name": "nucleic_subagent",
+                    "name": "nucleic_worker",
                     "arguments": [
                         "task": "scan", "prompt": "check it",
                         "worker_id": "old-worker",
@@ -487,25 +523,170 @@ import Testing
             [],  // no scope named → unrestricted, as before
         ])
 
-        // The blocking (Task-drop-in) subagent has no supervisor holding its locks, so it must not
+        // The blocking (Task-drop-in) worker has no supervisor holding its locks, so it must not
         // advertise a scope it can't be held to.
         await server.register(token: "blocking") { _ in .deny(message: "n/a") }
-        await server.registerOrchestraSubagent(token: "blocking") { _ in
+        await server.registerOrchestraWorker(token: "blocking") { _ in
             .spawned(workerID: SessionID(rawValue: "b1"), title: "t", model: "m")
         }
         let blockingTools = (try await post(
             ["jsonrpc": "2.0", "id": 4, "method": "tools/list"], port: port, token: "blocking")
             .body?["result"]?["tools"]?.arrayValue ?? [])
-        let blockingTool = blockingTools.first { $0["name"]?.stringValue == "nucleic_subagent" }
+        let blockingTool = blockingTools.first { $0["name"]?.stringValue == "nucleic_worker" }
         let blockingProps = blockingTool?["inputSchema"]?["properties"]
         #expect(blockingProps?["prompt"] != nil)
         #expect(blockingProps?["files"] == nil)
         #expect(blockingProps?["worker_id"] == nil)
     }
 
+    /// The supervisor states each task's purpose and effort and Nucleic routes the worker's model
+    /// from them — so both must survive the wire on both dispatch paths, and neither tool may hint
+    /// at which model a pair buys. Off-menu values parse to "unstated" rather than failing the
+    /// spawn: the classifier fallback is what catches them.
+    @Test func orchestraDispatchToolsCarrySupervisorStatedPurposeAndEffort() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        let spawnedIntent = LockedBox<OrchestraTaskIntent?>(nil)
+        let plannedIntents = LockedBox<[OrchestraTaskIntent]>([])
+        await server.register(token: "orchestra") { _ in .deny(message: "n/a") }
+        await server.registerOrchestraSupervise(token: "orchestra") { _ in
+            OrchestraSuperviseResult(events: [], remainingRunning: 0)
+        }
+        await server.registerOrchestraWorker(token: "orchestra") { call in
+            spawnedIntent.set(call.intent)
+            return .spawned(workerID: SessionID(rawValue: "w1"), title: "t", model: "m")
+        }
+        await server.registerOrchestraPlan(token: "orchestra") { call in
+            plannedIntents.set(
+                call.batches.flatMap { $0.tasks.map(\.intent) }
+                    + call.sequences.flatMap { $0.tasks.map(\.intent) })
+            return .dispatched(batches: [])
+        }
+
+        let tools = (try await post(
+            ["jsonrpc": "2.0", "id": 1, "method": "tools/list"], port: port, token: "orchestra")
+            .body?["result"]?["tools"]?.arrayValue ?? [])
+        let purposeEnum = JSONValue.array(
+            PromptPurpose.classifiable.map { .string($0.classifierToken) })
+        let effortEnum = JSONValue.array(EffortLadder.efforts.map { .string($0) })
+
+        // The single-spawn tool. `purpose` is required of a supervisor — omitting it costs the
+        // inference trip this whole path exists to avoid.
+        let workerTool = tools.first { $0["name"]?.stringValue == "nucleic_worker" }
+        let workerSchema = workerTool?["inputSchema"]
+        #expect(workerSchema?["properties"]?["purpose"]?["enum"] == purposeEnum)
+        #expect(workerSchema?["properties"]?["effort"]?["enum"] == effortEnum)
+        #expect(workerSchema?["required"]?.arrayValue?.contains(.string("purpose")) == true)
+        #expect(workerSchema?["required"]?.arrayValue?.contains(.string("effort")) == false)
+
+        // …and every task of the plan tool, batches and sequences alike: one plan routinely mixes a
+        // throwaway lookup with the hard work that consumes it.
+        let planSchema = tools.first { $0["name"]?.stringValue == "nucleic_delegate_plan" }?[
+            "inputSchema"]
+        for group in ["batches", "sequences"] {
+            let taskItems = planSchema?["properties"]?[group]?["items"]?["properties"]?["tasks"]?[
+                "items"]
+            #expect(taskItems?["properties"]?["purpose"]?["enum"] == purposeEnum)
+            #expect(taskItems?["properties"]?["effort"]?["enum"] == effortEnum)
+            #expect(taskItems?["required"]?.arrayValue?.contains(.string("purpose")) == true)
+        }
+
+        // The supervisor states intent, never a SKU, and is never shown what its labels resolve to
+        // — the mapping depends on the user's providers, pin, and quota, and a supervisor that
+        // could reason about models would optimize for them instead of describing the work.
+        for tool in [workerTool, tools.first { $0["name"]?.stringValue == "nucleic_delegate_plan" }] {
+            let json = String(decoding: try #require(tool).encodedData(), as: UTF8.self).lowercased()
+            for sku in ["claude-", "gpt-", "grok", "opus", "sonnet", "haiku", "fable", "gemini"] {
+                #expect(!json.contains(sku), "\(sku) leaked into a dispatch tool's schema")
+            }
+        }
+
+        // On the wire, spawn path: effort words map onto the routing ladder.
+        _ = try await post(
+            [
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": [
+                    "name": "nucleic_worker",
+                    "arguments": [
+                        "task": "trace it", "prompt": "find why the build hangs",
+                        "purpose": "DEBUGGING", "effort": "xhigh",
+                    ],
+                ],
+            ], port: port, token: "orchestra")
+        #expect(spawnedIntent.get() == OrchestraTaskIntent(purpose: .debugging, level: .deep))
+
+        // Off-menu on either field degrades to unstated for that field alone, never a failed spawn.
+        _ = try await post(
+            [
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": [
+                    "name": "nucleic_worker",
+                    "arguments": [
+                        "task": "t", "prompt": "p", "purpose": "MAGIC", "effort": "turbo",
+                    ],
+                ],
+            ], port: port, token: "orchestra")
+        #expect(spawnedIntent.get() == .unspecified)
+
+        // And on the plan path, per task, in both group kinds.
+        _ = try await post(
+            [
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": [
+                    "name": "nucleic_delegate_plan",
+                    "arguments": [
+                        "plan": "look, then build",
+                        "batches": [
+                            [
+                                "name": "explore",
+                                "tasks": [
+                                    [
+                                        "task": "skim", "prompt": "read the module",
+                                        "purpose": "REVIEW", "effort": "low",
+                                    ],
+                                    ["task": "silent", "prompt": "no intent stated"],
+                                ],
+                            ]
+                        ],
+                        "sequences": [
+                            [
+                                "name": "build",
+                                "tasks": [
+                                    [
+                                        "task": "api", "prompt": "write the endpoint",
+                                        "purpose": "BACKEND", "effort": "max",
+                                    ]
+                                ],
+                            ]
+                        ],
+                    ],
+                ],
+            ], port: port, token: "orchestra")
+        #expect(plannedIntents.get() == [
+            OrchestraTaskIntent(purpose: .review, level: .quick),
+            .unspecified,
+            OrchestraTaskIntent(purpose: .backendImpl, level: .max),
+        ])
+
+        // A blocking worker inherits its parent's model, so it has nothing to route: asking it for
+        // a purpose would be a question with no consumer.
+        await server.register(token: "blocking") { _ in .deny(message: "n/a") }
+        await server.registerOrchestraWorker(token: "blocking") { _ in
+            .spawned(workerID: SessionID(rawValue: "b1"), title: "t", model: "m")
+        }
+        let blockingProps = (try await post(
+            ["jsonrpc": "2.0", "id": 5, "method": "tools/list"], port: port, token: "blocking")
+            .body?["result"]?["tools"]?.arrayValue ?? [])
+            .first { $0["name"]?.stringValue == "nucleic_worker" }?["inputSchema"]?["properties"]
+        #expect(blockingProps?["purpose"] == nil)
+        #expect(blockingProps?["effort"] == nil)
+    }
+
     /// The shared platform-tool runtime is the adapter seam used by Claude, Codex, and ACP agents.
     /// Pin the optional worker id through that second hop too — parsing it in MCPApprovalServer is
-    /// insufficient if the backend drops it while constructing `OrchestraSubagentRequest`.
+    /// insufficient if the backend drops it while constructing `OrchestraWorkerRequest`.
     @Test func orchestraRuntimeForwardsWorkerIDForRebinding() async throws {
         let server = MCPApprovalServer()
         let port = try await server.start()
@@ -515,7 +696,7 @@ import Testing
         let run = RunSpec(
             sessionID: SessionID(rawValue: "supervisor"), worktree: "/repo",
             prompt: AgentInput(parts: []), orchestraActive: true,
-            orchestraSubagentSpawner: { request in
+            orchestraWorkerSpawner: { request in
                 rebound.set(request.rebindWorkerID)
                 return .spawned(
                     workerID: request.rebindWorkerID ?? SessionID(rawValue: "new"),
@@ -530,7 +711,7 @@ import Testing
             [
                 "jsonrpc": "2.0", "id": 1, "method": "tools/call",
                 "params": [
-                    "name": "nucleic_subagent",
+                    "name": "nucleic_worker",
                     "arguments": [
                         "task": "continue", "prompt": "resume the audit",
                         "worker_id": "persisted-worker",
@@ -700,6 +881,116 @@ import Testing
         #expect(await captured.id == "worker-42")
         #expect(call.body?["result"]?["content"]?[0]?["text"]?.stringValue
             == #"{"archived":true,"ok":true,"worker_id":"worker-42"}"#)
+    }
+
+    /// A scope grant has to survive the wire in both shapes the supervisor can send it: riding along
+    /// on a `nucleic_reply_to_worker` answer (the unblock-in-one-round-trip case), and on its own via
+    /// `nucleic_update_worker` — which, like every other supervisor tool, is advertised only to a
+    /// token that registered it (LOCKING §11.5).
+    @Test func scopeGrantsRideOnRepliesAndOnTheStandaloneUpdateTool() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        actor Captured {
+            private(set) var reply: MCPApprovalServer.OrchestraReplyToWorkerCall?
+            private(set) var update: MCPApprovalServer.OrchestraUpdateWorkerCall?
+            func record(reply value: MCPApprovalServer.OrchestraReplyToWorkerCall) {
+                reply = value
+            }
+            func record(update value: MCPApprovalServer.OrchestraUpdateWorkerCall) {
+                update = value
+            }
+        }
+        let captured = Captured()
+        await server.register(token: "plain") { _ in .deny(message: "n/a") }
+        await server.register(token: "supervisor") { _ in .deny(message: "n/a") }
+        await server.registerOrchestraReplyToWorker(token: "supervisor") { call in
+            await captured.record(reply: call)
+            return .ok(grantedScope: call.files)
+        }
+        await server.registerOrchestraUpdateWorker(token: "supervisor") { call in
+            await captured.record(update: call)
+            return .updated(
+                workerID: SessionID(rawValue: call.workerID), files: call.files, batch: call.batch)
+        }
+
+        let plainNames = (try await post(
+            ["jsonrpc": "2.0", "id": 1, "method": "tools/list"], port: port, token: "plain")
+            .body?["result"]?["tools"]?.arrayValue ?? []).compactMap { $0["name"]?.stringValue }
+        #expect(!plainNames.contains("nucleic_update_worker"))
+
+        let supervisorTools = try await post(
+            ["jsonrpc": "2.0", "id": 2, "method": "tools/list"], port: port, token: "supervisor")
+            .body?["result"]?["tools"]?.arrayValue ?? []
+        let supervisorNames = supervisorTools.compactMap { $0["name"]?.stringValue }
+        #expect(supervisorNames.contains("nucleic_update_worker"))
+        // The grant is optional on a reply — a supervisor that only answers a question sends neither.
+        let replySchema = try #require(
+            supervisorTools.first { $0["name"]?.stringValue == "nucleic_reply_to_worker" }?[
+                "inputSchema"])
+        #expect(replySchema["properties"]?["files"] != nil)
+        #expect(replySchema["properties"]?["scope_mode"] != nil)
+        let replyRequired = Set(
+            (replySchema["required"]?.arrayValue ?? []).compactMap(\.stringValue))
+        #expect(replyRequired == ["worker_id", "reply"])
+
+        // A reply carrying a grant, in both file shapes `parseFileScopes` accepts.
+        let replied = try await post(
+            [
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": [
+                    "name": "nucleic_reply_to_worker",
+                    "arguments": [
+                        "worker_id": "w1", "reply": "yes, go ahead",
+                        "files": [
+                            "bare/path.txt",
+                            ["path": "Sources/mine.swift", "region": "the parser"],
+                        ],
+                    ],
+                ],
+            ], port: port, token: "supervisor")
+        let replyCall = try #require(await captured.reply)
+        #expect(replyCall.workerID == "w1")
+        #expect(replyCall.files.map(\.path) == ["bare/path.txt", "Sources/mine.swift"])
+        #expect(replyCall.files.last?.region == "the parser")
+        #expect(replyCall.scopeMode == .add)  // the default when the model omits it
+        // The result restates what was granted, so the supervisor sees the resulting scope.
+        #expect(replied.body?["result"]?["content"]?[0]?["text"]?.stringValue?
+            .contains(#""path":"Sources/mine.swift""#) == true)
+
+        // The standalone tool, with an explicit replace and a batch move.
+        let updated = try await post(
+            [
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": [
+                    "name": "nucleic_update_worker",
+                    "arguments": [
+                        "worker_id": "w2", "scope_mode": "replace",
+                        "files": [["path": "docs"]],
+                        "batch": "  implement  ", "batch_purpose": "   ",
+                    ],
+                ],
+            ], port: port, token: "supervisor")
+        let updateCall = try #require(await captured.update)
+        #expect(updateCall.workerID == "w2")
+        #expect(updateCall.scopeMode == .replace)
+        #expect(updateCall.files.map(\.path) == ["docs"])
+        #expect(updateCall.batch == "implement")  // trimmed
+        #expect(updateCall.batchPurpose == nil)  // blank reads as absent, not as an empty purpose
+        #expect(updated.body?["result"]?["content"]?[0]?["text"]?.stringValue
+            == #"{"batch":"implement","ok":true,"scope":[{"path":"docs"}],"worker_id":"w2"}"#)
+
+        // Unregistered, the tool refuses rather than 404ing the supervisor into a retry loop.
+        let refused = try await post(
+            [
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": [
+                    "name": "nucleic_update_worker", "arguments": ["worker_id": "w3"],
+                ],
+            ], port: port, token: "plain")
+        #expect(refused.body?["result"]?["content"]?[0]?["text"]?.stringValue?
+            .contains("not enabled") == true)
     }
 
     /// The whole point of `nucleic_ask_user`: a NON-Claude provider gets a real question round-trip.
@@ -1683,13 +1974,13 @@ import Testing
         }
     }
 
-    /// Register a `nucleic_subagent` handler that parks for far longer than any test timeout and
+    /// Register a `nucleic_worker` handler that parks for far longer than any test timeout and
     /// reports (via the probes) when it starts and when task cancellation reaches it — the stand-in
     /// for a real spawn blocked on a whole worker session.
-    private func registerParkingSubagentHandler(
+    private func registerParkingWorkerHandler(
         on server: MCPApprovalServer, token: String, started: HandlerProbe, cancelled: HandlerProbe
     ) async {
-        await server.registerOrchestraSubagent(token: token) { _ in
+        await server.registerOrchestraWorker(token: token) { _ in
             await started.trip()
             do {
                 try await Task.sleep(for: .seconds(60))
@@ -1702,7 +1993,7 @@ import Testing
     }
 
     /// A run's teardown unregisters its bearer token; that must CANCEL the token's in-flight
-    /// handler tasks — a `nucleic_subagent` spawn parked inside the server must not keep working
+    /// handler tasks — a `nucleic_worker` spawn parked inside the server must not keep working
     /// for a supervisor whose run has ended. (The connection itself stays open: on a shared
     /// control-container server it carries other sessions' traffic.)
     @Test func unregisterCancelsThatTokensInFlightHandlerTask() async throws {
@@ -1712,7 +2003,7 @@ import Testing
 
         let started = HandlerProbe()
         let cancelled = HandlerProbe()
-        await registerParkingSubagentHandler(
+        await registerParkingWorkerHandler(
             on: server, token: "orch", started: started, cancelled: cancelled)
 
         let call = Task {
@@ -1720,7 +2011,7 @@ import Testing
                 [
                     "jsonrpc": "2.0", "id": 1, "method": "tools/call",
                     "params": [
-                        "name": "nucleic_subagent",
+                        "name": "nucleic_worker",
                         "arguments": ["task": "scan", "prompt": "check it"],
                     ],
                 ], port: port, token: "orch")
@@ -1745,17 +2036,17 @@ import Testing
 
         let victimStarted = HandlerProbe()
         let victimCancelled = HandlerProbe()
-        await registerParkingSubagentHandler(
+        await registerParkingWorkerHandler(
             on: server, token: "dying", started: victimStarted, cancelled: victimCancelled)
         let survivorStarted = HandlerProbe()
         let survivorCancelled = HandlerProbe()
-        await registerParkingSubagentHandler(
+        await registerParkingWorkerHandler(
             on: server, token: "living", started: survivorStarted, cancelled: survivorCancelled)
 
         let body: JSONValue = [
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": [
-                "name": "nucleic_subagent", "arguments": ["task": "t", "prompt": "p"],
+                "name": "nucleic_worker", "arguments": ["task": "t", "prompt": "p"],
             ],
         ]
         let dyingCall = Task { try await self.post(body, port: port, token: "dying") }
@@ -1803,7 +2094,7 @@ import Testing
 
     /// When the CLIENT vanishes mid-call — a killed supervisor's `claude` process taking its
     /// connection with it — the dropped connection must cancel the in-flight handler task: the
-    /// response is undeliverable and a parked `nucleic_subagent` spawn must die with its caller.
+    /// response is undeliverable and a parked `nucleic_worker` spawn must die with its caller.
     @Test func connectionCloseCancelsInFlightHandlerTask() async throws {
         let socket = "/tmp/nuc-cxl-\(UUID().uuidString.prefix(8)).sock"
         let server = MCPApprovalServer()
@@ -1812,14 +2103,14 @@ import Testing
 
         let started = HandlerProbe()
         let cancelled = HandlerProbe()
-        await registerParkingSubagentHandler(
+        await registerParkingWorkerHandler(
             on: server, token: "orch", started: started, cancelled: cancelled)
 
         // Raw client: send the tools/call, but NEVER read the response — then hang up.
         let request: JSONValue = [
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": [
-                "name": "nucleic_subagent", "arguments": ["task": "scan", "prompt": "check it"],
+                "name": "nucleic_worker", "arguments": ["task": "scan", "prompt": "check it"],
             ],
         ]
         let bodyData = try request.encodedData()
@@ -1866,10 +2157,10 @@ import Testing
 
     // MARK: - SSE keepalive for long-running tool calls
 
-    /// A gated `tools/call` can block for minutes (a `nucleic_subagent` spawn awaiting a whole
+    /// A gated `tools/call` can block for minutes (a `nucleic_worker` spawn awaiting a whole
     /// worker session, a human answering `approve`). For an SSE-capable client the server must NOT
     /// go byte-silent that whole time — the spawned CLI's HTTP client aborts a response that stalls
-    /// past its ~300s headers/body timeout, which is what made `nucleic_subagent` "disconnect
+    /// past its ~300s headers/body timeout, which is what made `nucleic_worker` "disconnect
     /// mid-session." Instead it flushes the head at once, streams `: keepalive` comments while the
     /// handler runs, then delivers the JSON-RPC result as a terminal `data:` event.
     @Test func streamingToolCallEmitsKeepalivesThenResult() async throws {
@@ -1881,7 +2172,7 @@ import Testing
 
         let started = HandlerProbe()
         let release = HandlerProbe()
-        await server.registerOrchestraSubagent(token: "orch") { _ in
+        await server.registerOrchestraWorker(token: "orch") { _ in
             await started.trip()
             _ = await release.tripped(withinMs: 5000)  // park until the test releases us
             return .spawned(workerID: SessionID(rawValue: "worker-1"), title: "scan", model: "m")
@@ -1890,7 +2181,7 @@ import Testing
         let request: JSONValue = [
             "jsonrpc": "2.0", "id": 7, "method": "tools/call",
             "params": [
-                "name": "nucleic_subagent", "arguments": ["task": "scan", "prompt": "check it"],
+                "name": "nucleic_worker", "arguments": ["task": "scan", "prompt": "check it"],
             ],
         ]
         let bodyData = try request.encodedData()
@@ -2316,5 +2607,412 @@ import Testing
     @Test func drainHandlesEmptyAndGarbage() {
         #expect(MacVMAgentWire.ShellEvents.decodeBatches(base64: "").isEmpty)
         #expect(MacVMAgentWire.ShellEvents.decodeBatches(base64: "not valid base64!!!").isEmpty)
+    }
+}
+
+/// The four `nucleic_knowledge_*` tools: one registration gates all of them, the wire shapes come
+/// straight from ``KnowledgeTypes``, and the argument parsers are exercised on their own so a
+/// snake_case slip or a lenient-drop regression fails here rather than in an agent's tool call.
+@Suite struct MCPKnowledgeToolTests {
+    func post(_ body: JSONValue, port: UInt16, token: String?) async throws -> (
+        status: Int, body: JSONValue?
+    ) {
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/mcp")!)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let token {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        request.httpBody = try body.encodedData()
+        let (data, response) = try await URLSession.shared.data(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+        return (status, try? JSONValue(parsing: data))
+    }
+
+    private static let toolNames = [
+        "nucleic_knowledge_search", "nucleic_knowledge_get",
+        "nucleic_knowledge_add", "nucleic_knowledge_edit",
+    ]
+
+    /// Records the request each closure saw, so the routing assertions can prove the *call* reached
+    /// the right closure rather than merely that some JSON came back.
+    private actor Seen {
+        var search: KnowledgeSearchRequest?
+        var get: KnowledgeGetRequest?
+        var add: KnowledgeAddRequest?
+        var edit: KnowledgeEditRequest?
+        func record(_ v: KnowledgeSearchRequest) { search = v }
+        func record(_ v: KnowledgeGetRequest) { get = v }
+        func record(_ v: KnowledgeAddRequest) { add = v }
+        func record(_ v: KnowledgeEditRequest) { edit = v }
+    }
+
+    private func stubHandlers(seen: Seen) -> KnowledgeToolHandlers {
+        KnowledgeToolHandlers(
+            search: { request in
+                await seen.record(request)
+                return .result(KnowledgeSearchResult(matches: [], totalEntityCount: 12))
+            },
+            get: { request in
+                await seen.record(request)
+                return .result(
+                    KnowledgeGetResult(entries: [
+                        .notFound(name: "MergeQeue", suggestions: ["MergeQueue"])
+                    ]))
+            },
+            add: { request in
+                await seen.record(request)
+                return .result(
+                    KnowledgeAddResult(
+                        createdEntities: ["MergeQueue"], autoCreatedEntities: ["WorktreeMerge"],
+                        addedObservations: 2, skippedDuplicateObservations: 1, addedRelations: 1,
+                        addedAnchors: 1))
+            },
+            edit: { request in
+                await seen.record(request)
+                return .result(
+                    KnowledgeEditResult(outcomes: [.applied(description: "renamed A -> B")]))
+            })
+    }
+
+    @Test func advertisesAndServesKnowledgeToolsOnlyWhenRegistered() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        // (a) A token with no knowledge registration: none of the four are advertised, and a direct
+        // call to each comes back as the contract's `denied` envelope rather than an RPC error.
+        await server.register(token: "plain") { _ in .deny(message: "n/a") }
+        let plainList = try await post(
+            ["jsonrpc": "2.0", "id": 1, "method": "tools/list"], port: port, token: "plain")
+        let plainNames = (plainList.body?["result"]?["tools"]?.arrayValue ?? [])
+            .compactMap { $0["name"]?.stringValue }
+        for name in Self.toolNames { #expect(!plainNames.contains(name)) }
+
+        let denied = #"{"denied":true,"message":"Project knowledge tools are not enabled in this session."}"#
+        for (index, name) in Self.toolNames.enumerated() {
+            let refused = try await post(
+                [
+                    "jsonrpc": "2.0", "id": .number(Double(10 + index)), "method": "tools/call",
+                    "params": ["name": .string(name), "arguments": ["names": ["X"]]],
+                ], port: port, token: "plain")
+            #expect(refused.body?["result"]?["content"]?[0]?["text"]?.stringValue == denied)
+        }
+
+        // (b) After registerKnowledge all four are advertised, search/get carry readOnlyHint, and
+        // calls route to the matching closure.
+        let seen = Seen()
+        await server.register(token: "kg") { _ in .deny(message: "n/a") }
+        await server.registerKnowledge(token: "kg", handlers: stubHandlers(seen: seen))
+
+        let list = try await post(
+            ["jsonrpc": "2.0", "id": 2, "method": "tools/list"], port: port, token: "kg")
+        let tools = list.body?["result"]?["tools"]?.arrayValue ?? []
+        let names = tools.compactMap { $0["name"]?.stringValue }
+        for name in Self.toolNames { #expect(names.contains(name)) }
+
+        func tool(_ name: String) -> JSONValue? { tools.first { $0["name"]?.stringValue == name } }
+        // Reading the graph is read-only, so the CLI may run it beside sibling calls; writing is not.
+        #expect(tool("nucleic_knowledge_search")?["annotations"]?["readOnlyHint"]?.boolValue == true)
+        #expect(tool("nucleic_knowledge_get")?["annotations"]?["readOnlyHint"]?.boolValue == true)
+        #expect(tool("nucleic_knowledge_add")?["annotations"] == nil)
+        #expect(tool("nucleic_knowledge_edit")?["annotations"] == nil)
+        // The doctrine that makes the graph worth having must survive into the advertised text.
+        let searchDescription = tool("nucleic_knowledge_search")?["description"]?.stringValue ?? ""
+        #expect(searchDescription.contains("QUERY THIS FIRST"))
+        #expect(searchDescription.contains("nucleic_knowledge_add"))
+        #expect(tool("nucleic_knowledge_get")?["inputSchema"]?["required"] == .array([.string("names")]))
+
+        // search: snake_case arguments land on the request, and the reply is the contract's wire shape.
+        let search = try await post(
+            [
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": [
+                    "name": "nucleic_knowledge_search",
+                    "arguments": [
+                        "query": "merge queue", "entity_type": "component",
+                        "path": "Sources/NucleicCore", "limit": 5,
+                    ],
+                ],
+            ], port: port, token: "kg")
+        #expect(search.status == 200)
+        let seenSearch = await seen.search
+        #expect(
+            seenSearch
+                == KnowledgeSearchRequest(
+                    query: "merge queue", entityType: "component", path: "Sources/NucleicCore",
+                    limit: 5))
+        #expect(
+            search.body?["result"]?["content"]?[0]?["text"]?.stringValue
+                == #"{"match_count":0,"matches":[],"ok":true,"total_entity_count":12}"#)
+
+        // get: the pinned end-to-end wire string, including the not-found + suggestions shape.
+        let get = try await post(
+            [
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": [
+                    "name": "nucleic_knowledge_get",
+                    "arguments": ["names": ["MergeQeue", "  "]],
+                ],
+            ], port: port, token: "kg")
+        let seenGet = await seen.get
+        #expect(seenGet == KnowledgeGetRequest(names: ["MergeQeue"]))
+        #expect(
+            get.body?["result"]?["content"]?[0]?["text"]?.stringValue
+                == #"{"entities":[{"found":false,"name":"MergeQeue","suggestions":["MergeQueue"]}],"ok":true}"#)
+
+        // add: entities + relations thread through, and the counts round-trip on the wire.
+        let add = try await post(
+            [
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": [
+                    "name": "nucleic_knowledge_add",
+                    "arguments": [
+                        "entities": [
+                            [
+                                "name": "MergeQueue", "type": "component",
+                                "observations": ["Serializes worktree merges."],
+                                "anchors": [["path": "Sources/NucleicCore/MergeQueue.swift"]],
+                            ]
+                        ],
+                        "relations": [
+                            ["from": "MergeQueue", "to": "WorktreeMerge", "type": "serializes"]
+                        ],
+                    ],
+                ],
+            ], port: port, token: "kg")
+        let seenAdd = await seen.add
+        #expect(seenAdd?.entities.first?.name == "MergeQueue")
+        #expect(seenAdd?.relations == [
+            KnowledgeRelationUpsert(from: "MergeQueue", to: "WorktreeMerge", type: "serializes")
+        ])
+        #expect(
+            add.body?["result"]?["content"]?[0]?["text"]?.stringValue
+                == #"{"added_anchors":1,"added_observations":2,"added_relations":1,"auto_created_entities":["WorktreeMerge"],"created_entities":["MergeQueue"],"existing_entities":[],"ok":true,"skipped_duplicate_observations":1,"skipped_duplicate_relations":0}"#)
+
+        // edit: a readable operation reaches the closure and the per-operation outcome comes back.
+        let edit = try await post(
+            [
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": [
+                    "name": "nucleic_knowledge_edit",
+                    "arguments": [
+                        "operations": [["op": "rename_entity", "name": "A", "new_name": "B"]]
+                    ],
+                ],
+            ], port: port, token: "kg")
+        let seenEdit = await seen.edit
+        #expect(seenEdit
+            == KnowledgeEditRequest(operations: [.renameEntity(name: "A", newName: "B")]))
+        #expect(
+            edit.body?["result"]?["content"]?[0]?["text"]?.stringValue
+                == #"{"applied_count":1,"failed_count":0,"ok":true,"operations":[{"description":"renamed A -> B","ok":true}]}"#)
+    }
+
+    /// A batch whose operations are ALL unreadable must never reach the store as an empty request —
+    /// `{"ok":true,"applied_count":0}` would read to the agent as "nothing needed doing".
+    @Test func knowledgeEditDeniesABatchWithNoReadableOperations() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        let seen = Seen()
+        await server.register(token: "kg") { _ in .deny(message: "n/a") }
+        await server.registerKnowledge(token: "kg", handlers: stubHandlers(seen: seen))
+
+        let call = try await post(
+            [
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": [
+                    "name": "nucleic_knowledge_edit",
+                    "arguments": [
+                        "operations": [
+                            ["op": "teleport_entity", "name": "A"],
+                            ["op": "rename_entity", "name": "A"],
+                        ]
+                    ],
+                ],
+            ], port: port, token: "kg")
+        #expect(
+            call.body?["result"]?["content"]?[0]?["text"]?.stringValue
+                == #"{"denied":true,"message":"No usable operations: every entry was missing `op`, named an unknown `op`, or omitted a field that op requires."}"#)
+        let neverAsked = await seen.edit
+        #expect(neverAsked == nil)  // the store was never asked
+
+        // No `operations` key at all — a single op flattened to the top level. That is a different
+        // mistake from unusable entries, and saying "every entry was missing `op`" would invite the
+        // same retry, so it gets the shape message instead.
+        let flattened = try await post(
+            [
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": [
+                    "name": "nucleic_knowledge_edit",
+                    "arguments": ["op": "delete_entity", "name": "Stale"],
+                ],
+            ], port: port, token: "kg")
+        #expect(
+            flattened.body?["result"]?["content"]?[0]?["text"]?.stringValue
+                == #"{"denied":true,"message":"`operations` must be a non-empty array of edit operations — wrap each op object in the `operations` array."}"#
+        )
+        // An empty array has no entries to have been unusable, so it reads the same way.
+        let empty = try await post(
+            [
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": [
+                    "name": "nucleic_knowledge_edit",
+                    "arguments": ["operations": []],
+                ],
+            ], port: port, token: "kg")
+        #expect(
+            empty.body?["result"]?["content"]?[0]?["text"]?.stringValue
+                == #"{"denied":true,"message":"`operations` must be a non-empty array of edit operations — wrap each op object in the `operations` array."}"#
+        )
+        let stillNeverAsked = await seen.edit
+        #expect(stillNeverAsked == nil)
+    }
+
+    /// Unregistering a token takes the graph with it, so a settled run's tools stop being advertised.
+    @Test func unregisterRemovesTheKnowledgeRegistration() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        await server.registerKnowledge(token: "kg", handlers: stubHandlers(seen: Seen()))
+        // The graph alone authenticates the token — no other tool is registered.
+        let list = try await post(
+            ["jsonrpc": "2.0", "id": 1, "method": "tools/list"], port: port, token: "kg")
+        #expect((list.body?["result"]?["tools"]?.arrayValue ?? []).count == 4)
+
+        await server.unregister(token: "kg")
+        let after = try await post(
+            ["jsonrpc": "2.0", "id": 2, "method": "tools/list"], port: port, token: "kg")
+        #expect(after.status == 401)
+    }
+
+    // MARK: - Parsers
+
+    @Test func parsesKnowledgeSearchArgumentsAndDelegatesClamping() {
+        let full = MCPApprovalServer.parseKnowledgeSearchRequest(
+            [
+                "query": "  merge queue  ", "entity_type": " component ",
+                "path": " Sources/App ", "limit": 7,
+            ])
+        #expect(full.query == "merge queue")
+        #expect(full.entityType == "component")
+        #expect(full.path == "Sources/App")
+        #expect(full.limit == 7)
+        #expect(full.isOverview == false)
+
+        // Absent everything is overview mode at the contract's default page size.
+        let bare = MCPApprovalServer.parseKnowledgeSearchRequest(nil)
+        #expect(bare.query == nil)
+        #expect(bare.isOverview)
+        #expect(bare.limit == KnowledgeSearchRequest.defaultLimit)
+
+        // A blank query is overview mode too, not a search for the empty string.
+        #expect(MCPApprovalServer.parseKnowledgeSearchRequest(["query": "   "]).isOverview)
+
+        // Clamping is the request type's job; the parser just hands the raw value over.
+        #expect(MCPApprovalServer.parseKnowledgeSearchRequest(["limit": 5000]).limit
+            == KnowledgeSearchRequest.maxLimit)
+        #expect(MCPApprovalServer.parseKnowledgeSearchRequest(["limit": 0]).limit == 1)
+        // A non-integer limit falls back to the default rather than to zero.
+        #expect(MCPApprovalServer.parseKnowledgeSearchRequest(["limit": "lots"]).limit
+            == KnowledgeSearchRequest.defaultLimit)
+    }
+
+    @Test func parsesKnowledgeGetNamesAndDropsBlanks() {
+        #expect(
+            MCPApprovalServer.parseKnowledgeGetRequest(
+                ["names": [" MergeQueue ", "", "   ", "WorktreeMerge", 7]]
+            ).names == ["MergeQueue", "WorktreeMerge"])
+        #expect(MCPApprovalServer.parseKnowledgeGetRequest(nil).names.isEmpty)
+    }
+
+    @Test func parsesKnowledgeAddAndDropsMalformedEntries() {
+        let request = MCPApprovalServer.parseKnowledgeAddRequest([
+            "entities": [
+                [
+                    "name": " MergeQueue ", "type": " component ",
+                    "observations": [" Serializes worktree merges. ", "   "],
+                    "anchors": [
+                        ["path": " Sources/NucleicCore/MergeQueue.swift ", "detail": " enqueue() "],
+                        ["detail": "no path, dropped"],
+                    ],
+                ],
+                ["type": "component"],  // no name — dropped
+                ["name": "  "],  // blank name — dropped
+                ["name": "Bare"],  // no type/observations/anchors is fine
+            ],
+            "relations": [
+                ["from": " MergeQueue ", "to": " WorktreeMerge ", "type": " serializes "],
+                ["from": "MergeQueue", "type": "serializes"],  // missing `to` — dropped
+                ["from": "MergeQueue", "to": "WorktreeMerge"],  // missing `type` — dropped
+            ],
+        ])
+        #expect(request.entities.count == 2)
+        let first = request.entities[0]
+        #expect(first.name == "MergeQueue")
+        #expect(first.type == "component")
+        #expect(first.observations == ["Serializes worktree merges."])
+        #expect(first.anchors == [
+            KnowledgeAnchorUpsert(path: "Sources/NucleicCore/MergeQueue.swift", detail: "enqueue()")
+        ])
+        #expect(request.entities[1] == KnowledgeEntityUpsert(name: "Bare"))
+        #expect(request.relations == [
+            KnowledgeRelationUpsert(from: "MergeQueue", to: "WorktreeMerge", type: "serializes")
+        ])
+
+        let empty = MCPApprovalServer.parseKnowledgeAddRequest(nil)
+        #expect(empty.entities.isEmpty)
+        #expect(empty.relations.isEmpty)
+    }
+
+    @Test func parsesEveryKnowledgeEditOperationVariant() {
+        let request = MCPApprovalServer.parseKnowledgeEditRequest([
+            "operations": [
+                ["op": "rename_entity", "name": " MergeQueue ", "new_name": " MergeCoordinator "],
+                ["op": "set_entity_type", "name": "MergeQueue", "type": "component"],
+                ["op": "delete_entity", "name": "Stale"],
+                ["op": "update_observation", "id": 7, "text": " Now true. "],
+                ["op": "delete_observation", "id": 9],
+                ["op": "delete_relation", "from": "A", "to": "B", "type": "depends_on"],
+                ["op": "add_anchor", "entity": "MergeQueue", "path": "Sources/A.swift",
+                 "detail": "enqueue()"],
+                ["op": "add_anchor", "entity": "MergeQueue", "path": "Sources/B.swift"],
+                ["op": "remove_anchor", "entity": "MergeQueue", "path": "Sources/C.swift"],
+            ]
+        ])
+        #expect(request.operations == [
+            .renameEntity(name: "MergeQueue", newName: "MergeCoordinator"),
+            .setEntityType(name: "MergeQueue", type: "component"),
+            .deleteEntity(name: "Stale"),
+            .updateObservation(id: 7, text: "Now true."),
+            .deleteObservation(id: 9),
+            .deleteRelation(from: "A", to: "B", type: "depends_on"),
+            .addAnchor(entity: "MergeQueue", path: "Sources/A.swift", detail: "enqueue()"),
+            .addAnchor(entity: "MergeQueue", path: "Sources/B.swift", detail: nil),
+            .removeAnchor(entity: "MergeQueue", path: "Sources/C.swift"),
+        ])
+    }
+
+    /// Lenient by design: one unreadable operation is dropped so its siblings still run. The
+    /// wholly-unreadable batch is denied at the call site (see
+    /// `knowledgeEditDeniesABatchWithNoReadableOperations`), not here.
+    @Test func dropsUnreadableKnowledgeEditOperationsAndKeepsTheRest() {
+        let request = MCPApprovalServer.parseKnowledgeEditRequest([
+            "operations": [
+                ["op": "teleport_entity", "name": "A"],  // unknown op
+                ["name": "A", "new_name": "B"],  // no op at all
+                ["op": "rename_entity", "name": "A"],  // missing new_name
+                ["op": "update_observation", "text": "no id"],  // missing id
+                ["op": "update_observation", "id": 3],  // missing text
+                ["op": "delete_relation", "from": "A", "to": "B"],  // missing type
+                ["op": "add_anchor", "entity": "A"],  // missing path
+                ["op": "delete_entity", "name": "Stale"],  // the one good one
+            ]
+        ])
+        #expect(request.operations == [.deleteEntity(name: "Stale")])
+        #expect(MCPApprovalServer.parseKnowledgeEditRequest(nil).operations.isEmpty)
     }
 }
