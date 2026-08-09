@@ -3551,7 +3551,8 @@ struct SessionDetailView: View {
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
-                            .tint(.red)
+                            // Softer than system red so the label doesn't glare in the composer.
+                            .tint(Color(hue: 0.0, saturation: 0.52, brightness: 0.72))
                             .help("Interject: interrupt the current run and send the queued messages now")
                         }
                     }
