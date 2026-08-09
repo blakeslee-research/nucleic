@@ -9,3 +9,6 @@
 # old URL alive — they've been linked and indexed.
 /features.html /technologies.html 301
 /features/* /technologies/:splat 301
+
+# Trusted testers application page removed; send old links home.
+/trusted-tester.html / 301
