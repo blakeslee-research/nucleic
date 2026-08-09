@@ -35,6 +35,42 @@ import Testing
         #expect(usage.reasoningTokens == 2)
     }
 
+    /// `toolName` (xAI's addition to the ACP shape) identifies the tool; `kind` only categorizes
+    /// it. MCP tool discovery and a code search are both `kind:"search"`, so without the name the
+    /// transcript labelled discovery `Grep`. Its result also arrives only on `rawOutput` — taking
+    /// the empty `content` on faith rendered it as a bare `[]`.
+    @Test func toolNameAndRawOutputIdentifyMCPToolDiscovery() {
+        let events = decode("""
+            {"type":"tool_call","toolCallId":"c1","title":"Search Tools","kind":"search","status":"in_progress","toolName":"search_tool","rawInput":{"query":"linear issue","limit":5},"content":[]}
+            {"type":"tool_call_update","toolCallId":"c1","status":"completed","content":[],"rawOutput":{"results":[{"server":"linear","tool_name":"create_issue","description":"Create an issue","score":0.9,"input_schema":{}}],"total_hidden_tools":12,"status":"ready"}}
+            """)
+        #expect(events.map(\.kind.tag) == ["toolCallStarted", "toolCallCompleted", "toolResult"])
+        guard case .toolCallStarted(let call) = events[0].kind else {
+            Issue.record("missing tool call"); return
+        }
+        #expect(call.name == "ToolSearch")  // not "Grep", which is where `kind:"search"` maps
+        #expect(call.input["query"]?.stringValue == "linear issue")
+
+        guard case .toolResult(let result) = events[2].kind else {
+            Issue.record("missing tool result"); return
+        }
+        #expect(result.isError == false)
+        #expect(ToolSearchOutput.parse(result.content)?.summary == "1 tool · linear")
+    }
+
+    /// An unrecognized `toolName` changes nothing: the ACP `kind` mapping still names the call,
+    /// so a tool we've never seen behaves exactly as it did before names were consulted.
+    @Test func unknownToolNamesFallBackToTheKindMapping() {
+        let events = decode("""
+            {"type":"tool_call","toolCallId":"c1","kind":"execute","status":"in_progress","toolName":"bash","rawInput":{"command":"swift build"}}
+            """)
+        guard case .toolCallStarted(let call) = events[0].kind else {
+            Issue.record("missing tool call"); return
+        }
+        #expect(call.name == "Bash")
+        #expect(call.input["command"]?.stringValue == "swift build")
+    }
+
     @Test func terminalErrorsAndUnknownEventsAreSafe() {
         let events = decode("""
             {"type":"future_event","value":1}

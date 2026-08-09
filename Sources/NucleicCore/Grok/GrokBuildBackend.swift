@@ -575,19 +575,9 @@ public actor GrokBuildBackend: AgentBackend {
     }
 
     static func normalizedTool(_ rawName: String, input: JSONValue) -> (name: String, input: JSONValue) {
-        let name: String
-        switch rawName {
-        case "run_terminal_command", "run_terminal_cmd", "Bash": name = "Bash"
-        case "read_file", "Read": name = "Read"
-        case "search_replace", "edit_file", "Edit", "MultiEdit": name = "Edit"
-        case "write_file", "Write": name = "Write"
-        case "grep", "Grep": name = "Grep"
-        case "list_dir", "Glob", "LS": name = "LS"
-        case "web_fetch", "WebFetch": name = "WebFetch"
-        case "web_search", "WebSearch": name = "WebSearch"
-        case "spawn_subagent", "Agent", "Task": name = "Agent"
-        default: name = rawName
-        }
+        // An unrecognized tool keeps its raw name — it then classifies as `.unknown` and surfaces
+        // for approval, which is the safe default for a tool we can't reason about.
+        let name = GrokToolNames.canonical(rawName) ?? rawName
         var fields = input.objectValue ?? [:]
         if ["Edit", "Write", "Read"].contains(name), fields["file_path"] == nil,
             let path = fields["path"]?.stringValue

@@ -120,6 +120,54 @@ import Testing
         #expect(sawReview)
     }
 
+    /// MCP tool discovery (`search_tool`) reads the connected servers' tool metadata and invokes
+    /// nothing, so the hook answers `allow` on its own — with auto-approve OFF, and without ever
+    /// raising a card. The fixture's `expect:"allow"` fails the fake process if the hook says
+    /// anything else, so this covers the decision as well as the absence of a prompt. Its result
+    /// arrives on `rawOutput` (its `content` is empty) and still parses.
+    @Test(.timeLimit(.minutes(1))) func mcpToolDiscoveryIsAllowedWithoutPrompting() async throws {
+        let executable = productsDirectory.appendingPathComponent("fake-grok").path
+        let sandbox = try makeSandbox(fixture: """
+            {"type":"tool_call","toolCallId":"call_s","title":"Search Tools","kind":"search","status":"in_progress","toolName":"search_tool","rawInput":{"query":"linear create issue","limit":5},"content":[]}
+            {"__fake__":"approval","tool_name":"search_tool","input":{"query":"linear create issue","limit":5},"tool_call_id":"call_s","expect":"allow"}
+            {"type":"tool_call_update","toolCallId":"call_s","status":"completed","content":[],"rawOutput":{"results":[{"server":"linear","tool_name":"create_issue","description":"Create a new issue","score":0.9,"input_schema":{"type":"object"}}],"total_hidden_tools":12,"status":"ready"}}
+            {"type":"end","stopReason":"end_turn","sessionId":"grok-session-search"}
+            """)
+        defer { try? FileManager.default.removeItem(at: sandbox.root) }
+
+        let backend = GrokBuildBackend(configuration: .init(executable: executable))
+        let run = RunSpec(
+            sessionID: SessionID(rawValue: "grok-tool-search"),
+            worktree: sandbox.worktree.path, prompt: AgentInput(text: "What can you reach?"),
+            model: "grok-build", autoApprove: false,
+            extraEnv: [
+                "FAKE_GROK_FIXTURE": sandbox.fixture.path,
+                "FAKE_GROK_HEADLESS": "1",
+            ])
+
+        var events: [AgentEvent.Kind] = []
+        for try await event in backend.start(run) {
+            events.append(event.kind)
+            if case .approvalRequested(let request) = event.kind {
+                Issue.record("tool discovery should not prompt (\(request.toolName))")
+                try await backend.respond(to: request.id, .allow(), by: "test")
+            }
+        }
+        #expect(!events.map(\.tag).contains("approvalRequested"))
+
+        guard case .toolCallStarted(let call)? = events.first(where: {
+            if case .toolCallStarted = $0 { return true } else { return false }
+        }) else { Issue.record("missing tool call"); return }
+        #expect(call.name == ToolSearchOutput.toolName)
+
+        guard case .toolResult(let result)? = events.first(where: {
+            if case .toolResult = $0 { return true } else { return false }
+        }) else { Issue.record("missing tool result"); return }
+        let parsed = try #require(ToolSearchOutput.parse(result.content))
+        #expect(parsed.summary == "1 tool · linear")
+        #expect(parsed.hiddenTools == 12)
+    }
+
     @Test func resumePreservesCapabilitiesAndEffortTranslation() {
         let resume = ResumeSpec(
             sessionID: SessionID(rawValue: "grok-resume"), backendSessionID: "session-1",

@@ -285,6 +285,13 @@ the wiring, decoder, approval bridge, and tests are hermetic:
   maps native `thought`/`text`/`tool_call`/`tool_call_update`/`usage`/`end` records to
   `AgentEvent`s and preserves unknown records as `.raw`. Tests live in
   `Tests/NucleicCoreTests/GrokStreamDecoderTests.swift`.
+  Two xAI additions to the ACP shape are consumed beyond the ACP fields: **`toolName`** on
+  `tool_call`/`tool_call_update` names the call through
+  [`GrokToolNames`](../Sources/NucleicCore/Grok/GrokToolNames.swift) (ACP `kind` only categorizes —
+  MCP tool discovery and a code search are both `kind:"search"`), and **`rawOutput`** on
+  `tool_call_update` supplies the result for tools that leave `content` empty. Both are
+  fallbacks: an unrecognized `toolName` still resolves through the `kind` mapping, and `rawOutput`
+  is read only when `content` yields no text.
 - **Phase 3 — backend.** [`GrokBuildBackend`](../Sources/NucleicCore/Grok/GrokBuildBackend.swift),
   an actor mirroring `ClaudeCodeBackend`. **Tier A** approvals: a generated PreToolUse hook
   ([`GrokHookConfig`](../Sources/NucleicCore/Grok/GrokHookConfig.swift)) POSTs to the new

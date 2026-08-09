@@ -736,6 +736,9 @@ struct TranscriptRow: View, Equatable {
         case "Task", "Agent", MCPApprovalServer.qualifiedOrchestraWorkerToolName,
             MCPApprovalServer.qualifiedLegacyOrchestraWorkerToolName: "person.2"
         case "WebFetch", "WebSearch": "globe"
+        // MCP tool discovery — a puzzle piece rather than the plain magnifying glass, so it
+        // doesn't read as another code search.
+        case ToolSearchOutput.toolName: "puzzlepiece.extension"
         case "TodoWrite", "TaskCreate", "TaskUpdate": "checklist"
         case ExitPlanMode.toolName, PlanReview.toolName, PlanReview.qualifiedToolName:
             "list.bullet.clipboard"
