@@ -274,6 +274,12 @@ struct SessionDetailView: View {
     /// can't be reverted, and the send button is replaced by Unarchive (see `composer`).
     private var isArchived: Bool { session?.archived ?? false }
 
+    /// Orchestra workers are owned by their supervising chat. Their transcript is useful to
+    /// inspect, but sending into it or changing its per-chat controls would bypass the supervisor
+    /// that created and coordinates it. Worker detail therefore gets a read-only notice in place
+    /// of the ordinary composer (see `workerReadOnlyBottomCluster`).
+    private var isWorkerChat: Bool { session?.spawnedBySessionID != nil }
+
     /// This chat's shared composer draft as another device left it (mesh composer streaming) —
     /// being edited there right now, or settled and waiting to be picked up here.
     private var sharedComposerDraft: ComposerTypingState? {
@@ -334,10 +340,14 @@ struct SessionDetailView: View {
             GeometryReader { geometry in
                 ZStack(alignment: .bottom) {
                     transcript
-                    floatingBottomCluster(
-                        maxHeight: min(
-                            Self.floatingComposerMaxHeight,
-                            max(0, geometry.size.height - Self.floatingComposerBottomInset)))
+                    if isWorkerChat {
+                        workerReadOnlyBottomCluster
+                    } else {
+                        floatingBottomCluster(
+                            maxHeight: min(
+                                Self.floatingComposerMaxHeight,
+                                max(0, geometry.size.height - Self.floatingComposerBottomInset)))
+                    }
                 }
             }
         }
@@ -1798,13 +1808,15 @@ struct SessionDetailView: View {
                 }
             }
             Spacer()
-            Button {
-                renameDraft = session?.title ?? ""
-                renaming = true
-            } label: {
-                Image(systemName: "pencil")
+            if !isWorkerChat {
+                Button {
+                    renameDraft = session?.title ?? ""
+                    renaming = true
+                } label: {
+                    Image(systemName: "pencil")
+                }
+                .buttonStyle(.plain).help("Rename chat")
             }
-            .buttonStyle(.plain).help("Rename chat")
         }
         .padding(12)
         .background(DetailSurface(layer: .inner))
@@ -2945,18 +2957,26 @@ struct SessionDetailView: View {
         _ items: ArraySlice<TranscriptItem>,
         cardPresentations: TranscriptCardPresentations
     ) -> some View {
-        TranscriptRenderSegmentView(
+        // Spell these optional callbacks out before constructing the large row view. Keeping the
+        // worker gates inside nested closure ternaries pushes the SwiftUI expression past the type
+        // checker's diagnostic limit (and obscures that a worker receives no mutating callbacks).
+        let onRevert: ((UInt64) -> Void)? =
+            (isBusy || isArchived || isWorkerChat) ? nil : { revertSeq = $0 }
+        let onLogin: (() -> Void)? = isWorkerChat ? nil : { startAgentLogin() }
+        let onSkip: ((ToolCall) -> Void)? =
+            (isArchived || isWorkerChat || store.openHostID != nil)
+            ? nil
+            : { call in Task { await store.skipOpenSessionToolCall(call) } }
+        return TranscriptRenderSegmentView(
             items: items,
             cardPresentations: cardPresentations,
             // Revert is a transcript rewrite, so it's only offered while idle — never mid-turn
             // (the controller also refuses then) and never in an archived chat.
-            onRevert: (isBusy || isArchived) ? nil : { revertSeq = $0 },
-            onLogin: startAgentLogin,
+            onRevert: onRevert,
+            onLogin: onLogin,
             onOpenVMMonitor: { panels.revealVMMonitor() },
             // Peer-owned execs run on the owner, where there is no remote Skip command yet.
-            onSkip: (isArchived || store.openHostID != nil)
-                ? nil
-                : { call in Task { await store.skipOpenSessionToolCall(call) } },
+            onSkip: onSkip,
             // A plan can dispatch more workers than its card lists inline.
             onOpenWorkers: { panels.revealWorkers() })
             .equatable()
@@ -3267,6 +3287,33 @@ struct SessionDetailView: View {
     /// animation.
     private static let floatingComposerMaxHeight: CGFloat = 720
     private static let floatingComposerBottomInset: CGFloat = 12
+
+    /// Worker transcripts keep the same floating glass and transcript spacing as the primary
+    /// chat, but the notice is their entire bottom surface: the interactive composer and every
+    /// request/settings pane it owns stay unmounted.
+    private var workerReadOnlyBottomCluster: some View {
+        WorkerChatReadOnlyBar()
+            .padding(8)
+            .fixedSize(horizontal: false, vertical: true)
+            .background(inactiveGlassScrim, in: .rect(cornerRadius: 16))
+            .glassEffect(.regular.tint(composerGlassTint), in: .rect(cornerRadius: 16))
+            .animation(.easeInOut(duration: 0.15), value: controlActiveState)
+            .contentShape(.rect(cornerRadius: 16))
+            .shadow(color: .black.opacity(0.18), radius: 12, x: 0, y: 4)
+            .chatColumn(
+                maxWidth: contentMaxWidth, inset: transcriptInset,
+                resizeWidth: columnWidth, settling: transcriptSettling)
+            .padding(.bottom, 12)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                if transcriptSettling {
+                    floatingComposerHeight = height
+                } else {
+                    withAnimation(ComposerMotion.layout(reduceMotion)) {
+                        floatingComposerHeight = height
+                    }
+                }
+            }
+    }
 
     private func floatingBottomCluster(maxHeight: CGFloat) -> some View {
         VStack(spacing: 0) {
@@ -5006,6 +5053,36 @@ struct MonitoringBar: View {
         .overlay(
             RoundedRectangle(cornerRadius: 10)
                 .strokeBorder(AppTheme.composerStroke, lineWidth: 1))
+    }
+}
+
+/// The worker-detail replacement for the session composer. Orchestra workers are coordinated by
+/// their primary chat, so their transcript is an observation surface rather than another place to
+/// send messages or tune the run. It deliberately uses the same inset-card treatment as the
+/// primary chat's in-composer status panes, making the missing composer read as an intentional
+/// state instead of a disabled or unfinished control.
+struct WorkerChatReadOnlyBar: View {
+    private let accent = AppTheme.orchestra
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Worker chat is read-only", systemImage: "lock.fill")
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(accent)
+            Text(
+                "This worker is controlled by the primary Orchestra chat. You can follow its "
+                    + "progress here, but you can’t interact with it or change its chat settings.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(accent.opacity(0.16), in: .rect(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(accent.opacity(0.5), lineWidth: 1))
+        .accessibilityElement(children: .combine)
     }
 }
 
