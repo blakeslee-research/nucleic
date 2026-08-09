@@ -343,7 +343,8 @@ public actor MacVMManager {
 
     public func run(
         name: String, command: String, workdir: String?, env: [String: String] = [:],
-        timeoutNanos: UInt64? = nil, asBackgroundWork: Bool = true
+        timeoutNanos: UInt64? = nil, asBackgroundWork: Bool = true,
+        longRunning: Bool = false, logPath: String? = nil
     ) async throws -> (exitCode: Int32, stdout: String, stderr: String) {
         throw LinuxUnsupported()
     }

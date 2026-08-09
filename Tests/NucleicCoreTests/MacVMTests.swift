@@ -2986,7 +2986,7 @@ import UniformTypeIdentifiers
             provisioned: true, agent: false, grants: true), os: .macOS))
         #expect(MacVMEngine.baseIsUsable(status(provisioned: true, agent: false), os: .linux))
         #expect(!MacVMEngine.baseIsUsable(status(provisioned: false, agent: false), os: .linux))
-        #expect(MacVMEngine.macOSProvisioningRecipe == 16)
+        #expect(MacVMEngine.macOSProvisioningRecipe == 17)
     }
 
     /// Clone-time admission duplicates the current-recipe publication invariant: neither a stale

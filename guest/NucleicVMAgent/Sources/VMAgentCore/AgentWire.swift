@@ -13,7 +13,8 @@ public enum AgentWire {
     public static let port: UInt32 = 2035
     /// Protocol version reported in the `ping` reply, bumped on incompatible wire changes.
     /// v2 adds the streaming ``Exec`` op — the vsock replacement for the retired SSH exec path.
-    public static let version = 2
+    /// v3 adds detached long-running exec launches with guest PID handoff and log redirection.
+    public static let version = 3
 
     /// The streaming **`exec`** sub-protocol (docs/MACOS_VM_NATIVE_AGENT.md §4.4). Unlike every other
     /// op (one request line → one reply line), `exec` takes over its vsock connection for the life of
@@ -31,6 +32,10 @@ public enum AgentWire {
         public static let op = "exec"
         /// Field on the request line carrying the `/bin/zsh -c` script to run.
         public static let commandKey = "command"
+        /// Optional true asks the agent to detach the command and return its guest PID immediately.
+        public static let longRunningKey = "longRunning"
+        /// Required with ``longRunningKey``; detached stdout/stderr are appended here.
+        public static let logPathKey = "logPath"
 
         /// Common frame discriminator key.
         public static let tagKey = "t"

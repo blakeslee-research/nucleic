@@ -395,8 +395,12 @@ registered in `MCPApprovalServer` (`registerMacVMExec` / `MacVMExecCall` / `MacV
   empty/vague is refused at the choke point) that's shown on the approval.
 - **On approval** (`ClaudeCodeBackend.handleMacVMExecCall`): boot or reuse **this session's own** VM
   (`MacVMManager.ensureRunning`, sharing the worktree in as `workspace`), run the command through the native vsock agent,
-  and return `{exit_code, stdout, stderr}`. The first call boots a fresh clone (a couple of minutes);
-  later calls in the session reuse the running VM. The idle timer is re-armed after the turn.
+  and return `{exit_code, stdout, stderr}`. With `long_running: true`, the native guest agent starts
+  the shell as a detached process-group leader, redirects stdout/stderr to a guest-local log, and
+  returns `{long_running, pid, log_path, cleanup_command, message}` immediately. The agent owns that
+  PID and must run the returned cleanup command as soon as it no longer needs the process. The first
+  call boots a fresh clone (a couple of minutes); later calls in the session reuse the running VM.
+  The idle timer is re-armed after the turn.
 
 ### 8.1 Gating
 

@@ -45,7 +45,10 @@ final class MacVMExecChannel: ProcessHandle, @unchecked Sendable {
     /// shell choice: the guest runs **nash, and only nash** (docs/NASH.md §7.5 — locked; a nash-less
     /// guest refuses with a `spawnError` naming the fix). The reader task starts pumping frames
     /// right away.
-    init(connection: UncheckedSendableBox<VZVirtioSocketConnection>, command: String) {
+    init(
+        connection: UncheckedSendableBox<VZVirtioSocketConnection>, command: String,
+        longRunning: Bool = false, logPath: String? = nil
+    ) {
         self.connection = connection
         self.fd = connection.value.fileDescriptor
         var out: AsyncThrowingStream<Data, Error>.Continuation!
@@ -59,9 +62,12 @@ final class MacVMExecChannel: ProcessHandle, @unchecked Sendable {
         let flags = fcntl(fd, F_GETFL, 0)
         _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
 
-        let request = MacVMAgentWire.requestLine(
-            op: MacVMAgentWire.Exec.op,
-            fields: [MacVMAgentWire.Exec.commandKey: .string(command)])
+        var fields: [String: JSONValue] = [MacVMAgentWire.Exec.commandKey: .string(command)]
+        if longRunning {
+            fields[MacVMAgentWire.Exec.longRunningKey] = .bool(true)
+            if let logPath { fields[MacVMAgentWire.Exec.logPathKey] = .string(logPath) }
+        }
+        let request = MacVMAgentWire.requestLine(op: MacVMAgentWire.Exec.op, fields: fields)
         writeFrame(request)
 
         Task.detached { [weak self] in await self?.readLoop() }

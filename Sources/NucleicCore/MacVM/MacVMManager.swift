@@ -180,14 +180,15 @@ public actor MacVMManager {
     /// stamps computer-use activity instead (its effect is on the screen the user is watching).
     public func run(
         name: String, command: String, workdir: String?, env: [String: String] = [:],
-        timeoutNanos: UInt64? = nil, asBackgroundWork: Bool = true
+        timeoutNanos: UInt64? = nil, asBackgroundWork: Bool = true,
+        longRunning: Bool = false, logPath: String? = nil
     ) async throws -> (exitCode: Int32, stdout: String, stderr: String) {
         guard asBackgroundWork else {
             lastComputerActiveAt[name] = Date()
             defer { lastComputerActiveAt[name] = Date() }
             return try await engine.run(
                 name: name, command: command, workdir: workdir, env: env, tap: false,
-                timeoutNanos: timeoutNanos)
+                timeoutNanos: timeoutNanos, longRunning: longRunning, logPath: logPath)
         }
         // Track this as headless (screen-idle) work for the monitor's background overlay: mark it busy
         // for exactly the lifetime of the CLI command. Do not retain a post-command tail here: a screen
@@ -204,7 +205,7 @@ public actor MacVMManager {
         if beginsEpisode { await engine.resetBackgroundLog(name: name) }
         return try await engine.run(
             name: name, command: command, workdir: workdir, env: env, tap: true,
-            timeoutNanos: timeoutNanos)
+            timeoutNanos: timeoutNanos, longRunning: longRunning, logPath: logPath)
     }
 
     /// Drain nash's spooled shell-event batches from a Linux guest (docs/NASH.md §6.2, §7.4; forwards to

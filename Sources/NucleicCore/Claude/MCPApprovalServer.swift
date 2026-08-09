@@ -127,15 +127,20 @@ public actor MCPApprovalServer {
         /// container). Required by the schema and enforced at the choke point; surfaced on the approval
         /// card as an *unverified claim*.
         public let reason: String
-        public init(command: String, reason: String = "") {
+        /// Start the command as a detached guest process and return immediately with its guest PID.
+        /// The caller then owns stopping that process group once it is no longer needed.
+        public let longRunning: Bool
+        public init(command: String, reason: String = "", longRunning: Bool = false) {
             self.command = command
             self.reason = reason
+            self.longRunning = longRunning
         }
     }
 
     public enum MacVMExecReply: Sendable {
         case denied(message: String)
         case ran(exitCode: Int32, stdout: String, stderr: String)
+        case started(pid: Int32, logPath: String)
 
         /// Text-block JSON the agent reads back from the tool result (same shape as `host_exec`).
         public func wireJSON() -> String {
@@ -149,6 +154,17 @@ public actor MCPApprovalServer {
                     "exit_code": .number(Double(exitCode)),
                     "stdout": .string(stdout),
                     "stderr": .string(stderr),
+                ]).canonicalString()
+            case .started(let pid, let logPath):
+                return JSONValue.object([
+                    "long_running": .bool(true),
+                    "pid": .number(Double(pid)),
+                    "log_path": .string(logPath),
+                    "cleanup_command": .string("kill -TERM -\(pid)"),
+                    "message": .string(
+                        "Long-running process started. You MUST run `kill -TERM -\(pid)` in this "
+                            + "VM as soon as the process is no longer needed (the negative PID stops "
+                            + "the entire process group). Use `tail \(logPath)` to inspect output."),
                 ]).canonicalString()
             }
         }
@@ -1958,9 +1974,13 @@ public actor MCPApprovalServer {
                                 + "path, so do NOT `cd` there yourself and do NOT look for it under "
                                 + "\"/Volumes/My Shared Files\" (a legacy automount; globbing that path "
                                 + "in zsh aborts the command). The command must be non-interactive and "
-                                + "exit on its own: a build/test that never returns (a launched server, a "
-                                + "foregrounded app, or a long build piped through `| tail`) is "
-                                + "terminated after a timeout and returns its partial output. Pass a "
+                                + "exit on its own unless `long_running` is true. Set `long_running: "
+                                + "true` for a server or other process that must stay alive while you "
+                                + "continue with later tool calls; the result returns its guest PID, log "
+                                + "path, and cleanup command. You MUST run that cleanup command as soon "
+                                + "as the process is no longer needed. An ordinary foreground command "
+                                + "that never returns is terminated after a timeout and returns its "
+                                + "partial output. Pass a "
                                 + "single shell `command` (combine build + run, e.g. \"xcodebuild "
                                 + "-scheme App test\"), plus `reason`: why this needs the macOS VM "
                                 + "specifically. Returns {exit_code, stdout, stderr}. Every call needs "
@@ -1976,6 +1996,14 @@ public actor MCPApprovalServer {
                                         "Why this command needs the macOS VM (a Mac-only toolchain: "
                                             + "Xcode, the simulators, codesign) rather than the Linux "
                                             + "container. Required; empty or vague reasons are rejected."),
+                                ]),
+                                "long_running": .object([
+                                    "type": .string("boolean"),
+                                    "description": .string(
+                                        "Set true to detach a server or other persistent command and "
+                                            + "return its guest PID immediately. You then MUST kill the "
+                                            + "returned process group when it is no longer needed. "
+                                            + "Defaults to false."),
                                 ]),
                             ]),
                             "required": .array([.string("command"), .string("reason")]),
@@ -2199,7 +2227,11 @@ public actor MCPApprovalServer {
                                 + "(it is lighter and boots faster). The command runs over the VM's vsock "
                                 + "agent; the session's repo is shared into the VM (the tool mounts it and "
                                 + "runs there by default). Pass a single shell `command`, plus `reason`: why "
-                                + "a container can't do this and it needs the Linux VM. Returns {exit_code, "
+                                + "a container can't do this and it needs the Linux VM. Set `long_running: "
+                                + "true` for a server or other process that must stay alive while you "
+                                + "continue with later tool calls; the result returns its guest PID, log "
+                                + "path, and cleanup command. You MUST run that cleanup command as soon "
+                                + "as the process is no longer needed. Otherwise returns {exit_code, "
                                 + "stdout, stderr}. Every call needs explicit user approval and is NEVER "
                                 + "auto-approved."),
                         "inputSchema": .object([
@@ -2212,6 +2244,14 @@ public actor MCPApprovalServer {
                                         "Why this needs the Linux VM (a real kernel, systemd, or a "
                                             + "desktop/GUI) rather than the container. Required; empty or "
                                             + "vague reasons are rejected."),
+                                ]),
+                                "long_running": .object([
+                                    "type": .string("boolean"),
+                                    "description": .string(
+                                        "Set true to detach a server or other persistent command and "
+                                            + "return its guest PID immediately. You then MUST kill the "
+                                            + "returned process group when it is no longer needed. "
+                                            + "Defaults to false."),
                                 ]),
                             ]),
                             "required": .array([.string("command"), .string("reason")]),
@@ -3583,7 +3623,8 @@ public actor MCPApprovalServer {
             case Self.macVMExecToolName:
                 let call = MacVMExecCall(
                     command: arguments?["command"]?.stringValue ?? "",
-                    reason: arguments?["reason"]?.stringValue ?? "")
+                    reason: arguments?["reason"]?.stringValue ?? "",
+                    longRunning: arguments?["long_running"]?.boolValue ?? false)
                 guard let macVMExecHandler = macVMExecHandlers[token] else {
                     return toolResult(
                         id: id,
@@ -3665,7 +3706,8 @@ public actor MCPApprovalServer {
             case Self.linuxVMExecToolName:
                 let call = MacVMExecCall(
                     command: arguments?["command"]?.stringValue ?? "",
-                    reason: arguments?["reason"]?.stringValue ?? "")
+                    reason: arguments?["reason"]?.stringValue ?? "",
+                    longRunning: arguments?["long_running"]?.boolValue ?? false)
                 guard let linuxVMExecHandler = linuxVMExecHandlers[token] else {
                     return toolResult(
                         id: id,

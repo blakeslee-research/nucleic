@@ -116,6 +116,21 @@ public final class ExecSession {
             return
         }
 
+        if request[AgentWire.Exec.longRunningKey] as? Bool == true {
+            guard let logPath = request[AgentWire.Exec.logPathKey] as? String,
+                logPath.hasPrefix("/"), !logPath.isEmpty
+            else {
+                sendFrame([
+                    AgentWire.Exec.tagKey: AgentWire.Exec.spawnError,
+                    AgentWire.Exec.messageKey:
+                        "long-running exec requires an absolute \"\(AgentWire.Exec.logPathKey)\" path",
+                ])
+                return
+            }
+            launchLongRunning(shell: shell, logPath: logPath)
+            return
+        }
+
         var stdinFDs: [Int32] = [-1, -1], stdoutFDs: [Int32] = [-1, -1], stderrFDs: [Int32] = [-1, -1]
         guard pipe(&stdinFDs) == 0, pipe(&stdoutFDs) == 0, pipe(&stderrFDs) == 0 else {
             [stdinFDs, stdoutFDs, stderrFDs].flatMap { $0 }.filter { $0 >= 0 }.forEach { close($0) }
@@ -275,6 +290,53 @@ public final class ExecSession {
     }
 
     // MARK: - Spawning
+
+    /// Start a detached command whose shell is a process-group leader, redirecting all output to a
+    /// guest-local log. The terminal exec frame is sent immediately; a tiny reaper thread owns the
+    /// eventual `waitpid` so the long-running child cannot become a zombie in the agent process.
+    private func launchLongRunning(
+        shell: (path: String, args: [String], environment: [String: String]), logPath: String
+    ) {
+        let input = open("/dev/null", O_RDONLY)
+        let output = open(logPath, O_WRONLY | O_CREAT | O_APPEND, S_IRUSR | S_IWUSR)
+        guard input >= 0, output >= 0 else {
+            if input >= 0 { close(input) }
+            if output >= 0 { close(output) }
+            sendFrame([
+                AgentWire.Exec.tagKey: AgentWire.Exec.spawnError,
+                AgentWire.Exec.messageKey: "could not open long-running process log at \(logPath)",
+            ])
+            return
+        }
+        defer {
+            close(input)
+            close(output)
+        }
+        guard let pid = Self.spawnGroupLeader(
+            path: shell.path, args: shell.args, environment: shell.environment,
+            stdinFD: input, stdoutFD: output, stderrFD: output)
+        else {
+            sendFrame([
+                AgentWire.Exec.tagKey: AgentWire.Exec.spawnError,
+                AgentWire.Exec.messageKey:
+                    "could not launch the long-running command (posix_spawn errno \(errno))",
+            ])
+            return
+        }
+
+        Thread.detachNewThread {
+            var status: Int32 = 0
+            while waitpid(pid, &status, 0) < 0, errno == EINTR {}
+        }
+        sendFrame([
+            AgentWire.Exec.tagKey: AgentWire.Exec.stdout,
+            AgentWire.Exec.dataKey: Data("\(pid)\n".utf8).base64EncodedString(),
+        ])
+        sendFrame([
+            AgentWire.Exec.tagKey: AgentWire.Exec.exit,
+            AgentWire.Exec.codeKey: 0,
+        ])
+    }
 
     /// `posix_spawn` the shell as its **own process-group leader** with the three pipe fds as its
     /// stdio and everything else closed (`POSIX_SPAWN_CLOEXEC_DEFAULT` — so the child can't inherit
