@@ -3238,8 +3238,8 @@ struct SessionDetailView: View {
 
     private func floatingBottomCluster(maxHeight: CGFloat) -> some View {
         VStack(spacing: 0) {
-            // This slot remains mounted while its child transitions, so the fade mask stays fixed
-            // at the composer's top edge instead of travelling with the request contents.
+            // This slot remains mounted while its child transitions, so the clipping viewport
+            // stays fixed at the composer's top edge instead of travelling with the contents.
             ZStack(alignment: .bottom) {
                 // Both cards share one reveal slot, stacked, so a lock wait that coincides with a
                 // permission request grows the same glass instead of opening a second surface.
@@ -3338,8 +3338,8 @@ struct SessionDetailView: View {
                         .transition(ComposerMotion.inputTransition(reduceMotion))
                     }
                 }
-                // The bottom inset is both breathing room and a clear reveal runway. At rest
-                // the card ends before the gradient; in motion its contents pass through it.
+                // The bottom inset is both breathing room and a clear reveal runway. In motion,
+                // the card passes through that runway before the viewport clips it.
                 // Dropped to zero when the slot is empty, so an idle composer's glass is exactly
                 // the composer — the insets belong to the cards, not to the slot.
                 .padding(.horizontal, hasComposerRevealContent ? 8 : 0)
@@ -3350,14 +3350,12 @@ struct SessionDetailView: View {
             // its height can now change, so the outer glass grows straight upward instead of the
             // request resolving from an intrinsic point into its final horizontal footprint.
             .frame(maxWidth: .infinity, alignment: .bottom)
-            .mask(alignment: .bottom) {
-                VStack(spacing: 0) {
-                    Color.black
-                    LinearGradient(
-                        colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
-                        .frame(height: 8)
-                }
-            }
+            // `BoundedComposerReveal` is a ScrollView, so it already clips cards moving through
+            // this reveal viewport. An alpha mask here used to add an 8pt dissolve, but it also
+            // forced the entire popup (including text and controls) through an offscreen texture.
+            // On Retina displays that texture was occasionally sampled between pixels, making
+            // Workers and the other composer popups visibly softer than the composer below.
+            .clipped()
             composer
                 .layoutPriority(1)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
@@ -5681,7 +5679,6 @@ private struct ApprovalDetailHeightKey: PreferenceKey {
 struct BoundedComposerReveal: ViewModifier {
     let maxHeight: CGFloat
     @State private var contentHeight: CGFloat = 0
-    @State private var topFadeDepth: CGFloat = 0
 
     func body(content: Content) -> some View {
         ScrollView(.vertical) {
@@ -5705,29 +5702,9 @@ struct BoundedComposerReveal: ViewModifier {
         .defaultScrollAnchor(.bottom)
         .scrollBounceBehavior(.basedOnSize)
         .onPreferenceChange(ComposerRevealContentHeightKey.self) { contentHeight = $0 }
-        // Only the first few points of scroll matter, so the clamp lives in the transform and the
-        // action stops firing once the fade is at depth.
-        .onScrollGeometryChange(for: CGFloat.self) { geometry in
-            ComposerRevealLayout.topFadeDepth(
-                scrollOffset: geometry.contentOffset.y + geometry.contentInsets.top)
-        } action: { _, depth in
-            topFadeDepth = depth
-        }
-        // The overflowing card scrolls up under the card's own top edge. Slicing it there cuts
-        // glyphs in half against the glass; dissolving it instead reads as content passing
-        // *beneath* the edge — the same treatment the transcript gets where it runs under the
-        // floating composer. The fade ramps in over the first few points of scroll, so a card
-        // parked at its top keeps a crisp edge and never looks gratuitously dimmed at rest.
-        .mask(alignment: .top) { revealTopFade }
-    }
-
-    private var revealTopFade: some View {
-        VStack(spacing: 0) {
-            LinearGradient(
-                colors: [.black.opacity(0), .black], startPoint: .top, endPoint: .bottom)
-                .frame(height: topFadeDepth)
-            Color.black
-        }
+        // ScrollView supplies the overflow clipping itself. Keeping the popup out of an alpha
+        // mask is important: masking rasterizes the whole subtree and softens glyphs even when
+        // the fade has zero depth and the card is sitting still.
     }
 }
 
@@ -5736,17 +5713,6 @@ struct BoundedComposerReveal: ViewModifier {
 enum ComposerRevealLayout {
     static func height(contentHeight: CGFloat, maxHeight: CGFloat) -> CGFloat {
         min(max(0, contentHeight), max(0, maxHeight))
-    }
-
-    /// How deep the top dissolve reaches for a given scroll offset. Zero while the card is parked
-    /// at its top (nothing is hidden up there, so nothing should be softened), growing to
-    /// `maxTopFadeDepth` over the first few points of scroll — the fade arrives with the first
-    /// content that goes under the edge rather than snapping on. Overscroll bounce reads negative;
-    /// it clamps to zero.
-    static let maxTopFadeDepth: CGFloat = 22
-
-    static func topFadeDepth(scrollOffset: CGFloat) -> CGFloat {
-        min(maxTopFadeDepth, max(0, scrollOffset))
     }
 }
 
