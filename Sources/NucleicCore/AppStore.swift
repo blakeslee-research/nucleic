@@ -4943,7 +4943,9 @@ public final class AppStore: ConflictArbiter {
     /// now — the same thing the real open would do a few seconds later.
     @discardableResult
     public func beginPendingNewChat(
-        in project: Project, message: String, attachmentCount: Int = 0
+        in project: Project, message: String, attachmentCount: Int = 0,
+        intelligenceLevel: IntelligenceLevel? = nil, orchestra: Bool = false,
+        model: String? = nil, effort: String? = nil, auto: Bool = false, autoShip: Bool = false
     ) -> String {
         let title = RandomName.generate()
         openSessionID = nil
@@ -4951,7 +4953,9 @@ public final class AppStore: ConflictArbiter {
         openPendingNewChat = PendingNewChat(
             projectID: project.id, title: title,
             message: message.trimmingCharacters(in: .whitespacesAndNewlines),
-            attachmentCount: attachmentCount, startedAt: now())
+            attachmentCount: attachmentCount, startedAt: now(),
+            intelligenceLevel: intelligenceLevel, orchestra: orchestra,
+            model: model, effort: effort, auto: auto, autoShip: autoShip)
         return title
     }
 
@@ -13863,7 +13867,9 @@ public final class AppStore: ConflictArbiter {
         }
 
         // 2/3. Stand-in first so the pane flips immediately, then the real chat.
-        let title = beginPendingNewChat(in: target, message: alert.carriedPrompt)
+        let title = beginPendingNewChat(
+            in: target, message: alert.carriedPrompt,
+            auto: target.isNucleicControlled || defaultAuto)
         guard let newID = await startChat(
             in: target, message: alert.carriedPrompt, title: title)
         else {

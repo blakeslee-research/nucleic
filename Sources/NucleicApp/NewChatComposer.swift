@@ -1516,8 +1516,15 @@ struct NewChatComposer: View {
         // worktree first, and the pane used to sit on the previous view for as long as that took.
         // The stand-in reserves the title the session is then created with, so when the real view
         // takes over it does so under the same header, with the same message already in place.
+        // The stand-in also carries the composer's settings, so its own composer opens showing the
+        // rail, route and toggles the user just pressed Send with rather than a set of defaults
+        // that would visibly correct themselves the moment the real view took over.
         let reservedTitle = reveal
-            ? store.beginPendingNewChat(in: project, message: trimmed, attachmentCount: staged.count)
+            ? store.beginPendingNewChat(
+                in: project, message: trimmed, attachmentCount: staged.count,
+                intelligenceLevel: intelligenceRoutingActive ? intelligenceLevel : nil,
+                orchestra: orchestraSelected,
+                model: picked?.model, effort: picked?.effort, auto: auto, autoShip: ship)
             : nil
         Task {
             // Read each attachment's bytes off the main thread — media can be large.

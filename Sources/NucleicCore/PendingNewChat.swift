@@ -1,4 +1,5 @@
 import Foundation
+import NucleicProtocol
 
 /// A local chat between the user pressing Send and its session actually existing.
 ///
@@ -30,13 +31,29 @@ public struct PendingNewChat: Identifiable, Sendable, Equatable {
     /// worktree that doesn't exist yet, so only the count is shown).
     public let attachmentCount: Int
     public let startedAt: Date
+    /// The composer's settings at the moment of send, carried purely so the stand-in's own
+    /// composer shows what the user just chose instead of a set of defaults that would visibly
+    /// correct themselves on the swap. Nothing downstream reads these — creation gets its
+    /// parameters directly from the composer.
+    public let intelligenceLevel: IntelligenceLevel?
+    /// Whether the rail was parked on Orchestra (drawn beyond `.max` rather than at a level).
+    public let orchestra: Bool
+    /// The route the composer had resolved, or `nil` if the classifier was still running — in
+    /// which case the stand-in shows the same skeleton the real composer would.
+    public let model: String?
+    public let effort: String?
+    public let auto: Bool
+    public let autoShip: Bool
     /// A failure that killed the creation (worktree/transcript). Held so the pane can say what went
     /// wrong in place, rather than snapping back to the dashboard with only a transient toast.
     public var failure: String?
 
     public init(
         id: UUID = UUID(), projectID: ProjectID, title: String, message: String,
-        attachmentCount: Int = 0, startedAt: Date = Date(), failure: String? = nil
+        attachmentCount: Int = 0, startedAt: Date = Date(),
+        intelligenceLevel: IntelligenceLevel? = nil, orchestra: Bool = false,
+        model: String? = nil, effort: String? = nil, auto: Bool = false, autoShip: Bool = false,
+        failure: String? = nil
     ) {
         self.id = id
         self.projectID = projectID
@@ -44,6 +61,12 @@ public struct PendingNewChat: Identifiable, Sendable, Equatable {
         self.message = message
         self.attachmentCount = attachmentCount
         self.startedAt = startedAt
+        self.intelligenceLevel = intelligenceLevel
+        self.orchestra = orchestra
+        self.model = model
+        self.effort = effort
+        self.auto = auto
+        self.autoShip = autoShip
         self.failure = failure
     }
 }
