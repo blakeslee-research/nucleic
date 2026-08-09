@@ -161,6 +161,30 @@ import Testing
         #expect(Date().timeIntervalSince(started) < 10)  // grace (1s) + slack, nowhere near 30s
     }
 
+    @Test func longRunningCommandReturnsPIDAndSurvivesExecSession() throws {
+        let logPath = "/tmp/nucleic-vm-exec-test-\(UUID().uuidString).log"
+        defer { try? FileManager.default.removeItem(atPath: logPath) }
+        var request = execRequest("echo detached-marker; while :; do sleep 1; done")
+        request[AgentWire.Exec.longRunningKey] = true
+        request[AgentWire.Exec.logPathKey] = logPath
+
+        let outcome = try drive(request: request, deadline: 5)
+        #expect(outcome.sawTerminal)
+        #expect(outcome.exitCode == 0)
+        let pid = try #require(Int32(outcome.output(AgentWire.Exec.stdout)
+            .trimmingCharacters(in: .whitespacesAndNewlines)))
+        defer { ExecSession.signalGroup(pid: pid, signal: SIGKILL) }
+        #expect(kill(pid, 0) == 0)
+
+        let end = Date().addingTimeInterval(3)
+        var log = ""
+        while Date() < end, !log.contains("detached-marker") {
+            usleep(50_000)
+            log = (try? String(contentsOfFile: logPath, encoding: .utf8)) ?? ""
+        }
+        #expect(log.contains("detached-marker"))
+    }
+
     /// A `signal` frame must kill the whole process group — including pipeline children the shell
     /// forked — and produce a prompt exit frame, not an orphan holding the pipes for 30s.
     @Test func signalFrameKillsTheWholeProcessGroup() throws {

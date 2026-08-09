@@ -103,7 +103,8 @@ extension MacVMEngine {
     //      LicenseInfo.plist ID/type against the matching system-wide IDELast<Type>LicenseAgreedTo
     //      value. Force any v15 base through the exact license gate (failed bases retry regardless,
     //      while this also corrects any base that happened to get stamped around the bad heuristic).
-    public static let macOSProvisioningRecipe = 16
+    // v17: the v3 guest agent supports detached long-running exec with PID and log handoff.
+    public static let macOSProvisioningRecipe = 17
 
     /// The current Linux base **provisioning-recipe version**. Bump when the bundled Linux provisioning
     /// assets change in a way that must re-provision an already-built base — a new step in
@@ -111,7 +112,8 @@ extension MacVMEngine {
     /// a11y agent / desktop helper, etc.
     // v2: default rootfs flipped from Ubuntu to narOS and then to the narOS desktop flavor
     //     (naros-vm-desktop, N5) — force a rebuild so existing Ubuntu/headless bases pick up narOS.
-    public static let linuxProvisioningRecipe = 2
+    // v3: the Linux agent gains the same detached long-running exec with PID and log handoff.
+    public static let linuxProvisioningRecipe = 3
 
     /// The current recipe version for `os`.
     public static func provisioningRecipe(for os: GuestOS) -> Int {

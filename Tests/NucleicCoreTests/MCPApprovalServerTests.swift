@@ -1261,6 +1261,45 @@ import Testing
         #expect(text == #"{"exit_code":0,"stderr":"","stdout":"built\n"}"#)
     }
 
+    @Test func vmExecAdvertisesAndRoutesLongRunningLaunches() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        await server.registerMacVMExec(token: "vm") { call in
+            #expect(call.command == "npm run dev")
+            #expect(call.reason == "browser testing needs the macOS GUI")
+            #expect(call.longRunning)
+            return .started(pid: 4321, logPath: "/tmp/nucleic-vm-exec-test.log")
+        }
+
+        let listed = try await post(
+            ["jsonrpc": "2.0", "id": 1, "method": "tools/list"], port: port, token: "vm")
+        let tool = try #require((listed.body?["result"]?["tools"]?.arrayValue ?? []).first {
+            $0["name"]?.stringValue == "mac_vm_exec"
+        })
+        #expect(tool["inputSchema"]?["properties"]?["long_running"]?["type"]?.stringValue
+            == "boolean")
+        #expect(tool["description"]?.stringValue?.contains("MUST run that cleanup command") == true)
+
+        let response = try await post(
+            [
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": [
+                    "name": "mac_vm_exec",
+                    "arguments": [
+                        "command": "npm run dev",
+                        "reason": "browser testing needs the macOS GUI",
+                        "long_running": true,
+                    ],
+                ],
+            ], port: port, token: "vm")
+        let text = response.body?["result"]?["content"]?[0]?["text"]?.stringValue
+        #expect(text?.contains(#""long_running":true"#) == true)
+        #expect(text?.contains(#""pid":4321"#) == true)
+        #expect(text?.contains(#""cleanup_command":"kill -TERM -4321""#) == true)
+    }
+
     @Test func advertisesAndServesMonitorOnlyWhenRegistered() async throws {
         let server = MCPApprovalServer()
         let port = try await server.start()

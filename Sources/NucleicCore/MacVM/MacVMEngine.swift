@@ -685,7 +685,7 @@ public actor MacVMEngine {
     /// setup) leave it `false` so the console stays a faithful mirror of `mac_vm_exec` — not a dumping
     /// ground for the polling probes that would otherwise drown out the user's own output.
     ///
-    /// `timeoutNanos` bounds the wait so a guest command that never exits — a foregrounded server, a
+    /// `timeoutNanos` bounds the wait so an ordinary guest command that never exits — a foregrounded server, a
     /// process blocked on stdin, or the agent's own `… | tail` (which buffers until an EOF that never
     /// comes) — can't wedge the tool call forever the way it used to (there is no timeout on the exec
     /// vsock channel itself). `nil` (the default, used by internal housekeeping) waits unbounded; the
@@ -694,7 +694,8 @@ public actor MacVMEngine {
     /// plus a note, and a nonzero (`-1`) exit code — never an infinite hang.
     public func run(
         name: String, command: String, workdir: String?, env: [String: String] = [:],
-        tap: Bool = false, timeoutNanos: UInt64? = nil
+        tap: Bool = false, timeoutNanos: UInt64? = nil, longRunning: Bool = false,
+        logPath: String? = nil
     ) async throws -> (exitCode: Int32, stdout: String, stderr: String) {
         // Managed Git for the user-facing tool path only. `tap` is exactly the "this is a real
         // `mac_vm_exec`/`linux_vm_exec`" discriminator (internal housekeeping leaves it false), so a VM
@@ -702,7 +703,9 @@ public actor MacVMEngine {
         // wins. See ``gitCredentialEnv(name:)``.
         var env = env
         if tap { env.merge(await gitCredentialEnv(name: name)) { existing, _ in existing } }
-        let handle = try await execHandle(name: name, workdir: workdir, env: env, remoteBody: command)
+        let handle = try await execHandle(
+            name: name, workdir: workdir, env: env, remoteBody: command,
+            longRunning: longRunning, logPath: logPath)
         guard tap else {
             // Untapped (internal) run: just drain both streams concurrently, no background-log echo.
             async let out = Self.collect(handle.stdoutLines)
@@ -774,7 +777,8 @@ public actor MacVMEngine {
         let minutes = nanos / 1_000_000_000 / 60
         return "… mac_vm_exec command exceeded \(minutes)m with no exit and was terminated (its guest "
             + "process was signalled). A headless command must run non-interactively and exit on its own: "
-            + "don't launch a server or foreground a .app that never returns (use mac_vm_computer to drive "
+            + "use `long_running: true` for a server you need to keep while continuing, and don't foreground "
+            + "a .app that never returns (use mac_vm_computer to drive "
             + "a GUI), and don't wrap a long, quiet build in `| tail` — that withholds all output until the "
             + "command finishes. Re-run with a narrower scope if it legitimately needs longer."
     }
@@ -1273,10 +1277,13 @@ public actor MacVMEngine {
     /// `internal` rather than `private` so ``MacVMEngine/installGuestSecrets(name:from:)`` can dispatch
     /// the Managed Git install without going through `run`, which would recurse back into it.
     func execHandle(
-        name: String, workdir: String?, env: [String: String], remoteBody: String
+        name: String, workdir: String?, env: [String: String], remoteBody: String,
+        longRunning: Bool = false, logPath: String? = nil
     ) async throws -> any ProcessHandle {
         #if arch(arm64)
-        return try await openExecChannel(name: name, workdir: workdir, env: env, remoteBody: remoteBody)
+        return try await openExecChannel(
+            name: name, workdir: workdir, env: env, remoteBody: remoteBody,
+            longRunning: longRunning, logPath: logPath)
         #else
         throw MacVMError.unavailable(Self.unsupportedReason ?? "requires Apple silicon")
         #endif
@@ -1288,11 +1295,13 @@ public actor MacVMEngine {
     /// stream binary stdin (``MacVMExecChannel/writeStdinRaw(_:deadline:)``); ``execHandle`` erases it
     /// to `any ProcessHandle` for the ordinary exec path.
     func openExecChannel(
-        name: String, workdir: String?, env: [String: String], remoteBody: String
+        name: String, workdir: String?, env: [String: String], remoteBody: String,
+        longRunning: Bool = false, logPath: String? = nil
     ) async throws -> MacVMExecChannel {
         guard let entry = live[name] else { throw MacVMError.notRunning(name) }
         return try await openExecChannel(
-            instance: entry.instance, label: name, workdir: workdir, env: env, remoteBody: remoteBody)
+            instance: entry.instance, label: name, workdir: workdir, env: env,
+            remoteBody: remoteBody, longRunning: longRunning, logPath: logPath)
     }
 
     /// Open an exec channel directly on a ``MacVMInstance`` — for VMs the engine boots OUTSIDE the
@@ -1300,7 +1309,7 @@ public actor MacVMEngine {
     /// only in the error message.
     func openExecChannel(
         instance: MacVMInstance, label: String, workdir: String?, env: [String: String],
-        remoteBody: String
+        remoteBody: String, longRunning: Bool = false, logPath: String? = nil
     ) async throws -> MacVMExecChannel {
         let script = Self.remoteScript(workdir: workdir, env: env, body: remoteBody)
         let box: UncheckedSendableBox<VZVirtioSocketConnection>
@@ -1312,7 +1321,8 @@ public actor MacVMEngine {
             throw MacVMError.agentUnavailable(
                 "could not open an exec channel to \"\(label)\": \(error)")
         }
-        return MacVMExecChannel(connection: box, command: script)
+        return MacVMExecChannel(
+            connection: box, command: script, longRunning: longRunning, logPath: logPath)
     }
     #endif
 

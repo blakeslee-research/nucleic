@@ -57,7 +57,7 @@ int main(void) {
     write(fd, ping, strlen(ping));
     char *reply = read_line(fd);
     CHECK(reply && strstr(reply, "\"ok\":true"), "ping ok:true");
-    CHECK(reply && strstr(reply, "\"version\":2"), "ping version 2");
+    CHECK(reply && strstr(reply, "\"version\":3"), "ping version 3");
     CHECK(reply && strstr(reply, "\"os\":\"linux\""), "ping os linux");
     close(fd);
 
