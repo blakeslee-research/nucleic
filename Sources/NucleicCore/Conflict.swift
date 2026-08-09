@@ -222,6 +222,9 @@ public protocol ConflictArbiter: AnyObject, Sendable {
     /// nagging. A non-nil result means the gate must refuse the call; raising the card and halting
     /// the run is the arbiter's own doing.
     @MainActor func projectMisrouteTarget(sessionID: SessionID, paths: [String]) async -> ProjectMisrouteMatch?
+    /// Prompt-side companion to `projectMisrouteTarget`: checks file-looking references in the
+    /// user's messages against knowledge-graph anchors before the current tool is allowed.
+    @MainActor func projectMisroutePromptTarget(sessionID: SessionID) async -> ProjectMisrouteMatch?
     /// A ground-truth git op the in-container interceptor shim observed for `sessionID` (the
     /// tokens after `git`, plus its exit code). The arbiter uses it to release file locks the
     /// moment work lands — the certain `git merge` signal the content poll only approximated —
@@ -285,6 +288,11 @@ extension ConflictArbiter {
     /// guard is a safety net, so a conformer that hasn't opted in must never block a tool call.
     @MainActor public func projectMisrouteTarget(
         sessionID _: SessionID, paths _: [String]
+    ) async -> ProjectMisrouteMatch? { nil }
+
+    /// Fail-open for arbiters that do not expose project knowledge.
+    @MainActor public func projectMisroutePromptTarget(
+        sessionID _: SessionID
     ) async -> ProjectMisrouteMatch? { nil }
 }
 
