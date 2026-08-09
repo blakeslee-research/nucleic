@@ -39,23 +39,6 @@ struct ComposerRevealLayoutTests {
         #expect(ComposerRevealLayout.height(contentHeight: 900, maxHeight: 592) == 592)
     }
 
-    @Test func cardParkedAtItsTopKeepsACrispEdge() {
-        #expect(ComposerRevealLayout.topFadeDepth(scrollOffset: 0) == 0)
-        #expect(ComposerRevealLayout.topFadeDepth(scrollOffset: -40) == 0)
-    }
-
-    @Test func topFadeRampsInWithTheFirstPointsOfScroll() {
-        let partial = ComposerRevealLayout.topFadeDepth(scrollOffset: 8)
-        #expect(partial == 8)
-        #expect(partial < ComposerRevealLayout.maxTopFadeDepth)
-    }
-
-    @Test func topFadeStopsAtItsFullDepth() {
-        #expect(
-            ComposerRevealLayout.topFadeDepth(scrollOffset: 900)
-                == ComposerRevealLayout.maxTopFadeDepth)
-    }
-
     /// The viewport starts at zero, so the popup must still be measured from inside that collapsed
     /// scroll view and expand on the following SwiftUI layout pass.
     @Test func collapsedViewportStillMeasuresNewPopup() async throws {

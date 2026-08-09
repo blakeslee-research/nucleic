@@ -17,7 +17,9 @@ mirrors `VMAgentCore.AgentWire` / `MacVMAgentWire` (host side) byte-for-byte; se
 lockstep with those.
 
 `exec` takes over its connection for the life of the command (bidirectional base64 frames: `o`/`e`/`x`
-guest→host, `i`/`eof`/`sig` host→guest). The host opens a dedicated connection per exec.
+guest→host, `i`/`eof`/`sig` host→guest). The host opens a dedicated connection per exec. Protocol v3
+also accepts `longRunning:true` plus an absolute `logPath`; it detaches that command as a process-group
+leader and returns the guest PID immediately so the caller can continue and later kill the group.
 
 ## Build
 
@@ -36,6 +38,7 @@ cc -O2 -pthread -o build/loopback_test test/loopback_test.c && ./build/loopback_
 ```
 
 `loopback_test.c` drives the connection handler over a socketpair (transport-independent), covering
-ping, exec stdout/stderr/exit, the stdin round-trip, and JSON-escaped commands. `wire_test.c` is the
+ping, exec stdout/stderr/exit, detached PID/log handoff, the stdin round-trip, and JSON-escaped
+commands. `wire_test.c` is the
 same round-trip over real `AF_VSOCK` loopback (`VMADDR_CID_LOCAL`) — run it *inside a guest* (or a host
 with the `vsock_loopback` module) since many container kernels don't enable vsock loopback.

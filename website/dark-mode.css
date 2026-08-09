@@ -1,0 +1,103 @@
+/* Footer Blakeslee wordmark: dark-green lockup on light, light-green on dark. */
+.foot-logo {
+  display: block;
+  height: 45px;
+  width: auto;
+}
+.foot-logo-dark { display: none; }
+.brand-foot {
+  gap: 0;
+  text-decoration: none;
+  color: inherit;
+}
+a.brand-foot:hover { opacity: .88; }
+
+/* System dark mode. The light palette remains the default in each page. */
+@media (prefers-color-scheme: dark) {
+  .foot-logo-light { display: none; }
+  .foot-logo-dark { display: block; }
+
+  :root {
+    color-scheme: dark;
+    --ink: #f2edf7;
+    --ink-soft: #b9b1c1;
+    --ink-faint: #91899a;
+    --paper: #141118;
+    --panel: #1b1720;
+    --panel-2: #24202a;
+    --line: #3d3545;
+    --line-2: #2c2632;
+  }
+
+  /* Buttons and numbered steps intentionally invert the page palette.
+     Primary buttons keep background:var(--ink) (light in dark mode), so
+     label + SVG icons must switch to dark — including the download split's
+     chevron half, which is a .dl-toggle rather than a .btn. */
+  .btn,
+  .btn:link,
+  .btn:visited,
+  .btn:hover,
+  .btn:focus,
+  .btn:active,
+  .btn svg,
+  .dl-toggle,
+  .steps > li::before {
+    color: var(--paper);
+  }
+  .dl-toggle {
+    border-left-color: color-mix(in srgb, var(--paper) 22%, var(--ink));
+  }
+
+  /* App mockups use scoped tokens so they can mirror their native dark modes. */
+  .nuc-cockpit {
+    --bg: #19191f;
+    --sidebar: #202127;
+    --surface: #292a31;
+    --tile: #292a31;
+    --field: #32333b;
+    --hair: rgba(255, 255, 255, .13);
+    --hair-2: rgba(255, 255, 255, .08);
+    --sel: #3b3c46;
+    --tx: #ededf1;
+    --tx2: #aaaab4;
+    --tx3: #777781;
+    --lav: #a88df2;
+    --teal: #43c7c0;
+    --usagebar: #83b9c2;
+    --c-l0: #34353d;
+    box-shadow: 0 1px 0 rgba(255, 255, 255, .08) inset,
+                0 30px 70px -40px rgba(0, 0, 0, .75);
+  }
+  .nuc-cockpit .nuc-titlebar { background: #22232a; }
+  .nuc-cockpit .nuc-tbtn { color: var(--tx2); }
+  .nuc-cockpit .nuc-seg.on { background: rgba(255, 255, 255, .1); }
+  .nuc-cockpit .nuc-tg-head .cnt { background: rgba(255, 255, 255, .08); }
+
+  .nuc-ios {
+    --bg: #000;
+    --card: #1c1c1e;
+    --field: #2c2c2e;
+    --hair: rgba(255, 255, 255, .12);
+    --field-hair: rgba(255, 255, 255, .2);
+    --tabbar: rgba(28, 28, 30, .94);
+    --label: #fff;
+    --label2: rgba(235, 235, 245, .6);
+    --label3: rgba(235, 235, 245, .3);
+    --tab-off: #8e8e93;
+    --accent: #43c7c0;
+    --a0: #2c2c2e;
+    box-shadow: 0 1px 0 rgba(255, 255, 255, .08) inset,
+                0 28px 62px -35px rgba(0, 0, 0, .8);
+  }
+  .nuc-ios .ios-chip { background: rgba(44, 44, 46, .86); }
+
+  /* The two standalone mockup pages use inline presentation styles. */
+  body[style*="background:#faf7f3"] {
+    background-color: var(--paper, #141118) !important;
+    background-image: radial-gradient(var(--line, #3d3545) 1px, transparent 1px) !important;
+    color: var(--ink, #f2edf7);
+  }
+  body[style*="background:#faf7f3"] > p:last-child {
+    color: var(--ink-faint, #91899a) !important;
+  }
+}

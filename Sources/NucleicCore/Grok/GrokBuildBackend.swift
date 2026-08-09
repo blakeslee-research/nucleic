@@ -41,12 +41,17 @@ public actor GrokBuildBackend: AgentBackend {
     private let conflictCoordinator: ConflictCoordinator?
     private let containerManager: ContainerManager?
     private let approvalServerRegistry: ApprovalServerRegistry?
+    /// Provider-neutral Nucleic MCP handlers, shared with every other backend. Grok's own approval
+    /// hook covers only *its* built-in tools; this is what puts `nucleic_*` — the knowledge graph,
+    /// ask-user, plan review, mesh, monitor, host/VM/container execution — on the table at all.
+    private let nucleicToolRuntime: ClaudeCodeBackend
 
     private var handle: (any ProcessHandle)?
     private var continuation: AsyncThrowingStream<AgentEvent, Error>.Continuation?
     private var sessionID: SessionID?
     private var agentWorkdir: String?
     private var hookConfig: GrokHookConfig?
+    private var mcpConfig: GrokMCPConfig?
     private var activeServer: MCPApprovalServer?
     private var serverToken: String?
     private var activeContainerName: String?
@@ -70,6 +75,7 @@ public actor GrokBuildBackend: AgentBackend {
         approvals: ApprovalCoordinator = ApprovalCoordinator(),
         conflictCoordinator: ConflictCoordinator? = nil,
         containerManager: ContainerManager? = nil,
+        macVMManager: MacVMManager? = nil,
         approvalServerRegistry: ApprovalServerRegistry? = nil
     ) {
         self.configuration = configuration
@@ -79,6 +85,11 @@ public actor GrokBuildBackend: AgentBackend {
         self.conflictCoordinator = conflictCoordinator
         self.containerManager = containerManager
         self.approvalServerRegistry = approvalServerRegistry
+        self.nucleicToolRuntime = ClaudeCodeBackend(
+            processHost: processHost, approvals: approvals,
+            containerManager: containerManager, macVMManager: macVMManager,
+            conflictCoordinator: conflictCoordinator,
+            approvalServerRegistry: approvalServerRegistry)
     }
 
     public nonisolated func start(_ run: RunSpec) -> AsyncThrowingStream<AgentEvent, Error> {
@@ -130,7 +141,16 @@ public actor GrokBuildBackend: AgentBackend {
 
     public func interrupt() async {
         interruptRequested = true
+        // Host commands the run started through `nucleic_*` tools outlive the `grok` process,
+        // so reap them here just as Claude and the ACP backends do.
+        await nucleicToolRuntime.interruptPlatformToolProcesses()
         handle?.interruptThenKill()
+    }
+
+    /// Host commands run through the nested Nucleic tool runtime, so a hang alert (and its Kill)
+    /// is resolved there.
+    public func resolveProcessStall(stallID: String, kill: Bool) async {
+        await nucleicToolRuntime.resolveProcessStall(stallID: stallID, kill: kill)
     }
 
     public func shutdown() async {
@@ -181,6 +201,7 @@ public actor GrokBuildBackend: AgentBackend {
                 && run.container?.controlSocketHostPath != nil
             let server: MCPApprovalServer
             let hookURL: String
+            let mcpURL: String
             var launchEnvironment = run.extraEnv
 
             if isContainerized, let containerManager, let container = run.container {
@@ -208,6 +229,9 @@ public actor GrokBuildBackend: AgentBackend {
                 #endif
                 hookURL = "http://127.0.0.1:\(ContainerSpec.controlBridgePort)"
                     + MCPApprovalServer.preToolUsePath
+                // In-guest the endpoint is the control bridge, which relays over the session's
+                // vsock control plane to the same server the hook posts to.
+                mcpURL = "http://127.0.0.1:\(ContainerSpec.controlBridgePort)/mcp"
                 launchEnvironment = container.env.merging(run.extraEnv) { _, new in new }
                 launchEnvironment.merge(CommandInterceptor.hookEnv(
                     host: "127.0.0.1", port: ContainerSpec.controlBridgePort, token: token,
@@ -218,17 +242,30 @@ public actor GrokBuildBackend: AgentBackend {
                 server = approvalServer
                 let port = try await server.start(host: "127.0.0.1")
                 hookURL = "http://127.0.0.1:\(port)" + MCPApprovalServer.preToolUsePath
+                mcpURL = "http://127.0.0.1:\(port)/mcp"
             }
             activeServer = server
             await server.registerPreToolUse(token: token) { [weak self] call in
                 guard let self else { return .deny(reason: "Session ended") }
                 return await self.handlePreToolUse(call)
             }
+            // The provider-neutral tool surface, on both the container and host paths. Without
+            // this a Grok turn is *told* about the knowledge graph by the environment briefing
+            // while having no tool to write it back with.
+            await nucleicToolRuntime.configurePlatformToolRuntime(for: run) {
+                [weak self] kind, nativeType in
+                Task { await self?.emit(kind, nativeType: nativeType) }
+            }
+            await nucleicToolRuntime.registerNucleicTools(on: server, token: token, run: run)
 
             let hook = try GrokHookConfig.generate(
                 inWorktree: run.worktree, serverURL: hookURL, token: token)
             hookConfig = hook
             launchEnvironment.merge(hook.environment) { _, new in new }
+            // `grok` has no MCP command-line flag, so the server is advertised through the
+            // project config file it reads at startup (see `GrokMCPConfig`).
+            mcpConfig = try GrokMCPConfig.generate(
+                inWorktree: run.worktree, serverURL: mcpURL, token: token)
 
             let args = Self.commandArguments(
                 prompt: prompt, model: run.model, effort: run.effort,
@@ -356,6 +393,10 @@ public actor GrokBuildBackend: AgentBackend {
         #if os(macOS)
         containerTurnActivityPublisher?.publish(.pendingControl, expectsActivity: false)
         #endif
+        // Nucleic's own MCP tools gate themselves inside their handlers (a `host_exec` prompt, an
+        // approval card, a one-off file consent). Grok's hook fires for them too, so without this
+        // the same action would be prompted twice.
+        if Self.concernsNucleicMCP(call.toolName) { return .allow }
         let normalized = Self.normalizedTool(call.toolName, input: call.input)
         let toolName = normalized.name
         let input = normalized.input
@@ -471,6 +512,8 @@ public actor GrokBuildBackend: AgentBackend {
         activeServer = nil
         hookConfig?.cleanup()
         hookConfig = nil
+        mcpConfig?.cleanup()
+        mcpConfig = nil
         if let handle { await handle.terminate() }
         self.handle = nil
         if let name = activeContainerName {
@@ -575,19 +618,9 @@ public actor GrokBuildBackend: AgentBackend {
     }
 
     static func normalizedTool(_ rawName: String, input: JSONValue) -> (name: String, input: JSONValue) {
-        let name: String
-        switch rawName {
-        case "run_terminal_command", "run_terminal_cmd", "Bash": name = "Bash"
-        case "read_file", "Read": name = "Read"
-        case "search_replace", "edit_file", "Edit", "MultiEdit": name = "Edit"
-        case "write_file", "Write": name = "Write"
-        case "grep", "Grep": name = "Grep"
-        case "list_dir", "Glob", "LS": name = "LS"
-        case "web_fetch", "WebFetch": name = "WebFetch"
-        case "web_search", "WebSearch": name = "WebSearch"
-        case "spawn_subagent", "Agent", "Task": name = "Agent"
-        default: name = rawName
-        }
+        // An unrecognized tool keeps its raw name — it then classifies as `.unknown` and surfaces
+        // for approval, which is the safe default for a tool we can't reason about.
+        let name = GrokToolNames.canonical(rawName) ?? rawName
         var fields = input.objectValue ?? [:]
         if ["Edit", "Write", "Read"].contains(name), fields["file_path"] == nil,
             let path = fields["path"]?.stringValue
@@ -595,6 +628,16 @@ public actor GrokBuildBackend: AgentBackend {
             fields["file_path"] = .string(path)
         }
         return (name, .object(fields))
+    }
+
+    /// Whether a hook event names a tool from Nucleic's own MCP server. Grok reports an MCP call
+    /// under its qualified `server__tool` name and carries no `mcp__` prefix, so Nucleic's tools
+    /// arrive as `nucleic__nucleic_knowledge_add` and friends; the prefixed spelling is accepted
+    /// too in case a future build normalizes toward Claude's. Deliberately narrow — an unknown
+    /// shape returns false and takes the ordinary approval path.
+    static func concernsNucleicMCP(_ rawName: String) -> Bool {
+        rawName.hasPrefix("\(GrokMCPConfig.serverName)__")
+            || rawName.hasPrefix("mcp__\(GrokMCPConfig.serverName)__")
     }
 
     static func hookDecision(_ decision: Decision) -> MCPApprovalServer.PreToolUseDecision {

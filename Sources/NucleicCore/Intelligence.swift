@@ -562,6 +562,8 @@ public enum HeuristicSummary {
         case "Glob": return path("pattern").map { "listed \(naturalizeGlobPattern($0))" }
         case "WebFetch": return path("url").map { "fetched \($0)" }
         case "WebSearch": return path("query").map { "web-searched “\($0)”" }
+        case ToolSearchOutput.toolName:
+            return path("query").map { "looked for tools matching “\($0)”" }
         case "Task": return "ran a subagent"
         case MCPApprovalServer.qualifiedHostExecToolName:
             return path("command").map { "ran `\($0.prefix(80))` on the host" }
@@ -653,6 +655,8 @@ public enum HeuristicSummary {
         case "Glob":              ("glob", "Listed")
         case "WebFetch":          ("webfetch", "Fetched")
         case "WebSearch":         ("websearch", "Searched the web for")
+        case ToolSearchOutput.toolName:
+                                  ("toolsearch", "Looked for tools matching")
         case "Task", "Agent":     ("task", subagentVerb)
         case MCPApprovalServer.qualifiedHostExecToolName: ("hostexec", "Ran on host")
         // The VM/container tools read as where the work ran ("Ran on a macOS VM") rather than
@@ -689,7 +693,7 @@ public enum HeuristicSummary {
         case "Grep":                               return arg("pattern").map { naturalizeSearchPattern(relativizePaths($0, relativeTo: root), limit: 40) }
         case "Glob":                               return arg("pattern").map { naturalizeGlobPattern(relativizePaths($0, relativeTo: root), limit: 40) }
         case "WebFetch":                           return arg("url").map(clip)
-        case "WebSearch":                          return arg("query").map(clip)
+        case "WebSearch", ToolSearchOutput.toolName: return arg("query").map(clip)
         case MCPApprovalServer.qualifiedHostExecToolName: return arg("command").map(clip)
         // The parsed one-liner — a command, a computer-use step, a container op — following the
         // family's verb, which already says where it ran ("Ran on a macOS VM `swift build`").

@@ -131,6 +131,41 @@ struct ClaudeTokenProxyTransportTests {
         }
         #expect(received == chunk.count * chunkCount)
     }
+
+    /// Regression: the upload bridge used to close its bound-pair `InputStream` when a task
+    /// completed, while CFNetwork also closes that stream from `RequestBodyStream::cleanup()`.
+    /// Concurrent streamed POST completions made the two closes race and crashed canary in
+    /// `_CFStreamClose` (2026-08-08). Exercise enough simultaneous uploads to keep cleanup overlap
+    /// high; completing every request demonstrates that only the pump's write end is torn down by
+    /// the app while CFNetwork retains sole ownership of its read end.
+    @Test func liveUpstreamLetsCFNetworkOwnUploadStreamCleanup() async throws {
+        let requestCount = 16
+        let body = Data(repeating: 0x5a, count: 1024 * 1024)
+        let server = try LoopbackEarlyResponseServer(
+            requestCount: requestCount, expectedBodyBytes: body.count)
+        defer { server.shutdown() }
+
+        let proxy = ClaudeTokenProxy(
+            tokenProvider: { "fresh" },
+            upstream: ClaudeTokenProxy.makeLiveUpstream(
+                base: "http://127.0.0.1:\(server.port)"))
+        let port = try await proxy.start()
+        defer { Task { await proxy.stop() } }
+
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for _ in 0..<requestCount {
+                group.addTask {
+                    var request = URLRequest(
+                        url: URL(string: "http://127.0.0.1:\(port)/v1/messages")!)
+                    request.httpMethod = "POST"
+                    request.httpBody = body
+                    let (_, response) = try await URLSession.shared.data(for: request)
+                    #expect((response as? HTTPURLResponse)?.statusCode == 200)
+                }
+            }
+            try await group.waitForAll()
+        }
+    }
     #endif
 }
 
@@ -198,6 +233,103 @@ private final class LoopbackBurstServer: @unchecked Sendable {
 
     func shutdown() {
         close(listenFD)
+    }
+
+    private static func writeAll(_ fd: Int32, _ data: Data) -> Bool {
+        data.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            var offset = 0
+            while offset < raw.count {
+                let written = write(fd, base + offset, raw.count - offset)
+                if written > 0 {
+                    offset += written
+                } else if written < 0 && errno == EINTR {
+                    continue
+                } else {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+}
+
+/// Concurrent loopback server that sends each response as soon as the request head arrives, then
+/// drains the known-size upload before closing. This overlaps URLSession response handling with
+/// request-body production and makes all of the tasks enter streamed-body cleanup together.
+private final class LoopbackEarlyResponseServer: @unchecked Sendable {
+    let port: UInt16
+    private let listenFD: Int32
+
+    init(requestCount: Int, expectedBodyBytes: Int) throws {
+        let listenFD = socket(AF_INET, SOCK_STREAM, 0)
+        guard listenFD >= 0 else { throw TestFailure("socket() failed: \(errno)") }
+        var yes: Int32 = 1
+        setsockopt(listenFD, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = 0
+        address.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let bound = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(listenFD, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0, listen(listenFD, Int32(requestCount)) == 0 else {
+            close(listenFD)
+            throw TestFailure("bind/listen failed: \(errno)")
+        }
+        var assigned = sockaddr_in()
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &assigned) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(listenFD, $0, &length)
+            }
+        }
+        self.listenFD = listenFD
+        self.port = UInt16(bigEndian: assigned.sin_port)
+
+        Thread.detachNewThread {
+            for _ in 0..<requestCount {
+                let client = accept(listenFD, nil, nil)
+                guard client >= 0 else { return }
+                Thread.detachNewThread {
+                    Self.handle(client, expectedBodyBytes: expectedBodyBytes)
+                }
+            }
+        }
+    }
+
+    func shutdown() {
+        close(listenFD)
+    }
+
+    private static func handle(_ client: Int32, expectedBodyBytes: Int) {
+        defer { close(client) }
+        var noSigpipe: Int32 = 1
+        setsockopt(
+            client, SOL_SOCKET, SO_NOSIGPIPE, &noSigpipe, socklen_t(MemoryLayout<Int32>.size))
+
+        let terminator = Data("\r\n\r\n".utf8)
+        var received = Data()
+        var buffer = [UInt8](repeating: 0, count: 16 * 1024)
+        while received.range(of: terminator) == nil {
+            let count = read(client, &buffer, buffer.count)
+            guard count > 0 else { return }
+            received.append(contentsOf: buffer[0..<count])
+        }
+        guard let headEnd = received.range(of: terminator)?.upperBound else { return }
+
+        let response = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        guard writeAll(client, Data(response.utf8)) else { return }
+
+        var bodyBytes = received.distance(from: headEnd, to: received.endIndex)
+        while bodyBytes < expectedBodyBytes {
+            let count = read(client, &buffer, min(buffer.count, expectedBodyBytes - bodyBytes))
+            guard count > 0 else { return }
+            bodyBytes += count
+        }
     }
 
     private static func writeAll(_ fd: Int32, _ data: Data) -> Bool {

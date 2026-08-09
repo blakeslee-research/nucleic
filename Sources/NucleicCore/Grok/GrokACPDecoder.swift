@@ -37,6 +37,16 @@ public final class GrokACPDecoder {
         public let kind: String
         public let rawInput: JSONValue
         public let locations: [String]
+        /// Grok's native tool name (`toolName`, an xAI addition to the ACP shape) when the stream
+        /// carried one — strictly more specific than `kind`, which can only say "search".
+        public let rawName: String?
+
+        public init(kind: String, rawInput: JSONValue, locations: [String], rawName: String? = nil) {
+            self.kind = kind
+            self.rawInput = rawInput
+            self.locations = locations
+            self.rawName = rawName
+        }
     }
 
     /// Tool-call ids already announced via `toolCallStarted` (dedup across start/update).
@@ -100,12 +110,14 @@ public final class GrokACPDecoder {
     private func decodeToolCall(_ update: JSONValue) -> [Decoded] {
         let id = update["toolCallId"]?.stringValue ?? "call-unknown"
         let kindStr = update["kind"]?.stringValue ?? "other"
+        let rawName = update["toolName"]?.stringValue
         let rawInput = update["rawInput"] ?? .object([:])
         let locations = Self.locationPaths(update["locations"])
-        announced[id] = AnnouncedToolCall(kind: kindStr, rawInput: rawInput, locations: locations)
+        announced[id] = AnnouncedToolCall(
+            kind: kindStr, rawInput: rawInput, locations: locations, rawName: rawName)
         let call = ToolCall(
             toolCallID: id,
-            name: Self.toolName(forKind: kindStr),
+            name: Self.toolName(forKind: kindStr, rawName: rawName),
             input: Self.normalizedInput(forKind: kindStr, rawInput: rawInput, locations: locations))
         toolCalls[id] = call
 
@@ -141,13 +153,15 @@ public final class GrokACPDecoder {
     private func mergeUpdate(_ update: JSONValue, into id: String) {
         guard let prior = announced[id] else { return }
         let kind = update["kind"]?.stringValue ?? prior.kind
+        let rawName = update["toolName"]?.stringValue ?? prior.rawName
         let rawInput = Self.mergedObject(prior.rawInput, update["rawInput"])
         let newLocations = Self.locationPaths(update["locations"])
         let locations = newLocations.isEmpty ? prior.locations : newLocations
-        announced[id] = AnnouncedToolCall(kind: kind, rawInput: rawInput, locations: locations)
+        announced[id] = AnnouncedToolCall(
+            kind: kind, rawInput: rawInput, locations: locations, rawName: rawName)
         toolCalls[id] = ToolCall(
             toolCallID: id,
-            name: Self.toolName(forKind: kind),
+            name: Self.toolName(forKind: kind, rawName: rawName),
             input: Self.normalizedInput(forKind: kind, rawInput: rawInput, locations: locations))
         if let changes = Self.fileChanges(forKind: kind, id: id, rawInput: rawInput, locations: locations) {
             pendingFileChanges[id] = changes
@@ -169,7 +183,8 @@ public final class GrokACPDecoder {
                 kind: .toolResult(
                     ToolResult(
                         toolCallID: id,
-                        content: Self.toolOutput(update["content"]),
+                        content: Self.toolOutput(
+                            update["content"], rawOutput: update["rawOutput"]),
                         isError: isError))))
         if !isError, let changes = pendingFileChanges.removeValue(forKey: id) {
             for change in changes {
@@ -185,6 +200,16 @@ public final class GrokACPDecoder {
 
     /// Map an ACP tool `kind` onto Nucleic's tool vocabulary so the shared `RiskClassifier`,
     /// command summaries, and approval UI work for Grok exactly as for Claude/Codex.
+    /// The Nucleic tool name for an announced call, preferring grok's own `toolName` over the ACP
+    /// `kind` when we recognize it. `kind` is a category, not an identity — MCP tool *discovery*
+    /// and a code search are both `search`, and only the name tells them apart, which is what
+    /// decides whether the transcript labels it `Grep` or `ToolSearch`. An unrecognized name
+    /// falls back to the kind mapping, so a tool we've never seen behaves exactly as before.
+    public static func toolName(forKind kind: String, rawName: String?) -> String {
+        if let rawName, let canonical = GrokToolNames.canonical(rawName) { return canonical }
+        return toolName(forKind: kind)
+    }
+
     public static func toolName(forKind kind: String) -> String {
         switch kind {
         case "execute": return "Bash"
@@ -306,15 +331,26 @@ public final class GrokACPDecoder {
         return content["text"]?.stringValue ?? content.stringValue ?? ""
     }
 
-    /// Best-effort textual output from a tool call's `content` (array of `ToolCallContent`,
-    /// each `{type:"content", content:{type:"text",text}}`). Falls back to the raw value.
-    private static func toolOutput(_ content: JSONValue?) -> JSONValue {
-        guard let content else { return .null }
-        if let arr = content.arrayValue {
-            let text = arr.compactMap { $0["content"]?["text"]?.stringValue ?? $0["text"]?.stringValue }
-                .joined(separator: "\n")
-            return text.isEmpty ? content : .string(text)
+    /// Best-effort output for a completed tool call. `content` (an array of `ToolCallContent`,
+    /// each `{type:"content", content:{type:"text",text}}`) is the display channel and wins when
+    /// it carries text; `rawOutput` — an xAI addition alongside ACP's leaf fields — is the
+    /// structured result, and is used when `content` is absent or empty. Several grok tools
+    /// (`search_tool` among them) report *only* through `rawOutput`, and taking `content` on
+    /// faith rendered those as a bare `[]`.
+    private static func toolOutput(_ content: JSONValue?, rawOutput: JSONValue? = nil) -> JSONValue {
+        if let content {
+            if let arr = content.arrayValue {
+                let text = arr.compactMap {
+                    $0["content"]?["text"]?.stringValue ?? $0["text"]?.stringValue
+                }.joined(separator: "\n")
+                if !text.isEmpty { return .string(text) }
+            } else if let text = content.stringValue, !text.isEmpty {
+                return .string(text)
+            } else if !content.isNull {
+                return content
+            }
         }
-        return content
+        if let rawOutput, !rawOutput.isNull { return rawOutput }
+        return content ?? .null
     }
 }

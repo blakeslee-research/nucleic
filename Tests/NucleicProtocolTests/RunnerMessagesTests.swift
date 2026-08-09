@@ -219,9 +219,24 @@ import Crypto
         }
     }
 
+    /// The wire tags are the mesh's contract — a member that renamed one would silently stop
+    /// landing that credential — and `grok-auth` is deliberately distinct from `grok-config`
+    /// (model prefs, no secret, so it can't credential anything on its own).
+    @Test func credentialKindTagsAreStable() {
+        #expect(CredentialKind.claudeOAuth.rawValue == "claude-oauth")
+        #expect(CredentialKind.codexAuth.rawValue == "codex-auth")
+        #expect(CredentialKind.grokAuth.rawValue == "grok-auth")
+        #expect(CredentialKind.grokConfig.rawValue == "grok-config")
+        #expect(CredentialKind.grokAuth != .grokConfig)
+        #expect(CredentialKind.xaiAPIKey.rawValue == "xai-api-key")
+        // Raw-string-backed: a kind a newer peer invents rides through untouched.
+        #expect(CredentialKind(rawValue: "grok-auth") == .grokAuth)
+    }
+
     @Test func credentialVerbsRoundTripThroughEnvelope() throws {
         let need = WireCredentialNeed(
-            kinds: [.claudeOAuth, .githubToken], sealingPublicKey: Data(repeating: 7, count: 32))
+            kinds: [.claudeOAuth, .grokAuth, .githubToken],
+            sealingPublicKey: Data(repeating: 7, count: 32))
         #expect(try roundTrip(HostMsg.credentialNeeded(need)) == .credentialNeeded(need))
 
         let manifest = CredentialManifest(

@@ -73,11 +73,13 @@ public enum GrokUsageFetcher {
     }
 
     /// Reads the subscription bearer out of grok's `auth.json`, whose top level is keyed by
-    /// issuer URL (`{"https://accounts.x.ai/sign-in": {"key": "…"}}`) — the shape grok's own
-    /// docs tell you to read with `jq -r '."https://accounts.x.ai/sign-in".key'`. Prefers the
-    /// x.ai sign-in issuer, then any entry that carries a key, so a renamed or additional
-    /// issuer still resolves. Returns nil (rather than throwing) whenever the file is absent
-    /// or unreadable: an API-key user simply has no credit allowance to report.
+    /// *scope id* — `"{issuer}::{client_id}"` for the current OAuth login, or the bare
+    /// `https://accounts.x.ai/sign-in` of the legacy web session grok's older docs read with
+    /// `jq -r '."https://accounts.x.ai/sign-in".key'` (the CLI now strips that one on load).
+    /// Prefers the scope Nucleic and the CLI both write today, then the legacy key, then any
+    /// entry carrying a key, so an additional or renamed scope still resolves. Returns nil
+    /// (rather than throwing) whenever the file is absent or unreadable: an API-key user simply
+    /// has no credit allowance to report.
     static func bearerToken() -> String? {
         let path = grokHome.appendingPathComponent("auth.json")
         guard let data = try? Data(contentsOf: path),
@@ -91,7 +93,9 @@ public enum GrokUsageFetcher {
             else { return nil }
             return value
         }
-        if let preferred = key(of: entries["https://accounts.x.ai/sign-in"]) { return preferred }
+        for scope in [GrokOAuth.scopeID, "https://accounts.x.ai/sign-in"] {
+            if let preferred = key(of: entries[scope]) { return preferred }
+        }
         // Deterministic across launches: the dictionary's own order is not stable.
         for issuer in entries.keys.sorted() {
             if let value = key(of: entries[issuer]) { return value }

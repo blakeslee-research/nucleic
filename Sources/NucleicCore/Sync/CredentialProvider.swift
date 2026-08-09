@@ -115,6 +115,16 @@ public struct CredentialProvider: Sendable {
                         landed.append(.codexAuth)
                     }
                 }
+            case .grokAuth:
+                // Grok rotates its access token in place and pushes `expires_at` forward, so it
+                // mirrors back like the other two. `GrokAuthFile.write` merges rather than
+                // replaces (a user's separate enterprise-OIDC scope survives) and takes the
+                // CLI's own `auth.json.lock` — a runner's refresh must not clobber a `grok`
+                // process refreshing here at the same moment.
+                if let json = String(data: plaintext, encoding: .utf8),
+                   GrokAuthFile.write(json, to: GrokAuthFile.hostAuthFileURL) {
+                    landed.append(.grokAuth)
+                }
             case .anthropicAPIKey:
                 // An API key sealed to this device (REMOTE_AGENT_LOGIN §8 — a phone setting the
                 // Console-key fallback on a Mac). Static keys have no lineage, so an explicit
@@ -126,10 +136,14 @@ public struct CredentialProvider: Sendable {
                 if let key = nonBlankString(plaintext), CodexControlAPIKeyStore.save(key) {
                     landed.append(.openAIAPIKey)
                 }
+            case .xaiAPIKey:
+                if let key = nonBlankString(plaintext), XAIControlAPIKeyStore.save(key) {
+                    landed.append(.xaiAPIKey)
+                }
             default:
-                // Everything else (github-token, xai key — env-only on a Mac, grok config)
-                // doesn't land here: rotating runner credentials mirror back through the two
-                // OAuth cases above, and the device is the source of truth for the rest.
+                // Everything else (github-token, grok config) doesn't land here: rotating
+                // runner credentials mirror back through the OAuth cases above, and the device
+                // is the source of truth for the rest.
                 break
             }
         }
@@ -168,7 +182,9 @@ public struct CredentialProvider: Sendable {
     }
 
     /// Clear this device's own copy of a deleted kind. Only the kinds with a deletable local
-    /// hub; env-only kinds (xAI on a Mac) and the store-owned Git identity have no hub here.
+    /// hub; the store-owned Git identity has no hub here. A key held only in the process
+    /// environment can't be deleted either — the tombstone still records the deletion, so the
+    /// kind stops being offered to the mesh.
     private func clearLocalStore(for kind: CredentialKind) {
         switch kind {
         case .claudeOAuth:
@@ -177,18 +193,22 @@ public struct CredentialProvider: Sendable {
             try? FileManager.default.removeItem(
                 at: FileManager.default.homeDirectoryForCurrentUser
                     .appendingPathComponent(".codex/auth.json"))
+        case .grokAuth:
+            GrokAuthFile.clear()
         case .anthropicAPIKey:
             _ = ControlAPIKeyStore.clear()
         case .openAIAPIKey:
             _ = CodexControlAPIKeyStore.clear()
+        case .xaiAPIKey:
+            _ = XAIControlAPIKeyStore.clear()
         default:
             break
         }
     }
 
-    /// The credential's own freshness stamp parsed from `plaintext`, for the two kinds that
-    /// carry one (Claude `expiresAt` ms, Codex `last_refresh` s) — the clock tombstones and
-    /// descriptor merges run on. Nil for stampless kinds (API keys) and unparseable payloads.
+    /// The credential's own freshness stamp parsed from `plaintext`, for the kinds that carry one
+    /// (Claude `expiresAt` ms, Codex `last_refresh` s, Grok `expires_at` s) — the clock tombstones
+    /// and descriptor merges run on. Nil for stampless kinds (API keys) and unparseable payloads.
     static func intrinsicStamp(of kind: CredentialKind, _ plaintext: Data) -> Date? {
         guard let json = String(data: plaintext, encoding: .utf8) else { return nil }
         switch kind {
@@ -197,6 +217,9 @@ public struct CredentialProvider: Sendable {
                 .map { Date(timeIntervalSince1970: $0 / 1000) }
         case .codexAuth:
             return CodexCredentialFormat.lastRefresh(json)
+                .map(Date.init(timeIntervalSince1970:))
+        case .grokAuth:
+            return GrokCredentialFormat.expiresAt(json)
                 .map(Date.init(timeIntervalSince1970:))
         default:
             return nil
@@ -236,7 +259,7 @@ public struct CredentialProvider: Sendable {
     /// Every kind this provider knows how to read — the full set the runner can land
     /// (`RunnerCredentialVault.landings`); kept in lockstep with that table.
     public static let allKinds: [CredentialKind] = [
-        .claudeOAuth, .codexAuth, .grokConfig,
+        .claudeOAuth, .codexAuth, .grokAuth, .grokConfig,
         .githubToken, .anthropicAPIKey, .openAIAPIKey, .xaiAPIKey,
         .gitCredentialBundle,
     ]
@@ -252,6 +275,13 @@ public struct CredentialProvider: Sendable {
         case .codexAuth:
             // The Codex ChatGPT login is a plain file the host shares with its containers.
             return fileBytes(atHomePath: ".codex/auth.json")
+        case .grokAuth:
+            // The x.ai subscription login. Read through `GrokAuthFile` rather than the raw path
+            // so `GROK_HOME` is honored and a file holding only the legacy web-login scope —
+            // which the CLI ignores, so provisioning it would sign the mesh *out* — reads as
+            // "not held" instead of as a credential.
+            guard let json = GrokAuthFile.hostLoginJSON() else { return nil }
+            return Data(json.utf8)
         case .grokConfig:
             return fileBytes(atHomePath: ".grok/config.toml")
         case .githubToken:
@@ -262,8 +292,7 @@ public struct CredentialProvider: Sendable {
         case .openAIAPIKey:
             return nonBlank(CodexControlAPIKeyStore.load()) ?? envBytes("OPENAI_API_KEY")
         case .xaiAPIKey:
-            // No dedicated store — xAI is env-only on the Mac today.
-            return envBytes("XAI_API_KEY")
+            return nonBlank(XAIControlAPIKeyStore.load()) ?? envBytes("XAI_API_KEY")
         case .gitCredentialBundle:
             // The whole Managed Git identity (mode + secret + flags), JSON-encoded. Nil when the
             // device has no usable git credential to forward (mode `.none` / empty slot).
@@ -306,8 +335,8 @@ public struct CredentialProvider: Sendable {
     }
 
     /// Best-effort freshness for a kind: the rotating logins' own timestamps (Claude `expiresAt`
-    /// ms, Codex `last_refresh` s) when readable, so cross-device merge picks the newest; else
-    /// now (a static key has no lineage — the newest capture wins trivially).
+    /// ms, Codex `last_refresh` s, Grok `expires_at` s) when readable, so cross-device merge picks
+    /// the newest; else now (a static key has no lineage — the newest capture wins trivially).
     private func freshness(of kind: CredentialKind) -> Date {
         switch kind {
         case .claudeOAuth:
@@ -318,6 +347,10 @@ public struct CredentialProvider: Sendable {
             if let bytes = plaintext(for: .codexAuth), let json = String(data: bytes, encoding: .utf8),
                let last = CodexAuthFile.lastRefresh(json) {
                 return Date(timeIntervalSince1970: last)
+            }
+        case .grokAuth:
+            if let json = GrokAuthFile.hostLoginJSON(), let expires = GrokAuthFile.expiresAt(json) {
+                return Date(timeIntervalSince1970: expires)
             }
         default:
             break

@@ -1257,7 +1257,7 @@ extension TranscriptRenderIndex.Record {
       case "NotebookEdit": ["notebook_path"]
       case "Grep", "Glob": ["pattern"]
       case "WebFetch": ["url"]
-      case "WebSearch": ["query"]
+      case "WebSearch", ToolSearchOutput.toolName: ["query"]
       case "Task", "Agent": ["description", "prompt"]
       case MCPApprovalServer.qualifiedHostExecToolName: ["command"]
       case MCPApprovalServer.qualifiedOrchestraWorkerToolName,
@@ -1299,7 +1299,7 @@ extension TranscriptRenderIndex.Record {
       case "NotebookEdit": "notebook_path"
       case "Grep", "Glob": "pattern"
       case "WebFetch": "url"
-      case "WebSearch": "query"
+      case "WebSearch", ToolSearchOutput.toolName: "query"
       case "Task", "Agent": "description"
       case MCPApprovalServer.qualifiedHostExecToolName: "command"
       case MCPApprovalServer.qualifiedOrchestraWorkerToolName,

@@ -14,6 +14,21 @@ import Testing
 struct SidebarSwipeActionPolicyTests {
     private typealias Policy = SidebarSwipeActionPolicy
 
+    @Test func macOS27DisablesTheCrashingAppKitSwipeSurface() {
+        let version = OperatingSystemVersion(majorVersion: 27, minorVersion: 0, patchVersion: 0)
+        #expect(!Policy.actionsEnabled(on: version))
+    }
+
+    @Test func olderAppKitKeepsSidebarSwipeActions() {
+        let version = OperatingSystemVersion(majorVersion: 26, minorVersion: 6, patchVersion: 0)
+        #expect(Policy.actionsEnabled(on: version))
+    }
+
+    @Test func futureAppKitRequiresExplicitRequalification() {
+        let version = OperatingSystemVersion(majorVersion: 28, minorVersion: 0, patchVersion: 0)
+        #expect(!Policy.actionsEnabled(on: version))
+    }
+
     @Test func wideColumnOffersDelete() {
         #expect(Policy.showsDelete(atSidebarWidth: 500, current: false))
     }

@@ -39,7 +39,7 @@
 // ---- Wire constants (mirror of AgentWire) ----------------------------------------------------------
 
 #define AGENT_PORT 2035u
-#define AGENT_VERSION 2
+#define AGENT_VERSION 3
 
 // ---- small utilities -------------------------------------------------------------------------------
 
@@ -301,6 +301,34 @@ static int json_get_number(const char *obj, const char *key, long *out) {
     }
 }
 
+// Find a top-level boolean member `key`; returns 0 and sets *out on success.
+static int json_get_bool(const char *obj, const char *key, int *out) {
+    const char *s = skip_ws(obj);
+    if (*s != '{') return -1;
+    s++;
+    while (1) {
+        s = skip_ws(s);
+        if (*s == '}' || *s == '\0' || *s != '"') return -1;
+        char *k = NULL;
+        if (json_decode_string(&s, &k, NULL) != 0) return -1;
+        s = skip_ws(s);
+        if (*s != ':') { free(k); return -1; }
+        s++;
+        s = skip_ws(s);
+        int match = (strcmp(k, key) == 0);
+        free(k);
+        if (match) {
+            if (strncmp(s, "true", 4) == 0) { *out = 1; return 0; }
+            if (strncmp(s, "false", 5) == 0) { *out = 0; return 0; }
+            return -1;
+        }
+        s = json_skip_value(s);
+        s = skip_ws(s);
+        if (*s == ',') { s++; continue; }
+        return -1;
+    }
+}
+
 // Append a JSON-escaped copy of src to a malloc'd/grown buffer (*buf, *cap, *len).
 static void json_append_escaped(char **buf, size_t *cap, size_t *len, const char *src) {
     for (const char *p = src; *p; p++) {
@@ -327,7 +355,7 @@ static void json_append_escaped(char **buf, size_t *cap, size_t *len, const char
 // this is informational) + all-true readiness (Linux computer-use needs no in-guest permission).
 static int send_ping_reply(int fd) {
     static const char reply[] =
-        "{\"ok\":true,\"version\":2,\"os\":\"linux\","
+        "{\"ok\":true,\"version\":3,\"os\":\"linux\","
         "\"displays\":[{\"id\":0,\"width\":1920,\"height\":1200,\"main\":true}],"
         "\"readiness\":{\"accessibility\":true,\"screenRecording\":true,\"postEvent\":true}}\n";
     return write_all(fd, reply, sizeof(reply) - 1);
@@ -566,10 +594,70 @@ static char *lb_next_line(struct linebuf *lb) {
     return out;
 }
 
+static void *reap_long_running(void *arg) {
+    pid_t pid = *(pid_t *)arg;
+    free(arg);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    return NULL;
+}
+
+// Start a detached command as its own process group, append stdout/stderr to `log_path`, and return
+// its guest PID immediately over the ordinary stdout + exit frames.
+static void run_long_running_exec(int fd, const char *command, const char *log_path) {
+    if (!log_path || log_path[0] != '/') {
+        send_spawn_error(fd, "long-running exec requires an absolute logPath");
+        return;
+    }
+    int input = open("/dev/null", O_RDONLY);
+    int output = open(log_path, O_WRONLY | O_CREAT | O_APPEND, 0600);
+    if (input < 0 || output < 0) {
+        if (input >= 0) close(input);
+        if (output >= 0) close(output);
+        send_spawn_error(fd, "could not open the long-running process log");
+        return;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        setsid();
+        dup2(input, 0); dup2(output, 1); dup2(output, 2);
+        close(input); close(output); close(fd);
+        execl("/bin/sh", "sh", "-c", command, (char *)NULL);
+        _exit(127);
+    }
+    close(input); close(output);
+    if (pid < 0) {
+        send_spawn_error(fd, "fork failed for the long-running command");
+        return;
+    }
+
+    pid_t *reap_pid = (pid_t *)malloc(sizeof(pid_t));
+    if (reap_pid) {
+        *reap_pid = pid;
+        pthread_t thread;
+        if (pthread_create(&thread, NULL, reap_long_running, reap_pid) == 0) {
+            pthread_detach(thread);
+        } else {
+            free(reap_pid);
+        }
+    }
+    char pid_text[32];
+    int n = snprintf(pid_text, sizeof pid_text, "%d\n", (int)pid);
+    send_data_frame(fd, "o", (const unsigned char *)pid_text, (size_t)n);
+    send_exit_frame(fd, 0);
+}
+
 // Run the streaming exec op: spawn `/bin/sh -c command`, pump child stdio ⇄ vsock as base64 frames
 // until the child exits and both pipes drain. `leftover`/`leftover_len` are any host frames already
 // buffered after the request line. This owns the connection for the command's lifetime.
-static void run_exec(int fd, const char *command, const char *leftover, size_t leftover_len) {
+static void run_exec(
+    int fd, const char *command, int long_running, const char *log_path,
+    const char *leftover, size_t leftover_len
+) {
+    if (long_running) {
+        run_long_running_exec(fd, command, log_path);
+        return;
+    }
     int in_pipe[2], out_pipe[2], err_pipe[2];
     if (pipe(in_pipe) || pipe(out_pipe) || pipe(err_pipe)) {
         send_spawn_error(fd, "could not create pipes for the command");
@@ -694,8 +782,13 @@ static void handle_connection(int fd) {
                 if (json_get_string(line, "command", &command) != 0) {
                     send_spawn_error(fd, "exec requires a \"command\" string");
                 } else {
+                    int long_running = 0;
+                    char *log_path = NULL;
+                    (void)json_get_bool(line, "longRunning", &long_running);
+                    (void)json_get_string(line, "logPath", &log_path);
                     // Any host frames pipelined right after the request line are already in lb.
-                    run_exec(fd, command, lb.data, lb.len);
+                    run_exec(fd, command, long_running, log_path, lb.data, lb.len);
+                    free(log_path);
                     free(command);
                 }
                 free(op);

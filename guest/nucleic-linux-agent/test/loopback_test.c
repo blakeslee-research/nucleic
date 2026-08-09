@@ -49,7 +49,7 @@ int main(void) {
         write(c, ping, strlen(ping));
         char *reply = read_line_fd(c);
         CHECK(reply && strstr(reply, "\"ok\":true"), "ping ok:true");
-        CHECK(reply && strstr(reply, "\"version\":2"), "ping version 2");
+        CHECK(reply && strstr(reply, "\"version\":3"), "ping version 3");
         CHECK(reply && strstr(reply, "\"os\":\"linux\""), "ping os:linux");
         close(c);
         pthread_join(t, NULL);
@@ -103,6 +103,55 @@ int main(void) {
         close(c);
         pthread_join(t, NULL);
         CHECK(strcmp(cout, "ping\n") == 0, "exec stdin->stdout round-trip");
+    }
+
+    // ---- exec: detached long-running process returns a PID and logs after the call returns ----
+    {
+        const char *log_path = "/tmp/nucleic-linux-agent-long-running-test.log";
+        unlink(log_path);
+        pthread_t t;
+        int c = open_conn(&t);
+        char request[1024];
+        snprintf(request, sizeof request,
+            "{\"op\":\"exec\",\"command\":\"echo detached-marker; while :; do sleep 1; done\","
+            "\"longRunning\":true,\"logPath\":\"%s\"}\n", log_path);
+        write(c, request, strlen(request));
+        char pid_text[64] = "";
+        int code = -999;
+        for (;;) {
+            char *l = read_line_fd(c);
+            if (!l) break;
+            char *tag = NULL, *d = NULL;
+            if (json_get_string(l, "t", &tag) != 0) continue;
+            if (strcmp(tag, "o") == 0 && json_get_string(l, "d", &d) == 0) {
+                size_t n;
+                unsigned char *b = base64_decode(d, strlen(d), &n);
+                memcpy(pid_text, b, n);
+                free(b);
+            } else if (strcmp(tag, "x") == 0) {
+                long v;
+                json_get_number(l, "code", &v);
+                code = (int)v;
+                free(tag); free(d);
+                break;
+            }
+            free(tag); free(d);
+        }
+        close(c);
+        pthread_join(t, NULL);
+        pid_t pid = (pid_t)atoi(pid_text);
+        CHECK(code == 0, "long-running exec returns immediately");
+        CHECK(pid > 1 && kill(pid, 0) == 0, "long-running exec returns a live guest PID");
+
+        char log[256] = "";
+        for (int i = 0; i < 60 && !strstr(log, "detached-marker"); i++) {
+            usleep(50000);
+            FILE *f = fopen(log_path, "r");
+            if (f) { fread(log, 1, sizeof log - 1, f); fclose(f); }
+        }
+        CHECK(strstr(log, "detached-marker") != NULL, "long-running exec redirects output to its log");
+        if (pid > 1) kill(-pid, SIGKILL);
+        unlink(log_path);
     }
 
     // ---- exec: command with quotes/escapes in the JSON string ----

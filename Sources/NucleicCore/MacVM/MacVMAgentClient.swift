@@ -19,8 +19,9 @@ enum MacVMAgentWire {
     static let a11yPort: UInt32 = 2036
     /// Protocol version this client speaks; the agent reports its own in the `ping` reply.
     /// v2 adds the streaming ``Exec`` op — the vsock replacement for the retired SSH exec path.
+    /// v3 adds detached long-running exec launches with guest PID handoff and log redirection.
     /// Mirror of `VMAgentCore.AgentWire.version`; keep the two in lockstep.
-    static let version = 2
+    static let version = 3
 
     /// The streaming **`exec`** sub-protocol (docs/MACOS_VM_NATIVE_AGENT.md §4.4), mirror of
     /// `VMAgentCore.AgentWire.Exec`. After the single `{"op":"exec","command":…}` request line, the
@@ -29,6 +30,8 @@ enum MacVMAgentWire {
     enum Exec {
         static let op = "exec"
         static let commandKey = "command"
+        static let longRunningKey = "longRunning"
+        static let logPathKey = "logPath"
         static let tagKey = "t"
         // guest → host
         static let stdout = "o"

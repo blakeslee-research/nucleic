@@ -6,8 +6,9 @@ import Testing
 
 /// Pins the opt-in cloud lane's two halves: which SKU a Settings choice resolves to against a
 /// given set of connected providers, and how the layered classifier reorders itself once that
-/// lane exists — the bundled model still leads, but only at HIGH, and the cloud model takes over
-/// the keyword heuristic's, AFM's, and the escalation's share of the decisions.
+/// lane exists — a HIGH keyword verdict still ends it without a round trip, the bundled model
+/// still leads but only at HIGH, and the cloud model takes over what's left of the heuristic's,
+/// AFM's, and the escalation's share of the decisions.
 @Suite struct CloudPurposeClassifierTests {
 
     // MARK: Stubs
@@ -76,18 +77,18 @@ import Testing
 
     // MARK: Layering
 
-    /// The decision this feature turns on: with the lane enabled, an unambiguous *keyword* match
-    /// no longer ends the classification. Locally this exact prompt is a HIGH heuristic verdict
-    /// that skips every model (`highHeuristicSkipsEveryModelLayer`).
-    @Test func cloudLaneReplacesTheHighConfidenceHeuristic() async {
+    /// The lane's latency floor: an unambiguous *keyword* match still ends the classification
+    /// without spawning a CLI, exactly as it does locally (`highHeuristicSkipsEveryModelLayer`).
+    /// A cloud round trip on a prompt this definite is pure wait for the same answer.
+    @Test func highConfidenceHeuristicStillSkipsTheCloudLane() async {
         let text = "Fix the typo and update the version in the README"
-        #expect(HeuristicPurposeClassifier.classify(text).confidence == .high)
+        let heuristic = HeuristicPurposeClassifier.classify(text)
+        #expect(heuristic.confidence == .high)
         let cloud = CloudSpy(verdict: cloudVerdict(.writing))
         let result = await LayeredPurposeClassifier.classify(
             text, modelClassifier: nil, cloud: cloud, intelligence: nil, escalation: nil)
-        #expect(result.source == .cloud)
-        #expect(result.purpose == .writing)
-        #expect(cloud.calls == 1)
+        #expect(result == heuristic)
+        #expect(cloud.calls == 0)
     }
 
     @Test func bundledClassifierStillLeadsAtHighConfidence() async {
@@ -123,12 +124,29 @@ import Testing
     /// The lane is best-effort: signed out, offline, or past its deadline, routing carries on
     /// through the layers it displaced rather than failing the send.
     @Test func anUnservedCloudCallFallsBackToTheLocalLayers() async {
-        let text = "Fix the typo and update the version in the README"
+        // Deliberately a prompt the heuristic is *not* sure of — a HIGH one would never have
+        // reached the lane to be unserved by it.
+        let text = "Please consider the requested behavior across the application"
+        #expect(HeuristicPurposeClassifier.classify(text).confidence != .high)
         let cloud = CloudSpy(verdict: nil)
         let result = await LayeredPurposeClassifier.classify(
             text, modelClassifier: nil, cloud: cloud, intelligence: nil, escalation: nil)
         #expect(cloud.calls == 1)
         #expect(result == HeuristicPurposeClassifier.classify(text))
+    }
+
+    /// The heuristic verdict that most needs the HIGH short-circuit above: no model below can
+    /// answer with `adversarialReview` (it's outside `classifiable`), so asking one here wouldn't
+    /// be a second opinion — it would quietly demote a stated adversarial pass to an ordinary
+    /// review. Pinned separately so re-demoting the heuristic can't take this with it silently.
+    @Test func adversarialFramingSurvivesTheCloudLane() async {
+        let text = "Red team this session-resume design and tell me where it falls over"
+        let cloud = CloudSpy(verdict: cloudVerdict(.review))
+        let result = await LayeredPurposeClassifier.classify(
+            text, modelClassifier: nil, cloud: cloud, intelligence: nil, escalation: nil)
+        #expect(result.purpose == .adversarialReview)
+        #expect(result.source == .heuristic)
+        #expect(cloud.calls == 0)
     }
 
     /// A three-word draft carries no signal worth a network round trip — the length gate holds

@@ -93,6 +93,20 @@ struct ProjectView: View {
                 }
                 Spacer()
                 BuildRunControls(project: project)
+                // The project's knowledge graph (docs/KNOWLEDGE_GRAPH.md) — what agents have
+                // recorded about this codebase, and the only place a person can correct it.
+                if store.hasKnowledgeGraph(project.id) {
+                    Button {
+                        KnowledgeGraphViewerWindowController.shared.open(
+                            store: store, project: project)
+                    } label: {
+                        Label(
+                            "Knowledge",
+                            systemImage: "point.3.connected.trianglepath.dotted")
+                    }
+                    .buttonStyle(.bordered)
+                    .help("Browse and edit what agents have recorded about this project")
+                }
                 Button {
                     showingSettings = true
                 } label: {

@@ -3,9 +3,10 @@ import NucleicCore
 
 /// "Open Pull Request…" sheet, reachable from a chat's Git menu — the sheet form behind the
 /// UX_MACOS Integration-flow wireframe's "Open Pull Request ▸" alternative to a direct merge.
-/// Title/Base are prefilled from the session and its resolved ship destination
-/// (`Session.shipDestination(in:)`, the same precedence `AppStore.openPullRequest` itself
-/// falls back to); Body is left to the intent's own default unless the user types one, so a
+/// Title/Base are prefilled from the session and its resolved ship base branch
+/// (`Session.shipBaseBranch(in:)`, the same precedence `AppStore.openPullRequest` itself
+/// falls back to — a PR needs a real branch, so a "Push" ship destination is skipped in favor of
+/// the next branch in that precedence); Body is left to the intent's own default unless the user types one, so a
 /// blank field here doesn't clobber that default with an empty PR body.
 ///
 /// Under nvrsion (shared trunk), a session has no redirectable merge destination — the same
@@ -34,7 +35,7 @@ struct OpenPullRequestSheet: View {
         self.session = session
         self.project = project
         _title = State(initialValue: session.title)
-        _base = State(initialValue: session.shipDestination(in: project).value)
+        _base = State(initialValue: session.shipBaseBranch(in: project).value)
     }
 
     var body: some View {

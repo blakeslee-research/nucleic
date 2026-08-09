@@ -85,8 +85,10 @@ struct CredentialMeshTests {
         let vaultKinds = Set(RunnerCredentialVault.supportedKinds)
         let providerKinds = Set(CredentialProvider.allKinds)
         #expect(vaultKinds == providerKinds)
-        // The rotating logins mirror back; static keys / the git bundle don't.
-        #expect(Set(RunnerCredentialVault.mirrorableKinds) == [.claudeOAuth, .codexAuth])
+        // The rotating logins mirror back; static keys / the git bundle don't. (`grokConfig` is
+        // Grok's non-secret model config — it rides along but never rotates.)
+        #expect(Set(RunnerCredentialVault.mirrorableKinds)
+            == [.claudeOAuth, .codexAuth, .grokAuth])
         // The git bundle is store-backed, so it has no file `Landing` row.
         #expect(!RunnerCredentialVault.landings.map(\.kind).contains(.gitCredentialBundle))
     }
@@ -183,6 +185,62 @@ struct CredentialMeshTests {
         let env = vault.mirrorBackEnvelope(for: [.codexAuth], toSealingKey: deviceKey.publicKey.rawRepresentation)
         let record = try #require(env?.records.first)
         #expect(try record.box.open(with: deviceKey, additionalData: record.additionalData) == auth)
+    }
+
+    /// The Grok subscription login lands at the path the CLI reads and mirrors back like the other
+    /// two rotating logins — a containerized `grok` refreshes its access token in place, so without
+    /// the mirror-back the fresher token would stay trapped on the runner.
+    @Test func grokAuthLandsAndMirrors() throws {
+        let home = tempHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let runnerKey = Curve25519.KeyAgreement.PrivateKey()
+        let vault = RunnerCredentialVault(home: home, sealingKeyBytes: runnerKey.rawRepresentation)
+
+        let auth = Data(Self.grokLogin(expiresAt: "2026-08-09T12:00:00Z").utf8)
+        let stub = SealedCredentialRecord(
+            kind: .grokAuth, updatedAt: Date(),
+            box: SealedCredentialBox(ephemeralPublicKey: Data(), ciphertext: Data()))
+        let box = try SealedCredentialBox.seal(
+            auth, to: runnerKey.publicKey.rawRepresentation, additionalData: stub.additionalData)
+        let path = try vault.land(
+            SealedCredentialRecord(kind: .grokAuth, updatedAt: Date(), box: box))
+        #expect(path.hasSuffix(".grok/auth.json"))
+        #expect(try Data(contentsOf: URL(fileURLWithPath: path)) == auth)
+        #expect(!vault.missingKinds().contains(.grokAuth))
+
+        let deviceKey = Curve25519.KeyAgreement.PrivateKey()
+        let env = vault.mirrorBackEnvelope(
+            for: [.grokAuth], toSealingKey: deviceKey.publicKey.rawRepresentation)
+        let record = try #require(env?.records.first)
+        #expect(try record.box.open(with: deviceKey, additionalData: record.additionalData) == auth)
+
+        // "Sign out on all devices": the landed file goes, and the runner re-asks for the kind.
+        #expect(vault.remove(.grokAuth))
+        #expect(!FileManager.default.fileExists(atPath: path))
+        #expect(vault.missingKinds().contains(.grokAuth))
+    }
+
+    /// The suppression clock for a Grok record is the credential's own `expires_at` — the CLI
+    /// rotates in place and pushes it forward, so it's what distinguishes a genuine post-deletion
+    /// re-login from a stale holder replaying a revoked one.
+    @Test func grokIntrinsicStampIsExpiresAt() {
+        let json = Data(Self.grokLogin(expiresAt: "2026-08-09T12:00:00Z").utf8)
+        #expect(CredentialProvider.intrinsicStamp(of: .grokAuth, json)
+            == Date(timeIntervalSince1970: 1_786_276_800))
+        // Junk and stampless kinds fall back to the wire stamp (nil here).
+        #expect(CredentialProvider.intrinsicStamp(of: .grokAuth, Data("junk".utf8)) == nil)
+        #expect(CredentialProvider.intrinsicStamp(of: .grokConfig, Data("model=x".utf8)) == nil)
+    }
+
+    /// A `~/.grok/auth.json` in the shape Nucleic writes and the CLI accepts.
+    private static func grokLogin(
+        expiresAt: String = "2026-08-09T12:00:00Z", authMode: String = "oidc"
+    ) -> String {
+        """
+        {"\(GrokCredentialFormat.xaiScopeID)":{"key":"xai-acc","access_token":"xai-acc",\
+        "refresh_token":"xai-ref","expires_at":"\(expiresAt)",\
+        "create_time":"2026-08-09T11:00:00Z","user_id":"user-1","auth_mode":"\(authMode)"}}
+        """
     }
 
     /// An env-backed key (xAI) lands to its file AND exports its env var for spawned agents.

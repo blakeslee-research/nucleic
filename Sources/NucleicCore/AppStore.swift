@@ -1121,12 +1121,13 @@ public final class AppStore: ConflictArbiter {
     /// Serialized owner of Claude subscription refresh and browser login.
     private let claudeCredentialBroker: ClaudeCredentialBroker?
     private let codexCredentialBroker: CodexCredentialBroker?
+    private let grokCredentialBroker: GrokCredentialBroker?
     /// Runs remote sign-in attempts a device begins over the wire (remote agent sign-in,
     /// docs/REMOTE_AGENT_LOGIN.md) — the brokers do the OAuth; this correlates challenge ↔
     /// callback per requestID and enforces one flow per provider. Ignored by observation
     /// (it's plumbing, not UI state — and `@Observable` rejects `lazy` otherwise).
     @ObservationIgnored private lazy var agentLoginCoordinator = AgentLoginCoordinator(
-        claude: claudeCredentialBroker, codex: codexCredentialBroker)
+        claude: claudeCredentialBroker, codex: codexCredentialBroker, grok: grokCredentialBroker)
     /// The macOS-guest VM orchestrator (Apple `Virtualization`), for the `mac_vm_exec` tool and the
     /// Virtual Machines settings panel. `nil` in tests / host-only setups. See docs/MACOS_VM.md.
     let macVMManager: MacVMManager?
@@ -1935,6 +1936,8 @@ public final class AppStore: ConflictArbiter {
     public private(set) var claudeLoginInProgress = false
     /// True while Nucleic is driving a Codex (ChatGPT) browser sign-in.
     public private(set) var codexLoginInProgress = false
+    /// True while Nucleic is driving a Grok (x.ai) browser sign-in.
+    public private(set) var grokLoginInProgress = false
     /// The ChatGPT plan advertised by the current Codex OAuth login (`plus`, `pro`, …). This is
     /// account metadata decoded from `~/.codex/auth.json`, never inferred from quota size. Unknown
     /// and API-key auth stay nil so plan-gated UI is fail-closed.
@@ -2660,6 +2663,7 @@ public final class AppStore: ConflictArbiter {
         containerManager: ContainerManager? = nil,
         claudeCredentialBroker: ClaudeCredentialBroker? = nil,
         codexCredentialBroker: CodexCredentialBroker? = nil,
+        grokCredentialBroker: GrokCredentialBroker? = nil,
         macVMManager: MacVMManager? = nil,
         conflictCoordinator: ConflictCoordinator? = nil,
         nashEventLog: NashEventLog? = nil,
@@ -2680,6 +2684,7 @@ public final class AppStore: ConflictArbiter {
         self.containerManager = containerManager
         self.claudeCredentialBroker = claudeCredentialBroker
         self.codexCredentialBroker = codexCredentialBroker
+        self.grokCredentialBroker = grokCredentialBroker
         self.macVMManager = macVMManager
         self.conflictCoordinator = conflictCoordinator
         self.githubService = githubService
@@ -2755,15 +2760,42 @@ public final class AppStore: ConflictArbiter {
         codexSubscriptionPlan = codexSubscriptionPlanProvider()
     }
 
-    /// Sign in for whichever provider backs `backend`, through Nucleic's mediated OAuth. Claude and
-    /// Codex are the two subscription providers Nucleic can drive; anything else is a no-op (its CLI
-    /// owns its own auth). Used by the in-chat "Log in" rows and Settings › Agents.
+    /// Sign in to Grok (x.ai subscription) through Nucleic's own OAuth flow (PKCE + an ephemeral
+    /// loopback redirect capture). No external `grok login` terminal step; the resulting
+    /// `~/.grok/auth.json` is the file every container reads and the Covalence mesh propagates,
+    /// and the CLI hot-reloads it, so a signed-out chat recovers on the next message.
+    public func loginGrok() async {
+        guard !grokLoginInProgress else { return }
+        guard let grokCredentialBroker else {
+            lastError = "Grok sign-in is unavailable in this build."
+            return
+        }
+        grokLoginInProgress = true
+        defer { grokLoginInProgress = false }
+
+        await noteToOpenSession("Opening Grok sign-in in your browser\u{2026}", icon: "key.fill")
+        switch await grokCredentialBroker.loginInteractively() {
+        case .connected:
+            await noteToOpenSession(
+                "Grok sign-in complete \u{2014} retry your message to continue.", icon: "checkmark.seal.fill")
+            await rebroadcastAgentAuthStatus()
+        case .failed(let message):
+            lastError = message
+            await noteToOpenSession(message, icon: "exclamationmark.triangle.fill")
+        }
+    }
+
+    /// Sign in for whichever provider backs `backend`, through Nucleic's mediated OAuth. Claude,
+    /// Codex, and Grok are the subscription providers Nucleic can drive; anything else is a no-op
+    /// (its CLI owns its own auth). Used by the in-chat "Log in" rows and Settings › Agents.
     public func login(forBackend backend: BackendID) async {
         switch backend {
         case .codex, .codexExec:
             await loginCodex()
         case .claudeCode:
             await loginClaude()
+        case .grok:
+            await loginGrok()
         default:
             break
         }
@@ -3526,6 +3558,67 @@ public final class AppStore: ConflictArbiter {
             KnowledgeWiring.digestProvider(resolveStore: resolveStore))
     }
 
+    // MARK: - Knowledge graph viewer
+
+    /// Whether a project has a knowledge graph a human can open. Same rule as
+    /// ``knowledgeWiring(for:in:)``: everything except the ephemeral pseudo-project. The viewer's
+    /// entry points ask this so the button simply isn't there for a Scratch window, rather than
+    /// being there and failing.
+    public func hasKnowledgeGraph(_ projectID: ProjectID) -> Bool {
+        projectID != Self.ephemeralProjectID
+    }
+
+    /// The viewer's data source: the whole graph for one project, polled on a cadence.
+    ///
+    /// Note this *materializes* the project's `knowledge.sqlite` if no agent has written to it yet
+    /// — `KnowledgeStoreManager` creates and migrates on first open. That is the same thing the
+    /// first `nucleic_knowledge_search` of a session does, and an empty file is the honest answer
+    /// to "show me this project's graph", so the viewer opening one is deliberate.
+    public func knowledgeGraphSnapshot(
+        for projectID: ProjectID, limit: Int = KnowledgeGraphSnapshot.defaultLimit
+    ) async throws -> KnowledgeGraphSnapshot {
+        guard hasKnowledgeGraph(projectID) else { return KnowledgeGraphSnapshot() }
+        return try await KnowledgeStoreManager.shared.store(for: projectID)
+            .graphSnapshot(limit: limit)
+    }
+
+    /// One entity in full for the inspector, or nil when the name is gone — which is the normal
+    /// outcome after another session (or the inspector itself) deleted or renamed it between polls.
+    public func knowledgeEntityRecord(
+        for projectID: ProjectID, name: String
+    ) async throws -> KnowledgeEntityRecord? {
+        guard hasKnowledgeGraph(projectID) else { return nil }
+        return try await KnowledgeStoreManager.shared.store(for: projectID).entityRecord(name: name)
+    }
+
+    /// Applies viewer edits — the same eight operations the `nucleic_knowledge_edit` tool exposes,
+    /// through the same store method, so the UI cannot drift from the tool's semantics.
+    ///
+    /// `sessionID: nil` because a person clicking a delete button is not a session; the docs
+    /// already define a null `created_by_session` as "written outside a session", and that is
+    /// exactly what the inspector shows for its own writes.
+    @discardableResult
+    public func applyKnowledgeEdit(
+        for projectID: ProjectID, operations: [KnowledgeEditOperation]
+    ) async throws -> KnowledgeEditResult {
+        guard hasKnowledgeGraph(projectID), !operations.isEmpty else {
+            return KnowledgeEditResult(outcomes: [])
+        }
+        return try await KnowledgeStoreManager.shared.store(for: projectID)
+            .edit(KnowledgeEditRequest(operations: operations), sessionID: nil)
+    }
+
+    /// Adds entities, observations, relations and anchors from the viewer, session-less for the
+    /// same reason as ``applyKnowledgeEdit(for:operations:)``.
+    @discardableResult
+    public func addKnowledge(
+        for projectID: ProjectID, request: KnowledgeAddRequest
+    ) async throws -> KnowledgeAddResult {
+        guard hasKnowledgeGraph(projectID) else { return KnowledgeAddResult() }
+        return try await KnowledgeStoreManager.shared.store(for: projectID)
+            .add(request, sessionID: nil)
+    }
+
     private func reconstructController(
         for session: Session, in project: Project, events: [AgentEvent],
         pendingApprovals: [ApprovalRequest] = []
@@ -4234,9 +4327,9 @@ public final class AppStore: ConflictArbiter {
         return await macVMManager.captureScreenData(name: name)
     }
 
-    /// Whether the named per-session VM is running a headless `mac_vm_exec` command right now with no
-    /// screen-driving (`mac_vm_computer`) action in flight — the guest is working but its screen is
-    /// static. The live monitor polls this to overlay a "Working in the background…" hint so a frozen
+    /// Whether the named per-session VM is running a headless `mac_vm_exec` / `linux_vm_exec` command
+    /// right now with no screen-driving computer action in flight — the guest is working but its screen
+    /// is static. The live monitor polls this to overlay a "Working in the background…" hint so a frozen
     /// frame doesn't read as a hang. `false` when the service isn't wired.
     public func macVMWorkingInBackground(name: String) async -> Bool {
         guard let macVMManager else { return false }
@@ -4943,7 +5036,9 @@ public final class AppStore: ConflictArbiter {
     /// now — the same thing the real open would do a few seconds later.
     @discardableResult
     public func beginPendingNewChat(
-        in project: Project, message: String, attachmentCount: Int = 0
+        in project: Project, message: String, attachmentCount: Int = 0,
+        intelligenceLevel: IntelligenceLevel? = nil, orchestra: Bool = false,
+        model: String? = nil, effort: String? = nil, auto: Bool = false, autoShip: Bool = false
     ) -> String {
         let title = RandomName.generate()
         openSessionID = nil
@@ -4951,7 +5046,9 @@ public final class AppStore: ConflictArbiter {
         openPendingNewChat = PendingNewChat(
             projectID: project.id, title: title,
             message: message.trimmingCharacters(in: .whitespacesAndNewlines),
-            attachmentCount: attachmentCount, startedAt: now())
+            attachmentCount: attachmentCount, startedAt: now(),
+            intelligenceLevel: intelligenceLevel, orchestra: orchestra,
+            model: model, effort: effort, auto: auto, autoShip: autoShip)
         return title
     }
 
@@ -5631,6 +5728,15 @@ public final class AppStore: ConflictArbiter {
         // the queue must not merge (autoship is a Control-only capability).
         guard projectsByID[session.projectID]?.isNucleicControlled == true
         else { return .skipped("autoship requires Nucleic Control") }
+
+        if request.mode == .push {
+            // Push mode measures against the *remote*, not a merge target: a branch already
+            // published at this tip has nothing to ship even though its footprint vs. the base
+            // branch is still non-empty (nothing merged it).
+            guard await hasUnpushedWork(controller, session)
+            else { return .skipped("nothing to push") }
+            return await performPush(controller)
+        }
         guard await hasShippableChanges(controller, session) else { return .skipped("nothing to ship") }
 
         do {
@@ -5688,6 +5794,41 @@ public final class AppStore: ConflictArbiter {
         return (session.diffStat?.filesChanged ?? 0) > 0
     }
 
+    /// Whether a session has work its upstream doesn't have — the push destination's counterpart
+    /// to `hasShippableChanges`. Same fail-open shape: an unreachable remote or a transient git
+    /// error falls back to the diff-vs-base count rather than dropping a real push.
+    private func hasUnpushedWork(_ controller: SessionController, _ session: Session) async -> Bool {
+        if let unpushed = try? await controller.hasUnpushedWork() { return unpushed }
+        return (session.diffStat?.filesChanged ?? 0) > 0
+    }
+
+    /// Commit the worktree and publish this session's own branch — the `.push` half of
+    /// `performShip`. Merges nothing, so there is no target checkout to stash and no conflict to
+    /// report; the only refusal a remote can hand back is a non-fast-forward, which surfaces as a
+    /// failure with the branch (and the remote) untouched.
+    private func performPush(_ controller: SessionController) async -> ShipStatus {
+        do {
+            let outcome = try await controller.pushUpstream(
+                onCommit: { [weak controller] in
+                    await controller?.note(
+                        "\(NoteEvent.autoshipPrefix) committed changes", icon: "checkmark.circle")
+                })
+            switch outcome {
+            case .pushed(let remote, let branch, let commit):
+                return .pushed(remote: "\(remote)/\(branch)", commit: commit)
+            case .upToDate(let remote, let branch, _):
+                return .skipped("\(remote)/\(branch) already has this work")
+            case .rejected(let reason):
+                // The remote branch moved under us. Reported rather than force-pushed —
+                // discarding someone else's commits is not autoship's call to make.
+                return .failed(
+                    "the remote rejected the push (it has commits this chat doesn't): \(reason)")
+            }
+        } catch {
+            return .failed("\(error)")
+        }
+    }
+
     /// Land a finished worker's edits in the chat that spawned it, and report what happened in one
     /// line the parent's agent can read (LOCKING §11.4). `nil` when there was nothing to land.
     ///
@@ -5716,7 +5857,9 @@ public final class AppStore: ConflictArbiter {
         // its work is already where it needs to be. Both checks, because either alone would be a
         // silent no-op if the spawn topology ever changed.
         guard session.baseSHA != nil, await controller.hasWorktree else { return nil }
-        let target = session.shipDestination(in: project)
+        // Always a real branch: a handoff *is* a merge into the parent chat's branch, so a push
+        // destination configured on the worker (inherited from the project) is skipped here.
+        let target = session.shipBaseBranch(in: project)
         guard session.branch != target.value else { return nil }
         guard await hasShippableChanges(controller, session) else { return nil }
         let status = await ship(ShipRequest(
@@ -5733,7 +5876,8 @@ public final class AppStore: ConflictArbiter {
         case .failed(let reason):
             return "Nucleic could NOT merge this worker's edits into \(target.value) — \(reason). "
                 + "Its branch \(session.branch ?? "?") is left intact."
-        case .skipped, .queued, .merging:
+        case .pushed, .skipped, .queued, .merging:
+            // `.pushed` is unreachable: a handoff always enqueues `.merge` mode.
             return nil
         }
     }
@@ -5760,12 +5904,12 @@ public final class AppStore: ConflictArbiter {
         }.value
     }
 
-    /// A status the Autoship row can safely retire after a while: the work shipped (`.merged`) or
-    /// there was nothing to ship (`.skipped`). Conflicts/failures are NOT benign — they stay until
-    /// the user acts. `nil` (plain "Armed") never retires.
+    /// A status the Autoship row can safely retire after a while: the work shipped (`.merged` /
+    /// `.pushed`) or there was nothing to ship (`.skipped`). Conflicts/failures are NOT benign —
+    /// they stay until the user acts. `nil` (plain "Armed") never retires.
     private func isBenignTerminal(_ status: ShipStatus?) -> Bool {
         switch status {
-        case .merged, .skipped: return true
+        case .merged, .pushed, .skipped: return true
         default: return false
         }
     }
@@ -5781,14 +5925,20 @@ public final class AppStore: ConflictArbiter {
         }
         shipStatuses[id] = status
         shippedAt[id] = isBenignTerminal(status) ? now() : nil
-        // Fleet activity feed: a landed merge, from the one choke point every ship path
-        // (autoship queue, agent-performed merge, remote integrate) flows through.
-        if case .merged(let commit) = status, let controller = controllers[id] {
+        // Fleet activity feed: work that shipped — landed in a branch or published to a remote —
+        // from the one choke point every ship path (autoship queue, agent-performed merge, remote
+        // integrate) flows through.
+        let shippedCommit: String? = switch status {
+        case .merged(let commit): commit
+        case .pushed(_, let commit): commit
+        default: nil
+        }
+        if let shippedCommit, let controller = controllers[id] {
             Task { [weak self] in
                 guard let self else { return }
                 self.recordFeedEvent(
                     .shipped, session: await controller.snapshot.session,
-                    detail: String(commit.prefix(7)))
+                    detail: String(shippedCommit.prefix(7)))
             }
         }
     }
@@ -5815,8 +5965,13 @@ public final class AppStore: ConflictArbiter {
             break
         case .merging:
             let target = await shipTargetLabel(update.sessionID)
-            await controller?.note(
-                "\(NoteEvent.autoshipPrefix) merging into \(target)…", icon: "arrow.triangle.merge")
+            if await isPushDestination(update.sessionID) {
+                await controller?.note(
+                    "\(NoteEvent.autoshipPrefix) pushing to \(target)…", icon: "arrow.up.circle")
+            } else {
+                await controller?.note(
+                    "\(NoteEvent.autoshipPrefix) merging into \(target)…", icon: "arrow.triangle.merge")
+            }
         case .merged(let commit):
             // Landed — the session's branch merged into its parent. Release its locks now
             // (mediated release, LOCKING §4.4) so any waiters it was blocking are granted
@@ -5837,6 +5992,16 @@ public final class AppStore: ConflictArbiter {
             agentMergeShippedSessions.insert(update.sessionID)
             // A successful merge resolves any flagged conflict — drop the sticky marker so the
             // sidebar's "needs attention" icon clears now that the work landed.
+            await mutateSession(update.sessionID) { await $0.clearAutoShipConflict() }
+        case .pushed(let remote, let commit):
+            // Published, not landed. Deliberately no `publishLockRelease` and no
+            // `agentMergeShippedSessions`: the work is on a remote, not in this chat's parent
+            // branch, so the files this chat changed are still legitimately held against its
+            // siblings. Those locks release the ordinary way — when the work is eventually merged,
+            // or when the chat archives (the reconcile sweep's terminal path).
+            await controller?.note(
+                "\(NoteEvent.autoshipPrefix) pushed to \(remote) · \(commit.prefix(7))",
+                icon: "arrow.up.circle.fill", autoshipShipped: true)
             await mutateSession(update.sessionID) { await $0.clearAutoShipConflict() }
         case .conflicted(let paths):
             // A conflict does NOT turn autoship off — leave it armed so the work re-ships on the
@@ -5867,13 +6032,41 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
-    /// The branch autoship merges a session into, for transcript notes (e.g. `dev`).
-    /// Falls back to a generic label when the project can't be resolved.
+    /// Where autoship sends a session, for transcript notes and the Control panel — a branch name
+    /// (`dev`) when it merges, the upstream it publishes to (`origin/nucleic/fix-login`) when it
+    /// pushes. Falls back to a generic label when the project can't be resolved.
     private func shipTargetLabel(_ sessionID: SessionID) async -> String {
         guard let session = await controllers[sessionID]?.snapshot.session,
               let project = projectsByID[session.projectID]
         else { return "the default branch" }
-        return session.shipDestination(in: project).value
+        switch session.shipDestination(in: project) {
+        case .merge(let branch):
+            return branch.value
+        case .push:
+            // The remote name isn't known without touching git; `origin` is what push mode sets
+            // up when the branch has no upstream, and the note is descriptive, not authoritative
+            // (the `.pushed` note that follows carries the real remote).
+            return "origin/\(session.branch ?? "this chat's branch")"
+        }
+    }
+
+    /// The branch a session's work is measured against (`Session.shipBaseBranch`), for notes about
+    /// an actual *merge* — including one the agent performed itself in-container, which lands in
+    /// this branch regardless of what autoship is configured to do.
+    private func shipBaseBranchLabel(_ sessionID: SessionID) async -> String {
+        guard let session = await controllers[sessionID]?.snapshot.session,
+              let project = projectsByID[session.projectID]
+        else { return "the default branch" }
+        return session.shipBaseBranch(in: project).value
+    }
+
+    /// Whether a session's resolved ship destination publishes rather than merges — the note and
+    /// label switch. False when the session or project can't be resolved.
+    private func isPushDestination(_ sessionID: SessionID) async -> Bool {
+        guard let session = await controllers[sessionID]?.snapshot.session,
+              let project = projectsByID[session.projectID]
+        else { return false }
+        return session.shipDestination(in: project).isPush
     }
 
     /// Human label for an autoship error, naming the responsible chat and its branch
@@ -7892,7 +8085,9 @@ public final class AppStore: ConflictArbiter {
         // 2. Note + shipped marker — only while autoship is armed, and only once per landing.
         guard session.autoShip else { return }
         guard agentMergeShippedSessions.insert(sessionID).inserted else { return }  // already noted (atomic)
-        let target = await shipTargetLabel(sessionID)
+        // The agent's own `git merge` landed in the base branch — that's a merge, whatever the
+        // configured ship destination is — so name that branch, not a push upstream.
+        let target = await shipBaseBranchLabel(sessionID)
         await controller.note(
             "\(NoteEvent.autoshipPrefix) merged into \(target) by the agent",
             icon: "checkmark.seal", autoshipShipped: true)
@@ -8134,7 +8329,8 @@ public final class AppStore: ConflictArbiter {
                 continue
             }
             autoship.append(AutoshipEntry(
-                id: id, title: session.title, target: await shipTargetLabel(id), status: status))
+                id: id, title: session.title, target: await shipTargetLabel(id), status: status,
+                isPush: await isPushDestination(id)))
         }
         autoship.sort { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
 
@@ -9053,6 +9249,23 @@ public final class AppStore: ConflictArbiter {
             if s.branch == branch, !s.archived { return s }
         }
         return nil
+    }
+
+    /// Whether a live session in `project` is already running **in the project's main checkout**
+    /// rather than a worktree of its own. The new-chat composer's automatic worktree decision
+    /// (`WorktreeNecessity`) treats this as a veto: two agents sharing one checkout is precisely
+    /// the interference a worktree exists to prevent, so the second chat gets one even when its
+    /// prompt reads as read-only. Scans controllers like `liveSession(whoseBranchIs:)` — the same
+    /// shallow set, and asked once per send.
+    public func hasLiveMainCheckoutSession(in project: Project) async -> Bool {
+        for (_, controller) in controllers {
+            let session = await controller.snapshot.session
+            guard session.projectID == project.id, !session.archived,
+                  !session.status.isTerminal
+            else { continue }
+            if await controller.hasWorktree == false { return true }
+        }
+        return false
     }
 
     /// Create a worktree, open a transcript, spawn a (conversational) controller, and
@@ -13863,7 +14076,9 @@ public final class AppStore: ConflictArbiter {
         }
 
         // 2/3. Stand-in first so the pane flips immediately, then the real chat.
-        let title = beginPendingNewChat(in: target, message: alert.carriedPrompt)
+        let title = beginPendingNewChat(
+            in: target, message: alert.carriedPrompt,
+            auto: target.isNucleicControlled || defaultAuto)
         guard let newID = await startChat(
             in: target, message: alert.carriedPrompt, title: title)
         else {
@@ -14210,10 +14425,23 @@ public final class AppStore: ConflictArbiter {
         // (No shipped-marker backstop here: an empty footprint can't distinguish "the agent
         // merged its work" from a plain conversational turn, so lighting the marker would
         // false-positive. The interceptor's direct path is the only signal that a merge ran.)
-        guard await hasShippableChanges(controller, session) else { return }
-        await mergeQueue.enqueue(ShipRequest(
-            sessionID: sessionID, projectID: project.id,
-            target: session.shipDestination(in: project), strategy: .squash))
+        switch session.shipDestination(in: project) {
+        case .merge(let branch):
+            guard await hasShippableChanges(controller, session) else { return }
+            await mergeQueue.enqueue(ShipRequest(
+                sessionID: sessionID, projectID: project.id, target: branch, strategy: .squash))
+        case .push:
+            // Push mode publishes the chat's own branch, so the "is there anything to ship?"
+            // question is about the *remote*, not a merge target — a branch already pushed at
+            // this tip has nothing to do even though its footprint vs. the base branch is
+            // non-empty. The request's target is that same branch, which keeps the queue's
+            // serialization per-chat (two pushes of one branch never overlap).
+            guard let branch = session.branch else { return }
+            guard await hasUnpushedWork(controller, session) else { return }
+            await mergeQueue.enqueue(ShipRequest(
+                sessionID: sessionID, projectID: project.id, target: GitRef(branch),
+                strategy: .squash, mode: .push))
+        }
     }
 
     /// A session classified `.completed` has finished its work, so free its sandbox
@@ -16171,7 +16399,8 @@ extension AppStore: SyncHostBridge {
             // Claude/Codex OAuth flow for a device when the matching broker was constructed
             // (the app and nucleicd both construct them; tests may not). Which providers
             // exactly rides per-provider in the `agentAuthStatus` push.
-            canBrokerAgentLogin: claudeCredentialBroker != nil || codexCredentialBroker != nil,
+            canBrokerAgentLogin: claudeCredentialBroker != nil || codexCredentialBroker != nil
+                || grokCredentialBroker != nil,
             // Mesh-wide credential deletion (REMOTE_AGENT_LOGIN follow-up): every
             // AppStore-backed host lands `credentialRevoke` — a runner clears its landed files,
             // a cockpit Mac its Keychain stores — records the tombstone, and fans it out.
@@ -16238,11 +16467,11 @@ extension AppStore: SyncHostBridge {
     }
 
     /// The host's per-provider install/auth state for the `agentAuthStatus` push — Settings ▸
-    /// Agents, projected onto the wire. Claude/Codex additionally advertise whether THIS host
+    /// Agents, projected onto the wire. Claude/Codex/Grok additionally advertise whether THIS host
     /// can broker their remote sign-in (the device's "Sign in" button gates on it).
     public func providerAuthStatuses() async -> [WireProviderAuthStatus] {
         let probed = await ProviderAvailability.probeAll()
-        // Which auth source backs Claude/Codex ("oauth" | "apiKey") — the row's chip, and the
+        // Which auth source backs Claude/Codex/Grok ("oauth" | "apiKey") — the row's chip, and the
         // implicit ack when a phone-set key lands (REMOTE_AGENT_LOGIN §8). Keychain/file reads
         // hop off the main actor, like every other credential touch.
         let methods = await Task.detached(priority: .userInitiated) { () -> [BackendID: String] in
@@ -16263,6 +16492,14 @@ extension AppStore: SyncHostBridge {
             } else if present(env["OPENAI_API_KEY"]) || present(CodexControlAPIKeyStore.load()) {
                 methods[.codex] = "apiKey"
             }
+            // Grok reads the credential rather than just testing for the file: `auth.json` can
+            // hold only the legacy web-login scope the CLI ignores, which is not a login.
+            if GrokAuthFile.hasHostLogin() {
+                methods[.grok] = "oauth"
+            } else if present(env["XAI_API_KEY"]) || present(env["GROK_CODE_XAI_API_KEY"])
+                || present(XAIControlAPIKeyStore.load()) {
+                methods[.grok] = "apiKey"
+            }
             return methods
         }.value
         return probed.map { status in
@@ -16275,6 +16512,9 @@ extension AppStore: SyncHostBridge {
             case .codex, .codexExec:
                 provider = .codex
                 canBroker = codexCredentialBroker != nil
+            case .grok:
+                provider = .grok
+                canBroker = grokCredentialBroker != nil
             default:
                 provider = AgentLoginProvider(rawValue: status.backend.rawValue)
                 canBroker = false
@@ -16294,7 +16534,8 @@ extension AppStore: SyncHostBridge {
         let deviceLabel = pairedDevices.first { $0.deviceID == deviceID }?.label
             ?? "A paired device"
         let providerLabel = provider == .claude ? "Claude"
-            : provider == .codex ? "Codex" : provider.rawValue
+            : provider == .codex ? "Codex"
+            : provider == .grok ? "Grok" : provider.rawValue
         await noteToOpenSession(
             "\(deviceLabel) signed in to \(providerLabel) on this host.", icon: "key.fill")
         await rebroadcastAgentAuthStatus()
@@ -19458,7 +19699,9 @@ extension AppStore {
         let worktree = Worktree(
             sessionID: sessionID, path: path, branch: branch, baseSHA: baseSHA,
             createdAt: session.createdAt)
-        let resolvedBase = base.map { GitRef($0) } ?? session.shipDestination(in: project)
+        // A PR always needs a real base branch, so a push ship destination is skipped here in
+        // favor of the next real branch in the precedence (`shipBaseBranch`).
+        let resolvedBase = base.map { GitRef($0) } ?? session.shipBaseBranch(in: project)
         let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedTitle = (trimmedTitle?.isEmpty ?? true)
             ? (session.title.isEmpty ? sessionID.rawValue : session.title) : trimmedTitle!

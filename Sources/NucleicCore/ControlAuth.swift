@@ -77,6 +77,40 @@ public enum ControlAPIKeyStore {
     }
 }
 
+/// Store for the user-supplied xAI API key (`grokControlAuthMode == .apiKey`). The Grok sibling of
+/// ``ControlAPIKeyStore``.
+///
+/// Note the extra step this mode needs that the others don't: grok's auth precedence is per-model
+/// key → **stored session token** → `XAI_API_KEY`, so setting the env var is not enough — a seeded
+/// `.grok/auth.json` would still win. ``SessionController`` therefore withholds `auth.json` from
+/// the container entirely in this mode.
+public enum XAIControlAPIKeyStore {
+    private static let service = "Nucleic Control Grok API Key"
+    private static let account = "xai"
+    private static let linuxAccount = "com.nucleic.control.xai-api-key"
+
+    /// The stored API key, or nil if none is set (or what's stored is blank).
+    public static func load() -> String? {
+        ControlKeyBacking.load(service: service, account: account, linuxAccount: linuxAccount)
+    }
+
+    /// Whether a (non-blank) API key is currently stored.
+    public static var hasKey: Bool { load() != nil }
+
+    /// Store (or replace) the API key. A blank value clears it instead. Returns whether the
+    /// store ended in the intended state.
+    @discardableResult
+    public static func save(_ key: String) -> Bool {
+        ControlKeyBacking.save(service: service, account: account, linuxAccount: linuxAccount, key: key)
+    }
+
+    /// Remove the stored API key. Succeeds whether or not one was present.
+    @discardableResult
+    public static func clear() -> Bool {
+        ControlKeyBacking.clear(service: service, account: account, linuxAccount: linuxAccount)
+    }
+}
+
 /// Store for the user-supplied OpenAI API key (`codexControlAuthMode == .apiKey`). The Codex
 /// sibling of ``ControlAPIKeyStore`` — a static key sidesteps the ChatGPT OAuth refresh-token
 /// rotation that otherwise revokes host and container against each other (see ``CodexAuthFile``).

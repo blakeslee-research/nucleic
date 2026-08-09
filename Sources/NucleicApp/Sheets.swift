@@ -203,6 +203,10 @@ struct ProjectSettingsSheet: View {
 
     @State private var defaultBranch: String
     @State private var autoShipBranch: String
+    /// Project-wide "Push" ship destination (`ShipDestination.push`). Stored in the same
+    /// `autoShipBranch` field as a reserved token, so it's a toggle here rather than a
+    /// magic string the user would have to type into the branch box.
+    @State private var autoShipPush: Bool
     @State private var sandboxEnabled: Bool
     @State private var image: String
     @State private var idleMinutes: Int
@@ -230,7 +234,9 @@ struct ProjectSettingsSheet: View {
     init(project: Project) {
         self.project = project
         _defaultBranch = State(initialValue: project.defaultBranch.value)
-        _autoShipBranch = State(initialValue: project.autoShipBranch?.value ?? "")
+        let shipDestination = project.autoShipBranch.map { ShipDestination(stored: $0.value) }
+        _autoShipBranch = State(initialValue: shipDestination?.branch?.value ?? "")
+        _autoShipPush = State(initialValue: shipDestination?.isPush ?? false)
         let sandbox = project.sandbox ?? ProjectSandbox()
         // A control project is always sandboxed (project-wide), regardless of any stored flag.
         _sandboxEnabled = State(initialValue: project.isNucleicControlled || sandbox.enabled)
@@ -265,13 +271,29 @@ struct ProjectSettingsSheet: View {
 
                 Divider()
 
+                Toggle(isOn: $autoShipPush) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Push instead of merging")
+                        Text("Finished chats commit and push their own branch to its upstream "
+                            + "(`origin/<branch>`) — nothing is merged into a local branch. For "
+                            + "teams that review on the remote (PR/CI).")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+
                 HStack {
                     Text("Autoship branch")
                     TextField(defaultBranchPlaceholder, text: $autoShipBranch)
                         .textFieldStyle(.roundedBorder)
                 }
-                Text("Where autoship merges finished chats. Leave blank to use the project "
-                    + "root repo (the default branch above). Individual chats can override this.")
+                // A push destination merges nowhere, so there is no branch to name while it's on.
+                .disabled(autoShipPush)
+                Text(autoShipPush
+                    ? "Not used while pushing — turn the toggle off to merge into a branch instead. "
+                        + "Individual chats can still override this."
+                    : "Where autoship merges finished chats. Leave blank to use the project "
+                        + "root repo (the default branch above). Individual chats can override this.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             .padding(14)
@@ -542,10 +564,18 @@ struct ProjectSettingsSheet: View {
         if !branch.isEmpty {
             updated.defaultBranch = GitRef(branch)
         }
-        // Blank, or the same as the default branch, means "use the project root repo" — store
-        // nil so the resolution falls back to `defaultBranch` (and nested children to their parent).
+        // Push wins over the branch box (which is disabled while it's on) and rides in the same
+        // field as its reserved token. Otherwise: blank, or the same as the default branch, means
+        // "use the project root repo" — store nil so the resolution falls back to `defaultBranch`
+        // (and nested children to their parent).
         let ship = autoShipBranch.trimmingCharacters(in: .whitespacesAndNewlines)
-        updated.autoShipBranch = (ship.isEmpty || ship == updated.defaultBranch.value) ? nil : GitRef(ship)
+        updated.autoShipBranch = if autoShipPush {
+            GitRef(ShipDestination.pushToken)
+        } else if ship.isEmpty || ship == updated.defaultBranch.value {
+            nil
+        } else {
+            GitRef(ship)
+        }
         let trimmed = image.trimmingCharacters(in: .whitespacesAndNewlines)
         updated.sandbox = ProjectSandbox(
             // A control project is sandboxed project-wide regardless, but persist `enabled` so

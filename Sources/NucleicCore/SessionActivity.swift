@@ -182,6 +182,7 @@ extension SessionActivity {
         case "Grep", "Glob": return "Searching"
         case "WebFetch": return "Fetching"
         case "WebSearch": return "Searching the web"
+        case ToolSearchOutput.toolName: return "Finding tools"
         case "Task", "Agent": return "Delegating"
         case "TodoWrite", "TaskCreate", "TaskUpdate": return "Planning"
         case MCPApprovalServer.qualifiedHostExecToolName, MCPApprovalServer.hostExecToolName:
@@ -212,7 +213,7 @@ extension SessionActivity {
             arg("notebook_path").map { HeuristicSummary.displayPath($0, relativeTo: root) }
         case "Grep", "Glob": arg("pattern")
         case "WebFetch": arg("url")
-        case "WebSearch": arg("query")
+        case "WebSearch", ToolSearchOutput.toolName: arg("query")
         case "Task", "Agent": arg("description")
         // The host command itself, rather than the raw `{"command": …}` JSON a generic fallback
         // would print. (The VM/container/orchestra tools parse their own arguments below.)

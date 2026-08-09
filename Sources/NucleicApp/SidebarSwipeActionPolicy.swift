@@ -13,6 +13,20 @@ import Foundation
 /// from the jitter of a column parked at the edge. Keeping the decision free of SwiftUI state makes
 /// that band directly testable.
 enum SidebarSwipeActionPolicy {
+    /// macOS 27's AppKit can finish an `NSTableView` swipe animation against a row view SwiftUI has
+    /// already recycled after an unrelated live update. The resulting exception escapes a display
+    /// link callback and terminates the process. Delaying the button's own mutation did not fix it:
+    /// canary builds 975 and 981 hit the same `_updateActionButtonPositionsForRowView` abort.
+    /// Keep the convenience surface off until a later AppKit implementation is deliberately
+    /// requalified; the context menu retains Favorite, Archive, and Delete.
+    static var actionsEnabled: Bool {
+        actionsEnabled(on: ProcessInfo.processInfo.operatingSystemVersion)
+    }
+
+    static func actionsEnabled(on version: OperatingSystemVersion) -> Bool {
+        version.majorVersion < 27
+    }
+
     /// At or above this column width the trailing swipe offers Delete beside Archive. Set above the
     /// sidebar's 320 `minWidth` to leave a comfortable margin.
     static let showDeleteThreshold: CGFloat = 360

@@ -95,6 +95,7 @@ public enum NucleicHeadless {
             // the landed files then ride the existing per-turn seeding + mirror-back sweep.
             claudeCredentialBroker: claudeCredentialBroker,
             codexCredentialBroker: CodexCredentialBroker(),
+            grokCredentialBroker: GrokCredentialBroker(),
             macVMManager: macVMManager,
             conflictCoordinator: conflictCoordinator
         ) { session in

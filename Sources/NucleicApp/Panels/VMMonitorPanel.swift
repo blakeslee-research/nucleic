@@ -32,9 +32,10 @@ struct VMMonitorPanel: View {
 
     @State private var frame: NSImage?
     @State private var status: Status = .idle
-    /// The guest is running a headless `mac_vm_exec` command with no computer-use action in flight — its
-    /// screen is static but it's busy. Drives the translucent "Working in the background…" overlay so a
-    /// frozen-looking frame doesn't read as a hang. Only meaningful while a live frame is showing.
+    /// The guest is running a headless `mac_vm_exec` / `linux_vm_exec` command with no computer-use
+    /// action in flight — its screen is static but it's busy. Drives the translucent "Working in the
+    /// background…" overlay so a frozen-looking frame doesn't read as a hang. Only meaningful while a
+    /// live frame is showing.
     @State private var workingInBackground = false
     /// The nash environment of whichever guest this monitor is currently showing — `mac-vm:<name>` or
     /// `linux-vm:<name>`, the same identity `ClaudeCodeBackend` attributes that VM's drained shell
@@ -265,7 +266,7 @@ struct VMMonitorPanel: View {
     }
 
     /// A dark layer over the live frame telling the user the guest is busy even though its screen isn't
-    /// moving — shown while a `mac_vm_exec` command runs without any computer-use action driving the UI.
+    /// moving — shown only while a VM exec/CLI command runs without a computer-use action driving the UI.
     /// It deliberately matches the paused overlay so both inactive-looking monitor states read alike.
     private var backgroundWorkingOverlay: some View {
         VMMonitorStateOverlay(state: .workingInBackground)

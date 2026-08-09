@@ -359,6 +359,30 @@ The graph is **per project**, so a run gets the tools exactly when it has a proj
 
 Nothing about the graph is gated on Control, on Carbon, or on a Settings toggle.
 
+### 9.1 Every backend, not just Claude
+
+Eligibility is decided once, per project, on the `RunSpec` — but the tools only become *reachable*
+if the backend advertises Nucleic's MCP server to the CLI it spawns, and each provider takes a
+different route there:
+
+| Backend | How the server is advertised |
+| --- | --- |
+| `ClaudeCodeBackend` | `--mcp-config` + the qualified names in `--allowedTools` |
+| `ACPBackend` (OpenCode, OpenClaw, Hermes, Cursor) | `mcpServers` in the `session/new` params |
+| `CodexAppServerBackend` / `CodexExecBackend` | `CodexGateOwnership.nucleicMCPArgs(port:)` on the argv |
+| `GrokBuildBackend` | `[mcp_servers.nucleic]` in the worktree's `.grok/config.toml` — `grok` has no MCP flag, so the project config file is the only per-run route (`GrokMCPConfig`) |
+
+This is a real failure mode, not a formality: a backend that registers handlers but advertises
+nothing gives the agent a briefing that tells it to record what it learned and no tool to record it
+with. Grok shipped that way until 2026-08 and contributed nothing to any project's graph.
+`FakeGrokContractTests.nucleicToolsAreReachableOverTheProjectMCPConfig` is the regression test —
+the stub discovers the server the way the real CLI does and asserts the quartet comes back from
+`tools/list`.
+
+**Known gap:** a *host-run* Codex session (sandboxing off, so `run.container` is nil) takes the
+`else` branch in both Codex backends, which starts no approval server and passes no `mcpArgs` — so
+it has no knowledge tools either. Containerized Codex, which is the default, is unaffected.
+
 ---
 
 ## 10. Limitations & future work
@@ -379,12 +403,13 @@ Nothing about the graph is gated on Control, on Carbon, or on a Settings toggle.
   `nucleicd`) opening the same project directory concurrently is outside what the design accounts
   for; SQLite's own locking would keep the file consistent, but the per-process actor would no
   longer be serializing all writes.
-- **Provenance is stored, not surfaced.** `created_by_session` rides on every observation and
-  relation but appears in no reply and no UI (§2). A "who claimed this, and in what run?" view is
-  the obvious next consumer.
-- **No pruning or decay.** Nothing ages a fact out or flags a stale one; curation is entirely the
-  agents' job through `edit`. A long-lived project's graph will need either a review surface or a
-  staleness signal.
+- **Provenance is stored, but not on the wire.** `created_by_session` rides on every observation and
+  relation, and the viewer (§12) now shows it — but it is still absent from every *tool reply*,
+  because adding a field to `KnowledgeObservationRef` would move a wire contract four backends read.
+  An agent still cannot ask "who claimed this?"; a person can.
+- **No pruning or decay.** Nothing ages a fact out or flags a stale one. The viewer is the review
+  surface this called for, so a person can now correct or retract by hand — but it is manual: no
+  staleness signal, no decay, nothing that tells you *which* of 400 facts to go look at.
 - **Anchors are strings.** An anchor is a repo-relative path with no rename tracking, so moving a
   file silently orphans its anchors until someone re-anchors the entity.
 
@@ -402,7 +427,74 @@ Nothing about the graph is gated on Control, on Carbon, or on a Settings toggle.
   strings (canonical key order makes them pinnable).
 - `Tests/NucleicCoreTests/SandboxToolDisplayTests.swift` — the titles, activity lines, grouping,
   and detail summaries for the four tools.
+- `Tests/NucleicCoreTests/KnowledgeGraphSnapshotTests.swift` — the viewer's two reads (§12):
+  snapshot node/edge contents and counts, `updated_at` ordering, the cap and the edges dropped with
+  a cut endpoint, and `entityRecord`'s provenance — session id present for an agent write, `nil`
+  for a viewer write.
+- `Tests/NucleicCoreTests/KnowledgeGraphLayoutTests.swift` — the canvas layout, chiefly that it is
+  **deterministic**: same snapshot in, identical positions out, independent of row order.
+- `Tests/NucleicAppTests/KnowledgeGraphFilterTests.swift` — the viewer's filter and sort.
 
 Stores under test are either in-memory (`KnowledgeStore.inMemory()`) or rooted at a temp directory
 via `KnowledgeStoreManager.setRootDirectory(_:)`, so no test touches the real Application Support
 tree. Both take an injectable clock, so timestamps are pinnable.
+
+---
+
+## 12. The viewer window
+
+Everything above is a machine an agent operates. The **Knowledge Graph** window is the one place a
+person can look at what accumulated in it — and fix it.
+
+**Getting there.** A `Knowledge` button in the project overview header, or **⌥⌘K** / *Window →
+Knowledge Graph* for the current project. One window *per project* (unlike the single Covalence Mesh
+Viewer), keyed by `ProjectID`, so two projects' graphs can sit side by side; reopening a project's
+viewer refocuses the window it already has. No entry point appears for a remote project — the graph
+is machine-local (§10) — or for the ephemeral Scratch project, which has no graph at all.
+
+Note that **opening the viewer materializes the project's `knowledge.sqlite`** if no agent has
+written to it yet: `KnowledgeStoreManager.store(for:)` creates the file on first open (§3.1). The
+window is a reader, but it is not a passive one.
+
+**Two readings of the graph.** *List* is every entity ordered by recency, name, or degree, with its
+observation / relation / anchor counts. *Graph* is the canvas: a badge per entity sized by how much
+is recorded about it, an arrow per relation, colored by type. Positions come from
+`KnowledgeGraphLayout` — a small force-directed layout that is deliberately RNG-free and clock-free,
+because the window re-reads the store every 2s and any nondeterminism would make the picture twitch
+on every poll. The chosen mode and sort persist across opens (`@AppStorage`).
+
+The filter field matches **names and types only**, not observation text — the snapshot carries
+counts, not text. `nucleic_knowledge_search` is still the thing that reads observations. On the
+canvas, filtered-out nodes are dimmed rather than removed, so typing never reshuffles the layout.
+
+**Reads.** Two methods on `KnowledgeStore` that the tools don't need and don't have:
+`graphSnapshot(limit:)` (every entity and the relations between them, one read transaction, capped
+at 500 most-recently-updated with `isTruncated` when it bites — edges whose other end was cut are
+dropped, so the canvas never draws a dangling arrow) and `entityRecord(name:)` (one entity with its
+observations, both relation directions, anchors, **and `created_by_session` on each**). The wire
+types in `KnowledgeTypes.swift` are untouched; these are separate read models and are never
+serialized.
+
+**Writes.** The inspector exposes the full edit vocabulary — one control per `KnowledgeEditOperation`
+case, plus adds:
+
+| In the window | Operation |
+| --- | --- |
+| Name field → *Rename* | `.renameEntity` |
+| Type field / menu → *Set Type* | `.setEntityType` |
+| Observation pencil | `.updateObservation` |
+| Observation trash | `.deleteObservation` |
+| Relation trash | `.deleteRelation` |
+| Anchor trash | `.removeAnchor` |
+| Anchor path field → *Anchor* | `.addAnchor` |
+| Trash in the header, behind a confirmation | `.deleteEntity` (it cascades — §5.2) |
+| *Add* an observation / *Link* a relation / *New Entity* | `KnowledgeAddRequest` |
+
+They go through the same `KnowledgeStore` methods the tools call, so the UI cannot develop its own
+idea of what "delete" means. Because `edit` is per-operation and never abandons a batch (§5.2), the
+status bar renders the per-operation outcomes rather than a single ok/fail.
+
+**Viewer writes carry no session.** They are made with `sessionID: nil`, which §2 already defines as
+"written outside a session" — which is exactly what a person clicking a trash can is. The inspector
+labels such rows *manual edit* next to the ones that name a chat.
+

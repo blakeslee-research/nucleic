@@ -101,27 +101,21 @@ public actor MacVMManager {
 
     // Fine-grained activity, by VM name, that lets the live monitor tell *headless* work from
     // *screen-driving* work — the two `mac_vm_exec`/`mac_vm_computer` (and Linux siblings) paths.
-    // `mac_vm_exec` runs a command over SSH: the guest is busy but its screen doesn't change, so an
+    // `mac_vm_exec` runs a headless command: the guest is busy but its screen doesn't change, so an
     // onlooker sees a frozen desktop that reads as a hang. `mac_vm_computer` moves the cursor/types, so
     // the screen visibly changes and needs no such hint. `isWorkingInBackground(name:)` combines these
     // to drive the monitor's "Working in the background…" overlay.
     private var execInFlight: [String: Int] = [:]        // concurrent `run` (exec) calls, by VM name
     private var computerInFlight: [String: Int] = [:]    // concurrent computer-use actions, by VM name
-    private var lastExecActiveAt: [String: Date] = [:]   // when a `run` last started/ended, by VM name
     private var lastComputerActiveAt: [String: Date] = [:] // when a computer-use action last ran, by VM name
-
-    /// How long the "working in the background" signal lingers past the last `mac_vm_exec` command, so
-    /// the brief gap between back-to-back commands (while the agent thinks) doesn't flicker the overlay
-    /// off and on. Comfortably longer than the monitor's ~1.2 s poll so a single missed poll can't drop it.
-    private static let backgroundExecLinger: TimeInterval = 2.5
 
     /// How long a VM keeps reading as *in use by computer-use* past its last `mac_vm_computer` action, so
     /// the monitor holds the live screen through the think-gap between an agent's back-to-back actions
     /// instead of flashing the "Waiting…" overlay. An agent that just drove the screen almost always
     /// drives it again in short order, so we treat a lull as continued interactive use and only fall back
     /// to "Waiting…" once computer use has been quiet this long (the agent has moved on to headless or
-    /// background work). Far longer than the exec linger: inter-action gaps span a full model round-trip
-    /// (screenshot → think → next action), which can run to tens of seconds.
+    /// background work). Inter-action gaps span a full model round-trip (screenshot → think → next
+    /// action), which can run to tens of seconds.
     private static let computerUseLinger: TimeInterval = 45
 
     public init(engine: MacVMEngine = MacVMEngine()) {
@@ -186,32 +180,32 @@ public actor MacVMManager {
     /// stamps computer-use activity instead (its effect is on the screen the user is watching).
     public func run(
         name: String, command: String, workdir: String?, env: [String: String] = [:],
-        timeoutNanos: UInt64? = nil, asBackgroundWork: Bool = true
+        timeoutNanos: UInt64? = nil, asBackgroundWork: Bool = true,
+        longRunning: Bool = false, logPath: String? = nil
     ) async throws -> (exitCode: Int32, stdout: String, stderr: String) {
         guard asBackgroundWork else {
             lastComputerActiveAt[name] = Date()
             defer { lastComputerActiveAt[name] = Date() }
             return try await engine.run(
                 name: name, command: command, workdir: workdir, env: env, tap: false,
-                timeoutNanos: timeoutNanos)
+                timeoutNanos: timeoutNanos, longRunning: longRunning, logPath: logPath)
         }
         // Track this as headless (screen-idle) work for the monitor's background overlay: mark it busy
-        // for the whole command and stamp the end time so the overlay lingers briefly after it returns.
+        // for exactly the lifetime of the CLI command. Do not retain a post-command tail here: a screen
+        // tool can follow immediately, and stale exec activity must never cover its live framebuffer.
         // On the idle→busy edge (no exec was in flight), reset the guest's background-output ring so this
         // episode's console starts clean instead of trailing whatever the last one left behind — the ring
         // is otherwise only cleared when the VM stops, so stale output would resurface every time the
         // monitor re-reads it (e.g. clicking back into the session).
         let beginsEpisode = (execInFlight[name] ?? 0) == 0
         execInFlight[name, default: 0] += 1
-        lastExecActiveAt[name] = Date()
         defer {
             execInFlight[name] = max(0, (execInFlight[name] ?? 0) - 1)
-            lastExecActiveAt[name] = Date()
         }
         if beginsEpisode { await engine.resetBackgroundLog(name: name) }
         return try await engine.run(
             name: name, command: command, workdir: workdir, env: env, tap: true,
-            timeoutNanos: timeoutNanos)
+            timeoutNanos: timeoutNanos, longRunning: longRunning, logPath: logPath)
     }
 
     /// Drain nash's spooled shell-event batches from a Linux guest (docs/NASH.md §6.2, §7.4; forwards to
@@ -431,13 +425,13 @@ public actor MacVMManager {
     }
 
     /// Restart the session's VM in place (reclaims host RAM). Skips if a turn is in flight.
-    public func restart(_ session: SessionID) async {
+    public func restart(_ session: SessionID) async throws {
         let name = Self.vmName(for: session)
         guard (active[name] ?? 0) == 0 else { return }
         cancelIdleTimer(name)
         suspendWhenIdle.remove(name)
         pinned.remove(name)
-        await engine.restart(name: name)
+        try await engine.restart(name: name)
     }
 
     // MARK: - Agent-driven lifecycle (the `mac_vm_control` / `linux_vm_control` tools)
@@ -488,13 +482,13 @@ public actor MacVMManager {
         await engine.takeRestoreFailure(name: name)
     }
 
-    /// Restart the named VM in place (stop → reboot; reclaims held RAM). Disarms the idle timer. No-op
-    /// if the engine has no spec to re-boot it from (e.g. it was never booted this process).
-    public func restart(name: String) async {
+    /// Restart the named VM in place (stop → reboot; reclaims held RAM). Disarms the idle timer.
+    /// Throws when the engine has no in-process spec or the replacement fails to reach readiness.
+    public func restart(name: String) async throws {
         cancelIdleTimer(name)
         suspendWhenIdle.remove(name)
         pinned.remove(name)
-        await engine.restart(name: name)
+        try await engine.restart(name: name)
     }
 
     /// Stop and delete the named VM's on-disk clone. Disarms the idle timer and clears its bookkeeping.
@@ -550,22 +544,25 @@ public actor MacVMManager {
         return true
     }
 
-    /// Whether the named VM is doing headless `mac_vm_exec` work right now (a command over SSH) with no
+    /// Whether the named VM is doing headless `mac_vm_exec` / `linux_vm_exec` work right now with no
     /// computer-use action in flight — i.e. the guest is busy but its screen isn't changing. The live
     /// monitor uses this to lay a translucent "Working in the background…" overlay over the frozen-looking
     /// frame so an idle screen doesn't read as a hang. A computer-use action in flight suppresses it (the
-    /// screen is visibly changing), and the signal lingers briefly past the last command so back-to-back
-    /// commands don't flicker it. No lifecycle effect.
+    /// screen is visibly changing). The signal ends with the CLI call; it deliberately does not linger,
+    /// because a following screen call must remain visible from its first frame. No lifecycle effect.
     public func isWorkingInBackground(name: String) -> Bool {
-        guard (computerInFlight[name] ?? 0) == 0 else { return false }
-        if (execInFlight[name] ?? 0) > 0 { return true }
-        guard let last = lastExecActiveAt[name],
-            Date().timeIntervalSince(last) < Self.backgroundExecLinger else { return false }
-        // The linger only exists to bridge back-to-back exec commands. If the agent has driven the
-        // screen since the last exec ended, the flow is interactive again — don't let the tail of a
-        // finished command lay the background overlay over a screen the user is watching change.
-        if let computer = lastComputerActiveAt[name], computer > last { return false }
-        return true
+        Self.shouldShowBackgroundOverlay(
+            execCount: execInFlight[name] ?? 0,
+            computerCount: computerInFlight[name] ?? 0)
+    }
+
+    /// Pure classification seam for the monitor and its regression tests. Only a currently-running CLI
+    /// tool is background work; idle, lifecycle, and screen-tool states never qualify. When CLI and
+    /// computer use overlap, the interactive screen wins because it is visibly changing.
+    nonisolated static func shouldShowBackgroundOverlay(
+        execCount: Int, computerCount: Int
+    ) -> Bool {
+        execCount > 0 && computerCount == 0
     }
 
     /// A rolling tail of the named VM's recent `mac_vm_exec` output (stdout, stderr, and `$ command`

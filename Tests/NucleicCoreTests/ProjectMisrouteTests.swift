@@ -9,9 +9,12 @@ import Testing
 @Suite("Project misroute")
 struct ProjectMisrouteTests {
     private func candidate(
-        _ name: String, _ roots: [String], id: String = UUID().uuidString
+        _ name: String, _ roots: [String], id: String = UUID().uuidString,
+        knowledgePaths: [String] = []
     ) -> ProjectMisrouteCandidate {
-        ProjectMisrouteCandidate(id: ProjectID(rawValue: id), name: name, roots: roots)
+        ProjectMisrouteCandidate(
+            id: ProjectID(rawValue: id), name: name, roots: roots,
+            knowledgePaths: knowledgePaths)
     }
 
     @Test("A path under a sibling project's root is a match")
@@ -105,6 +108,88 @@ struct ProjectMisrouteTests {
             ProjectMisrouteScope.match(
                 paths: ["/repos/beta/App.swift"], ownRoots: ["/repos/alpha"], candidates: [])
                 == nil)
+    }
+
+    // MARK: - Message paths and knowledge anchors
+
+    @Test("Message path extraction handles prose, Markdown, and source locations")
+    func messagePathExtraction() {
+        let paths = ProjectMisrouteMessageScope.referencedPaths(in: """
+            Please fix `Sources/Export/Writer.swift:42:7` and AppConfig.json. See
+            https://example.com/docs/guide.html, but ignore ../another/Secret.swift.
+            """)
+        #expect(paths.contains("Sources/Export/Writer.swift"))
+        #expect(paths.contains("AppConfig.json"))
+        #expect(!paths.contains(where: { $0.contains("example.com") }))
+        #expect(paths.contains("../another/Secret.swift"))
+    }
+
+    @Test("A relative prompt path uniquely anchored in another graph is a match")
+    func uniqueKnowledgeAnchorMatches() {
+        let match = ProjectMisrouteMessageScope.match(
+            message: "Fix Sources/Beta/Exporter.swift please",
+            ownKnowledgePaths: ["Sources/Alpha/App.swift"],
+            candidates: [candidate(
+                "Beta", ["/repos/beta"], id: "b",
+                knowledgePaths: ["Sources/Beta/Exporter.swift"])])
+        #expect(match?.targetProjectName == "Beta")
+        #expect(match?.evidencePath == "Sources/Beta/Exporter.swift")
+        #expect(match?.evidence == .promptKnowledge)
+    }
+
+    @Test("Prompt attribution preserves its evidence kind through the path arbiter")
+    func promptAttributionRoundTrips() {
+        let path = ProjectMisrouteScope.attributedPromptPath(
+            root: "/repos/beta", evidencePath: "Sources/Beta/Exporter.swift")
+        let match = ProjectMisrouteScope.match(
+            paths: [path], ownRoots: ["/repos/alpha"],
+            candidates: [candidate("Beta", ["/repos/beta"])])
+        #expect(match?.evidence == .promptKnowledge)
+        #expect(match?.evidencePath == "Sources/Beta/Exporter.swift")
+    }
+
+    @Test("A bare filename can match a uniquely anchored file")
+    func uniqueKnowledgeBasenameMatches() {
+        let match = ProjectMisrouteMessageScope.match(
+            message: "Update ExportCoordinator.swift",
+            ownKnowledgePaths: [],
+            candidates: [candidate(
+                "Beta", ["/repos/beta"],
+                knowledgePaths: ["Sources/Beta/ExportCoordinator.swift"])])
+        #expect(match?.targetProjectName == "Beta")
+    }
+
+    @Test("A path anchored in the current graph is not foreign evidence")
+    func ownKnowledgeAnchorSuppressesMatch() {
+        let match = ProjectMisrouteMessageScope.match(
+            message: "Update Sources/Shared/App.swift",
+            ownKnowledgePaths: ["Sources/Shared/App.swift"],
+            candidates: [candidate(
+                "Beta", ["/repos/beta"], knowledgePaths: ["Sources/Shared/App.swift"])])
+        #expect(match == nil)
+    }
+
+    @Test("A path shared by other graphs is ambiguous and fails open")
+    func sharedKnowledgeAnchorIsAmbiguous() {
+        let path = "Sources/Shared/App.swift"
+        let match = ProjectMisrouteMessageScope.match(
+            message: "Update \(path)", ownKnowledgePaths: [],
+            candidates: [
+                candidate("Beta", ["/repos/beta"], knowledgePaths: [path]),
+                candidate("Gamma", ["/repos/gamma"], knowledgePaths: [path]),
+            ])
+        #expect(match == nil)
+    }
+
+    @Test("Prompt paths pointing to different projects fail open")
+    func conflictingKnowledgeAnchorsFailOpen() {
+        let match = ProjectMisrouteMessageScope.match(
+            message: "Compare BetaOnly.swift and GammaOnly.swift", ownKnowledgePaths: [],
+            candidates: [
+                candidate("Beta", ["/repos/beta"], knowledgePaths: ["Sources/BetaOnly.swift"]),
+                candidate("Gamma", ["/repos/gamma"], knowledgePaths: ["Sources/GammaOnly.swift"]),
+            ])
+        #expect(match == nil)
     }
 
     // MARK: - Path extraction

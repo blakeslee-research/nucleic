@@ -565,6 +565,21 @@ public enum ContainerServiceSettings {
             ?? .oauth
     }
 
+    /// How Nucleic Control container sessions authenticate `grok` — the host x.ai-subscription
+    /// login (OAuth, default; kept in sync host↔container by ``GrokAuthFile``) or a user-supplied
+    /// xAI API key (`XAIControlAPIKeyStore`, forwarded as `XAI_API_KEY`).
+    ///
+    /// Unlike Claude and Codex, picking the key mode is not just "set the env var": grok's auth
+    /// precedence is per-model key → **stored session token** → `XAI_API_KEY`, so a seeded
+    /// `auth.json` would silently outrank the key. ``SessionController`` therefore withholds
+    /// `auth.json` from the container entirely in this mode.
+    public static let grokControlAuthModeKey = "nucleic.container.control.grok.authMode"
+
+    public static var grokControlAuthMode: ControlAuthMode {
+        ControlAuthMode(rawValue: defaults.string(forKey: grokControlAuthModeKey) ?? "")
+            ?? .oauth
+    }
+
     /// When on, each agent family gets its *own* shared Nucleic Control container instead of all
     /// piling into the one `nucleic-control`. The model families can otherwise turn competitive in
     /// a shared sandbox — killing each other's processes ("agenticide") — so this isolates them into
@@ -1322,9 +1337,11 @@ public struct Project: Identifiable, Sendable, Codable, Equatable {
     public var name: String
     public var rootPath: String
     public var defaultBranch: GitRef
-    /// The branch autoship merges this project's sessions into. `nil` → the project root
-    /// repo's `defaultBranch` (the default). A per-session override (`Session.shipBranch`)
-    /// takes precedence over this. See `resolvedAutoShipBranch`.
+    /// Where autoship sends this project's sessions: the branch it merges them into, or
+    /// `ShipDestination.pushToken` to push each session's own branch to its default upstream
+    /// instead of merging. `nil` → the project root repo's `defaultBranch` (the default). A
+    /// per-session override (`Session.shipBranch`) takes precedence over this. See
+    /// `resolvedAutoShipDestination`.
     public var autoShipBranch: GitRef?
     public var defaultBackend: BackendID?
     /// Override for where session worktrees are created. `nil` → the default
@@ -1376,9 +1393,20 @@ public struct Project: Identifiable, Sendable, Codable, Equatable {
     /// Whether this project is currently archived (hidden from the active list).
     public var isArchived: Bool { archivedAt != nil }
 
-    /// The branch autoship merges this project's sessions into, resolved: the configured
-    /// `autoShipBranch` if set, else the project root repo's `defaultBranch`.
-    public var resolvedAutoShipBranch: GitRef { autoShipBranch ?? defaultBranch }
+    /// What autoship does with this project's sessions, resolved: the configured
+    /// `autoShipBranch` if set (which may be `ShipDestination.pushToken`), else a merge into the
+    /// project root repo's `defaultBranch`.
+    public var resolvedAutoShipDestination: ShipDestination {
+        guard let autoShipBranch else { return .merge(defaultBranch) }
+        return ShipDestination(stored: autoShipBranch.value)
+    }
+
+    /// The branch this project's sessions are measured against, resolved: the configured
+    /// `autoShipBranch` if it names one, else the project root repo's `defaultBranch`. Push
+    /// destinations name no branch, so they fall through to `defaultBranch` here.
+    public var resolvedAutoShipBranch: GitRef {
+        resolvedAutoShipDestination.branch ?? defaultBranch
+    }
 
     /// Whether this repo lives under Nucleic's control directory (`~/.nucleic/control/`) —
     /// a repo Nucleic clones and manages itself, kept out of iCloud and away from manual

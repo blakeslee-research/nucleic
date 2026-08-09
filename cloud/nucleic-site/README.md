@@ -46,3 +46,11 @@ already is; `nucleic-edge` serves `api.` / `relay.` on the same zone.
 
 To publish edits later, just change the files in `website/` and re-run `npm run deploy` — it
 rebuilds `dist/` (minifying) before uploading.
+
+## CI
+
+Gitea Actions deploys on push to `main`/`dev` when `website/` or `cloud/nucleic-site/`
+changes (or via manual dispatch): [`.gitea/workflows/site-deploy.yml`](../../.gitea/workflows/site-deploy.yml).
+
+Requires the `CLOUDFLARE_API_TOKEN` repository secret (same token as the runner Worker
+deploy — Workers Scripts + Workers Routes edit on the `blakeslee.xyz` zone).

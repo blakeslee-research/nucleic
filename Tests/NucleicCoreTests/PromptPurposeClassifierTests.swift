@@ -52,6 +52,46 @@ import Testing
         #expect(HeuristicPurposeClassifier.classify("   \n  ") == .general)
     }
 
+    /// A stated adversarial stance is HIGH on a single phrase — the documented exception to the
+    /// two-hit rule. It's the one label the user says outright, no layer below can answer with
+    /// it, and the routing row behind it is the strongest analytical model on every lane.
+    @Test func statedAdversarialStanceReadsAsAdversarialReview() {
+        for prompt in [
+            "Adversarial review of the merge queue design, please",
+            "Red team this auth flow before we ship it",
+            "Poke holes in my migration plan",
+            "Play devil's advocate on the caching approach",
+            "Try to break the new worktree merge logic",
+            "Review this adversarially and tell me what falls over",
+        ] {
+            let verdict = HeuristicPurposeClassifier.classify(prompt)
+            #expect(
+                verdict.purpose == .adversarialReview, "\(prompt) → \(verdict.purpose)")
+            #expect(verdict.confidence == .high, "\(prompt) → \(verdict.confidence)")
+        }
+    }
+
+    /// A bare adversarial *word* is subject matter as often as it is a stance, and a false
+    /// positive spends the top tier — so without a review keyword beside it, it only adds
+    /// weight to the review bucket and the model layers still get their say.
+    @Test func bareAdversarialWordDoesNotSpendTheTopTier() {
+        for prompt in [
+            "Add an adversarial example generator to the training pipeline",
+            "Write a fuzzer that throws adversarial inputs at the parser",
+        ] {
+            let verdict = HeuristicPurposeClassifier.classify(prompt)
+            #expect(
+                verdict.purpose != .adversarialReview, "\(prompt) → \(verdict.purpose)")
+        }
+    }
+
+    /// The label is heuristic-only in both directions: it is never offered to a model layer,
+    /// and a model that emits it anyway is not believed.
+    @Test func adversarialReviewIsNotAModelLabel() {
+        #expect(!PromptPurpose.classifiable.contains(.adversarialReview))
+        #expect(PromptPurpose.fromClassifierToken("ADVERSARIAL") == nil)
+    }
+
     @Test func pastedErrorShapeReadsAsDebugging() {
         let verdict = HeuristicPurposeClassifier.classify(
             "Thread 1: Fatal error: Unexpectedly found nil at AppDelegate.swift:88")

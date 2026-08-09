@@ -8,6 +8,11 @@ public enum RiskClassifier {
         switch toolName {
         case "Read", "Glob", "Grep", "LS", "NotebookRead":
             return .readOnly
+        case ToolSearchOutput.toolName:
+            // MCP tool *discovery*: reads the connected servers' tool metadata and returns it.
+            // Nothing is invoked, so it never needs to prompt — the tool that actually calls a
+            // discovered tool (grok's `use_tool`) is a different tool and stays unrecognized.
+            return .readOnly
         case "Edit", "Write", "MultiEdit", "NotebookEdit", "TodoWrite":
             return .write
         case "WebFetch", "WebSearch":
@@ -110,6 +115,11 @@ public enum RiskClassifier {
             if let query = input["query"]?.stringValue {
                 return "Search: \(truncated(query))"
             }
+        case ToolSearchOutput.toolName:
+            if let query = input["query"]?.stringValue {
+                return "Find tools: \(truncated(query))"
+            }
+            return "Find tools"
         case ExitPlanMode.toolName, PlanReview.toolName, PlanReview.qualifiedToolName:
             return "Review plan"
         default:
@@ -133,7 +143,7 @@ public enum RiskClassifier {
             if let path = input["notebook_path"]?.stringValue { return path }
         case "WebFetch":
             if let url = input["url"]?.stringValue { return url }
-        case "WebSearch":
+        case "WebSearch", ToolSearchOutput.toolName:
             if let query = input["query"]?.stringValue { return query }
         case ExitPlanMode.toolName, PlanReview.toolName, PlanReview.qualifiedToolName:
             // The plan body itself (Markdown source) rather than the escaped-JSON input, so the

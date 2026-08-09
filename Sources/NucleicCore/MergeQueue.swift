@@ -34,23 +34,35 @@ public enum ShipKind: Sendable, Equatable {
     case workerHandoff
 }
 
-/// A request to merge one session's branch into a target branch.
+/// What a request does with the session's work — the queued form of `ShipDestination`.
+public enum ShipMode: Sendable, Equatable {
+    /// Squash/merge the session's branch into `ShipRequest.target` (the historical behavior).
+    case merge
+    /// Push the session's own branch to its default upstream; merge nothing. The request's
+    /// `target` is then the session's *own* branch, which keeps serialization per-chat — two
+    /// pushes of the same branch can't race, and pushes never queue behind unrelated merges.
+    case push
+}
+
+/// A request to ship one session: merge its branch into a target branch, or publish it.
 public struct ShipRequest: Sendable, Equatable {
     public let sessionID: SessionID
     public let projectID: ProjectID
     public let target: GitRef
     public let strategy: IntegrationStrategy
     public let kind: ShipKind
+    public let mode: ShipMode
 
     public init(
         sessionID: SessionID, projectID: ProjectID, target: GitRef,
-        strategy: IntegrationStrategy, kind: ShipKind = .autoship
+        strategy: IntegrationStrategy, kind: ShipKind = .autoship, mode: ShipMode = .merge
     ) {
         self.sessionID = sessionID
         self.projectID = projectID
         self.target = target
         self.strategy = strategy
         self.kind = kind
+        self.mode = mode
     }
 
     /// Serialization key: requests sharing a key are processed strictly one-at-a-time.
@@ -70,6 +82,10 @@ public enum ShipStatus: Sendable, Equatable {
     case merging
     /// Landed cleanly; `commit` is the new target tip.
     case merged(commit: String)
+    /// Published cleanly (`ShipMode.push`): the branch is on `remote` (e.g. `origin/feature`) at
+    /// `commit`. Nothing was merged, so — unlike `.merged` — this doesn't release the session's
+    /// file locks; its work hasn't landed in the parent branch.
+    case pushed(remote: String, commit: String)
     /// Aborted on conflict — branch intact, nothing overwritten. Paths are the clashes.
     case conflicted([String])
     /// The integrator threw (e.g. the main tree was dirty). Branch intact.
@@ -81,7 +97,7 @@ public enum ShipStatus: Sendable, Equatable {
     var isTerminal: Bool {
         switch self {
         case .queued, .merging: return false
-        case .merged, .conflicted, .failed, .skipped: return true
+        case .merged, .pushed, .conflicted, .failed, .skipped: return true
         }
     }
 }

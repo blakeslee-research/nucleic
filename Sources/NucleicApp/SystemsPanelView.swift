@@ -247,12 +247,10 @@ struct SidebarSystemsPanel: View {
                 .contentShape(Rectangle())
                 .onTapGesture {
                     guard usage != nil else { return }
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        if isExpanded {
-                            expandedContainerIDs.remove(entry.id)
-                        } else {
-                            expandedContainerIDs.insert(entry.id)
-                        }
+                    if isExpanded {
+                        expandedContainerIDs.remove(entry.id)
+                    } else {
+                        expandedContainerIDs.insert(entry.id)
                     }
                 }
                 // The Control tab's CPU/RAM meters, revealed by tapping the row. Stale readings
@@ -267,10 +265,16 @@ struct SidebarSystemsPanel: View {
                     }
                     .padding(.leading, 14)
                     .opacity(isStale ? 0.55 : 1)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
+                    // A plain fade, not a move: sliding from the top edge draws the meters over
+                    // the name row on the way in and out. The row's clip below turns the animated
+                    // height change into a downward wipe, so the meters only ever paint inside
+                    // the space the row has actually grown into.
+                    .transition(.opacity)
                 }
             }
             .padding(.vertical, 5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .clipped()
             .animation(.easeInOut(duration: 0.28), value: isExpanded)
         }
     }

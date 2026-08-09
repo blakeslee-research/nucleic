@@ -605,6 +605,7 @@ func computeNucleicCoreExcludes() -> [String] {
         "MacVM/MacVMEngine+Computer.swift",
         "MacVM/MacVMEngine+ComputerAgent.swift",
         "MacVM/MacVMEngine+ConsentGrant.swift",
+        "MacVM/MacVMEngine+GitCredentials.swift",
         "MacVM/MacVMEngine+HostPaths.swift",
         "MacVM/MacVMEngine+InstallApps.swift",
         "MacVM/MacVMEngine+InstallPackages.swift",

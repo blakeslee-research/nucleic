@@ -62,6 +62,18 @@ struct GitTestRepo {
         try await git.checked(["rev-parse", ref], in: cwd ?? root)
     }
 
+    /// Give the repo a real remote to push to: a bare repo beside it, wired up as `origin`
+    /// (or `name`). A local path needs no credentials or network, so the push tests exercise the
+    /// genuine `git push` / `ls-remote` code path rather than a stub. Returns the bare repo's path.
+    @discardableResult
+    func addBareRemote(name: String = "origin") async throws -> String {
+        let path = (container as NSString).appendingPathComponent("\(name).git")
+        try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+        try await git.checked(["init", "--bare"], in: path)
+        try await git.checked(["remote", "add", name, path], in: root)
+        return path
+    }
+
     func cleanup() {
         try? FileManager.default.removeItem(atPath: container)
     }

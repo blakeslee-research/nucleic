@@ -16,6 +16,8 @@ import Testing
             .agentLoginBegin(WireAgentLoginBegin(
                 requestID: "r1", provider: .claude, boundLoopbackPort: 49_312)),
             .agentLoginBegin(WireAgentLoginBegin(requestID: "r2", provider: .codex)),
+            .agentLoginBegin(WireAgentLoginBegin(
+                requestID: "r4", provider: .grok, boundLoopbackPort: 51_234)),
             .agentLoginCallback(WireAgentLoginCallback(
                 requestID: "r1", code: "authcode", state: "st")),
             .agentLoginCallback(WireAgentLoginCallback(requestID: "r3", code: "code#state")),
@@ -53,6 +55,28 @@ import Testing
         for msg in msgs {
             #expect(try roundTrip(msg) == msg)
         }
+    }
+
+    /// The backend→provider map the device and the host both route sign-in through. Grok is a
+    /// brokered provider like Claude and Codex (it used to own its own auth); a backend Nucleic
+    /// can't broker maps to nil so the UI withholds the affordance rather than starting the wrong
+    /// flow.
+    @Test func providerMapsFromBackend() {
+        #expect(AgentLoginProvider.forBackend(.claudeCode) == .claude)
+        #expect(AgentLoginProvider.forBackend(.codex) == .codex)
+        #expect(AgentLoginProvider.forBackend(.codexExec) == .codex)
+        #expect(AgentLoginProvider.forBackend(.grok) == .grok)
+        #expect(AgentLoginProvider.forBackend(.opencode) == nil)
+    }
+
+    /// Raw-string-backed on purpose: a provider a newer host advertises must decode on an older
+    /// device (which then simply can't broker it), never fail the frame.
+    @Test func unknownProviderStillDecodes() throws {
+        let future = AgentLoginProvider(rawValue: "gemini")
+        let decoded = try roundTrip(WireAgentLoginBegin(requestID: "r", provider: future))
+        #expect(decoded.provider == future)
+        #expect(future != .grok)
+        #expect(AgentLoginProvider(rawValue: "grok") == .grok)
     }
 
     @Test func resultSuccessIsAbsentError() {

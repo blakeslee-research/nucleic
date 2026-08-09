@@ -30,6 +30,11 @@ private let macvmLog = Logger(subsystem: "com.nucleic", category: "macvm")
 public actor MacVMEngine {
     /// One live macOS guest the engine is currently running.
     struct LiveVM {
+        /// Distinguishes successive VZ instances that reuse the same clone name. Delegate stop
+        /// callbacks are asynchronous, so an old instance can report its stop after a restart has
+        /// already published its replacement; the token keeps that stale event from removing the
+        /// new instance (or detaching its display surface).
+        let lifecycleID: UUID
         #if arch(arm64)
         let instance: MacVMInstance
         /// The native in-guest agent channel for this VM (docs/MACOS_VM_NATIVE_AGENT.md), probed
@@ -538,8 +543,10 @@ public actor MacVMEngine {
         }
 
         let memoryBytes = UInt64(spec.memoryGiB) * 1024 * 1024 * 1024
+        let lifecycleID = UUID()
         live[spec.name] = LiveVM(
-            instance: instance, os: spec.os, bundle: bundle, macAddress: mac, sshUser: spec.sshUser,
+            lifecycleID: lifecycleID, instance: instance, os: spec.os, bundle: bundle,
+            macAddress: mac, sshUser: spec.sshUser,
             ipAddress: nil, memoryCeilingBytes: memoryBytes, startedAt: Date(),
             computerUse: spec.computerUse, hasSurface: willRegisterSurface, canSaveState: canSaveState)
         // The guest is live again — it's no longer disk-suspended, and its frozen still is stale.
@@ -560,7 +567,7 @@ public actor MacVMEngine {
         // VZ delegate reports the stop. The hook hops back onto this actor.
         let name = spec.name
         instance.setOnStop { [weak self] in
-            Task { await self?.handleGuestStopped(name) }
+            Task { await self?.handleGuestStopped(name, lifecycleID: lifecycleID) }
         }
 
         // Wait until the in-guest agent answers over vsock — the readiness gate. First boot of a fresh
@@ -582,11 +589,16 @@ public actor MacVMEngine {
             return (spec.name, ip)
         } catch {
             // The VM came up but the agent never answered — tear it back down so a retry starts clean.
+            // Own this cleanup synchronously; a delayed delegate callback must not detach a later retry.
+            await instance.clearOnStop()
+            if willRegisterSurface { await surfaceHost?.detach(name: spec.name) }
             await instance.stop()
-            live[spec.name] = nil
-            syncBackgroundActivity()
-            signalSlotFreed()  // the reserved slot is freed by this failure — wake a queued boot
-            emitRegistryChanged()
+            if live[spec.name]?.lifecycleID == lifecycleID {
+                live[spec.name] = nil
+                syncBackgroundActivity()
+                signalSlotFreed()  // the reserved slot is freed by this failure — wake a queued boot
+                emitRegistryChanged()
+            }
             throw error
         }
         #else
@@ -597,8 +609,19 @@ public actor MacVMEngine {
     /// Drop a VM the guest stopped on its own (VZ delegate → ``MacVMInstance/setOnStop(_:)``), so a
     /// crashed/powered-off guest doesn't keep consuming a concurrency slot or hold the app-activity
     /// assertion. Idempotent: a no-op if the engine already tore it down.
-    private func handleGuestStopped(_ name: String) {
-        guard let entry = live[name] else { return }
+    /// Whether an asynchronous VZ stop event belongs to the instance currently published under a
+    /// clone name. Kept pure so the restart race has direct regression coverage.
+    nonisolated static func stopEventBelongsToCurrentInstance(
+        currentID: UUID?, eventID: UUID
+    ) -> Bool {
+        currentID == eventID
+    }
+
+    private func handleGuestStopped(_ name: String, lifecycleID: UUID) async {
+        guard let entry = live[name],
+            Self.stopEventBelongsToCurrentInstance(
+                currentID: entry.lifecycleID, eventID: lifecycleID)
+        else { return }
         live[name] = nil
         pauseFrames[name] = nil
         // The guest is gone, and `/tmp` doesn't survive its next boot — so the Managed Git key it
@@ -608,10 +631,10 @@ public actor MacVMEngine {
         syncBackgroundActivity()
         signalSlotFreed()
         emitRegistryChanged()
-        if entry.hasSurface { Task { await surfaceHost?.detach(name: name) } }
+        if entry.hasSurface { await surfaceHost?.detach(name: name) }
         #if arch(arm64)
         if case .available(let client) = entry.agent {
-            Task { await client.close() }
+            await client.close()
         }
         #endif
     }
@@ -685,7 +708,7 @@ public actor MacVMEngine {
     /// setup) leave it `false` so the console stays a faithful mirror of `mac_vm_exec` — not a dumping
     /// ground for the polling probes that would otherwise drown out the user's own output.
     ///
-    /// `timeoutNanos` bounds the wait so a guest command that never exits — a foregrounded server, a
+    /// `timeoutNanos` bounds the wait so an ordinary guest command that never exits — a foregrounded server, a
     /// process blocked on stdin, or the agent's own `… | tail` (which buffers until an EOF that never
     /// comes) — can't wedge the tool call forever the way it used to (there is no timeout on the exec
     /// vsock channel itself). `nil` (the default, used by internal housekeeping) waits unbounded; the
@@ -694,7 +717,8 @@ public actor MacVMEngine {
     /// plus a note, and a nonzero (`-1`) exit code — never an infinite hang.
     public func run(
         name: String, command: String, workdir: String?, env: [String: String] = [:],
-        tap: Bool = false, timeoutNanos: UInt64? = nil
+        tap: Bool = false, timeoutNanos: UInt64? = nil, longRunning: Bool = false,
+        logPath: String? = nil
     ) async throws -> (exitCode: Int32, stdout: String, stderr: String) {
         // Managed Git for the user-facing tool path only. `tap` is exactly the "this is a real
         // `mac_vm_exec`/`linux_vm_exec`" discriminator (internal housekeeping leaves it false), so a VM
@@ -702,7 +726,9 @@ public actor MacVMEngine {
         // wins. See ``gitCredentialEnv(name:)``.
         var env = env
         if tap { env.merge(await gitCredentialEnv(name: name)) { existing, _ in existing } }
-        let handle = try await execHandle(name: name, workdir: workdir, env: env, remoteBody: command)
+        let handle = try await execHandle(
+            name: name, workdir: workdir, env: env, remoteBody: command,
+            longRunning: longRunning, logPath: logPath)
         guard tap else {
             // Untapped (internal) run: just drain both streams concurrently, no background-log echo.
             async let out = Self.collect(handle.stdoutLines)
@@ -774,7 +800,8 @@ public actor MacVMEngine {
         let minutes = nanos / 1_000_000_000 / 60
         return "… mac_vm_exec command exceeded \(minutes)m with no exit and was terminated (its guest "
             + "process was signalled). A headless command must run non-interactively and exit on its own: "
-            + "don't launch a server or foreground a .app that never returns (use mac_vm_computer to drive "
+            + "use `long_running: true` for a server you need to keep while continuing, and don't foreground "
+            + "a .app that never returns (use mac_vm_computer to drive "
             + "a GUI), and don't wrap a long, quiet build in `| tail` — that withholds all output until the "
             + "command finishes. Re-run with a narrower scope if it legitimately needs longer."
     }
@@ -817,10 +844,9 @@ public actor MacVMEngine {
     /// Force-stop the guest (freeing its host RAM) but keep the on-disk clone bundle so the next
     /// `ensureRunning` reboots it without re-installing. Drops the registry entry; best-effort.
     ///
-    /// Cuts virtual power without letting the guest quiesce. That's deliberate — session guests are
-    /// disposable and nothing in their runtime state is retained past a stop, so no grace period is
-    /// spent asking them to halt themselves. (Only base-image maintenance/provisioning still shuts a
-    /// guest down cleanly, via `shutdownBaseGuest`, because the base disk it quiesces is re-cloned.)
+    /// Cuts virtual power without letting the guest quiesce. Explicit stop keeps that immediate
+    /// contract; restart uses ``stopForRestart(name:)`` so a Linux root filesystem is synced and
+    /// unmounted before the same clone is booted again.
     public func stop(name: String) async {
         // A disk-suspended VM holds no running guest and no slot — "stopping" it just discards its saved
         // state so the clone cold-boots next time (matching the stop→reboot contract). Its slot was
@@ -833,11 +859,19 @@ public actor MacVMEngine {
             return
         }
         guard let entry = live[name] else { return }
+        #if arch(arm64)
+        // A host-directed stop owns the cleanup below. Disarm the delegate hook first so its delayed
+        // callback cannot race a replacement instance published under this same name.
+        await entry.instance.clearOnStop()
+        #endif
         if entry.hasSurface { await surfaceHost?.detach(name: name) }
         #if arch(arm64)
         if case .available(let client) = entry.agent { await client.close() }
         await entry.instance.stop()
         #endif
+        // A spontaneous guest stop may have won while clearOnStop was queued. Only clean the entry we
+        // captured; never remove a replacement that arrived across an actor suspension.
+        guard live[name]?.lifecycleID == entry.lifecycleID else { return }
         live[name] = nil
         pauseFrames[name] = nil
         gitCredentialEnvCache[name] = nil  // see `handleGuestStopped`
@@ -980,12 +1014,37 @@ public actor MacVMEngine {
     }
 
     /// Stop then re-boot the guest in place (reuses the clone; reclaims the host RAM a long-running VM
-    /// holds). No-op if the engine never saw this VM. Cuts power rather than asking the guest to halt —
-    /// nothing in the guest's runtime state is retained, and the reboot fscks the clone anyway.
-    public func restart(name: String) async {
-        guard let spec = lastSpec[name] else { await stop(name: name); return }
+    /// holds). Linux clones use an ext2 root filesystem today, so force-cutting power here can leave the
+    /// next boot in filesystem recovery with a black display and a permanent "Booting…" row. Ask the
+    /// root agent to sync and power off first, with a bounded force-stop fallback. Boot failures are
+    /// deliberately thrown so the lifecycle tool cannot claim the VM is running when readiness failed.
+    public func restart(name: String) async throws {
+        guard let spec = lastSpec[name] else {
+            await stop(name: name)
+            throw MacVMError.notRunning(name)
+        }
+        await stopForRestart(name: name)
+        _ = try await ensureRunning(spec)
+    }
+
+    /// Quiesce Linux before a cold restart; retain immediate stop semantics for macOS and for explicit
+    /// `stop`. The command is fire-and-forget because a successful poweroff necessarily drops vsock.
+    private func stopForRestart(name: String) async {
+        #if arch(arm64)
+        if let entry = live[name], entry.os == .linux {
+            // This restart path owns deterministic cleanup through `stop(name:)`; suppress the
+            // spontaneous-stop callback while systemd powers the guest down.
+            await entry.instance.clearOnStop()
+            if let channel = try? await openExecChannel(
+                instance: entry.instance, label: name, workdir: nil, env: [:],
+                remoteBody: "/bin/sync; /usr/bin/systemctl poweroff")
+            {
+                channel.closeStdin()
+                await entry.instance.awaitStopped(timeout: 45)
+            }
+        }
+        #endif
         await stop(name: name)
-        _ = try? await ensureRunning(spec)
     }
 
     /// Stop the guest and delete its on-disk clone bundle. Returns `true` once it's gone (including
@@ -1273,10 +1332,13 @@ public actor MacVMEngine {
     /// `internal` rather than `private` so ``MacVMEngine/installGuestSecrets(name:from:)`` can dispatch
     /// the Managed Git install without going through `run`, which would recurse back into it.
     func execHandle(
-        name: String, workdir: String?, env: [String: String], remoteBody: String
+        name: String, workdir: String?, env: [String: String], remoteBody: String,
+        longRunning: Bool = false, logPath: String? = nil
     ) async throws -> any ProcessHandle {
         #if arch(arm64)
-        return try await openExecChannel(name: name, workdir: workdir, env: env, remoteBody: remoteBody)
+        return try await openExecChannel(
+            name: name, workdir: workdir, env: env, remoteBody: remoteBody,
+            longRunning: longRunning, logPath: logPath)
         #else
         throw MacVMError.unavailable(Self.unsupportedReason ?? "requires Apple silicon")
         #endif
@@ -1288,11 +1350,13 @@ public actor MacVMEngine {
     /// stream binary stdin (``MacVMExecChannel/writeStdinRaw(_:deadline:)``); ``execHandle`` erases it
     /// to `any ProcessHandle` for the ordinary exec path.
     func openExecChannel(
-        name: String, workdir: String?, env: [String: String], remoteBody: String
+        name: String, workdir: String?, env: [String: String], remoteBody: String,
+        longRunning: Bool = false, logPath: String? = nil
     ) async throws -> MacVMExecChannel {
         guard let entry = live[name] else { throw MacVMError.notRunning(name) }
         return try await openExecChannel(
-            instance: entry.instance, label: name, workdir: workdir, env: env, remoteBody: remoteBody)
+            instance: entry.instance, label: name, workdir: workdir, env: env,
+            remoteBody: remoteBody, longRunning: longRunning, logPath: logPath)
     }
 
     /// Open an exec channel directly on a ``MacVMInstance`` — for VMs the engine boots OUTSIDE the
@@ -1300,7 +1364,7 @@ public actor MacVMEngine {
     /// only in the error message.
     func openExecChannel(
         instance: MacVMInstance, label: String, workdir: String?, env: [String: String],
-        remoteBody: String
+        remoteBody: String, longRunning: Bool = false, logPath: String? = nil
     ) async throws -> MacVMExecChannel {
         let script = Self.remoteScript(workdir: workdir, env: env, body: remoteBody)
         let box: UncheckedSendableBox<VZVirtioSocketConnection>
@@ -1312,7 +1376,8 @@ public actor MacVMEngine {
             throw MacVMError.agentUnavailable(
                 "could not open an exec channel to \"\(label)\": \(error)")
         }
-        return MacVMExecChannel(connection: box, command: script)
+        return MacVMExecChannel(
+            connection: box, command: script, longRunning: longRunning, logPath: logPath)
     }
     #endif
 
@@ -1647,6 +1712,18 @@ final class MacVMInstance: NSObject, VZVirtualMachineDelegate, @unchecked Sendab
     /// callbacks (hence `fireStop`) run on, so there's no cross-thread access to the reference.
     func setOnStop(_ hook: @escaping @Sendable () -> Void) {
         queue.async { [self] in onStop = hook }
+    }
+
+    /// Disarm the one-shot delegate hook before a host-directed stop/restart. Awaiting the VM queue is
+    /// essential: a plain async assignment would still allow the old hook to fire after its replacement
+    /// had been published under the same clone name.
+    func clearOnStop() async {
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            queue.async { [self] in
+                onStop = nil
+                cont.resume()
+            }
+        }
     }
 
     // VZVirtualMachineDelegate — the guest stopped on its own or errored. Fire the hook (once).

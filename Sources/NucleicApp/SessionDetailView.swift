@@ -1488,11 +1488,11 @@ struct SessionDetailView: View {
     }
 
     /// Combined Merge toggle + destination picker, rendered as one bordered unit so the
-    /// "Merge" action and the branch it ships into read as a single control. The left half
+    /// "Merge" action and where it ships read as a single control. The left half
     /// toggles autoship; once autoship is on, a divider and the destination menu slide out
-    /// within the same border. The destination defaults to the project's autoship branch
-    /// (the project root repo) and can be redirected to any branch; "Project default"
-    /// clears the override.
+    /// within the same border. The destination defaults to the project's autoship setting
+    /// (the project root repo) and can be redirected to any branch — or to **Push**, which
+    /// publishes this chat's own branch instead of merging; "Project default" clears the override.
     private var shipControl: some View {
         let on = session?.autoShip ?? false
         let project = session.flatMap { store.project($0.projectID) }
@@ -1500,9 +1500,12 @@ struct SessionDetailView: View {
         // stale "on" (persisted before this gate, or a project that left control) can still
         // be turned off, so only disable the toggle when off-control AND currently off.
         let controlled = project?.isNucleicControlled == true
-        let inherited = project?.resolvedAutoShipBranch.value ?? "main"
+        let inheritedDestination = project?.resolvedAutoShipDestination ?? .merge(GitRef("main"))
+        let inherited = Self.shipDestinationLabel(inheritedDestination)
         let override = session?.shipBranch
-        let current = (override?.isEmpty == false) ? override! : inherited
+        let destination = (override?.isEmpty == false)
+            ? ShipDestination(stored: override!) : inheritedDestination
+        let current = Self.shipDestinationLabel(destination)
         return HStack(spacing: 0) {
             Button {
                 Task { await store.setOpenSessionAutoShip(!on) }
@@ -1519,7 +1522,9 @@ struct SessionDetailView: View {
             .help(!controlled
                 ? "Autoship requires Nucleic Control — clone or move this project under Nucleic Control to enable it."
                 : (on
-                    ? "Autoship on: when the agent finishes, squash-merge this branch into \(current) via the merge queue (keeps Auto on)."
+                    ? (destination.isPush
+                        ? "Autoship on: when the agent finishes, commit and push this chat's branch to its upstream — nothing is merged (keeps Auto on)."
+                        : "Autoship on: when the agent finishes, squash-merge this branch into \(current) via the merge queue (keeps Auto on).")
                     : "Autoship off: finished work waits for a manual merge."))
             // macOS suppresses .help tooltips on disabled controls, so overlay an enabled,
             // transparent hit area to carry the explanation when Merge is grayed out off-control.
@@ -1538,15 +1543,25 @@ struct SessionDetailView: View {
                 // With the shared border gone, this hairline is the only thing binding Ship to
                 // the branch it ships into — so it stays, trimmed to the shorter row.
                 Divider().frame(height: 11)
-                shipDestinationMenu(inherited: inherited, override: override, current: current)
+                shipDestinationMenu(
+                    inherited: inherited, override: override, destination: destination)
                     .transition(.move(edge: .leading).combined(with: .opacity))
             }
         }
         .fixedSize()
     }
 
-    /// Destination-branch menu nested inside `shipControl`'s shared border.
-    private func shipDestinationMenu(inherited: String, override: String?, current: String) -> some View {
+    /// How a ship destination reads in the picker: a branch name, or "Push" for the publish
+    /// destination (which names no branch — see `ShipDestination`).
+    static func shipDestinationLabel(_ destination: ShipDestination) -> String {
+        destination.branch?.value ?? "Push"
+    }
+
+    /// Ship-destination menu nested inside `shipControl`'s shared border: the project default,
+    /// **Push** (publish this chat's own branch instead of merging), then the branch list.
+    private func shipDestinationMenu(
+        inherited: String, override: String?, destination: ShipDestination
+    ) -> some View {
         Menu {
             Button {
                 Task { await store.setOpenSessionShipBranch(nil) }
@@ -1555,6 +1570,18 @@ struct SessionDetailView: View {
                     Label("Project default (\(inherited))", systemImage: "checkmark")
                 } else {
                     Text("Project default (\(inherited))")
+                }
+            }
+            Divider()
+            // Not a branch, so it sits in its own section above the branch list: this ships by
+            // publishing the chat's branch rather than merging it anywhere.
+            Button {
+                Task { await store.setOpenSessionShipBranch(ShipDestination.pushToken) }
+            } label: {
+                if override == ShipDestination.pushToken {
+                    Label("Push (publish this branch)", systemImage: "checkmark")
+                } else {
+                    Text("Push (publish this branch)")
                 }
             }
             if !shipBranches.isEmpty { Divider() }
@@ -1571,8 +1598,8 @@ struct SessionDetailView: View {
             }
         } label: {
             HStack(spacing: 4) {
-                Image(systemName: "arrow.triangle.merge")
-                Text(current)
+                Image(systemName: destination.isPush ? "arrow.up.circle" : "arrow.triangle.merge")
+                Text(Self.shipDestinationLabel(destination))
                 Image(systemName: "chevron.down").font(.caption2)
             }
             .font(Self.composerControlFont)
@@ -1582,8 +1609,9 @@ struct SessionDetailView: View {
         }
         .menuStyle(.button)
         .buttonStyle(.plain)
-        .help("Destination branch autoship merges this chat into. Defaults to the project's "
-            + "autoship branch (the project root repo).")
+        .help("Where autoship sends this chat: a branch it squash-merges into, or Push to publish "
+            + "this chat's own branch to its upstream without merging. Defaults to the project's "
+            + "autoship setting (the project root repo).")
     }
 
     /// Live autoship status for the open session (from the merge queue), as a header pill.
@@ -1703,15 +1731,19 @@ struct SessionDetailView: View {
         case .queued: return ("Queued to ship", "clock")
         case .merging: return ("Shipping…", "shippingbox")
         case .merged: return ("Shipped", "checkmark.seal")
+        case .pushed(let remote, _): return ("Pushed to \(remote)", "arrow.up.circle.fill")
         case .conflicted: return ("Ship conflict", "exclamationmark.triangle")
         case .failed: return ("Ship failed", "exclamationmark.triangle")
         case .skipped: return nil
         }
     }
 
+    /// The branch the *manual* Integrate commands merge into — `Session.shipBaseBranch`, matching
+    /// `SessionController.integrate`. A "Push" ship destination doesn't redirect these: an explicit
+    /// "Squash & merge" is still a merge, into the next real branch in the precedence.
     private var targetBranch: String {
         guard let session, let project = store.project(session.projectID) else { return "main" }
-        return session.shipDestination(in: project).value
+        return session.shipBaseBranch(in: project).value
     }
 
     /// Refresh the branch list backing the autoship destination picker for the open
@@ -2919,7 +2951,7 @@ struct SessionDetailView: View {
             // Revert is a transcript rewrite, so it's only offered while idle — never mid-turn
             // (the controller also refuses then) and never in an archived chat.
             onRevert: (isBusy || isArchived) ? nil : { revertSeq = $0 },
-            onLogin: startClaudeLogin,
+            onLogin: startAgentLogin,
             onOpenVMMonitor: { panels.revealVMMonitor() },
             // Peer-owned execs run on the owner, where there is no remote Skip command yet.
             onSkip: (isArchived || store.openHostID != nil)
@@ -3238,8 +3270,8 @@ struct SessionDetailView: View {
 
     private func floatingBottomCluster(maxHeight: CGFloat) -> some View {
         VStack(spacing: 0) {
-            // This slot remains mounted while its child transitions, so the fade mask stays fixed
-            // at the composer's top edge instead of travelling with the request contents.
+            // This slot remains mounted while its child transitions, so the clipping viewport
+            // stays fixed at the composer's top edge instead of travelling with the contents.
             ZStack(alignment: .bottom) {
                 // Both cards share one reveal slot, stacked, so a lock wait that coincides with a
                 // permission request grows the same glass instead of opening a second surface.
@@ -3338,8 +3370,8 @@ struct SessionDetailView: View {
                         .transition(ComposerMotion.inputTransition(reduceMotion))
                     }
                 }
-                // The bottom inset is both breathing room and a clear reveal runway. At rest
-                // the card ends before the gradient; in motion its contents pass through it.
+                // The bottom inset is both breathing room and a clear reveal runway. In motion,
+                // the card passes through that runway before the viewport clips it.
                 // Dropped to zero when the slot is empty, so an idle composer's glass is exactly
                 // the composer — the insets belong to the cards, not to the slot.
                 .padding(.horizontal, hasComposerRevealContent ? 8 : 0)
@@ -3350,14 +3382,12 @@ struct SessionDetailView: View {
             // its height can now change, so the outer glass grows straight upward instead of the
             // request resolving from an intrinsic point into its final horizontal footprint.
             .frame(maxWidth: .infinity, alignment: .bottom)
-            .mask(alignment: .bottom) {
-                VStack(spacing: 0) {
-                    Color.black
-                    LinearGradient(
-                        colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
-                        .frame(height: 8)
-                }
-            }
+            // `BoundedComposerReveal` is a ScrollView, so it already clips cards moving through
+            // this reveal viewport. An alpha mask here used to add an 8pt dissolve, but it also
+            // forced the entire popup (including text and controls) through an offscreen texture.
+            // On Retina displays that texture was occasionally sampled between pixels, making
+            // Workers and the other composer popups visibly softer than the composer below.
+            .clipped()
             composer
                 .layoutPriority(1)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
@@ -3509,11 +3539,15 @@ struct SessionDetailView: View {
             // attachments) and can be cancelled individually; they still send as one combined turn.
             if let queued = session?.queuedMessages, !queued.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
-                    // Keep Interject beside the oldest queued message. An overlay anchored to the
-                    // stack tracked its bottom edge as later messages arrived, leaving the first
-                    // pill needlessly short and putting the action beside the last one instead.
+                    // Earlier messages move up as follow-ups arrive; keep their pills on ordinary
+                    // queue rows and anchor Interject to the stable bottom row beside the newest
+                    // message. With one queued message, that message is both oldest and newest.
+                    ForEach(queued.dropLast()) { message in
+                        queuedMessageBar(message)
+                            .padding(.trailing, sendButtonWidth + 8)
+                    }
                     HStack(alignment: .center, spacing: 8) {
-                        queuedMessageBar(queued[0])
+                        queuedMessageBar(queued[queued.index(before: queued.endIndex)])
                             .frame(maxWidth: .infinity, alignment: .leading)
                         if store.openHostID == nil {
                             Button("Interject") {
@@ -3521,13 +3555,10 @@ struct SessionDetailView: View {
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
-                            .tint(.red)
+                            // Softer than system red so the label doesn't glare in the composer.
+                            .tint(Color(hue: 0.0, saturation: 0.52, brightness: 0.72))
                             .help("Interject: interrupt the current run and send the queued messages now")
                         }
-                    }
-                    ForEach(queued.dropFirst()) { message in
-                        queuedMessageBar(message)
-                            .padding(.trailing, sendButtonWidth + 8)
                     }
                 }
             }
@@ -4195,16 +4226,13 @@ struct SessionDetailView: View {
         Task { await store.noteToOpenSession("Revealed worktree in Finder", icon: "folder") }
     }
 
-    /// Start the browser sign-in for this chat's provider through Nucleic's credential broker —
-    /// Codex (ChatGPT) for the Codex backends, Claude otherwise. The provider's browser page is
-    /// theirs; no terminal or manual CLI command is exposed.
-    private func startClaudeLogin() {
-        switch session?.backend {
-        case .codex, .codexExec:
-            Task { await store.loginCodex() }
-        default:
-            Task { await store.loginClaude() }
-        }
+    /// Start the browser sign-in for this chat's provider through Nucleic's credential broker.
+    /// The provider's browser page is theirs; no terminal or manual CLI command is exposed.
+    /// `store.login(forBackend:)` owns the provider mapping, so a backend Nucleic can't broker is
+    /// a no-op here rather than silently starting the *wrong* provider's flow.
+    private func startAgentLogin() {
+        guard let backend = session?.backend else { return }
+        Task { await store.login(forBackend: backend) }
     }
 
     private func copyToClipboard(_ string: String?, note: String) {
@@ -4856,9 +4884,7 @@ struct ProjectMisrouteBar: View {
 
     private var offeredContent: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(
-                "This chat is running in \(alert.fromProjectName), but the agent went looking in "
-                    + "\(targetName). The run was stopped before anything was edited.")
+            Text(explanation)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -4900,6 +4926,17 @@ struct ProjectMisrouteBar: View {
                 .tint(palette.accent)
                 .keyboardShortcut(.defaultAction)
             }
+        }
+    }
+
+    private var explanation: String {
+        switch alert.match.evidence {
+        case .toolAccess:
+            return "This chat is running in \(alert.fromProjectName), but the agent went looking "
+                + "in \(targetName). The run was stopped before anything was edited."
+        case .promptKnowledge:
+            return "This chat is running in \(alert.fromProjectName), but the prompt names a file "
+                + "known only to \(targetName). The run was stopped before anything was edited."
         }
     }
 
@@ -5681,7 +5718,6 @@ private struct ApprovalDetailHeightKey: PreferenceKey {
 struct BoundedComposerReveal: ViewModifier {
     let maxHeight: CGFloat
     @State private var contentHeight: CGFloat = 0
-    @State private var topFadeDepth: CGFloat = 0
 
     func body(content: Content) -> some View {
         ScrollView(.vertical) {
@@ -5705,29 +5741,9 @@ struct BoundedComposerReveal: ViewModifier {
         .defaultScrollAnchor(.bottom)
         .scrollBounceBehavior(.basedOnSize)
         .onPreferenceChange(ComposerRevealContentHeightKey.self) { contentHeight = $0 }
-        // Only the first few points of scroll matter, so the clamp lives in the transform and the
-        // action stops firing once the fade is at depth.
-        .onScrollGeometryChange(for: CGFloat.self) { geometry in
-            ComposerRevealLayout.topFadeDepth(
-                scrollOffset: geometry.contentOffset.y + geometry.contentInsets.top)
-        } action: { _, depth in
-            topFadeDepth = depth
-        }
-        // The overflowing card scrolls up under the card's own top edge. Slicing it there cuts
-        // glyphs in half against the glass; dissolving it instead reads as content passing
-        // *beneath* the edge — the same treatment the transcript gets where it runs under the
-        // floating composer. The fade ramps in over the first few points of scroll, so a card
-        // parked at its top keeps a crisp edge and never looks gratuitously dimmed at rest.
-        .mask(alignment: .top) { revealTopFade }
-    }
-
-    private var revealTopFade: some View {
-        VStack(spacing: 0) {
-            LinearGradient(
-                colors: [.black.opacity(0), .black], startPoint: .top, endPoint: .bottom)
-                .frame(height: topFadeDepth)
-            Color.black
-        }
+        // ScrollView supplies the overflow clipping itself. Keeping the popup out of an alpha
+        // mask is important: masking rasterizes the whole subtree and softens glyphs even when
+        // the fade has zero depth and the card is sitting still.
     }
 }
 
@@ -5736,17 +5752,6 @@ struct BoundedComposerReveal: ViewModifier {
 enum ComposerRevealLayout {
     static func height(contentHeight: CGFloat, maxHeight: CGFloat) -> CGFloat {
         min(max(0, contentHeight), max(0, maxHeight))
-    }
-
-    /// How deep the top dissolve reaches for a given scroll offset. Zero while the card is parked
-    /// at its top (nothing is hidden up there, so nothing should be softened), growing to
-    /// `maxTopFadeDepth` over the first few points of scroll — the fade arrives with the first
-    /// content that goes under the edge rather than snapping on. Overscroll bounce reads negative;
-    /// it clamps to zero.
-    static let maxTopFadeDepth: CGFloat = 22
-
-    static func topFadeDepth(scrollOffset: CGFloat) -> CGFloat {
-        min(maxTopFadeDepth, max(0, scrollOffset))
     }
 }
 

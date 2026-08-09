@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Terms of Service — Nucleic</title>
 <meta name="description" content="The terms for using Nucleic — mission control for a fleet of coding agents. Beta software, provided as-is; you stay responsible for reviewing the work your agents do." />
-<meta name="theme-color" content="#faf7f3" />
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#faf7f3" />
 <meta name="robots" content="index, follow" />
 
 <!-- atom mark, reused as favicon -->
@@ -152,6 +152,8 @@
   .foot-links a:hover{color:var(--ink)}
   .dotsep{color:var(--line)}
 </style>
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#141118" />
+<link rel="stylesheet" href="/dark-mode.css" />
 </head>
 <body>
 
@@ -317,23 +319,18 @@
 
 <footer>
   <div class="wrap foot">
-    <div class="brand" style="font-size:15px">
-      <svg class="mk" viewBox="0 0 100 100" aria-hidden="true">
-        <g fill="none" stroke-width="7">
-          <ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(80 50 50)" stroke="#7AA7DD"/>
-          <ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(20 50 50)" stroke="#DF619B"/>
-          <ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(140 50 50)" stroke="#C5826F"/>
-        </g>
-      </svg>
-      Nucleic
-    </div>
+    <a class="brand brand-foot" href="https://blakeslee.xyz" target="_blank" rel="noopener noreferrer">
+      <img class="foot-logo foot-logo-light" src="/blakeslee-icon-wordmark-dgreen.svg" alt="Blakeslee Research" width="112" height="45" />
+      <img class="foot-logo foot-logo-dark" src="/blakeslee-icon-wordmark-lgreen.svg" alt="Blakeslee Research" width="112" height="45" />
+    </a>
     <div class="foot-links">
       <a href="/">Home</a>
       <a href="/support.html">Support</a>
       <a href="/privacy.html">Privacy</a>
       <a href="/terms.html">Terms</a>
+      <a href="https://version.blakeslee.xyz/blakeslee-research/nucleic" target="_blank" rel="noopener noreferrer">Source code</a>
     </div>
-    <div class="mono">© 2026 Andrew Blakeslee&nbsp;Moore · Made with Nucleic</div>
+    <div class="mono">© 2026 Blakeslee&nbsp;Research · Made with Nucleic</div>
   </div>
 </footer>
 

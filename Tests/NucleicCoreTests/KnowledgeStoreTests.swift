@@ -88,6 +88,19 @@ struct KnowledgeStoreTests {
         #expect(second.addedAnchors == 0)
     }
 
+    @Test func anchorPathsReturnsDistinctSortedFileIndex() async throws {
+        let store = try makeStore()
+        _ = try await store.add(KnowledgeAddRequest(entities: [
+            entity("Zed", anchors: [
+                KnowledgeAnchorUpsert(path: "Sources/Z.swift"),
+                KnowledgeAnchorUpsert(path: "Sources/A.swift"),
+            ]),
+            entity("Another", anchors: [KnowledgeAnchorUpsert(path: "Sources/A.swift")]),
+        ]))
+
+        #expect(try await store.anchorPaths() == ["Sources/A.swift", "Sources/Z.swift"])
+    }
+
     @Test func addNeverReclassifiesAnExistingEntity() async throws {
         let store = try makeStore()
         _ = try await store.add(KnowledgeAddRequest(entities: [
@@ -836,5 +849,19 @@ struct KnowledgeStoreTests {
         // A fresh store for the same project starts empty.
         let reopened = try await manager.store(for: projectID)
         #expect(try await reopened.digest().entityCount == 0)
+    }
+
+    @Test func managerAnchorLookupDoesNotCreateAnAbsentGraph() async throws {
+        let root = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("knowledge-manager-anchor-tests-\(UUID().uuidString)",
+                                    isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let manager = KnowledgeStoreManager()
+        await manager.setRootDirectory(root)
+        let projectID = ProjectID.generate()
+
+        #expect(try await manager.existingAnchorPaths(for: projectID).isEmpty)
+        let path = await manager.databasePath(for: projectID)
+        #expect(!FileManager.default.fileExists(atPath: path))
     }
 }

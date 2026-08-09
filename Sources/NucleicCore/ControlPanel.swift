@@ -122,16 +122,21 @@ public struct CommandInterceptorEvent: Identifiable, Sendable, Equatable {
 public struct AutoshipEntry: Identifiable, Sendable, Equatable {
     public let id: SessionID
     public let title: String
-    /// The branch this session ships into (e.g. `dev`).
+    /// Where this session ships: the branch it merges into (e.g. `dev`), or the upstream it
+    /// publishes to (e.g. `origin/nucleic/fix-login`) when `isPush`.
     public let target: String
     /// Latest merge-queue status, or nil for "armed, nothing in flight yet".
     public let status: ShipStatus?
+    /// Whether this session's ship destination publishes its own branch rather than merging
+    /// (`ShipDestination.push`) — the row's verb and glyph follow it.
+    public let isPush: Bool
 
-    public init(id: SessionID, title: String, target: String, status: ShipStatus?) {
+    public init(id: SessionID, title: String, target: String, status: ShipStatus?, isPush: Bool = false) {
         self.id = id
         self.title = title
         self.target = target
         self.status = status
+        self.isPush = isPush
     }
 }
 

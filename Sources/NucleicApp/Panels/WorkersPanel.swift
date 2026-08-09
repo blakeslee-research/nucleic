@@ -116,12 +116,12 @@ struct WorkersPanel: View {
                     .foregroundStyle(AppTheme.orchestra)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(name)
-                        .font(.caption.weight(.semibold))
+                        .font(.body.weight(.semibold))
                         .foregroundStyle(AppTheme.primaryText)
                         .lineLimit(1)
                     if let purpose, !purpose.isEmpty {
                         Text(purpose)
-                            .font(.caption2)
+                            .font(.caption)
                             .foregroundStyle(AppTheme.softTextDim)
                             .lineLimit(1)
                     }
@@ -137,7 +137,10 @@ struct WorkersPanel: View {
 
             ForEach(Array(workers.enumerated()), id: \.element.id) { index, worker in
                 workerRow(worker, waitingOn: nil)
-                if index < workers.count - 1 { Divider().padding(.leading, 9) }
+                    // Recess the whole session row (status dot, title/status, live line, and
+                    // disclosure control) so it reads as a child of the batch heading above.
+                    .padding(.leading, 14)
+                if index < workers.count - 1 { Divider().padding(.leading, 23) }
             }
         }
     }

@@ -94,21 +94,73 @@ struct GRDBMetadataStoreTests {
 
         // No overrides, no parentRef → the project root repo's default branch.
         session.parentRef = nil
-        #expect(session.shipDestination(in: project) == GitRef("main"))
+        #expect(session.shipDestination(in: project) == .merge(GitRef("main")))
 
         // A nested child (parentRef set, no overrides) ships into its parent branch.
         session.parentRef = "nucleic/parent"
-        #expect(session.shipDestination(in: project) == GitRef("nucleic/parent"))
+        #expect(session.shipDestination(in: project) == .merge(GitRef("nucleic/parent")))
 
         // A project autoship branch overrides the parentRef fallback.
         project.autoShipBranch = GitRef("staging")
-        #expect(session.shipDestination(in: project) == GitRef("staging"))
+        #expect(session.shipDestination(in: project) == .merge(GitRef("staging")))
 
         // A per-session override beats the project setting; blank/whitespace is ignored.
         session.shipBranch = "  "
-        #expect(session.shipDestination(in: project) == GitRef("staging"))
+        #expect(session.shipDestination(in: project) == .merge(GitRef("staging")))
         session.shipBranch = "release"
-        #expect(session.shipDestination(in: project) == GitRef("release"))
+        #expect(session.shipDestination(in: project) == .merge(GitRef("release")))
+    }
+
+    @Test func shipDestinationResolvesPushTokenAtEitherLevel() {
+        var project = makeProject()  // defaultBranch == "main"
+        var session = makeSession(projectID: project.id)
+        session.parentRef = "nucleic/parent"
+
+        // The project set to Push: every session inherits it, but the base branch — what the
+        // work is still measured against — falls through to the parentRef.
+        project.autoShipBranch = GitRef(ShipDestination.pushToken)
+        #expect(session.shipDestination(in: project) == .push)
+        #expect(session.shipBaseBranch(in: project) == GitRef("nucleic/parent"))
+
+        // A per-session branch override beats the project's Push.
+        session.shipBranch = "release"
+        #expect(session.shipDestination(in: project) == .merge(GitRef("release")))
+        #expect(session.shipBaseBranch(in: project) == GitRef("release"))
+
+        // A per-session Push beats the project's branch, and the base falls through to it.
+        project.autoShipBranch = GitRef("staging")
+        session.shipBranch = ShipDestination.pushToken
+        #expect(session.shipDestination(in: project) == .push)
+        #expect(session.shipBaseBranch(in: project) == GitRef("staging"))
+
+        // Both levels Push: base branch falls all the way through to the parentRef.
+        project.autoShipBranch = GitRef(ShipDestination.pushToken)
+        #expect(session.shipDestination(in: project) == .push)
+        #expect(session.shipBaseBranch(in: project) == GitRef("nucleic/parent"))
+
+        // …and to the project default when there's no parent either.
+        session.parentRef = nil
+        #expect(session.shipBaseBranch(in: project) == GitRef("main"))
+    }
+
+    @Test func shipDestinationTokenRoundTrips() {
+        #expect(ShipDestination(stored: ShipDestination.pushToken) == .push)
+        #expect(ShipDestination.push.stored == ShipDestination.pushToken)
+        #expect(ShipDestination.push.branch == nil)
+        #expect(ShipDestination.push.isPush)
+
+        // Anything else is a branch, round-tripping unchanged.
+        #expect(ShipDestination(stored: "main") == .merge(GitRef("main")))
+        #expect(ShipDestination(stored: "main").stored == "main")
+        #expect(ShipDestination(stored: "main").branch == GitRef("main"))
+        #expect(!ShipDestination(stored: "main").isPush)
+
+        // The project-level resolution mirrors it.
+        var project = makeProject()
+        #expect(project.resolvedAutoShipDestination == .merge(GitRef("main")))
+        project.autoShipBranch = GitRef(ShipDestination.pushToken)
+        #expect(project.resolvedAutoShipDestination == .push)
+        #expect(project.resolvedAutoShipBranch == GitRef("main"))  // falls back to the default
     }
 
     @Test func autoshipDestinationOverridesRoundTrip() async throws {
@@ -130,14 +182,15 @@ struct GRDBMetadataStoreTests {
         try await store.saveSession(session)
         let loaded = try await store.loadSession(id: session.id)
         #expect(loaded?.shipBranch == "release")  // v17 round-trip
-        #expect(loaded?.shipDestination(in: project) == GitRef("release"))  // session override wins
+        // session override wins
+        #expect(loaded?.shipDestination(in: project) == .merge(GitRef("release")))
 
         // Clearing the session override falls back to the project's autoship branch.
         session.shipBranch = nil
         try await store.saveSession(session)
         let reloaded = try await store.loadSession(id: session.id)
         #expect(reloaded?.shipBranch == nil)
-        #expect(reloaded?.shipDestination(in: project) == GitRef("staging"))
+        #expect(reloaded?.shipDestination(in: project) == .merge(GitRef("staging")))
     }
 
     @Test func pullRequestFieldsRoundTrip() async throws {

@@ -91,7 +91,8 @@ public struct RoutingNote: Sendable, Equatable {
 /// Purpose × level → concrete (model, effort). The routing knowledge is a hand-encoded
 /// matrix grounded in July-2026 model research (see the plan's research table and the
 /// per-cell comments): Opus 5 carries the heavy Claude lane and is allowed past `high` only
-/// at the top of the two rows that reward it (`debugging`/`review` at Max); GPT-5.6 Sol owns
+/// at the top of the three rows that reward it (`debugging`/`adversarialReview` at Max on its
+/// `max` effort, `review` at Max on `xhigh`); GPT-5.6 Sol owns
 /// the backend lane at high+; Fable 5 is reserved for the two long-horizon Max cells
 /// (`planning`, `refactor`); Grok 4.5 is the tertiary lane everywhere and the *preferred* one
 /// on the two cheapest quick-fix cells; Luna only where a light model can't hurt. Every cell
@@ -528,6 +529,21 @@ public enum IntelligenceRouter {
             .balanced: [.init("gpt-5.6-sol", "medium", competence: 88),      .init("claude-opus-5", "high", competence: 91),       .init("grok-4.5", "medium", competence: 80)],
             .deep:     [.init("gpt-5.6-sol", "high", competence: 91),        .init("claude-opus-5", "high", competence: 91),       .init("grok-4.5", "high", competence: 83)],
             .max:      [.init("gpt-5.6-sol", "high", competence: 91),        .init("claude-opus-5", "xhigh", competence: 94),      .init("grok-4.5", "high", competence: 83)],
+        ],
+        // The one row that does not cheapen at the low stops. Everywhere else the slider buys a
+        // smaller model for a smaller ask; here the ask is "find what's wrong with this", and a
+        // model that isn't strong enough to see the flaw doesn't return a cheaper answer — it
+        // returns "looks fine", which is worse than no review at all. So the model is the
+        // strongest analytical lane at every stop and the level buys reasoning depth on it:
+        // effort climbs through the row and Opus is allowed its `max` at the top, the same
+        // exception Debugging earns for the same reason. Grok stays the tertiary lane, capped
+        // at its own ceiling.
+        .adversarialReview: [
+            .quick:    [.init("claude-opus-5", "high", competence: 91),      .init("gpt-5.6-sol", "high", competence: 91),         .init("grok-4.5", "high", competence: 83)],
+            .light:    [.init("claude-opus-5", "high", competence: 91),      .init("gpt-5.6-sol", "high", competence: 91),         .init("grok-4.5", "high", competence: 83)],
+            .balanced: [.init("claude-opus-5", "high", competence: 91),      .init("gpt-5.6-sol", "high", competence: 91),         .init("grok-4.5", "high", competence: 83)],
+            .deep:     [.init("claude-opus-5", "high", competence: 91),      .init("gpt-5.6-sol", "xhigh", competence: 94),        .init("grok-4.5", "high", competence: 83)],
+            .max:      [.init("claude-opus-5", "max", competence: 96),       .init("gpt-5.6-sol", "xhigh", competence: 94, ultraEligible: true), .init("grok-4.5", "high", competence: 83)],
         ],
         .writing: [
             .quick:    [.init("gpt-5.6-luna", "low", competence: 62),        .init("claude-sonnet-5", "low", competence: 72),      .init("grok-4.5", "low", competence: 70)],

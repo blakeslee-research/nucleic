@@ -91,6 +91,13 @@ struct NucleicApp: App {
                 openURL: { url in
                     Task { @MainActor in NSWorkspace.shared.open(url) }
                 })
+            // Grok (x.ai) sign-in — same Nucleic-mediated OAuth, writing ~/.grok/auth.json. x.ai
+            // registers an RFC 8252 loopback redirect, so the port is ephemeral; also no paste
+            // fallback (x.ai has no console-redirect page to paste from).
+            let grokCredentialBroker = GrokCredentialBroker(
+                openURL: { url in
+                    Task { @MainActor in NSWorkspace.shared.open(url) }
+                })
             let macVMManager = MacVMManager()
             // Shared conflict coordinator: every backend consults it from the edit gate.
             // MCP tool; the store registers itself as its arbiter at startup (see `.task`).
@@ -105,6 +112,7 @@ struct NucleicApp: App {
                 containerManager: containerManager,
                 claudeCredentialBroker: claudeCredentialBroker,
                 codexCredentialBroker: codexCredentialBroker,
+                grokCredentialBroker: grokCredentialBroker,
                 macVMManager: macVMManager, conflictCoordinator: conflictCoordinator,
                 githubService: githubService
             ) { session in
@@ -145,10 +153,13 @@ struct NucleicApp: App {
                         oauthTokenProvider: { await claudeCredentialBroker.freshAccessToken() })
                 case .grok:
                     // Grok is a first-class headless provider: `grok -p` with native NDJSON,
-                    // native resume, and explicit `--reasoning-effort`.
+                    // native resume, and explicit `--reasoning-effort`. It receives the same
+                    // platform MCP tool surface as Claude, advertised through the project
+                    // config file `grok` reads at startup (it has no MCP command-line flag).
                     return GrokBuildBackend(
                         conflictCoordinator: conflictCoordinator,
                         containerManager: containerManager,
+                        macVMManager: macVMManager,
                         approvalServerRegistry: approvalServerRegistry)
                 case .opencode, .openclaw, .hermes, .cursorAgent, .acp:
                     // ACP agents (`opencode acp`, `openclaw acp`, `hermes acp`,
@@ -421,6 +432,17 @@ struct NucleicApp: App {
                     CovalenceMeshViewerWindowController.shared.open(store: store)
                 }
                 .keyboardShortcut("m", modifiers: [.command, .option])
+                // The current project's knowledge graph (docs/KNOWLEDGE_GRAPH.md). Per-project,
+                // so it needs a current project — disabled on the home screen and for the
+                // ephemeral Scratch project, which has no graph.
+                Button("Knowledge Graph") {
+                    if let project = store.currentProject {
+                        KnowledgeGraphViewerWindowController.shared.open(
+                            store: store, project: project)
+                    }
+                }
+                .keyboardShortcut("k", modifiers: [.command, .option])
+                .disabled(store.currentProject.map { !store.hasKnowledgeGraph($0.id) } ?? true)
             }
         }
         Settings {

@@ -36,10 +36,12 @@ agent for computer-use at all** — only for `exec`.
 agent's wire protocol (`VMAgentCore.AgentWire` / `MacVMAgentWire`) byte-for-byte: NDJSON over
 `AF_VSOCK` port **2035**. It implements just the two ops the host reaches in for:
 
-- `ping` → `{ok, version:2, os:"linux", displays, readiness}` (readiness is always-true — Linux
+- `ping` → `{ok, version:3, os:"linux", displays, readiness}` (readiness is always-true — Linux
   computer-use needs no in-guest permission).
 - `exec` → the streaming shell-exec sub-protocol `MacVMExecChannel` speaks: run `/bin/sh -c <command>`,
-  stream base64 `o`/`e`/`x` frames, honor host `i`/`eof`/`sig` frames.
+  stream base64 `o`/`e`/`x` frames, honor host `i`/`eof`/`sig` frames. Protocol v3's optional
+  `longRunning` + `logPath` fields detach the command as a process-group leader and return its guest
+  PID immediately while output continues in the named log.
 
 The AX-semantic ops (`ax_dump`, `ax_press`, …) are macOS-only and have no Linux equivalent; the engine
 short-circuits them with a "use screenshot + pixel actions" message for Linux guests.

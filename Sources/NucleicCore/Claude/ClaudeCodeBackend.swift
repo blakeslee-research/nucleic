@@ -3480,8 +3480,9 @@ public actor ClaudeCodeBackend: AgentBackend {
                 input: .object([
                     "command": .string(call.command),
                     "reason": .string(call.reason),
+                    "long_running": .bool(call.longRunning),
                 ]),
-                title: "Run in macOS VM: \(Self.oneLine(call.command))",
+                title: "\(call.longRunning ? "Start in" : "Run in") macOS VM: \(Self.oneLine(call.command))",
                 risk: .hostExec,
                 createdAt: configuration.now())
             emit(.approvalRequested(request), nativeType: "mcp/tools/call")
@@ -3543,18 +3544,25 @@ public actor ClaudeCodeBackend: AgentBackend {
                 manager: manager, name: name)
             emit(
                 .note(NoteEvent(
-                    text: "Running in the macOS VM: \(Self.oneLine(call.command))",
+                    text: "\(call.longRunning ? "Starting a long-running process" : "Running") in the macOS VM: \(Self.oneLine(call.command))",
                     icon: "play.fill")),
                 nativeType: nil)
             // Bound the wait with the same timeout host_exec uses: a guest command that never exits (a
             // foregrounded server, a stdin-blocked process, a long build piped through `| tail`) must not
             // wedge the tool call forever — the exec vsock channel has no timeout of its own. On timeout
             // the guest process is signalled and the agent gets its partial output plus a note.
+            let logPath = call.longRunning ? Self.longRunningVMLogPath() : nil
             let result = try await manager.run(
                 name: name, command: call.command, workdir: guestWorkdir,
-                timeoutNanos: configuration.hostCommandTimeoutNanos)
+                timeoutNanos: configuration.hostCommandTimeoutNanos,
+                longRunning: call.longRunning, logPath: logPath)
             // Pull nash's spooled shell-event batches out of the guest and into the feed (NASH.md M5).
             await drainVMShellEvents(vmName: name, environment: .macVM(name: name))
+            if call.longRunning, result.exitCode == 0, let logPath,
+                let pid = Self.longRunningPID(from: result.stdout)
+            {
+                return .started(pid: pid, logPath: logPath)
+            }
             return .ran(exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr)
         } catch {
             return .denied(message: Self.vmBootErrorMessage(error, kind: "macOS"))
@@ -3865,8 +3873,9 @@ public actor ClaudeCodeBackend: AgentBackend {
                 input: .object([
                     "command": .string(call.command),
                     "reason": .string(call.reason),
+                    "long_running": .bool(call.longRunning),
                 ]),
-                title: "Run in Linux VM: \(Self.oneLine(call.command))",
+                title: "\(call.longRunning ? "Start in" : "Run in") Linux VM: \(Self.oneLine(call.command))",
                 risk: .hostExec,
                 createdAt: configuration.now())
             emit(.approvalRequested(request), nativeType: "mcp/tools/call")
@@ -3928,7 +3937,7 @@ public actor ClaudeCodeBackend: AgentBackend {
                 manager: manager, name: name)
             emit(
                 .note(NoteEvent(
-                    text: "Running in the Linux VM: \(Self.oneLine(call.command))",
+                    text: "\(call.longRunning ? "Starting a long-running process" : "Running") in the Linux VM: \(Self.oneLine(call.command))",
                     icon: "play.fill")),
                 nativeType: nil)
             let mountPrep =
@@ -3937,9 +3946,17 @@ public actor ClaudeCodeBackend: AgentBackend {
             let wrapped = mountPrep
                 + MacVMSpec.workdirPrefix([guestWorkdir, sharePath, guestMountRoot])
                 + call.command
-            let result = try await manager.run(name: name, command: wrapped, workdir: nil)
+            let logPath = call.longRunning ? Self.longRunningVMLogPath() : nil
+            let result = try await manager.run(
+                name: name, command: wrapped, workdir: nil,
+                longRunning: call.longRunning, logPath: logPath)
             // Pull nash's spooled shell-event batches out of the guest and into the feed (NASH.md M4).
             await drainVMShellEvents(vmName: name, environment: .linuxVM(name: name))
+            if call.longRunning, result.exitCode == 0, let logPath,
+                let pid = Self.longRunningPID(from: result.stdout)
+            {
+                return .started(pid: pid, logPath: logPath)
+            }
             return .ran(exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr)
         } catch {
             return .denied(message: Self.vmBootErrorMessage(error, kind: "Linux"))
@@ -4190,8 +4207,12 @@ public actor ClaudeCodeBackend: AgentBackend {
                     message: "No \(label) VM exists yet to restart — run a command to boot one first.")
             }
             announceLifecycleTransition("Restarting the \(label) VM…", icon: "arrow.clockwise")
-            await manager.restart(name: vmName)
-            return .ok(state: "running", message: "Restarted the \(label) VM.")
+            do {
+                try await manager.restart(name: vmName)
+                return .ok(state: "running", message: "Restarted the \(label) VM.")
+            } catch {
+                return .denied(message: Self.vmBootErrorMessage(error, kind: label))
+            }
 
         case "kill", "remove":
             // Narrate only when there's a clone to delete.
@@ -4921,6 +4942,20 @@ public actor ClaudeCodeBackend: AgentBackend {
         let flat = command.replacingOccurrences(of: "\n", with: " ")
             .trimmingCharacters(in: .whitespaces)
         return flat.count <= max ? flat : String(flat.prefix(max - 1)) + "…"
+    }
+
+    /// Guest-local destination for a detached VM command's stdout/stderr. `/tmp` exists on both VM
+    /// families and the random suffix prevents concurrent launches from sharing a log.
+    static func longRunningVMLogPath(id: UUID = UUID()) -> String {
+        "/tmp/nucleic-vm-exec-\(id.uuidString.lowercased()).log"
+    }
+
+    /// The detached guest exec protocol returns its process-group leader PID as the only stdout line.
+    static func longRunningPID(from stdout: String) -> Int32? {
+        guard let token = stdout.split(whereSeparator: { $0.isWhitespace }).first,
+            let pid = Int32(token), pid > 1
+        else { return nil }
+        return pid
     }
 
     // MARK: - Helpers

@@ -156,8 +156,22 @@ struct ToolPayloadReference: Sendable {
     let revision: UInt64
     let content: JSONValue
     let isError: Bool
+    /// The tool that produced `content`, when the payload has a parse worth applying to it —
+    /// currently MCP tool discovery, whose raw JSON is mostly `input_schema`. nil (and every
+    /// other tool) renders the result text as it arrived.
+    var tool: String? = nil
 
     nonisolated func displayBody(mode: Mode = .ordinary) -> DisplayBody? {
+        // A discovery result renders as its parsed tool list rather than the JSON payload. Done
+        // before `resultText`, so the schema blobs are never materialized into a display string.
+        if tool == ToolSearchOutput.toolName, !isError,
+            let parsed = ToolSearchOutput.parse(content)
+        {
+            let capped = TranscriptRow.cappedOutput(parsed.displayText)
+            return DisplayBody(
+                text: capped.text, elidedBytes: capped.elided, isError: false,
+                isCancelled: false, isMarkdown: false)
+        }
         var text = TranscriptRow.resultText(content)
         if mode == .workerReport, let envelope = Self.workerEnvelope(text) {
             if envelope.denied {
@@ -175,7 +189,11 @@ struct ToolPayloadReference: Sendable {
             elidedBytes: capped.elided,
             isError: isError && cancelled == nil,
             isCancelled: cancelled != nil,
-            isMarkdown: !isError && capped.text.contains("```"))
+            // A worker/subagent report is agent prose, so it's Markdown whether or not it
+            // happens to fence anything — bullets, `code` spans and links are the common case.
+            // Ordinary tool output is raw text a Markdown pass would mangle (a diff's leading
+            // `-`, a glob's `*`), so there it still takes a fence to opt in.
+            isMarkdown: !isError && (mode == .workerReport || capped.text.contains("```")))
     }
 
     fileprivate struct WorkerEnvelope {
@@ -499,7 +517,8 @@ struct TranscriptCardPresentationBuilder {
     ) -> ToolCardPresentation {
         let hasOutput = result.map { $0.isError || resultHasText($0.content) } ?? false
         let payload = hasOutput ? result.map {
-            ToolPayloadReference(revision: revision, content: $0.content, isError: $0.isError)
+            ToolPayloadReference(
+                revision: revision, content: $0.content, isError: $0.isError, tool: call.name)
         } : nil
         let cancelled = result.flatMap { resultPrefix($0.content) }
             .flatMap(TranscriptRow.canceledResultNote) != nil
@@ -595,7 +614,7 @@ struct TranscriptCardPresentationBuilder {
         let searchSummary = call.name == "Grep"
             ? HeuristicSummary.toolGroupLines([call], relativeTo: worktreeRoot)
                 .first.map(HeuristicSummary.terminated)
-            : nil
+            : toolSearchSummary(call: call, result: result)
         return ToolCardPresentation(
             toolCallID: call.toolCallID,
             revision: revision,
@@ -617,6 +636,19 @@ struct TranscriptCardPresentationBuilder {
             delegatedPlan: delegatedPlan,
             orchestraExchange: orchestraExchange,
             alwaysVisibleMarkdown: markdown)
+    }
+
+    /// The collapsed headline for an MCP tool-discovery call, once its result lands: what was
+    /// asked for and what came back ("Tools for “linear issue” · 3 tools · linear"). Until then
+    /// (and for every other tool) nil, so the card keeps the ordinary "ToolSearch <query>" line.
+    private static func toolSearchSummary(call: ToolCall, result: ToolResult?) -> String? {
+        guard call.name == ToolSearchOutput.toolName, let result, !result.isError,
+            let parsed = ToolSearchOutput.parse(result.content)
+        else { return nil }
+        guard let query = call.input["query"]?.stringValue, !query.isEmpty else {
+            return parsed.summary
+        }
+        return "Tools for “\(query)” · \(parsed.summary)"
     }
 
     private static func makeGroup(

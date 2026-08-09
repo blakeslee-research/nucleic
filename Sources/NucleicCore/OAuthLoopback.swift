@@ -29,11 +29,16 @@ final class OAuthLoopback: @unchecked Sendable {
 
     /// The loopback URL to hand the provider as `redirect_uri`.
     let redirectURI: String
+    /// The port actually bound — the caller's `redirect_uri` must name it, and for an ephemeral
+    /// bind only the listener knows it. Grok's client registers `127.0.0.1:<any>`, so its broker
+    /// builds its own redirect from this rather than using `redirectURI`'s `localhost` spelling.
+    let port: UInt16
 
     enum LoopbackError: Error { case cancelled, timedOut }
 
     private init(listener: NWListener, port: UInt16, path: String) {
         self.listener = listener
+        self.port = port
         self.redirectURI = "http://localhost:\(port)\(path)"
     }
 

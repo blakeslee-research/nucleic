@@ -1,0 +1,64 @@
+name: Deploy nucleic website
+
+# THE single deploy path for the nucleic marketing site (cloud/nucleic-site →
+# nucleic.blakeslee.xyz). Source of truth is repo-root website/; the Worker is an
+# assets-only Cloudflare Worker that serves the minified dist/ produced by build.mjs.
+#
+# Triggers:
+#   • website/ or cloud/nucleic-site/ changes on main/dev
+#   • Manual dispatch — re-publish without a content change
+#
+# Auth: CLOUDFLARE_API_TOKEN repo secret (Workers Scripts + Workers Routes edit on the
+# blakeslee.xyz zone) — same secret used by .github/workflows/runner-deploy.yml.
+
+on:
+  push:
+    branches: [main, dev]
+    paths:
+      - website/**
+      - cloud/nucleic-site/**
+      - .gitea/workflows/site-deploy.yml
+  workflow_dispatch:
+
+# One deploy at a time so concurrent pushes don't race wrangler.
+concurrency:
+  group: nucleic-site-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: build + deploy nucleic-site
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: cloud/nucleic-site
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: cloud/nucleic-site/package-lock.json
+
+      - name: Install deps
+        run: npm ci
+
+      # Minify website/ → dist/ and dry-run the Worker bundle (no upload, no auth).
+      - name: Build + dry-run check
+        run: npm run check
+
+      - name: Deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: npm run deploy
+
+      - name: Live smoke (homepage)
+        run: |
+          set -o pipefail
+          code=$(curl -sS -m 15 -o /tmp/site-home.html -w '%{http_code}' \
+            https://nucleic.blakeslee.xyz/)
+          echo "homepage: HTTP $code"
+          test "$code" = 200
+          # Sanity: the minified page still carries the product name.
+          grep -qi 'nucleic' /tmp/site-home.html

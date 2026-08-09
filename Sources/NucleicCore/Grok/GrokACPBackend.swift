@@ -744,7 +744,8 @@ public actor ACPBackend: AgentBackend {
         let rawInput = toolCall["rawInput"] ?? prior?.rawInput ?? .object([:])
         let requestLocations = GrokACPDecoder.locationPaths(toolCall["locations"])
         let locations = requestLocations.isEmpty ? (prior?.locations ?? []) : requestLocations
-        let toolName = GrokACPDecoder.toolName(forKind: kindStr)
+        let rawName = toolCall["toolName"]?.stringValue ?? prior?.rawName
+        let toolName = GrokACPDecoder.toolName(forKind: kindStr, rawName: rawName)
         let input = GrokACPDecoder.normalizedInput(forKind: kindStr, rawInput: rawInput, locations: locations)
 
         func reply(_ decision: Decision) async {

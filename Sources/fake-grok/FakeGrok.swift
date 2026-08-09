@@ -85,6 +85,8 @@ struct FakeGrok {
                 try? await Task.sleep(for: .milliseconds(value["ms"]?.intValue ?? 10))
             case "approval":
                 await performHeadlessApproval(value)
+            case "mcp_tools_list":
+                await performHeadlessMCPToolsList()
             default:
                 die(5, "unknown headless directive \(directive)")
             }
@@ -123,6 +125,53 @@ struct FakeGrok {
         if let expected = directive["expect"]?.stringValue, decision != expected {
             die(4, "expected \(expected), got \(decision)")
         }
+    }
+
+    /// Discover Nucleic's MCP server the way the real `grok` does — from the project
+    /// `.grok/config.toml` in the launch directory — call `tools/list`, and emit the tool names as
+    /// an ordinary assistant text event so the test can assert on what the agent was actually
+    /// offered. Exits non-zero if the config is missing or the server refuses the bearer, which is
+    /// what turns "Grok was never given the tools" back into a failing test.
+    static func performHeadlessMCPToolsList() async {
+        let configPath = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent(".grok/config.toml")
+        guard let toml = try? String(contentsOf: configPath, encoding: .utf8) else {
+            die(5, "no .grok/config.toml in \(FileManager.default.currentDirectoryPath)")
+        }
+        guard let urlText = tomlString(key: "url", in: toml), let url = URL(string: urlText),
+            let authorization = tomlString(key: "Authorization", in: toml)
+        else { die(5, "no nucleic MCP server in .grok/config.toml") }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(authorization, forHTTPHeaderField: "Authorization")
+        request.httpBody = try? JSONValue.object([
+            "jsonrpc": .string("2.0"), "id": .number(1), "method": .string("tools/list"),
+            "params": .object([:]),
+        ]).encodedData()
+        request.timeoutInterval = 60
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+            let http = response as? HTTPURLResponse, http.statusCode == 200,
+            let reply = try? JSONValue(parsing: data),
+            let tools = reply["result"]?["tools"]?.arrayValue
+        else { die(5, "tools/list failed at \(urlText)") }
+
+        let names = tools.compactMap { $0["name"]?.stringValue }.sorted()
+        write(.object([
+            "type": .string("text"), "data": .string("tools: " + names.joined(separator: " ")),
+        ]))
+    }
+
+    /// The value of the first `key = "…"` assignment in a TOML document. Enough for the two keys
+    /// Nucleic writes; this stub does not need a TOML parser.
+    static func tomlString(key: String, in toml: String) -> String? {
+        for line in toml.split(separator: "\n") {
+            let line = line.trimmingCharacters(in: .whitespaces)
+            guard line.hasPrefix(key), line.dropFirst(key.count).hasPrefix(" = ") else { continue }
+            return (try? JSONValue(parsing: Data(line.dropFirst(key.count + 3).utf8)))?.stringValue
+        }
+        return nil
     }
 
     static func pythonLiteral(named name: String, in script: String) -> String? {

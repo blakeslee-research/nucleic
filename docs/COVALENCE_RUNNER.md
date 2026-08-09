@@ -212,16 +212,19 @@
      provisioned, files landed 0600, a real `claude` turn authenticated); the runner→device
      seal + AAD binding and the digest change-gate are unit-tested (`CredentialMeshTests`);
      171 protocol tests green on Linux.
-   - *All seven kinds land:* the vault is table-driven (`RunnerCredentialVault.landings`) —
+   - *All eight kinds land:* the vault is table-driven (`RunnerCredentialVault.landings`) —
      file-native rotating logins (`claude-oauth` → `~/.claude/.credentials.json`, `codex-auth`
-     → `~/.codex/auth.json`, both mirrorable), the Grok config (`~/.grok/config.toml`), and the
-     env-backed secrets (GitHub token + Anthropic/OpenAI/xAI API keys, landed to a 0600
-     nucleic-owned file AND exported as their env var). `CredentialProvider` reads each from the
-     Mac's real source (Keychain OAuth, `ControlAPIKeyStore`/`CodexControlAPIKeyStore`, the
+     → `~/.codex/auth.json`, `grok-auth` → `~/.grok/auth.json`, all three mirrorable), the Grok
+     config (`grok-config` → `~/.grok/config.toml`, non-secret and never rotating, so it rides
+     along but is not mirrorable), and the env-backed secrets (GitHub token +
+     Anthropic/OpenAI/xAI API keys, landed to a 0600 nucleic-owned file AND exported as their
+     env var). `CredentialProvider` reads each from the Mac's real source (Keychain OAuth,
+     `ControlAPIKeyStore`/`CodexControlAPIKeyStore`/`XAIControlAPIKeyStore`, the
      `~/.codex`/`~/.grok` files, `GitHubCredentialStore`, process env), and `landUpdate`
      reconciles a mirrored-back Codex rotation newest-wins by `last_refresh` (`CodexAuthFile`)
-     the way it does Claude by `expiresAt`. The two tables are lockstep-tested
-     (`providerAndVaultKindsAgree`).
+     the way it does Claude by `expiresAt` and Grok by `expires_at` (`GrokAuthFile`, which
+     merges rather than replaces so a foreign issuer entry in `auth.json` survives). The two
+     tables are lockstep-tested (`providerAndVaultKindsAgree`).
    - *Mac UI:* Settings ▸ Covalence ▸ Runner shows a read-only "Credentials shared with
      runners" list (`AppStore.credentialKindsSharedWithRunners`) — what a `credentialNeeded`
      would be answered with, sealed on request.

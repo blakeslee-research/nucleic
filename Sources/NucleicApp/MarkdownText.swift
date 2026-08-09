@@ -28,6 +28,10 @@ struct MarkdownText: View {
     /// it so a response renders on one consistent scale. Defaults to the transcript
     /// prose size (`SessionDetailView.transcriptFontSize`).
     var bodySize: CGFloat = 15
+    /// Overrides the prose color. `MarkdownText` sets its own `foregroundStyle`, so a caller
+    /// that tints its body (a worker card's failure report in `palette.danger`) can't do it
+    /// from the outside — it has to come in here.
+    var textColor: Color? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -46,7 +50,7 @@ struct MarkdownText: View {
         // inherit it, so nothing drifts smaller than the prose around it.
         .font(.system(size: bodySize))
         // Soft off-white (vs. pure white) so chat prose reads calmly at night.
-        .foregroundStyle(AppTheme.primaryText)
+        .foregroundStyle(textColor ?? AppTheme.primaryText)
         // Native transcript rows begin at cached/estimated heights. Markdown is complete
         // content, not a preview: keep its ideal vertical size so the row measurement grows
         // to fit instead of asking Text to satisfy the estimate with ellipses.
@@ -249,6 +253,14 @@ struct MarkdownText: View {
 
     private func inline(_ string: String) -> Text {
         Text(Self.attributedInline(string))
+    }
+
+    /// Styling for a *single* source line, for the collapsed one-line previews on cards whose
+    /// body is Markdown. Drops the leading heading/bullet marker and parses emphasis, `code`
+    /// and links, so a preview reads as prose instead of leaking `**` and backticks. Shares
+    /// the render path's inline cache, so a line previewed then expanded parses once.
+    nonisolated static func previewAttributed(_ line: String) -> AttributedString {
+        attributedInline(inlineSource(for: line) ?? line)
     }
 
     /// Inline-Markdown cache. `AttributedString(markdown:)` is the dominant per-row cost
