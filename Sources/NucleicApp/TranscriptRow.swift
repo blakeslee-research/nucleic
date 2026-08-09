@@ -2012,7 +2012,7 @@ private struct OrchestraExchangeCard: View {
                     .font(.caption2).foregroundStyle(.secondary)
             }
             if !expanded, let preview = collapsedPreview {
-                Text(preview)
+                Text(MarkdownText.previewAttributed(preview))
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -2130,7 +2130,9 @@ private struct OrchestraExchangeCard: View {
             if !grantedScope.isEmpty {
                 Divider().overlay(accent.opacity(0.14))
                 exchangeBody(
-                    label: "Write scope now", text: grantedScope.joined(separator: "\n"))
+                    label: "Write scope now", text: grantedScope.joined(separator: "\n"),
+                    // Paths, not prose: `_` in a filename is not emphasis.
+                    markdown: false)
             }
             if let message {
                 Divider().overlay(accent.opacity(0.14))
@@ -2180,7 +2182,8 @@ private struct OrchestraExchangeCard: View {
     }
 
     private func exchangeBody(
-        label: String, text: String, danger: Bool = false, compact: Bool = false
+        label: String, text: String, danger: Bool = false, compact: Bool = false,
+        markdown: Bool = true
     ) -> some View {
         // Bounded like a tool result body: a worker report can be enormous, and an uncapped Text
         // would stall the visible segment the moment the card is expanded.
@@ -2190,12 +2193,22 @@ private struct OrchestraExchangeCard: View {
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(
                     danger ? AnyShapeStyle(palette.danger) : AnyShapeStyle(.secondary))
-            Text(shown)
-                .font(compact ? .callout : .body)
-                .foregroundStyle(
-                    danger ? AnyShapeStyle(palette.danger) : AnyShapeStyle(AppTheme.primaryText))
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
+            // Both sides of a supervisor exchange are agent prose, so render them as Markdown.
+            // `bodySize` reproduces the `.body`/`.callout` sizes this used before.
+            if markdown {
+                MarkdownText(
+                    markdown: shown,
+                    bodySize: compact ? 12 : 13,
+                    textColor: danger ? palette.danger : nil)
+                    .textSelection(.enabled)
+            } else {
+                Text(shown)
+                    .font(compact ? .callout : .body)
+                    .foregroundStyle(
+                        danger ? AnyShapeStyle(palette.danger) : AnyShapeStyle(AppTheme.primaryText))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
             if elided > 0 { TruncatedOutputNote(elided: elided) }
         }
         .padding(.horizontal, 12).padding(.vertical, compact ? 0 : 10)
@@ -2234,7 +2247,7 @@ private struct OrchestraEventRow: View {
             if expanded {
                 exchangeBody
             } else if let preview = OrchestraExchangeCard.oneLine(event.body) {
-                Text(preview)
+                Text(MarkdownText.previewAttributed(preview))
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -2252,11 +2265,12 @@ private struct OrchestraEventRow: View {
         // would stall the visible segment the moment the row is expanded.
         let (shown, elided) = TranscriptRow.cappedOutput(event.body)
         return VStack(alignment: .leading, spacing: 3) {
-            Text(shown)
-                .font(.callout)
-                .foregroundStyle(
-                    event.kind == .failed ? AnyShapeStyle(palette.danger) : AnyShapeStyle(AppTheme.primaryText))
-                .fixedSize(horizontal: false, vertical: true)
+            // A worker's question or report is agent prose — same Markdown treatment the
+            // transcript gives a response, at the `.callout` size this row used.
+            MarkdownText(
+                markdown: shown,
+                bodySize: 12,
+                textColor: event.kind == .failed ? palette.danger : nil)
                 .textSelection(.enabled)
             if elided > 0 { TruncatedOutputNote(elided: elided) }
         }
@@ -3042,16 +3056,16 @@ private struct SubagentActivityStream: View {
             .padding(.horizontal, 12).padding(.vertical, 6)
             .frame(maxWidth: .infinity, alignment: .leading)
         } else if let fallbackPayload {
-            AsyncToolOutput(payload: fallbackPayload, mode: .workerReport, markdown: false)
+            AsyncToolOutput(payload: fallbackPayload, mode: .workerReport)
                 .padding(.horizontal, 12).padding(.vertical, 10)
         } else if let fallbackReport {
             // Bounded like a tool result body: a subagent can return a huge report, and an
             // uncapped Text would stall its visible segment when revealed.
             let (shown, elided) = TranscriptRow.cappedOutput(fallbackReport)
             VStack(alignment: .leading, spacing: 6) {
-                Text(shown)
-                    .font(.callout)
-                    .foregroundStyle(AppTheme.primaryText)
+                // A report is agent prose: render its headings, lists, links and code the way
+                // the transcript renders a response, at the `.callout` size this row used.
+                MarkdownText(markdown: shown, bodySize: 12)
                     .textSelection(.enabled)
                 if elided > 0 { TruncatedOutputNote(elided: elided) }
             }

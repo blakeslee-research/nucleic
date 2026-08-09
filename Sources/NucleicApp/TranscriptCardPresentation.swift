@@ -175,7 +175,11 @@ struct ToolPayloadReference: Sendable {
             elidedBytes: capped.elided,
             isError: isError && cancelled == nil,
             isCancelled: cancelled != nil,
-            isMarkdown: !isError && capped.text.contains("```"))
+            // A worker/subagent report is agent prose, so it's Markdown whether or not it
+            // happens to fence anything — bullets, `code` spans and links are the common case.
+            // Ordinary tool output is raw text a Markdown pass would mangle (a diff's leading
+            // `-`, a glob's `*`), so there it still takes a fence to opt in.
+            isMarkdown: !isError && (mode == .workerReport || capped.text.contains("```")))
     }
 
     fileprivate struct WorkerEnvelope {

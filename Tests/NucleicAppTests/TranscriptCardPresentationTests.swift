@@ -107,6 +107,49 @@ struct TranscriptCardPresentationTests {
         #expect(body?.isError == false)
     }
 
+    /// A worker/subagent report is agent prose, so the card renders it as Markdown whether or
+    /// not it happens to fence anything — bullets, `code` spans and links are the common shape.
+    @Test func workerReportsAreMarkdownWithoutAFence() {
+        let report = """
+            Created exactly these files:
+
+            - `website/wrangler.jsonc`
+            - [README](https://example.com/readme)
+            """
+        let envelope = try! JSONSerialization.data(
+            withJSONObject: ["ok": true, "output": report])
+        let payload = ToolPayloadReference(
+            revision: 1,
+            content: .string(String(decoding: envelope, as: UTF8.self)),
+            isError: false)
+
+        let body = payload.displayBody(mode: .workerReport)
+        #expect(body?.text == report)
+        #expect(body?.isMarkdown == true)
+    }
+
+    /// Ordinary tool output stays literal: a Markdown pass would eat a diff's leading `-` and a
+    /// glob's `*`, so there it still takes a fence to opt in.
+    @Test func ordinaryToolOutputStillNeedsAFenceToRenderAsMarkdown() {
+        let payload = ToolPayloadReference(
+            revision: 1,
+            content: .string("- removed_line\n+ added_line"),
+            isError: false)
+
+        #expect(payload.displayBody()?.isMarkdown == false)
+        #expect(payload.displayBody(mode: .workerReport)?.isMarkdown == true)
+    }
+
+    /// An errored report is a raw failure message, not prose — it stays literal in both modes.
+    @Test func failedWorkerReportsStayLiteral() {
+        let payload = ToolPayloadReference(
+            revision: 1,
+            content: .string("worker exited: *panic*"),
+            isError: true)
+
+        #expect(payload.displayBody(mode: .workerReport)?.isMarkdown == false)
+    }
+
     @Test func swiftUIViewComparisonDoesNotWalkToolPayloads() {
         let call = ToolCall(toolCallID: "large", name: "Bash", input: ["command": "run"])
         let firstResult = ToolResult(

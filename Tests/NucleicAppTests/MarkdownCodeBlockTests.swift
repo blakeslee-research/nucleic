@@ -40,6 +40,16 @@ struct MarkdownCodeBlockTests {
         #expect(!CodeBlockHorizontalScrollView.routesWheelToTranscript(deltaX: 12, deltaY: 0))
     }
 
+    /// The collapsed one-line preview on a worker/subagent card renders its Markdown rather
+    /// than showing the syntax: the marker goes, the emphasis stays.
+    @Test func collapsedPreviewsRenderInlineMarkdownWithoutTheMarkers() {
+        #expect(String(MarkdownText.previewAttributed("- **Wrangler** config").characters)
+            == "Wrangler config")
+        #expect(String(MarkdownText.previewAttributed("## Goal").characters) == "Goal")
+        #expect(String(MarkdownText.previewAttributed("2. Ship `it`").characters) == "Ship it")
+        #expect(String(MarkdownText.previewAttributed("plain line").characters) == "plain line")
+    }
+
     @Test @MainActor func readOnlySurfaceSizesToEveryLineAndFillsItsViewport() throws {
         let scroll = CodeBlockHorizontalScrollView(frame: NSRect(x: 0, y: 0, width: 480, height: 1))
         scroll.configure(text: "one", fontSize: 15)
