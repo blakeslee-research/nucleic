@@ -359,6 +359,30 @@ The graph is **per project**, so a run gets the tools exactly when it has a proj
 
 Nothing about the graph is gated on Control, on Carbon, or on a Settings toggle.
 
+### 9.1 Every backend, not just Claude
+
+Eligibility is decided once, per project, on the `RunSpec` — but the tools only become *reachable*
+if the backend advertises Nucleic's MCP server to the CLI it spawns, and each provider takes a
+different route there:
+
+| Backend | How the server is advertised |
+| --- | --- |
+| `ClaudeCodeBackend` | `--mcp-config` + the qualified names in `--allowedTools` |
+| `ACPBackend` (OpenCode, OpenClaw, Hermes, Cursor) | `mcpServers` in the `session/new` params |
+| `CodexAppServerBackend` / `CodexExecBackend` | `CodexGateOwnership.nucleicMCPArgs(port:)` on the argv |
+| `GrokBuildBackend` | `[mcp_servers.nucleic]` in the worktree's `.grok/config.toml` — `grok` has no MCP flag, so the project config file is the only per-run route (`GrokMCPConfig`) |
+
+This is a real failure mode, not a formality: a backend that registers handlers but advertises
+nothing gives the agent a briefing that tells it to record what it learned and no tool to record it
+with. Grok shipped that way until 2026-08 and contributed nothing to any project's graph.
+`FakeGrokContractTests.nucleicToolsAreReachableOverTheProjectMCPConfig` is the regression test —
+the stub discovers the server the way the real CLI does and asserts the quartet comes back from
+`tools/list`.
+
+**Known gap:** a *host-run* Codex session (sandboxing off, so `run.container` is nil) takes the
+`else` branch in both Codex backends, which starts no approval server and passes no `mcpArgs` — so
+it has no knowledge tools either. Containerized Codex, which is the default, is unaffected.
+
 ---
 
 ## 10. Limitations & future work

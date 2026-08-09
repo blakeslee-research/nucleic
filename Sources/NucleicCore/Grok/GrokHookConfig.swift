@@ -28,7 +28,7 @@ public struct GrokHookConfig: Sendable {
         try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptPath.path)
         try config(command: scriptPath.path).write(
             to: configPath, atomically: true, encoding: .utf8)
-        addGitExclude(worktreePath: worktreePath, pattern: ".grok/hooks/nucleic-*")
+        GrokWorktreeExclude.add(worktreePath: worktreePath, pattern: ".grok/hooks/nucleic-*")
         return GrokHookConfig(
             configPath: configPath, scriptPath: scriptPath,
             createdGrokDirectory: createdGrokDirectory,
@@ -122,36 +122,4 @@ public struct GrokHookConfig: Sendable {
         "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
-    private static func addGitExclude(worktreePath: String, pattern: String) {
-        let fm = FileManager.default
-        let dotGit = URL(fileURLWithPath: worktreePath).appendingPathComponent(".git")
-        var isDirectory: ObjCBool = false
-        guard fm.fileExists(atPath: dotGit.path, isDirectory: &isDirectory) else { return }
-
-        let infoDirectory: URL
-        if isDirectory.boolValue {
-            infoDirectory = dotGit.appendingPathComponent("info", isDirectory: true)
-        } else if let text = try? String(contentsOf: dotGit, encoding: .utf8),
-            let line = text.split(separator: "\n").first(where: { $0.hasPrefix("gitdir:") })
-        {
-            let gitDirectory = line.dropFirst("gitdir:".count)
-                .trimmingCharacters(in: .whitespaces)
-            let common = gitDirectory.range(of: "/worktrees/").map {
-                String(gitDirectory[..<$0.lowerBound])
-            } ?? gitDirectory
-            infoDirectory = URL(fileURLWithPath: common).appendingPathComponent("info")
-        } else {
-            return
-        }
-
-        try? fm.createDirectory(at: infoDirectory, withIntermediateDirectories: true)
-        let exclude = infoDirectory.appendingPathComponent("exclude")
-        let existing = (try? String(contentsOf: exclude, encoding: .utf8)) ?? ""
-        guard !existing.split(separator: "\n").contains(where: {
-            $0.trimmingCharacters(in: .whitespaces) == pattern
-        }) else { return }
-        let updated = existing + (existing.isEmpty || existing.hasSuffix("\n") ? "" : "\n")
-            + pattern + "\n"
-        try? updated.write(to: exclude, atomically: true, encoding: .utf8)
-    }
 }

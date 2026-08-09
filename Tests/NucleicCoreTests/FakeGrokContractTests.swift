@@ -168,6 +168,59 @@ import Testing
         #expect(parsed.hiddenTools == 12)
     }
 
+    /// End-to-end proof that a Grok turn can actually *reach* Nucleic's own tools.
+    ///
+    /// `grok` has no MCP command-line flag, so the only thing standing between the agent and the
+    /// `nucleic_*` surface is the `.grok/config.toml` this backend writes into the worktree. The
+    /// stub discovers the server exactly as `grok` would — same file, same bearer — and reports
+    /// what `tools/list` offered. This is the regression the knowledge graph was silently losing:
+    /// every Grok session was handed a briefing telling it to record what it learned, with no
+    /// `nucleic_knowledge_add` to record it with.
+    @Test(.timeLimit(.minutes(1))) func nucleicToolsAreReachableOverTheProjectMCPConfig()
+        async throws
+    {
+        let executable = productsDirectory.appendingPathComponent("fake-grok").path
+        let sandbox = try makeSandbox(fixture: """
+            {"__fake__":"mcp_tools_list"}
+            {"type":"end","stopReason":"end_turn","sessionId":"grok-session-mcp"}
+            """)
+        defer { try? FileManager.default.removeItem(at: sandbox.root) }
+
+        let store = try KnowledgeStore.inMemory()
+        let backend = GrokBuildBackend(configuration: .init(executable: executable))
+        let run = RunSpec(
+            sessionID: SessionID(rawValue: "grok-mcp"), worktree: sandbox.worktree.path,
+            prompt: AgentInput(text: "What can you reach?"), model: "grok-build",
+            knowledge: KnowledgeWiring.handlers(
+                resolveStore: { store }, sessionID: SessionID(rawValue: "grok-mcp")),
+            extraEnv: [
+                "FAKE_GROK_FIXTURE": sandbox.fixture.path,
+                "FAKE_GROK_HEADLESS": "1",
+            ])
+
+        var advertised = ""
+        for try await event in backend.start(run) {
+            if case .assistantText(let text) = event.kind, text.text.hasPrefix("tools: ") {
+                advertised = text.text
+            }
+            if case .error(let error) = event.kind {
+                Issue.record("grok turn errored: \(error.message)")
+            }
+        }
+
+        for name in [
+            MCPApprovalServer.knowledgeSearchToolName, MCPApprovalServer.knowledgeGetToolName,
+            MCPApprovalServer.knowledgeAddToolName, MCPApprovalServer.knowledgeEditToolName,
+        ] {
+            #expect(advertised.contains(name), "\(name) missing from [\(advertised)]")
+        }
+
+        // The config is per-turn: it exists only while the child runs, and the worktree is left
+        // exactly as it was found. A leaked block would point later turns at a dead port.
+        #expect(!FileManager.default.fileExists(
+            atPath: sandbox.worktree.appendingPathComponent(".grok/config.toml").path))
+    }
+
     @Test func resumePreservesCapabilitiesAndEffortTranslation() {
         let resume = ResumeSpec(
             sessionID: SessionID(rawValue: "grok-resume"), backendSessionID: "session-1",

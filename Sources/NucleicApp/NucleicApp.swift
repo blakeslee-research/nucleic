@@ -153,10 +153,13 @@ struct NucleicApp: App {
                         oauthTokenProvider: { await claudeCredentialBroker.freshAccessToken() })
                 case .grok:
                     // Grok is a first-class headless provider: `grok -p` with native NDJSON,
-                    // native resume, and explicit `--reasoning-effort`.
+                    // native resume, and explicit `--reasoning-effort`. It receives the same
+                    // platform MCP tool surface as Claude, advertised through the project
+                    // config file `grok` reads at startup (it has no MCP command-line flag).
                     return GrokBuildBackend(
                         conflictCoordinator: conflictCoordinator,
                         containerManager: containerManager,
+                        macVMManager: macVMManager,
                         approvalServerRegistry: approvalServerRegistry)
                 case .opencode, .openclaw, .hermes, .cursorAgent, .acp:
                     // ACP agents (`opencode acp`, `openclaw acp`, `hermes acp`,

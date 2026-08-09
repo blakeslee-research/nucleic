@@ -310,8 +310,27 @@ the wiring, decoder, approval bridge, and tests are hermetic:
   The selected value is passed directly as `--reasoning-effort`; legacy Auto and Orchestra values
   resolve to high for CLI compatibility.
 - **Phase 6 — wiring.** Factory dispatches `.grok → GrokBuildBackend`; Settings names Grok Build.
+- **Phase 6.5 — the Nucleic MCP tool surface.** The hook is only the *approval* seam; it says
+  nothing about what tools exist. `GrokBuildBackend` also calls the shared
+  `ClaudeCodeBackend.registerNucleicTools` on both the container and host paths, so a Grok turn
+  gets the same `nucleic_*` surface every other backend has — the knowledge quartet,
+  `nucleic_ask_user`, `nucleic_review_plan`, `nucleic_monitor`, mesh messaging, `nucleic_worker`,
+  and the host/VM/container execution tools. Advertisement is
+  [`GrokMCPConfig`](../Sources/NucleicCore/Grok/GrokMCPConfig.swift): `grok` has **no MCP
+  command-line flag**, so the only per-run route is a `[mcp_servers.nucleic]` entry in the
+  worktree's `.grok/config.toml`. Unlike the hook, that is a *shared* file, so the entry is written
+  inside sentinel markers — stripped and re-appended on generate (self-healing after a killed
+  turn, since a duplicate table is a TOML parse error) and removed at teardown, leaving any config
+  the user had untouched. Grok reports these calls to the hook under the qualified `server__tool`
+  name (`nucleic__nucleic_knowledge_add`), which `concernsNucleicMCP` auto-allows because the
+  handlers already gate themselves — otherwise every one would prompt twice.
+  Note project MCP config, unlike project hooks, is **not** trust-gated: it loads with or without
+  `GROK_FOLDER_TRUST=0` (verified against 0.2.117 with `grok inspect`).
 - **Phase 7 — tests.** `fake-grok` stub replays a streaming-json fixture and performs the real
-  `/pre-tool-use` round-trip; `FakeGrokContractTests` covers allow + deny end-to-end.
+  `/pre-tool-use` round-trip; `FakeGrokContractTests` covers allow + deny end-to-end, plus an
+  MCP round-trip in which the stub discovers the server from `.grok/config.toml` exactly as `grok`
+  would and asserts `tools/list` offers the knowledge quartet. `GrokMCPConfigTests` covers the
+  config file's blast radius on a worktree that already had one.
 - **Phase 8 — quota.** Credit usage is polled and surfaced everywhere Claude's and Codex's are
   (§6.2).
 
