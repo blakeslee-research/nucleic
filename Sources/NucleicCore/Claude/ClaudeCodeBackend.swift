@@ -4190,8 +4190,12 @@ public actor ClaudeCodeBackend: AgentBackend {
                     message: "No \(label) VM exists yet to restart — run a command to boot one first.")
             }
             announceLifecycleTransition("Restarting the \(label) VM…", icon: "arrow.clockwise")
-            await manager.restart(name: vmName)
-            return .ok(state: "running", message: "Restarted the \(label) VM.")
+            do {
+                try await manager.restart(name: vmName)
+                return .ok(state: "running", message: "Restarted the \(label) VM.")
+            } catch {
+                return .denied(message: Self.vmBootErrorMessage(error, kind: label))
+            }
 
         case "kill", "remove":
             // Narrate only when there's a clone to delete.

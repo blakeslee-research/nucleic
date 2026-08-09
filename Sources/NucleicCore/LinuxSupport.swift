@@ -389,12 +389,12 @@ public actor MacVMManager {
         _ session: SessionID, stillDone: @escaping @Sendable () async -> Bool
     ) {}
     public func teardown(_ session: SessionID, waitForActive: Bool = false) async -> String? { nil }
-    public func restart(_ session: SessionID) async {}
+    public func restart(_ session: SessionID) async throws {}
     public func stop(name: String) async {}
     public func suspend(name: String) async -> Bool { false }
     public func resume(name: String) async -> Bool { false }
     public func takeRestoreFailure(name: String) async -> String? { nil }
-    public func restart(name: String) async {}
+    public func restart(name: String) async throws {}
     public func remove(name: String) async -> Bool { false }
     public func exists(name: String) async -> Bool { false }
     public func isPaused(name: String) async -> Bool { false }

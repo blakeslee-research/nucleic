@@ -53,6 +53,17 @@ import UniformTypeIdentifiers
 
     // MARK: - VM lifecycle tool (mac_vm_control / linux_vm_control) reply framing
 
+    @Test func staleStopEventCannotMatchReplacementInstance() {
+        let old = UUID()
+        let replacement = UUID()
+        #expect(MacVMEngine.stopEventBelongsToCurrentInstance(
+            currentID: old, eventID: old))
+        #expect(!MacVMEngine.stopEventBelongsToCurrentInstance(
+            currentID: replacement, eventID: old))
+        #expect(!MacVMEngine.stopEventBelongsToCurrentInstance(
+            currentID: nil, eventID: old))
+    }
+
     @Test func vmControlReplyWireJSONCarriesStateOrDenial() throws {
         let ok = try JSONValue(parsing: Data(
             MCPApprovalServer.VMControlReply.ok(state: "suspended", message: "frozen").wireJSON().utf8))
@@ -1812,6 +1823,13 @@ import UniformTypeIdentifiers
         #expect(lin == lin.lowercased())
         #expect(lin.hasSuffix(ContainerManager.channelSuffix))
         #expect(lin != mac)  // a session's Linux + macOS clones never collide
+    }
+
+    @Test func backgroundOverlayRequiresAnActiveCLIToolAndNoScreenAction() {
+        #expect(MacVMManager.shouldShowBackgroundOverlay(execCount: 1, computerCount: 0))
+        #expect(!MacVMManager.shouldShowBackgroundOverlay(execCount: 0, computerCount: 0))
+        #expect(!MacVMManager.shouldShowBackgroundOverlay(execCount: 0, computerCount: 1))
+        #expect(!MacVMManager.shouldShowBackgroundOverlay(execCount: 1, computerCount: 1))
     }
 
     /// The narOS-era first-boot provisioner: flavor-driven (desktop bakes everything at image build;

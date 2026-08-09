@@ -4266,9 +4266,9 @@ public final class AppStore: ConflictArbiter {
         return await macVMManager.captureScreenData(name: name)
     }
 
-    /// Whether the named per-session VM is running a headless `mac_vm_exec` command right now with no
-    /// screen-driving (`mac_vm_computer`) action in flight — the guest is working but its screen is
-    /// static. The live monitor polls this to overlay a "Working in the background…" hint so a frozen
+    /// Whether the named per-session VM is running a headless `mac_vm_exec` / `linux_vm_exec` command
+    /// right now with no screen-driving computer action in flight — the guest is working but its screen
+    /// is static. The live monitor polls this to overlay a "Working in the background…" hint so a frozen
     /// frame doesn't read as a hang. `false` when the service isn't wired.
     public func macVMWorkingInBackground(name: String) async -> Bool {
         guard let macVMManager else { return false }
