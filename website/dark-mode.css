@@ -1,5 +1,22 @@
+/* Footer Blakeslee wordmark: dark-green lockup on light, light-green on dark. */
+.foot-logo {
+  display: block;
+  height: 45px;
+  width: auto;
+}
+.foot-logo-dark { display: none; }
+.brand-foot {
+  gap: 0;
+  text-decoration: none;
+  color: inherit;
+}
+a.brand-foot:hover { opacity: .88; }
+
 /* System dark mode. The light palette remains the default in each page. */
 @media (prefers-color-scheme: dark) {
+  .foot-logo-light { display: none; }
+  .foot-logo-dark { display: block; }
+
   :root {
     color-scheme: dark;
     --ink: #f2edf7;
@@ -12,15 +29,23 @@
     --line-2: #2c2632;
   }
 
-  /* Buttons and numbered steps intentionally invert the page palette. */
+  /* Buttons and numbered steps intentionally invert the page palette.
+     Primary buttons keep background:var(--ink) (light in dark mode), so
+     label + SVG icons must switch to dark — including the download split's
+     chevron half, which is a .dl-toggle rather than a .btn. */
   .btn,
   .btn:link,
   .btn:visited,
   .btn:hover,
   .btn:focus,
   .btn:active,
+  .btn svg,
+  .dl-toggle,
   .steps > li::before {
     color: var(--paper);
+  }
+  .dl-toggle {
+    border-left-color: color-mix(in srgb, var(--paper) 22%, var(--ink));
   }
 
   /* App mockups use scoped tokens so they can mirror their native dark modes. */
