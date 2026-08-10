@@ -129,6 +129,9 @@ are read from the registry and resolved indirectly from the environment. SSH
 always uses `BatchMode`, `IdentitiesOnly`, strict host checking, and the pinned
 `GITEA_SSH_KNOWN_HOSTS` value or `GITEA_SSH_KNOWN_HOSTS_FILE`.
 Production API requests use the internal `http://gitea:3000` endpoint.
+For generic runners, set the non-secret Actions variable
+`GITEA_SSH_KNOWN_HOSTS` to `gitea ssh-ed25519 <base64-public-host-key>`; the
+dedicated runner may instead provision that entry in `/etc/ssh/ssh_known_hosts`.
 
 ## Runbooks
 

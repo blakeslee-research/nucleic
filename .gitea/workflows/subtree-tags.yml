@@ -15,7 +15,7 @@ jobs:
       NUCLEIC_SOURCE_URL: ssh://git@gitea:22/blakeslee-research/nucleic.git
       NUCLEIC_CHILD_REMOTE_BASE: ssh://git@gitea:22/blakeslee-research
       GITEA_SSH_KNOWN_HOSTS_FILE: /etc/ssh/ssh_known_hosts
-      GITEA_SSH_HOST_KEY_ALIAS: ssh.version.blakeslee.xyz
+      GITEA_SSH_KNOWN_HOSTS: ${{ vars.GITEA_SSH_KNOWN_HOSTS }}
       NUCLEIC_SUBTREE_SYNC_BOT_SSH_KEY: ${{ secrets.NUCLEIC_SUBTREE_SYNC_BOT_SSH_KEY }}
     steps:
       - name: Verify split and create annotated child tag
@@ -54,8 +54,13 @@ jobs:
           known_file="$scratch/known_hosts"
           install -m 0600 /dev/null "$key_file"
           printf '%s\n' "$NUCLEIC_SUBTREE_SYNC_BOT_SSH_KEY" > "$key_file"
-          install -m 0600 "$GITEA_SSH_KNOWN_HOSTS_FILE" "$known_file"
-          export GIT_SSH_COMMAND="ssh -i $key_file -o BatchMode=yes -o IdentitiesOnly=yes -o HostKeyAlias=$GITEA_SSH_HOST_KEY_ALIAS -o UserKnownHostsFile=$known_file -o StrictHostKeyChecking=yes"
+          if [[ -n "${GITEA_SSH_KNOWN_HOSTS:-}" ]]; then
+            install -m 0600 /dev/null "$known_file"
+            printf '%s\n' "$GITEA_SSH_KNOWN_HOSTS" > "$known_file"
+          else
+            install -m 0600 "$GITEA_SSH_KNOWN_HOSTS_FILE" "$known_file"
+          fi
+          export GIT_SSH_COMMAND="ssh -i $key_file -o BatchMode=yes -o IdentitiesOnly=yes -o UserKnownHostsFile=$known_file -o StrictHostKeyChecking=yes"
 
           # No checkout: refresh the same persistent 4.15 GiB mirror used by
           # reconciliation, then read the projection registry from main.

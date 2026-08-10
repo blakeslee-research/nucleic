@@ -65,10 +65,10 @@ jobs:
       NUCLEIC_CHILD_REMOTE_BASE: ssh://git@gitea:22/blakeslee-research
       GITEA_URL: http://gitea:3000
       GITEA_SSH_HOST: gitea
-      # The internal service presents the same pinned host key as the public
-      # endpoint, whose name is already recorded in the runner's known_hosts.
-      GITEA_SSH_HOST_KEY_ALIAS: ssh.version.blakeslee.xyz
       GITEA_SSH_KNOWN_HOSTS_FILE: /etc/ssh/ssh_known_hosts
+      # Public host keys are not secrets. Set this repository/organization
+      # variable to: gitea ssh-ed25519 <base64-public-host-key>
+      GITEA_SSH_KNOWN_HOSTS: ${{ vars.GITEA_SSH_KNOWN_HOSTS }}
       OWNER: blakeslee-research
       REPO: nucleic
       # One dedicated bot owns all subtree transport and monorepo PR updates.
@@ -98,7 +98,13 @@ jobs:
           trap cleanup EXIT
           install -m 0600 /dev/null "$bootstrap_ssh/id"
           printf '%s\n' "$NUCLEIC_SUBTREE_SYNC_BOT_SSH_KEY" > "$bootstrap_ssh/id"
-          export GIT_SSH_COMMAND="ssh -i $bootstrap_ssh/id -o BatchMode=yes -o IdentitiesOnly=yes -o HostKeyAlias=$GITEA_SSH_HOST_KEY_ALIAS -o UserKnownHostsFile=$GITEA_SSH_KNOWN_HOSTS_FILE -o StrictHostKeyChecking=yes"
+          bootstrap_known_hosts=$GITEA_SSH_KNOWN_HOSTS_FILE
+          if [[ -n "${GITEA_SSH_KNOWN_HOSTS:-}" ]]; then
+            bootstrap_known_hosts="$bootstrap_ssh/known_hosts"
+            install -m 0600 /dev/null "$bootstrap_known_hosts"
+            printf '%s\n' "$GITEA_SSH_KNOWN_HOSTS" > "$bootstrap_known_hosts"
+          fi
+          export GIT_SSH_COMMAND="ssh -i $bootstrap_ssh/id -o BatchMode=yes -o IdentitiesOnly=yes -o UserKnownHostsFile=$bootstrap_known_hosts -o StrictHostKeyChecking=yes"
 
           if [[ ! -e "$NUCLEIC_SYNC_MIRROR/HEAD" ]]; then
             mkdir -p "$(dirname "$NUCLEIC_SYNC_MIRROR")"
