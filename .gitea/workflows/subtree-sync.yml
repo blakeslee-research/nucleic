@@ -123,6 +123,16 @@ jobs:
             git --git-dir="$NUCLEIC_SYNC_MIRROR" fetch --prune origin
           fi
 
+          if ! git --git-dir="$NUCLEIC_SYNC_MIRROR" show-ref --verify --quiet refs/heads/main; then
+            echo "The internal Gitea clone succeeded but did not provide refs/heads/main." >&2
+            echo "Branches visible through $NUCLEIC_SOURCE_URL:" >&2
+            git ls-remote --heads "$NUCLEIC_SOURCE_URL" |
+              awk '{ sub("refs/heads/", "", $2); print "  " $2 }' >&2
+            echo "Heads stored in the mirror:" >&2
+            git --git-dir="$NUCLEIC_SYNC_MIRROR" for-each-ref --format='  %(refname:short)' refs/heads >&2
+            exit 1
+          fi
+
           requested_ref=${INPUT_SOURCE_REF:-}
           if [[ -z "$requested_ref" && "$EVENT_NAME" == push && "$EVENT_REF" == refs/heads/* ]]; then
             requested_ref=$EVENT_REF
@@ -133,8 +143,10 @@ jobs:
           esac
 
           sync_copy=$(mktemp -d "${RUNNER_TEMP:-/tmp}/nucleic-sync-copy.XXXXXXXX")
-          git --git-dir="$NUCLEIC_SYNC_MIRROR" archive "$script_ref" tools/subtree-sync |
-            tar -x -C "$sync_copy"
+          sync_archive="$bootstrap_ssh/sync.tar"
+          git --git-dir="$NUCLEIC_SYNC_MIRROR" archive \
+            --output="$sync_archive" "$script_ref" tools/subtree-sync
+          tar -x -f "$sync_archive" -C "$sync_copy"
 
           args=()
           [[ -z "${INPUT_CHILD:-}" ]] || args+=(--child "$INPUT_CHILD")

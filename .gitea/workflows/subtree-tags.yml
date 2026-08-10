@@ -80,6 +80,15 @@ jobs:
             git --git-dir="$NUCLEIC_SYNC_MIRROR" remote set-url origin "$NUCLEIC_SOURCE_URL"
             git --git-dir="$NUCLEIC_SYNC_MIRROR" fetch --prune origin
           fi
+          if ! git --git-dir="$NUCLEIC_SYNC_MIRROR" show-ref --verify --quiet refs/heads/main; then
+            echo "The internal Gitea clone succeeded but did not provide refs/heads/main." >&2
+            echo "Branches visible through $NUCLEIC_SOURCE_URL:" >&2
+            git ls-remote --heads "$NUCLEIC_SOURCE_URL" |
+              awk '{ sub("refs/heads/", "", $2); print "  " $2 }' >&2
+            echo "Heads stored in the mirror:" >&2
+            git --git-dir="$NUCLEIC_SYNC_MIRROR" for-each-ref --format='  %(refname:short)' refs/heads >&2
+            exit 1
+          fi
 
           git --git-dir="$NUCLEIC_SYNC_MIRROR" show refs/heads/main:tools/subtree-sync/projections.toml > "$scratch/projections.toml"
           mapfile -t projection < <(python3 - "$scratch/projections.toml" "$child" <<'PY'
