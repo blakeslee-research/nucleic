@@ -52,8 +52,7 @@ not liveness. Dry runs and runs with no enabled projections do not mutate it.
 
 ## Taxonomy notes
 
-Owner-approved plan amendment (all projections remain disabled until phased
-enablement):
+Owner-approved plan amendment (projections follow phased enablement):
 
 - **`nash`** — new public-candidate child (MIT, `shell/LICENSE`). Live prefix
   `shell/` needs no restructuring. Activates as Phase 2.5 immediately after
