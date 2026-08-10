@@ -24,6 +24,12 @@ enum SandboxToolDisplay {
         toolName.hasPrefix(mcpPrefix) ? String(toolName.dropFirst(mcpPrefix.count)) : toolName
     }
 
+    /// Approval cards use this to select the source -> destination rendering while accepting both
+    /// qualified MCP names and bare names from older transcript/relay payloads.
+    static func isCopyArtifact(_ toolName: String) -> Bool {
+        bareName(toolName) == "copy_artifact"
+    }
+
     /// The human label that replaces the raw tool name in a card headline. Nil for anything this
     /// file doesn't speak for, so the caller keeps the tool name unchanged.
     static func label(for toolName: String) -> String? {

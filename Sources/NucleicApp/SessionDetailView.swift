@@ -5406,6 +5406,21 @@ struct ApprovalBar: View {
         RiskClassifier.detail(toolName: request.toolName, input: request.input)
     }
 
+    /// The two paths carried by a `copy_artifact` approval. This gate is much easier to audit as
+    /// an explicit host -> worktree transfer than as the generic JSON object: the source is the
+    /// unrestricted side of the permission, while the relative destination is where it will land.
+    /// Only take the pretty path when both required fields are present; a malformed/future payload
+    /// falls back to the complete generic detail below so the approval never hides an argument.
+    private var copyArtifactPaths: (source: String, destination: String)? {
+        guard SandboxToolDisplay.bareName(request.toolName) == MCPApprovalServer.copyArtifactToolName,
+              let source = request.input["source"]?.stringValue,
+              !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let destination = request.input["destination"]?.stringValue,
+              !destination.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return nil }
+        return (source, destination)
+    }
+
     /// A git commit pipeline, when this request is one — rendered as a structured card
     /// (subject + body + steps) instead of a raw command blob. Nil for any other command.
     private var gitBlock: GitCommandSummary.Block? {
@@ -5516,8 +5531,10 @@ struct ApprovalBar: View {
         return PlanReview.plan(from: request.input)
     }
 
-    /// Whether a structured card carries the request's detail — when one does, the title row
-    /// just states the gate and the card supplies the specifics.
+    /// Whether a structured card replaces the request's own summary — when one does, the title
+    /// row just states the gate and the card supplies the specifics. `copy_artifact` deliberately
+    /// stays out of this set: its generated "Copy artifact: filename" title is still useful above
+    /// the source/destination card.
     private var showsCard: Bool {
         gitBlock != nil || shellBlock != nil || hostExecCommand != nil || hostCommandConflict != nil
             || isOperatorAssist || planToApprove != nil
@@ -5630,6 +5647,11 @@ struct ApprovalBar: View {
                     .controlSize(.small)
                     .help("Keep the rich plan visible beside the chat")
                 }
+            } else if let copyArtifactPaths {
+                CopyArtifactApprovalCard(
+                    source: copyArtifactPaths.source,
+                    destination: copyArtifactPaths.destination,
+                    tint: palette.attention)
             } else if !detail.isEmpty, !request.title.contains(detail) {
                 // Full, untruncated content in a monospaced block — the command wraps and
                 // the box fits its content, only scrolling vertically once the content is
@@ -5749,6 +5771,62 @@ struct ApprovalBar: View {
     private func submitPlanRevision() {
         guard let reason = planRevisionReason(planRevision) else { return }
         respond(.deny(reason: reason))
+    }
+}
+
+/// Pretty approval-time rendering for `copy_artifact`. The raw payload is just two paths, but
+/// dumping it as JSON makes the important trust boundary hard to scan (and JSON escaping adds
+/// visual noise). Keep both values verbatim and selectable while naming which side is the host
+/// and which is confined to the worktree.
+private struct CopyArtifactApprovalCard: View {
+    let source: String
+    let destination: String
+    let tint: Color
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            pathRow(
+                label: "Source on host",
+                systemImage: "desktopcomputer",
+                path: source)
+
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.down")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(tint)
+                    .frame(width: 16)
+                Divider()
+            }
+
+            pathRow(
+                label: "Destination in worktree",
+                systemImage: "folder",
+                path: destination)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(tint.opacity(0.06), in: .rect(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(tint.opacity(0.15), lineWidth: 1))
+    }
+
+    private func pathRow(label: String, systemImage: String, path: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: systemImage)
+                .font(.callout)
+                .foregroundStyle(tint)
+                .frame(width: 16)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(label)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Text(path)
+                    .font(.callout.monospaced())
+                    .textSelection(.enabled)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
     }
 }
 
