@@ -130,7 +130,7 @@ always uses `BatchMode`, `IdentitiesOnly`, strict host checking, and the pinned
 `GITEA_SSH_KNOWN_HOSTS` value or `GITEA_SSH_KNOWN_HOSTS_FILE`.
 Production API requests use the internal `http://gitea:3000` endpoint.
 For generic runners, set the non-secret Actions variable
-`INTERNAL_GITEA_SSH_KNOWN_HOSTS` to
+`RUNNERS_SSH_KNOWN_HOSTS` to
 `gitea ssh-ed25519 <base64-public-host-key>`; the
 dedicated runner may instead provision that entry in `/etc/ssh/ssh_known_hosts`.
 

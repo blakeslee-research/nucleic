@@ -15,7 +15,7 @@ jobs:
       NUCLEIC_SOURCE_URL: ssh://git@gitea:22/blakeslee-research/nucleic.git
       NUCLEIC_CHILD_REMOTE_BASE: ssh://git@gitea:22/blakeslee-research
       GITEA_SSH_KNOWN_HOSTS_FILE: /etc/ssh/ssh_known_hosts
-      GITEA_SSH_KNOWN_HOSTS: ${{ vars.INTERNAL_GITEA_SSH_KNOWN_HOSTS }}
+      GITEA_SSH_KNOWN_HOSTS: ${{ vars.RUNNERS_SSH_KNOWN_HOSTS }}
       NUCLEIC_SUBTREE_SYNC_BOT_SSH_KEY: ${{ secrets.NUCLEIC_SUBTREE_SYNC_BOT_SSH_KEY }}
     steps:
       - name: Verify split and create annotated child tag
