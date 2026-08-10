@@ -58,7 +58,7 @@ concurrency:
 
 jobs:
   reconcile:
-    runs-on: nucleic-sync
+    runs-on: ubuntu-latest 
     env:
       NUCLEIC_SYNC_MIRROR: /var/lib/nucleic-sync/nucleic.git
       NUCLEIC_SOURCE_URL: git@ssh.version.blakeslee.xyz:blakeslee-research/nucleic.git
