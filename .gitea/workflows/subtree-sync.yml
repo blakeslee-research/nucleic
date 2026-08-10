@@ -77,6 +77,56 @@ jobs:
       NUCLEIC_SUBTREE_SYNC_BOT_SSH_KEY: ${{ secrets.NUCLEIC_SUBTREE_SYNC_BOT_SSH_KEY }}
       NUCLEIC_SUBTREE_SYNC_BOT_PAT: ${{ secrets.NUCLEIC_SUBTREE_SYNC_BOT_PAT }}
     steps:
+      - name: Install pinned secret scanners
+        env:
+          GITLEAKS_VERSION: 8.29.1
+          TRUFFLEHOG_VERSION: 3.96.0
+        run: |
+          set -euo pipefail
+
+          case "$RUNNER_ARCH" in
+            X64)
+              gitleaks_arch=x64
+              gitleaks_sha256=e4eb209d04e20339d77122a3bdf9cd41351255cfb27ebcb75e85325e04f88924
+              trufflehog_arch=amd64
+              trufflehog_sha256=7105f1cd6577f058a9e39d0578f1a99c8a1e481e4d3512cd8a09acfe22a0fdc0
+              ;;
+            ARM64)
+              gitleaks_arch=arm64
+              gitleaks_sha256=691f826ce7c1c564c9c02d0f9025e8e70803e3816707a4be6224408a06a81eaa
+              trufflehog_arch=arm64
+              trufflehog_sha256=50acd4c7a3b8ebfe5083d8350956057030c44be3515dedd55b45263495c490b2
+              ;;
+            *)
+              echo "Unsupported runner architecture: $RUNNER_ARCH" >&2
+              exit 1
+              ;;
+          esac
+
+          scanner_bin="$RUNNER_TEMP/subtree-sync-bin"
+          scanner_download=$(mktemp -d "$RUNNER_TEMP/subtree-sync-download.XXXXXXXX")
+          trap 'rm -rf -- "$scanner_download"' EXIT
+          mkdir -p "$scanner_bin"
+
+          gitleaks_archive="gitleaks_${GITLEAKS_VERSION}_linux_${gitleaks_arch}.tar.gz"
+          curl -fsSLo "$scanner_download/$gitleaks_archive" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$gitleaks_archive"
+          printf '%s  %s\n' "$gitleaks_sha256" "$scanner_download/$gitleaks_archive" |
+            sha256sum --check --status
+          tar -xzf "$scanner_download/$gitleaks_archive" -C "$scanner_bin" gitleaks
+
+          trufflehog_archive="trufflehog_${TRUFFLEHOG_VERSION}_linux_${trufflehog_arch}.tar.gz"
+          curl -fsSLo "$scanner_download/$trufflehog_archive" \
+            "https://github.com/trufflesecurity/trufflehog/releases/download/v${TRUFFLEHOG_VERSION}/$trufflehog_archive"
+          printf '%s  %s\n' "$trufflehog_sha256" "$scanner_download/$trufflehog_archive" |
+            sha256sum --check --status
+          tar -xzf "$scanner_download/$trufflehog_archive" -C "$scanner_bin" trufflehog
+
+          chmod 0755 "$scanner_bin/gitleaks" "$scanner_bin/trufflehog"
+          echo "$scanner_bin" >> "$GITHUB_PATH"
+          "$scanner_bin/gitleaks" version
+          "$scanner_bin/trufflehog" --version
+
       # No actions/checkout: a fresh checkout would repeatedly transfer the
       # 4.15 GiB pack and would discard the git-subtree --rejoin cache.
       - name: Refresh persistent mirror and run its trusted sync copy
