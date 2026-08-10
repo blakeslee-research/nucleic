@@ -59,7 +59,7 @@ enablement):
   `shell/` needs no restructuring. Activates as Phase 2.5 immediately after
   `nucleic-containerization`. Prerequisite: `nucleic-brush` must be public
   first so `shell/`'s Cargo git-deps on brush resolve from the child.
-- **`nucleic-naros`** — rescoped to public-candidate (MIT). End-state prefix
+- **`naros`** — rescoped to public-candidate (MIT). End-state prefix
   `naros/` consolidates only `os/` plus
   `guest/{nucleic-linux-agent,nucleic-a11y-agent,linux-base,mutter-geometry-helper}`.
   `shell/` is no longer part of the naros consolidation; it projects as `nash`.

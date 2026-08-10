@@ -124,39 +124,39 @@ scan_policy = "pre-publish"
 # into naros/. shell/ is NOT part of this consolidation (it projects as nash).
 # naros/ is the end-state prefix. Public-candidate; license MIT.
 [[children]]
-name = "nucleic-naros"
+name = "naros"
 prefix = "naros"
 enabled = false
 branches = ["dev", "main"]
 visibility_policy = "public-candidate"
 build_cmd = "make test"
-ssh_key_secret = "NUCLEIC_NAROS_BOT_SSH_KEY"
-pat_secret = "NUCLEIC_NAROS_BOT_PAT"
+ssh_key_secret = "NAROS_BOT_SSH_KEY"
+pat_secret = "NAROS_BOT_PAT"
 scan_policy = "every-outbound"
 
 # Phase 8: the prefix is already in its end-state location.
 [[children]]
-name = "nucleic-vm-agent"
+name = "control-vm-agent"
 prefix = "guest/NucleicVMAgent"
 enabled = false
 branches = ["dev", "main"]
 visibility_policy = "private"
 build_cmd = "swift test --disable-automatic-resolution"
-ssh_key_secret = "NUCLEIC_VM_AGENT_BOT_SSH_KEY"
-pat_secret = "NUCLEIC_VM_AGENT_BOT_PAT"
+ssh_key_secret = "CONTROL_VM_AGENT_BOT_SSH_KEY"
+pat_secret = "CONTROL_VM_AGENT_BOT_PAT"
 scan_policy = "pre-publish"
 
 # Phase 9: enable only after the NucleicProtocol extraction into
 # packages/NucleicProtocol. That directory is the end-state prefix.
 [[children]]
-name = "nucleic-protocol"
+name = "covalence-protocol"
 prefix = "packages/NucleicProtocol"
 enabled = false
 branches = ["dev", "main"]
 visibility_policy = "private"
 build_cmd = "swift test --disable-automatic-resolution"
-ssh_key_secret = "NUCLEIC_PROTOCOL_BOT_SSH_KEY"
-pat_secret = "NUCLEIC_PROTOCOL_BOT_PAT"
+ssh_key_secret = "COVALENCE_PROTOCOL_BOT_SSH_KEY"
+pat_secret = "COVALENCE_PROTOCOL_BOT_PAT"
 scan_policy = "pre-publish"
 
 # Phase 10: the prefix is already in its end-state location.
