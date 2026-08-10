@@ -515,10 +515,16 @@ fn cmdsub_output_captured() {
 #[test]
 fn credential_shapes_redacted_in_previews() {
     let sink = Sink::start();
-    let status = run_nash(
+    // Write into a scratch cwd so a leftover creds.txt never lands in the source tree
+    // (a prior revision of this test committed one).
+    let parent = scratch_dir("nash-creds");
+    let status = nash_command(
         &sink,
         "echo 'export TOKEN=ghp_ABCDEFGHIJKLMNOP1234567890abcd' > creds.txt",
-    );
+    )
+    .current_dir(&parent)
+    .status()
+    .unwrap();
     assert_eq!(status.code(), Some(0));
     let events = sink.events_until(|evs| evs.iter().any(|e| e["kind"] == "redirect"));
     let r = events.iter().find(|e| e["kind"] == "redirect").expect("redirect");
@@ -527,6 +533,7 @@ fn credential_shapes_redacted_in_previews() {
     assert!(preview.contains("«redacted»"), "expected redaction marker: {preview:?}");
     // The byte count still reflects the real (unredacted) length on disk.
     assert_eq!(r["bytes"], 48);
+    let _ = std::fs::remove_dir_all(&parent);
 }
 
 #[test]

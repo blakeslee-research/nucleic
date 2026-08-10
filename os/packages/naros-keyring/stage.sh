@@ -1,5 +1,5 @@
-# The public key is materialized by CI from the NAROS_APT_PUBLIC_KEY secret (or by an
-# operator into os/repo/keys/). No key in the tree, no keyring package — skip cleanly.
+# CI fetches the Gitea Debian registry's repository.key and dearmors it into
+# os/repo/keys/. No key in the tree, no keyring package — skip cleanly.
 stage() {
   local dest="$1" key="$OS_DIR/repo/keys/naros-archive-keyring.gpg"
   if [ ! -f "$key" ]; then

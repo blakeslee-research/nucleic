@@ -59,10 +59,10 @@ Wrangler don't support GHCR as a pull source, and any external registry needs an
 none of that — `wrangler containers push` authenticates with the account's
 `CLOUDFLARE_API_TOKEN` and Cloudflare pulls it at deploy time with no further config.
 `.github/workflows/runner-image.yml` does the build + push in CI (below); the base
-`naros-agent` image stays on GHCR because it's only pulled at *build* time (by Docker in
+`naros-agent` image is published to Gitea with a transitional GHCR dual-push because the runner still pulls GHCR at *build* time (by Docker in
 CI), never by Cloudflare. The FROM tag is pinned by the Dockerfile's `NAROS_VERSION` arg,
 whose default must match `os/VERSION` (CI asserts the lockstep) — and the tag exists only
-after `.github/workflows/naros.yml` has published that release, so sequence a version bump
+after `.gitea/workflows/naros.yml` has published that release, so sequence a version bump
 as: naros.yml green first, then this image.
 
 One gate before this image deploys to Cloudflare: `runner-image.yml` must run once (on a

@@ -498,8 +498,9 @@ Mutter build) moves from being a *gate on shipping* to being N5's **acceptance t
   `IMAGE_TAG`, `Project.swift`, runner base pin) becomes one version constant in
   `os/VERSION` propagated by CI, with a CI assertion that `Project.swift`'s pin matches a
   published stable tag (extending the existing tag-lockstep check in NASH.md §12).
-- **CI** (`.github/workflows/naros.yml`): package builds (reusing `nash.yml` artifacts) →
-  apt repo publish to R2 → mmdebstrap per tier × arch → OCI push to GHCR + VM tarball
+- **CI** (`.gitea/workflows/naros.yml`): package builds → Gitea Debian registry plus signed
+  legacy apt repo publish to R2 → mmdebstrap per tier × arch → OCI push to the Gitea registry
+  plus transitional GHCR dual-push + VM tarball
   artifact → test suites (§10). Runner image CI continues in `runner-image.yml`, now
   FROM naros-agent.
 
@@ -525,7 +526,7 @@ os/
   images/                      # (N2) per-tier extras: agent CLI layer, playwright layer,
                                #   runner Dockerfile once rebased
 shell/naros-init/              # init crate, in the existing cargo workspace
-.github/workflows/naros.yml    # binaries → debs → repo → rootfs → smoke → GHCR index
+.gitea/workflows/naros.yml     # binaries → debs → repo → rootfs → smoke → Gitea registry index + transitional GHCR dual-push
 docs/NAROS.md                  # this doc
 ```
 

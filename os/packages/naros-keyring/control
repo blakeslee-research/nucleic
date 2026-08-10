@@ -7,6 +7,6 @@ Priority: optional
 Description: narOS apt archive keyring and source entry (NAROS.md §3.2)
  The narOS apt repository's signing public key
  (/usr/share/keyrings/naros-archive-keyring.gpg) plus the deb822 source entry
- for apt.naros.nucleic.blakeslee.xyz pinned to that key. Installing this on
+ for the version.blakeslee.xyz Debian registry, pinned to its per-owner repository key. Installing this on
  any Debian-family
  system enables `apt install naros-tier-agent` conversion (NAROS.md §7.3).

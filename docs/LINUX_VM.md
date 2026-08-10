@@ -110,10 +110,10 @@ storageRoot/
   > sources — a VM could ship the deb build and boot the GHCR build — so the overlay was collapsed and
   > apt is now the single source of truth.
 
-- **CI:** `.github/workflows/linux-vm-agents.yml` no longer distributes the agents; it builds them on a
+- **CI:** `.gitea/workflows/linux-vm-agents.yml` no longer distributes the agents; it builds them on a
   native arm64 runner purely as a **compile check** against a stock toolchain (naros.yml's build is
   zig/musl cross), and still unwraps + publishes the pinned kernel
-  (`scripts/publish-linux-vm-kernel.sh` → `nucleic-linux-vm-kernel` on GHCR).
+  (`scripts/publish-linux-vm-kernel.sh` → `nucleic-linux-vm-kernel` in the Gitea registry).
 
 ### Debugging a failed base build
 

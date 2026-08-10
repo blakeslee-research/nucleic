@@ -31,8 +31,9 @@
 #
 # ── Gates before this deploys to Cloudflare ──────────────────────────────────────────────────
 #   • The FROM base below (naros-agent) must be PUBLISHED at the pinned version — the tag
-#     exists only after .github/workflows/naros.yml has run green on dev (the N2 sequencing
-#     caution). naros.yml publishes a multi-arch index (linux/amd64 + linux/arm64); this
+#     exists only after .gitea/workflows/naros.yml has run green on dev (the N2 sequencing
+#     caution). naros.yml publishes a multi-arch Gitea index plus a transitional GHCR dual-push
+#     (linux/amd64 + linux/arm64); this
 #     build's --platform linux/amd64 takes the amd64 slice. runner-image.yml preflights
 #     both the tag's availability and the NAROS_VERSION ↔ os/VERSION lockstep.
 #   • Push this image to **Cloudflare's managed registry** (`registry.cloudflare.com/<ACCOUNT_ID>/

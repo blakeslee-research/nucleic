@@ -29,11 +29,11 @@ if [ "$flavor" = desktop ]; then
     log "desktop flavor — GNOME + naros-tier-vm-desktop baked at build time; nothing to install"
     progress "Finalizing the desktop"
 else
-    # Wait for NAT DHCP so the hosted apt repo resolves (naros-keyring ships the source entry).
+    # Wait for NAT DHCP so the Gitea Debian registry resolves (naros-keyring ships the source entry).
     log "waiting for network"
     progress "Waiting for network"
     for i in $(seq 1 60); do
-        getent hosts apt.naros.nucleic.blakeslee.xyz >/dev/null 2>&1 && break
+        getent hosts version.blakeslee.xyz >/dev/null 2>&1 && break
         sleep 2
     done
     # The one substantive step: pull the VM tier (vsock agent, sudoers, systemd/dbus). Everything

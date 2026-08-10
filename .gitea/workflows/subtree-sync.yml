@@ -1,0 +1,136 @@
+name: Reconcile subtree projections
+
+# IMPORTANT: scheduled workflows run from the DEFAULT BRANCH (main) copy of
+# this file. Keep the main and dev copies in lockstep or scheduled behavior will
+# differ from push-triggered behavior.
+#
+# Runner contract: `nucleic-sync` has Git's contrib git-subtree command (it is
+# absent from many slim Git images) and a persistent volume at the mirror path.
+# Child-authored code is NEVER built, tested, dependency-resolved, or executed
+# in this workflow. Ordinary PR CI runs on a separate unprivileged pool.
+
+on:
+  push:
+    branches: [dev, main]
+    paths:
+      # Mostly post-move end-state prefixes. shell/** is nash's live prefix
+      # today (no restructuring). Every other rollout phase adds or swaps its
+      # prefix here in the SAME PR as the corresponding git mv.
+      - third_party/brush/**
+      - third_party/containerization/**
+      - shell/**
+      - ml/purpose-classifier/**
+      - cloud/nucleic-site/**
+      - cloud/nucleic-edge/**
+      - cloud/nucleic-updates/**
+      - cloud/nucleic-runner/**
+      - containers/nucleic-sandbox/**
+      - naros/**
+      - guest/NucleicVMAgent/**
+      - packages/NucleicProtocol/**
+      - windows/**
+      - ios/**
+      - tools/subtree-sync/**
+      - .gitea/workflows/subtree-sync.yml
+  schedule:
+    - cron: '17,47 * * * *'
+  workflow_dispatch:
+    inputs:
+      child:
+        description: Optional projection name; blank reconciles all enabled children
+        required: false
+        type: string
+      source_ref:
+        description: Optional dev/main source ref; blank reconciles both branches
+        required: false
+        type: string
+      dry_run:
+        description: Fetch and report decisions without remote mutations
+        required: false
+        default: true
+        type: boolean
+
+# Advisory only. The non-force cache-ref push in reconcile.sh is the actual
+# optimistic-concurrency lock across runners and manually overlapping runs.
+concurrency:
+  group: nucleic-subtree-sync
+  cancel-in-progress: false
+
+jobs:
+  reconcile:
+    runs-on: nucleic-sync
+    env:
+      NUCLEIC_SYNC_MIRROR: /var/lib/nucleic-sync/nucleic.git
+      NUCLEIC_SOURCE_URL: git@ssh.version.blakeslee.xyz:blakeslee-research/nucleic.git
+      NUCLEIC_CHILD_REMOTE_BASE: git@ssh.version.blakeslee.xyz:blakeslee-research
+      GITEA_URL: https://version.blakeslee.xyz
+      GITEA_SSH_HOST: ssh.version.blakeslee.xyz
+      GITEA_SSH_KNOWN_HOSTS_FILE: /etc/ssh/ssh_known_hosts
+      OWNER: blakeslee-research
+      REPO: nucleic
+      NUCLEIC_BRUSH_BOT_SSH_KEY: ${{ secrets.NUCLEIC_BRUSH_BOT_SSH_KEY }}
+      NUCLEIC_BRUSH_BOT_PAT: ${{ secrets.NUCLEIC_BRUSH_BOT_PAT }}
+      NUCLEIC_CONTAINERIZATION_BOT_SSH_KEY: ${{ secrets.NUCLEIC_CONTAINERIZATION_BOT_SSH_KEY }}
+      NUCLEIC_CONTAINERIZATION_BOT_PAT: ${{ secrets.NUCLEIC_CONTAINERIZATION_BOT_PAT }}
+      NUCLEIC_PURPOSE_CLASSIFIER_BOT_SSH_KEY: ${{ secrets.NUCLEIC_PURPOSE_CLASSIFIER_BOT_SSH_KEY }}
+      NUCLEIC_PURPOSE_CLASSIFIER_BOT_PAT: ${{ secrets.NUCLEIC_PURPOSE_CLASSIFIER_BOT_PAT }}
+      NUCLEIC_SITE_BOT_SSH_KEY: ${{ secrets.NUCLEIC_SITE_BOT_SSH_KEY }}
+      NUCLEIC_SITE_BOT_PAT: ${{ secrets.NUCLEIC_SITE_BOT_PAT }}
+      NUCLEIC_EDGE_BOT_SSH_KEY: ${{ secrets.NUCLEIC_EDGE_BOT_SSH_KEY }}
+      NUCLEIC_EDGE_BOT_PAT: ${{ secrets.NUCLEIC_EDGE_BOT_PAT }}
+      NUCLEIC_UPDATES_BOT_SSH_KEY: ${{ secrets.NUCLEIC_UPDATES_BOT_SSH_KEY }}
+      NUCLEIC_UPDATES_BOT_PAT: ${{ secrets.NUCLEIC_UPDATES_BOT_PAT }}
+      NUCLEIC_RUNNER_CONTROL_BOT_SSH_KEY: ${{ secrets.NUCLEIC_RUNNER_CONTROL_BOT_SSH_KEY }}
+      NUCLEIC_RUNNER_CONTROL_BOT_PAT: ${{ secrets.NUCLEIC_RUNNER_CONTROL_BOT_PAT }}
+      NUCLEIC_SANDBOX_BOT_SSH_KEY: ${{ secrets.NUCLEIC_SANDBOX_BOT_SSH_KEY }}
+      NUCLEIC_SANDBOX_BOT_PAT: ${{ secrets.NUCLEIC_SANDBOX_BOT_PAT }}
+      NUCLEIC_NAROS_BOT_SSH_KEY: ${{ secrets.NUCLEIC_NAROS_BOT_SSH_KEY }}
+      NUCLEIC_NAROS_BOT_PAT: ${{ secrets.NUCLEIC_NAROS_BOT_PAT }}
+      NUCLEIC_VM_AGENT_BOT_SSH_KEY: ${{ secrets.NUCLEIC_VM_AGENT_BOT_SSH_KEY }}
+      NUCLEIC_VM_AGENT_BOT_PAT: ${{ secrets.NUCLEIC_VM_AGENT_BOT_PAT }}
+      NUCLEIC_PROTOCOL_BOT_SSH_KEY: ${{ secrets.NUCLEIC_PROTOCOL_BOT_SSH_KEY }}
+      NUCLEIC_PROTOCOL_BOT_PAT: ${{ secrets.NUCLEIC_PROTOCOL_BOT_PAT }}
+      NUCLEIC_WINDOWS_BOT_SSH_KEY: ${{ secrets.NUCLEIC_WINDOWS_BOT_SSH_KEY }}
+      NUCLEIC_WINDOWS_BOT_PAT: ${{ secrets.NUCLEIC_WINDOWS_BOT_PAT }}
+      NUCLEIC_REMOTE_IOS_BOT_SSH_KEY: ${{ secrets.NUCLEIC_REMOTE_IOS_BOT_SSH_KEY }}
+      NUCLEIC_REMOTE_IOS_BOT_PAT: ${{ secrets.NUCLEIC_REMOTE_IOS_BOT_PAT }}
+    steps:
+      # No actions/checkout: a fresh checkout would repeatedly transfer the
+      # 4.15 GiB pack and would discard the git-subtree --rejoin cache.
+      - name: Refresh persistent mirror and run its trusted sync copy
+        env:
+          EVENT_NAME: ${{ gitea.event_name }}
+          EVENT_REF: ${{ gitea.ref }}
+          INPUT_CHILD: ${{ inputs.child }}
+          INPUT_SOURCE_REF: ${{ inputs.source_ref }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! -e "$NUCLEIC_SYNC_MIRROR/HEAD" ]]; then
+            mkdir -p "$(dirname "$NUCLEIC_SYNC_MIRROR")"
+            git clone --mirror "$NUCLEIC_SOURCE_URL" "$NUCLEIC_SYNC_MIRROR"
+          else
+            git --git-dir="$NUCLEIC_SYNC_MIRROR" remote set-url origin "$NUCLEIC_SOURCE_URL"
+            git --git-dir="$NUCLEIC_SYNC_MIRROR" fetch --prune origin
+          fi
+
+          requested_ref=${INPUT_SOURCE_REF:-}
+          if [[ -z "$requested_ref" && "$EVENT_NAME" == push && "$EVENT_REF" == refs/heads/* ]]; then
+            requested_ref=$EVENT_REF
+          fi
+          script_ref=${requested_ref:-refs/heads/main}
+          case "$script_ref" in
+            dev|main) script_ref="refs/heads/$script_ref" ;;
+          esac
+
+          sync_copy=$(mktemp -d "${RUNNER_TEMP:-/tmp}/nucleic-sync-copy.XXXXXXXX")
+          trap 'rm -rf -- "$sync_copy"' EXIT
+          git --git-dir="$NUCLEIC_SYNC_MIRROR" archive "$script_ref" tools/subtree-sync |
+            tar -x -C "$sync_copy"
+
+          args=()
+          [[ -z "${INPUT_CHILD:-}" ]] || args+=(--child "$INPUT_CHILD")
+          [[ -z "$requested_ref" ]] || args+=(--source-ref "$requested_ref")
+          [[ "${INPUT_DRY_RUN:-false}" != true ]] || args+=(--dry-run)
+          "$sync_copy/tools/subtree-sync/reconcile.sh" "${args[@]}"

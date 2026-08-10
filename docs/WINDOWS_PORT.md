@@ -630,7 +630,7 @@ Key mechanics that carry over unchanged (all guest-side / protocol-level, OS-agn
   `SessionController.containerSpec()` (`SessionController.swift:643`) from
   `Project.sandbox` (`ProjectSandbox`, `Project.swift:77`).
 - **Images:** agent rootfs `ghcr.io/abkslm/naros-agent:26.07` (narOS, built from `os/` by
-  `.github/workflows/naros.yml`; contract in `docs/NAROS.md`: `naros-init` PID 1,
+  `.gitea/workflows/naros.yml`; contract in `docs/NAROS.md`: `naros-init` PID 1,
   `agent` uid 501, nash as `/bin/sh`, `NAROS_BRIDGE=1` supervises control-bridge); legacy
   `ghcr.io/abkslm/nucleic-sandbox:v7` (`containers/nucleic-sandbox/Dockerfile`). The
   **kernel OCI artifact and patched vminitd initfs are microVM concepts — NOT needed on
@@ -1408,8 +1408,8 @@ and safe to start immediately on macOS hardware.
 14. **Packaging/release** — MSIX projects, appinstaller templates,
     `cloud/nucleic-updates` `/win/<channel>/latest` routes, `release-windows.ps1`,
     Trusted Signing.
-15. **naros multi-arch** — extend `os/` + `.github/workflows/naros.yml` to push an
-    amd64+arm64 manifest list to GHCR (D10).
+15. **naros multi-arch** — extend `os/` + `.gitea/workflows/naros.yml` to push an
+    amd64+arm64 manifest list to the Gitea registry with a transitional GHCR dual-push (D10).
 16. **Phi Silica provider** (§9.2), accessibility/theming parity, polish. Accessibility
     parity is not only the palettes and text sizes: every custom-drawn control needs its own
     UI Automation peer, keyboard path, focus visual, and high-contrast treatment (§7.1).

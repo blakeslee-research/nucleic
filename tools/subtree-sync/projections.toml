@@ -1,0 +1,184 @@
+# Subtree projection registry. Nothing is active until an owner changes one
+# enabled flag in the same PR that completes that phase's readiness checks.
+schema_version = 1
+
+# Repo-relative gitleaks configuration/allowlist. Empty means that no findings
+# are allowlisted. Set this only to an owner-reviewed file in the monorepo.
+scan_allowlist = ""
+
+# Phase 1: the prefix is already in its end-state location.
+[[children]]
+name = "nucleic-brush"
+prefix = "third_party/brush"
+enabled = false
+branches = ["dev", "main"]
+visibility_policy = "public-candidate"
+build_cmd = "cargo test --workspace"
+ssh_key_secret = "NUCLEIC_BRUSH_BOT_SSH_KEY"
+pat_secret = "NUCLEIC_BRUSH_BOT_PAT"
+scan_policy = "every-outbound"
+
+# Phase 2: the prefix is already in its end-state location.
+[[children]]
+name = "nucleic-containerization"
+prefix = "third_party/containerization"
+enabled = false
+branches = ["dev", "main"]
+visibility_policy = "public-candidate"
+build_cmd = "swift test --disable-automatic-resolution"
+ssh_key_secret = "NUCLEIC_CONTAINERIZATION_BOT_SSH_KEY"
+pat_secret = "NUCLEIC_CONTAINERIZATION_BOT_PAT"
+scan_policy = "every-outbound"
+
+# Phase 2.5: shell/ is already a clean single prefix (no restructuring).
+# Prerequisite: nucleic-brush must be public first — shell/'s Cargo git-deps
+# on nucleic-brush must resolve publicly from the child. License: MIT
+# (shell/LICENSE). Public-candidate.
+[[children]]
+name = "nash"
+prefix = "shell"
+enabled = false
+branches = ["dev", "main"]
+visibility_policy = "public-candidate"
+build_cmd = "cargo test --workspace"
+ssh_key_secret = "NASH_BOT_SSH_KEY"
+pat_secret = "NASH_BOT_PAT"
+scan_policy = "every-outbound"
+
+# Phase 3: the prefix is already in its end-state location.
+[[children]]
+name = "nucleic-purpose-classifier"
+prefix = "ml/purpose-classifier"
+enabled = false
+branches = ["dev", "main"]
+visibility_policy = "private"
+build_cmd = "python3 -m pytest tests"
+ssh_key_secret = "NUCLEIC_PURPOSE_CLASSIFIER_BOT_SSH_KEY"
+pat_secret = "NUCLEIC_PURPOSE_CLASSIFIER_BOT_PAT"
+scan_policy = "pre-publish"
+
+# Phase 4: enable only after website/ moves under cloud/nucleic-site.
+# cloud/nucleic-site is the end-state prefix after that move.
+[[children]]
+name = "nucleic-site"
+prefix = "cloud/nucleic-site"
+enabled = false
+branches = ["dev", "main"]
+visibility_policy = "private"
+build_cmd = "npm ci && npm run check"
+ssh_key_secret = "NUCLEIC_SITE_BOT_SSH_KEY"
+pat_secret = "NUCLEIC_SITE_BOT_PAT"
+scan_policy = "pre-publish"
+
+# Phase 5: the prefix is already in its end-state location.
+[[children]]
+name = "nucleic-edge"
+prefix = "cloud/nucleic-edge"
+enabled = false
+branches = ["dev", "main"]
+visibility_policy = "private"
+build_cmd = "npm ci && npm run typecheck && npm test && npm run check"
+ssh_key_secret = "NUCLEIC_EDGE_BOT_SSH_KEY"
+pat_secret = "NUCLEIC_EDGE_BOT_PAT"
+scan_policy = "pre-publish"
+
+# Phase 5: the prefix is already in its end-state location.
+[[children]]
+name = "nucleic-updates"
+prefix = "cloud/nucleic-updates"
+enabled = false
+branches = ["dev", "main"]
+visibility_policy = "private"
+build_cmd = "npm ci && npm run typecheck && npm test && npm run check"
+ssh_key_secret = "NUCLEIC_UPDATES_BOT_SSH_KEY"
+pat_secret = "NUCLEIC_UPDATES_BOT_PAT"
+scan_policy = "pre-publish"
+
+# Phase 6: cloud/nucleic-runner is the end-state prefix. The child repository
+# keeps the owner-approved nucleic-runner-control name.
+[[children]]
+name = "nucleic-runner-control"
+prefix = "cloud/nucleic-runner"
+enabled = false
+branches = ["dev", "main"]
+visibility_policy = "private"
+build_cmd = "npm ci && npm run typecheck && npm test && npm run check"
+ssh_key_secret = "NUCLEIC_RUNNER_CONTROL_BOT_SSH_KEY"
+pat_secret = "NUCLEIC_RUNNER_CONTROL_BOT_PAT"
+scan_policy = "pre-publish"
+
+# Phase 6: the prefix is already in its end-state location.
+[[children]]
+name = "nucleic-sandbox"
+prefix = "containers/nucleic-sandbox"
+enabled = false
+branches = ["dev", "main"]
+visibility_policy = "private"
+build_cmd = "docker build ."
+ssh_key_secret = "NUCLEIC_SANDBOX_BOT_SSH_KEY"
+pat_secret = "NUCLEIC_SANDBOX_BOT_PAT"
+scan_policy = "pre-publish"
+
+# Phase 7: enable only after the consolidation git mv of os/ +
+# guest/{nucleic-linux-agent,nucleic-a11y-agent,linux-base,mutter-geometry-helper}
+# into naros/. shell/ is NOT part of this consolidation (it projects as nash).
+# naros/ is the end-state prefix. Public-candidate; license MIT.
+[[children]]
+name = "nucleic-naros"
+prefix = "naros"
+enabled = false
+branches = ["dev", "main"]
+visibility_policy = "public-candidate"
+build_cmd = "make test"
+ssh_key_secret = "NUCLEIC_NAROS_BOT_SSH_KEY"
+pat_secret = "NUCLEIC_NAROS_BOT_PAT"
+scan_policy = "every-outbound"
+
+# Phase 8: the prefix is already in its end-state location.
+[[children]]
+name = "nucleic-vm-agent"
+prefix = "guest/NucleicVMAgent"
+enabled = false
+branches = ["dev", "main"]
+visibility_policy = "private"
+build_cmd = "swift test --disable-automatic-resolution"
+ssh_key_secret = "NUCLEIC_VM_AGENT_BOT_SSH_KEY"
+pat_secret = "NUCLEIC_VM_AGENT_BOT_PAT"
+scan_policy = "pre-publish"
+
+# Phase 9: enable only after the NucleicProtocol extraction into
+# packages/NucleicProtocol. That directory is the end-state prefix.
+[[children]]
+name = "nucleic-protocol"
+prefix = "packages/NucleicProtocol"
+enabled = false
+branches = ["dev", "main"]
+visibility_policy = "private"
+build_cmd = "swift test --disable-automatic-resolution"
+ssh_key_secret = "NUCLEIC_PROTOCOL_BOT_SSH_KEY"
+pat_secret = "NUCLEIC_PROTOCOL_BOT_PAT"
+scan_policy = "pre-publish"
+
+# Phase 10: the prefix is already in its end-state location.
+[[children]]
+name = "nucleic-windows"
+prefix = "windows"
+enabled = false
+branches = ["dev", "main"]
+visibility_policy = "private"
+build_cmd = "dotnet test Nucleic.sln"
+ssh_key_secret = "NUCLEIC_WINDOWS_BOT_SSH_KEY"
+pat_secret = "NUCLEIC_WINDOWS_BOT_PAT"
+scan_policy = "pre-publish"
+
+# Phase 11: the prefix is already in its end-state location.
+[[children]]
+name = "nucleic-remote-ios"
+prefix = "ios"
+enabled = false
+branches = ["dev", "main"]
+visibility_policy = "private"
+build_cmd = "xcodebuild test -project NucleicRemote/NucleicRemote.xcodeproj -scheme NucleicRemote"
+ssh_key_secret = "NUCLEIC_REMOTE_IOS_BOT_SSH_KEY"
+pat_secret = "NUCLEIC_REMOTE_IOS_BOT_PAT"
+scan_policy = "pre-publish"

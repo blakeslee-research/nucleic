@@ -48,8 +48,8 @@ are only entered if measurement forces them.
   AT-SPI app to that window by title and reports `frame = origin + getExtents(WINDOW)`. **Validated on a
   26.04 clone:** gnome-text-editor frames went from broken `{x:0,y:0}` to true global `{x:610,y:356}`
   (matching Mutter). Plus a **coordinate fallback** (non-semantic element → agent returns its global
-  frame → host clicks the center via the surface pointer). CI (`.github/workflows/linux-vm-agents.yml`)
-  builds + distributes all guest artifacts. The heavy all-surface Newton port (Phase 3) is **deferred** —
+  frame → host clicks the center via the surface pointer). CI (`.gitea/workflows/linux-vm-agents.yml`)
+  compile-checks the agents and publishes the kernel to the Gitea registry. The heavy all-surface Newton port (Phase 3) is **deferred** —
   100% semantic coverage means coordinates are the minority path, and the focused-window helper covers it.
 
 **Resolved decisions (see §9):** a11y-agent language = **Rust**; compositor = **GNOME/Mutter (26.04

@@ -100,7 +100,7 @@ public struct ProjectSandbox: Sendable, Codable, Equatable {
     /// + unpacks at runtime (`ContainerEngine`), cached by this exact ref.
     ///
     /// **narOS** (docs/NAROS.md, milestone N2): the default is now `naros-agent` — the Nucleic
-    /// Agent Runtime OS agent tier, built by `.github/workflows/naros.yml` from `os/` (mmdebstrap
+    /// Agent Runtime OS agent tier, built by `.gitea/workflows/naros.yml` from `os/` (mmdebstrap
     /// trixie base + `os/images/agent/Dockerfile`). It supersedes `nucleic-sandbox:v7`
     /// (there is no v8): same control bridge, agent CLIs, and Playwright/Chromium — CI's
     /// parity sweep (`os/tests/parity-sweep.sh`) guards the tool inventory — plus narOS identity

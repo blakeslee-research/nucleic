@@ -1,8 +1,9 @@
 name: Build narOS
 
 # narOS build pipeline (docs/NAROS.md §8): Rust binaries (nash, naros-init) → Nucleic
-# .debs → signed apt repo (R2) → mmdebstrap naros-base rootfs per arch → naros-agent
-# OCI layer (os/images/agent) with smoke + parity-sweep gates → OCI images on GHCR.
+# .debs → Gitea Debian registry + signed legacy apt repo (R2) → mmdebstrap naros-base
+# rootfs per arch → naros-agent OCI layer (os/images/agent) with smoke + parity-sweep
+# gates → OCI images on Gitea and GHCR.
 #
 # Channels: pushes to dev build `edge`; the weekly cron refreshes `edge` with a new
 # snapshot date implicitly only when SNAPSHOT is bumped (snapshot stays pinned in-tree —
@@ -11,6 +12,8 @@ name: Build narOS
 #
 # Secrets (all optional — jobs degrade to unsigned/unpublished artifacts without them):
 #   NAROS_APT_SIGNING_KEY / NAROS_APT_KEYID   ascii-armored private key + key id
+#   GITEA_PACKAGES_USER / GITEA_PACKAGES_TOKEN package-publishing user + PAT
+#   GHCR_USER / GHCR_TOKEN                    transitional GHCR publisher credentials
 #   R2_ACCOUNT_ID / R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY / R2_BUCKET
 #   R2_JURISDICTION                  optional: default, eu, or fedramp
 
@@ -20,8 +23,9 @@ on:
     paths:
       - os/**
       - shell/**
-      - .github/workflows/naros.yml
+      - .gitea/workflows/naros.yml
   schedule:
+    # Gitea cron fires from the DEFAULT branch copy of this workflow.
     - cron: "17 6 * * 1" # weekly edge rebuild
   workflow_dispatch:
     inputs:
@@ -33,6 +37,11 @@ on:
 
 env:
   CHANNEL: ${{ inputs.channel || 'edge' }}
+
+# Serialize the whole publish graph so cron and push runs cannot race R2 or aliases.
+concurrency:
+  group: naros-publish
+  cancel-in-progress: false
 
 jobs:
   binaries:
@@ -46,15 +55,15 @@ jobs:
           - arch: arm64
             target: aarch64-unknown-linux-musl
     steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v4
+      - uses: https://github.com/dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
       # cargo-zigbuild (zig as the musl cross-linker) instead of `cross`: cross mounts
       # only the cargo workspace (shell/) into its build container, which would hide the
       # ../third_party/brush path dependencies.
       - name: Install cargo-zigbuild
-        uses: taiki-e/install-action@v2
+        uses: https://github.com/taiki-e/install-action@v2
         with:
           tool: cargo-zigbuild
       - name: Install zig
@@ -106,13 +115,13 @@ jobs:
           cp shell/target/${{ matrix.target }}/release/naros-init os/dist/bin/naros-init-${{ matrix.arch }}
           cp guest/nucleic-a11y-agent/target/${{ matrix.target }}/release/nucleic-a11y-agent \
              os/dist/bin/nucleic-a11y-agent-${{ matrix.arch }}
-      - uses: actions/upload-artifact@v4
+      - uses: https://github.com/christopherHX/gitea-upload-artifact@v4
         with:
           name: naros-bin-${{ matrix.arch }}
           path: os/dist/bin/*
 
   packages:
-    name: debs + signed apt repo → R2
+    name: debs → Gitea Debian registry + signed legacy apt repo → R2
     needs: binaries
     runs-on: ubuntu-latest
     env:
@@ -120,17 +129,22 @@ jobs:
       # checks into env flags here (allowed) and test the flags below.
       HAS_SIGNING_KEY: ${{ secrets.NAROS_APT_SIGNING_KEY != '' }}
       HAS_R2: ${{ secrets.R2_ACCOUNT_ID != '' && secrets.R2_ACCESS_KEY_ID != '' && secrets.R2_SECRET_ACCESS_KEY != '' }}
+      HAS_GITEA: ${{ secrets.GITEA_PACKAGES_USER != '' && secrets.GITEA_PACKAGES_TOKEN != '' }}
       NAROS_RCLONE_VERSION: 1.74.2
       NAROS_RCLONE_LINUX_AMD64_SHA256: 72a806370072015ccbe4d81bcd348cc5eaf3beca6c65ba693fd43fb31fcca5b1
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v4
+      # Two explicit downloads avoid relying on the fork's unproven pattern/merge behavior.
+      - uses: https://github.com/christopherHX/gitea-download-artifact@v4
         with:
-          pattern: naros-bin-*
-          merge-multiple: true
+          name: naros-bin-amd64
           path: os/dist/bin
-      - name: Install packaging tools (dpkg-dev, apt-utils)
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends dpkg-dev apt-utils unzip
+      - uses: https://github.com/christopherHX/gitea-download-artifact@v4
+        with:
+          name: naros-bin-arm64
+          path: os/dist/bin
+      - name: Install packaging tools (dpkg-dev, apt-utils, GnuPG)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends dpkg-dev apt-utils unzip gnupg
       - name: Import signing key
         if: ${{ env.HAS_SIGNING_KEY == 'true' }}
         env:
@@ -138,9 +152,16 @@ jobs:
           NAROS_APT_KEYID: ${{ secrets.NAROS_APT_KEYID }}
         run: |
           echo "$NAROS_APT_SIGNING_KEY" | gpg --batch --import
-          mkdir -p os/repo/keys
-          gpg --batch --export "$NAROS_APT_KEYID" > os/repo/keys/naros-archive-keyring.gpg
           echo "NAROS_APT_KEYID=$NAROS_APT_KEYID" >> "$GITHUB_ENV"
+      - name: Materialize Gitea Debian repository key for naros-keyring
+        run: |
+          set -euo pipefail
+          mkdir -p os/repo/keys
+          curl --fail --location --silent --show-error --retry 5 --retry-all-errors \
+            https://version.blakeslee.xyz/api/packages/blakeslee-research/debian/repository.key \
+            | gpg --batch --yes --dearmor \
+                --output os/repo/keys/naros-archive-keyring.gpg
+          test -s os/repo/keys/naros-archive-keyring.gpg
       - name: Build packages
         run: |
           chmod +x os/dist/bin/* || true
@@ -148,6 +169,66 @@ jobs:
           # only warns, which is how nucleic-a11y-agent/amd64 went missing from the repo unnoticed.
           os/packages/build-all.sh --arch arm64,amd64 --channel "$CHANNEL" \
             --require nucleic-linux-agent,nucleic-a11y-agent
+      - name: Upload packages to the Gitea Debian registry
+        if: ${{ env.HAS_GITEA == 'true' }}
+        env:
+          GITEA_PACKAGES_USER: ${{ secrets.GITEA_PACKAGES_USER }}
+          GITEA_PACKAGES_TOKEN: ${{ secrets.GITEA_PACKAGES_TOKEN }}
+        run: |
+          set -euo pipefail
+          base=https://version.blakeslee.xyz/api/packages/blakeslee-research/debian
+          upload_url="$base/pool/$CHANNEL/main/upload"
+          response="$RUNNER_TEMP/gitea-debian-response"
+
+          put_deb() {
+            curl --silent --show-error --location --retry 5 --retry-all-errors \
+              --user "$GITEA_PACKAGES_USER:$GITEA_PACKAGES_TOKEN" \
+              --header 'Content-Type: application/octet-stream' \
+              --upload-file "$1" --output "$response" --write-out '%{http_code}' \
+              "$upload_url"
+          }
+
+          for deb in os/dist/pool/*.deb; do
+            status="$(put_deb "$deb")"
+            case "$status" in
+              201)
+                echo "uploaded $(basename "$deb")"
+                ;;
+              409)
+                package="$(dpkg-deb --field "$deb" Package)"
+                version="$(dpkg-deb --field "$deb" Version)"
+                arch="$(dpkg-deb --field "$deb" Architecture)"
+                delete_url="$base/pool/$CHANNEL/main/$package/$version/$arch"
+                delete_status="$(curl --silent --show-error --location \
+                  --user "$GITEA_PACKAGES_USER:$GITEA_PACKAGES_TOKEN" \
+                  --request DELETE --output "$response" --write-out '%{http_code}' \
+                  "$delete_url")"
+                case "$delete_status" in
+                  200|204) ;;
+                  *)
+                    cat "$response" >&2
+                    echo "failed to delete duplicate $package $version $arch: HTTP $delete_status" >&2
+                    exit 1
+                    ;;
+                esac
+                status="$(put_deb "$deb")"
+                if [ "$status" != 201 ]; then
+                  cat "$response" >&2
+                  echo "failed to republish $(basename "$deb"): HTTP $status" >&2
+                  exit 1
+                fi
+                echo "republished $(basename "$deb")"
+                ;;
+              *)
+                cat "$response" >&2
+                echo "failed to upload $(basename "$deb"): HTTP $status" >&2
+                exit 1
+                ;;
+            esac
+          done
+      # Keep the legacy R2 tree at apt.naros.nucleic.blakeslee.xyz published and signed with
+      # the legacy key: every already-shipped narOS image has that URL and key baked in. Retire
+      # it only after the entire pre-migration fleet is gone.
       - name: Publish apt tree
         run: os/repo/publish.sh --channel "$CHANNEL" ${NAROS_APT_KEYID:+--sign "$NAROS_APT_KEYID"}
       # Ubuntu's rclone package trails upstream substantially. Pin the official binary so
@@ -178,7 +259,7 @@ jobs:
           R2_JURISDICTION: ${{ secrets.R2_JURISDICTION }}
         run: |
           os/repo/r2-sync.sh
-      - uses: actions/upload-artifact@v4
+      - uses: https://github.com/christopherHX/gitea-upload-artifact@v4
         with:
           name: naros-pool
           path: os/dist/pool/
@@ -187,24 +268,33 @@ jobs:
     name: base rootfs + naros-agent image, gated (${{ matrix.arch }})
     needs: packages
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
+    env:
+      HAS_SIGNING_KEY: ${{ secrets.NAROS_APT_SIGNING_KEY != '' }}
+      HAS_GITEA: ${{ secrets.GITEA_PACKAGES_USER != '' && secrets.GITEA_PACKAGES_TOKEN != '' }}
+      HAS_GHCR: ${{ secrets.GHCR_USER != '' && secrets.GHCR_TOKEN != '' }}
     strategy:
       matrix:
         arch: [amd64, arm64]
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v4
       # Registers qemu binfmt for docker (the arm64 agent-image build + smoke runs);
       # mmdebstrap's chroot uses the apt qemu-user-static installed in Tools below.
-      - uses: docker/setup-qemu-action@v3
+      - uses: https://github.com/docker/setup-qemu-action@v3
+      - name: Log in to Gitea container registry
+        if: ${{ env.HAS_GITEA == 'true' }}
+        uses: https://github.com/docker/login-action@v3
+        with:
+          registry: version.blakeslee.xyz
+          username: ${{ secrets.GITEA_PACKAGES_USER }}
+          password: ${{ secrets.GITEA_PACKAGES_TOKEN }}
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        if: ${{ env.HAS_GHCR == 'true' }}
+        uses: https://github.com/docker/login-action@v3
         with:
           registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: actions/download-artifact@v4
+          username: ${{ secrets.GHCR_USER }}
+          password: ${{ secrets.GHCR_TOKEN }}
+      - uses: https://github.com/christopherHX/gitea-download-artifact@v4
         with:
           name: naros-pool
           path: os/dist/pool
@@ -214,11 +304,13 @@ jobs:
         with:
           extra-packages: arch-test qemu-user-static binfmt-support
       - name: Build base rootfs (mmdebstrap, ${{ matrix.arch }})
-        # Strict only when the keyring can exist (signing key provisioned); until then a
-        # keyring-less pool is expected and must not fail the build.
+        # Preserve the legacy strictness gate: signed publish runs require a complete pool,
+        # while unsigned local/dev-style runs retain their existing graceful degradation.
         run: |
+          strict=0
+          if [ "$HAS_SIGNING_KEY" = true ]; then strict=1; fi
           sudo -E env \
-            NAROS_STRICT=${{ secrets.NAROS_APT_SIGNING_KEY != '' && '1' || '0' }} \
+            NAROS_STRICT="$strict" \
             DEBIAN_ARCHIVE_KEYRING=/usr/share/keyrings/debian-archive-keyring.gpg \
             os/mkimage/build-rootfs.sh base ${{ matrix.arch }} \
               --pool os/dist/pool --channel "$CHANNEL"
@@ -294,18 +386,32 @@ jobs:
       # anything on v7's PATH or npm-global set must exist here or be allowlisted.
       - name: Parity sweep vs nucleic-sandbox:v7
         run: |
-          owner="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
-          reference="ghcr.io/${owner}/nucleic-sandbox:v7"
-          docker pull --platform "linux/${{ matrix.arch }}" "$reference"
+          reference="ghcr.io/abkslm/nucleic-sandbox:v7"
+          if ! docker pull --platform "linux/${{ matrix.arch }}" "$reference"; then
+            if [ "$HAS_GHCR" = '0' ] || [ "$HAS_GHCR" = 'false' ]; then
+              echo "WARNING: PARITY SWEEP SKIPPED — anonymous pull of $reference is unavailable" >&2
+              exit 0
+            fi
+            exit 1
+          fi
           os/tests/parity-sweep.sh naros-agent-test "$reference"
           docker image rm "$reference"
-      - name: Push to GHCR
-        if: ${{ github.event_name != 'pull_request' }}
+      - name: Push to Gitea container registry
+        if: ${{ github.event_name != 'pull_request' && env.HAS_GITEA == 'true' }}
         run: |
           VER="$(cat os/VERSION)"
-          owner="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
-          base="ghcr.io/${owner}/naros-base:${VER}-${{ matrix.arch }}"
-          agent="ghcr.io/${owner}/naros-agent:${VER}-${{ matrix.arch }}"
+          base="version.blakeslee.xyz/blakeslee-research/naros-base:${VER}-${{ matrix.arch }}"
+          agent="version.blakeslee.xyz/blakeslee-research/naros-agent:${VER}-${{ matrix.arch }}"
+          docker tag naros-test "$base"
+          docker tag naros-agent-test "$agent"
+          docker push "$base"
+          docker push "$agent"
+      - name: Push to GHCR
+        if: ${{ github.event_name != 'pull_request' && env.HAS_GHCR == 'true' }}
+        run: |
+          VER="$(cat os/VERSION)"
+          base="ghcr.io/abkslm/naros-base:${VER}-${{ matrix.arch }}"
+          agent="ghcr.io/abkslm/naros-agent:${VER}-${{ matrix.arch }}"
           docker tag naros-test "$base"
           docker tag naros-agent-test "$agent"
           docker push "$base"
@@ -316,23 +422,40 @@ jobs:
     needs: rootfs
     if: ${{ github.event_name != 'pull_request' }}
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
+    env:
+      HAS_GITEA: ${{ secrets.GITEA_PACKAGES_USER != '' && secrets.GITEA_PACKAGES_TOKEN != '' }}
+      HAS_GHCR: ${{ secrets.GHCR_USER != '' && secrets.GHCR_TOKEN != '' }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v4
+      - name: Log in to Gitea container registry
+        if: ${{ env.HAS_GITEA == 'true' }}
+        uses: https://github.com/docker/login-action@v3
+        with:
+          registry: version.blakeslee.xyz
+          username: ${{ secrets.GITEA_PACKAGES_USER }}
+          password: ${{ secrets.GITEA_PACKAGES_TOKEN }}
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        if: ${{ env.HAS_GHCR == 'true' }}
+        uses: https://github.com/docker/login-action@v3
         with:
           registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Create index
+          username: ${{ secrets.GHCR_USER }}
+          password: ${{ secrets.GHCR_TOKEN }}
+      - name: Create Gitea indexes
+        if: ${{ env.HAS_GITEA == 'true' }}
         run: |
           VER="$(cat os/VERSION)"
-          owner="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
           for tier in base agent; do
-            img="ghcr.io/${owner}/naros-${tier}"
+            img="version.blakeslee.xyz/blakeslee-research/naros-${tier}"
+            docker buildx imagetools create -t "$img:$VER" -t "$img:$CHANNEL" \
+              "$img:$VER-amd64" "$img:$VER-arm64"
+          done
+      - name: Create GHCR indexes
+        if: ${{ env.HAS_GHCR == 'true' }}
+        run: |
+          VER="$(cat os/VERSION)"
+          for tier in base agent; do
+            img="ghcr.io/abkslm/naros-${tier}"
             docker buildx imagetools create -t "$img:$VER" -t "$img:$CHANNEL" \
               "$img:$VER-amd64" "$img:$VER-arm64"
           done
@@ -341,8 +464,7 @@ jobs:
     # The naros-vm rootfs flavors (NAROS.md §4, §7.4, milestones N4/N5). arm64 ONLY — the Linux VM
     # guest runs on Virtualization.framework (§2.2). Emitted as rootfs *tarball artifacts* (not OCI
     # images) that the Mac-host two-phase build boots (LINUX_VM.md): a bootable naros base + systemd,
-    # onto which firstboot `apt install naros-tier-vm`s the agent + tier. Published as single-blob OCI
-    # artifacts — the same distribution channel as nucleic-linux-vm-kernel.
+    # onto which firstboot `apt install naros-tier-vm`s the agent + tier. Published to R2 under images/.
     #
     #   vm          headless.
     #   vm-desktop  GNOME 50 / Mutter from a pinned Debian FORKY snapshot (build-rootfs.sh maps
@@ -350,33 +472,37 @@ jobs:
     #
     # ONE job over both flavors: they differed only in the build-rootfs.sh tier and their smoke
     # assertions (now os/tests/smoke-rootfs.sh). Every path derives from the flavor —
-    # build-rootfs.sh emits naros-<flavor>-<ver>-<arch>.tar and the GHCR repo is naros-<flavor>.
+    # build-rootfs.sh emits naros-<flavor>-<ver>-<arch>.tar.
     name: naros-${{ matrix.flavor }} rootfs (arm64)
     needs: packages
-    runs-on: ubuntu-24.04-arm # native arm64 — no qemu needed to build an arm64 rootfs
-    permissions:
-      contents: read
-      packages: write
+    runs-on: linux-arm64 # native arm64 — approved label; jobs queue until the runner is registered
+    env:
+      HAS_SIGNING_KEY: ${{ secrets.NAROS_APT_SIGNING_KEY != '' }}
+      HAS_R2: ${{ secrets.R2_ACCOUNT_ID != '' && secrets.R2_ACCESS_KEY_ID != '' && secrets.R2_SECRET_ACCESS_KEY != '' }}
+      NAROS_RCLONE_VERSION: 1.74.2
+      NAROS_RCLONE_LINUX_ARM64_SHA256: bc2b2eb8269b743ed7bcea869f3782cfb4931e41efa53fc8befc6dc8308b7a50
     strategy:
       fail-fast: false # a desktop failure must not cancel the headless flavor
       matrix:
-        # vm-desktop is heavy (~1.5 GB GNOME pull from snapshot.debian.org), so it is skipped on
-        # PRs; a snapshot mirror-cache (§11) is future work. A job-level `if:` cannot see the
-        # `matrix` context, so that gate is expressed by shortening the matrix itself.
-        flavor: ${{ github.event_name == 'pull_request' && fromJSON('["vm"]') || fromJSON('["vm","vm-desktop"]') }}
+        # This workflow has no pull_request trigger, so both flavors run without fromJSON (not
+        # supported by Gitea expressions). A snapshot mirror-cache (§11) remains future work.
+        flavor: [vm, vm-desktop]
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v4
+      - uses: https://github.com/christopherHX/gitea-download-artifact@v4
         with:
           name: naros-pool
           path: os/dist/pool
       - uses: ./.github/actions/debootstrap-tools
+        with:
+          extra-packages: unzip
       - name: Build naros-${{ matrix.flavor }} rootfs (arm64)
-        # Strict only when the keyring can exist (signing key provisioned); until then a keyring-less
-        # pool is expected and must not fail the build (mirrors the base rootfs job).
+        # Preserve the same legacy strictness gate as the base rootfs job.
         run: |
+          strict=0
+          if [ "$HAS_SIGNING_KEY" = true ]; then strict=1; fi
           sudo -E env \
-            NAROS_STRICT=${{ secrets.NAROS_APT_SIGNING_KEY != '' && '1' || '0' }} \
+            NAROS_STRICT="$strict" \
             DEBIAN_ARCHIVE_KEYRING=/usr/share/keyrings/debian-archive-keyring.gpg \
             os/mkimage/build-rootfs.sh ${{ matrix.flavor }} arm64 --pool os/dist/pool --channel "$CHANNEL"
       - name: Smoke test (${{ matrix.flavor }})
@@ -390,25 +516,68 @@ jobs:
           VER="$(cat os/VERSION)"
           gzip -9 -c "os/dist/naros-${{ matrix.flavor }}-$VER-arm64.tar" \
             > "os/dist/naros-${{ matrix.flavor }}-$VER-arm64.tar.gz"
-      - uses: actions/upload-artifact@v4
+      - uses: https://github.com/christopherHX/gitea-upload-artifact@v4
         with:
           name: naros-${{ matrix.flavor }}-rootfs-arm64
           # The `*` stands in for os/VERSION. Each matrix leg has its own workspace and builds
           # exactly one flavor, so the vm glob cannot pick up a vm-desktop tarball.
           path: os/dist/naros-${{ matrix.flavor }}-*-arm64.tar.gz
           if-no-files-found: error
-      - uses: oras-project/setup-oras@v1
-        if: ${{ github.event_name != 'pull_request' }}
-      - name: Log in to GHCR
-        if: ${{ github.event_name != 'pull_request' }}
-        run: oras login ghcr.io -u '${{ github.actor }}' -p '${{ secrets.GITHUB_TOKEN }}'
-      - name: Push the rootfs as an OCI single-blob artifact
-        if: ${{ github.event_name != 'pull_request' }}
+      # Pin the same upstream rclone release/checksum pattern as the packages job, using
+      # the native arm64 archive for this runner.
+      - name: Install rclone
+        if: ${{ github.event_name != 'pull_request' && env.HAS_R2 == 'true' }}
         run: |
+          set -euo pipefail
+          archive="rclone-v${NAROS_RCLONE_VERSION}-linux-arm64.zip"
+          curl --fail --location --retry 5 --retry-all-errors \
+            --output "$RUNNER_TEMP/$archive" \
+            "https://downloads.rclone.org/v${NAROS_RCLONE_VERSION}/$archive"
+          echo "$NAROS_RCLONE_LINUX_ARM64_SHA256  $RUNNER_TEMP/$archive" | sha256sum --check --strict
+          unzip -q "$RUNNER_TEMP/$archive" -d "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/bin"
+          install -m 0755 \
+            "$RUNNER_TEMP/rclone-v${NAROS_RCLONE_VERSION}-linux-arm64/rclone" \
+            "$RUNNER_TEMP/bin/rclone"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/rclone" version
+      # Public URL: https://apt.naros.nucleic.blakeslee.xyz/images/<object>
+      # (a nicer dedicated image hostname is a later admin nicety).
+      - name: Copy rootfs to R2 (version + channel alias)
+        if: ${{ github.event_name != 'pull_request' && env.HAS_R2 == 'true' }}
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_JURISDICTION: ${{ secrets.R2_JURISDICTION }}
+        run: |
+          set -euo pipefail
+          : "${R2_ACCOUNT_ID:?}" "${R2_ACCESS_KEY_ID:?}" "${R2_SECRET_ACCESS_KEY:?}"
+          bucket="${R2_BUCKET:-naros-apt}"
+          if [[ ! "$R2_ACCOUNT_ID" =~ ^[[:xdigit:]]{32}$ ]]; then
+            echo "R2_ACCOUNT_ID must be the 32-character Cloudflare account ID" >&2
+            exit 2
+          fi
+          case "${R2_JURISDICTION:-default}" in
+            default) endpoint="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com" ;;
+            eu|fedramp) endpoint="https://${R2_ACCOUNT_ID}.${R2_JURISDICTION}.r2.cloudflarestorage.com" ;;
+            *) echo "R2_JURISDICTION must be default, eu, or fedramp" >&2; exit 2 ;;
+          esac
+          export RCLONE_CONFIG=/dev/null \
+                 RCLONE_CONFIG_R2_TYPE=s3 \
+                 RCLONE_CONFIG_R2_PROVIDER=Cloudflare \
+                 RCLONE_CONFIG_R2_ACCESS_KEY_ID="$R2_ACCESS_KEY_ID" \
+                 RCLONE_CONFIG_R2_SECRET_ACCESS_KEY="$R2_SECRET_ACCESS_KEY" \
+                 RCLONE_CONFIG_R2_ENDPOINT="$endpoint" \
+                 RCLONE_CONFIG_R2_REGION=auto \
+                 RCLONE_CONFIG_R2_ACL=private \
+                 RCLONE_CONFIG_R2_NO_CHECK_BUCKET=true
           VER="$(cat os/VERSION)"
-          owner="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
-          img="ghcr.io/${owner}/naros-${{ matrix.flavor }}"
-          oras push "$img:$VER" \
-            --artifact-type application/vnd.nucleic.rootfs \
-            "os/dist/naros-${{ matrix.flavor }}-$VER-arm64.tar.gz:application/gzip"
-          oras tag "$img:$VER" "$CHANNEL"
+          source="os/dist/naros-${{ matrix.flavor }}-$VER-arm64.tar.gz"
+          versioned="naros-${{ matrix.flavor }}-$VER-arm64.tar.gz"
+          alias="naros-${{ matrix.flavor }}-$CHANNEL-arm64.tar.gz"
+          rclone copyto "$source" "r2:$bucket/images/$versioned" --checksum
+          rclone copyto "$source" "r2:$bucket/images/$alias" --checksum
+          echo "published https://apt.naros.nucleic.blakeslee.xyz/images/$versioned"
+          echo "aliased   https://apt.naros.nucleic.blakeslee.xyz/images/$alias"

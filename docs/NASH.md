@@ -75,8 +75,8 @@ single commands in place; nash (brush) always forks, which is why the swap surfa
 suite: `ExecSessionTests` (background-child, group-kill, stdin, spawn-mechanics — serialized, 10/10
 repeat-run clean).
 The darwin-binary pipeline now exists end to end:
-`.github/workflows/nash.yml` builds the arm64 darwin slice on a macOS runner (native `cargo test` as
-the gate) and publishes the GHCR OCI single-blob artifact `nucleic-nash-darwin`
+`.gitea/workflows/nash.yml` builds the arm64 darwin slice on a macOS runner (native `cargo test` as
+the gate) and publishes the Gitea OCI single-blob artifact `nucleic-nash-darwin`
 (crate-version + `latest` tags); `scripts/build-nash-macos.sh` is the same build for a dev host;
 `scripts/package-app.sh` embeds the binary at `Resources/macvm/nash` (signed in the inside-out pass);
 and `MacVMEngine+Provision.swift` (`resolveNashBinary`) stages it next to the provisioner in the
@@ -329,7 +329,7 @@ shell/                        # new Cargo workspace
 os/                           # narOS build (NAROS.md) — bakes nash + the divert into
                               #   the naros-agent image (§7.1), superseding a
                               #   nucleic-sandbox Dockerfile change
-.github/workflows/nash.yml    # build + publish (see §8)
+.gitea/workflows/nash.yml     # build + publish (see §8)
 docs/NASH.md                  # this doc
 ```
 
@@ -1061,17 +1061,14 @@ not scheduled work in this plan.
 - **Toolchain**: Rust stable, `cargo` workspace at `shell/`. Targets:
   `aarch64-unknown-linux-musl`, `x86_64-unknown-linux-musl` (static, no libc drift across
   Debian/VM rootfs), `aarch64-apple-darwin` (arm64 only — see §8's darwin note).
-- **CI**: new `.github/workflows/nash.yml` — build matrix, run brush's bash-compat suite
-  against the fork, run nash-observe tests, then publish:
-  - Linux binaries → GHCR **OCI artifact** `ghcr.io/abkslm/nucleic-nash:<ver>` (same
-    single-blob pattern as `nucleic-linux-agent`, `docs/LINUX_VM.md:98-104`), consumed by
-    the sandbox Dockerfile (build stage `nash-dist`) and the Linux VM provisioner.
+- **CI**: `.gitea/workflows/nash.yml` builds and tests the native arm64 macOS binary, then
+  publishes it to Gitea; Linux binaries are built and packaged by `naros.yml`.
   - macOS arm64 binary → artifact consumed by `provision-macos-guest.sh` (§7.5, staging at
     `scripts/provision-macos-guest.sh:292-329`) **and** embedded in the app bundle (below).
     This single artifact is the shared dependency of M5 and M5.5. It is built by
-    `.github/workflows/nash.yml` (macOS runner: native `cargo test` gate, `aarch64-apple-darwin`,
-    smoke `--version`/`-lc`), published as the GHCR OCI single-blob artifact
-    `ghcr.io/abkslm/nucleic-nash-darwin:<ver>` (+ `latest`) — the same pattern as
+    `.gitea/workflows/nash.yml` (macOS runner: native `cargo test` gate, `aarch64-apple-darwin`,
+    smoke `--version`/`-lc`), published as the Gitea OCI single-blob artifact
+    `version.blakeslee.xyz/blakeslee-research/nucleic-nash-darwin:<ver>` (+ `latest`) — the same pattern as
     `nucleic-linux-vm-kernel` — with `scripts/build-nash-macos.sh` as the shared local build
     path. `scripts/package-app.sh` embeds it at `Resources/macvm/nash` (best-effort: prebuilt
     `shell/dist/macos/nash`, else built when cargo exists) and `MacVMEngine+Provision.swift`
