@@ -48,7 +48,12 @@ concurrency:
 jobs:
   binaries:
     name: binaries — nash, naros-init, guest agents, identity shim (${{ matrix.arch }})
-    runs-on: ubuntu-latest
+    # Gitea runners are registered per architecture and `runs-on` is matched against label
+    # names only — there is no generic label that resolves to "whatever arch is free", and an
+    # unmatched label silently falls back to the default amd64 image rather than failing. So
+    # every job names its arch. Gitea's jobparser interpolates `runs-on` with the matrix
+    # context when it expands the matrix, so this resolves to a concrete label server-side.
+    runs-on: linux-${{ matrix.arch }}
     strategy:
       matrix:
         include:
@@ -94,21 +99,22 @@ jobs:
           python3 -m ziglang cc -target "$zt" -O2 -static -pthread \
             -o os/dist/bin/nucleic-linux-agent-${{ matrix.arch }} \
             guest/nucleic-linux-agent/src/agent.c
-      - name: Install cross toolchain for the identity shim
-        if: matrix.arch == 'arm64'
-        # libc6-dev-arm64-cross is only a Recommends of the cross gcc, so
-        # --no-install-recommends drops it and gcc falls back to the runner's own
-        # /usr/include — where stdlib.h pulls in the x86_64-only multiarch header
-        # bits/libc-header-start.h and the compile dies. Name the target libc explicitly.
+      - name: Ensure a native C toolchain for the identity shim
+        # Both legs now run on their own arch, so build.sh takes its native `cc` path and the
+        # gcc-aarch64-linux-gnu/libc6-dev-arm64-cross pair this step used to install is gone
+        # (those cross packages are the wrong answer on an arm64 host anyway). Guarded rather
+        # than unconditional: the amd64 runner image has always shipped cc, and paying an
+        # apt-get on both legs to reinstall it would be pure latency.
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          command -v cc > /dev/null || {
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends gcc
+          }
       - name: Build naros-identity shim (glibc shared, ${{ matrix.arch }})
-        # The kernel identity interposer (NAROS.md §2.3). Stock cross-gcc, not the zig
-        # toolchain above: this is the one artifact in os/ that must be a DYNAMIC glibc
-        # shared object — it interposes uname(2) in glibc processes via /etc/ld.so.preload,
-        # which a musl or static build could not do.
+        # The kernel identity interposer (NAROS.md §2.3). Stock gcc, not the zig toolchain
+        # above: this is the one artifact in os/ that must be a DYNAMIC glibc shared object —
+        # it interposes uname(2) in glibc processes via /etc/ld.so.preload, which a musl or
+        # static build could not do.
         run: os/src/naros-identity/build.sh ${{ matrix.arch }}
       - name: Stage binaries for packaging
         run: |
@@ -125,7 +131,10 @@ jobs:
   packages:
     name: debs → Gitea Debian registry + signed legacy apt repo → R2
     needs: binaries
-    runs-on: ubuntu-latest
+    # Arch-agnostic work (dpkg-deb/apt-ftparchive package both arches from prebuilt binaries),
+    # but the label still has to name one: pinned to amd64 because the rclone download below is
+    # the linux-amd64 archive and its SHA256.
+    runs-on: linux-amd64
     env:
       # The secrets context is not usable in step `if:` expressions — lower presence
       # checks into env flags here (allowed) and test the flags below.
@@ -269,7 +278,10 @@ jobs:
   rootfs:
     name: base rootfs + naros-agent image, gated (${{ matrix.arch }})
     needs: packages
-    runs-on: ubuntu-latest
+    # Native per arch (see the binaries job for why the label cannot be generic). This is also
+    # what retired the qemu path: mmdebstrap, the agent-image build and both smoke runs used to
+    # emulate the arm64 slice on an amd64 runner, and now each leg straps and runs its own arch.
+    runs-on: linux-${{ matrix.arch }}
     env:
       HAS_SIGNING_KEY: ${{ secrets.NAROS_APT_SIGNING_KEY != '' }}
       HAS_GHCR: ${{ secrets.GHCR_USER != '' && secrets.GHCR_TOKEN != '' }}
@@ -278,9 +290,6 @@ jobs:
         arch: [amd64, arm64]
     steps:
       - uses: actions/checkout@v4
-      # Registers qemu binfmt for docker (the arm64 agent-image build + smoke runs);
-      # mmdebstrap's chroot uses the apt qemu-user-static installed in Tools below.
-      - uses: https://github.com/docker/setup-qemu-action@v3
       - name: Log in to GHCR
         if: ${{ env.HAS_GHCR == 'true' }}
         uses: https://github.com/docker/login-action@v3
@@ -292,11 +301,9 @@ jobs:
         with:
           name: naros-pool
           path: os/dist/pool
-      # mmdebstrap straps a FOREIGN arch here (the amd64 runner builds the arm64 slice), so
-      # this is the one caller that needs the qemu-user-static/binfmt extras.
+      # Every leg now straps its NATIVE arch, so the qemu-user-static/binfmt/arch-test extras
+      # this caller used to need are gone — same bare invocation as the linux-vm job.
       - uses: ./.github/actions/debootstrap-tools
-        with:
-          extra-packages: arch-test qemu-user-static binfmt-support
       - name: Build base rootfs (mmdebstrap, ${{ matrix.arch }})
         # Preserve the legacy strictness gate: signed publish runs require a complete pool,
         # while unsigned local/dev-style runs retain their existing graceful degradation.
@@ -316,8 +323,8 @@ jobs:
           os/tests/smoke-rootfs.sh base naros-test ${{ matrix.arch }}
       # The agent tier is an OCI layer FROM the just-built base (NAROS.md §4, N2):
       # naros-tier-agent from the pool, NodeSource Node 22, rustup, Go, mise, caches,
-      # the agent user, agent CLIs, Playwright. Under qemu on the arm64 slice — slow
-      # but the same path sandbox-image.yml used for v6/v7.
+      # the agent user, agent CLIs, Playwright — the same path sandbox-image.yml used for
+      # v6/v7, and now native on both slices rather than emulated on the arm64 one.
       - name: Build naros-agent image
         run: os/images/agent/build.sh ${{ matrix.arch }} --base naros-test --tag naros-agent-test
       - name: Smoke test (agent)
@@ -354,19 +361,19 @@ jobs:
             test "$npm_config_cache" = /opt/cache/npm
             test "$CARGO_HOME" = /opt/cache/cargo
             naros info --json | jq -e ".tier == \"agent\" and .toolchains.go != null and .toolchains.swift != null" > /dev/null'
-      # A real Chromium launch (§10.3), native arch only — under qemu it is minutes-slow
-      # and prone to emulation flakes that say nothing about the image.
+      # A real Chromium launch (§10.3). This was amd64-only because the arm64 leg ran under
+      # qemu, where it was minutes-slow and prone to emulation flakes that said nothing about
+      # the image; with both legs native that rationale is gone and arm64 gets the coverage too.
       - name: Playwright launch test
-        if: ${{ matrix.arch == 'amd64' }}
         run: |
           docker run --rm naros-agent-test /usr/bin/nash -lc \
             'NODE_PATH="$(npm root -g)" node -e "require(\"playwright\").chromium.launch({args:[\"--no-sandbox\"]}).then(b => b.close())"'
-      # A real Swift build + test + link, native arch only (same reasoning as Playwright
-      # above — SwiftPM under qemu is minutes-slow). `swift --version` in the smoke block
-      # only proves the driver loads; this proves the stdlib, Foundation and swift-testing
-      # actually link and run, which is where a distro/soname drift would surface.
+      # A real Swift build + test + link, now on both arches (same reasoning as Playwright
+      # above — the qemu-slowness gate no longer applies). `swift --version` in the smoke
+      # block only proves the driver loads; this proves the stdlib, Foundation and
+      # swift-testing actually link and run, which is where a distro/soname drift would
+      # surface — and the arm64 toolchain is a separate upstream build, so it can drift alone.
       - name: Swift build test
-        if: ${{ matrix.arch == 'amd64' }}
         run: |
           docker run --rm naros-agent-test /usr/bin/nash -lc '
             set -e
@@ -405,7 +412,9 @@ jobs:
     name: publish multi-arch index (base + agent)
     needs: rootfs
     if: ${{ github.event_name != 'pull_request' }}
-    runs-on: ubuntu-latest
+    # Manifest-list assembly only — no arch-specific work, so either runner would do; amd64
+    # is named because it is the larger pool.
+    runs-on: linux-amd64
     env:
       HAS_GHCR: ${{ secrets.GHCR_USER != '' && secrets.GHCR_TOKEN != '' }}
     steps:
@@ -442,7 +451,7 @@ jobs:
     # build-rootfs.sh emits naros-<flavor>-<ver>-<arch>.tar.
     name: naros-${{ matrix.flavor }} rootfs (arm64)
     needs: packages
-    runs-on: linux-arm64 # native arm64 — approved label; jobs queue until the runner is registered
+    runs-on: linux-arm64 # native arm64 — the VM guest is arm64-only
     env:
       HAS_SIGNING_KEY: ${{ secrets.NAROS_APT_SIGNING_KEY != '' }}
       HAS_R2: ${{ secrets.R2_ACCOUNT_ID != '' && secrets.R2_ACCESS_KEY_ID != '' && secrets.R2_SECRET_ACCESS_KEY != '' }}

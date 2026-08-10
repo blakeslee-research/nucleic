@@ -9,9 +9,9 @@ description: >
 inputs:
   extra-packages:
     description: >
-      Additional apt packages to install alongside mmdebstrap/dpkg-dev. The OCI rootfs job needs
-      qemu-user-static + binfmt-support + arch-test to strap a foreign arch; the native-arm64 VM
-      jobs need nothing extra.
+      Additional apt packages to install alongside mmdebstrap/dpkg-dev. Every caller now straps
+      its own native arch on an arch-specific Gitea runner, so none of them needs the
+      qemu-user-static + binfmt-support + arch-test foreign-strap set; the VM jobs only add unzip.
     required: false
     default: ""
   keyring-version:
