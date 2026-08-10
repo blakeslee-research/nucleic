@@ -74,7 +74,13 @@ jobs:
         with:
           tool: cargo-zigbuild
       - name: Install zig
-        run: pip3 install ziglang
+        # --break-system-packages because the runner image's python3 is PEP 668
+        # externally-managed (Debian/Ubuntu), which rejects a plain `pip3 install`.
+        # Installing into the system interpreter rather than a venv is deliberate:
+        # both cargo-zigbuild and the `python3 -m ziglang cc` step below resolve
+        # ziglang through whatever `python3` is on PATH, and the runner is a
+        # throwaway container, so there is nothing here to break.
+        run: pip3 install --break-system-packages ziglang
       - name: Build nash + naros-init (Rust musl static, ${{ matrix.arch }})
         working-directory: shell
         run: cargo zigbuild --release --target ${{ matrix.target }} -p nash -p naros-init
