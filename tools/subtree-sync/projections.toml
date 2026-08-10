@@ -14,8 +14,8 @@ enabled = false
 branches = ["dev", "main"]
 visibility_policy = "public-candidate"
 build_cmd = "cargo test --workspace"
-ssh_key_secret = "BR_BRUSH_BOT_SSH_KEY"
-pat_secret = "BR_BRUSH_BOT_PAT"
+ssh_key_secret = "NUCLEIC_BRUSH_BOT_SSH_KEY"
+pat_secret = "NUCLEIC_BRUSH_BOT_PAT"
 scan_policy = "every-outbound"
 
 # Phase 2: the prefix is already in its end-state location.
@@ -26,8 +26,8 @@ enabled = false
 branches = ["dev", "main"]
 visibility_policy = "public-candidate"
 build_cmd = "swift test --disable-automatic-resolution"
-ssh_key_secret = "BR_CONTAINERIZATION_BOT_SSH_KEY"
-pat_secret = "BR_CONTAINERIZATION_BOT_PAT"
+ssh_key_secret = "NUCLEIC_CONTAINERIZATION_BOT_SSH_KEY"
+pat_secret = "NUCLEIC_CONTAINERIZATION_BOT_PAT"
 scan_policy = "every-outbound"
 
 # Phase 2.5: shell/ is already a clean single prefix (no restructuring).
@@ -41,8 +41,8 @@ enabled = false
 branches = ["dev", "main"]
 visibility_policy = "public-candidate"
 build_cmd = "cargo test --workspace"
-ssh_key_secret = "BR_NASH_BOT_SSH_KEY"
-pat_secret = "BR_NASH_BOT_PAT"
+ssh_key_secret = "NASH_BOT_SSH_KEY"
+pat_secret = "NASH_BOT_PAT"
 scan_policy = "every-outbound"
 
 # Phase 3: the prefix is already in its end-state location.
@@ -53,8 +53,8 @@ enabled = false
 branches = ["dev", "main"]
 visibility_policy = "private"
 build_cmd = "python3 -m pytest tests"
-ssh_key_secret = "BR_PURPOSE_CLASSIFIER_BOT_SSH_KEY"
-pat_secret = "BR_PURPOSE_CLASSIFIER_BOT_PAT"
+ssh_key_secret = "NUCLEIC_PURPOSE_CLASSIFIER_BOT_SSH_KEY"
+pat_secret = "NUCLEIC_PURPOSE_CLASSIFIER_BOT_PAT"
 scan_policy = "pre-publish"
 
 # Phase 4: enable only after website/ moves under cloud/nucleic-site.
@@ -66,8 +66,8 @@ enabled = false
 branches = ["dev", "main"]
 visibility_policy = "private"
 build_cmd = "npm ci && npm run check"
-ssh_key_secret = "BR_SITE_BOT_SSH_KEY"
-pat_secret = "BR_SITE_BOT_PAT"
+ssh_key_secret = "NUCLEIC_SITE_BOT_SSH_KEY"
+pat_secret = "NUCLEIC_SITE_BOT_PAT"
 scan_policy = "pre-publish"
 
 # Phase 5: the prefix is already in its end-state location.
@@ -78,8 +78,8 @@ enabled = false
 branches = ["dev", "main"]
 visibility_policy = "private"
 build_cmd = "npm ci && npm run typecheck && npm test && npm run check"
-ssh_key_secret = "BR_EDGE_BOT_SSH_KEY"
-pat_secret = "BR_EDGE_BOT_PAT"
+ssh_key_secret = "NUCLEIC_EDGE_BOT_SSH_KEY"
+pat_secret = "NUCLEIC_EDGE_BOT_PAT"
 scan_policy = "pre-publish"
 
 # Phase 5: the prefix is already in its end-state location.
@@ -90,8 +90,8 @@ enabled = false
 branches = ["dev", "main"]
 visibility_policy = "private"
 build_cmd = "npm ci && npm run typecheck && npm test && npm run check"
-ssh_key_secret = "BR_UPDATES_BOT_SSH_KEY"
-pat_secret = "BR_UPDATES_BOT_PAT"
+ssh_key_secret = "NUCLEIC_UPDATES_BOT_SSH_KEY"
+pat_secret = "NUCLEIC_UPDATES_BOT_PAT"
 scan_policy = "pre-publish"
 
 # Phase 6: cloud/nucleic-runner is the end-state prefix. The child repository
@@ -103,8 +103,8 @@ enabled = false
 branches = ["dev", "main"]
 visibility_policy = "private"
 build_cmd = "npm ci && npm run typecheck && npm test && npm run check"
-ssh_key_secret = "BR_RUNNER_CONTROL_BOT_SSH_KEY"
-pat_secret = "BR_RUNNER_CONTROL_BOT_PAT"
+ssh_key_secret = "NUCLEIC_RUNNER_CONTROL_BOT_SSH_KEY"
+pat_secret = "NUCLEIC_RUNNER_CONTROL_BOT_PAT"
 scan_policy = "pre-publish"
 
 # Phase 6: the prefix is already in its end-state location.
@@ -115,8 +115,8 @@ enabled = false
 branches = ["dev", "main"]
 visibility_policy = "private"
 build_cmd = "docker build ."
-ssh_key_secret = "BR_SANDBOX_BOT_SSH_KEY"
-pat_secret = "BR_SANDBOX_BOT_PAT"
+ssh_key_secret = "NUCLEIC_SANDBOX_BOT_SSH_KEY"
+pat_secret = "NUCLEIC_SANDBOX_BOT_PAT"
 scan_policy = "pre-publish"
 
 # Phase 7: enable only after the consolidation git mv of os/ +
@@ -130,8 +130,8 @@ enabled = false
 branches = ["dev", "main"]
 visibility_policy = "public-candidate"
 build_cmd = "make test"
-ssh_key_secret = "BR_NAROS_BOT_SSH_KEY"
-pat_secret = "BR_NAROS_BOT_PAT"
+ssh_key_secret = "NUCLEIC_NAROS_BOT_SSH_KEY"
+pat_secret = "NUCLEIC_NAROS_BOT_PAT"
 scan_policy = "every-outbound"
 
 # Phase 8: the prefix is already in its end-state location.
@@ -142,8 +142,8 @@ enabled = false
 branches = ["dev", "main"]
 visibility_policy = "private"
 build_cmd = "swift test --disable-automatic-resolution"
-ssh_key_secret = "BR_VM_AGENT_BOT_SSH_KEY"
-pat_secret = "BR_VM_AGENT_BOT_PAT"
+ssh_key_secret = "NUCLEIC_VM_AGENT_BOT_SSH_KEY"
+pat_secret = "NUCLEIC_VM_AGENT_BOT_PAT"
 scan_policy = "pre-publish"
 
 # Phase 9: enable only after the NucleicProtocol extraction into
@@ -155,8 +155,8 @@ enabled = false
 branches = ["dev", "main"]
 visibility_policy = "private"
 build_cmd = "swift test --disable-automatic-resolution"
-ssh_key_secret = "BR_PROTOCOL_BOT_SSH_KEY"
-pat_secret = "BR_PROTOCOL_BOT_PAT"
+ssh_key_secret = "NUCLEIC_PROTOCOL_BOT_SSH_KEY"
+pat_secret = "NUCLEIC_PROTOCOL_BOT_PAT"
 scan_policy = "pre-publish"
 
 # Phase 10: the prefix is already in its end-state location.
@@ -167,8 +167,8 @@ enabled = false
 branches = ["dev", "main"]
 visibility_policy = "private"
 build_cmd = "dotnet test Nucleic.sln"
-ssh_key_secret = "BR_WINDOWS_BOT_SSH_KEY"
-pat_secret = "BR_WINDOWS_BOT_PAT"
+ssh_key_secret = "NUCLEIC_WINDOWS_BOT_SSH_KEY"
+pat_secret = "NUCLEIC_WINDOWS_BOT_PAT"
 scan_policy = "pre-publish"
 
 # Phase 11: the prefix is already in its end-state location.
@@ -179,6 +179,6 @@ enabled = false
 branches = ["dev", "main"]
 visibility_policy = "private"
 build_cmd = "xcodebuild test -project NucleicRemote/NucleicRemote.xcodeproj -scheme NucleicRemote"
-ssh_key_secret = "BR_REMOTE_IOS_BOT_SSH_KEY"
-pat_secret = "BR_REMOTE_IOS_BOT_PAT"
+ssh_key_secret = "NUCLEIC_REMOTE_IOS_BOT_SSH_KEY"
+pat_secret = "NUCLEIC_REMOTE_IOS_BOT_PAT"
 scan_policy = "pre-publish"
