@@ -12,23 +12,11 @@ jobs:
     runs-on: nucleic-sync
     env:
       NUCLEIC_SYNC_MIRROR: /var/lib/nucleic-sync/nucleic.git
-      NUCLEIC_SOURCE_URL: git@ssh.version.blakeslee.xyz:blakeslee-research/nucleic.git
-      NUCLEIC_CHILD_REMOTE_BASE: git@ssh.version.blakeslee.xyz:blakeslee-research
+      NUCLEIC_SOURCE_URL: ssh://git@gitea:22/blakeslee-research/nucleic.git
+      NUCLEIC_CHILD_REMOTE_BASE: ssh://git@gitea:22/blakeslee-research
       GITEA_SSH_KNOWN_HOSTS_FILE: /etc/ssh/ssh_known_hosts
-      NUCLEIC_BRUSH_BOT_SSH_KEY: ${{ secrets.NUCLEIC_BRUSH_BOT_SSH_KEY }}
-      NASH_BOT_SSH_KEY: ${{ secrets.NASH_BOT_SSH_KEY }}
-      NUCLEIC_CONTAINERIZATION_BOT_SSH_KEY: ${{ secrets.NUCLEIC_CONTAINERIZATION_BOT_SSH_KEY }}
-      NUCLEIC_PURPOSE_CLASSIFIER_BOT_SSH_KEY: ${{ secrets.NUCLEIC_PURPOSE_CLASSIFIER_BOT_SSH_KEY }}
-      NUCLEIC_SITE_BOT_SSH_KEY: ${{ secrets.NUCLEIC_SITE_BOT_SSH_KEY }}
-      NUCLEIC_EDGE_BOT_SSH_KEY: ${{ secrets.NUCLEIC_EDGE_BOT_SSH_KEY }}
-      NUCLEIC_UPDATES_BOT_SSH_KEY: ${{ secrets.NUCLEIC_UPDATES_BOT_SSH_KEY }}
-      NUCLEIC_RUNNER_CONTROL_BOT_SSH_KEY: ${{ secrets.NUCLEIC_RUNNER_CONTROL_BOT_SSH_KEY }}
-      NUCLEIC_SANDBOX_BOT_SSH_KEY: ${{ secrets.NUCLEIC_SANDBOX_BOT_SSH_KEY }}
-      NUCLEIC_NAROS_BOT_SSH_KEY: ${{ secrets.NUCLEIC_NAROS_BOT_SSH_KEY }}
-      NUCLEIC_VM_AGENT_BOT_SSH_KEY: ${{ secrets.NUCLEIC_VM_AGENT_BOT_SSH_KEY }}
-      NUCLEIC_PROTOCOL_BOT_SSH_KEY: ${{ secrets.NUCLEIC_PROTOCOL_BOT_SSH_KEY }}
-      NUCLEIC_WINDOWS_BOT_SSH_KEY: ${{ secrets.NUCLEIC_WINDOWS_BOT_SSH_KEY }}
-      NUCLEIC_REMOTE_IOS_BOT_SSH_KEY: ${{ secrets.NUCLEIC_REMOTE_IOS_BOT_SSH_KEY }}
+      GITEA_SSH_HOST_KEY_ALIAS: ssh.version.blakeslee.xyz
+      NUCLEIC_SUBTREE_SYNC_BOT_SSH_KEY: ${{ secrets.NUCLEIC_SUBTREE_SYNC_BOT_SSH_KEY }}
     steps:
       - name: Verify split and create annotated child tag
         env:
@@ -44,16 +32,6 @@ jobs:
           child=${BASH_REMATCH[1]}
           version=${BASH_REMATCH[2]}
 
-          # No checkout: refresh the same persistent 4.15 GiB mirror used by
-          # reconciliation, then read the projection registry from main.
-          if [[ ! -e "$NUCLEIC_SYNC_MIRROR/HEAD" ]]; then
-            mkdir -p "$(dirname "$NUCLEIC_SYNC_MIRROR")"
-            git clone --mirror "$NUCLEIC_SOURCE_URL" "$NUCLEIC_SYNC_MIRROR"
-          else
-            git --git-dir="$NUCLEIC_SYNC_MIRROR" remote set-url origin "$NUCLEIC_SOURCE_URL"
-            git --git-dir="$NUCLEIC_SYNC_MIRROR" fetch --prune origin
-          fi
-
           scratch=$(mktemp -d "${RUNNER_TEMP:-/tmp}/nucleic-subtree-tag.XXXXXXXX")
           worktree="$scratch/source"
           run_ref="refs/nucleic-sync/run/tag-$$-$RANDOM"
@@ -68,6 +46,27 @@ jobs:
           }
           trap cleanup EXIT
 
+          [[ -n "$NUCLEIC_SUBTREE_SYNC_BOT_SSH_KEY" ]] || {
+            echo "Missing secret NUCLEIC_SUBTREE_SYNC_BOT_SSH_KEY" >&2
+            exit 1
+          }
+          key_file="$scratch/id"
+          known_file="$scratch/known_hosts"
+          install -m 0600 /dev/null "$key_file"
+          printf '%s\n' "$NUCLEIC_SUBTREE_SYNC_BOT_SSH_KEY" > "$key_file"
+          install -m 0600 "$GITEA_SSH_KNOWN_HOSTS_FILE" "$known_file"
+          export GIT_SSH_COMMAND="ssh -i $key_file -o BatchMode=yes -o IdentitiesOnly=yes -o HostKeyAlias=$GITEA_SSH_HOST_KEY_ALIAS -o UserKnownHostsFile=$known_file -o StrictHostKeyChecking=yes"
+
+          # No checkout: refresh the same persistent 4.15 GiB mirror used by
+          # reconciliation, then read the projection registry from main.
+          if [[ ! -e "$NUCLEIC_SYNC_MIRROR/HEAD" ]]; then
+            mkdir -p "$(dirname "$NUCLEIC_SYNC_MIRROR")"
+            git clone --mirror "$NUCLEIC_SOURCE_URL" "$NUCLEIC_SYNC_MIRROR"
+          else
+            git --git-dir="$NUCLEIC_SYNC_MIRROR" remote set-url origin "$NUCLEIC_SOURCE_URL"
+            git --git-dir="$NUCLEIC_SYNC_MIRROR" fetch --prune origin
+          fi
+
           git --git-dir="$NUCLEIC_SYNC_MIRROR" show refs/heads/main:tools/subtree-sync/projections.toml > "$scratch/projections.toml"
           mapfile -t projection < <(python3 - "$scratch/projections.toml" "$child" <<'PY'
           import sys
@@ -78,7 +77,6 @@ jobs:
               if item["name"] == sys.argv[2]:
                   print("true" if item["enabled"] else "false")
                   print(item["prefix"])
-                  print(item["ssh_key_secret"])
                   break
           PY
           )
@@ -91,16 +89,6 @@ jobs:
             exit 0
           fi
           prefix=${projection[1]}
-          ssh_secret=${projection[2]}
-          ssh_key=${!ssh_secret-}
-          [[ -n "$ssh_key" ]] || { echo "Missing secret $ssh_secret" >&2; exit 1; }
-
-          key_file="$scratch/id"
-          known_file="$scratch/known_hosts"
-          install -m 0600 /dev/null "$key_file"
-          printf '%s\n' "$ssh_key" > "$key_file"
-          install -m 0600 "$GITEA_SSH_KNOWN_HOSTS_FILE" "$known_file"
-          export GIT_SSH_COMMAND="ssh -i $key_file -o IdentitiesOnly=yes -o UserKnownHostsFile=$known_file -o StrictHostKeyChecking=yes"
 
           child_url="${NUCLEIC_CHILD_REMOTE_BASE%/}/$child.git"
           source_sha=$(git --git-dir="$NUCLEIC_SYNC_MIRROR" rev-list -n 1 "$TAG_REF")

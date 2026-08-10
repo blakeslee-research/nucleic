@@ -242,7 +242,7 @@ configure_transport() {
   local ssh_secret_name=$1
   local remote_url=$2
   local label=$3
-  local ssh_key known_hosts key_file known_file ssh_bin
+  local ssh_key known_hosts key_file known_file ssh_bin host_key_alias_option
 
   CHILD_GIT_SSH_COMMAND=""
   if ! is_ssh_url "$remote_url"; then
@@ -267,7 +267,11 @@ configure_transport() {
   fi
 
   ssh_bin=${SSH_BIN:-ssh}
-  CHILD_GIT_SSH_COMMAND="$ssh_bin -i $key_file -o IdentitiesOnly=yes -o UserKnownHostsFile=$known_file -o StrictHostKeyChecking=yes"
+  host_key_alias_option=""
+  if [[ -n "${GITEA_SSH_HOST_KEY_ALIAS:-}" ]]; then
+    host_key_alias_option=" -o HostKeyAlias=$GITEA_SSH_HOST_KEY_ALIAS"
+  fi
+  CHILD_GIT_SSH_COMMAND="$ssh_bin -i $key_file -o BatchMode=yes -o IdentitiesOnly=yes$host_key_alias_option -o UserKnownHostsFile=$known_file -o StrictHostKeyChecking=yes"
 }
 
 git_with_transport() {

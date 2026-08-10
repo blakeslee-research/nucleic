@@ -61,10 +61,13 @@ jobs:
     runs-on: ubuntu-latest 
     env:
       NUCLEIC_SYNC_MIRROR: /var/lib/nucleic-sync/nucleic.git
-      NUCLEIC_SOURCE_URL: git@ssh.version.blakeslee.xyz:blakeslee-research/nucleic.git
-      NUCLEIC_CHILD_REMOTE_BASE: git@ssh.version.blakeslee.xyz:blakeslee-research
-      GITEA_URL: https://version.blakeslee.xyz
-      GITEA_SSH_HOST: ssh.version.blakeslee.xyz
+      NUCLEIC_SOURCE_URL: ssh://git@gitea:22/blakeslee-research/nucleic.git
+      NUCLEIC_CHILD_REMOTE_BASE: ssh://git@gitea:22/blakeslee-research
+      GITEA_URL: http://gitea:3000
+      GITEA_SSH_HOST: gitea
+      # The internal service presents the same pinned host key as the public
+      # endpoint, whose name is already recorded in the runner's known_hosts.
+      GITEA_SSH_HOST_KEY_ALIAS: ssh.version.blakeslee.xyz
       GITEA_SSH_KNOWN_HOSTS_FILE: /etc/ssh/ssh_known_hosts
       OWNER: blakeslee-research
       REPO: nucleic
@@ -86,6 +89,17 @@ jobs:
         run: |
           set -euo pipefail
 
+          bootstrap_ssh=$(mktemp -d "${RUNNER_TEMP:-/tmp}/nucleic-sync-bootstrap.XXXXXXXX")
+          sync_copy=""
+          cleanup() {
+            [[ -z "$sync_copy" ]] || rm -rf -- "$sync_copy"
+            rm -rf -- "$bootstrap_ssh"
+          }
+          trap cleanup EXIT
+          install -m 0600 /dev/null "$bootstrap_ssh/id"
+          printf '%s\n' "$NUCLEIC_SUBTREE_SYNC_BOT_SSH_KEY" > "$bootstrap_ssh/id"
+          export GIT_SSH_COMMAND="ssh -i $bootstrap_ssh/id -o BatchMode=yes -o IdentitiesOnly=yes -o HostKeyAlias=$GITEA_SSH_HOST_KEY_ALIAS -o UserKnownHostsFile=$GITEA_SSH_KNOWN_HOSTS_FILE -o StrictHostKeyChecking=yes"
+
           if [[ ! -e "$NUCLEIC_SYNC_MIRROR/HEAD" ]]; then
             mkdir -p "$(dirname "$NUCLEIC_SYNC_MIRROR")"
             git clone --mirror "$NUCLEIC_SOURCE_URL" "$NUCLEIC_SYNC_MIRROR"
@@ -104,7 +118,6 @@ jobs:
           esac
 
           sync_copy=$(mktemp -d "${RUNNER_TEMP:-/tmp}/nucleic-sync-copy.XXXXXXXX")
-          trap 'rm -rf -- "$sync_copy"' EXIT
           git --git-dir="$NUCLEIC_SYNC_MIRROR" archive "$script_ref" tools/subtree-sync |
             tar -x -C "$sync_copy"
 

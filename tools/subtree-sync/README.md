@@ -121,12 +121,14 @@ complete no-op for a disabled projection. Set `NUCLEIC_SYNC_SKIP_SCAN=1` only in
 the isolated test harness.
 
 Child URLs default to
-`<GITEA_SSH_USER>@<GITEA_SSH_HOST>:<OWNER>/<child>.git`. A common
+`<GITEA_SSH_USER>@<GITEA_SSH_HOST>:<OWNER>/<child>.git`. Production uses the
+internal `ssh://git@gitea:22/<owner>/<repo>.git` endpoint. A common
 `NUCLEIC_CHILD_REMOTE_BASE` or a per-child
 `NUCLEIC_SYNC_CHILD_URL_<UPPER_SNAKE_CHILD>` can override that. The secret names
 are read from the registry and resolved indirectly from the environment. SSH
-always uses `IdentitiesOnly`, strict host checking, and the pinned
+always uses `BatchMode`, `IdentitiesOnly`, strict host checking, and the pinned
 `GITEA_SSH_KNOWN_HOSTS` value or `GITEA_SSH_KNOWN_HOSTS_FILE`.
+Production API requests use the internal `http://gitea:3000` endpoint.
 
 ## Runbooks
 
