@@ -60,6 +60,15 @@ jobs:
           else
             install -m 0600 "$GITEA_SSH_KNOWN_HOSTS_FILE" "$known_file"
           fi
+          if ! ssh-keygen -F gitea -f "$known_file" 2>/dev/null |
+            awk '$2 == "ssh-ed25519" { found=1 } END { exit !found }'; then
+            if [[ -z "${GITEA_SSH_KNOWN_HOSTS:-}" ]]; then
+              echo "RUNNERS_SSH_KNOWN_HOSTS is unavailable to this workflow and the runner has no ED25519 entry for gitea" >&2
+            else
+              echo "RUNNERS_SSH_KNOWN_HOSTS has no 'gitea ssh-ed25519 ...' entry" >&2
+            fi
+            exit 1
+          fi
           export GIT_SSH_COMMAND="ssh -i $key_file -o BatchMode=yes -o IdentitiesOnly=yes -o UserKnownHostsFile=$known_file -o StrictHostKeyChecking=yes"
 
           # No checkout: refresh the same persistent 4.15 GiB mirror used by

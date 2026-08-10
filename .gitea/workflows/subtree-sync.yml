@@ -104,6 +104,15 @@ jobs:
             install -m 0600 /dev/null "$bootstrap_known_hosts"
             printf '%s\n' "$GITEA_SSH_KNOWN_HOSTS" > "$bootstrap_known_hosts"
           fi
+          if ! ssh-keygen -F gitea -f "$bootstrap_known_hosts" 2>/dev/null |
+            awk '$2 == "ssh-ed25519" { found=1 } END { exit !found }'; then
+            if [[ -z "${GITEA_SSH_KNOWN_HOSTS:-}" ]]; then
+              echo "RUNNERS_SSH_KNOWN_HOSTS is unavailable to this workflow and the runner has no ED25519 entry for gitea" >&2
+            else
+              echo "RUNNERS_SSH_KNOWN_HOSTS has no 'gitea ssh-ed25519 ...' entry" >&2
+            fi
+            exit 1
+          fi
           export GIT_SSH_COMMAND="ssh -i $bootstrap_ssh/id -o BatchMode=yes -o IdentitiesOnly=yes -o UserKnownHostsFile=$bootstrap_known_hosts -o StrictHostKeyChecking=yes"
 
           if [[ ! -e "$NUCLEIC_SYNC_MIRROR/HEAD" ]]; then
