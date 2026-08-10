@@ -119,14 +119,12 @@ ssh_key_secret = "NUCLEIC_SANDBOX_BOT_SSH_KEY"
 pat_secret = "NUCLEIC_SANDBOX_BOT_PAT"
 scan_policy = "pre-publish"
 
-# Phase 7: enable only after the consolidation git mv of os/ +
-# guest/{nucleic-linux-agent,nucleic-a11y-agent,linux-base,mutter-geometry-helper}
-# into naros/. shell/ is NOT part of this consolidation (it projects as nash).
-# naros/ is the end-state prefix. Public-candidate; license MIT.
+# Phase 7: os/ is the narOS source tree. shell/ is not part of this projection;
+# it projects separately as nash. Public-candidate; license MIT.
 [[children]]
 name = "naros"
-prefix = "naros"
-enabled = false
+prefix = "os"
+enabled = true
 branches = ["dev", "main"]
 visibility_policy = "public-candidate"
 build_cmd = "make test"

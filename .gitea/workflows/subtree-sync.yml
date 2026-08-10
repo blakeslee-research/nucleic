@@ -25,7 +25,7 @@ on:
       - cloud/nucleic-updates/**
       - cloud/nucleic-runner/**
       - containers/nucleic-sandbox/**
-      - naros/**
+      - os/**
       - guest/NucleicVMAgent/**
       - packages/NucleicProtocol/**
       - windows/**
