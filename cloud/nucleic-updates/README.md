@@ -17,7 +17,9 @@ GET https://updates.nucleic.blakeslee.xyz/stable/latest → 302 → …/stable/N
 
 DMGs are foldered by channel (`<channel>/<file>.dmg`) for tidy, predictable download links; the
 appcast feeds stay at the bucket root (`appcast-<channel>.xml`), where each build's baked-in
-`SUFeedURL` points them.
+`SUFeedURL` points them. Publication retains at most the newest 25 releases per channel:
+`scripts/generate-appcast.sh` bounds the feed and `scripts/upload-r2.sh` deletes DMGs and deltas
+that leave it. The root feed objects remain at their permanent URLs.
 
 The Worker also fronts the iOS companion (NucleicRemote), which ships via TestFlight rather than
 Sparkle/R2. Two more aliases are **static** redirects to the fixed TestFlight invite links:

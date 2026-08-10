@@ -109,6 +109,10 @@ beta/latest                               ← 302 → newest beta DMG (cloud/nuc
 2. Cache policy: short TTL on `appcast-*.xml` (e.g. `Cache-Control: max-age=300`) so new
    releases propagate quickly; long/immutable cache on `*/*.dmg` (content-addressed by version).
    Set via object metadata on upload (`scripts/upload-r2.sh` does this) and/or a Cache Rule.
+3. Retention policy: keep the newest **25 releases per channel**. `generate-appcast.sh` caps each
+   feed at 25 items, and `upload-r2.sh` deletes enclosure objects that leave that feed before it
+   uploads the replacement. The stable root appcast keys are never expired because shipped apps
+   have those URLs baked in.
 
 **Code changes (done)**
 - Default `NUCLEIC_FEED_BASE` → `https://updates.nucleic.blakeslee.xyz` in

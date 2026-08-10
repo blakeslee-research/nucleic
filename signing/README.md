@@ -119,6 +119,11 @@ beta/Nucleic-Beta-<ver>.dmg       the download → updates.nucleic.blakeslee.xyz
 beta/latest                       302 → newest beta DMG, via the cloud/nucleic-updates Worker
 ```
 
+Retention is count-based per channel: the appcast and bucket keep only the newest **25 releases**.
+On publish, `generate-appcast.sh` bounds the feed and `upload-r2.sh` deletes DMGs and deltas that
+fell out of it before uploading the new release. The four root appcast objects remain indefinitely
+because their URLs are embedded in shipped apps.
+
 For a stable "always newest" link (website/docs), use `…/<channel>/latest` — deploy
 `cloud/nucleic-updates` once (see `docs/CLOUD_INFRA.md` §1.1).
 
