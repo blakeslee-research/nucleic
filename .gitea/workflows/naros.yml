@@ -3,7 +3,9 @@ name: Build narOS
 # narOS build pipeline (docs/NAROS.md §8): Rust binaries (nash, naros-init) → Nucleic
 # .debs → Gitea Debian registry + signed legacy apt repo (R2) → mmdebstrap naros-base
 # rootfs per arch → naros-agent OCI layer (os/images/agent) with smoke + parity-sweep
-# gates → OCI images on Gitea and GHCR.
+# gates → OCI images on GHCR. GHCR is the primary image registry by owner decision:
+# this residential-IP Gitea instance cannot be grey-clouded, and its Cloudflare
+# ~100 MB request-body cap is confirmed; docker-imported whole-rootfs layers exceed it.
 #
 # Channels: pushes to dev build `edge`; the weekly cron refreshes `edge` with a new
 # snapshot date implicitly only when SNAPSHOT is bumped (snapshot stays pinned in-tree —
@@ -13,7 +15,7 @@ name: Build narOS
 # Secrets (all optional — jobs degrade to unsigned/unpublished artifacts without them):
 #   NAROS_APT_SIGNING_KEY / NAROS_APT_KEYID   ascii-armored private key + key id
 #   BR_PACKAGES_USER / BR_PACKAGES_TOKEN package-publishing user + PAT
-#   GHCR_USER / GHCR_TOKEN                    transitional GHCR publisher credentials
+#   GHCR_USER / GHCR_TOKEN                    primary image-registry publisher credentials
 #   R2_ACCOUNT_ID / R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY / R2_BUCKET
 #   R2_JURISDICTION                  optional: default, eu, or fedramp
 
@@ -270,7 +272,6 @@ jobs:
     runs-on: ubuntu-latest
     env:
       HAS_SIGNING_KEY: ${{ secrets.NAROS_APT_SIGNING_KEY != '' }}
-      HAS_GITEA: ${{ secrets.BR_PACKAGES_USER != '' && secrets.BR_PACKAGES_TOKEN != '' }}
       HAS_GHCR: ${{ secrets.GHCR_USER != '' && secrets.GHCR_TOKEN != '' }}
     strategy:
       matrix:
@@ -280,13 +281,6 @@ jobs:
       # Registers qemu binfmt for docker (the arm64 agent-image build + smoke runs);
       # mmdebstrap's chroot uses the apt qemu-user-static installed in Tools below.
       - uses: https://github.com/docker/setup-qemu-action@v3
-      - name: Log in to Gitea container registry
-        if: ${{ env.HAS_GITEA == 'true' }}
-        uses: https://github.com/docker/login-action@v3
-        with:
-          registry: version.blakeslee.xyz
-          username: ${{ secrets.BR_PACKAGES_USER }}
-          password: ${{ secrets.BR_PACKAGES_TOKEN }}
       - name: Log in to GHCR
         if: ${{ env.HAS_GHCR == 'true' }}
         uses: https://github.com/docker/login-action@v3
@@ -396,16 +390,6 @@ jobs:
           fi
           os/tests/parity-sweep.sh naros-agent-test "$reference"
           docker image rm "$reference"
-      - name: Push to Gitea container registry
-        if: ${{ github.event_name != 'pull_request' && env.HAS_GITEA == 'true' }}
-        run: |
-          VER="$(cat os/VERSION)"
-          base="version.blakeslee.xyz/blakeslee-research/naros-base:${VER}-${{ matrix.arch }}"
-          agent="version.blakeslee.xyz/blakeslee-research/naros-agent:${VER}-${{ matrix.arch }}"
-          docker tag naros-test "$base"
-          docker tag naros-agent-test "$agent"
-          docker push "$base"
-          docker push "$agent"
       - name: Push to GHCR
         if: ${{ github.event_name != 'pull_request' && env.HAS_GHCR == 'true' }}
         run: |
@@ -423,17 +407,9 @@ jobs:
     if: ${{ github.event_name != 'pull_request' }}
     runs-on: ubuntu-latest
     env:
-      HAS_GITEA: ${{ secrets.BR_PACKAGES_USER != '' && secrets.BR_PACKAGES_TOKEN != '' }}
       HAS_GHCR: ${{ secrets.GHCR_USER != '' && secrets.GHCR_TOKEN != '' }}
     steps:
       - uses: actions/checkout@v4
-      - name: Log in to Gitea container registry
-        if: ${{ env.HAS_GITEA == 'true' }}
-        uses: https://github.com/docker/login-action@v3
-        with:
-          registry: version.blakeslee.xyz
-          username: ${{ secrets.BR_PACKAGES_USER }}
-          password: ${{ secrets.BR_PACKAGES_TOKEN }}
       - name: Log in to GHCR
         if: ${{ env.HAS_GHCR == 'true' }}
         uses: https://github.com/docker/login-action@v3
@@ -441,15 +417,6 @@ jobs:
           registry: ghcr.io
           username: ${{ secrets.GHCR_USER }}
           password: ${{ secrets.GHCR_TOKEN }}
-      - name: Create Gitea indexes
-        if: ${{ env.HAS_GITEA == 'true' }}
-        run: |
-          VER="$(cat os/VERSION)"
-          for tier in base agent; do
-            img="version.blakeslee.xyz/blakeslee-research/naros-${tier}"
-            docker buildx imagetools create -t "$img:$VER" -t "$img:$CHANNEL" \
-              "$img:$VER-amd64" "$img:$VER-arm64"
-          done
       - name: Create GHCR indexes
         if: ${{ env.HAS_GHCR == 'true' }}
         run: |

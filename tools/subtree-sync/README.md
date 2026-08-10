@@ -224,21 +224,22 @@ needs these org-level CI-2 items before enablement:
 
 - Dedicated CI bot user with a `write:package` PAT, stored as the org secrets
   `BR_PACKAGES_TOKEN` and `BR_PACKAGES_USER`.
-- `GHCR_USER` / `GHCR_TOKEN` for the transitional dual-push of naros images
-  (Gitea package registry + GHCR).
+- `GHCR_USER` / `GHCR_TOKEN` for the primary naros image pushes to GHCR.
 - Register a `linux-arm64` act_runner that is privileged and buildx-capable
   for rootfs jobs.
-- Validation gate: one deliberate large-layer container push to
-  `blakeslee-research` to exercise the Cloudflare ~100 MB request-body cap.
-  Fallback if the push fails: grey-cloud a registry hostname, or keep images
-  GHCR-primary.
+- Registry decision: the owner confirmed Cloudflare's ~100 MB request-body cap,
+  and this residential-IP instance cannot be grey-clouded. Container images stay
+  GHCR-primary; Gitea package registries are limited to sub-100 MB artifacts:
+  debs, the kernel, and the nash binary.
 
 ### CI-3 rootfs producer constraint
 
-The `naros-vm` and `naros-vm-desktop` rootfs artifacts are no longer OCI-published
-anywhere. The app's `defaultLinuxRootfsImage` still points at the existing GHCR `:26.07`
-artifact, so the CI-3 runtime repoint to the R2 HTTPS URL **must** land before the next
-`os/VERSION` bump; otherwise new rootfs versions will have no consumable producer.
+The container `defaultImage` stays on `ghcr.io`; no Gitea repoint or ContainerEngine
+authentication change is needed for container pulls. CI-3 is limited to repointing the
+Linux-rootfs default, `defaultLinuxRootfsImage`, from the existing GHCR `:26.07` artifact
+to the R2 HTTPS URL, plus the matching test-string updates. That change **must** land
+before the next `os/VERSION` bump because `naros-vm` and `naros-vm-desktop` rootfs
+artifacts are no longer OCI-published anywhere.
 
 ## Runner and monitoring checklist
 
