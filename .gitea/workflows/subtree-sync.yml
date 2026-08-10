@@ -68,7 +68,7 @@ jobs:
       GITEA_SSH_KNOWN_HOSTS_FILE: /etc/ssh/ssh_known_hosts
       # Public host keys are not secrets. Set this repository/organization
       # variable to: gitea ssh-ed25519 <base64-public-host-key>
-      GITEA_SSH_KNOWN_HOSTS: ${{ vars.GITEA_SSH_KNOWN_HOSTS }}
+      GITEA_SSH_KNOWN_HOSTS: ${{ vars.NUCLEIC_GITEA_SSH_KNOWN_HOSTS }}
       OWNER: blakeslee-research
       REPO: nucleic
       # One dedicated bot owns all subtree transport and monorepo PR updates.
