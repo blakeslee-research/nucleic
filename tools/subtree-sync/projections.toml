@@ -4,7 +4,7 @@ schema_version = 1
 
 # Repo-relative gitleaks configuration/allowlist. Empty means that no findings
 # are allowlisted. Set this only to an owner-reviewed file in the monorepo.
-scan_allowlist = ""
+scan_allowlist = "tools/subtree-sync/gitleaks.toml"
 
 # Phase 1: the prefix is already in its end-state location.
 [[children]]
