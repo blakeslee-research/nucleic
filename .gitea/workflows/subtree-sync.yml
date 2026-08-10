@@ -208,3 +208,7 @@ jobs:
           [[ -z "$requested_ref" ]] || args+=(--source-ref "$requested_ref")
           [[ "${INPUT_DRY_RUN:-false}" != true ]] || args+=(--dry-run)
           "$sync_copy/tools/subtree-sync/reconcile.sh" "${args[@]}"
+
+      - name: Remove temporary scanner tools
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/subtree-sync-bin"

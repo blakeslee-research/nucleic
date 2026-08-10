@@ -460,7 +460,7 @@ run_secret_scan() {
   local split_sha=$3
   local source_tip=$4
   local scan_key="$child:$branch:$split_sha"
-  local scan_repo config_path
+  local scan_repo scan_checkout config_path
   local -a gitleaks_args
 
   if [[ "${NUCLEIC_SYNC_SKIP_SCAN:-0}" == 1 ]]; then
@@ -475,9 +475,11 @@ run_secret_scan() {
   command -v "$TRUFFLEHOG_BIN" >/dev/null 2>&1 || die "trufflehog binary not found: $TRUFFLEHOG_BIN"
 
   scan_repo="$SCRATCH_ROOT/scan-$child-$branch.git"
-  $GIT_BIN init --bare "$scan_repo" >/dev/null
+  scan_checkout="$SCRATCH_ROOT/scan-$child-$branch"
+  $GIT_BIN init --bare --initial-branch=main "$scan_repo" >/dev/null
   $GIT_BIN --git-dir="$MIRROR" push "$scan_repo" "$split_sha:refs/heads/main" >/dev/null
   $GIT_BIN --git-dir="$scan_repo" symbolic-ref HEAD refs/heads/main
+  $GIT_BIN clone --quiet "$scan_repo" "$scan_checkout"
 
   gitleaks_args=(git --redact --no-banner)
   if [[ -n "$SCAN_ALLOWLIST" ]]; then
@@ -490,7 +492,7 @@ run_secret_scan() {
   log "secret-scan=gitleaks child=$child branch=$branch split=$split_sha"
   "$GITLEAKS_BIN" "${gitleaks_args[@]}"
   log "secret-scan=trufflehog child=$child branch=$branch split=$split_sha"
-  "$TRUFFLEHOG_BIN" git "file://$scan_repo" --fail --no-update
+  "$TRUFFLEHOG_BIN" git "file://$scan_checkout" --fail --no-update
   COMPLETED_SCANS["$scan_key"]=1
 }
 
