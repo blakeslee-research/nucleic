@@ -281,6 +281,9 @@ git_with_transport() {
 }
 
 IFS=$'\t' read -r bootstrap_child _ _ _ _ bootstrap_ssh_secret _ _ <<< "${SELECTED_ROWS[0]}"
+if [[ -n "${NUCLEIC_SUBTREE_SYNC_BOT_SSH_KEY:-}" ]]; then
+  bootstrap_ssh_secret=NUCLEIC_SUBTREE_SYNC_BOT_SSH_KEY
+fi
 configure_transport "$bootstrap_ssh_secret" "$source_url" "bootstrap-$bootstrap_child"
 HEARTBEAT_SSH_COMMAND=$CHILD_GIT_SSH_COMMAND
 
@@ -777,9 +780,12 @@ reconcile_main() {
 
 for row in "${SELECTED_ROWS[@]}"; do
   IFS=$'\t' read -r child prefix _enabled branches _visibility ssh_secret pat_secret scan_policy <<< "$row"
+  if [[ -n "${NUCLEIC_SUBTREE_SYNC_BOT_SSH_KEY:-}" ]]; then
+    ssh_secret=NUCLEIC_SUBTREE_SYNC_BOT_SSH_KEY
+  fi
   child_url=$(child_remote_url "$child")
   configure_transport "$ssh_secret" "$child_url" "$child"
-  pat=${!pat_secret-}
+  pat=${NUCLEIC_SUBTREE_SYNC_BOT_PAT:-${!pat_secret-}}
   IFS=',' read -r -a child_branches <<< "$branches"
 
   for branch in "${child_branches[@]}"; do

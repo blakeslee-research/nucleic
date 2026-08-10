@@ -68,34 +68,11 @@ jobs:
       GITEA_SSH_KNOWN_HOSTS_FILE: /etc/ssh/ssh_known_hosts
       OWNER: blakeslee-research
       REPO: nucleic
-      NUCLEIC_BRUSH_BOT_SSH_KEY: ${{ secrets.NUCLEIC_BRUSH_BOT_SSH_KEY }}
-      NUCLEIC_BRUSH_BOT_PAT: ${{ secrets.NUCLEIC_BRUSH_BOT_PAT }}
-      NASH_BOT_SSH_KEY: ${{ secrets.NASH_BOT_SSH_KEY }}
-      NASH_BOT_PAT: ${{ secrets.NASH_BOT_PAT }}
-      NUCLEIC_CONTAINERIZATION_BOT_SSH_KEY: ${{ secrets.NUCLEIC_CONTAINERIZATION_BOT_SSH_KEY }}
-      NUCLEIC_CONTAINERIZATION_BOT_PAT: ${{ secrets.NUCLEIC_CONTAINERIZATION_BOT_PAT }}
-      NUCLEIC_PURPOSE_CLASSIFIER_BOT_SSH_KEY: ${{ secrets.NUCLEIC_PURPOSE_CLASSIFIER_BOT_SSH_KEY }}
-      NUCLEIC_PURPOSE_CLASSIFIER_BOT_PAT: ${{ secrets.NUCLEIC_PURPOSE_CLASSIFIER_BOT_PAT }}
-      NUCLEIC_SITE_BOT_SSH_KEY: ${{ secrets.NUCLEIC_SITE_BOT_SSH_KEY }}
-      NUCLEIC_SITE_BOT_PAT: ${{ secrets.NUCLEIC_SITE_BOT_PAT }}
-      NUCLEIC_EDGE_BOT_SSH_KEY: ${{ secrets.NUCLEIC_EDGE_BOT_SSH_KEY }}
-      NUCLEIC_EDGE_BOT_PAT: ${{ secrets.NUCLEIC_EDGE_BOT_PAT }}
-      NUCLEIC_UPDATES_BOT_SSH_KEY: ${{ secrets.NUCLEIC_UPDATES_BOT_SSH_KEY }}
-      NUCLEIC_UPDATES_BOT_PAT: ${{ secrets.NUCLEIC_UPDATES_BOT_PAT }}
-      NUCLEIC_RUNNER_CONTROL_BOT_SSH_KEY: ${{ secrets.NUCLEIC_RUNNER_CONTROL_BOT_SSH_KEY }}
-      NUCLEIC_RUNNER_CONTROL_BOT_PAT: ${{ secrets.NUCLEIC_RUNNER_CONTROL_BOT_PAT }}
-      NUCLEIC_SANDBOX_BOT_SSH_KEY: ${{ secrets.NUCLEIC_SANDBOX_BOT_SSH_KEY }}
-      NUCLEIC_SANDBOX_BOT_PAT: ${{ secrets.NUCLEIC_SANDBOX_BOT_PAT }}
-      NUCLEIC_NAROS_BOT_SSH_KEY: ${{ secrets.NUCLEIC_NAROS_BOT_SSH_KEY }}
-      NUCLEIC_NAROS_BOT_PAT: ${{ secrets.NUCLEIC_NAROS_BOT_PAT }}
-      NUCLEIC_VM_AGENT_BOT_SSH_KEY: ${{ secrets.NUCLEIC_VM_AGENT_BOT_SSH_KEY }}
-      NUCLEIC_VM_AGENT_BOT_PAT: ${{ secrets.NUCLEIC_VM_AGENT_BOT_PAT }}
-      NUCLEIC_PROTOCOL_BOT_SSH_KEY: ${{ secrets.NUCLEIC_PROTOCOL_BOT_SSH_KEY }}
-      NUCLEIC_PROTOCOL_BOT_PAT: ${{ secrets.NUCLEIC_PROTOCOL_BOT_PAT }}
-      NUCLEIC_WINDOWS_BOT_SSH_KEY: ${{ secrets.NUCLEIC_WINDOWS_BOT_SSH_KEY }}
-      NUCLEIC_WINDOWS_BOT_PAT: ${{ secrets.NUCLEIC_WINDOWS_BOT_PAT }}
-      NUCLEIC_REMOTE_IOS_BOT_SSH_KEY: ${{ secrets.NUCLEIC_REMOTE_IOS_BOT_SSH_KEY }}
-      NUCLEIC_REMOTE_IOS_BOT_PAT: ${{ secrets.NUCLEIC_REMOTE_IOS_BOT_PAT }}
+      # One dedicated bot owns all subtree transport and monorepo PR updates.
+      # Restrict the account itself to this repository and the projected child
+      # repositories; the PAT is needed only for the Gitea pull-request API.
+      NUCLEIC_SUBTREE_SYNC_BOT_SSH_KEY: ${{ secrets.NUCLEIC_SUBTREE_SYNC_BOT_SSH_KEY }}
+      NUCLEIC_SUBTREE_SYNC_BOT_PAT: ${{ secrets.NUCLEIC_SUBTREE_SYNC_BOT_PAT }}
     steps:
       # No actions/checkout: a fresh checkout would repeatedly transfer the
       # 4.15 GiB pack and would discard the git-subtree --rejoin cache.

@@ -200,17 +200,17 @@ incident-response shortcut and must not be added to `reconcile.sh`.
 
 ## Bot account checklist
 
-For every child slug:
-
-- Create one dedicated `nucleic-sync-<slug>-bot`; never reuse a human or another
-  child's identity.
-- Add it as collaborator on exactly two repositories: the Nucleic monorepo and
-  that child. Grant no organization-wide access.
-- Generate a unique SSH key and a unique PAT with only `write:repository` (and
-  the minimal API rights Gitea requires to create/update monorepo PRs).
-- Store both credentials only as monorepo Actions secrets, using the exact
-  `ssh_key_secret` and `pat_secret` names in `projections.toml`. Do not add them
-  to child-repository secrets or runner images.
+- Create one dedicated `nucleic-subtree-sync-bot`; never reuse a human identity.
+- Add it as a collaborator only on the Nucleic monorepo and the projected child
+  repositories. Grant no organization-wide access.
+- Generate one SSH key for Git transport and one PAT with only
+  `write:repository` (and the minimal API rights Gitea requires to create/update
+  monorepo PRs).
+- Store them only as the monorepo Actions secrets
+  `NUCLEIC_SUBTREE_SYNC_BOT_SSH_KEY` and `NUCLEIC_SUBTREE_SYNC_BOT_PAT`. Do not
+  add them to child-repository secrets or runner images. The per-projection
+  `ssh_key_secret` and `pat_secret` settings remain supported as a local/test
+  compatibility fallback.
 - Pin the Gitea SSH host key in the isolated runner's
   `/etc/ssh/ssh_known_hosts` (or provide the pinned value); never use
   `StrictHostKeyChecking=no` or runtime `ssh-keyscan` trust-on-first-use.
