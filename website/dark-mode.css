@@ -9,6 +9,7 @@
   gap: 0;
   text-decoration: none;
   color: inherit;
+  opacity: .6;
 }
 a.brand-foot:hover { opacity: .88; }
 
