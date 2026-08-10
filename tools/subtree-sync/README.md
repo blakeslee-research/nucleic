@@ -223,7 +223,7 @@ Beyond the per-child sync bots above, the nash/naros public-candidate path
 needs these org-level CI-2 items before enablement:
 
 - Dedicated CI bot user with a `write:package` PAT, stored as the org secrets
-  `GITEA_PACKAGES_TOKEN` and `GITEA_PACKAGES_USER`.
+  `BR_PACKAGES_TOKEN` and `BR_PACKAGES_USER`.
 - `GHCR_USER` / `GHCR_TOKEN` for the transitional dual-push of naros images
   (Gitea package registry + GHCR).
 - Register a `linux-arm64` act_runner that is privileged and buildx-capable

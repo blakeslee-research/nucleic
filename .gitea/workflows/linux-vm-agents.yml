@@ -104,8 +104,8 @@ jobs:
           EVENT_NAME: ${{ gitea.event_name }}
           REQUESTED_TAG: ${{ inputs.tag }}
           PUBLISH_INPUT: ${{ inputs.publish }}
-          GITEA_PACKAGES_USER: ${{ secrets.GITEA_PACKAGES_USER }}
-          GITEA_PACKAGES_TOKEN: ${{ secrets.GITEA_PACKAGES_TOKEN }}
+          BR_PACKAGES_USER: ${{ secrets.BR_PACKAGES_USER }}
+          BR_PACKAGES_TOKEN: ${{ secrets.BR_PACKAGES_TOKEN }}
         run: |
           if [ "$EVENT_NAME" != "push" ] && [ "$PUBLISH_INPUT" != "true" ]; then
             echo "Publishing disabled; kernel remains available as a workflow artifact."
@@ -113,8 +113,8 @@ jobs:
           fi
 
           tag=${REQUESTED_TAG:-latest}
-          printf '%s' "$GITEA_PACKAGES_TOKEN" | oras login version.blakeslee.xyz \
-            --username "$GITEA_PACKAGES_USER" --password-stdin
+          printf '%s' "$BR_PACKAGES_TOKEN" | oras login version.blakeslee.xyz \
+            --username "$BR_PACKAGES_USER" --password-stdin
           oras push "version.blakeslee.xyz/blakeslee-research/nucleic-linux-vm-kernel:26.04-${tag}" \
             --artifact-type application/vnd.nucleic.kernel \
             vmlinux-arm64:application/octet-stream

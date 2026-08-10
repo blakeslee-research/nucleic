@@ -112,8 +112,8 @@ jobs:
         if: ${{ gitea.event_name == 'push' || inputs.publish }}
         working-directory: dist/nash-macos
         env:
-          GITEA_PACKAGES_USER: ${{ secrets.GITEA_PACKAGES_USER }}
-          GITEA_PACKAGES_TOKEN: ${{ secrets.GITEA_PACKAGES_TOKEN }}
+          BR_PACKAGES_USER: ${{ secrets.BR_PACKAGES_USER }}
+          BR_PACKAGES_TOKEN: ${{ secrets.BR_PACKAGES_TOKEN }}
           NASH_VERSION: ${{ steps.ref.outputs.version }}
           PUBLISH_TAG: ${{ inputs.tag }}
         run: |
@@ -123,8 +123,8 @@ jobs:
           ver="$NASH_VERSION"
           tag="${PUBLISH_TAG:-latest}"
 
-          printf '%s' "$GITEA_PACKAGES_TOKEN" | oras login version.blakeslee.xyz \
-            --username "$GITEA_PACKAGES_USER" --password-stdin
+          printf '%s' "$BR_PACKAGES_TOKEN" | oras login version.blakeslee.xyz \
+            --username "$BR_PACKAGES_USER" --password-stdin
           oras push "$img:$ver" \
             --artifact-type application/vnd.nucleic.shell \
             nash:application/octet-stream
@@ -137,7 +137,7 @@ jobs:
           set +e
           http_status="$(curl --fail --silent --show-error \
             --output "$response" --write-out '%{http_code}' \
-            -u "$GITEA_PACKAGES_USER:$GITEA_PACKAGES_TOKEN" \
+            -u "$BR_PACKAGES_USER:$BR_PACKAGES_TOKEN" \
             -T nash "$pkg_url")"
           curl_status=$?
           set -e
@@ -149,10 +149,10 @@ jobs:
             # intentional replacement, so delete exactly this file and PUT it again.
             echo "Replacing existing generic package nucleic-nash-darwin/$ver/nash"
             curl --fail --silent --show-error \
-              -u "$GITEA_PACKAGES_USER:$GITEA_PACKAGES_TOKEN" \
+              -u "$BR_PACKAGES_USER:$BR_PACKAGES_TOKEN" \
               -X DELETE "$pkg_url"
             curl --fail --silent --show-error \
-              -u "$GITEA_PACKAGES_USER:$GITEA_PACKAGES_TOKEN" \
+              -u "$BR_PACKAGES_USER:$BR_PACKAGES_TOKEN" \
               -T nash "$pkg_url"
           else
             cat "$response" >&2

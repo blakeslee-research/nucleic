@@ -12,7 +12,7 @@ name: Build narOS
 #
 # Secrets (all optional — jobs degrade to unsigned/unpublished artifacts without them):
 #   NAROS_APT_SIGNING_KEY / NAROS_APT_KEYID   ascii-armored private key + key id
-#   GITEA_PACKAGES_USER / GITEA_PACKAGES_TOKEN package-publishing user + PAT
+#   BR_PACKAGES_USER / BR_PACKAGES_TOKEN package-publishing user + PAT
 #   GHCR_USER / GHCR_TOKEN                    transitional GHCR publisher credentials
 #   R2_ACCOUNT_ID / R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY / R2_BUCKET
 #   R2_JURISDICTION                  optional: default, eu, or fedramp
@@ -129,7 +129,7 @@ jobs:
       # checks into env flags here (allowed) and test the flags below.
       HAS_SIGNING_KEY: ${{ secrets.NAROS_APT_SIGNING_KEY != '' }}
       HAS_R2: ${{ secrets.R2_ACCOUNT_ID != '' && secrets.R2_ACCESS_KEY_ID != '' && secrets.R2_SECRET_ACCESS_KEY != '' }}
-      HAS_GITEA: ${{ secrets.GITEA_PACKAGES_USER != '' && secrets.GITEA_PACKAGES_TOKEN != '' }}
+      HAS_GITEA: ${{ secrets.BR_PACKAGES_USER != '' && secrets.BR_PACKAGES_TOKEN != '' }}
       NAROS_RCLONE_VERSION: 1.74.2
       NAROS_RCLONE_LINUX_AMD64_SHA256: 72a806370072015ccbe4d81bcd348cc5eaf3beca6c65ba693fd43fb31fcca5b1
     steps:
@@ -172,8 +172,8 @@ jobs:
       - name: Upload packages to the Gitea Debian registry
         if: ${{ env.HAS_GITEA == 'true' }}
         env:
-          GITEA_PACKAGES_USER: ${{ secrets.GITEA_PACKAGES_USER }}
-          GITEA_PACKAGES_TOKEN: ${{ secrets.GITEA_PACKAGES_TOKEN }}
+          BR_PACKAGES_USER: ${{ secrets.BR_PACKAGES_USER }}
+          BR_PACKAGES_TOKEN: ${{ secrets.BR_PACKAGES_TOKEN }}
         run: |
           set -euo pipefail
           base=https://version.blakeslee.xyz/api/packages/blakeslee-research/debian
@@ -182,7 +182,7 @@ jobs:
 
           put_deb() {
             curl --silent --show-error --location --retry 5 --retry-all-errors \
-              --user "$GITEA_PACKAGES_USER:$GITEA_PACKAGES_TOKEN" \
+              --user "$BR_PACKAGES_USER:$BR_PACKAGES_TOKEN" \
               --header 'Content-Type: application/octet-stream' \
               --upload-file "$1" --output "$response" --write-out '%{http_code}' \
               "$upload_url"
@@ -200,7 +200,7 @@ jobs:
                 arch="$(dpkg-deb --field "$deb" Architecture)"
                 delete_url="$base/pool/$CHANNEL/main/$package/$version/$arch"
                 delete_status="$(curl --silent --show-error --location \
-                  --user "$GITEA_PACKAGES_USER:$GITEA_PACKAGES_TOKEN" \
+                  --user "$BR_PACKAGES_USER:$BR_PACKAGES_TOKEN" \
                   --request DELETE --output "$response" --write-out '%{http_code}' \
                   "$delete_url")"
                 case "$delete_status" in
@@ -270,7 +270,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       HAS_SIGNING_KEY: ${{ secrets.NAROS_APT_SIGNING_KEY != '' }}
-      HAS_GITEA: ${{ secrets.GITEA_PACKAGES_USER != '' && secrets.GITEA_PACKAGES_TOKEN != '' }}
+      HAS_GITEA: ${{ secrets.BR_PACKAGES_USER != '' && secrets.BR_PACKAGES_TOKEN != '' }}
       HAS_GHCR: ${{ secrets.GHCR_USER != '' && secrets.GHCR_TOKEN != '' }}
     strategy:
       matrix:
@@ -285,8 +285,8 @@ jobs:
         uses: https://github.com/docker/login-action@v3
         with:
           registry: version.blakeslee.xyz
-          username: ${{ secrets.GITEA_PACKAGES_USER }}
-          password: ${{ secrets.GITEA_PACKAGES_TOKEN }}
+          username: ${{ secrets.BR_PACKAGES_USER }}
+          password: ${{ secrets.BR_PACKAGES_TOKEN }}
       - name: Log in to GHCR
         if: ${{ env.HAS_GHCR == 'true' }}
         uses: https://github.com/docker/login-action@v3
@@ -423,7 +423,7 @@ jobs:
     if: ${{ github.event_name != 'pull_request' }}
     runs-on: ubuntu-latest
     env:
-      HAS_GITEA: ${{ secrets.GITEA_PACKAGES_USER != '' && secrets.GITEA_PACKAGES_TOKEN != '' }}
+      HAS_GITEA: ${{ secrets.BR_PACKAGES_USER != '' && secrets.BR_PACKAGES_TOKEN != '' }}
       HAS_GHCR: ${{ secrets.GHCR_USER != '' && secrets.GHCR_TOKEN != '' }}
     steps:
       - uses: actions/checkout@v4
@@ -432,8 +432,8 @@ jobs:
         uses: https://github.com/docker/login-action@v3
         with:
           registry: version.blakeslee.xyz
-          username: ${{ secrets.GITEA_PACKAGES_USER }}
-          password: ${{ secrets.GITEA_PACKAGES_TOKEN }}
+          username: ${{ secrets.BR_PACKAGES_USER }}
+          password: ${{ secrets.BR_PACKAGES_TOKEN }}
       - name: Log in to GHCR
         if: ${{ env.HAS_GHCR == 'true' }}
         uses: https://github.com/docker/login-action@v3
