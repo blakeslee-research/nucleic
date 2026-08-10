@@ -104,7 +104,7 @@ jobs:
           EVENT_NAME: ${{ gitea.event_name }}
           REQUESTED_TAG: ${{ inputs.tag }}
           PUBLISH_INPUT: ${{ inputs.publish }}
-          BR_PACKAGES_USER: ${{ secrets.BR_PACKAGES_USER }}
+          BR_PACKAGES_USER: ${{ vars.BR_PACKAGES_USER }}
           BR_PACKAGES_TOKEN: ${{ secrets.BR_PACKAGES_TOKEN }}
         run: |
           if [ "$EVENT_NAME" != "push" ] && [ "$PUBLISH_INPUT" != "true" ]; then
