@@ -271,13 +271,21 @@ write it, and a session with no graph sees no knowledge tools in `tools/list` at
 | --- | --- | --- |
 | `nucleic_knowledge_search` | `query?`, `entity_type?`, `path?`, `limit?` (1–100, default 20) | All optional. Blank/absent `query` ⇒ overview. `readOnlyHint`, so the CLI may run it concurrently with sibling calls — "search first" is meant to cost nothing. |
 | `nucleic_knowledge_get` | `names` (array of strings, required) | `readOnlyHint`. Entries return in request order; misses carry `suggestions`. |
-| `nucleic_knowledge_add` | `entities[]` — `{name, type?, observations[]?, anchors[]?}` where an anchor is `{path, detail?}` — and `relations[]` — `{from, to, type}` | An entity with no usable `name`, a blank observation, or a relation missing a field is dropped. |
-| `nucleic_knowledge_edit` | `operations[]`, each discriminated by `op` | `rename_entity {name, new_name}`, `set_entity_type {name, type}`, `delete_entity {name}`, `update_observation {id, text}`, `delete_observation {id}`, `delete_relation {from, to, type}`, `add_anchor {entity, path, detail?}`, `remove_anchor {entity, path}`. |
+| `nucleic_knowledge_add` | `entities[]` — `{name, type?, observations[]?, anchors[]?}` where an anchor is `{path, detail?}` — and `relations[]` — `{from, to, type}` | An entity with no usable `name`, a blank observation, or a relation missing a field is dropped. The reply includes the post-write `unlinked_entities` connectivity review. |
+| `nucleic_knowledge_edit` | `operations[]`, each discriminated by `op` | `rename_entity {name, new_name}`, `set_entity_type {name, type}`, `delete_entity {name}`, `update_observation {id, text}`, `delete_observation {id}`, `delete_relation {from, to, type}`, `add_anchor {entity, path, detail?}`, `remove_anchor {entity, path}`. The reply identifies degree-zero nodes an edit left behind. |
 
 Replies are one of three shapes, always serialized through `wireJSON()`: the success payload
 (`{"ok":true, …}`), `{"denied":true,"message":…}` when the call was refused, or
 `{"failed":true,"message":…}` when it was allowed but the store could not complete it. None of the
 handler closures throw — an agent always gets a readable tool result rather than a transport error.
+
+**Connectivity is made visible at both mutation seams.** Successful `add` and `edit` replies carry
+`unlinked_entity_count` plus a recently-touched, 50-name-capped `unlinked_entities` list. This is a
+warning rather than a hard constraint: the graph's first node and genuinely independent concepts
+are valid, but a newly-created name appearing in the list demands an explicit relation review. The
+`add` description tells the agent to inspect the briefing/overview, reuse exact existing names, and
+put relations in the same call; the `edit` description calls out the neighbors that a relation or
+entity deletion can disconnect.
 
 **Lenient-drop, then deny if nothing survives.** `edit` drops an operation with an unknown `op` or
 a missing required field, so its siblings still run. A batch in which *nothing* parsed would
@@ -317,14 +325,23 @@ wants to remember something" would train users to click through prompts for no s
 
 A store nobody is told about is a store nobody writes to. So the session's environment briefing —
 the guidance appended to a run's system prompt each turn, assembled in `SessionController`
-alongside the sandbox build guidance and the nvrsion version-control guidance — carries a compact
-plain-text summary of the project's graph, produced by `KnowledgeDigest.renderBriefing()`.
+alongside the sandbox build guidance and the nvrsion version-control guidance — carries a bounded
+plain-text context snapshot of the project's graph, produced by `KnowledgeStore.briefing()` from
+one read transaction.
 
 The digest itself (`KnowledgeStore.digest()`) is entity/observation/relation totals, the type
-histogram (descending by count), and the most-recently-updated entities. The briefing renders the
-totals on one line, up to 6 types as `type (count)` with a `+N more` tail, and up to 5 recently
-updated entities — enough for the agent to know what kind of thing is in there and what the fleet
-touched last, and short enough to re-send every turn.
+histogram (descending by count), and the most-recently-updated entities. The briefing augments that
+with the exact existing entity names grouped by type (80 names globally, while the underlying type
+index remains capped at 25 names per type) and the current degree-zero entity list (50 names, plus
+the uncapped count). This means an agent sees the graph's vocabulary before its first mutation of a
+turn instead of seeing only counts and five recent names. When either bound truncates, the text
+directs the agent to `nucleic_knowledge_search` overview mode for the larger index.
+
+The standing instruction is correspondingly concrete: look up likely neighbors before inventing a
+name, reuse their exact handles, and — except for the first node or a genuinely independent concept
+— include at least one typed relation in the same add call. It is guidance rather than a database
+invariant because a disconnected concept can be honest knowledge; the mutation reply makes that
+choice visible and repairable instead of silently accumulating an island.
 
 **The digest is read on the first turn of every project-backed session, which materializes the
 project's knowledge file even if no tool is ever called.** That is deliberate, not an oversight:
@@ -335,8 +352,8 @@ project, once.
 
 **An empty graph is a first-class case, not an omission.** `renderBriefing()` still emits a line
 saying the graph exists and is empty, and tells the session to seed it as it learns the project.
-The same `KnowledgeDigest` is what `search`'s overview mode embeds as `overview`, so the briefing
-and the tool agree by construction.
+The same digest and type-index producers feed `search`'s overview mode, so the briefing and the tool
+agree by construction.
 
 ---
 
@@ -419,7 +436,8 @@ it has no knowledge tools either. Containerized Codex, which is the default, is 
 
 - `Tests/NucleicCoreTests/KnowledgeStoreTests.swift` — the store: migration and schema, search
   ranking and filters, overview mode, add idempotence and the disjoint name lists, per-operation
-  edit outcomes and cascade, suggestions, the digest and its briefing rendering, and the
+  edit outcomes and cascade, mutation connectivity reports, suggestions, the digest and its
+  briefing rendering, and the
   FTS-disabled path (the LIKE scan must return the same matches either way).
 - `Tests/NucleicCoreTests/MCPApprovalServerTests.swift` — the tool layer: `tools/list` advertises
   the quartet only with a registration, argument parsing including the lenient-drop and
@@ -497,4 +515,3 @@ status bar renders the per-operation outcomes rather than a single ok/fail.
 **Viewer writes carry no session.** They are made with `sessionID: nil`, which §2 already defines as
 "written outside a session" — which is exactly what a person clicking a trash can is. The inspector
 labels such rows *manual edit* next to the ones that name a chat.
-

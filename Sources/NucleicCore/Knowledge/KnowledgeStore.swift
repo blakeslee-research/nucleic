@@ -33,6 +33,9 @@ public actor KnowledgeStore {
     public static let digestRecentLimit = 10
     /// How many near-miss names a `get` miss suggests.
     public static let suggestionLimit = 5
+    /// Mutation replies and the session briefing surface disconnected nodes for repair. Keep the
+    /// names bounded while reporting the uncapped count beside them.
+    public static let unlinkedEntityReportLimit = 50
 
     private let writer: any DatabaseWriter
     /// Injectable clock. Every timestamp in one call comes from a single reading, so an add's rows
@@ -561,11 +564,13 @@ public actor KnowledgeStore {
             // A name conjured for a relation is reported once, in the auto-created bucket only —
             // the three lists are disjoint by contract.
             autoCreated.removeAll { Self.contains(created, $0) || Self.contains(existing, $0) }
+            let connectivity = try Self.connectivitySummary(db)
             return KnowledgeAddResult(
                 createdEntities: created, existingEntities: existing,
                 autoCreatedEntities: autoCreated, addedObservations: addedObservations,
                 skippedDuplicateObservations: skippedObservations, addedRelations: addedRelations,
-                skippedDuplicateRelations: skippedRelations, addedAnchors: addedAnchors)
+                skippedDuplicateRelations: skippedRelations, addedAnchors: addedAnchors,
+                unlinkedEntities: connectivity.names, unlinkedEntityCount: connectivity.count)
         }
     }
 
@@ -610,7 +615,10 @@ public actor KnowledgeStore {
                 outcomes.append(.failed(reason: "\(error)"))
             }
         }
-        return KnowledgeEditResult(outcomes: outcomes)
+        let connectivity = try await writer.read { db in try Self.connectivitySummary(db) }
+        return KnowledgeEditResult(
+            outcomes: outcomes, unlinkedEntities: connectivity.names,
+            unlinkedEntityCount: connectivity.count)
     }
 
     /// A refusal of one operation. Thrown so the enclosing transaction rolls back; caught by
@@ -748,6 +756,18 @@ public actor KnowledgeStore {
         try await writer.read { db in try Self.digest(db) }
     }
 
+    /// The per-turn agent briefing is a coherent graph snapshot: summary, known vocabulary, and
+    /// every currently visible degree-zero node. Supplying names automatically closes the old gap
+    /// where an agent could mutate the graph after seeing only counts and five recent entities.
+    public func briefing() async throws -> String {
+        try await writer.read { db in
+            let connectivity = try Self.connectivitySummary(db)
+            return try Self.digest(db).renderBriefing(
+                typeIndex: Self.typeIndex(db), unlinkedEntityCount: connectivity.count,
+                unlinkedEntities: connectivity.names)
+        }
+    }
+
     private static func digest(_ db: Database) throws -> KnowledgeDigest {
         let entities = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM entity") ?? 0
         let relations = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM relation") ?? 0
@@ -785,6 +805,27 @@ public actor KnowledgeStore {
             if namesByType[type]!.count < typeIndexNamesPerType { namesByType[type]!.append(name) }
         }
         return order.map { KnowledgeTypeIndexEntry(type: $0, names: namesByType[$0] ?? []) }
+    }
+
+    /// Degree-zero entities are the graph's actionable connectivity debt. `count` is uncapped;
+    /// `names` is the recently-touched slice most likely to include a node the current turn made.
+    private static func connectivitySummary(_ db: Database) throws -> (count: Int, names: [String]) {
+        let predicate = """
+            NOT EXISTS (
+              SELECT 1 FROM relation r
+              WHERE r.from_entity_id = e.id OR r.to_entity_id = e.id
+            )
+            """
+        let count = try Int.fetchOne(
+            db, sql: "SELECT COUNT(*) FROM entity e WHERE \(predicate)") ?? 0
+        let names = try String.fetchAll(
+            db,
+            sql: """
+                SELECT e.name FROM entity e WHERE \(predicate)
+                ORDER BY e.updated_at DESC, e.name COLLATE NOCASE ASC LIMIT ?
+                """,
+            arguments: [unlinkedEntityReportLimit])
+        return (count, names)
     }
 
     // MARK: - Whole-graph reads (the viewer window)

@@ -144,6 +144,35 @@ struct KnowledgeStoreTests {
         #expect(second.existingEntities.isEmpty)
     }
 
+    @Test func addSurfacesConnectivityDebtUntilTheEntityIsLinked() async throws {
+        let store = try makeStore()
+        let standalone = try await store.add(KnowledgeAddRequest(entities: [
+            entity("MergeQueue", type: "component"),
+        ]))
+        #expect(standalone.unlinkedEntityCount == 1)
+        #expect(standalone.unlinkedEntities == ["MergeQueue"])
+
+        let linked = try await store.add(KnowledgeAddRequest(
+            entities: [entity("WorktreeMerge", type: "component")],
+            relations: [KnowledgeRelationUpsert(
+                from: "MergeQueue", to: "WorktreeMerge", type: "serializes")]))
+        #expect(linked.unlinkedEntityCount == 0)
+        #expect(linked.unlinkedEntities.isEmpty)
+    }
+
+    @Test func editSurfacesNeighborsDisconnectedByRelationDeletion() async throws {
+        let store = try makeStore()
+        _ = try await store.add(KnowledgeAddRequest(
+            entities: [entity("A"), entity("B")],
+            relations: [KnowledgeRelationUpsert(from: "A", to: "B", type: "depends_on")]))
+
+        let result = try await store.edit(KnowledgeEditRequest(operations: [
+            .deleteRelation(from: "A", to: "B", type: "depends_on"),
+        ]))
+        #expect(result.unlinkedEntityCount == 2)
+        #expect(Set(result.unlinkedEntities) == ["A", "B"])
+    }
+
     @Test func addStampsProvenance() async throws {
         let store = try makeStore()
         _ = try await store.add(

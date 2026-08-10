@@ -3232,7 +3232,10 @@ public actor MCPApprovalServer {
                                 + "through the tree. Omit `query` (or pass an empty one) to get the "
                                 + "OVERVIEW instead of matches — a digest of the graph plus the full "
                                 + "index of entity names by type, which is how you orient yourself "
-                                + "before you know what to ask for. Narrow with `entity_type`, or "
+                                + "before you know what to ask for and what you should link new "
+                                + "knowledge to. Always inspect this overview before a graph "
+                                + "mutation when the session briefing did not already show the "
+                                + "relevant names. Narrow with `entity_type`, or "
                                 + "with `path` to ask \"what do we already know about this file?\". "
                                 + "Each match carries the entity's name, type, matching "
                                 + "observations (with ids), anchor paths, and counts; use "
@@ -3325,6 +3328,16 @@ public actor MCPApprovalServer {
                                 + "retracts them one at a time. Anchor entities to the "
                                 + "repo-relative files they describe, and link them with typed "
                                 + "relations (\"MergeQueue\" —serializes→ \"WorktreeMerge\"); a "
+                                + "non-empty graph should not gain a degree-zero entity unless the "
+                                + "concept is genuinely independent. Before inventing a name, "
+                                + "reuse the exact entity names supplied in the session briefing "
+                                + "or call `nucleic_knowledge_search` with no query, then `_get` "
+                                + "the likely neighbors. Include the new entity's relation(s) in "
+                                + "THIS SAME CALL whenever possible. The reply's "
+                                + "`unlinked_entities` and `unlinked_entity_count` are a mandatory "
+                                + "connectivity review: if your new entity appears there, either "
+                                + "link it in a follow-up add or deliberately confirm from the "
+                                + "graph context that it stands alone. A "
                                 + "relation endpoint that does not exist yet is created for you. "
                                 + "Adding is safe and idempotent: an exact-duplicate observation "
                                 + "and a duplicate relation are skipped, and an entity that already "
@@ -3456,7 +3469,10 @@ public actor MCPApprovalServer {
                                 + "requires, is DROPPED before execution — its siblings still run, "
                                 + "and the outcome list will be shorter than the batch you sent; if "
                                 + "NOTHING in the batch is readable the whole call is denied with a "
-                                + "message rather than reported as a vacuous success."),
+                                + "message rather than reported as a vacuous success. The reply "
+                                + "also returns every visible degree-zero node as "
+                                + "`unlinked_entities`; review it after deleting an entity or "
+                                + "relation, because that edit may have disconnected a neighbor."),
                         "inputSchema": .object([
                             "type": .string("object"),
                             "properties": .object([

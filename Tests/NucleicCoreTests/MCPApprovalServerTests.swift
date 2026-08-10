@@ -2760,6 +2760,11 @@ import Testing
         let searchDescription = tool("nucleic_knowledge_search")?["description"]?.stringValue ?? ""
         #expect(searchDescription.contains("QUERY THIS FIRST"))
         #expect(searchDescription.contains("nucleic_knowledge_add"))
+        let addDescription = tool("nucleic_knowledge_add")?["description"]?.stringValue ?? ""
+        #expect(addDescription.contains("unlinked_entities"))
+        #expect(addDescription.contains("THIS SAME CALL"))
+        let editDescription = tool("nucleic_knowledge_edit")?["description"]?.stringValue ?? ""
+        #expect(editDescription.contains("degree-zero"))
         #expect(tool("nucleic_knowledge_get")?["inputSchema"]?["required"] == .array([.string("names")]))
 
         // search: snake_case arguments land on the request, and the reply is the contract's wire shape.
@@ -2827,7 +2832,7 @@ import Testing
         ])
         #expect(
             add.body?["result"]?["content"]?[0]?["text"]?.stringValue
-                == #"{"added_anchors":1,"added_observations":2,"added_relations":1,"auto_created_entities":["WorktreeMerge"],"created_entities":["MergeQueue"],"existing_entities":[],"ok":true,"skipped_duplicate_observations":1,"skipped_duplicate_relations":0}"#)
+                == #"{"added_anchors":1,"added_observations":2,"added_relations":1,"auto_created_entities":["WorktreeMerge"],"created_entities":["MergeQueue"],"existing_entities":[],"ok":true,"skipped_duplicate_observations":1,"skipped_duplicate_relations":0,"unlinked_entities":[],"unlinked_entity_count":0}"#)
 
         // edit: a readable operation reaches the closure and the per-operation outcome comes back.
         let edit = try await post(
@@ -2845,7 +2850,7 @@ import Testing
             == KnowledgeEditRequest(operations: [.renameEntity(name: "A", newName: "B")]))
         #expect(
             edit.body?["result"]?["content"]?[0]?["text"]?.stringValue
-                == #"{"applied_count":1,"failed_count":0,"ok":true,"operations":[{"description":"renamed A -> B","ok":true}]}"#)
+                == #"{"applied_count":1,"failed_count":0,"ok":true,"operations":[{"description":"renamed A -> B","ok":true}],"unlinked_entities":[],"unlinked_entity_count":0}"#)
     }
 
     /// A batch whose operations are ALL unreadable must never reach the store as an empty request —

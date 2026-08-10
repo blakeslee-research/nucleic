@@ -442,7 +442,7 @@ enum KnowledgeWiring {
         resolveStore: @escaping StoreResolver
     ) -> KnowledgeDigestProvider {
         {
-            do { return try await resolveStore().digest().renderBriefing() }
+            do { return try await resolveStore().briefing() }
             catch { return nil }
         }
     }
