@@ -32,9 +32,11 @@ final class KnowledgeGraphViewerWindowController: NSObject, NSWindowDelegate {
             window.guardedMakeKeyAndOrderFront()
             return
         }
+        // No minimum width here: the view sets the window's own `contentMinSize`, because the floor
+        // depends on which reading is showing (see `KnowledgeGraphViewMode.minimumContentWidth`).
         let content = KnowledgeGraphViewerView(projectID: project.id)
             .environment(store)
-            .frame(minWidth: 840, minHeight: 520)
+            .frame(minHeight: 520)
         let height = min(760, NSScreen.main?.visibleFrame.height ?? 760)
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1120, height: height),
@@ -320,6 +322,32 @@ enum KnowledgeGraphViewMode: String, CaseIterable {
         case .graph: "point.3.filled.connected.trianglepath.dotted"
         }
     }
+
+    /// How narrow the browser side of the split may get in this mode.
+    ///
+    /// A list of rows is legible at almost any width — it truncates gracefully and every row still
+    /// says what it is. A node canvas is not: squeeze it and the layout has nowhere to spread, so
+    /// badges pile up, captions overlap, and the connections the view exists to show stop being
+    /// readable. So the graph asks for substantially more room than the list, and the window's own
+    /// minimum follows it rather than being fixed at whatever the list needs.
+    var minimumBrowserWidth: CGFloat {
+        switch self {
+        case .list: 420
+        case .graph: 760
+        }
+    }
+
+    /// The window's floor: the browser's minimum plus the inspector's, plus the divider.
+    var minimumContentWidth: CGFloat { minimumBrowserWidth + 340 + 12 }
+
+    /// What the split opens at when this mode is switched into. Wide enough for the graph to have
+    /// spread itself out before you start dragging anything.
+    var idealBrowserWidth: CGFloat {
+        switch self {
+        case .list: 520
+        case .graph: 900
+        }
+    }
 }
 
 /// How the list orders entities.
@@ -425,13 +453,18 @@ struct KnowledgeGraphViewerView: View {
             Divider()
             HSplitView {
                 browser
-                    .frame(minWidth: 420)
+                    .frame(minWidth: mode.minimumBrowserWidth, idealWidth: mode.idealBrowserWidth)
+                    // The two modes are different views to AppKit's splitter, so switching rebuilds
+                    // the pane at the new mode's ideal width instead of keeping the divider where
+                    // the *other* mode left it — which for graph→list is a needlessly huge list.
+                    .id(mode)
                 KnowledgeGraphInspector(model: model)
                     .frame(minWidth: 340, idealWidth: 400)
             }
             Divider()
             statusBar
         }
+        .background(WindowMinimumWidthSetter(width: mode.minimumContentWidth))
         .sheet(isPresented: $showingNewEntity) {
             KnowledgeGraphNewEntitySheet(model: model)
         }
@@ -624,6 +657,55 @@ struct KnowledgeGraphViewerView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
         .frame(height: 28)
+    }
+}
+
+// MARK: - Window minimum
+
+/// Keeps the host window's minimum content width in step with the mode showing inside it, and widens
+/// a too-narrow window when the floor rises.
+///
+/// The width can't be a `.frame(minWidth:)` on the content: that would only tell the hosting
+/// controller how small it is willing to be, and a window already narrower than the new floor would
+/// stay that way with the split clipped. Switching to the graph in a window sized for the list has
+/// to actually move the window's edge, which is an AppKit operation.
+private struct WindowMinimumWidthSetter: NSViewRepresentable {
+    let width: CGFloat
+
+    func makeNSView(context: Context) -> NSView {
+        let view = SetterView()
+        view.width = width
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        guard let view = nsView as? SetterView else { return }
+        view.width = width
+        view.apply()
+    }
+
+    private final class SetterView: NSView {
+        var width: CGFloat = 0
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            apply()
+        }
+
+        func apply() {
+            guard let window else { return }
+            var minimum = window.contentMinSize
+            minimum.width = width
+            window.contentMinSize = minimum
+            let current = window.contentRect(forFrameRect: window.frame).width
+            guard current < width else { return }
+            var frame = window.frame
+            frame.size.width += width - current
+            // Constrained to the screen, so a window near the right edge is nudged left to fit
+            // rather than growing off it.
+            window.setFrame(
+                window.constrainFrameRect(frame, to: window.screen), display: true, animate: false)
+        }
     }
 }
 
