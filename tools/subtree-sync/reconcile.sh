@@ -291,7 +291,12 @@ fi
 configure_transport "$bootstrap_ssh_secret" "$source_url" "bootstrap-$bootstrap_child"
 HEARTBEAT_SSH_COMMAND=$CHILD_GIT_SSH_COMMAND
 
-if [[ ! -e "$MIRROR/HEAD" ]]; then
+if [[ "${NUCLEIC_SYNC_MIRROR_REFRESHED:-0}" == 1 ]]; then
+  [[ -e "$MIRROR/HEAD" ]] || die "pre-refreshed mirror is missing HEAD: $MIRROR"
+  [[ "$($GIT_BIN --git-dir="$MIRROR" rev-parse --is-bare-repository)" == true ]] || die "not a bare mirror: $MIRROR"
+  $GIT_BIN --git-dir="$MIRROR" remote set-url origin "$source_url"
+  log "using workflow-refreshed bare mirror"
+elif [[ ! -e "$MIRROR/HEAD" ]]; then
   [[ ! -e "$MIRROR" ]] || die "mirror path exists but is not a bare Git repository: $MIRROR"
   mkdir -p -- "$(dirname -- "$MIRROR")"
   log "creating persistent bare mirror at $MIRROR (one-time clone)"

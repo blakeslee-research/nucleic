@@ -56,7 +56,7 @@ Owner-approved plan amendment (projections follow phased enablement):
 
 - **`nash`** — new public-candidate child (MIT, `shell/LICENSE`). Live prefix
   `shell/` needs no restructuring. Activates as Phase 2.5 immediately after
-  `nucleic-containerization`. Prerequisite: `nucleic-brush` must be public
+  `containerization`. Prerequisite: `nucleic-brush` must be public
   first so `shell/`'s Cargo git-deps on brush resolve from the child.
 - **`naros`** — public-candidate (MIT), projected from `os/`. `shell/` is not
   part of the narOS projection; it projects separately as `nash`.

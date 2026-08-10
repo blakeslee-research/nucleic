@@ -4,10 +4,10 @@ name: Reconcile subtree projections
 # this file. Keep the main and dev copies in lockstep or scheduled behavior will
 # differ from push-triggered behavior.
 #
-# Runner contract: `nucleic-sync` has Git's contrib git-subtree command (it is
-# absent from many slim Git images) and a persistent volume at the mirror path.
-# Child-authored code is NEVER built, tested, dependency-resolved, or executed
-# in this workflow. Ordinary PR CI runs on a separate unprivileged pool.
+# Runner contract: the image has Git's contrib git-subtree command (it is absent
+# from many slim Git images). Child-authored code is NEVER built, tested,
+# dependency-resolved, or executed in this workflow. Ordinary PR CI runs on a
+# separate unprivileged pool.
 
 on:
   push:
@@ -60,7 +60,6 @@ jobs:
   reconcile:
     runs-on: ubuntu-latest 
     env:
-      NUCLEIC_SYNC_MIRROR: /var/lib/nucleic-sync/nucleic.git
       NUCLEIC_SOURCE_URL: ssh://git@gitea:22/blakeslee-research/nucleic.git
       NUCLEIC_CHILD_REMOTE_BASE: ssh://git@gitea:22/blakeslee-research
       GITEA_URL: http://gitea:3000
@@ -127,9 +126,9 @@ jobs:
           "$scanner_bin/gitleaks" version
           "$scanner_bin/trufflehog" --version
 
-      # No actions/checkout: a fresh checkout would repeatedly transfer the
-      # 4.15 GiB pack and would discard the git-subtree --rejoin cache.
-      - name: Refresh persistent mirror and run its trusted sync copy
+      # No actions/checkout: the trusted script is read from the same temporary
+      # mirror reconciliation uses, avoiding a second full repository checkout.
+      - name: Clone temporary mirror and run its trusted sync copy
         env:
           EVENT_NAME: ${{ gitea.event_name }}
           EVENT_REF: ${{ gitea.ref }}
@@ -139,13 +138,17 @@ jobs:
         run: |
           set -euo pipefail
 
-          bootstrap_ssh=$(mktemp -d "${RUNNER_TEMP:-/tmp}/nucleic-sync-bootstrap.XXXXXXXX")
+          mirror_root=$(mktemp -d "${RUNNER_TEMP:-/tmp}/nucleic-sync-mirror.XXXXXXXX")
+          export NUCLEIC_SYNC_MIRROR="$mirror_root/nucleic.git"
+          bootstrap_ssh=""
           sync_copy=""
           cleanup() {
             [[ -z "$sync_copy" ]] || rm -rf -- "$sync_copy"
-            rm -rf -- "$bootstrap_ssh"
+            [[ -z "$bootstrap_ssh" ]] || rm -rf -- "$bootstrap_ssh"
+            rm -rf -- "$mirror_root"
           }
           trap cleanup EXIT
+          bootstrap_ssh=$(mktemp -d "${RUNNER_TEMP:-/tmp}/nucleic-sync-bootstrap.XXXXXXXX")
           install -m 0600 /dev/null "$bootstrap_ssh/id"
           printf '%s\n' "$NUCLEIC_SUBTREE_SYNC_BOT_SSH_KEY" > "$bootstrap_ssh/id"
           bootstrap_known_hosts=$GITEA_SSH_KNOWN_HOSTS_FILE
@@ -207,7 +210,8 @@ jobs:
           [[ -z "${INPUT_CHILD:-}" ]] || args+=(--child "$INPUT_CHILD")
           [[ -z "$requested_ref" ]] || args+=(--source-ref "$requested_ref")
           [[ "${INPUT_DRY_RUN:-false}" != true ]] || args+=(--dry-run)
-          "$sync_copy/tools/subtree-sync/reconcile.sh" "${args[@]}"
+          NUCLEIC_SYNC_MIRROR_REFRESHED=1 \
+            "$sync_copy/tools/subtree-sync/reconcile.sh" "${args[@]}"
 
       - name: Remove temporary scanner tools
         if: always()

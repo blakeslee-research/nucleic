@@ -20,14 +20,14 @@ scan_policy = "every-outbound"
 
 # Phase 2: the prefix is already in its end-state location.
 [[children]]
-name = "nucleic-containerization"
+name = "containerization"
 prefix = "third_party/containerization"
 enabled = true
 branches = ["dev", "main"]
 visibility_policy = "public-candidate"
 build_cmd = "swift test --disable-automatic-resolution"
-ssh_key_secret = "NUCLEIC_CONTAINERIZATION_BOT_SSH_KEY"
-pat_secret = "NUCLEIC_CONTAINERIZATION_BOT_PAT"
+ssh_key_secret = "CONTAINERIZATION_BOT_SSH_KEY"
+pat_secret = "CONTAINERIZATION_BOT_PAT"
 scan_policy = "every-outbound"
 
 # Phase 2.5: shell/ is already a clean single prefix (no restructuring).
