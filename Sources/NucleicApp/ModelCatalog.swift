@@ -590,9 +590,9 @@ enum ArchivedWorktreeCleanupPolicy: Int, CaseIterable, Identifiable {
 /// How long a chat may sit idle before its *session storage* — the transcript and agent
 /// state under `Application Support/Nucleic/sessions/<id>` — is compressed on disk. At
 /// hundreds-to-thousands of sessions that storage is what balloons, and a Mac in Carbon's
-/// "All Copies" role is the one carrying the mesh's full storage burden, so compression is
-/// applied only there (the Settings pane resolves the Carbon storage mode before pushing an
-/// interval to `AppStore.sessionStorageCompressionInterval`; Optimized-mode Macs push nil).
+/// "All Copies" role is the one carrying the mesh's full storage burden, so whole-session
+/// compression is applied only there. The same idle choice also drives the safe Codex runtime
+/// prune on every Mac, including Optimized-storage Macs.
 /// Opening, resuming, or transferring a compressed chat unpacks it transparently. Persisted
 /// as the raw seconds value; `.never` (0) turns compression off. Like its sibling policies,
 /// the `AppStore` only ever sees the resolved `interval`.
@@ -651,6 +651,10 @@ enum SessionStorageCompressionPolicy: Int, CaseIterable, Identifiable {
     static func resolvedInterval(mode: CarbonStorageMode) -> TimeInterval? {
         mode == .all ? stored.interval : nil
     }
+
+    /// Regenerable Codex caches can be pruned on either storage role without removing native
+    /// resume state, so this threshold is intentionally not gated on Carbon's All-Copies mode.
+    static var runtimePruneInterval: TimeInterval? { stored.interval }
 }
 
 /// How long a chat may stay *archived* before Nucleic reclaims its session data outright,

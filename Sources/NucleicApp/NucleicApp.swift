@@ -229,6 +229,10 @@ struct NucleicApp: App {
             // the role that concentrates the mesh's storage burden (Settings ▸ Carbon).
             store.sessionStorageCompressionInterval =
                 SessionStorageCompressionPolicy.resolvedInterval(mode: CarbonSettings.storedStorageMode)
+            // Regenerable Codex runtime caches are safe to prune on Optimized-storage Macs too;
+            // native thread data and the rest of claude-home remain intact.
+            store.sessionRuntimePruneInterval =
+                SessionStorageCompressionPolicy.runtimePruneInterval
             // Archived-chat retention (opt-in, "Never" default): deletes on an Optimized-storage
             // Mac, compresses on an All-Copies one — the role rides along for that branch.
             store.sessionDataRetentionInterval = SessionDataRetentionPolicy.stored.interval

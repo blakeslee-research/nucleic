@@ -100,6 +100,41 @@ private func simpleTurn(_ e: ScriptedBackend.Emitter) {
 @Suite("SessionController — single-writer pipeline", .isolatedContainerSettings)
 struct SessionControllerTests {
 
+    @Test func codexHomeSeedExcludesNativeSessionsAndRegenerableRuntime() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nucleic-codex-seed-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let hostHome = root.appendingPathComponent("host", isDirectory: true)
+        let writableHome = root.appendingPathComponent("session-home", isDirectory: true)
+        let codex = hostHome.appendingPathComponent(".codex", isDirectory: true)
+        let files = [
+            "auth.json", "config.toml", "sessions/native/thread.jsonl", ".tmp/bundle",
+            "tmp/download", "computer-use/Codex Computer Use.app/payload",
+            "plugins/.remote-plugin-install-staging/plugin", "plugins/.plugin-appserver/codex",
+            "plugins/installed/plugin.json",
+        ]
+        for relativePath in files {
+            let url = codex.appendingPathComponent(relativePath)
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(relativePath.utf8).write(to: url)
+        }
+
+        SessionController.seedAgentHome(
+            hostDir: ".codex", skipping: SessionController.codexSeedExclusions,
+            into: writableHome.path, hostHome: hostHome.path)
+
+        let seeded = writableHome.appendingPathComponent(".codex", isDirectory: true)
+        #expect(FileManager.default.fileExists(atPath: seeded.appendingPathComponent("auth.json").path))
+        #expect(FileManager.default.fileExists(atPath: seeded.appendingPathComponent("config.toml").path))
+        #expect(FileManager.default.fileExists(
+            atPath: seeded.appendingPathComponent("plugins/installed/plugin.json").path))
+        for relativePath in SessionController.codexSeedExclusions {
+            #expect(!FileManager.default.fileExists(
+                atPath: seeded.appendingPathComponent(relativePath).path))
+        }
+    }
+
     private func handoverTarget() -> ContextSwitchTarget {
         ContextSwitchTarget(
             fromPurpose: .backendImpl,

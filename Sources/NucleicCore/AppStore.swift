@@ -1068,6 +1068,12 @@ public final class AppStore: ConflictArbiter {
     /// a mesh transcript request, a transfer — unpacks them transparently.
     public var sessionStorageCompressionInterval: TimeInterval?
 
+    /// Idle window after which an inactive sandbox's known-regenerable Codex runtime caches are
+    /// pruned. Unlike whole-session compression this applies on Optimized-storage Macs too and
+    /// leaves native resume state and canonical transcript/render files in place. The app wires it
+    /// to the same user-selected idle threshold as compression; nil disables the sweep.
+    public var sessionRuntimePruneInterval: TimeInterval?
+
     /// How long a chat may stay archived before its session data is reclaimed outright, in
     /// seconds (set by the app from Settings — `SessionDataRetentionPolicy`). `nil` — the
     /// "Never" choice — disables the sweep; left `nil` by default (unlike the worktree-cleanup
@@ -1148,16 +1154,15 @@ public final class AppStore: ConflictArbiter {
     /// are removed immediately after installation so their large event arrays are not retained.
     @ObservationIgnored private var controllerHydrationTasks:
         [SessionID: Task<PreparedSession, Never>] = [:]
-    /// In-flight session-storage compressions (`sweepCompressibleSessionStorage`), keyed on the
-    /// main actor so hydration and compression order themselves without touching the filesystem:
-    /// the sweep never starts one for a session with a hydration entry, and `ensureController`
-    /// chains any entry found here ahead of its transcript decode. Entries clear themselves when
-    /// their tar finishes.
-    @ObservationIgnored private var sessionCompressionTasks: [SessionID: Task<Void, Never>] = [:]
+    /// In-flight session-storage maintenance (compression or runtime pruning), keyed on the main
+    /// actor so hydration and filesystem mutation order themselves without races. A session gets
+    /// at most one maintenance task, and every reader chains an existing entry ahead of its read.
+    @ObservationIgnored private var sessionStorageMaintenanceTasks:
+        [SessionID: Task<Void, Never>] = [:]
     /// Sessions whose storage is being read *outside* the controller/hydration funnels right now
-    /// (mesh transcript serving, the dashboard's stale-cache repair). The compression sweep skips
-    /// them, closing the one gap where tar could otherwise remove files under an unannounced
-    /// reader mid-read.
+    /// (mesh transcript serving, the dashboard's stale-cache repair). Storage-maintenance sweeps
+    /// skip them, closing the one gap where pruning/tar could otherwise mutate files under an
+    /// unannounced reader mid-read.
     @ObservationIgnored private var storagePinnedSessions: Set<SessionID> = []
     private var projectsByID: [ProjectID: Project] = [:]
     private var observers: [SessionID: Task<Void, Never>] = [:]
@@ -3390,14 +3395,14 @@ public final class AppStore: ConflictArbiter {
         } else {
             let item = SessionPreparationPool.Item(id: id, path: session.transcriptPath)
             let calendar = Calendar.current
-            // An in-flight storage compression owns this session's files; chain it ahead of
-            // the decode (which then unpacks the fresh archive right back). Read here and
+            // In-flight storage maintenance owns this session's files; chain it ahead of
+            // the decode (which may then unpack a fresh archive). Read here and
             // registered below in the same main-actor slice, so the sweep — which skips any
             // session with a `controllerHydrationTasks` entry — can never start a *new*
-            // compression under this decode.
-            let compression = sessionCompressionTasks[id]
+            // maintenance under this decode.
+            let maintenance = sessionStorageMaintenanceTasks[id]
             task = Task.detached(priority: prioritizing ? .userInitiated : .utility) {
-                await compression?.value
+                await maintenance?.value
                 return AppStore.prepareSession(item, calendar: calendar)
             }
             controllerHydrationTasks[id] = task
@@ -8774,14 +8779,14 @@ public final class AppStore: ConflictArbiter {
         // the grid fills in without ever blocking the UI.
         guard !stale.isEmpty else { return }
         // This repair reads transcripts outside the controller/hydration funnels, so pin the
-        // stale set (the compression sweep skips pinned ids) and wait out any compression
-        // already running. A session that *is* compressed simply unpacks inside
+        // stale set (storage maintenance skips pinned ids) and wait out any maintenance already
+        // running. A session that *is* compressed simply unpacks inside
         // `prepareSession`; once its cache settles here, a later sweep re-packs it.
         let staleIDs = stale.map(\.id)
         storagePinnedSessions.formUnion(staleIDs)
         defer { storagePinnedSessions.subtract(staleIDs) }
         for id in staleIDs {
-            if let compression = sessionCompressionTasks[id] { await compression.value }
+            if let maintenance = sessionStorageMaintenanceTasks[id] { await maintenance.value }
         }
         let prepared = await Self.prepareSessions(stale, calendar: calendar)
         for (id, prep) in prepared {
@@ -9202,13 +9207,13 @@ public final class AppStore: ConflictArbiter {
         }
         guard !items.isEmpty else { return }
         // Same storage handshake as the dashboard's stale-cache repair: this reads transcripts
-        // outside the controller/hydration funnels, so pin the ids (the compression sweep skips
-        // pinned sessions) and wait out any compression already running.
+        // outside the controller/hydration funnels, so pin the ids (storage maintenance skips
+        // pinned sessions) and wait out any maintenance already running.
         let ids = items.map(\.id)
         storagePinnedSessions.formUnion(ids)
         defer { storagePinnedSessions.subtract(ids) }
         for id in ids {
-            if let compression = sessionCompressionTasks[id] { await compression.value }
+            if let maintenance = sessionStorageMaintenanceTasks[id] { await maintenance.value }
         }
         let folded = await Task.detached(priority: .utility) {
             items.map { ($0.id, Self.workerTokenTally(transcriptPath: $0.path)) }
@@ -11470,10 +11475,9 @@ public final class AppStore: ConflictArbiter {
         try? await database.deleteSession(id: id)
         // Delete is permanent — drop the transcript files (jsonl + render sidecars + agent home),
         // the compressed archive if the storage sweep packed them away, and any Carbon-mirror
-        // copy this Mac cached from a peer; none is reachable once the DB row is gone. (An
-        // in-flight compression of this very session is waited out first so tar can't re-create
-        // the archive after the removal below.)
-        if let compression = sessionCompressionTasks[id] { await compression.value }
+        // copy this Mac cached from a peer; none is reachable once the DB row is gone. In-flight
+        // storage maintenance is waited out first so it cannot mutate/re-create files afterward.
+        if let maintenance = sessionStorageMaintenanceTasks[id] { await maintenance.value }
         let sessionDir = transcriptsDir.appendingPathComponent(id.rawValue, isDirectory: true)
         try? FileManager.default.removeItem(at: sessionDir)
         try? FileManager.default.removeItem(
@@ -11769,8 +11773,9 @@ public final class AppStore: ConflictArbiter {
                 // threshold is far coarser (an hour at the shortest), so a minute's
                 // granularity is plenty and avoids a second timer.
                 await self?.sweepArchivedWorktrees()
-                // As does compressing long-idle chats' session storage (a day at the
-                // shortest, and off entirely unless the app pushed an interval)…
+                // As do pruning regenerable Codex runtime caches and compressing long-idle
+                // session storage (a day at the shortest)…
+                await self?.sweepPrunableSessionRuntime()
                 await self?.sweepCompressibleSessionStorage()
                 // …and retention over archived chats' data (a month at the shortest, opt-in).
                 await self?.sweepExpiredSessionData()
@@ -11873,6 +11878,49 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
+    /// The most Codex runtime-prune operations one sweep pass may start. The cap keeps a first
+    /// launch over a large existing session library from issuing hundreds of filesystem removals
+    /// at once; already-pruned sessions do not consume a slot.
+    private static let maxRuntimePrunesPerSweep = 8
+
+    /// Remove only known-regenerable Codex runtime caches from inactive sandbox homes after the
+    /// configured idle window. This deliberately runs on Optimized-storage Macs as well as
+    /// All-Copies Macs: it reclaims the duplicated plugin/runtime payloads without archiving or
+    /// deleting the home that owns native resume state.
+    func sweepPrunableSessionRuntime() async {
+        guard let interval = sessionRuntimePruneInterval else { return }
+        let cutoff = now().addingTimeInterval(-interval)
+        let transferring = Set((try? await database.allActiveTransfers())?.map(\.sessionID) ?? [])
+        let allSessions = (try? await database.loadAllSessions()) ?? []
+        // Hundreds of cold homes can mean thousands of stats. Probe the fixed allowlist off the
+        // main actor, then repeat the actor-owned safety gate immediately before launching work.
+        let prunable = await Task.detached(priority: .background) {
+            Set(allSessions.compactMap { session -> SessionID? in
+                guard session.updatedAt <= cutoff else { return nil }
+                let dir = URL(fileURLWithPath: session.transcriptPath).deletingLastPathComponent()
+                return SessionStorageArchiver.containsPrunableCodexRuntime(sessionDir: dir)
+                    ? session.id : nil
+            })
+        }.value
+        var started = 0
+        for session in allSessions where prunable.contains(session.id) {
+            guard started < Self.maxRuntimePrunesPerSweep else { break }
+            guard let dir = eligibleSessionStorageDirectory(
+                    for: session, transferring: transferring),
+                  SessionStorageArchiver.containsPrunableCodexRuntime(sessionDir: dir)
+            else { continue }
+
+            let id = session.id
+            sessionStorageMaintenanceTasks[id] = Task { [weak self] in
+                await Task.detached(priority: .background) {
+                    SessionStorageArchiver.pruneCodexRuntime(sessionDir: dir)
+                }.value
+                self?.sessionStorageMaintenanceTasks[id] = nil
+            }
+            started += 1
+        }
+    }
+
     /// The most storage compressions one sweep pass may start. Each is a background `tar` of a
     /// whole session directory, so the first pass after enabling the policy — potentially facing
     /// hundreds of eligible sessions — trickles through them a few per minute instead of pinning
@@ -11930,29 +11978,42 @@ public final class AppStore: ConflictArbiter {
         _ session: Session, transferring: Set<SessionID>
     ) -> Bool {
         let id = session.id
-        guard id != openSessionID,
-              controllers[id] == nil,
-              controllerHydrationTasks[id] == nil,
-              startupHydrationSessions[id] == nil,
-              sessionCompressionTasks[id] == nil,
-              !storagePinnedSessions.contains(id),
-              !transferring.contains(id),
-              session.projectID != Self.ephemeralProjectID
+        guard let dir = eligibleSessionStorageDirectory(
+            for: session, transferring: transferring)
         else { return false }
-        let dir = URL(fileURLWithPath: session.transcriptPath).deletingLastPathComponent()
-        guard dir.lastPathComponent == id.rawValue,
-              FileManager.default.fileExists(atPath: dir.path)
-        else { return false }
-        sessionCompressionTasks[id] = Task { [weak self] in
+        sessionStorageMaintenanceTasks[id] = Task { [weak self] in
             // Best-effort: a failed tar leaves the directory authoritative and the next
             // pass retries. Detached so neither the archive I/O nor gzip runs a single
             // cycle on the main actor.
             await Task.detached(priority: .background) {
                 try? SessionStorageArchiver.compress(sessionDir: dir)
             }.value
-            self?.sessionCompressionTasks[id] = nil
+            self?.sessionStorageMaintenanceTasks[id] = nil
         }
         return true
+    }
+
+    /// Shared safety gate for every inactive-session filesystem mutation. All state checks happen
+    /// on the main actor, where readers register their hydration/pin/open interest; the caller
+    /// installs `sessionStorageMaintenanceTasks[id]` in the same actor slice before yielding.
+    private func eligibleSessionStorageDirectory(
+        for session: Session, transferring: Set<SessionID>
+    ) -> URL? {
+        let id = session.id
+        guard id != openSessionID,
+              controllers[id] == nil,
+              controllerHydrationTasks[id] == nil,
+              startupHydrationSessions[id] == nil,
+              sessionStorageMaintenanceTasks[id] == nil,
+              !storagePinnedSessions.contains(id),
+              !transferring.contains(id),
+              session.projectID != Self.ephemeralProjectID
+        else { return nil }
+        let dir = URL(fileURLWithPath: session.transcriptPath).deletingLastPathComponent()
+        guard dir.lastPathComponent == id.rawValue,
+              FileManager.default.fileExists(atPath: dir.path)
+        else { return nil }
+        return dir
     }
 
     /// The most retention deletions one sweep pass performs. Each is a full `deleteSession`
@@ -12470,7 +12531,7 @@ public final class AppStore: ConflictArbiter {
         // compression still finishing (the sweep never *starts* one for the open chat), then
         // restore off-main. Hydration's own unpack would also get there, but doing it here too
         // lets the fast preview path work instead of silently falling back to an empty pane.
-        if let compression = sessionCompressionTasks[sessionID] { await compression.value }
+        if let maintenance = sessionStorageMaintenanceTasks[sessionID] { await maintenance.value }
         let sessionDir = transcriptURL.deletingLastPathComponent()
         if SessionStorageArchiver.isArchived(sessionDir: sessionDir) {
             await Task.detached(priority: .userInitiated) {
@@ -17562,11 +17623,11 @@ extension AppStore: SyncHostBridge {
         if let session = try? await database.loadSession(id: id) {
             let url = URL(fileURLWithPath: session.transcriptPath)
             // Serving a compressed-away chat to the mesh restores it first: pin the id so the
-            // compression sweep can't start a fresh pass under this read, wait out any pass
+            // storage-maintenance sweeps can't start a fresh pass under this read, wait out any pass
             // already running, then unpack off-main. An uncompressed session pays one stat.
             storagePinnedSessions.insert(id)
             defer { storagePinnedSessions.remove(id) }
-            if let compression = sessionCompressionTasks[id] { await compression.value }
+            if let maintenance = sessionStorageMaintenanceTasks[id] { await maintenance.value }
             let sessionDir = url.deletingLastPathComponent()
             if SessionStorageArchiver.isArchived(sessionDir: sessionDir) {
                 await Task.detached(priority: .utility) {

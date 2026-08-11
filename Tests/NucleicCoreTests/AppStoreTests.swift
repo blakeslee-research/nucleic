@@ -1715,6 +1715,72 @@ struct AppStoreTests {
         #expect(store2.hasControllerForTesting(sessionID))
     }
 
+    @Test func runtimePruneSkipsLiveOpenAndTransferringSessions() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let db = try GRDBMetadataStore(path: nil)
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let clock = LockedBox(t0)
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"), isDirectory: true)
+        let store = AppStore(
+            database: db, worktrees: GitWorktreeManager(now: { clock.get() }),
+            transcriptsDir: transcriptsDir, now: { clock.get() }
+        ) { _ in ScriptedBackend { _, _ in } }
+        let project = try #require(await store.addProject(
+            name: "demo", rootPath: repo.root, defaultBranch: "main"))
+
+        func seedColdSession(_ title: String) async throws -> SessionID {
+            let id = SessionID.generate()
+            let dir = transcriptsDir.appendingPathComponent(id.rawValue, isDirectory: true)
+            try FileManager.default.createDirectory(
+                at: dir.appendingPathComponent("claude-home/.codex/.tmp", isDirectory: true),
+                withIntermediateDirectories: true)
+            try Data("cache".utf8).write(
+                to: dir.appendingPathComponent("claude-home/.codex/.tmp/bundle"))
+            try Data("canonical".utf8).write(to: dir.appendingPathComponent("transcript.jsonl"))
+            try await db.saveSession(Session(
+                id: id, projectID: project.id, backend: .codex, title: title,
+                status: .finished,
+                transcriptPath: dir.appendingPathComponent("transcript.jsonl").path,
+                createdAt: t0, updatedAt: t0))
+            return id
+        }
+
+        let eligible = try await seedColdSession("eligible")
+        let opened = try await seedColdSession("open")
+        let transferring = try await seedColdSession("transfer")
+        let live = try await store.createSession(
+            in: project, title: "live", model: "gpt-5.6-sol", useWorktree: false,
+            startRun: false)
+        let liveRuntime = transcriptsDir.appendingPathComponent(
+            "\(live.rawValue)/claude-home/.codex/.tmp", isDirectory: true)
+        try FileManager.default.createDirectory(at: liveRuntime, withIntermediateDirectories: true)
+        try Data("cache".utf8).write(to: liveRuntime.appendingPathComponent("bundle"))
+        #expect(store.hasControllerForTesting(live))
+
+        store.openSessionID = opened
+        try await db.beginTransfer(SessionTransferLock(
+            transferID: "runtime-prune-transfer", sessionID: transferring,
+            direction: .outbound, peerDeviceID: "peer", state: .streaming,
+            createdAt: t0, updatedAt: t0))
+        clock.set(t0.addingTimeInterval(8 * 86_400))
+        store.sessionRuntimePruneInterval = 7 * 86_400
+        await store.sweepPrunableSessionRuntime()
+
+        func runtimeExists(_ id: SessionID) -> Bool {
+            FileManager.default.fileExists(atPath: transcriptsDir.appendingPathComponent(
+                "\(id.rawValue)/claude-home/.codex/.tmp/bundle").path)
+        }
+        await waitFor { !runtimeExists(eligible) }
+        #expect(!runtimeExists(eligible))
+        #expect(runtimeExists(opened))
+        #expect(runtimeExists(transferring))
+        #expect(runtimeExists(live))
+        #expect(FileManager.default.fileExists(atPath: transcriptsDir.appendingPathComponent(
+            "\(eligible.rawValue)/transcript.jsonl").path))
+    }
+
     @Test func deleteSessionPurgesTranscriptStorage() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }

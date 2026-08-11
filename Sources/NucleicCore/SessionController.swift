@@ -909,7 +909,10 @@ public actor SessionController {
             Self.ensureClaudeConfigFile(into: writableHost)
         case .codex, .codexExec:
             let containerAuth = (writableHost as NSString).appendingPathComponent(".codex/auth.json")
-            var skipped: Set<String> = ["sessions", "log", "logs"]
+            // Native sessions are per-chat state and the runtime paths below are large,
+            // regenerable caches/binaries. Seeding any of them copies unrelated host threads or
+            // hundreds of MB of plugin runtime into every fresh sandbox home.
+            var skipped = Self.codexSeedExclusions
             if external.contains(.skills) == false { skipped.insert("skills") }
             if external.contains(.plugins) == false { skipped.insert("plugins") }
             if codexAPIKey != nil {
@@ -1241,20 +1244,65 @@ public actor SessionController {
     /// skipped when the source is absent or the dest already exists (so accumulated session state
     /// survives later turns); `skip` drops large/per-session subdirs (e.g. Codex `sessions`). The
     /// host dir is never mutated.
-    private static func seedAgentHome(hostDir dirName: String, skipping skip: Set<String>, into writableHome: String) {
+    static let codexSeedExclusions: Set<String> = {
+        var paths: Set<String> = ["sessions", "log", "logs"]
+        paths.formUnion(SessionStorageArchiver.codexRuntimePrunePaths)
+        return paths
+    }()
+
+    static func seedAgentHome(
+        hostDir dirName: String,
+        skipping skip: Set<String>,
+        into writableHome: String,
+        hostHome: String = NSHomeDirectory()
+    ) {
         let fm = FileManager.default
-        let source = (NSHomeDirectory() as NSString).appendingPathComponent(dirName)
+        let source = (hostHome as NSString).appendingPathComponent(dirName)
         let dest = (writableHome as NSString).appendingPathComponent(dirName)
         guard fm.fileExists(atPath: source), !fm.fileExists(atPath: dest),
             let entries = try? fm.contentsOfDirectory(atPath: source)
         else { return }
         try? fm.createDirectory(atPath: dest, withIntermediateDirectories: true)
-        for entry in entries where !skip.contains(entry) {
-            try? fm.copyItem(
-                atPath: (source as NSString).appendingPathComponent(entry),
-                toPath: (dest as NSString).appendingPathComponent(entry))
+        for entry in entries {
+            copySeedEntry(
+                relativePath: entry, sourceRoot: source, destinationRoot: dest, skipping: skip)
         }
         try? SecretFile.restrictToOwner(path: dest, isDirectory: true)
+    }
+
+    /// Recursive only when a nested exclusion requires it (currently Codex's plugin runtime).
+    /// Otherwise `copyItem` preserves the old whole-entry copy behavior, including symlinks.
+    private static func copySeedEntry(
+        relativePath: String,
+        sourceRoot: String,
+        destinationRoot: String,
+        skipping skip: Set<String>
+    ) {
+        guard !skip.contains(relativePath) else { return }
+        let source = (sourceRoot as NSString).appendingPathComponent(relativePath)
+        let destination = (destinationRoot as NSString).appendingPathComponent(relativePath)
+        let nestedPrefix = relativePath + "/"
+        let hasNestedExclusion = skip.contains { $0.hasPrefix(nestedPrefix) }
+        guard hasNestedExclusion else {
+            try? FileManager.default.copyItem(atPath: source, toPath: destination)
+            return
+        }
+        // A symlink/file cannot be traversed while honoring nested exclusions. Skip that ambiguous
+        // top-level entry instead of copying an alias that may expose the excluded runtime anyway.
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: source),
+              attributes[.type] as? FileAttributeType == .typeDirectory,
+              let entries = try? FileManager.default.contentsOfDirectory(atPath: source)
+        else { return }
+
+        try? FileManager.default.createDirectory(
+            atPath: destination, withIntermediateDirectories: true)
+        for entry in entries {
+            copySeedEntry(
+                relativePath: nestedPrefix + entry,
+                sourceRoot: sourceRoot,
+                destinationRoot: destinationRoot,
+                skipping: skip)
+        }
     }
 
     /// Seed a fresh per-session claude-home by copying the user's `~/.claude` into it as a

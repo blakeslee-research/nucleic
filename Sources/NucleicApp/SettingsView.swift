@@ -3472,6 +3472,8 @@ private struct CarbonSettingsTab: View {
     private func pushCompressionPolicy() {
         store.sessionStorageCompressionInterval =
             SessionStorageCompressionPolicy.resolvedInterval(mode: storageMode)
+        store.sessionRuntimePruneInterval =
+            SessionStorageCompressionPolicy.runtimePruneInterval
         store.carbonFullStorageEnabled = storageMode == .all
     }
 }

@@ -25,6 +25,17 @@ import Foundation
 /// tar from ever running under a live reader (see `sweepCompressibleSessionStorage`).
 public enum SessionStorageArchiver {
 
+    /// Codex-owned runtime caches that are regenerated on demand and are safe to remove from an
+    /// inactive sandbox home. Native thread state (`.codex/sessions`), login/config files, and
+    /// every Nucleic-owned transcript/render file are intentionally absent from this allowlist.
+    public static let codexRuntimePrunePaths = [
+        ".tmp",
+        "tmp",
+        "computer-use",
+        "plugins/.remote-plugin-install-staging",
+        "plugins/.plugin-appserver",
+    ]
+
     public enum ArchiveError: Error, LocalizedError {
         case tarNotFound
         case missingDirectory(String)
@@ -84,6 +95,67 @@ public enum SessionStorageArchiver {
         let fm = FileManager.default
         return !fm.fileExists(atPath: dir.path)
             && fm.fileExists(atPath: archiveURL(forSessionDir: dir).path)
+    }
+
+    /// Remove only the known-regenerable Codex runtime caches from
+    /// `<session>/claude-home/.codex`. The session directory remains in place: in particular this
+    /// never touches Codex's native `.codex/sessions`, Claude's `projects`, or Nucleic's canonical
+    /// transcript and render sidecars.
+    ///
+    /// The same per-session lock as archive/restore serializes direct callers. Parent components
+    /// must be real directories rather than symlinks before a child is removed, so a sandboxed
+    /// agent cannot point `.codex` or `plugins` outside its session and make the sweep follow it.
+    public static func pruneCodexRuntime(sessionDir dir: URL) {
+        let lock = lock(for: dir)
+        lock.lock()
+        defer { lock.unlock() }
+
+        for target in prunableCodexRuntimeURLs(sessionDir: dir) {
+            try? FileManager.default.removeItem(at: target)
+        }
+    }
+
+    /// Cheap eligibility probe used by the idle sweep so already-pruned sessions do not consume
+    /// its bounded work slots forever. `pruneCodexRuntime` repeats all safety checks under the
+    /// per-session lock; this probe is not relied on for correctness.
+    public static func containsPrunableCodexRuntime(sessionDir dir: URL) -> Bool {
+        prunableCodexRuntimeURLs(sessionDir: dir).isEmpty == false
+    }
+
+    private static func prunableCodexRuntimeURLs(sessionDir dir: URL) -> [URL] {
+        let home = dir.appendingPathComponent("claude-home", isDirectory: true)
+        let codex = home.appendingPathComponent(".codex", isDirectory: true)
+        guard isPlainDirectory(home), isPlainDirectory(codex) else { return [] }
+
+        let fm = FileManager.default
+        var targets: [URL] = []
+        for relativePath in codexRuntimePrunePaths {
+            let components = relativePath.split(separator: "/").map(String.init)
+            guard let leaf = components.last else { continue }
+            var parent = codex
+            var safe = true
+            for component in components.dropLast() {
+                parent.appendPathComponent(component, isDirectory: true)
+                guard isPlainDirectory(parent) else {
+                    safe = false
+                    break
+                }
+            }
+            guard safe else { continue }
+            let target = parent.appendingPathComponent(leaf)
+            if fm.fileExists(atPath: target.path)
+                || (try? fm.attributesOfItem(atPath: target.path))?[.type]
+                    as? FileAttributeType == .typeSymbolicLink
+            { targets.append(target) }
+        }
+        return targets
+    }
+
+    private static func isPlainDirectory(_ url: URL) -> Bool {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let type = attributes[.type] as? FileAttributeType
+        else { return false }
+        return type == .typeDirectory
     }
 
     /// Compress `sessions/<id>/` into `sessions/<id>.tar.gz` and remove the directory.
