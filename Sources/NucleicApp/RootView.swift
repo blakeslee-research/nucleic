@@ -1470,7 +1470,10 @@ private struct SidebarSessionSwipeActions: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .onAppear { SidebarSwipeAnimationGuard.install() }
+            .onAppear {
+                SidebarSwipeAnimationGuard.install()
+                SidebarFullSwipeConsumer.install()
+            }
             .swipeActions(edge: .leading, allowsFullSwipe: !isTombstone) {
                 if !isTombstone {
                     Button(action: favoriteAction) {
