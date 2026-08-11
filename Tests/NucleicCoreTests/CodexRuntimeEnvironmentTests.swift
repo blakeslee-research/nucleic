@@ -5,6 +5,7 @@ import Testing
 @Suite("Codex in the Nucleic runtime")
 struct CodexRuntimeEnvironmentTests {
     private func run(
+        model: String? = nil,
         sandbox: SandboxMode? = nil,
         allowHostExec: Bool = false,
         allowMacVMExec: Bool = false,
@@ -14,7 +15,7 @@ struct CodexRuntimeEnvironmentTests {
     ) -> RunSpec {
         RunSpec(
             sessionID: SessionID(rawValue: "codex-runtime"), worktree: "/repo",
-            prompt: AgentInput(parts: []), sandbox: sandbox,
+            prompt: AgentInput(parts: []), model: model, sandbox: sandbox,
             allowHostExec: allowHostExec, allowMacVMExec: allowMacVMExec,
             allowLinuxVMComputer: allowLinuxVMComputer,
             allowAgentContainers: allowAgentContainers,
@@ -86,5 +87,20 @@ struct CodexRuntimeEnvironmentTests {
         #expect(params["approvalsReviewer"]?.stringValue == "user")
         #expect(params["developerInstructions"]?.stringValue?.contains("`bwrap`") == true)
         #expect(params["developerInstructions"]?.stringValue?.contains("`host_exec`") == true)
+    }
+
+    /// Codex persists the model in the thread rollout, so a resume that omits it runs whatever the
+    /// chat was *created* with — which is what made a mid-session Intelligence-rail move fail to
+    /// change the next turn's model. The rail writes `Session.model`, which arrives as
+    /// `RunSpec.model` on every turn; it has to ride the params shared by start *and* resume.
+    @Test func appServerRuntimeParamsCarryTheSessionsCurrentModelOnResume() {
+        let routed = CodexAppServerBackend.threadRuntimeParams(
+            for: run(model: "gpt-5.6-sol"), isHostRun: true, approvalPolicy: "on-request")
+        #expect(routed["model"]?.stringValue == "gpt-5.6-sol")
+
+        // No session model means "whatever codex defaults to"; don't send an empty override.
+        let unset = CodexAppServerBackend.threadRuntimeParams(
+            for: run(), isHostRun: true, approvalPolicy: "on-request")
+        #expect(unset["model"] == nil)
     }
 }

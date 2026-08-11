@@ -370,6 +370,12 @@ Notifications are `{ "method": "...", "params": {...} }`; the per-item lifecycle
   instructions. This is not a reduction in isolation: the outer Control container is the sandbox,
   while Codex's inner bwrap/landlock sandbox cannot nest there. Reasserting it also repairs older
   rollouts that persisted `workspace-write` and would otherwise fail before running a command.
+- **Model on resume:** `thread/resume` re-sends the session's current `model`, and `turn/start`
+  restates it alongside `effort`. Codex persists the model in the rollout, so a resume that omits
+  it runs whatever the thread was *created* with — which silently pinned the model when the user
+  moved the in-session Intelligence rail (every follow-up turn is a resume, §2.6, and the rail
+  writes `Session.model` → `RunSpec.model`). `effort` and `model` are both per-turn overrides
+  ("this turn and subsequent turns"), so both are reasserted every turn.
 - **interrupt:** `turn/interrupt { threadId, turnId }` → empty `{}` result; server then emits
   `turn/completed` with `status:"interrupted"`. Cleaner than a signal.
 - **shutdown:** `SIGTERM` the process after closing the connection.

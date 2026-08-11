@@ -182,6 +182,13 @@ public actor CodexAppServerBackend: AgentBackend {
     /// it is resumed in a fresh app-server process. In particular, a containerized resume must
     /// override a legacy/persisted workspace sandbox or Codex will try to start bwrap inside the
     /// already-sandboxed Control container before a command can run.
+    ///
+    /// `model` belongs here rather than on `thread/start` alone: Codex persists the model in the
+    /// thread's rollout, so a resume that omits it silently runs whatever the chat was *created*
+    /// with. Moving the Intelligence rail between turns writes `Session.model`, which reaches
+    /// every turn through `RunSpec.model` — reasserting it here is what makes the next turn
+    /// actually start on the newly routed model (and what makes the `sessionStarted` event report
+    /// it). `ThreadStartParams`/`ThreadResumeParams` both accept the override (codex-cli 0.146.0).
     nonisolated static func threadRuntimeParams(
         for run: RunSpec, isHostRun: Bool, approvalPolicy: String
     ) -> [String: JSONValue] {
@@ -192,6 +199,7 @@ public actor CodexAppServerBackend: AgentBackend {
             "sandbox": .string(CodexRuntimeEnvironment.sandboxMode(
                 containerized: containerized, requested: run.sandbox).rawValue),
         ]
+        if let model = run.model { params["model"] = .string(model) }
         if let instructions = CodexRuntimeEnvironment.developerInstructions(
             for: run, containerized: containerized)
         {
@@ -445,7 +453,6 @@ public actor CodexAppServerBackend: AgentBackend {
                     for: run, isHostRun: isHostRun,
                     approvalPolicy: configuration.approvalPolicy)
                 startParams["cwd"] = .string(run.worktree)
-                if let model = run.model { startParams["model"] = .string(model) }
                 threadResult = try await rpc.request("thread/start", params: .object(startParams))
             }
             let thread = threadResult["thread"] ?? threadResult
@@ -496,6 +503,11 @@ public actor CodexAppServerBackend: AgentBackend {
                 codexPro: CodexAuthFile.currentSubscriptionPlanType() == "pro") {
                 turnParams["effort"] = .string(effort)
             }
+            // `model` is a per-turn override too ("this turn and subsequent turns"). The thread
+            // params already carry it, but restating it here is what pins the turn itself to the
+            // session's current model, so moving the Intelligence rail between turns can't be
+            // outlived by whatever model the thread's rollout was recorded with.
+            if let model = run.model { turnParams["model"] = .string(model) }
             #if os(macOS)
             containerTurnActivityPublisher?.publish(.modelStreamOpen, expectsActivity: true)
             #endif
