@@ -102,7 +102,7 @@ struct SessionStorageArchiverTests {
             to: dir.appendingPathComponent("transcript.render-index.jsonl"))
 
         #expect(SessionStorageArchiver.containsPrunableCodexRuntime(sessionDir: dir))
-        SessionStorageArchiver.pruneCodexRuntime(sessionDir: dir)
+        #expect(try SessionStorageArchiver.pruneHistoricCodexRuntime(sessionDir: dir))
         #expect(!SessionStorageArchiver.containsPrunableCodexRuntime(sessionDir: dir))
 
         for relativePath in SessionStorageArchiver.codexRuntimePrunePaths {
@@ -118,6 +118,44 @@ struct SessionStorageArchiverTests {
         #expect(FileManager.default.fileExists(atPath: dir.appendingPathComponent("transcript.jsonl").path))
         #expect(FileManager.default.fileExists(
             atPath: dir.appendingPathComponent("transcript.render-index.jsonl").path))
+    }
+
+    @Test func historicPruneRewritesCompressedSessionAndKeepsItPacked() throws {
+        let (root, dir) = try makeSessionDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let home = dir.appendingPathComponent("claude-home", isDirectory: true)
+        for relativePath in [
+            ".codex/.tmp/bundle", ".codex/plugins/.plugin-appserver/codex",
+            ".codex/sessions/2026/native-thread.jsonl", "projects/cwd/backend-session.jsonl",
+        ] {
+            let url = home.appendingPathComponent(relativePath)
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(relativePath.utf8).write(to: url)
+        }
+        try SessionStorageArchiver.compress(sessionDir: dir)
+        let archive = SessionStorageArchiver.archiveURL(forSessionDir: dir)
+        #expect(SessionStorageArchiver.isArchived(sessionDir: dir))
+        #expect(SessionStorageArchiver.containsPrunableCodexRuntime(sessionDir: dir))
+
+        #expect(try SessionStorageArchiver.pruneHistoricCodexRuntime(sessionDir: dir))
+
+        #expect(SessionStorageArchiver.isArchived(sessionDir: dir))
+        #expect(!SessionStorageArchiver.containsPrunableCodexRuntime(sessionDir: dir))
+        let migratedArchive = try Data(contentsOf: archive)
+        #expect(try SessionStorageArchiver.pruneHistoricCodexRuntime(sessionDir: dir) == false)
+        #expect(try Data(contentsOf: archive) == migratedArchive)
+
+        #expect(SessionStorageArchiver.ensureUnpacked(sessionDir: dir))
+        #expect(!FileManager.default.fileExists(
+            atPath: home.appendingPathComponent(".codex/.tmp").path))
+        #expect(!FileManager.default.fileExists(
+            atPath: home.appendingPathComponent(".codex/plugins/.plugin-appserver").path))
+        #expect(FileManager.default.fileExists(
+            atPath: home.appendingPathComponent(".codex/sessions/2026/native-thread.jsonl").path))
+        #expect(FileManager.default.fileExists(
+            atPath: home.appendingPathComponent("projects/cwd/backend-session.jsonl").path))
+        #expect(FileManager.default.fileExists(atPath: dir.appendingPathComponent("transcript.jsonl").path))
     }
 
     @Test func codexRuntimePruneDoesNotFollowSymlinkedParents() throws {

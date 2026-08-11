@@ -110,16 +110,75 @@ public enum SessionStorageArchiver {
         lock.lock()
         defer { lock.unlock() }
 
+        pruneCodexRuntimeLocked(sessionDir: dir)
+    }
+
+    private static func pruneCodexRuntimeLocked(sessionDir dir: URL) {
         for target in prunableCodexRuntimeURLs(sessionDir: dir) {
             try? FileManager.default.removeItem(at: target)
         }
+    }
+
+    /// Apply the runtime-prune migration to either an unpacked historic session or a legacy
+    /// whole-session archive. Archived sessions are extracted, pruned, and re-compressed before
+    /// returning, so existing installations retain their current storage representation while
+    /// shedding the caches seeded by older Nucleic versions.
+    ///
+    /// The original archive remains beside the temporary extracted directory until the replacement
+    /// archive has been fully written and validated. If rewriting fails before replacement, the
+    /// extraction is discarded and the original archive stays authoritative; if failure happens
+    /// after replacement, the complete directory stays authoritative under the normal archive
+    /// invariant. Native provider sessions and Nucleic transcript files are never targets.
+    @discardableResult
+    public static func pruneHistoricCodexRuntime(sessionDir dir: URL) throws -> Bool {
+        let lock = lock(for: dir)
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard containsPrunableCodexRuntimeUnlocked(sessionDir: dir) else { return false }
+        let wasArchived = isArchived(sessionDir: dir)
+        if wasArchived {
+            guard ensureUnpackedLocked(sessionDir: dir, consumeArchive: false) else { return false }
+        }
+        pruneCodexRuntimeLocked(sessionDir: dir)
+        guard wasArchived else { return true }
+
+        do {
+            try compressLocked(sessionDir: dir)
+        } catch {
+            // Before archive replacement the original is still complete, so return to the exact
+            // packed state we started from. If no archive remains, compression failed at its final
+            // directory-removal edge and the directory is the only authoritative copy — keep it.
+            if FileManager.default.fileExists(atPath: archiveURL(forSessionDir: dir).path) {
+                try? FileManager.default.removeItem(at: dir)
+            }
+            throw error
+        }
+        return true
     }
 
     /// Cheap eligibility probe used by the idle sweep so already-pruned sessions do not consume
     /// its bounded work slots forever. `pruneCodexRuntime` repeats all safety checks under the
     /// per-session lock; this probe is not relied on for correctness.
     public static func containsPrunableCodexRuntime(sessionDir dir: URL) -> Bool {
-        prunableCodexRuntimeURLs(sessionDir: dir).isEmpty == false
+        let lock = lock(for: dir)
+        lock.lock()
+        defer { lock.unlock() }
+
+        return containsPrunableCodexRuntimeUnlocked(sessionDir: dir)
+    }
+
+    private static func containsPrunableCodexRuntimeUnlocked(sessionDir dir: URL) -> Bool {
+        if FileManager.default.fileExists(atPath: dir.path) {
+            return prunableCodexRuntimeURLs(sessionDir: dir).isEmpty == false
+        }
+        guard isArchived(sessionDir: dir) else { return false }
+        let root = dir.lastPathComponent + "/claude-home/.codex/"
+        guard let listing = try? tarListing(archiveURL(forSessionDir: dir)) else { return false }
+        return codexRuntimePrunePaths.contains { relativePath in
+            let target = root + relativePath
+            return listing.contains { $0 == target || $0 == target + "/" || $0.hasPrefix(target + "/") }
+        }
     }
 
     private static func prunableCodexRuntimeURLs(sessionDir dir: URL) -> [URL] {
@@ -167,6 +226,10 @@ public enum SessionStorageArchiver {
         lock.lock()
         defer { lock.unlock() }
 
+        try compressLocked(sessionDir: dir)
+    }
+
+    private static func compressLocked(sessionDir dir: URL) throws {
         let fm = FileManager.default
         let archive = archiveURL(forSessionDir: dir)
         guard fm.fileExists(atPath: dir.path) else {
@@ -230,12 +293,16 @@ public enum SessionStorageArchiver {
         lock.lock()
         defer { lock.unlock() }
 
+        return ensureUnpackedLocked(sessionDir: dir, consumeArchive: true)
+    }
+
+    private static func ensureUnpackedLocked(sessionDir dir: URL, consumeArchive: Bool) -> Bool {
         let fm = FileManager.default
         let archive = archiveURL(forSessionDir: dir)
         if fm.fileExists(atPath: dir.path) {
             // Directory wins (see the invariant above): any archive alongside it is a
             // leftover from an interrupted compress and must not shadow newer writes.
-            try? fm.removeItem(at: archive)
+            if consumeArchive { try? fm.removeItem(at: archive) }
             return true
         }
         guard fm.fileExists(atPath: archive.path) else { return false }
@@ -245,7 +312,7 @@ public enum SessionStorageArchiver {
             return false
         }
         guard fm.fileExists(atPath: dir.path) else { return false }
-        try? fm.removeItem(at: archive)
+        if consumeArchive { try? fm.removeItem(at: archive) }
         return true
     }
 
@@ -263,6 +330,31 @@ public enum SessionStorageArchiver {
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
             .map { URL(fileURLWithPath: $0) }
     }()
+
+    private static func tarListing(_ archive: URL) throws -> [String] {
+        guard let tarURL else { throw ArchiveError.tarNotFound }
+        let process = Process()
+        process.executableURL = tarURL
+        process.arguments = ["-tzf", archive.path]
+        process.standardInput = FileHandle.nullDevice
+        // A shared pipe drains stdout and stderr together before waiting, avoiding either pipe's
+        // bounded buffer stalling a large archive listing. Successful tar writes no stderr.
+        let outputPipe = Pipe()
+        process.standardOutput = outputPipe
+        process.standardError = outputPipe
+        try process.run()
+        let output = outputPipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            throw ArchiveError.tarFailed(
+                status: process.terminationStatus,
+                stderr: String(data: output, encoding: .utf8)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
+        }
+        return String(decoding: output, as: UTF8.self)
+            .split(separator: "\n", omittingEmptySubsequences: true)
+            .map(String.init)
+    }
 
     private static func runTar(_ arguments: [String]) throws {
         guard let tarURL else { throw ArchiveError.tarNotFound }

@@ -1715,7 +1715,7 @@ struct AppStoreTests {
         #expect(store2.hasControllerForTesting(sessionID))
     }
 
-    @Test func runtimePruneSkipsLiveOpenAndTransferringSessions() async throws {
+    @Test func runtimePruneMigratesHistoricStorageAndSkipsUnsafeSessions() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
         let db = try GRDBMetadataStore(path: nil)
@@ -1748,8 +1748,13 @@ struct AppStoreTests {
         }
 
         let eligible = try await seedColdSession("eligible")
+        let compressed = try await seedColdSession("compressed")
         let opened = try await seedColdSession("open")
         let transferring = try await seedColdSession("transfer")
+        let compressedDir = transcriptsDir.appendingPathComponent(
+            compressed.rawValue, isDirectory: true)
+        try SessionStorageArchiver.compress(sessionDir: compressedDir)
+        #expect(SessionStorageArchiver.isArchived(sessionDir: compressedDir))
         let live = try await store.createSession(
             in: project, title: "live", model: "gpt-5.6-sol", useWorktree: false,
             startRun: false)
@@ -1773,12 +1778,21 @@ struct AppStoreTests {
                 "\(id.rawValue)/claude-home/.codex/.tmp/bundle").path)
         }
         await waitFor { !runtimeExists(eligible) }
+        await waitFor {
+            SessionStorageArchiver.isArchived(sessionDir: compressedDir)
+                && !SessionStorageArchiver.containsPrunableCodexRuntime(sessionDir: compressedDir)
+        }
         #expect(!runtimeExists(eligible))
+        #expect(SessionStorageArchiver.isArchived(sessionDir: compressedDir))
+        #expect(!SessionStorageArchiver.containsPrunableCodexRuntime(sessionDir: compressedDir))
         #expect(runtimeExists(opened))
         #expect(runtimeExists(transferring))
         #expect(runtimeExists(live))
         #expect(FileManager.default.fileExists(atPath: transcriptsDir.appendingPathComponent(
             "\(eligible.rawValue)/transcript.jsonl").path))
+        #expect(SessionStorageArchiver.ensureUnpacked(sessionDir: compressedDir))
+        #expect(FileManager.default.fileExists(
+            atPath: compressedDir.appendingPathComponent("transcript.jsonl").path))
     }
 
     @Test func deleteSessionPurgesTranscriptStorage() async throws {

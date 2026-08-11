@@ -1159,6 +1159,13 @@ public final class AppStore: ConflictArbiter {
     /// at most one maintenance task, and every reader chains an existing entry ahead of its read.
     @ObservationIgnored private var sessionStorageMaintenanceTasks:
         [SessionID: Task<Void, Never>] = [:]
+    /// Last persisted update stamp whose historic home/archive was inspected for legacy Codex
+    /// runtime payloads. This prevents expensive tar listings every minute; a resumed session's
+    /// `updatedAt` changes, making it eligible for another check after it becomes idle again.
+    @ObservationIgnored private var runtimePruneCheckedUpdates: [SessionID: Date] = [:]
+    /// Positive archive/home probes waiting for the bounded mutation queue. Keeping these results
+    /// avoids re-listing a large gzip archive every minute while earlier migrations drain.
+    @ObservationIgnored private var runtimePrunePendingUpdates: [SessionID: Date] = [:]
     /// Sessions whose storage is being read *outside* the controller/hydration funnels right now
     /// (mesh transcript serving, the dashboard's stale-cache repair). Storage-maintenance sweeps
     /// skip them, closing the one gap where pruning/tar could otherwise mutate files under an
@@ -11467,6 +11474,8 @@ public final class AppStore: ConflictArbiter {
         }
         persistedSessionRecords[id] = nil
         persistedPendingApprovals[id] = nil
+        runtimePruneCheckedUpdates[id] = nil
+        runtimePrunePendingUpdates[id] = nil
         sessionActivities[id] = nil  // nothing left to be doing anything
         workerTokenTallies[id] = nil  // …and nothing left to have cost anything
         controllerHydrationTasks.removeValue(forKey: id)?.cancel()
@@ -11878,43 +11887,65 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
-    /// The most Codex runtime-prune operations one sweep pass may start. The cap keeps a first
-    /// launch over a large existing session library from issuing hundreds of filesystem removals
-    /// at once; already-pruned sessions do not consume a slot.
-    private static let maxRuntimePrunesPerSweep = 8
+    /// Archive listing itself decompresses the gzip stream, so bound both discovery and mutation.
+    /// Rewriting two legacy archives at a time avoids multiplying their temporary expanded size;
+    /// positive probes beyond that cap stay cached for the next minute's pass.
+    private static let maxRuntimeChecksPerSweep = 8
+    private static let maxRuntimePrunesPerSweep = 2
 
-    /// Remove only known-regenerable Codex runtime caches from inactive sandbox homes after the
-    /// configured idle window. This deliberately runs on Optimized-storage Macs as well as
-    /// All-Copies Macs: it reclaims the duplicated plugin/runtime payloads without archiving or
-    /// deleting the home that owns native resume state.
+    /// Migrate historic inactive sandbox storage after the configured idle window. Uncompressed
+    /// homes are pruned in place; legacy whole-session archives are unpacked, pruned, and re-packed
+    /// so existing installations benefit without wiping sessions or permanently expanding packed
+    /// ones. This deliberately runs on Optimized-storage Macs as well as All-Copies Macs.
     func sweepPrunableSessionRuntime() async {
         guard let interval = sessionRuntimePruneInterval else { return }
         let cutoff = now().addingTimeInterval(-interval)
         let transferring = Set((try? await database.allActiveTransfers())?.map(\.sessionID) ?? [])
         let allSessions = (try? await database.loadAllSessions()) ?? []
-        // Hundreds of cold homes can mean thousands of stats. Probe the fixed allowlist off the
-        // main actor, then repeat the actor-owned safety gate immediately before launching work.
-        let prunable = await Task.detached(priority: .background) {
-            Set(allSessions.compactMap { session -> SessionID? in
-                guard session.updatedAt <= cutoff else { return nil }
+        let unchecked = allSessions.filter {
+            $0.updatedAt <= cutoff && runtimePruneCheckedUpdates[$0.id] != $0.updatedAt
+                && runtimePrunePendingUpdates[$0.id] != $0.updatedAt
+        }.prefix(Self.maxRuntimeChecksPerSweep)
+        // Hundreds of cold homes can mean thousands of stats, and archived homes require a gzip
+        // listing. Probe off-main once per persisted update stamp; the actor-owned safety gate is
+        // repeated immediately before any mutation starts.
+        let checks = await Task.detached(priority: .background) {
+            unchecked.map { session -> (SessionID, Bool) in
                 let dir = URL(fileURLWithPath: session.transcriptPath).deletingLastPathComponent()
-                return SessionStorageArchiver.containsPrunableCodexRuntime(sessionDir: dir)
-                    ? session.id : nil
-            })
+                return (session.id,
+                    SessionStorageArchiver.containsPrunableCodexRuntime(sessionDir: dir))
+            }
         }.value
+        let prunable = Set(checks.compactMap { $0.1 ? $0.0 : nil })
+        for session in unchecked {
+            if prunable.contains(session.id) {
+                runtimePrunePendingUpdates[session.id] = session.updatedAt
+            } else {
+                runtimePruneCheckedUpdates[session.id] = session.updatedAt
+            }
+        }
         var started = 0
-        for session in allSessions where prunable.contains(session.id) {
+        for session in allSessions
+        where runtimePrunePendingUpdates[session.id] == session.updatedAt
+        {
             guard started < Self.maxRuntimePrunesPerSweep else { break }
             guard let dir = eligibleSessionStorageDirectory(
-                    for: session, transferring: transferring),
-                  SessionStorageArchiver.containsPrunableCodexRuntime(sessionDir: dir)
+                    for: session, transferring: transferring, allowingArchive: true)
             else { continue }
 
             let id = session.id
             sessionStorageMaintenanceTasks[id] = Task { [weak self] in
-                await Task.detached(priority: .background) {
-                    SessionStorageArchiver.pruneCodexRuntime(sessionDir: dir)
+                let succeeded = await Task.detached(priority: .background) {
+                    do {
+                        return try SessionStorageArchiver.pruneHistoricCodexRuntime(sessionDir: dir)
+                    } catch {
+                        return false
+                    }
                 }.value
+                if succeeded {
+                    self?.runtimePruneCheckedUpdates[id] = session.updatedAt
+                    self?.runtimePrunePendingUpdates[id] = nil
+                }
                 self?.sessionStorageMaintenanceTasks[id] = nil
             }
             started += 1
@@ -11997,7 +12028,9 @@ public final class AppStore: ConflictArbiter {
     /// on the main actor, where readers register their hydration/pin/open interest; the caller
     /// installs `sessionStorageMaintenanceTasks[id]` in the same actor slice before yielding.
     private func eligibleSessionStorageDirectory(
-        for session: Session, transferring: Set<SessionID>
+        for session: Session,
+        transferring: Set<SessionID>,
+        allowingArchive: Bool = false
     ) -> URL? {
         let id = session.id
         guard id != openSessionID,
@@ -12012,6 +12045,7 @@ public final class AppStore: ConflictArbiter {
         let dir = URL(fileURLWithPath: session.transcriptPath).deletingLastPathComponent()
         guard dir.lastPathComponent == id.rawValue,
               FileManager.default.fileExists(atPath: dir.path)
+                || (allowingArchive && SessionStorageArchiver.isArchived(sessionDir: dir))
         else { return nil }
         return dir
     }
