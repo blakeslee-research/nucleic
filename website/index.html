@@ -143,6 +143,8 @@
   .dl{display:inline-flex;position:relative;vertical-align:top}
   /* No hover lift on the split control — the two halves would rise separately. */
   .dl .btn{border-radius:10px 0 0 10px}
+  /* The coming-soon state has no adjacent channel picker, so it is a full button. */
+  .dl .btn:only-child{border-radius:10px}
   .dl .btn:hover{transform:none}
   .dl-toggle{
     font-family:var(--sans);display:flex;align-items:center;justify-content:center;
