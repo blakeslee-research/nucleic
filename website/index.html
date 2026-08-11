@@ -492,20 +492,7 @@
         <a class="lk" href="/support.html">Support</a>
       </div>
       <div id="nav-dl" class="dl">
-        <a class="btn" href="https://updates.nucleic.blakeslee.xyz/beta/latest" target="_blank" rel="noopener noreferrer">Download for Apple&nbsp;Silicon</a>
-        <button class="dl-toggle" type="button" aria-label="Choose a version" aria-haspopup="true" aria-expanded="false">
-          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>
-        </button>
-        <div class="dl-menu right" role="menu">
-          <a class="dl-opt" role="menuitem" href="https://updates.nucleic.blakeslee.xyz/beta/latest" target="_blank" rel="noopener noreferrer">
-            <span class="t">Beta <span class="dl-lbl beta">Recommended</span></span>
-            <span class="d">The public beta — best for everyday use.</span>
-          </a>
-          <a class="dl-opt" role="menuitem" href="https://updates.nucleic.blakeslee.xyz/canary/latest" target="_blank" rel="noopener noreferrer">
-            <span class="t">Canary <span class="dl-lbl canary">Bleeding edge</span></span>
-            <span class="d">The newest builds, shipped continuously. Expect rough edges.</span>
-          </a>
-        </div>
+        <span class="btn" aria-disabled="true" title="Coming soon" style="cursor:not-allowed;opacity:.55;transform:none">Coming soon</span>
       </div>
     </nav>
   </div>
@@ -520,20 +507,7 @@
       <p class="sub">One place for your coding agents, fused from your Macs, iPhone, and cloud runners — where their work is backed up as it happens, their sessions outlive any one machine, and nothing they do goes unseen. Always answering to you.</p>
       <div class="cta-row">
         <div class="dl">
-          <a id="hero-dl" class="btn" href="https://updates.nucleic.blakeslee.xyz/beta/latest" target="_blank" rel="noopener noreferrer">Download for Apple&nbsp;Silicon</a>
-          <button class="dl-toggle" type="button" aria-label="Choose a version" aria-haspopup="true" aria-expanded="false">
-            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>
-          </button>
-          <div class="dl-menu" role="menu">
-            <a class="dl-opt" role="menuitem" href="https://updates.nucleic.blakeslee.xyz/beta/latest" target="_blank" rel="noopener noreferrer">
-              <span class="t">Beta <span class="dl-lbl beta">Recommended</span></span>
-              <span class="d">The public beta — best for everyday use.</span>
-            </a>
-            <a class="dl-opt" role="menuitem" href="https://updates.nucleic.blakeslee.xyz/canary/latest" target="_blank" rel="noopener noreferrer">
-              <span class="t">Canary <span class="dl-lbl canary">Bleeding edge</span></span>
-              <span class="d">The newest builds, shipped continuously. Expect rough edges.</span>
-            </a>
-          </div>
+          <span id="hero-dl" class="btn" aria-disabled="true" title="Coming soon" style="cursor:not-allowed;opacity:.55;transform:none">Coming soon</span>
         </div>
       </div>
       <div class="cta-row" style="margin-top:16px"><span class="cta-note">No account required · private by design · runs offline</span></div>
@@ -1097,20 +1071,7 @@
       <p>Nucleic is in open beta. All it asks is macOS&nbsp;27 on Apple&nbsp;Silicon.</p>
       <div class="cta-row">
         <div class="dl">
-          <a class="btn" href="https://updates.nucleic.blakeslee.xyz/beta/latest" target="_blank" rel="noopener noreferrer">Download for Apple&nbsp;Silicon</a>
-          <button class="dl-toggle" type="button" aria-label="Choose a version" aria-haspopup="true" aria-expanded="false">
-            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>
-          </button>
-          <div class="dl-menu center" role="menu">
-            <a class="dl-opt" role="menuitem" href="https://updates.nucleic.blakeslee.xyz/beta/latest" target="_blank" rel="noopener noreferrer">
-              <span class="t">Beta <span class="dl-lbl beta">Recommended</span></span>
-              <span class="d">The public beta — best for everyday use.</span>
-            </a>
-            <a class="dl-opt" role="menuitem" href="https://updates.nucleic.blakeslee.xyz/canary/latest" target="_blank" rel="noopener noreferrer">
-              <span class="t">Canary <span class="dl-lbl canary">Bleeding edge</span></span>
-              <span class="d">The newest builds, shipped continuously. Expect rough edges.</span>
-            </a>
-          </div>
+          <span class="btn" aria-disabled="true" title="Coming soon" style="cursor:not-allowed;opacity:.55;transform:none">Coming soon</span>
         </div>
       </div>
       <div class="panel-trust mono"><strong style="color:var(--ink);font-weight:600">No account required</strong></div>
@@ -1139,61 +1100,9 @@
   </div>
 </footer>
 
-<!-- Hidden frame: starts the download in the background — no new tab, no navigation.
-     Falls back to target="_blank" on the links if JavaScript is unavailable. -->
-<iframe id="dl-frame" title="Download" aria-hidden="true" tabindex="-1" style="position:absolute;width:0;height:0;border:0;left:-9999px"></iframe>
 <script>
-  (function () {
-    // Start any channel download (beta or canary) in the hidden frame — no new tab.
-    var frame = document.getElementById("dl-frame");
-    Array.prototype.forEach.call(
-      document.querySelectorAll('a[href^="https://updates.nucleic.blakeslee.xyz/"]'),
-      function (a) {
-        a.addEventListener("click", function (e) {
-          e.preventDefault();
-          frame.src = a.getAttribute("href");
-          // Collapse the version menu once a choice is made.
-          var dl = a.closest(".dl");
-          if (dl) closeMenu(dl);
-        });
-      }
-    );
-
-    // ---- version split-button menus (chevron) ----
-    function closeMenu(dl) {
-      dl.classList.remove("open");
-      var t = dl.querySelector(".dl-toggle");
-      if (t) t.setAttribute("aria-expanded", "false");
-    }
-    function closeAll(except) {
-      document.querySelectorAll(".dl.open").forEach(function (dl) {
-        if (dl !== except) closeMenu(dl);
-      });
-    }
-    document.querySelectorAll(".dl-toggle").forEach(function (toggle) {
-      toggle.addEventListener("click", function (e) {
-        e.preventDefault();
-        e.stopPropagation();
-        var dl = toggle.closest(".dl");
-        var willOpen = !dl.classList.contains("open");
-        closeAll(dl);
-        dl.classList.toggle("open", willOpen);
-        toggle.setAttribute("aria-expanded", willOpen ? "true" : "false");
-      });
-    });
-    // Click outside or Escape closes any open menu.
-    document.addEventListener("click", function (e) {
-      if (!e.target.closest(".dl")) closeAll(null);
-    });
-    document.addEventListener("keydown", function (e) {
-      if (e.key === "Escape") closeAll(null);
-    });
-  })();
-</script>
-
-<script>
-  // Reveal the top-bar "Download for Apple Silicon" button only once the hero's own
-  // download button has scrolled out of view above the viewport — until then the hero
+  // Reveal the top-bar coming-soon state only once the hero's own CTA scrolls out of
+  // view — until then the hero carries it.
   // carries it. While it's hidden, Technologies and Support slide right to occupy the space
   // it reserves, so they sit flush with the bar's right edge; when it appears, they
   // slide back left and the download takes that edge.

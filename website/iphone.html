@@ -440,10 +440,7 @@
     </a>
     <nav class="nav">
       <a class="lk" id="nav-mac" href="/">Mac app</a>
-      <a class="btn appstore" id="nav-dl" href="https://updates.nucleic.blakeslee.xyz/testflight/beta" target="_blank" rel="noopener noreferrer" title="Join the Nucleic beta on TestFlight">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#tf-icon"/></svg>
-        Available on TestFlight
-      </a>
+      <span class="btn appstore" id="nav-dl" aria-disabled="true" title="Coming soon" style="cursor:not-allowed;opacity:.55;transform:none">Coming soon</span>
     </nav>
   </div>
 </header>
@@ -456,10 +453,7 @@
       <h1>The cockpit,<br/><span class="em">in your pocket.</span></h1>
       <p class="sub">Your Mac's fleet, projected to your phone. Watch sessions stream, answer approvals, and send the next prompt from wherever you are — end-to-end encrypted.</p>
       <div class="cta-row">
-        <a class="btn appstore" id="hero-dl" href="https://updates.nucleic.blakeslee.xyz/testflight/beta" target="_blank" rel="noopener noreferrer" title="Join the Nucleic beta on TestFlight">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#tf-icon"/></svg>
-          Available on TestFlight
-        </a>
+        <span class="btn appstore" id="hero-dl" aria-disabled="true" title="Coming soon" style="cursor:not-allowed;opacity:.55;transform:none">Coming soon</span>
       </div>
       <div class="cta-row" style="margin-top:16px"><a class="hero-ip" href="/">It starts on your Mac. Meet the desktop cockpit →</a></div>
       <div class="cta-row"><span class="cta-note">Pairs with the Mac app by QR · private by design · end-to-end encrypted</span></div>
@@ -736,7 +730,7 @@
       <h2>Take the cockpit with you.</h2>
       <p>The iPhone remote ships alongside the Nucleic beta. Download the Mac app, then pair your phone from Nucleic&nbsp;▸ Settings&nbsp;▸ Add&nbsp;iPhone.</p>
       <div class="cta-row">
-        <a class="btn" href="https://updates.nucleic.blakeslee.xyz/beta/latest" target="_blank" rel="noopener noreferrer">Download Nucleic for Mac</a>
+        <span class="btn" aria-disabled="true" title="Coming soon" style="cursor:not-allowed;opacity:.55;transform:none">Coming soon</span>
         <a class="btn ghost" href="/">Learn about Nucleic</a>
       </div>
       <div class="panel-trust mono"><strong style="color:var(--ink);font-weight:600">No account required</strong> <span class="dotsep">·</span> private by design <span class="dotsep">·</span> end-to-end encrypted</div>
@@ -762,26 +756,6 @@
     </div>
   </div>
 </footer>
-
-<!-- Hidden frame: starts the Mac download in the background — no new tab, no
-     navigation. Falls back to target="_blank" if JavaScript is unavailable. -->
-<iframe id="dl-frame" title="Download" aria-hidden="true" tabindex="-1" style="position:absolute;width:0;height:0;border:0;left:-9999px"></iframe>
-<script>
-  (function () {
-    var frame = document.getElementById("dl-frame");
-    Array.prototype.forEach.call(
-      // Mac download links load into the hidden frame; the TestFlight link is
-      // a redirect meant to open in a new tab, so leave it to navigate normally.
-      document.querySelectorAll('a[href^="https://updates.nucleic.blakeslee.xyz/"]:not([href*="/testflight/"])'),
-      function (a) {
-        a.addEventListener("click", function (e) {
-          e.preventDefault();
-          frame.src = a.getAttribute("href");
-        });
-      }
-    );
-  })();
-</script>
 
 <!-- ===== iPhone app surface: paint its activity grid (data-nuc-ios) ===== -->
 <script data-nuc-ios>
