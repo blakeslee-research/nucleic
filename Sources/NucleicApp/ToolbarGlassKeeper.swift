@@ -44,6 +44,10 @@ struct ToolbarGlassKeeper: NSViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        MainActor.assumeIsolated { coordinator.detach() }
+    }
+
     @MainActor
     final class Coordinator {
         private weak var window: NSWindow?
@@ -150,8 +154,25 @@ struct ToolbarGlassKeeper: NSViewRepresentable {
             window.setFrame(nudged, display: false)
             window.setFrame(frame, display: true)
         }
-        // No deinit-time observer removal: this coordinator lives for the window's
-        // session (same as `SidebarColumnController`'s resize observer), and the blocks
-        // capture `self` weakly, so a stale registration is harmless.
+        /// Drop the registrations and any scheduled nudge. Called from `dismantleNSView`, so the
+        /// coordinator's observers live exactly as long as the view that installed them.
+        ///
+        /// This used to be left to the coordinator simply outliving nothing, on the reasoning that
+        /// the blocks hold `self` weakly so a stale registration is harmless. That assumed the
+        /// representable was only ever torn down with its window, and it isn't: the window root is
+        /// `.id`-keyed on the High Contrast setting, so every toggle re-makes this view and used to
+        /// strand another three registrations. The weak `self` keeps those from *doing* anything
+        /// once the coordinator is gone, but they stay in the notification table and get delivered
+        /// to for the rest of the process — `didBecomeActiveNotification` is registered against
+        /// `nil`, so every app activation walks all of them. Unbounded growth for no benefit.
+        func detach() {
+            let center = NotificationCenter.default
+            for observer in observers { center.removeObserver(observer) }
+            observers = []
+            settleWorkItem?.cancel()
+            settleWorkItem = nil
+            repairPending = false
+            window = nil
+        }
     }
 }

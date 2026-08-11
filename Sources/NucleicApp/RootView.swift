@@ -71,12 +71,12 @@ struct RootView: View {
     @State private var promotingProjects: Set<Project.ID> = []
     @AppStorage(AppTextSize.storageKey) private var textSizeRaw = AppTextSize.medium.rawValue
     @AppStorage(ColorVisionMode.storageKey) private var colorVisionRaw = ColorVisionMode.standard.rawValue
-    @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.dark.rawValue
     @AppStorage(UltraGlass.enabledKey) private var ultraGlass = false
+    @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.dark.rawValue
     @AppStorage(HighContrast.enabledKey) private var highContrast = false
 
-    private var textSize: AppTextSize { AppTextSize(rawValue: textSizeRaw) ?? .medium }
     private var appearance: AppAppearance { AppAppearance(rawValue: appearanceRaw) ?? .dark }
+    private var textSize: AppTextSize { AppTextSize(rawValue: textSizeRaw) ?? .medium }
     private var palette: AppPalette {
         // Lavender accent only while operating inside a Nucleic Control project; teal otherwise.
         // Resolved through `projectSummary` so a Control project on a peer Mac paints the same
@@ -307,14 +307,6 @@ struct RootView: View {
         // Pin the unified toolbar's background so it never falls through to the clear
         // host window. Full Glass keeps the system toolbar material; with Full Glass off,
         // explicitly paint the opaque app surface to match the detail pane below it.
-        // Keep the "Automatically open VM monitors" watcher live for the whole window: it docks the
-        // VM Monitor in the right column while the open chat has a VM up and retracts it when the open
-        // chat has none. Event-driven (plan item 7, docs/MAIN_THREAD_PERFORMANCE_PLAN.md): VM
-        // boots/shutdowns arrive on the engine's registry change stream; chat switches, settings
-        // flips, and PiP fan picks re-derive via the triggers below; and a slow reconciliation task
-        // remains as a defensive backstop.
-        .task { await watchAutoVMMonitor() }
-        .task { await reconcileAutoVMMonitor() }
         // Settings toggles ("Automatically open VM monitors" / "Float VM monitors in Picture in
         // Picture") are plain UserDefaults, so re-derive from the cached registry when defaults
         // change. Noisy but cheap: the derivation is pure and assigns nothing when unchanged.
@@ -370,10 +362,24 @@ struct RootView: View {
         // title that sits in it — the toolbar buttons handle themselves via `.channelBannerHeader()`.
         .background { WindowTitleTint(title: windowTitle) }
         .preferredColorScheme(appearance.colorScheme)
-        // High Contrast swaps values *inside* the theme's `NSColor` providers, which AppKit only
-        // re-resolves on an appearance change — so re-key the tree on the setting to force every
-        // one of them to run again. Only ever costs a rebuild when the user flips the toggle.
-        .id(highContrast)
+        // High Contrast can't ride the appearance the way the theme does (see ``HighContrast``), so
+        // re-key the tree to make every dynamic-color provider resolve again. Routing the flag
+        // through `HighContrast.sync` rather than reading it separately is what keeps the switch
+        // and the screen in agreement: the value that rebuilds the tree *is* the value the
+        // providers read while it resolves, so there is no ordering left to lose.
+        .id(HighContrast.sync(highContrast))
+        // Keep the "Automatically open VM monitors" watcher live for the whole window: it docks the
+        // VM Monitor in the right column while the open chat has a VM up and retracts it when the open
+        // chat has none. Event-driven (plan item 7, docs/MAIN_THREAD_PERFORMANCE_PLAN.md): VM
+        // boots/shutdowns arrive on the engine's registry change stream; chat switches, settings
+        // flips, and PiP fan picks re-derive via the triggers below; and a slow reconciliation task
+        // remains as a defensive backstop.
+        //
+        // Attached *outside* the `.id` above deliberately: inside it, flipping High Contrast changed
+        // the subtree's identity and so cancelled and restarted both of these, which is neither
+        // free nor wanted — the watcher's lifetime is the window's, not the color scheme's.
+        .task { await watchAutoVMMonitor() }
+        .task { await reconcileAutoVMMonitor() }
         // Soften the default near-black used by unstyled labels and sidebar titles in light mode.
         // Explicit semantic/categorical foreground styles below still take precedence.
         .foregroundStyle(AppTheme.defaultText)

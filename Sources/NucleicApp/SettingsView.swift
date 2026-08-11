@@ -11,6 +11,7 @@ import NucleicProtocol
 /// one the detail column shows, and the choice is remembered across launches.
 struct SettingsView: View {
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.dark.rawValue
+    @AppStorage(HighContrast.enabledKey) private var highContrast = false
     @AppStorage(AppTextSize.storageKey) private var textSizeRaw = AppTextSize.medium.rawValue
     /// Persists the last-open pane so reopening Settings returns you where you left off.
     @AppStorage("nucleic.settings.selectedPane") private var storedPane = SettingsPane.general.rawValue
@@ -76,6 +77,10 @@ struct SettingsView: View {
         // flexible.
         .frame(minWidth: 840, idealWidth: 840, maxWidth: 840, minHeight: 560, maxHeight: .infinity)
         .preferredColorScheme(appearance.colorScheme)
+        // Re-key on High Contrast the same way the main window does. This window used to get only
+        // the theme, so flipping the toggle recolored the main window while the pane the toggle
+        // actually lives in kept the old contrast — the toggle appearing not to take effect.
+        .id(HighContrast.sync(highContrast))
         .foregroundStyle(AppTheme.defaultText)
         .dynamicTypeSize(textSize.dynamicTypeSize)
         .background(SettingsWindowConfigurator(reapplyToken: (selection ?? .general).rawValue))
@@ -324,8 +329,10 @@ private struct AppearanceSettingsTab: View {
             }
 
             Section("Vision") {
+                // No `.onChange` hook to keep the rendered contrast in step: both scene roots key
+                // their tree on this same stored flag through `HighContrast.sync`, so writing it
+                // here is the whole update. The switch and the colors move off one value.
                 Toggle("High Contrast", isOn: $highContrast)
-                    .onChange(of: highContrast) { _, _ in HighContrast.refresh() }
                 Text("Widens the separation between text, panels, and borders for low vision: "
                      + "pure white or black window backgrounds, near-full-strength label colors, "
                      + "a stronger sidebar highlight, and heavier dividers. Independent of Color "
