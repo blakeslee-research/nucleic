@@ -5131,7 +5131,8 @@ public final class AppStore: ConflictArbiter {
     @discardableResult
     public func startEphemeralChat(
         message: String, model: String? = nil, effort: String? = nil,
-        routing: RoutingNote? = nil, auto: Bool? = nil
+        routing: RoutingNote? = nil, auto: Bool? = nil,
+        attachments: [PendingAttachment] = []
     ) async -> SessionID? {
         let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
@@ -5139,7 +5140,7 @@ public final class AppStore: ConflictArbiter {
                 in: ephemeralProject, title: RandomName.generate(), prompt: text,
                 model: model, effort: effort, routing: routing,
                 useWorktree: false, auto: auto, autoShip: false,
-                ephemeral: true)
+                attachments: attachments, ephemeral: true)
         } catch {
             lastError = "New scratch chat failed: \(error)"
             return nil
@@ -5207,18 +5208,24 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// Send a message to a specific (not-necessarily-open) session — the popup composer's send.
-    public func sendToSession(_ id: SessionID, _ text: String) async {
+    public func sendToSession(
+        _ id: SessionID, _ text: String, attachments: [PendingAttachment] = []
+    ) async {
         guard !sessionsAwaitingModelSelection.contains(id) else { return }
         // Gate on the launch lock/nvrsion reconciliation (plan item 6): a turn must never run
         // against not-yet-rebuilt lock state. Free once the gate completes.
         await awaitStartupLockReconciliation()
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
+        guard !trimmed.isEmpty || !attachments.isEmpty,
               let controller = await ensureController(for: id, prioritizing: true) else { return }
         autoContinuedWaiting.remove(id)  // a fresh user message ends any dead-wait streak
+        let worktree = await controller.snapshot.session.worktreePath
+        let (augmented, queuedAttachments) = await augmentWithAttachments(
+            trimmed, attachments, worktree: worktree)
+        let display = QueuedMessage(text: text, attachments: queuedAttachments)
         do {
-            try await controller.sendInput(AgentInput(text: trimmed), display: QueuedMessage(text: text))
-            maybeNameSession(id, firstMessage: trimmed)
+            try await controller.sendInput(AgentInput(text: augmented), display: display)
+            maybeNameSession(id, firstMessage: augmented)
         } catch {
             lastError = "Send failed: \(error)"
         }
@@ -20045,12 +20052,13 @@ extension AppStore {
     /// empty transcript/controller exist so the caller can open the popup before routing finishes.
     @discardableResult
     public func startEphemeralChatAwaitingModelSelection(
-        message: String, auto: Bool? = nil,
+        message: String, auto: Bool? = nil, attachments: [PendingAttachment] = [],
         resolveModel: @escaping @MainActor @Sendable () async -> PendingChatModelSelection
     ) async -> SessionID? {
         await createChatAwaitingModelSelection(
             in: ephemeralProject, message: message, useWorktree: false,
-            auto: auto, autoShip: false, ephemeral: true, reveal: false,
+            auto: auto, autoShip: false, attachments: attachments,
+            ephemeral: true, reveal: false,
             resolveModel: resolveModel)
     }
 

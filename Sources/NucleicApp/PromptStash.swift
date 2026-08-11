@@ -225,7 +225,7 @@ final class PromptStash {
     }
 
     /// Take a prompt back out. It leaves the stash — except when it carries attachments the
-    /// destination composer can't accept (`takingAttachments: false`, the scratch-chat window),
+    /// destination composer can't accept (`takingAttachments: false`, such as a remote chat),
     /// where only the text is copied out and the entry stays put rather than silently losing
     /// its media.
     @discardableResult
@@ -352,8 +352,8 @@ struct PromptStashDropButton: View {
 /// prompt reads as falling into it. Clicking it opens the stash viewer.
 struct PromptStashBox: View {
     var accent: Color
-    /// Whether the host composer can take attachments back. False for the scratch-chat window,
-    /// which has no attachment support — prompts with media stay in the stash there.
+    /// Whether the host composer can take attachments back. A host without attachment support
+    /// leaves prompts carrying media in the stash rather than silently dropping their files.
     var acceptsAttachments = true
     /// Whether pulling here also restores the composer settings the prompt was written under.
     /// False for an existing chat's composer, where the project, branch and intelligence are the
@@ -617,8 +617,8 @@ private struct PromptStashRow: View {
 
     @State private var hovering = false
 
-    /// Whether pulling this prompt would have to leave its media behind (the scratch-chat
-    /// window can't take attachments) — surfaced in the row rather than silently dropped.
+    /// Whether pulling this prompt would have to leave its media behind — surfaced in the row
+    /// rather than silently dropped.
     private var mediaStaysBehind: Bool { !acceptsAttachments && !prompt.attachments.isEmpty }
 
     var body: some View {

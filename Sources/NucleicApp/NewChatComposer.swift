@@ -382,9 +382,11 @@ struct NewChatComposer: View {
                     placeholder: ephemeralMode ? "Start a scratch chat…" : "Start a new chat…",
                     submitMode: submitMode, isEnabled: ephemeralMode || selectedSummary != nil,
                     height: $composerHeight, onSend: { start(background: $0) },
-                    // Paste/drag can't stage files for a remote or ephemeral chat — they don't ride
-                    // the mesh start verb / have no worktree (the attach button is already disabled).
-                    onAttach: { if !isRemoteProject && !ephemeralMode { attachments.append(contentsOf: $0) } },
+                    // A remote project's files would need to ride the mesh start verb, which does
+                    // not carry them yet. Scratch chats are local and stage into their scratch dir.
+                    onAttach: {
+                        if ephemeralMode || !isRemoteProject { attachments.append(contentsOf: $0) }
+                    },
                     onDropTargetedChanged: { composerDropTargeted = $0 },
                     // Overlay affordances for the floating panel: Escape closes it even while the
                     // text view is first responder (an in-window overlay has no sheet cancel
@@ -456,9 +458,11 @@ struct NewChatComposer: View {
                 }
                 // Attach files/images. Sits with the left-hand controls (not beside the field) so
                 // it never indents the composer. Disabled for a remote project — attachments
-                // materialize into a local worktree, and they don't ride the mesh start verb — and
-                // for an ephemeral chat, which has no project worktree to stage them into.
-                ComposerAttachButton(isEnabled: selectedProject != nil && !ephemeralMode) { picked in
+                // materialize into a local working directory and don't ride the mesh start verb.
+                // Scratch chats have their own local working directory, so they support attachments.
+                ComposerAttachButton(
+                    isEnabled: ephemeralMode || (!isRemoteProject && selectedProject != nil)
+                ) { picked in
                     attachments.append(contentsOf: picked)
                 }
                 Spacer()
@@ -1332,8 +1336,7 @@ struct NewChatComposer: View {
                 || pendingAutomaticSelectionRequest != nil else { return false }
         let prompt = composerModelOverride?.promptText(in: draft) ?? draft
         let hasText = !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        // An ephemeral chat has no project and no attachments — text is the only requirement.
-        if ephemeralMode { return hasText }
+        if ephemeralMode { return hasText || !attachments.isEmpty }
         // A project chat needs a resolved project selection (the send button would otherwise start
         // nothing); a local one may also start attachment-only, a remote one needs text.
         guard selectedSummary != nil else { return false }
@@ -1394,15 +1397,14 @@ struct NewChatComposer: View {
     }
 
     /// Load a prompt pulled out of the stash back into this composer, with the settings it was
-    /// written under. Its media comes back as staged chips — except where this composer can't
-    /// stage any (a remote project has no local worktree to materialize them into, an ephemeral
-    /// chat no project at all), where the text still lands and the files are left out.
+    /// written under. Its media comes back as staged chips — except when the selected project is
+    /// remote and this isn't a Scratch chat, where the text still lands and the files are left out.
     private func pull(_ prompt: StashedPrompt) {
         // Settings first: they decide whether this is a project or scratch chat, and so
         // whether the attachments below can be staged at all.
         if let settings = prompt.settings { apply(settings) }
         appendPulledPrompt(prompt.text, to: &draft)
-        guard !isRemoteProject && !ephemeralMode else { return }
+        guard ephemeralMode || !isRemoteProject else { return }
         attachments.append(contentsOf: prompt.attachments.map(\.composerAttachment))
     }
 
@@ -1502,19 +1504,26 @@ struct NewChatComposer: View {
         // detail pane, whose sidebar has no reserved project to reveal). `background` is irrelevant
         // here; the popup window is the destination either way.
         if ephemeralMode {
-            guard !trimmed.isEmpty else { return }
+            guard !trimmed.isEmpty || !attachments.isEmpty else { return }
+            let staged = attachments
             draft = ""
+            attachments = []
             let text = SingularityPreparation.prepare(trimmed)
             let auto = effectiveAuto
             Task {
+                // Read file-backed attachments away from the main actor before materializing them
+                // into the new chat's scratch working directory.
+                let pending = await Task.detached {
+                    staged.compactMap { try? $0.pending() }
+                }.value
                 let id: SessionID?
                 if let picked {
                     id = await store.startEphemeralChat(
                         message: text, model: picked.model, effort: picked.effort,
-                        routing: picked.routing, auto: auto)
+                        routing: picked.routing, auto: auto, attachments: pending)
                 } else {
                     id = await store.startEphemeralChatAwaitingModelSelection(
-                        message: text, auto: auto,
+                        message: text, auto: auto, attachments: pending,
                         resolveModel: { PendingChatModelSelection(await pendingSelection!.value) })
                 }
                 if let id {

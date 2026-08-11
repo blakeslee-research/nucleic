@@ -768,6 +768,65 @@ struct AppStoreTests {
             atPath: (scratchDir as NSString).appendingPathComponent(".git")))
     }
 
+    @Test func ephemeralOpeningMessageMaterializesAttachmentsInScratchDir() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let bytes = Data("scratch attachment".utf8)
+
+        let id = try #require(await store.startEphemeralChat(
+            message: "inspect this",
+            attachments: [PendingAttachment(filename: "notes.txt", data: bytes)]))
+        let snapshot = try #require(await store.liveSnapshot(id))
+        let worktreePath = try #require(snapshot.session.worktreePath)
+        let attachmentDir = URL(fileURLWithPath: worktreePath)
+            .appendingPathComponent(AttachmentMaterializer.directory)
+        let files = try FileManager.default.contentsOfDirectory(
+            at: attachmentDir, includingPropertiesForKeys: nil)
+
+        #expect(files.count == 1)
+        #expect(files[0].lastPathComponent.hasSuffix("-notes.txt"))
+        #expect(try Data(contentsOf: files[0]) == bytes)
+
+        let userText = await store.liveTranscript(id).compactMap { event -> String? in
+            guard case .userText(let chunk) = event.kind else { return nil }
+            return chunk.text
+        }.first
+        let split = AttachmentMaterializer.split(augmentedMessage: try #require(userText))
+        #expect(split.text == "inspect this")
+        #expect(split.attachmentPaths.count == 1)
+        #expect(split.attachmentPaths[0].hasSuffix("-notes.txt"))
+    }
+
+    @Test func ephemeralFollowupAllowsAttachmentOnlyMessage() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let bytes = Data([0x00, 0x7f, 0xa5, 0xff])
+        let id = try #require(await store.startEphemeralChat(message: ""))
+
+        await store.sendToSession(
+            id, "", attachments: [PendingAttachment(filename: "bytes.bin", data: bytes)])
+
+        let snapshot = try #require(await store.liveSnapshot(id))
+        let worktreePath = try #require(snapshot.session.worktreePath)
+        let attachmentDir = URL(fileURLWithPath: worktreePath)
+            .appendingPathComponent(AttachmentMaterializer.directory)
+        let files = try FileManager.default.contentsOfDirectory(
+            at: attachmentDir, includingPropertiesForKeys: nil)
+        #expect(files.count == 1)
+        #expect(try Data(contentsOf: files[0]) == bytes)
+
+        let userText = await store.liveTranscript(id).compactMap { event -> String? in
+            guard case .userText(let chunk) = event.kind else { return nil }
+            return chunk.text
+        }.first
+        let split = AttachmentMaterializer.split(augmentedMessage: try #require(userText))
+        #expect(split.text.isEmpty)
+        #expect(split.attachmentPaths.count == 1)
+        #expect(split.attachmentPaths[0].hasSuffix("-bytes.bin"))
+    }
+
     @Test func concurrentEphemeralChatsGetDistinctScratchDirs() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
