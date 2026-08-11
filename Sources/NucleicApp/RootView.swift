@@ -55,14 +55,6 @@ struct RootView: View {
     /// Shared editing buffer for the Editor pane, so its header controls and body
     /// drive the same state.
     @State private var editor = EditorModel()
-    /// Whether the trailing swipe offers Delete beside Archive — dropped when the column is too
-    /// narrow to fit both buttons without clipping.
-    ///
-    /// A latched boolean rather than the raw width on purpose: on systems where sidebar swipes are
-    /// enabled, changing a row's action set while it sits open is one of the things AppKit throws
-    /// on. Gating directly on live geometry re-evaluated the set on every drag tick, so a column
-    /// parked near the threshold flipped it continuously.
-    @State private var showsDeleteSwipeAction = false
     /// Owns the AppKit sidebar item so the column opens/closes only on our toggle,
     /// never on its own when the window resizes (see `SidebarColumnController`).
     @State private var sidebarColumn = SidebarColumnController()
@@ -133,13 +125,15 @@ struct RootView: View {
     /// `-[NSTableRowData(AnimationDelegate) animationDidEnd:]` then runs against a row view that
     /// has already been removed or recycled, `_updateActionButtonPositionsForRowView:edge:` throws.
     ///
-    /// That throw is unsurvivable in a way the popover and window-ordering ones are not: it comes
-    /// out of a display-link callback with none of our frames on the stack, so there is no call
-    /// site to wrap in ``GuardedWindowOrdering``-style protection and nothing between it and
-    /// `_objc_terminate`. Canary build 975 aborted on it (`nucleic-canary-2026-08-04-223755.ips`).
+    /// That throw comes out of a display-link callback with none of our frames on the stack, so it
+    /// cannot be wrapped at a call site the way ``GuardedWindowOrdering`` wraps its own; canary
+    /// build 975 aborted on it (`nucleic-canary-2026-08-04-223755.ips`).
+    /// ``SidebarSwipeAnimationGuard`` is what makes it survivable, by putting a frame of ours
+    /// underneath it — and it has to exist regardless, because a background list update recycles
+    /// rows on its own schedule, not ours.
     ///
-    /// Waiting the animation out keeps the row alive until AppKit is done with it, and reads better
-    /// besides: the swipe closes, *then* the row leaves, rather than vanishing mid-slide.
+    /// This stays because not throwing beats catching, and because it reads better besides: the
+    /// swipe closes, *then* the row leaves, rather than the row vanishing mid-slide.
     private func afterSwipeDismissal(_ mutate: @escaping @MainActor () -> Void) {
         DispatchQueue.main.asyncAfter(deadline: .now() + swipeSettleDelay) {
             MainActor.assumeIsolated(mutate)
@@ -161,15 +155,6 @@ struct RootView: View {
                 // row, so it shares the switcher's exact layout context (the list's
                 // `safeAreaPadding` + the 8pt row inset) and lines up flush to the same width.
                 sidebarList
-            }
-            .background {
-                GeometryReader { proxy in
-                    Color.clear
-                        .onAppear { updateDeleteSwipeAction(forSidebarWidth: proxy.size.width) }
-                        .onChange(of: proxy.size.width) { _, new in
-                            updateDeleteSwipeAction(forSidebarWidth: new)
-                        }
-                }
             }
             // Back the column with Safari's sidebar material (see `WindowGlassBackground`).
             // Extends through the safe area so the title-bar region above the list is
@@ -868,14 +853,6 @@ struct RootView: View {
         return runningNames.contains { names.contains($0) }
     }
 
-    /// Latches ``showsDeleteSwipeAction`` from the live column width, through
-    /// ``SidebarSwipeActionPolicy`` — which holds the hysteresis band keeping a drag at the
-    /// boundary from flipping the swipe action set on every tick.
-    private func updateDeleteSwipeAction(forSidebarWidth width: CGFloat) {
-        showsDeleteSwipeAction = SidebarSwipeActionPolicy.showsDelete(
-            atSidebarWidth: width, current: showsDeleteSwipeAction)
-    }
-
     /// A move with no real progress (no phase change / download-shrink / copy-growth) for this
     /// long is shown as stalled. Deliberately generous: the pipeline now emits a liveness
     /// heartbeat throughout its opaque phases (iCloud download/conflict scan, bulk copy), so only a
@@ -1403,9 +1380,7 @@ struct RootView: View {
                 }
             }
             .modifier(SidebarSessionSwipeActions(
-                enabled: SidebarSwipeActionPolicy.actionsEnabled,
                 summary: summary,
-                showsDelete: showsDeleteSwipeAction,
                 favoriteAction: {
                     afterSwipeDismissal {
                         Task { await store.setSessionFavorite(summary, !summary.favorite) }
@@ -1467,52 +1442,57 @@ struct RootView: View {
     }
 }
 
-/// Installs the sidebar's convenience swipe surface only on AppKit versions where its row-action
-/// animation is safe. All three commands remain available from `sessionRow`'s context menu when
-/// this modifier returns `content` unchanged.
+/// The sidebar's swipe surface: Favorite leading, Archive and Delete trailing.
+///
+/// Both edges allow a full swipe, which commits the *first* button of that edge's set — so the
+/// declaration order below is the interaction, not just the layout. SwiftUI lays each set out from
+/// its own edge inward, so the first button is the one nearest that edge: Archive leads the
+/// trailing set to sit right-most and be what a full right-to-left swipe commits, which is what
+/// makes archiving a run of chats a repeated flick rather than a swipe-then-click each time.
+/// Delete sits inboard of it, reachable only as a deliberate short swipe and a press.
+///
+/// Every one of these actions removes or moves the very row it was invoked on, and that is what
+/// AppKit throws on mid-animation — see ``RootView/afterSwipeDismissal`` for the delay that keeps
+/// our own mutations clear of the closing swipe, and ``SidebarSwipeAnimationGuard`` for the
+/// unrelated background updates that no delay of ours can order around.
 private struct SidebarSessionSwipeActions: ViewModifier {
-    let enabled: Bool
     let summary: SessionSummary
-    let showsDelete: Bool
     let favoriteAction: () -> Void
     let archiveAction: () -> Void
     let deleteAction: () -> Void
 
-    @ViewBuilder
+    /// A moved-away tombstone (mesh P5) lives on another Mac now: Favorite and Archive would no-op
+    /// without a controller, so its trailing set is Delete alone and its leading set is empty.
+    /// Both edges therefore drop `allowsFullSwipe` — a full swipe commits the first button, which
+    /// on the empty leading set does not exist and on the trailing set would be a full-swipe
+    /// delete.
+    private var isTombstone: Bool { summary.movedTo != nil }
+
     func body(content: Content) -> some View {
-        if enabled {
-            content
-                // A tombstone has no leading action at all, so it also drops `allowsFullSwipe`: a
-                // full swipe commits the first button in the set, and an empty set has no button.
-                .swipeActions(edge: .leading, allowsFullSwipe: summary.movedTo == nil) {
-                    if summary.movedTo == nil {
-                        Button(action: favoriteAction) {
-                            Label(summary.favorite ? "Unfavorite" : "Favorite",
-                                  systemImage: summary.favorite ? "star.slash" : "star")
-                        }
-                        .tint(.yellow)
+        content
+            .onAppear { SidebarSwipeAnimationGuard.install() }
+            .swipeActions(edge: .leading, allowsFullSwipe: !isTombstone) {
+                if !isTombstone {
+                    Button(action: favoriteAction) {
+                        Label(summary.favorite ? "Unfavorite" : "Favorite",
+                              systemImage: summary.favorite ? "star.slash" : "star")
                     }
+                    .tint(.yellow)
                 }
-                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                    // In a narrow sidebar both buttons cannot fit. Delete stays in the context
-                    // menu, and this value is latched with hysteresis while swipes are supported.
-                    if showsDelete {
-                        Button(role: .destructive, action: deleteAction) {
-                            Label("Delete", systemImage: "trash")
-                        }
+            }
+            .swipeActions(edge: .trailing, allowsFullSwipe: !isTombstone) {
+                if !isTombstone {
+                    Button(action: archiveAction) {
+                        Label(summary.archived ? "Unarchive" : "Archive",
+                              systemImage: summary.archived
+                                ? "tray.and.arrow.up" : "archivebox")
                     }
-                    if summary.movedTo == nil {
-                        Button(action: archiveAction) {
-                            Label(summary.archived ? "Unarchive" : "Archive",
-                                  systemImage: summary.archived
-                                    ? "tray.and.arrow.up" : "archivebox")
-                        }
-                        .tint(.gray)
-                    }
+                    .tint(.gray)
                 }
-        } else {
-            content
-        }
+                Button(role: .destructive, action: deleteAction) {
+                    Label("Delete", systemImage: "trash")
+                }
+            }
     }
 }
 
