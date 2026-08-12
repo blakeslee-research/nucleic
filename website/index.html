@@ -305,20 +305,6 @@
   .layer-dark .lcard{background:rgba(255,255,255,.035);border-color:#2c2738}
   .layer-dark .lcard p{color:#b6b0c4}
 
-  /* ---------- "one stack" band (the investor beat) ---------- */
-  .stack{padding:92px 0 12px;text-align:center}
-  .stack h2{font-size:clamp(26px,4vw,42px);font-weight:600;letter-spacing:-.03em;margin:12px 0 0}
-  .stack h2 .em{
-    background:linear-gradient(100deg,var(--rust),var(--pink) 45%,var(--magenta) 70%,var(--blue));
-    -webkit-background-clip:text;background-clip:text;color:transparent;
-  }
-  .stack p{color:var(--ink-soft);max-width:62ch;margin:16px auto 0;font-size:15.5px}
-  .proof{display:flex;justify-content:center;gap:9px;flex-wrap:wrap;margin-top:26px;-webkit-user-select:none;user-select:none}
-  .pchip{
-    font-family:var(--mono);font-size:11.5px;letter-spacing:.04em;color:var(--ink-soft);
-    border:1px solid var(--line);background:var(--panel);border-radius:999px;padding:6px 13px;white-space:nowrap;
-  }
-
   /* ---------- trust line (inside the access card) ---------- */
   .panel-trust{max-width:80ch;margin:22px auto 0;font-size:12.5px;color:var(--ink-soft);letter-spacing:.01em;line-height:1.6}
 
@@ -521,9 +507,9 @@
       </div>
     </div>
     <div class="llinks" style="grid-template-columns:1fr">
-      <a class="llink" href="/technologies/hydrangea.html">
+      <a class="llink" href="https://hydrangea.blakeslee.xyz">
         <span>
-          <span class="lt">Hydrangea in depth</span>
+          <span class="lt">More on Hydrangea</span>
           <span class="ld">How it keeps your work, heals around a lost machine, and adds cloud runners to your fleet.</span>
         </span>
         <span class="arw" aria-hidden="true">&rarr;</span>
@@ -567,20 +553,6 @@
         </span>
         <span class="arw" aria-hidden="true">&rarr;</span>
       </a>
-    </div>
-  </div>
-</section>
-
-<!-- ===== one stack (the investor beat) ===== -->
-<section class="stack" id="stack">
-  <div class="wrap">
-    <div class="kicker">Why it matters</div>
-    <h2>One stack, owned <span class="em">end to end</span>.</h2>
-    <p>Most tools rent their foundations. Nucleic wrote its own — Hydrangea underneath everything, and the version control its agents work in — in a single native codebase. No Electron, no web wrapper: 100% Swift and SwiftUI, real Apple virtualization, born on your Mac.</p>
-    <div class="proof">
-      <span class="pchip">one codebase</span>
-      <span class="pchip">own VCS</span>
-      <span class="pchip">100% Swift &amp; SwiftUI</span>
     </div>
   </div>
 </section>
