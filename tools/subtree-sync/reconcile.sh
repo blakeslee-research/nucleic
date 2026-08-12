@@ -50,6 +50,8 @@ Usage: reconcile.sh [--child NAME] [--source-ref REF] [--dry-run]
 
   --child NAME          Reconcile only NAME (disabled projections still skip).
   --source-ref REF      Limit work to dev or main (refs/heads/* is accepted).
+                        Without it, a branch the monorepo lacks is skipped; with
+                        it, that branch is a fail-stop.
   --dry-run             Fetch and decide, but do not mutate remote refs or PRs.
   --pre-publish NAME    Reconcile NAME and force its full-history secret scan.
 EOF
@@ -809,12 +811,30 @@ for row in "${SELECTED_ROWS[@]}"; do
     published_ref="refs/nucleic-sync/published/$child/$branch"
     log "reconcile child=$child branch=$branch prefix=$prefix"
 
-    fetch_origin_ref "$source_ref" required "source branch"
+    # A source branch a projection declares but the monorepo does not carry is a
+    # skip, not a fail-stop: projections.toml lists dev and main for every child,
+    # while the monorepo currently publishes only some of them. Skipping mutates
+    # nothing, so the branch resumes reconciliation unchanged once it appears.
+    # An explicit --source-ref still fails, so an operator asking for a specific
+    # branch never gets a silent no-op.
+    fetch_origin_ref "$source_ref" optional "source branch"
     source_tip=$FETCHED_SHA
     fetch_origin_ref "$cache_ref" optional "cache state"
     cache_tip=$FETCHED_SHA
     fetch_origin_ref "$published_ref" optional "published state"
     published=$FETCHED_SHA
+
+    if [[ -z "$source_tip" ]]; then
+      if [[ -n "$SOURCE_REF_SELECTOR" ]]; then
+        die "MISSING_REQUESTED_SOURCE_BRANCH child=$child branch=$branch: --source-ref named $source_ref but the monorepo remote does not carry it"
+      fi
+      if [[ -n "$published" || -n "$cache_tip" ]]; then
+        log "WARNING: source-branch=absent child=$child branch=$branch published=${published:-none} cache=${cache_tip:-none}: this branch was reconciled before and its source is gone; sync state is retained untouched"
+      else
+        log "source-branch=absent child=$child branch=$branch: $source_ref is not on the monorepo remote; skipping"
+      fi
+      continue
+    fi
 
     if [[ -n "$published" && -z "$cache_tip" ]]; then
       die "DELETED_CACHE_REF child=$child branch=$branch published=$published: cache state is missing; never reinitialize it. Follow tools/subtree-sync/README.md#cache-ref-loss--re-baseline"

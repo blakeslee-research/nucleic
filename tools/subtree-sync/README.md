@@ -112,7 +112,17 @@ tools/subtree-sync/reconcile.sh --pre-publish nucleic-edge --dry-run
 
 `--source-ref` deliberately accepts only `dev` or `main` (including
 `refs/heads/...` spellings), so a manual SHA cannot accidentally redefine a
-published branch. `--pre-publish` selects that child and forces gitleaks plus
+published branch. A branch a projection declares but the monorepo does not
+carry is skipped with a log line, not a fail-stop, so an unscheduled gap in the
+branch set cannot wedge every other projection; if that branch already has
+`cache`/`published` state the skip is logged as a `WARNING` and the state is
+retained untouched. Naming the missing branch with `--source-ref` still fails
+(`MISSING_REQUESTED_SOURCE_BRANCH`) so an explicit request never becomes a
+silent no-op. `subtree-tags.yml` applies the same fallback when it reads this
+registry: it prefers `main` and drops to `dev` only when `main` is absent. Its
+child-side gate is deliberately not relaxed — a release tag still requires the
+split to be present on the child's `main`, so a child whose `main` was never
+published cannot be tagged until that branch exists on both sides. `--pre-publish` selects that child and forces gitleaks plus
 trufflehog for every selected branch; it still obeys `enabled=false` and is a
 complete no-op for a disabled projection. Set `NUCLEIC_SYNC_SKIP_SCAN=1` only in
 the isolated test harness.

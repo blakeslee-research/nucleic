@@ -190,14 +190,32 @@ jobs:
             git --git-dir="$NUCLEIC_SYNC_MIRROR" fetch --prune origin
           fi
 
+          # Scheduled runs have no event ref and default to main. The monorepo
+          # does not always carry main, so an unrequested default falls back to
+          # the other trusted branch instead of failing the run; reconcile.sh
+          # separately skips any projection branch the remote lacks. A ref the
+          # caller asked for explicitly still fail-stops.
           if ! git --git-dir="$NUCLEIC_SYNC_MIRROR" show-ref --verify --quiet "$script_ref"; then
-            echo "The internal Gitea clone succeeded but did not provide $script_ref." >&2
-            echo "Branches visible through $NUCLEIC_SOURCE_URL:" >&2
-            git ls-remote --heads "$NUCLEIC_SOURCE_URL" |
-              awk '{ sub("refs/heads/", "", $2); print "  " $2 }' >&2
-            echo "Heads stored in the mirror:" >&2
-            git --git-dir="$NUCLEIC_SYNC_MIRROR" for-each-ref --format='  %(refname:short)' refs/heads >&2
-            exit 1
+            fallback_ref=""
+            for candidate in refs/heads/main refs/heads/dev; do
+              [[ -z "$requested_ref" && "$candidate" != "$script_ref" ]] || continue
+              if git --git-dir="$NUCLEIC_SYNC_MIRROR" show-ref --verify --quiet "$candidate"; then
+                fallback_ref=$candidate
+                break
+              fi
+            done
+            if [[ -n "$fallback_ref" ]]; then
+              echo "Default trusted sync source $script_ref is absent from the monorepo; using $fallback_ref instead."
+              script_ref=$fallback_ref
+            else
+              echo "The internal Gitea clone succeeded but did not provide $script_ref." >&2
+              echo "Branches visible through $NUCLEIC_SOURCE_URL:" >&2
+              git ls-remote --heads "$NUCLEIC_SOURCE_URL" |
+                awk '{ sub("refs/heads/", "", $2); print "  " $2 }' >&2
+              echo "Heads stored in the mirror:" >&2
+              git --git-dir="$NUCLEIC_SYNC_MIRROR" for-each-ref --format='  %(refname:short)' refs/heads >&2
+              exit 1
+            fi
           fi
 
           sync_copy=$(mktemp -d "${RUNNER_TEMP:-/tmp}/nucleic-sync-copy.XXXXXXXX")

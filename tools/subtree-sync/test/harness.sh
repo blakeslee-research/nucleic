@@ -235,6 +235,15 @@ run_sync() {
   "$RECONCILE" --child fake --source-ref "$branch" "$@" >"$log" 2>&1
 }
 
+# Every declared branch, the way a scheduled run invokes reconciliation.
+run_all_sync() {
+  local log=$1
+  shift
+  : >"$GIT_TRACE_FILE"
+  : >"$API_CALLS"
+  "$RECONCILE" --child fake "$@" >"$log" 2>&1
+}
+
 sync_expect_failure() {
   local log=$1 branch=${2:-dev} status
   shift 2 || true
@@ -509,6 +518,37 @@ scenario_11() {
   assert_ref "$CHILD" refs/heads/main "$child_only"
 }
 
+scenario_12() {
+  # A never-reconciled branch the monorepo does not carry is skipped quietly.
+  new_fixture s12-absent-branch
+  $REAL_GIT --git-dir="$SOURCE" update-ref -d refs/heads/main
+  run_all_sync "$FIXTURE/absent-main.log"
+  assert_contains "$FIXTURE/absent-main.log" 'source-branch=absent child=fake branch=main'
+  if grep -Fq 'WARNING' "$FIXTURE/absent-main.log"; then
+    fail 'a branch with no sync state warned instead of skipping quietly'
+  fi
+  assert_contains "$FIXTURE/absent-main.log" 'decision=a first-publication child=fake branch=dev'
+  [[ -z "$(ref_or_empty "$CHILD" refs/heads/main)" ]] || fail 'skipped branch published to the child'
+  [[ -z "$(ref_or_empty "$SOURCE" refs/nucleic-sync/published/fake/main)" ]] ||
+    fail 'skipped branch created published state'
+
+  # A branch that vanishes after reconciliation warns and retains its state.
+  new_fixture s12-vanished-branch
+  run_sync "$FIXTURE/main-first.log" main
+  local published cache
+  published=$($REAL_GIT --git-dir="$SOURCE" rev-parse refs/nucleic-sync/published/fake/main)
+  cache=$($REAL_GIT --git-dir="$SOURCE" rev-parse refs/nucleic-sync/cache/fake/main)
+  $REAL_GIT --git-dir="$SOURCE" update-ref -d refs/heads/main
+  run_all_sync "$FIXTURE/vanished-main.log"
+  assert_contains "$FIXTURE/vanished-main.log" 'WARNING: source-branch=absent child=fake branch=main'
+  assert_ref "$SOURCE" refs/nucleic-sync/published/fake/main "$published"
+  assert_ref "$SOURCE" refs/nucleic-sync/cache/fake/main "$cache"
+
+  # An explicitly requested branch still fail-stops rather than no-opping.
+  sync_expect_failure "$FIXTURE/requested-main.log" main
+  assert_contains "$FIXTURE/requested-main.log" 'MISSING_REQUESTED_SOURCE_BRANCH'
+}
+
 run_case() {
   local number=$1 description=$2 function=$3 case_log status
   case_log="$ROOT/case-$number.log"
@@ -526,7 +566,7 @@ run_case() {
   fi
 }
 
-printf '1..12\n'
+printf '1..13\n'
 run_case 1 'first publication and two complete no-ops' scenario_1
 run_case 2 'monorepo-only fast-forward and two complete no-ops' scenario_2
 run_case 3 'child-only inbound merge branch and idempotent PR' scenario_3
@@ -538,7 +578,8 @@ run_case 8 'overlapping runs contend without force-pushing' scenario_8
 run_case 9 'force-pushed child dev has a distinct fail-stop' scenario_9
 run_case 10 'deleted cache refuses silent re-baselining' scenario_10
 run_case 11 'main exports only and rejects child-only commits' scenario_11
-printf 'ok 12 - tag propagation # SKIP reconcile.sh exposes no scriptable tag mode\n'
+run_case 12 'an absent source branch is skipped, not a fail-stop' scenario_12
+printf 'ok 13 - tag propagation # SKIP reconcile.sh exposes no scriptable tag mode\n'
 SKIP_COUNT=$((SKIP_COUNT + 1))
 
 printf '\nsummary: %d passed, %d failed, %d skipped\n' "$PASS_COUNT" "$FAIL_COUNT" "$SKIP_COUNT"
