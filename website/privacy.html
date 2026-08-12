@@ -14,10 +14,10 @@
 <!-- Self-hosted fonts (latin subset). The woff2 binaries live in fonts/ and are
      preloaded so they download in parallel with the HTML; @font-face is inlined
      (no render-blocking stylesheet) and the page never contacts Google. -->
-<link rel="preload" href="fonts/familjen-grotesk.woff2" as="font" type="font/woff2" crossorigin />
+<link rel="preload" href="fonts/hanken-grotesk.woff2" as="font" type="font/woff2" crossorigin />
 <link rel="preload" href="fonts/spline-sans-mono.woff2" as="font" type="font/woff2" crossorigin />
 <style>
-@font-face{font-family:'Familjen Grotesk';font-style:normal;font-weight:400 700;font-display:swap;src:url(fonts/familjen-grotesk.woff2) format('woff2');unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}
+@font-face{font-family:'Hanken Grotesk';font-style:normal;font-weight:400 700;font-display:swap;src:url(fonts/hanken-grotesk.woff2) format('woff2');unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}
 @font-face{font-family:'Spline Sans Mono';font-style:normal;font-weight:400 500;font-display:swap;src:url(fonts/spline-sans-mono.woff2) format('woff2');unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}
 </style>
 
@@ -39,7 +39,7 @@
     --green:#5fa775;
     --amber:#d7a23f;
 
-    --sans:"Familjen Grotesk", -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+    --sans:"Hanken Grotesk", -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
     --mono:"Spline Sans Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
     --maxw:1080px;
     --prose:760px;
@@ -246,7 +246,7 @@
     <p>The Nucleic website is a static marketing site served from <a href="https://www.cloudflare.com/" target="_blank" rel="noopener noreferrer">Cloudflare</a>'s edge network. It contains no analytics scripts, no tracking pixels, no cookies, and no sign-up forms.</p>
     <ul>
       <li><strong>Server logs.</strong> As with essentially any website, our hosting provider (Cloudflare) processes standard request metadata — such as the requested URL, timestamp, and IP address — to deliver the page and protect the service against abuse. We do not use this for tracking or profiling, and we do not combine it with any other data.</li>
-      <li><strong>Web fonts.</strong> Our typefaces (Familjen Grotesk and Spline Sans Mono, both open-source) are self-hosted — served directly from this site alongside the page. Your browser never contacts Google or any other third party to load them, so loading a font reveals your IP address and request headers to no one beyond our own Cloudflare edge.</li>
+      <li><strong>Web fonts.</strong> Our typefaces (Hanken Grotesk and Spline Sans Mono, both open-source) are self-hosted — served directly from this site alongside the page. Your browser never contacts Google or any other third party to load them, so loading a font reveals your IP address and request headers to no one beyond our own Cloudflare edge.</li>
       <li><strong>Downloads.</strong> The “Download” button requests the app installer from our update host (<code>updates.nucleic.blakeslee.xyz</code>, backed by Cloudflare R2). This generates standard CDN request logs; we do not require any information from you to download.</li>
     </ul>
   </section>
