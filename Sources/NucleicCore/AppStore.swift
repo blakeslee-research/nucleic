@@ -610,6 +610,18 @@ public final class AppStore: ConflictArbiter {
                 Task { await pc?.closeRemoteSession() }
             }
             openHostID = nil
+            // The display throttle belongs to the chat that was open when it was armed. A
+            // trailing refresh captures that session id; carrying the task across a selection
+            // change can make the first event in the newly-opened chat see "a catch-up is already
+            // scheduled" and decline to schedule its own. When the old task later wakes, its
+            // session guard correctly drops it — but nothing is then left to publish the new
+            // chat's event. A worker's `nucleic_ask_supervisor` result is commonly its only event
+            // in this window, which left the visible card stuck on Waiting after the reply landed.
+            openDisplayCatchUpTask?.cancel()
+            openDisplayCatchUpTask = nil
+            openDisplayCatchUpGeneration &+= 1
+            lastOpenDisplayRefreshAt = nil
+            openDisplayPendingTurnEnd = nil
             // Opening a chat is the user "returning to view it" — silence its escalating alarm.
             if let opened = openSessionID { updateAlarm(clearing: opened) }
             // Retarget projector cadences: the newly-opened chat commits at UI cadence,
@@ -957,6 +969,9 @@ public final class AppStore: ConflictArbiter {
     /// arrive faster than `openDisplayRefreshInterval` (see `refreshOpenDisplayThrottled`).
     /// Drained by the settle helper so tests observe the fully-applied transcript.
     private var openDisplayCatchUpTask: Task<Void, Never>?
+    /// Identity of the task above. Cancellation can race a task whose sleep has already returned;
+    /// the generation stops that stale continuation from clearing a newer chat's replacement task.
+    private var openDisplayCatchUpGeneration: UInt64 = 0
     /// When the most recent display refresh began, driving the throttle window.
     private var lastOpenDisplayRefreshAt: ContinuousClock.Instant?
     /// The session whose `runFinished` is awaiting its display flush — carried across a
@@ -12538,9 +12553,19 @@ public final class AppStore: ConflictArbiter {
            ContinuousClock.now - last < Self.openDisplayRefreshInterval {
             // Inside the window — one pending flush covers every event that lands here.
             guard openDisplayCatchUpTask == nil else { return }
+            openDisplayCatchUpGeneration &+= 1
+            let generation = openDisplayCatchUpGeneration
             openDisplayCatchUpTask = Task { [weak self] in
-                try? await Task.sleep(for: Self.openDisplayRefreshInterval)
-                guard let self else { return }
+                do {
+                    try await Task.sleep(for: Self.openDisplayRefreshInterval)
+                } catch {
+                    // A chat switch cancels this session-scoped flush. Do not let the cancelled
+                    // task clear or otherwise interfere with a replacement task for the new chat.
+                    return
+                }
+                guard !Task.isCancelled, let self,
+                      self.openDisplayCatchUpGeneration == generation
+                else { return }
                 self.openDisplayCatchUpTask = nil
                 guard let controller = self.controllers[sessionID] else { return }
                 await self.refreshOpenDisplayNow(sessionID, controller)

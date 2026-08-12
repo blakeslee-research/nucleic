@@ -4545,6 +4545,108 @@ struct AppStoreTests {
         #expect(store.openTranscriptReadySessionID == second)
     }
 
+    /// A trailing display refresh is scoped to the chat that armed it. In particular, opening an
+    /// Orchestra worker while its supervisor is streaming must not let the supervisor's pending
+    /// refresh consume the worker's one-shot `nucleic_ask_supervisor` result — otherwise the
+    /// worker's canonical transcript contains the answer while its visible card stays on Waiting.
+    @Test func switchingChatsDoesNotStrandTheNewChatsFirstToolResult() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let database = try GRDBMetadataStore(path: nil)
+        let worktrees = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        let firstNote = TestGate()
+        let secondNote = TestGate()
+        let answer = TestGate()
+        let finish = TestGate()
+        let ask = ToolCall(
+            toolCallID: "ask-supervisor",
+            name: MCPApprovalServer.qualifiedOrchestraAskSupervisorToolName,
+            input: ["question": .string("Which migration should I use?")])
+        let store = AppStore(
+            database: database, worktrees: worktrees, transcriptsDir: transcriptsDir,
+            now: { Date(timeIntervalSince1970: 1_700_000_000) }
+        ) { session in
+            ScriptedBackend { emitter, _ in
+                emitter.emit(.sessionStarted(SessionStarted(
+                    backendSessionID: "be-\(session.title)", model: "m",
+                    cwd: session.worktreePath ?? "", toolNames: [])))
+                if session.title == "first" {
+                    await firstNote.wait()
+                    emitter.emit(.note(NoteEvent(text: "first refresh")))
+                    await secondNote.wait()
+                    emitter.emit(.note(NoteEvent(text: "trailing refresh")))
+                } else {
+                    emitter.emit(.toolCallStarted(ask))
+                    await answer.wait()
+                    emitter.emit(.toolCallCompleted(ask))
+                    emitter.emit(.toolResult(ToolResult(
+                        toolCallID: ask.toolCallID,
+                        content: .string(#"{"ok":true,"answer":"Use the additive migration."}"#),
+                        isError: false)))
+                }
+                await finish.wait()
+            }
+        }
+        let project = try #require(await store.addProject(
+            name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let first = try await store.createSession(
+            in: project, title: "first", prompt: "go")
+        let worker = try await store.createSession(
+            in: project, title: "worker", prompt: "go")
+
+        // Let the worker reach its unanswered card in the background before opening the first chat.
+        await waitForAsync {
+            await store.transcriptEvents(worker, afterSeq: 0)?.events.contains {
+                if case .toolCallStarted(let call) = $0.kind { return call.toolCallID == ask.toolCallID }
+                return false
+            } == true
+        }
+        store.openSessionID = first
+        await waitFor { store.openTranscriptReadySessionID == first }
+
+        // The first note refreshes immediately. The second arrives inside the throttle window and
+        // arms the trailing task that used to survive the selection change.
+        await firstNote.open()
+        await waitFor {
+            store.openTranscript.contains {
+                if case .note(let note) = $0.kind { return note.text == "first refresh" }
+                return false
+            }
+        }
+        await secondNote.open()
+        await waitForAsync {
+            await store.transcriptEvents(first, afterSeq: 0)?.events.contains {
+                if case .note(let note) = $0.kind { return note.text == "trailing refresh" }
+                return false
+            } == true
+        }
+        try? await Task.sleep(for: .milliseconds(5))
+
+        store.openSessionID = worker
+        await waitFor { store.openTranscriptReadySessionID == worker }
+        #expect(!store.openTranscript.contains {
+            if case .toolResult(let result) = $0.kind { return result.toolCallID == ask.toolCallID }
+            return false
+        })
+
+        // This result is the event that changes the Asked supervisor card from Waiting to answered.
+        // It must publish even though no later worker event arrives to rescue a missed refresh.
+        await answer.open()
+        await waitFor {
+            store.openTranscript.contains {
+                if case .toolResult(let result) = $0.kind { return result.toolCallID == ask.toolCallID }
+                return false
+            }
+        }
+        #expect(store.openTranscript.contains {
+            if case .toolResult(let result) = $0.kind { return result.toolCallID == ask.toolCallID }
+            return false
+        })
+        await finish.open()
+    }
+
     @Test func worktreelessSessionRunsInRepoRootAndDeletesCleanly() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
