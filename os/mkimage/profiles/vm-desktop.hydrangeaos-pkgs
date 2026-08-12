@@ -1,0 +1,13 @@
+# Nucleic packages baked into the hydrangeaos-vm desktop rootfs, from the local pool. The base
+# layer (hydrashell forced + hydrangeaos identity + hosted-repo trust) plus BOTH guest agents — the vsock
+# control-plane agent (exec) and the AT-SPI semantic agent (ax_*). They install via apt
+# --include (deps resolved) with no divert trigger; the divert + tier metas configure last
+# (vm-desktop.late-pkgs). The GNOME-Shell geometry helper + desktop config ride
+# hydrangeaos-desktop-config (a late meta), not this list.
+hydrashell
+hydrangeaos-init
+hydrangeaos
+hydrangeaos-identity
+hydrangeaos-keyring
+nucleic-linux-agent
+nucleic-a11y-agent

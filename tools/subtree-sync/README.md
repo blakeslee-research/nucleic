@@ -54,12 +54,12 @@ not liveness. Dry runs and runs with no enabled projections do not mutate it.
 
 Owner-approved plan amendment (projections follow phased enablement):
 
-- **`nash`** — new public-candidate child (MIT, `shell/LICENSE`). Live prefix
+- **`hydrashell`** — new public-candidate child (MIT, `shell/LICENSE`). Live prefix
   `shell/` needs no restructuring. Activates as Phase 2.5 immediately after
   `containerization`. Prerequisite: `nucleic-brush` must be public
   first so `shell/`'s Cargo git-deps on brush resolve from the child.
-- **`naros`** — public-candidate (MIT), projected from `os/`. `shell/` is not
-  part of the narOS projection; it projects separately as `nash`.
+- **`hydrangeaos`** — public-candidate (MIT), projected from `os/`. `shell/` is not
+  part of the hydrangeaOS projection; it projects separately as `hydrashell`.
 
 ## Reconciliation decisions
 
@@ -220,20 +220,20 @@ incident-response shortcut and must not be added to `reconcile.sh`.
 - Confirm the bot cannot read or write unrelated repositories, then test with a
   dry run before enabling its projection.
 
-### CI-2 package, registry, and runner admin (nash / naros)
+### CI-2 package, registry, and runner admin (hydrashell / hydrangeaos)
 
-Beyond the per-child sync bots above, the nash/naros public-candidate path
+Beyond the per-child sync bots above, the hydrashell/hydrangeaos public-candidate path
 needs these org-level CI-2 items before enablement:
 
 - Dedicated CI bot user with a `write:package` PAT, stored as the org secrets
   `BR_PACKAGES_TOKEN` and `BR_PACKAGES_USER`.
-- `GHCR_USER` / `GHCR_TOKEN` for the primary naros image pushes to GHCR.
+- `GHCR_USER` / `GHCR_TOKEN` for the primary hydrangeaos image pushes to GHCR.
 - Register a `linux-arm64` act_runner that is privileged and buildx-capable
   for rootfs jobs.
 - Registry decision: the owner confirmed Cloudflare's ~100 MB request-body cap,
   and this residential-IP instance cannot be grey-clouded. Container images stay
   GHCR-primary; Gitea package registries are limited to sub-100 MB artifacts:
-  debs, the kernel, and the nash binary.
+  debs, the kernel, and the hydrashell binary.
 
 ### CI-3 rootfs producer constraint
 
@@ -241,7 +241,7 @@ The container `defaultImage` stays on `ghcr.io`; no Gitea repoint or ContainerEn
 authentication change is needed for container pulls. CI-3 is limited to repointing the
 Linux-rootfs default, `defaultLinuxRootfsImage`, from the existing GHCR `:26.07` artifact
 to the R2 HTTPS URL, plus the matching test-string updates. That change **must** land
-before the next `os/VERSION` bump because `naros-vm` and `naros-vm-desktop` rootfs
+before the next `os/VERSION` bump because `hydrangeaos-vm` and `hydrangeaos-vm-desktop` rootfs
 artifacts are no longer OCI-published anywhere.
 
 ## Runner and monitoring checklist

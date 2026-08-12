@@ -145,7 +145,7 @@ struct WorktreeMutationGuardTests {
     //
     // The bypass this whole section exists for: a Codex session denied on the `apply_patch` *tool*
     // re-ran the identical envelope as a shell command, and the guard — which modeled only
-    // redirection and in-place editors — read it as writing nothing, so it ran unlocked. nash
+    // redirection and in-place editors — read it as writing nothing, so it ran unlocked. hydrashell
     // can't backstop that either: codex applies the envelope internally, spawning no process at
     // all, so there is no `redirect` event to claim afterwards.
 

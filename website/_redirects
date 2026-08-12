@@ -9,6 +9,15 @@
 /technologies/carbon.html    /technologies/hydrangea.html 301
 /technologies/covalence.html /technologies/hydrangea.html 301
 
+# narOS and nash were removed from the site; they'll return with new copy later.
+# Send every old link — including the shipped macOS app's /features/naros.html —
+# to the technologies hub instead of a 404.
+/features/naros.html /technologies.html 301
+/features/nash.html /technologies.html 301
+/technologies/naros.html /technologies.html 301
+/technologies/nash.html /technologies.html 301
+/technologies/environment.html /technologies.html 301
+
 # `features/` became `technologies/` when the section was reframed: these aren't
 # checkbox features, they're the technologies Nucleic is built out of. Keep every
 # old URL alive — they've been linked and indexed.

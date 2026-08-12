@@ -16,8 +16,8 @@ public enum ContainerControlPlane {
     public struct Ready: Sendable {
         /// The (logical) container name `ensureRunning` returned.
         public let containerName: String
-        /// macOS: the relayed control socket path — host-side nash `host_exec` shell events
-        /// post here (NASH.md §7.7.3). nil on Windows (nash isn't used host-side there, §9.4).
+        /// macOS: the relayed control socket path — host-side hydrashell `host_exec` shell events
+        /// post here (HYDRASHELL.md §7.7.3). nil on Windows (hydrashell isn't used host-side there, §9.4).
         public let hostShellSocketPath: String?
     }
 

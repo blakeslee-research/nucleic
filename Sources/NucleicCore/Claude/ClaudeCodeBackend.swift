@@ -704,14 +704,14 @@ public actor ClaudeCodeBackend: AgentBackend {
     private var sessionID: SessionID?
     private var serverToken: String?
     /// The live run's loopback control endpoint (host, port, bearer token), captured when the
-    /// approval server starts. `runOnHost`/`spawnMonitorProcess` read it to wire nash's host
-    /// observation env (docs/NASH.md §7.7.3) — those sites can't see the spawn block's locals, and
+    /// approval server starts. `runOnHost`/`spawnMonitorProcess` read it to wire hydrashell's host
+    /// observation env (docs/HYDRASHELL.md §7.7.3) — those sites can't see the spawn block's locals, and
     /// the triple is stable for the run's lifetime. Loopback-TCP (host) runs only; containerized
     /// runs leave it `nil` and use ``hostShellSocketPath`` instead.
     private var hostControlEndpoint: (host: String, port: UInt16, token: String)?
     /// A containerized run's control socket **host path** — the same relayed unix socket the guest
-    /// bridge forwards to, but reachable directly from the host filesystem. A host spawn under nash
-    /// (`host_exec` escaping the sandbox — exactly NASH.md §1 goal 5's case) posts its shell events
+    /// bridge forwards to, but reachable directly from the host filesystem. A host spawn under hydrashell
+    /// (`host_exec` escaping the sandbox — exactly HYDRASHELL.md §1 goal 5's case) posts its shell events
     /// here via `NUCLEIC_SHELL_SOCKET`, since a containerized run has no loopback TCP listener.
     private var hostShellSocketPath: String?
     private var provisionalSeq: UInt64 = 0
@@ -760,10 +760,10 @@ public actor ClaudeCodeBackend: AgentBackend {
     private var linuxVMComputerAllowed = false
     /// Name of the Linux VM the current session booted (for the `finished` callback).
     private var activeLinuxVMName: String?
-    /// Background poller that keeps the Nash Viewer current while a VM is running (docs/NASH.md
+    /// Background poller that keeps the Hydrashell Viewer current while a VM is running (docs/HYDRASHELL.md
     /// §6.2). Started the first time this session activates a VM; cancelled on ``shutdown()``.
     private var vmShellDrainTask: Task<Void, Never>?
-    /// How often the poller drains a running VM's nash spool. nash flushes to the spool every 500 ms,
+    /// How often the poller drains a running VM's hydrashell spool. hydrashell flushes to the spool every 500 ms,
     /// so a 1 s poll keeps the viewer within about a second of the guest without making the drain
     /// chatty (an empty spool answers immediately).
     static let vmShellDrainIntervalNanos: UInt64 = 1_000_000_000
@@ -870,7 +870,7 @@ public actor ClaudeCodeBackend: AgentBackend {
     private var monitorSpawnContext: MonitorSpawnContext?
     /// The directory the agent's Bash tool runs in — the session container's workdir when
     /// sandboxed, else the host worktree. Set at run start and used to resolve a shell command's
-    /// relative write targets into lockable paths before the command runs (docs/NASH.md §5.2).
+    /// relative write targets into lockable paths before the command runs (docs/HYDRASHELL.md §5.2).
     private var agentShellWorkdir: String?
     /// Armed monitors by id. Survives `teardownRun()`; cleared only on ``shutdown()``.
     private var activeMonitors: [String: MonitorRun] = [:]
@@ -1286,7 +1286,7 @@ public actor ClaudeCodeBackend: AgentBackend {
         // Kill any armed `nucleic_monitor` watches (their processes are owned by this actor, not the
         // CLI, so they'd otherwise outlive the session as orphans).
         await teardownMonitors()
-        // Stop the VM nash-spool poller (docs/NASH.md §6.2). Before the `handle` guard below, which
+        // Stop the VM hydrashell-spool poller (docs/HYDRASHELL.md §6.2). Before the `handle` guard below, which
         // returns early for a session with no live CLI process — the task must not outlive either.
         vmShellDrainTask?.cancel()
         vmShellDrainTask = nil
@@ -1509,8 +1509,8 @@ public actor ClaudeCodeBackend: AgentBackend {
             if let containerControl {
                 controlHost = "127.0.0.1"
                 port = ContainerSpec.controlBridgePort
-                // Host spawns (host_exec) under nash post shell events straight to the relayed
-                // socket from the host filesystem (NASH.md §7.7.3); nil on Windows (§9.4).
+                // Host spawns (host_exec) under hydrashell post shell events straight to the relayed
+                // socket from the host filesystem (HYDRASHELL.md §7.7.3); nil on Windows (§9.4).
                 hostShellSocketPath = containerControl.hostShellSocketPath
             } else {
                 port = try await server.start(host: "127.0.0.1")
@@ -1522,7 +1522,7 @@ public actor ClaudeCodeBackend: AgentBackend {
                     throw BackendError.spawnFailed(
                         "approval server did not bind a port (control endpoint unreachable)")
                 }
-                // Host runs post shell events straight to this loopback listener (NASH.md §6.2's
+                // Host runs post shell events straight to this loopback listener (HYDRASHELL.md §6.2's
                 // "simplest surface"); park the triple where `runOnHost`/monitors can reach it.
                 hostControlEndpoint = (controlHost, port, token)
             }
@@ -1535,20 +1535,20 @@ public actor ClaudeCodeBackend: AgentBackend {
             // reports each mutating git op to `POST /git-event`. Fire-and-forget — record it and
             // return immediately so a report never blocks the agent's git call.
             //
-            // A host run on a narOS host takes the same routes (docs/NAROS.md N3): on the
+            // A host run on a hydrangeaOS host takes the same routes (docs/HYDRANGEAOS.md N3): on the
             // Hydrangea runner image the container IS the sandbox (`RunSpec.container = nil`),
-            // no shims are seeded, but `/bin/sh` is nash by the base's divert — so the shell
+            // no shims are seeded, but `/bin/sh` is hydrashell by the base's divert — so the shell
             // route is that surface's whole interception layer, and the git/gh convergence in
-            // `AppStore.observeShellEvent` (nash exec events whose argv head is git/gh feed
-            // `observeGitOp`/`observeGhOp`, docs/NASH.md §9.4) restores git/gh observation the
+            // `AppStore.observeShellEvent` (hydrashell exec events whose argv head is git/gh feed
+            // `observeGitOp`/`observeGhOp`, docs/HYDRASHELL.md §9.4) restores git/gh observation the
             // shims provide elsewhere. The git/gh/command routes are registered alongside for
             // uniformity; without shims they simply stay idle.
-            // Third disjunct (docs/NASH.md §7.7.3): a host run on a *Mac* with the host shell set
-            // to nash — `hostIsNarOS` is false on macOS by construction, so without it a Mac host
-            // run would register no `/shell-event` route and nash's posts would 401.
+            // Third disjunct (docs/HYDRASHELL.md §7.7.3): a host run on a *Mac* with the host shell set
+            // to hydrashell — `hostIsHydrangeaOS` is false on macOS by construction, so without it a Mac host
+            // run would register no `/shell-event` route and hydrashell's posts would 401.
             if run.container?.installGitInterceptor == true
-                || (run.container == nil && CommandInterceptor.hostIsNarOS)
-                || (run.container == nil && HostShellSettings.nashEnabled)
+                || (run.container == nil && CommandInterceptor.hostIsHydrangeaOS)
+                || (run.container == nil && HostShellSettings.hydrashellEnabled)
             {
                 await server.registerGitReport(token: token) { [weak self] call in
                     Task { await self?.handleGitReport(call) }
@@ -1564,15 +1564,15 @@ public actor ClaudeCodeBackend: AgentBackend {
                 await server.registerCommandReport(token: token) { [weak self] call in
                     Task { await self?.handleCommandReport(call) }
                 }
-                // The nash agent shell's exec gate reports to `/shell-event` under the same
-                // gate/token (docs/NASH.md §6) — ground-truth exec/cd/export/fallback events for
+                // The hydrashell agent shell's exec gate reports to `/shell-event` under the same
+                // gate/token (docs/HYDRASHELL.md §6) — ground-truth exec/cd/export/fallback events for
                 // the feeds. Same fire-and-forget contract.
                 await server.registerShellReport(token: token) { [weak self] calls in
                     Task { await self?.handleShellReport(calls) }
                 }
             } else if run.container != nil {
                 // Non-Control sandbox runs do not install the git/gh/command shims, but their
-                // default `linux_container` children can still reuse this control socket for nash.
+                // default `linux_container` children can still reuse this control socket for hydrashell.
                 await server.registerShellReport(token: token) { [weak self] calls in
                     Task { await self?.handleShellReport(calls) }
                 }
@@ -1860,17 +1860,17 @@ public actor ClaudeCodeBackend: AgentBackend {
                 var hostEnv = Self.pinnedChildEnv
                     .merging(run.extraEnv) { _, new in new }
                     .merging(hostManagedGitEnv) { _, new in new }
-                // narOS host (the Hydrangea runner container — docs/NAROS.md N3): the spawned
-                // agent's `/bin/sh` IS nash (forced by the base image's divert), so point the
+                // hydrangeaOS host (the Hydrangea runner container — docs/HYDRANGEAOS.md N3): the spawned
+                // agent's `/bin/sh` IS hydrashell (forced by the base image's divert), so point the
                 // shell observation env at this run's loopback approval server — exec/data-flow
-                // events reach the feed exactly as a containerized run's do (docs/NASH.md §6.2,
-                // §7.3). The `legacyShell` lever reaches nash through the trusted policy file
+                // events reach the feed exactly as a containerized run's do (docs/HYDRASHELL.md §6.2,
+                // §7.3). The `legacyShell` lever reaches hydrashell through the trusted policy file
                 // rather than this env, which no longer carries a kill switch (§4.3). The git/gh
                 // hook vars ride along inertly (no shims on this surface; real git ignores them)
                 // and the bash tracer stays off — its trace script is container-seeded and absent
-                // here. On every other host (macOS, non-narOS Linux) this branch is skipped and
+                // here. On every other host (macOS, non-hydrangeaOS Linux) this branch is skipped and
                 // the env unchanged.
-                if CommandInterceptor.hostIsNarOS {
+                if CommandInterceptor.hostIsHydrangeaOS {
                     hostEnv.merge(
                         CommandInterceptor.hookEnv(
                             host: controlHost, port: port, token: token,
@@ -2402,12 +2402,12 @@ public actor ClaudeCodeBackend: AgentBackend {
             return .deny(message: ProjectMisroutePrompt.denial(match: match))
         }
 
-        // Raw-shell writes take real locks instead of being refused (docs/NASH.md §5.2). A shell
+        // Raw-shell writes take real locks instead of being refused (docs/HYDRASHELL.md §5.2). A shell
         // command that authors a workspace file (`echo … > f`, `cat > f`, `sed -i`, `tee`) used to
         // be denied outright, because it emits no `fileChange` and so skipped the conflict lock and
         // the per-edit trunk commit. Now the paths it writes are named up front and arbitrated
         // exactly like an `Edit`'s — contention queues the command, a defer/cancel denies it — and
-        // nash reports the write afterwards so it lands in the trunk like any other edit. Only a
+        // hydrashell reports the write afterwards so it lands in the trunk like any other edit. Only a
         // target too dynamic to name (a `patch`, a glob, an unexpanded `$VAR`) is still refused.
         // Runs ahead of the always-rule cache and the auto-approve blanket so neither an "allow
         // always" rule nor auto mode can slip an *unlocked* mutation through.
@@ -2801,9 +2801,9 @@ public actor ClaudeCodeBackend: AgentBackend {
                 name: name, workdir: ctx.workdir, env: ctx.env,
                 argv: CommandInterceptor.agentShellArgv(command), uid: ctx.uid, gid: ctx.gid)
         }
-        // The host twin of the container branch's `agentShellArgv` (docs/NASH.md §7.7.1): same
+        // The host twin of the container branch's `agentShellArgv` (docs/HYDRASHELL.md §7.7.1): same
         // helper as `runOnHost`, so the two monitor arms stay symmetric. Observation env rides
-        // along only when nash is actually picked (zsh would ignore it).
+        // along only when hydrashell is actually picked (zsh would ignore it).
         let argv = CommandInterceptor.hostShellArgv(command)
         var env = ctx.env
         if argv[0] != "/bin/zsh", let sid = sessionID {
@@ -2819,9 +2819,9 @@ public actor ClaudeCodeBackend: AgentBackend {
                 env["NUCLEIC_HOOK_TOKEN"] = token
                 env["NUCLEIC_SESSION_ID"] = sid.rawValue
                 env["NUCLEIC_SHELL_CAPTURE"] = HostShellSettings.shellCapture
-                env["NUCLEIC_SHELL_ENVIRONMENT_KIND"] = NashEnvironment.host.kind.rawValue
-                env["NUCLEIC_SHELL_ENVIRONMENT_ID"] = NashEnvironment.host.id
-                env["NUCLEIC_SHELL_ENVIRONMENT_LABEL"] = NashEnvironment.host.label
+                env["NUCLEIC_SHELL_ENVIRONMENT_KIND"] = HydrashellEnvironment.host.kind.rawValue
+                env["NUCLEIC_SHELL_ENVIRONMENT_ID"] = HydrashellEnvironment.host.id
+                env["NUCLEIC_SHELL_ENVIRONMENT_LABEL"] = HydrashellEnvironment.host.label
             }
         }
         let spec = ProcessSpec(
@@ -3556,7 +3556,7 @@ public actor ClaudeCodeBackend: AgentBackend {
                 name: name, command: call.command, workdir: guestWorkdir,
                 timeoutNanos: configuration.hostCommandTimeoutNanos,
                 longRunning: call.longRunning, logPath: logPath)
-            // Pull nash's spooled shell-event batches out of the guest and into the feed (NASH.md M5).
+            // Pull hydrashell's spooled shell-event batches out of the guest and into the feed (HYDRASHELL.md M5).
             await drainVMShellEvents(vmName: name, environment: .macVM(name: name))
             if call.longRunning, result.exitCode == 0, let logPath,
                 let pid = Self.longRunningPID(from: result.stdout)
@@ -3950,7 +3950,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             let result = try await manager.run(
                 name: name, command: wrapped, workdir: nil,
                 longRunning: call.longRunning, logPath: logPath)
-            // Pull nash's spooled shell-event batches out of the guest and into the feed (NASH.md M4).
+            // Pull hydrashell's spooled shell-event batches out of the guest and into the feed (HYDRASHELL.md M4).
             await drainVMShellEvents(vmName: name, environment: .linuxVM(name: name))
             if call.longRunning, result.exitCode == 0, let logPath,
                 let pid = Self.longRunningPID(from: result.stdout)
@@ -3963,15 +3963,15 @@ public actor ClaudeCodeBackend: AgentBackend {
         }
     }
 
-    /// After a `linux_vm_exec`/`mac_vm_exec`, poll the guest for nash's spooled shell-event batches and
+    /// After a `linux_vm_exec`/`mac_vm_exec`, poll the guest for hydrashell's spooled shell-event batches and
     /// forward them through the shared `ConflictCoordinator` — the same seam ``handleShellReport(_:)``
-    /// uses for the container surface (docs/NASH.md §6.2, §7.4, §7.5). nash inside a VM spools rather
+    /// uses for the container surface (docs/HYDRASHELL.md §6.2, §7.4, §7.5). hydrashell inside a VM spools rather
     /// than POSTing, so this host poll is what lands VM shell/data-flow events in the feed. Guest-OS
     /// agnostic: the drain op speaks the same wire on both the Linux and macOS agents. Best-effort:
     /// no-ops without a manager/coordinator/session, and each drained batch reuses `parseShellBatch`
     /// unchanged (the batch's own `sessionId` may be absent, so the backend's session id is
     /// authoritative — as in `handleShellReport`).
-    private func drainVMShellEvents(vmName: String, environment: NashEnvironment) async {
+    private func drainVMShellEvents(vmName: String, environment: HydrashellEnvironment) async {
         guard let manager = macVMManager, let sessionID, let conflictCoordinator else { return }
         let batches = await manager.drainShellEvents(name: vmName)
         for batch in batches {
@@ -3989,13 +3989,13 @@ public actor ClaudeCodeBackend: AgentBackend {
         startVMShellDrainPoller()
     }
 
-    /// Start the background poller that drains nash's spool from this session's running VMs
-    /// (docs/NASH.md §6.2). Idempotent — the first VM activation starts it and it then runs for the
+    /// Start the background poller that drains hydrashell's spool from this session's running VMs
+    /// (docs/HYDRASHELL.md §6.2). Idempotent — the first VM activation starts it and it then runs for the
     /// life of the session.
     ///
     /// The post-exec drains in the `*_vm_exec` handlers stay as the correctness anchor (they
     /// guarantee a drain the instant a command finishes); this poller exists for everything those
-    /// can't reach. nash spools continuously, but a drain only happened when an exec *returned* — so
+    /// can't reach. hydrashell spools continuously, but a drain only happened when an exec *returned* — so
     /// a long build's events stayed invisible until it finished, and anything emitted with no exec
     /// behind it (boot, readiness, provisioning, `*_vm_computer` GUI actions, background processes,
     /// the tail of a turn) sat in the spool until some later exec happened to sweep it up, which also
@@ -4018,7 +4018,7 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// VM awake or fights the idle-suspend timer.
     private func drainActiveVMShellEvents() async {
         guard let manager = macVMManager else { return }
-        var targets: [(name: String, environment: NashEnvironment)] = []
+        var targets: [(name: String, environment: HydrashellEnvironment)] = []
         if let name = activeMacVMName { targets.append((name, .macVM(name: name))) }
         if let name = activeLinuxVMName { targets.append((name, .linuxVM(name: name))) }
         for target in targets {
@@ -4293,7 +4293,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             }
             // A host-run session normally serves MCP over loopback TCP, which an isolated scratch
             // container cannot reach. Lazily add a sibling unix listener and relay that into the
-            // default narOS image, just as a containerized parent session does. Observation stays
+            // default hydrangeaOS image, just as a containerized parent session does. Observation stays
             // best-effort: failure to add this auxiliary listener must never prevent container use.
             if image == ProjectSandbox.defaultImage, hostShellSocketPath == nil,
                 let server = runServer
@@ -4313,7 +4313,7 @@ public actor ClaudeCodeBackend: AgentBackend {
                 idleTimeout: TimeInterval(ProjectSandbox.defaultIdleTimeoutSeconds),
                 claudeHomeStaging: "",
                 claudeHomeWritable: "",
-                // Default narOS scratch containers can reuse the session's live control socket.
+                // Default hydrangeaOS scratch containers can reuse the session's live control socket.
                 // Custom images keep their existing no-control-plane degradation behavior.
                 controlSocketHostPath: image == ProjectSandbox.defaultImage
                     ? hostShellSocketPath : nil)
@@ -4582,7 +4582,7 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// Run `command` on the host shell in the session's worktree, capturing stdout/stderr (each
     /// capped) and the exit code. Runs OUTSIDE the container — this is the deliberate sandbox
     /// escape, reached only after explicit approval. The shell is `hostShellArgv`'s pick
-    /// (docs/NASH.md §7.7.6): bundled nash `-c` when `nucleic.host.shell` = nash, else the
+    /// (docs/HYDRASHELL.md §7.7.6): bundled hydrashell `-c` when `nucleic.host.shell` = hydrashell, else the
     /// historical `/bin/zsh -lc`; `shell: "zsh"` is the per-call escape hatch.
     private func runOnHost(command: String, workdir: String, shell: String? = nil) async
         -> MCPApprovalServer.HostExecReply
@@ -4603,7 +4603,7 @@ public actor ClaudeCodeBackend: AgentBackend {
         var env = gitEnv
         env.removeValue(forKey: "GH_CONFIG_DIR")
         let argv = CommandInterceptor.hostShellArgv(command, forceZsh: shell == "zsh")
-        // nash on the host (docs/NASH.md §7.7): wire its observation at this run's own control
+        // hydrashell on the host (docs/HYDRASHELL.md §7.7): wire its observation at this run's own control
         // endpoint so host_exec exec events reach the feed — direct loopback POST on a host run
         // (§6.2's simplest surface), or the run's control socket host path on a containerized run.
         // Capture defaults to `meta` (§7.7.4: the host filesystem is the user's). Skipped entirely
@@ -4621,9 +4621,9 @@ public actor ClaudeCodeBackend: AgentBackend {
                 env["NUCLEIC_HOOK_TOKEN"] = token
                 env["NUCLEIC_SESSION_ID"] = sid.rawValue
                 env["NUCLEIC_SHELL_CAPTURE"] = HostShellSettings.shellCapture
-                env["NUCLEIC_SHELL_ENVIRONMENT_KIND"] = NashEnvironment.host.kind.rawValue
-                env["NUCLEIC_SHELL_ENVIRONMENT_ID"] = NashEnvironment.host.id
-                env["NUCLEIC_SHELL_ENVIRONMENT_LABEL"] = NashEnvironment.host.label
+                env["NUCLEIC_SHELL_ENVIRONMENT_KIND"] = HydrashellEnvironment.host.kind.rawValue
+                env["NUCLEIC_SHELL_ENVIRONMENT_ID"] = HydrashellEnvironment.host.id
+                env["NUCLEIC_SHELL_ENVIRONMENT_LABEL"] = HydrashellEnvironment.host.label
             }
         }
         let spec = ProcessSpec(
@@ -5007,10 +5007,10 @@ public actor ClaudeCodeBackend: AgentBackend {
         await conflictCoordinator.observeCommand(sessionID: sessionID, call: call)
     }
 
-    /// Forward a nash agent-shell event (`/shell-event`) to the host via the shared
+    /// Forward a hydrashell agent-shell event (`/shell-event`) to the host via the shared
     /// `ConflictCoordinator` — the same seam as `handleCommandReport`. `AppStore` owns the
     /// semantics: converge exec events onto the command/git/gh feeds and log shell state changes
-    /// (docs/NASH.md §9). Best-effort: dropped when there's no coordinator (pipeline tests).
+    /// (docs/HYDRASHELL.md §9). Best-effort: dropped when there's no coordinator (pipeline tests).
     private func handleShellReport(_ calls: [MCPApprovalServer.ShellReportCall]) async {
         guard let sessionID, let conflictCoordinator else { return }
         await conflictCoordinator.observeShellEvents(sessionID: sessionID, calls: calls)

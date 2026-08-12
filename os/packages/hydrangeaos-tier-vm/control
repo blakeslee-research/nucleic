@@ -1,0 +1,13 @@
+Package: hydrangeaos-tier-vm
+Version: @VERSION@
+Architecture: all
+Maintainer: Nucleic <accounts@abkslm.com>
+Section: metapackages
+Priority: optional
+Depends: hydrangeaos-tier-base, nucleic-linux-agent, systemd, dbus, sudo
+Description: hydrangeaOS VM guest tier — headless scope (HYDRANGEAOS.md §4, §7.4, milestone N4)
+ The bootable-guest surface, apt-installed at firstboot onto the hydrangeaos base
+ rootfs the two-phase build boots (§7.4). Headless scope: systemd (the VM flavor
+ keeps it as PID 1), dbus, sudo, and the vsock control-plane agent
+ (nucleic-linux-agent) so linux_vm_exec works with no provisioner hand-install.
+ The GNOME 50 desktop stack (hydrangeaos-desktop, N5) lands later and extends this meta.

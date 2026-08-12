@@ -349,8 +349,9 @@ public final class GRDBMetadataStore: SessionMetadataStore {
                 );
                 """)
         }
+        // Frozen: this migration identifier is persisted in existing databases.
         migrator.registerMigration("v35-nash-event") { db in
-            // The Nash Viewer's durable feed (docs/NASH.md §9.4, locked decision): every nash
+            // The Hydrashell Viewer's durable feed (docs/HYDRASHELL.md §9.4, locked decision): every hydrashell
             // emission — redacted previews included — so a session's shell history survives a
             // relaunch instead of dying with the in-memory ring. Deliberately **no** foreign key
             // to `session`: app-scoped emissions are keyed by a synthetic origin id
@@ -359,6 +360,7 @@ public final class GRDBMetadataStore: SessionMetadataStore {
             //
             // `AUTOINCREMENT` rather than a bare rowid: retention deletes oldest-first, and a
             // reused rowid would file a new row in front of history it postdates.
+            // Frozen: the pre-rename table name below is part of the persisted schema.
             try db.execute(sql: """
                 CREATE TABLE nash_event (
                   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -380,6 +382,7 @@ public final class GRDBMetadataStore: SessionMetadataStore {
                 );
                 """)
             // Both reads are "this session, newest first", and so is the per-session trim.
+            // Frozen: the pre-rename index and table names are part of the persisted schema.
             try db.execute(sql: "CREATE INDEX idx_nash_event_session ON nash_event(session_id, id);")
         }
         migrator.registerMigration("v36-intelligence-routing") { db in

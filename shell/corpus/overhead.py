@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""Corpus overhead harness for nash (docs/NASH.md §11, M2/M3 gate: <3%).
+"""Corpus overhead harness for hash (docs/HYDRASHELL.md §11, M2/M3 gate: <3%).
 
-Replays the corpus under bash and nash in alternating rounds and compares total
+Replays the corpus under bash and hash in alternating rounds and compares total
 wall-clock **and CPU time** per shell. Only the shell subprocess is measured
 (fixture seeding and filesystem snapshots are outside both clocks). Rounds
 alternate shell order so cache/thermal drift cancels; the reported figures use
 the median round total.
 
 Two measurements, because they answer different questions
-(docs/NASH_STREAM_PERF_PLAN.md §2):
+(docs/HYDRASHELL_STREAM_PERF_PLAN.md §2):
 
   * **wall** is what a single command waits for — the M3 gate.
   * **cpu** (user+sys of the shell and everything it spawned, via `rusage`) is
-    what nash actually spends. The pipe tee runs on its own thread, so on idle
+    what hash actually spends. The pipe tee runs on its own thread, so on idle
     hardware it can add CPU while *costing no wall time at all* — and a
     wall-only harness would report that as free. It is not: the deployed box
     runs many agents at once, where that CPU comes out of everyone's clock.
@@ -21,18 +21,18 @@ Beyond the corpus, `--stream-mb` runs a **throughput** case — hundreds of MB
 across one and two pipe links — which is the shape the tee is optimized for and
 the one the corpus (a few KB per command) cannot see.
 
-Usage: overhead.py [--nash PATH] [--bash PATH] [--corpus PATH] [--rounds N]
+Usage: overhead.py [--hydrashell PATH] [--bash PATH] [--corpus PATH] [--rounds N]
                    [--observe-spool DIR] [--gate PCT] [--stream-mb MB]
-                   [--stream-gate PCT] [--json PATH] [--allow-nash-baseline]
+                   [--stream-gate PCT] [--json PATH] [--allow-hydrashell-baseline]
 
---observe-spool enables nash observation (spool transport) so the measured
+--observe-spool enables hash observation (spool transport) so the measured
 configuration is the deployed one; the env is set identically for bash, where
 it is inert.
 
 The baseline shell must be a *real* bash: on a Nucleic-managed box `/bin/bash`
-IS nash (docs/NASH.md §7), so the default baseline is `/usr/bin/bash.real` and
-a baseline that reports `NUCLEIC_NASH=1` is refused outright — benchmarking
-nash against itself reports ~0% overhead and means nothing.
+IS hash (docs/HYDRASHELL.md §7), so the default baseline is `/usr/bin/bash.real` and
+a baseline that reports `NUCLEIC_HYDRASHELL=1` is refused outright — benchmarking
+hash against itself reports ~0% overhead and means nothing.
 """
 
 import argparse
@@ -48,7 +48,7 @@ import time
 
 from replay import FIXTURES, TIMEOUT_S, seed
 
-#: Where a Nucleic-managed image keeps the real bash after the nash divert.
+#: Where a Nucleic-managed image keeps the real bash after the hash divert.
 DEFAULT_BASH = "/usr/bin/bash.real"
 
 
@@ -64,11 +64,11 @@ def run_timed(shell, cmd, extra_env, workdir=None):
     CPU comes from the delta of `RUSAGE_CHILDREN`, which only counts children
     already reaped — `subprocess.run` waits, and the harness runs one child at a
     time, so the delta is exactly this command's shell and its descendants
-    (including nash's tee and flusher threads).
+    (including hash's tee and flusher threads).
     """
     parent = None
     if workdir is None:
-        parent = tempfile.mkdtemp(prefix="nash-overhead-")
+        parent = tempfile.mkdtemp(prefix="hydrashell-overhead-")
         workdir = os.path.join(parent, "workspace")
         os.makedirs(workdir)
         seed(workdir)
@@ -101,17 +101,17 @@ def run_timed(shell, cmd, extra_env, workdir=None):
     return elapsed, cpu
 
 
-def is_nash(shell):
-    """Whether `shell` is nash wearing another name (docs/NASH.md §2).
+def is_hydrashell(shell):
+    """Whether `shell` is hash wearing another name (docs/HYDRASHELL.md §2).
 
     Probed with a scrubbed environment on purpose: the harness itself is very
-    likely running *under* nash, which exports `NUCLEIC_NASH=1` to everything it
-    spawns — inheriting that would make every shell look like nash. Only a shell
+    likely running *under* hash, which exports `NUCLEIC_HYDRASHELL=1` to everything it
+    spawns — inheriting that would make every shell look like hash. Only a shell
     that sets the variable for itself answers 1 here.
     """
     try:
         out = subprocess.run(
-            [shell, "-c", 'printf %s "${NUCLEIC_NASH-}"'],
+            [shell, "-c", 'printf %s "${NUCLEIC_HYDRASHELL-}"'],
             capture_output=True,
             timeout=30,
             text=True,
@@ -148,28 +148,28 @@ def measure(shell, cmds, extra_env):
     return wall, cpu
 
 
-def percent(nash, bash):
-    """nash's cost over bash's, in percent. Infinite-safe for a zero baseline."""
-    return 100.0 * (nash / bash - 1.0) if bash > 0 else float("nan")
+def percent(hydrashell, bash):
+    """hash's cost over bash's, in percent. Infinite-safe for a zero baseline."""
+    return 100.0 * (hydrashell / bash - 1.0) if bash > 0 else float("nan")
 
 
-def report(label, bash_vals, nash_vals, gate=None):
+def report(label, bash_vals, hydrashell_vals, gate=None):
     """Print (and return) one comparison's medians and percentages."""
     bash_wall = statistics.median(w for w, _ in bash_vals)
     bash_cpu = statistics.median(c for _, c in bash_vals)
-    nash_wall = statistics.median(w for w, _ in nash_vals)
-    nash_cpu = statistics.median(c for _, c in nash_vals)
+    hydrashell_wall = statistics.median(w for w, _ in hydrashell_vals)
+    hydrashell_cpu = statistics.median(c for _, c in hydrashell_vals)
     result = {
         "bash_wall_s": bash_wall,
         "bash_cpu_s": bash_cpu,
-        "nash_wall_s": nash_wall,
-        "nash_cpu_s": nash_cpu,
-        "wall_percent": percent(nash_wall, bash_wall),
-        "cpu_percent": percent(nash_cpu, bash_cpu),
+        "hydrashell_wall_s": hydrashell_wall,
+        "hydrashell_cpu_s": hydrashell_cpu,
+        "wall_percent": percent(hydrashell_wall, bash_wall),
+        "cpu_percent": percent(hydrashell_cpu, bash_cpu),
     }
     print(f"\n{label}")
     print(f"  bash: {bash_wall:.3f}s wall / {bash_cpu:.3f}s cpu")
-    print(f"  nash: {nash_wall:.3f}s wall / {nash_cpu:.3f}s cpu")
+    print(f"  hydrashell: {hydrashell_wall:.3f}s wall / {hydrashell_cpu:.3f}s cpu")
     suffix = f"   (gate: <{gate:.1f}%)" if gate is not None else ""
     print(
         f"  overhead: {result['wall_percent']:+.2f}% wall / "
@@ -180,18 +180,18 @@ def report(label, bash_vals, nash_vals, gate=None):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--nash", default=os.environ.get("NASH_BIN", "nash"))
+    ap.add_argument("--hydrashell", default=os.environ.get("HYDRASHELL_BIN", "hydrashell"))
     ap.add_argument(
         "--bash",
         default=DEFAULT_BASH,
-        help=f"baseline shell — must not be nash (default {DEFAULT_BASH})",
+        help=f"baseline shell — must not be hash (default {DEFAULT_BASH})",
     )
     ap.add_argument(
         "--corpus",
         default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "corpus.jsonl"),
     )
     ap.add_argument("--rounds", type=int, default=5)
-    ap.add_argument("--observe-spool", help="enable nash observation, spooling to this dir")
+    ap.add_argument("--observe-spool", help="enable hash observation, spooling to this dir")
     ap.add_argument("--gate", type=float, default=3.0, help="max corpus wall overhead percent")
     ap.add_argument(
         "--stream-mb",
@@ -206,21 +206,21 @@ def main():
         help="max stream CPU overhead percent (the tee's own cost)",
     )
     ap.add_argument(
-        "--allow-nash-baseline",
+        "--allow-hydrashell-baseline",
         action="store_true",
-        help="benchmark against a nash baseline anyway (produces meaningless numbers)",
+        help="benchmark against a hash baseline anyway (produces meaningless numbers)",
     )
     ap.add_argument("--json", help="also write results to this path")
     args = ap.parse_args()
 
-    # A baseline that is itself nash makes every number here ~0% and hides whatever
+    # A baseline that is itself hash makes every number here ~0% and hides whatever
     # regressed. On a Nucleic box that is the *default* state of /bin/bash, so this is
-    # a refusal rather than a warning (docs/NASH_STREAM_PERF_PLAN.md §regression guard).
-    if is_nash(args.bash) and not args.allow_nash_baseline:
+    # a refusal rather than a warning (docs/HYDRASHELL_STREAM_PERF_PLAN.md §regression guard).
+    if is_hydrashell(args.bash) and not args.allow_hydrashell_baseline:
         print(
-            f"error: baseline shell {args.bash} reports NUCLEIC_NASH=1 — it IS nash.\n"
+            f"error: baseline shell {args.bash} reports NUCLEIC_HYDRASHELL=1 — it IS hash.\n"
             f"       Point --bash at the real bash ({DEFAULT_BASH} on a Nucleic image),\n"
-            "       or pass --allow-nash-baseline if you really mean to compare nash to nash.",
+            "       or pass --allow-hydrashell-baseline if you really mean to compare hash to hash.",
             file=sys.stderr,
         )
         return 2
@@ -238,14 +238,14 @@ def main():
     streams = stream_cases(args.stream_mb) if args.stream_mb > 0 else []
 
     # Warm-up: one untimed pass per shell (page cache, binary load).
-    for shell in (args.bash, args.nash):
+    for shell in (args.bash, args.hydrashell):
         for cmd in cmds[:10]:
             run_timed(shell, cmd, observe_env)
 
-    totals = {"bash": [], "nash": []}
-    stream_totals = {name: {"bash": [], "nash": []} for name, _ in streams}
+    totals = {"bash": [], "hydrashell": []}
+    stream_totals = {name: {"bash": [], "hydrashell": []} for name, _ in streams}
     for round_no in range(args.rounds):
-        order = [("bash", args.bash), ("nash", args.nash)]
+        order = [("bash", args.bash), ("hydrashell", args.hydrashell)]
         if round_no % 2:
             order.reverse()
         for name, shell in order:
@@ -258,11 +258,11 @@ def main():
     corpus = report(
         f"corpus ({len(cmds)} cmds x {args.rounds} rounds)",
         totals["bash"],
-        totals["nash"],
+        totals["hydrashell"],
         gate=args.gate,
     )
     stream_results = {
-        case: report(f"stream {case}", vals["bash"], vals["nash"], gate=args.stream_gate)
+        case: report(f"stream {case}", vals["bash"], vals["hydrashell"], gate=args.stream_gate)
         for case, vals in stream_totals.items()
     }
 
@@ -285,10 +285,10 @@ def main():
                     "stream_gate_percent": args.stream_gate,
                     "observed": bool(args.observe_spool),
                     "bash": args.bash,
-                    "nash": args.nash,
+                    "hydrashell": args.hydrashell,
                     # Kept for readers of the pre-CPU schema.
                     "bash_median_s": corpus["bash_wall_s"],
-                    "nash_median_s": corpus["nash_wall_s"],
+                    "hydrashell_median_s": corpus["hydrashell_wall_s"],
                     "overhead_percent": corpus["wall_percent"],
                 },
                 f,

@@ -1,0 +1,12 @@
+Package: hydrangeaos-keyring
+Version: @VERSION@
+Architecture: all
+Maintainer: Nucleic <accounts@abkslm.com>
+Section: misc
+Priority: optional
+Description: hydrangeaOS apt archive keyring and source entry (HYDRANGEAOS.md §3.2)
+ The hydrangeaOS apt repository's signing public key
+ (/usr/share/keyrings/hydrangeaos-archive-keyring.gpg) plus the deb822 source entry
+ for the version.blakeslee.xyz Debian registry, pinned to its per-owner repository key. Installing this on
+ any Debian-family
+ system enables `apt install hydrangeaos-tier-agent` conversion (HYDRANGEAOS.md §7.3).

@@ -1124,7 +1124,7 @@ extension MacVMEngine {
     }
 
     /// Execute one bounded housekeeping command through either the ordinary registry path or the
-    /// direct base-maintenance instance. Direct execution reuses the same vsock/nash transport.
+    /// direct base-maintenance instance. Direct execution reuses the same vsock/hydrashell transport.
     private func runMDMGuest(
         _ target: MDMGuestTarget, command: String
     ) async throws -> (exitCode: Int32, stdout: String, stderr: String) {

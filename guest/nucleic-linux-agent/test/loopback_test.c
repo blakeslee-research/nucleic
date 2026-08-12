@@ -179,7 +179,7 @@ int main(void) {
     // ---- shell-events: drain a spool dir, then truncate ----
     {
         // Build a throwaway spool dir with two *.jsonl batches (plus a non-matching file to ignore).
-        char dir[] = "/tmp/nash-drain-XXXXXX";
+        char dir[] = "/tmp/hydrashell-drain-XXXXXX";
         CHECK(mkdtemp(dir) != NULL, "shell-events: made temp spool dir");
         char p1[256], p2[256], p3[256];
         snprintf(p1, sizeof p1, "%s/aaa.jsonl", dir);
@@ -228,7 +228,7 @@ int main(void) {
     {
         pthread_t t;
         int c = open_conn(&t);
-        const char *req = "{\"op\":\"shell-events\",\"dir\":\"/tmp/nash-does-not-exist-xyz\"}\n";
+        const char *req = "{\"op\":\"shell-events\",\"dir\":\"/tmp/hydrashell-does-not-exist-xyz\"}\n";
         write(c, req, strlen(req));
         char *reply = read_line_fd(c);
         CHECK(reply && strstr(reply, "\"ok\":true") && strstr(reply, "\"files\":0"),

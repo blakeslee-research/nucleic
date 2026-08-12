@@ -83,7 +83,7 @@ make_helpers() {
   local system_git_exec subtree_shell
   system_git_exec=$($REAL_GIT --exec-path)
 
-  # Some repository test images intentionally install nash as /bin/sh. Git's
+  # Some repository test images intentionally install hydrashell as /bin/sh. Git's
   # contrib subtree script requires standard dot/PATH behavior, so run that
   # one script with Bash while retaining Git's own support-file directory.
   mkdir -p "$ROOT/git-exec"

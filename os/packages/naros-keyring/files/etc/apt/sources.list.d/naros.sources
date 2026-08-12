@@ -1,5 +1,0 @@
-Types: deb
-URIs: https://version.blakeslee.xyz/api/packages/blakeslee-research/debian
-Suites: @CHANNEL@
-Components: main
-Signed-By: /usr/share/keyrings/naros-archive-keyring.gpg

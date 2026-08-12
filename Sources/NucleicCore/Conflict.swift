@@ -239,14 +239,14 @@ public protocol ConflictArbiter: AnyObject, Sendable {
     /// shim or bash-tracer report). The arbiter classifies it and records it into the command
     /// activity feed + structured log. No-op outside Nucleic Control.
     @MainActor func observeCommand(sessionID: SessionID, call: MCPApprovalServer.CommandReportCall) async
-    /// One nash batch of ground-truth events observed for `sessionID` (the `POST /shell-event`
-    /// route, in the order nash emitted them). The arbiter converges exec events onto the
-    /// command/git/gh feeds (docs/NASH.md §9) and records shell state changes. No-op outside
+    /// One hydrashell batch of ground-truth events observed for `sessionID` (the `POST /shell-event`
+    /// route, in the order hydrashell emitted them). The arbiter converges exec events onto the
+    /// command/git/gh feeds (docs/HYDRASHELL.md §9) and records shell state changes. No-op outside
     /// Nucleic Control.
     ///
-    /// Delivered a batch at a time because that is nash's own unit — up to 200 events per post —
+    /// Delivered a batch at a time because that is hydrashell's own unit — up to 200 events per post —
     /// and the arbiter's per-delivery costs (the actor hop, the viewer's ring append and its
-    /// observation invalidation) are what a build storm multiplies (docs/NASH_STREAM_PERF_PLAN.md
+    /// observation invalidation) are what a build storm multiplies (docs/HYDRASHELL_STREAM_PERF_PLAN.md
     /// §P1). ``observeShellEvent(sessionID:call:)`` remains for single-event callers.
     @MainActor func observeShellEvents(sessionID: SessionID, calls: [MCPApprovalServer.ShellReportCall]) async
     /// Try to claim a host-run slot for `sessionID` before a `host_exec` command runs on the shared
@@ -275,7 +275,7 @@ public protocol ConflictArbiter: AnyObject, Sendable {
 }
 
 extension ConflictArbiter {
-    /// One nash event on its own — the same delivery as ``observeShellEvents(sessionID:calls:)``
+    /// One hydrashell event on its own — the same delivery as ``observeShellEvents(sessionID:calls:)``
     /// with a batch of one. For callers that genuinely have a single event (tests, a replay); the
     /// live `/shell-event` route always delivers whole batches.
     @MainActor public func observeShellEvent(

@@ -1,9 +1,0 @@
-[package]
-name = "naros-init"
-version = "0.1.0"
-edition = "2021"
-description = "narOS PID-1 supervisor for container surfaces (docs/NAROS.md §5)"
-license = "MIT"
-
-[dependencies]
-libc = "0.2"

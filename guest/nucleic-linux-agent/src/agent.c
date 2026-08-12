@@ -7,8 +7,8 @@
 //
 //   • ping — capability/readiness handshake (reports protocol version + a synthetic display).
 //   • exec — the streaming shell-exec sub-protocol the host's MacVMExecChannel speaks.
-//   • shell-events — drain nash's spooled shell-event batches (NASH.md §6.2): read the JSONL the
-//     guest's nash writes to /var/spool/nucleic-nash/*.jsonl, hand them to the host (base64), and
+//   • shell-events — drain hydrashell's spooled shell-event batches (HYDRASHELL.md §6.2): read the JSONL the
+//     guest's hydrashell writes to /var/spool/nucleic-hydrashell/*.jsonl, hand them to the host (base64), and
 //     truncate what was delivered. One request → one reply; the host polls it after each exec.
 //
 // Transport: NDJSON over AF_VSOCK port 2035 — one JSON request object per line, one JSON reply per
@@ -361,11 +361,11 @@ static int send_ping_reply(int fd) {
     return write_all(fd, reply, sizeof(reply) - 1);
 }
 
-// ---- shell-events (nash spool drain) ---------------------------------------------------------------
+// ---- shell-events (hydrashell spool drain) ---------------------------------------------------------------
 
-// Where nash writes its spooled shell-event batches when it cannot reach the host directly
-// (NASH.md §6.2). One *.jsonl file per nash process; each line is one `shell-batch` JSON envelope.
-#define SHELL_SPOOL_DEFAULT "/var/spool/nucleic-nash"
+// Where hydrashell writes its spooled shell-event batches when it cannot reach the host directly
+// (HYDRASHELL.md §6.2). One *.jsonl file per hydrashell process; each line is one `shell-batch` JSON envelope.
+#define SHELL_SPOOL_DEFAULT "/var/spool/nucleic-hydrashell"
 // Soft cap on bytes returned in one drain reply. The host re-polls, so exceeding this just splits the
 // backlog across polls; a single file larger than this is still drained whole to guarantee progress.
 #define SHELL_DRAIN_CAP (4u * 1024u * 1024u)
@@ -406,8 +406,8 @@ static int read_file_capped(const char *path, unsigned char **out, size_t *outle
     return 0;
 }
 
-// Drain nash's spool directory. Request fields (all optional):
-//   "dir"       — spool directory (default /var/spool/nucleic-nash)
+// Drain hydrashell's spool directory. Request fields (all optional):
+//   "dir"       — spool directory (default /var/spool/nucleic-hydrashell)
 //   "maxBytes"  — cap on bytes returned this poll (default SHELL_DRAIN_CAP)
 //   "truncate"  — nonzero to delete fully-drained files after the reply is sent (default: keep)
 // Reply: {"ok":true,"files":<n>,"bytes":<n>,"truncated":<bool>,"events":"<base64 concatenated JSONL>"}.
@@ -833,11 +833,11 @@ int main(void) {
     // A peer that vanishes mid-write must not kill us — writes surface EPIPE instead.
     signal(SIGPIPE, SIG_IGN);
 
-    // Turn on nash's spool-based observation for every shell we exec (NASH.md §6.2). nash reads these
-    // at startup, and since we exec `/bin/sh` (→ nash under narOS) inheriting our environment, the
+    // Turn on hydrashell's spool-based observation for every shell we exec (HYDRASHELL.md §6.2). hydrashell reads these
+    // at startup, and since we exec `/bin/sh` (→ hydrashell under hydrangeaOS) inheriting our environment, the
     // top-level shell of each command spools its events to SHELL_SPOOL_DEFAULT, where the host's
     // `shell-events` drain collects them. `setenv(…, 0)` won't clobber an override from the unit/env,
-    // and the vars are inert when the guest shell isn't nash (plain bash/dash ignore them).
+    // and the vars are inert when the guest shell isn't hydrashell (plain bash/dash ignore them).
     setenv("NUCLEIC_SHELL_SPOOL", SHELL_SPOOL_DEFAULT, 0);
     setenv("NUCLEIC_SHELL_CAPTURE", "tap", 0);
 

@@ -1,0 +1,19 @@
+[package]
+name = "hydrashell"
+version = "0.1.0"
+edition = "2021"
+description = "hash — Hydrangea agent shell (brush fork)"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "hydrashell"
+path = "src/main.rs"
+
+[dependencies]
+brush-shell = { path = "../../third_party/brush/brush-shell" }
+brush-parser = { path = "../../third_party/brush/brush-parser" }
+hydrashell-observe = { path = "../hydrashell-observe" }
+
+[dev-dependencies]
+serde_json = "1"

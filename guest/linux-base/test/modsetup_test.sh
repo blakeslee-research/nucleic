@@ -13,15 +13,15 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
 REAL_REL="7.0.0-28-generic"
-TAGGED_REL="7.0.0-28-generic-naros26.07"
+TAGGED_REL="7.0.0-28-generic-hydrangeaos26.07"
 
 # --- PATH shims ---------------------------------------------------------------------------------
 mkdir -p "$work/bin"
-# naros-identity semantics: `uname -r` reports the tagged release; NAROS_UNAME_PASSTHROUGH=1
+# hydrangeaos-identity semantics: `uname -r` reports the tagged release; HYDRANGEAOS_UNAME_PASSTHROUGH=1
 # reveals the real one. UNAME_MODE=plain models a stock (untagged) rootfs.
 cat > "$work/bin/uname" <<EOF
 #!/bin/sh
-if [ "\${UNAME_MODE:-tagged}" = plain ] || [ -n "\${NAROS_UNAME_PASSTHROUGH:-}" ]; then
+if [ "\${UNAME_MODE:-tagged}" = plain ] || [ -n "\${HYDRANGEAOS_UNAME_PASSTHROUGH:-}" ]; then
     echo "$REAL_REL"
 else
     echo "$TAGGED_REL"
@@ -50,7 +50,7 @@ export NUCLEIC_MODROOT="$work/m1"
 mkdir -p "$NUCLEIC_MODROOT/$REAL_REL"
 run
 [ "$(readlink "$NUCLEIC_MODROOT/$TAGGED_REL")" = "$NUCLEIC_MODROOT/$REAL_REL" ] \
-    || fail "tagged alias not created (the naros-identity race fix)"
+    || fail "tagged alias not created (the hydrangeaos-identity race fix)"
 grep -q "depmod $TAGGED_REL" "$work/calls" || fail "depmod not run for the tagged release"
 grep -q "modprobe vmw_vsock_virtio_transport" "$work/calls" || fail "vsock transport not probed"
 echo "$out" | grep -q "vsock transport loaded" || fail "no vsock success report"

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# narOS rootfs builder (NAROS.md §2.2): mmdebstrap against the pinned Debian snapshot,
+# hydrangeaOS rootfs builder (HYDRANGEAOS.md §2.2): mmdebstrap against the pinned Debian snapshot,
 # plus (optionally) the local Nucleic package pool. Produces a rootfs tar that CI turns
-# into an OCI image (naros-base/…) or the VM payload tarball.
+# into an OCI image (hydrangeaos-base/…) or the VM payload tarball.
 #
 #   build-rootfs.sh <tier> <arch> [--pool DIR] [--out DIR] [--channel edge|stable]
 #
@@ -14,7 +14,7 @@ TIER="${1:?usage: build-rootfs.sh <tier> <arch> [--pool DIR] [--out DIR] [--chan
 ARCH="${2:?missing arch (arm64|amd64)}"
 shift 2
 
-POOL="" OUT="$OS_DIR/dist" CHANNEL="${NAROS_CHANNEL:-edge}"
+POOL="" OUT="$OS_DIR/dist" CHANNEL="${HYDRANGEAOS_CHANNEL:-edge}"
 while [ $# -gt 0 ]; do
   case "$1" in
     --pool) POOL="$(cd "$2" && pwd)"; shift 2 ;;
@@ -25,7 +25,7 @@ while [ $# -gt 0 ]; do
 done
 
 VERSION="$(cat "$OS_DIR/VERSION")"
-# Per-flavor base (NAROS.md §7.4): the VM DESKTOP flavor (N5) builds entirely from a pinned
+# Per-flavor base (HYDRANGEAOS.md §7.4): the VM DESKTOP flavor (N5) builds entirely from a pinned
 # Debian FORKY (testing) snapshot for GNOME 50 — trixie ships only GNOME 48 — while every
 # other tier, including the HEADLESS VM, stays on the trixie snapshot. One coherent pocket per
 # rootfs, no trixie/forky ABI mixing. VARIANT is the os-release identity class
@@ -66,9 +66,9 @@ if [ -n "$POOL" ]; then
     (cd "$POOL" && dpkg-scanpackages --multiversion . > Packages)
   fi
   # Late packages (profiles/<tier>.late-pkgs) install via a finish hook AFTER every
-  # Debian package is configured — mandatory for nash-default-shell: apt's configure
+  # Debian package is configured — mandatory for hydrashell-default-shell: apt's configure
   # order is not deterministic, so a mid-transaction divert would run the remaining
-  # Debian postinsts under nash (observed: ca-certificates' UTF-8 filenames mangled).
+  # Debian postinsts under hydrashell (observed: ca-certificates' UTF-8 filenames mangled).
   # The divert must be the image's final configure step.
   LATE_DEBS=()
   LPROFILE="$OS_DIR/mkimage/profiles/$TIER.late-pkgs"
@@ -77,7 +77,7 @@ if [ -n "$POOL" ]; then
       deb="$(ls "$POOL/${pkg}_"*.deb 2>/dev/null | head -1)"
       if [ -n "$deb" ]; then
         LATE_DEBS+=("$deb")
-      elif [ "${NAROS_STRICT:-0}" = "1" ]; then
+      elif [ "${HYDRANGEAOS_STRICT:-0}" = "1" ]; then
         echo "ERROR: late package $pkg absent from pool" >&2; exit 1
       else
         echo "WARNING: late package $pkg absent from pool — building WITHOUT it" >&2
@@ -85,15 +85,15 @@ if [ -n "$POOL" ]; then
     done < <(grep -vE '^\s*(#|$)' "$LPROFILE")
   fi
 
-  NPROFILE="$OS_DIR/mkimage/profiles/$TIER.naros-pkgs"
+  NPROFILE="$OS_DIR/mkimage/profiles/$TIER.hydrangeaos-pkgs"
   if [ -f "$NPROFILE" ]; then
     # Only request packages the pool actually carries: local builds legitimately lack
-    # some (e.g. naros-keyring without the signing key). Loud per-package warning;
-    # NAROS_STRICT=1 (CI) turns any gap into a hard failure.
+    # some (e.g. hydrangeaos-keyring without the signing key). Loud per-package warning;
+    # HYDRANGEAOS_STRICT=1 (CI) turns any gap into a hard failure.
     while IFS= read -r pkg; do
       if grep -qx "Package: $pkg" "$POOL/Packages"; then
         INCLUDE="$INCLUDE,$pkg"
-      elif [ "${NAROS_STRICT:-0}" = "1" ]; then
+      elif [ "${HYDRANGEAOS_STRICT:-0}" = "1" ]; then
         echo "ERROR: $pkg requested by $TIER tier but absent from pool" >&2; exit 1
       else
         echo "WARNING: $pkg absent from pool — building WITHOUT it" >&2
@@ -104,11 +104,11 @@ if [ -n "$POOL" ]; then
 fi
 
 mkdir -p "$OUT"
-TAR="$OUT/naros-$TIER-$VERSION-$ARCH.tar"
+TAR="$OUT/hydrangeaos-$TIER-$VERSION-$ARCH.tar"
 
-export NAROS_TIER="$TIER" NAROS_VERSION="$VERSION" NAROS_ARCH="$ARCH" \
-       NAROS_CHANNEL="$CHANNEL" NAROS_SNAPSHOT="$SNAPSHOT" NAROS_SUITE="$SUITE" \
-       NAROS_VARIANT="$VARIANT" NAROS_FLAVOR="$FLAVOR"
+export HYDRANGEAOS_TIER="$TIER" HYDRANGEAOS_VERSION="$VERSION" HYDRANGEAOS_ARCH="$ARCH" \
+       HYDRANGEAOS_CHANNEL="$CHANNEL" HYDRANGEAOS_SNAPSHOT="$SNAPSHOT" HYDRANGEAOS_SUITE="$SUITE" \
+       HYDRANGEAOS_VARIANT="$VARIANT" HYDRANGEAOS_FLAVOR="$FLAVOR"
 
 HOOKS=()
 if [ "${#LATE_DEBS[@]}" -gt 0 ]; then
@@ -123,7 +123,7 @@ if [ "${#LATE_DEBS[@]}" -gt 0 ]; then
 fi
 HOOKS+=(--customize-hook="$OS_DIR/mkimage/hooks/00-identity.sh"' "$1"')
 
-echo "narOS $VERSION/$CHANNEL: tier=$TIER arch=$ARCH snapshot=$SNAPSHOT pool=${POOL:-none}"
+echo "hydrangeaOS $VERSION/$CHANNEL: tier=$TIER arch=$ARCH snapshot=$SNAPSHOT pool=${POOL:-none}"
 mmdebstrap \
   --architectures="$ARCH" \
   --variant=apt \

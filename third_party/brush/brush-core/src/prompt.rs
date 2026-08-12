@@ -87,7 +87,7 @@ fn format_prompt_piece(
             if users::is_root() {
                 "#".to_owned()
             } else {
-                // nash: the interactive shell symbol is the atom sign (U+269B) rather than `$`.
+                // hydrashell: the interactive shell symbol is the atom sign (U+269B) rather than `$`.
                 "\u{269B}".to_owned()
             }
         }

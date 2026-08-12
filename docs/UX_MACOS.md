@@ -214,7 +214,7 @@ the only surface that delivers a real push notification (UX_IOS §5.1).
 > **Status note (2026-08-07):** §8 and §9 describe the original three-column app and are
 > *incomplete*, not wrong — the surfaces they map still exist and still hold no canonical state,
 > but the shipped app has grown several more that this doc has never covered: the panel system
-> (Orchestra/subagents, VM monitor + PiP, terminal, editor, file explorer, plan, Nash viewer,
+> (Orchestra/subagents, VM monitor + PiP, terminal, editor, file explorer, plan, hash viewer,
 > Hydrangea and mesh viewers — `Sources/NucleicApp/Panels/`), the **Intelligence rail/slider**
 > (`IntelligenceSlider.swift`; see UX_IOS §4.1 for the phone port), **quota cards**
 > (`QuotaIndicator.swift`), and **nvrsion** ([NVRSION.md](NVRSION.md)). Each is documented in its

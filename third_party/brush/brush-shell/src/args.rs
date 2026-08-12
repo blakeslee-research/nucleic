@@ -14,14 +14,14 @@ brush is distributed under the terms of the MIT license. If you encounter any is
 
 For more information, visit https://brush.sh.";
 
-// nash: rebranded usage/version strings for the Nucleic agent shell fork.
+// hydrashell: rebranded usage/version strings for the Nucleic agent shell fork.
 const USAGE: &str = color_print::cstr!(
-    "<bold>nash</bold> <italics>[OPTIONS]</italics>... <italics>[SCRIPT_PATH [SCRIPT_ARGS]...]</italics>"
+    "<bold>hydrashell</bold> <italics>[OPTIONS]</italics>... <italics>[SCRIPT_PATH [SCRIPT_ARGS]...]</italics>"
 );
 
 const VERSION: &str = const_format::concatcp!(
     productinfo::PRODUCT_VERSION,
-    " (Nucleic agent shell, brush fork; ",
+    " (Hydrangea agent shell, brush fork; ",
     productinfo::PRODUCT_GIT_VERSION,
     ")"
 );

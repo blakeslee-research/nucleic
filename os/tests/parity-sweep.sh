@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Tool-inventory parity sweep (NAROS.md §10.3): nothing agents rely on may silently
-# vanish when the default sandbox image moves from nucleic-sandbox:v7 to naros-agent.
+# Tool-inventory parity sweep (HYDRANGEAOS.md §10.3): nothing agents rely on may silently
+# vanish when the default sandbox image moves from nucleic-sandbox:v7 to hydrangeaos-agent.
 #
 #   parity-sweep.sh <candidate-image> <reference-image> [--allow FILE]
 #
@@ -25,7 +25,7 @@ while [ $# -gt 0 ]; do
 done
 
 # Every executable name reachable on the image's default PATH. --entrypoint /bin/sh is
-# nash in naros images and dash in the v7 base — the script is portable to both.
+# hydrashell in hydrangeaos images and dash in the v7 base — the script is portable to both.
 path_inventory() {
   docker run --rm --entrypoint /bin/sh "$1" -c \
     'for d in $(echo "$PATH" | tr : " "); do ls -1 "$d" 2>/dev/null; done | sort -u'

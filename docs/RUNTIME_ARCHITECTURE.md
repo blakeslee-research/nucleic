@@ -146,7 +146,7 @@ ten tables it creates:
 | `cast_event` | v27 | Mesh casts published here and mirrored from peers; the primary key *is* the mesh-wide cast identity. |
 | `mesh_dispatch` | v28 | Durable queue of chats parked for a mesh runner that wasn't free yet. |
 | `tool_summary` | v34 | Cached on-device-model tool-call summary lines, keyed by `tool_call_id`. Pure cache. |
-| `nash_event` | v35 | Nash build/run telemetry events (retention-swept, `AUTOINCREMENT` id). |
+| `hydrashell_event` | v35 | hash build/run telemetry events (retention-swept, `AUTOINCREMENT` id). |
 
 Two things this doc once listed as tables are **not** in SQLite:
 

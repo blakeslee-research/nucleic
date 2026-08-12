@@ -144,13 +144,13 @@ public struct ContainerSpec: Sendable, Equatable {
     /// Must match the `NUCLEIC_PROXY_BRIDGE_PORT` default in `control-bridge.js`.
     public static let proxyBridgePort: UInt16 = 9098
 
-    /// The uid the narOS agent image bakes for its `agent` user (NAROS.md §6.1) — chosen to equal
+    /// The uid the hydrangeaOS agent image bakes for its `agent` user (HYDRANGEAOS.md §6.1) — chosen to equal
     /// `getuid()` on a default single-user Mac, the value `SessionController` passes as `runAsUID`,
     /// so the baked passwd entry and host-side seeding agree without an appended entry. Keep in
     /// lockstep with `os/images/agent/Dockerfile`'s `useradd --uid` (CI smoke asserts the image
     /// side; `ContainerSpecTests` asserts this side). A host uid that differs (a second macOS
     /// user account) still works — seeding appends a passwd entry for it, as it always has.
-    public static let narosAgentUID = 501
+    public static let hydrangeaosAgentUID = 501
 
     public init(
         name: String,

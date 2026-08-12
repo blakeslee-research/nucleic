@@ -2,11 +2,11 @@
 [extend]
 useDefault = true
 
-# nash exercises its own credential redactor with these exact inert fixtures.
+# hydrashell exercises its own credential redactor with these exact inert fixtures.
 # Match only the literal fixture values so every other value, file, and commit
 # remains subject to the default rules.
 [[allowlists]]
-description = "Synthetic nash credential-redaction fixtures"
+description = "Synthetic hydrashell credential-redaction fixtures"
 regexTarget = "match"
 regexes = [
   '''ghp_0123456789abcdefghij''',

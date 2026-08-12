@@ -30,9 +30,9 @@ third_party/TailscaleKit/TailscaleKit.xcframework
 # Apple AuthKeys
 AuthKey*
 
-# nash observe test artifact (placeholder token file) — never re-commit if a test
+# hydrashell observe test artifact (placeholder token file) — never re-commit if a test
 # ever writes relative `creds.txt` under the package cwd again.
-shell/nash/creds.txt
+shell/hydrashell/creds.txt
 
 # nucleic-smoke scratch (runner smoke tests stage transient state — incl. credentials — here;
 # never tracked).

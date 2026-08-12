@@ -2303,11 +2303,11 @@ import Testing
     }
 }
 
-/// Decoding tests for the nash `shell-batch` body (`POST /shell-event`; docs/NASH.md §6.1).
+/// Decoding tests for the hydrashell `shell-batch` body (`POST /shell-event`; docs/HYDRASHELL.md §6.1).
 @Suite struct ShellReportParsingTests {
     func batch(_ events: [JSONValue]) -> JSONValue {
         .object([
-            "type": .string("shell-batch"), "source": .string("nash"),
+            "type": .string("shell-batch"), "source": .string("hydrashell"),
             "sessionId": .string("sess-1"), "shellId": .string("ab-12"),
             "environmentKind": .string("container"),
             "environmentId": .string("container:scratch-build"),
@@ -2328,7 +2328,7 @@ import Testing
             ]))
         #expect(calls.count == 1)
         #expect(calls[0].sessionID == "sess-1")
-        #expect(calls[0].environment == NashEnvironment.container(name: "scratch-build"))
+        #expect(calls[0].environment == HydrashellEnvironment.container(name: "scratch-build"))
         #expect(
             calls[0].kind
                 == .exec(
@@ -2336,7 +2336,7 @@ import Testing
                     pipeline: nil))
     }
 
-    /// The in-flight half of a command (docs/NASH.md §5.1): announced while it runs, joined to its
+    /// The in-flight half of a command (docs/HYDRASHELL.md §5.1): announced while it runs, joined to its
     /// completion by the gate token both events carry.
     @Test func decodesExecStartEvent() throws {
         let calls = MCPApprovalServer.parseShellBatch(
@@ -2369,7 +2369,7 @@ import Testing
             calls[0].kind
                 == .execStart(
                     argv: ["make", "-j8"], cwd: "/workspace", elapsedMs: 413,
-                    pipeline: NashPipelineSlot(id: 2, index: 0, length: 2)))
+                    pipeline: HydrashellPipelineSlot(id: 2, index: 0, length: 2)))
         #expect(calls[2].kind == .execStart(argv: ["ls"], cwd: "/", elapsedMs: 0, pipeline: nil))
         // The join: same shell, same token, so the row that was spinning becomes the finished one.
         #expect(calls[0].execToken == 9)
@@ -2396,7 +2396,7 @@ import Testing
             calls[0].kind
                 == .exec(
                     argv: ["sh"], cwd: "/workspace", exitCode: 0, durationMs: nil,
-                    pipeline: NashPipelineSlot(id: 4, index: 1, length: 2)))
+                    pipeline: HydrashellPipelineSlot(id: 4, index: 1, length: 2)))
     }
 
     /// A malformed or absent slot means "not in a pipeline" — the case for almost every command —
@@ -2483,15 +2483,15 @@ import Testing
         #expect(calls[3].kind == .dropped(count: 7))
     }
 
-    /// `policy` events (docs/NASH.md §4.3) are how a bypass attempt reaches the feed: an agent
-    /// that sets nash's old kill switch in its own environment gets an `ignored` row instead of a
+    /// `policy` events (docs/HYDRASHELL.md §4.3) are how a bypass attempt reaches the feed: an agent
+    /// that sets hydrashell's old kill switch in its own environment gets an `ignored` row instead of a
     /// shell that quietly stopped reporting. The `honored` twin records the operator break-glass.
     @Test func decodesPolicyEvents() throws {
         let calls = MCPApprovalServer.parseShellBatch(
             batch([
                 .object([
                     "kind": .string("policy"), "seq": .number(1), "ts": .number(1),
-                    "lever": .string("NUCLEIC_NASH_DISABLE"), "value": .string("1"),
+                    "lever": .string("NUCLEIC_HYDRASHELL_DISABLE"), "value": .string("1"),
                     "action": .string("ignored"), "note": .string("read only from the policy file"),
                 ]),
                 .object([
@@ -2509,7 +2509,7 @@ import Testing
         #expect(
             calls[0].kind
                 == .policy(
-                    lever: "NUCLEIC_NASH_DISABLE", value: "1", action: "ignored",
+                    lever: "NUCLEIC_HYDRASHELL_DISABLE", value: "1", action: "ignored",
                     note: "read only from the policy file"))
         #expect(
             calls[1].kind
@@ -2611,7 +2611,7 @@ import Testing
         #expect(notBatch.isEmpty)
     }
 
-    /// The Linux-VM drain path (docs/NASH.md §6.2, §7.4, M4): nash inside a VM spools batches to disk
+    /// The Linux-VM drain path (docs/HYDRASHELL.md §6.2, §7.4, M4): hydrashell inside a VM spools batches to disk
     /// and the guest agent hands them back as base64 NDJSON. `decodeBatches` splits that blob back into
     /// `shell-batch` objects — one per line — which then run through `parseShellBatch` exactly as the
     /// container `/shell-event` route does. A partial trailing line (a batch the guest caught mid-write)

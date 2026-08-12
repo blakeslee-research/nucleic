@@ -523,7 +523,7 @@ public actor SessionController {
 
     /// The build-environment guidance text. Separated from `environmentSystemPrompt` so it can be
     /// unit-tested without standing up a full controller. Describes the container's own toolchain
-    /// (Node/npm, Python/pip, make/gcc, and — since narOS 26.07 — a Linux Swift toolchain at
+    /// (Node/npm, Python/pip, make/gcc, and — since hydrangeaOS 26.07 — a Linux Swift toolchain at
     /// `/opt/swift`; see os/images/agent/Dockerfile) and routes *Apple-SDK* builds (SwiftUI/AppKit,
     /// `xcodebuild`, `codesign`) to the host via `host_exec` when that's permitted. The Swift split
     /// is the point: pure-Swift packages build in-container, anything importing an Apple framework
@@ -1083,26 +1083,26 @@ public actor SessionController {
         // The agent process is exec'd with a raw argv (`ContainerEngine.exec` sets
         // `environmentVariables` outright, and ContainerEngine ignores OCI image env), so unlike
         // Nucleic's own container commands — which go through `CommandInterceptor.agentShellArgv`
-        // and pick this up from `/etc/profile.d/naros-env.sh` under `nash -l` — it never sources a
+        // and pick this up from `/etc/profile.d/hydrangeaos-env.sh` under `hydrashell -l` — it never sources a
         // login shell. With no PATH set it fell back to the libc default, leaving the image's baked
         // toolchains (cargo/rustup, Go, the mise shims) invisible to every Bash tool call. Pin the
-        // narOS agent-tier PATH here so all four containerized backends get it; host runs have no
+        // hydrangeaOS agent-tier PATH here so all four containerized backends get it; host runs have no
         // ContainerSpec and keep `LoginShellPATH`'s host-derived value.
         //
-        // `/usr/local/bin` leads — ahead of the mise shims, unlike naros-env.sh — so the
+        // `/usr/local/bin` leads — ahead of the mise shims, unlike hydrangeaos-env.sh — so the
         // root-installed git/gh interceptor shims can never be shadowed by a managed toolchain of
         // the same name; that interception feeds the conflict coordinator and isn't optional.
-        // Keep in sync with os/images/agent/files/etc/profile.d/naros-env.sh.
+        // Keep in sync with os/images/agent/files/etc/profile.d/hydrangeaos-env.sh.
         env["PATH"] =
             "/usr/local/bin:/opt/mise/shims:/opt/cache/cargo/bin:/usr/local/go/bin"
             + ":/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin"
         #if os(Windows)
         // No POSIX identity to mirror: the host has no uid, and the guest runs under WSL rather
-        // than under a mount owned by the host user. Use the uid/gid narOS bakes for its `agent`
+        // than under a mount owned by the host user. Use the uid/gid hydrangeaOS bakes for its `agent`
         // user, so the passwd entry the image already carries matches and no entry has to be
-        // appended (docs/NAROS.md §6.1, docs/WINDOWS_PORT.md §3.2).
-        let hostUID = ContainerSpec.narosAgentUID
-        let hostGID = ContainerSpec.narosAgentUID
+        // appended (docs/HYDRANGEAOS.md §6.1, docs/WINDOWS_PORT.md §3.2).
+        let hostUID = ContainerSpec.hydrangeaosAgentUID
+        let hostGID = ContainerSpec.hydrangeaosAgentUID
         #else
         let hostUID = Int(getuid())
         let hostGID = Int(getgid())

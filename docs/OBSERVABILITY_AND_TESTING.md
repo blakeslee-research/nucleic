@@ -230,10 +230,10 @@ existed, which made this the most misleading paragraph in the docs. Reality:
   of `swift-package` and survives its parent. The wrapper's own header documents the nine-hour
   wedge that motivated it (2026-08-03).
 - **`.github/workflows/` builds artifacts, not the app.** The seven workflows there —
-  `kernel-image`, `linux-vm-agents`, `naros`, `nash`, `runner-deploy`, `runner-image`,
-  `sandbox-image` — publish the sandbox/VM kernel and images, the narOS apt repo and OCI images,
-  the darwin `nash` binary, and the runner Worker. Several gate on *their own* tests (e.g.
-  `nash.yml` runs the nash + nash-observe suites natively before publishing). None of them
+  `kernel-image`, `linux-vm-agents`, `hydrangeaos`, `hydrashell`, `runner-deploy`, `runner-image`,
+  `sandbox-image` — publish the sandbox/VM kernel and images, the hydrangeaOS apt repo and OCI images,
+  the darwin `hydrashell` binary, and the runner Worker. Several gate on *their own* tests (e.g.
+  `hydrashell.yml` runs the hydrashell + hydrashell-observe suites natively before publishing). None of them
   builds or tests the macOS app, `NucleicCore`, or `NucleicProtocol`.
 - The Cloudflare halves have their own local targets: `make edge-test`, `make runner-test`.
 

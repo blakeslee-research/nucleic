@@ -65,7 +65,7 @@ public struct CommandInterceptorEvent: Identifiable, Sendable, Equatable {
     public enum Source: String, Sendable, Equatable {
         case shim     // the per-command Node shim — carries capped stdout/stderr
         case tracer   // the bash BASH_ENV tracer — metadata only (line/cwd/exit/duration)
-        case nash     // the nash agent shell's exec gate — structured argv, metadata only
+        case hydrashell     // the hydrashell agent shell's exec gate — structured argv, metadata only
     }
 
     public let id: UUID

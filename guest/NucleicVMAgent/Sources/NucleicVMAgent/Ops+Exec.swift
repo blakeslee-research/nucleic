@@ -7,20 +7,20 @@ extension ConnectionHandler {
     /// host→guest `stdin`/`signal`/`eof` frames to the child. Owns ``fd`` for the whole run; the caller
     /// closes the connection afterwards (exec connections are single-use).
     ///
-    /// The command runs under **nash** (`/usr/local/bin/nash -lc`) — the ONLY shell the exec surface
-    /// offers (docs/NASH.md §7.5, locked): a guest without nash replies with an actionable
-    /// `spawnError` instead of degrading to another shell (provisioning hard-requires nash, so that
+    /// The command runs under **hydrashell** (`/usr/local/bin/hydrashell -lc`) — the ONLY shell the exec surface
+    /// offers (docs/HYDRASHELL.md §7.5, locked): a guest without hydrashell replies with an actionable
+    /// `spawnError` instead of degrading to another shell (provisioning hard-requires hydrashell, so that
     /// only happens on a stale base). The lone exception is the in-guest operator break-glass
-    /// `disable=1` in the root-owned `NashPolicy` file (§4.1, §4.3 — not an env var, which the
+    /// `disable=1` in the root-owned `HydrashellPolicy` file (§4.1, §4.3 — not an env var, which the
     /// agent could set for itself). The toolchain PATH resolves via `/etc/profile.d`, which
-    /// provisioning mirrors from `/etc/zshenv` for nash's `-l` sourcing — so
+    /// provisioning mirrors from `/etc/zshenv` for hydrashell's `-l` sourcing — so
     /// `xcodebuild`/`brew`/`node` resolve as before. The host has already composed any working
     /// directory + env exports into the script.
     ///
     /// All streaming/spawn/signal mechanics live in ``ExecSession`` (VMAgentCore) so the tests can
     /// drive a real session over a socketpair. The session spawns the shell as its own process-group
     /// leader and never lets surviving descendants hold the exit frame hostage — the two properties
-    /// that keep `mac_vm_exec` from wedging (NASH.md §7.5).
+    /// that keep `mac_vm_exec` from wedging (HYDRASHELL.md §7.5).
     func runExec(requestLine: Data) {
         guard
             let parsed = try? JSONSerialization.jsonObject(with: requestLine),

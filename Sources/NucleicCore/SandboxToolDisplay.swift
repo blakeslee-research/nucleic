@@ -3,7 +3,7 @@ import NucleicProtocol
 
 /// Presentation for Nucleic's own sandbox-escape tools — the macOS/Linux VM pair, their
 /// computer-use siblings, and `linux_container` — plus the shell tool, whose wire name is
-/// still Claude Code's `Bash` but which runs nash (the Nucleic agent shell, see `docs/NASH.md`)
+/// still Claude Code's `Bash` but which runs hydrashell (the Hydrangea agent shell, see `docs/HYDRASHELL.md`)
 /// on every surface we control. The rename lives here rather than at the match sites so the
 /// wire vocabulary stays exactly what the backends emit and only the *presentation* moves.
 ///
@@ -50,9 +50,9 @@ public enum SandboxToolDisplay {
     /// to the tool name unchanged.
     public static func label(for toolName: String) -> String? {
         switch bareName(toolName) {
-        // The wire name is Claude Code's, but the shell behind it is nash.
-        case "Bash":                                            "Nash"
-        case "BashOutput":                                      "Nash output"
+        // The wire name is Claude Code's, but the shell behind it is hydrashell.
+        case "Bash":                                            "hash"
+        case "BashOutput":                                      "hash output"
         case MCPApprovalServer.copyArtifactToolName:             "Copy artifact"
         case MCPApprovalServer.macVMExecToolName:               "macOS VM"
         case MCPApprovalServer.macVMControlToolName:            "macOS VM"

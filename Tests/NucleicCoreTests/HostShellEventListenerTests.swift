@@ -3,9 +3,9 @@ import Testing
 
 @testable import NucleicCore
 
-/// End-to-end tests for the app-scoped `/shell-event` listener (docs/NASH.md §7.7.3, §10.6):
+/// End-to-end tests for the app-scoped `/shell-event` listener (docs/HYDRASHELL.md §7.7.3, §10.6):
 /// events reach the sink tagged with the registering spawn's synthetic origin id, and the
-/// listener refuses a wrong or retired bearer token. Real loopback HTTP — the wire nash speaks.
+/// listener refuses a wrong or retired bearer token. Real loopback HTTP — the wire hydrashell speaks.
 @Suite struct HostShellEventListenerTests {
 
     private func post(
@@ -22,7 +22,7 @@ import Testing
 
     private func execBatch() -> [String: Any] {
         [
-            "type": "shell-batch", "source": "nash", "shellId": "ab-12",
+            "type": "shell-batch", "source": "hydrashell", "shellId": "ab-12",
             "events": [
                 [
                     "kind": "exec", "seq": 1, "ts": 1,

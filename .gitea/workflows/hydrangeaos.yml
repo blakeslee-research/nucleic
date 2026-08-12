@@ -1,0 +1,563 @@
+name: Build hydrangeaOS
+
+# hydrangeaOS build pipeline (docs/HYDRANGEAOS.md §8): Rust binaries (hydrashell, hydrangeaos-init) → Nucleic
+# .debs → Gitea Debian registry + signed apt repo (R2) → mmdebstrap hydrangeaos-base
+# rootfs per arch → hydrangeaos-agent OCI layer (os/images/agent) with smoke + parity-sweep
+# gates → OCI images on GHCR. GHCR is the primary image registry by owner decision:
+# this residential-IP Gitea instance cannot be grey-clouded, and its Cloudflare
+# ~100 MB request-body cap is confirmed; docker-imported whole-rootfs layers exceed it.
+#
+# Channels: pushes to dev build `edge`; the weekly cron refreshes `edge` with a new
+# snapshot date implicitly only when SNAPSHOT is bumped (snapshot stays pinned in-tree —
+# reproducibility over freshness); `stable` is cut via workflow_dispatch. Images push
+# only from dev/main/dispatch, never from PRs.
+#
+# Secrets (all optional — jobs degrade to unsigned/unpublished artifacts without them):
+#   HYDRANGEAOS_APT_SIGNING_KEY / HYDRANGEAOS_APT_KEYID   ascii-armored private key + key id
+#   BR_PACKAGES_USER / BR_PACKAGES_TOKEN package-publishing user + PAT
+#   GHCR_USER / GHCR_TOKEN                    primary image-registry publisher credentials
+#   R2_ACCOUNT_ID / R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY / R2_BUCKET
+#   R2_JURISDICTION                  optional: default, eu, or fedramp
+
+on:
+  push:
+    branches: [main, dev]
+    paths:
+      - os/**
+      - shell/**
+      - .gitea/workflows/hydrangeaos.yml
+  schedule:
+    # Gitea cron fires from the DEFAULT branch copy of this workflow.
+    - cron: "17 6 * * 1" # weekly edge rebuild
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "Release channel"
+        type: choice
+        options: [edge, stable]
+        default: edge
+
+env:
+  CHANNEL: ${{ inputs.channel || 'edge' }}
+
+# Serialize the whole publish graph so cron and push runs cannot race R2 or aliases.
+concurrency:
+  group: hydrangeaos-publish
+  cancel-in-progress: false
+
+jobs:
+  binaries:
+    name: binaries — hydrashell, hydrangeaos-init, guest agents, identity shim (${{ matrix.arch }})
+    # Gitea runners are registered per architecture and `runs-on` is matched against label
+    # names only — there is no generic label that resolves to "whatever arch is free", and an
+    # unmatched label silently falls back to the default amd64 image rather than failing. So
+    # every job names its arch. Gitea's jobparser interpolates `runs-on` with the matrix
+    # context when it expands the matrix, so this resolves to a concrete label server-side.
+    runs-on: linux-${{ matrix.arch }}
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            target: x86_64-unknown-linux-musl
+          - arch: arm64
+            target: aarch64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v4
+      - uses: https://github.com/dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      # cargo-zigbuild (zig as the musl cross-linker) instead of `cross`: cross mounts
+      # only the cargo workspace (shell/) into its build container, which would hide the
+      # ../third_party/brush path dependencies.
+      - name: Install cargo-zigbuild
+        uses: https://github.com/taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+      - name: Install zig
+        # --break-system-packages because the runner image's python3 is PEP 668
+        # externally-managed (Debian/Ubuntu), which rejects a plain `pip3 install`.
+        # Installing into the system interpreter rather than a venv is deliberate:
+        # both cargo-zigbuild and the `python3 -m ziglang cc` step below resolve
+        # ziglang through whatever `python3` is on PATH, and the runner is a
+        # throwaway container, so there is nothing here to break.
+        run: pip3 install --break-system-packages ziglang
+      - name: Build hydrashell + hydrangeaos-init (Rust musl static, ${{ matrix.arch }})
+        working-directory: shell
+        run: cargo zigbuild --release --target ${{ matrix.target }} -p hydrashell -p hydrangeaos-init
+      - name: Build nucleic-a11y-agent (Rust musl static, ${{ matrix.arch }})
+        # The AT-SPI semantic agent (guest/nucleic-a11y-agent), packaged as a deb for the desktop VM
+        # tier. Built for BOTH arches through the same cargo-zigbuild/musl path as hydrashell above: it used
+        # to be built only natively on arm64 (linux-vm-agents.yml), so the amd64 deb silently skipped
+        # staging and x86_64 guests shipped with no ax_* agent at all. Its deps (tokio, tokio-vsock,
+        # zbus with default-features off) are pure Rust, so there is no C sysroot to cross-provide.
+        working-directory: guest/nucleic-a11y-agent
+        run: cargo zigbuild --release --target ${{ matrix.target }}
+      - name: Build nucleic-linux-agent (static C, ${{ matrix.arch }})
+        # The Linux-VM guest vsock control-plane agent (guest/nucleic-linux-agent), packaged as a deb
+        # for the hydrangeaos-vm tier (HYDRANGEAOS.md §3.1, §7.4). Cross-compiled with the same zig toolchain
+        # cargo-zigbuild already uses above, so the whole os/ binary set comes from one linker.
+        run: |
+          case "${{ matrix.arch }}" in
+            amd64) zt=x86_64-linux-musl ;;
+            arm64) zt=aarch64-linux-musl ;;
+          esac
+          mkdir -p os/dist/bin
+          python3 -m ziglang cc -target "$zt" -O2 -static -pthread \
+            -o os/dist/bin/nucleic-linux-agent-${{ matrix.arch }} \
+            guest/nucleic-linux-agent/src/agent.c
+      - name: Ensure a native C toolchain for the identity shim
+        # Both legs now run on their own arch, so build.sh takes its native `cc` path and the
+        # gcc-aarch64-linux-gnu/libc6-dev-arm64-cross pair this step used to install is gone
+        # (those cross packages are the wrong answer on an arm64 host anyway). Guarded rather
+        # than unconditional: the amd64 runner image has always shipped cc, and paying an
+        # apt-get on both legs to reinstall it would be pure latency.
+        run: |
+          command -v cc > /dev/null || {
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends gcc
+          }
+      - name: Build hydrangeaos-identity shim (glibc shared, ${{ matrix.arch }})
+        # The kernel identity interposer (HYDRANGEAOS.md §2.3). Stock gcc, not the zig toolchain
+        # above: this is the one artifact in os/ that must be a DYNAMIC glibc shared object —
+        # it interposes uname(2) in glibc processes via /etc/ld.so.preload, which a musl or
+        # static build could not do.
+        run: os/src/hydrangeaos-identity/build.sh ${{ matrix.arch }}
+      - name: Stage binaries for packaging
+        run: |
+          mkdir -p os/dist/bin
+          cp shell/target/${{ matrix.target }}/release/hydrashell os/dist/bin/hydrashell-${{ matrix.arch }}
+          cp shell/target/${{ matrix.target }}/release/hydrangeaos-init os/dist/bin/hydrangeaos-init-${{ matrix.arch }}
+          cp guest/nucleic-a11y-agent/target/${{ matrix.target }}/release/nucleic-a11y-agent \
+             os/dist/bin/nucleic-a11y-agent-${{ matrix.arch }}
+      - uses: https://github.com/christopherHX/gitea-upload-artifact@v4
+        with:
+          name: hydrangeaos-bin-${{ matrix.arch }}
+          path: os/dist/bin/*
+
+  packages:
+    name: debs → Gitea Debian registry + signed apt repo → R2
+    needs: binaries
+    # Arch-agnostic work (dpkg-deb/apt-ftparchive package both arches from prebuilt binaries),
+    # but the label still has to name one: pinned to amd64 because the rclone download below is
+    # the linux-amd64 archive and its SHA256.
+    runs-on: linux-amd64
+    env:
+      # The secrets context is not usable in step `if:` expressions — lower presence
+      # checks into env flags here (allowed) and test the flags below.
+      HAS_SIGNING_KEY: ${{ secrets.HYDRANGEAOS_APT_SIGNING_KEY != '' }}
+      HAS_R2: ${{ secrets.R2_ACCOUNT_ID != '' && secrets.R2_ACCESS_KEY_ID != '' && secrets.R2_SECRET_ACCESS_KEY != '' }}
+      HAS_GITEA: ${{ secrets.BR_PACKAGES_USER != '' && secrets.BR_PACKAGES_TOKEN != '' }}
+      HYDRANGEAOS_RCLONE_VERSION: 1.74.2
+      HYDRANGEAOS_RCLONE_LINUX_AMD64_SHA256: 72a806370072015ccbe4d81bcd348cc5eaf3beca6c65ba693fd43fb31fcca5b1
+    steps:
+      - uses: actions/checkout@v4
+      # Two explicit downloads avoid relying on the fork's unproven pattern/merge behavior.
+      - uses: https://github.com/christopherHX/gitea-download-artifact@v4
+        with:
+          name: hydrangeaos-bin-amd64
+          path: os/dist/bin
+      - uses: https://github.com/christopherHX/gitea-download-artifact@v4
+        with:
+          name: hydrangeaos-bin-arm64
+          path: os/dist/bin
+      - name: Install packaging tools (dpkg-dev, apt-utils, GnuPG)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends dpkg-dev apt-utils unzip gnupg
+      - name: Import signing key
+        if: ${{ env.HAS_SIGNING_KEY == 'true' }}
+        env:
+          HYDRANGEAOS_APT_SIGNING_KEY: ${{ secrets.HYDRANGEAOS_APT_SIGNING_KEY }}
+          HYDRANGEAOS_APT_KEYID: ${{ secrets.HYDRANGEAOS_APT_KEYID }}
+        run: |
+          echo "$HYDRANGEAOS_APT_SIGNING_KEY" | gpg --batch --import
+          echo "HYDRANGEAOS_APT_KEYID=$HYDRANGEAOS_APT_KEYID" >> "$GITHUB_ENV"
+      - name: Materialize Gitea Debian repository key for hydrangeaos-keyring
+        run: |
+          set -euo pipefail
+          mkdir -p os/repo/keys
+          curl --fail --location --silent --show-error --retry 5 --retry-all-errors \
+            https://version.blakeslee.xyz/api/packages/blakeslee-research/debian/repository.key \
+            | gpg --batch --yes --dearmor \
+                --output os/repo/keys/hydrangeaos-archive-keyring.gpg
+          test -s os/repo/keys/hydrangeaos-archive-keyring.gpg
+      - name: Build packages
+        run: |
+          chmod +x os/dist/bin/* || true
+          # --require: the guest agents must exist for EVERY arch. A missing prebuilt binary otherwise
+          # only warns, which is how nucleic-a11y-agent/amd64 went missing from the repo unnoticed.
+          os/packages/build-all.sh --arch arm64,amd64 --channel "$CHANNEL" \
+            --require nucleic-linux-agent,nucleic-a11y-agent
+      - name: Upload packages to the Gitea Debian registry
+        if: ${{ env.HAS_GITEA == 'true' }}
+        env:
+          BR_PACKAGES_USER: ${{ secrets.BR_PACKAGES_USER }}
+          BR_PACKAGES_TOKEN: ${{ secrets.BR_PACKAGES_TOKEN }}
+        run: |
+          set -euo pipefail
+          base=https://version.blakeslee.xyz/api/packages/blakeslee-research/debian
+          upload_url="$base/pool/$CHANNEL/main/upload"
+          response="$RUNNER_TEMP/gitea-debian-response"
+
+          put_deb() {
+            curl --silent --show-error --location --retry 5 --retry-all-errors \
+              --user "$BR_PACKAGES_USER:$BR_PACKAGES_TOKEN" \
+              --header 'Content-Type: application/octet-stream' \
+              --upload-file "$1" --output "$response" --write-out '%{http_code}' \
+              "$upload_url"
+          }
+
+          for deb in os/dist/pool/*.deb; do
+            status="$(put_deb "$deb")"
+            case "$status" in
+              201)
+                echo "uploaded $(basename "$deb")"
+                ;;
+              409)
+                package="$(dpkg-deb --field "$deb" Package)"
+                version="$(dpkg-deb --field "$deb" Version)"
+                arch="$(dpkg-deb --field "$deb" Architecture)"
+                delete_url="$base/pool/$CHANNEL/main/$package/$version/$arch"
+                delete_status="$(curl --silent --show-error --location \
+                  --user "$BR_PACKAGES_USER:$BR_PACKAGES_TOKEN" \
+                  --request DELETE --output "$response" --write-out '%{http_code}' \
+                  "$delete_url")"
+                case "$delete_status" in
+                  200|204) ;;
+                  *)
+                    cat "$response" >&2
+                    echo "failed to delete duplicate $package $version $arch: HTTP $delete_status" >&2
+                    exit 1
+                    ;;
+                esac
+                status="$(put_deb "$deb")"
+                if [ "$status" != 201 ]; then
+                  cat "$response" >&2
+                  echo "failed to republish $(basename "$deb"): HTTP $status" >&2
+                  exit 1
+                fi
+                echo "republished $(basename "$deb")"
+                ;;
+              *)
+                cat "$response" >&2
+                echo "failed to upload $(basename "$deb"): HTTP $status" >&2
+                exit 1
+                ;;
+            esac
+          done
+      # Keep the Hydrangea R2 tree at apt.os.hydrangea.blakeslee.xyz published and signed.
+      - name: Publish apt tree
+        run: os/repo/publish.sh --channel "$CHANNEL" ${HYDRANGEAOS_APT_KEYID:+--sign "$HYDRANGEAOS_APT_KEYID"}
+      # Ubuntu's rclone package trails upstream substantially. Pin the official binary so
+      # its Go TLS stack and Cloudflare R2 backend do not vary with the runner image.
+      - name: Install rclone
+        if: ${{ github.event_name != 'pull_request' && env.HAS_R2 == 'true' }}
+        run: |
+          set -euo pipefail
+          archive="rclone-v${HYDRANGEAOS_RCLONE_VERSION}-linux-amd64.zip"
+          curl --fail --location --retry 5 --retry-all-errors \
+            --output "$RUNNER_TEMP/$archive" \
+            "https://downloads.rclone.org/v${HYDRANGEAOS_RCLONE_VERSION}/$archive"
+          echo "$HYDRANGEAOS_RCLONE_LINUX_AMD64_SHA256  $RUNNER_TEMP/$archive" | sha256sum --check --strict
+          unzip -q "$RUNNER_TEMP/$archive" -d "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/bin"
+          install -m 0755 \
+            "$RUNNER_TEMP/rclone-v${HYDRANGEAOS_RCLONE_VERSION}-linux-amd64/rclone" \
+            "$RUNNER_TEMP/bin/rclone"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/rclone" version
+      - name: Sync to R2
+        if: ${{ github.event_name != 'pull_request' && env.HAS_R2 == 'true' }}
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_JURISDICTION: ${{ secrets.R2_JURISDICTION }}
+        run: |
+          os/repo/r2-sync.sh
+      - uses: https://github.com/christopherHX/gitea-upload-artifact@v4
+        with:
+          name: hydrangeaos-pool
+          path: os/dist/pool/
+
+  rootfs:
+    name: base rootfs + hydrangeaos-agent image, gated (${{ matrix.arch }})
+    needs: packages
+    # Native per arch (see the binaries job for why the label cannot be generic). This is also
+    # what retired the qemu path: mmdebstrap, the agent-image build and both smoke runs used to
+    # emulate the arm64 slice on an amd64 runner, and now each leg straps and runs its own arch.
+    runs-on: linux-${{ matrix.arch }}
+    env:
+      HAS_SIGNING_KEY: ${{ secrets.HYDRANGEAOS_APT_SIGNING_KEY != '' }}
+      HAS_GHCR: ${{ secrets.GHCR_USER != '' && secrets.GHCR_TOKEN != '' }}
+    strategy:
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Log in to GHCR
+        if: ${{ env.HAS_GHCR == 'true' }}
+        uses: https://github.com/docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ secrets.GHCR_USER }}
+          password: ${{ secrets.GHCR_TOKEN }}
+      - uses: https://github.com/christopherHX/gitea-download-artifact@v4
+        with:
+          name: hydrangeaos-pool
+          path: os/dist/pool
+      # Every leg now straps its NATIVE arch, so the qemu-user-static/binfmt/arch-test extras
+      # this caller used to need are gone — same bare invocation as the linux-vm job.
+      - uses: ./.github/actions/debootstrap-tools
+      - name: Build base rootfs (mmdebstrap, ${{ matrix.arch }})
+        # Preserve the strictness gate: signed publish runs require a complete pool,
+        # while unsigned local/dev-style runs retain their existing graceful degradation.
+        run: |
+          strict=0
+          if [ "$HAS_SIGNING_KEY" = true ]; then strict=1; fi
+          sudo -E env \
+            HYDRANGEAOS_STRICT="$strict" \
+            DEBIAN_ARCHIVE_KEYRING=/usr/share/keyrings/debian-archive-keyring.gpg \
+            os/mkimage/build-rootfs.sh base ${{ matrix.arch }} \
+              --pool os/dist/pool --channel "$CHANNEL"
+      - name: Smoke test (base)
+        run: |
+          VER="$(cat os/VERSION)"
+          docker import --platform "linux/${{ matrix.arch }}" \
+            "os/dist/hydrangeaos-base-$VER-${{ matrix.arch }}.tar" hydrangeaos-test
+          os/tests/smoke-rootfs.sh base hydrangeaos-test ${{ matrix.arch }}
+      # The agent tier is an OCI layer FROM the just-built base (HYDRANGEAOS.md §4, N2):
+      # hydrangeaos-tier-agent from the pool, NodeSource Node 22, rustup, Go, mise, caches,
+      # the agent user, agent CLIs, Playwright — the same path sandbox-image.yml used for
+      # v6/v7, and now native on both slices rather than emulated on the arm64 one.
+      - name: Build hydrangeaos-agent image
+        run: os/images/agent/build.sh ${{ matrix.arch }} --base hydrangeaos-test --tag hydrangeaos-agent-test
+      - name: Smoke test (agent)
+        run: |
+          docker run --rm --platform "linux/${{ matrix.arch }}" hydrangeaos-agent-test /usr/bin/hydrashell -lc '
+            set -e
+            . /etc/os-release; test "$ID" = hydrangeaos; test "$VARIANT_ID" = agent
+            test "$(id -u agent)" = 501
+            # The identity tag must survive the agent layer, and must reach the runtime the
+            # harness actually reads it through: os.type()+os.release() is what Claude Code
+            # renders as its "OS Version:" line (HYDRANGEAOS.md §2.3).
+            uname -r | grep -q -- "-hydrangeaos$VERSION_ID"
+            node -p "require(\"os\").type() + \" \" + require(\"os\").release()" | grep -q -- "^Linux .*-hydrangeaos"
+            sudo -l -U agent | grep -q NOPASSWD
+            node --version | grep -q "^v22\."
+            python3 --version > /dev/null; pip3 --version > /dev/null
+            rustc --version > /dev/null; cargo --version > /dev/null
+            go version > /dev/null
+            swift --version > /dev/null; swiftc --version > /dev/null
+            # LLDB is pruned from the Swift layer on purpose (libpython3.11 is absent on
+            # trixie) — assert it stays pruned so a toolchain bump can not silently re-add
+            # 338 MB of binaries that cannot load.
+            test ! -e /opt/swift/usr/bin/lldb
+            mise --version > /dev/null
+            rg --version > /dev/null; fd --version > /dev/null
+            jq --version > /dev/null; yq --version > /dev/null
+            gh --version > /dev/null; yarn --version > /dev/null
+            git --version > /dev/null; ssh -V 2> /dev/null || true
+            claude --version; codex --version; grok --version
+            playwright --version > /dev/null
+            test -d /opt/playwright-browsers
+            test -f /opt/nucleic/control-bridge.js
+            test -x /usr/sbin/hydrangeaos-init
+            test "$npm_config_cache" = /opt/cache/npm
+            test "$CARGO_HOME" = /opt/cache/cargo
+            hydrangeaos info --json | jq -e ".tier == \"agent\" and .toolchains.go != null and .toolchains.swift != null" > /dev/null'
+      # A real Chromium launch (§10.3). This was amd64-only because the arm64 leg ran under
+      # qemu, where it was minutes-slow and prone to emulation flakes that said nothing about
+      # the image; with both legs native that rationale is gone and arm64 gets the coverage too.
+      - name: Playwright launch test
+        run: |
+          docker run --rm hydrangeaos-agent-test /usr/bin/hydrashell -lc \
+            'NODE_PATH="$(npm root -g)" node -e "require(\"playwright\").chromium.launch({args:[\"--no-sandbox\"]}).then(b => b.close())"'
+      # A real Swift build + test + link, now on both arches (same reasoning as Playwright
+      # above — the qemu-slowness gate no longer applies). `swift --version` in the smoke
+      # block only proves the driver loads; this proves the stdlib, Foundation and
+      # swift-testing actually link and run, which is where a distro/soname drift would
+      # surface — and the arm64 toolchain is a separate upstream build, so it can drift alone.
+      - name: Swift build test
+        run: |
+          docker run --rm hydrangeaos-agent-test /usr/bin/hydrashell -lc '
+            set -e
+            cd "$(mktemp -d)"
+            swift package init --type library --name Smoke > /dev/null
+            swift build
+            swift test
+            printf "import Foundation\nprint(ProcessInfo.processInfo.processName)\n" > f.swift
+            swiftc f.swift -o f && ./f > /dev/null'
+      # Tool-inventory parity vs the image hydrangeaos-agent replaces (N2 exit criterion):
+      # anything on v7's PATH or npm-global set must exist here or be allowlisted.
+      - name: Parity sweep vs nucleic-sandbox:v7
+        run: |
+          reference="ghcr.io/abkslm/nucleic-sandbox:v7"
+          if ! docker pull --platform "linux/${{ matrix.arch }}" "$reference"; then
+            if [ "$HAS_GHCR" = '0' ] || [ "$HAS_GHCR" = 'false' ]; then
+              echo "WARNING: PARITY SWEEP SKIPPED — anonymous pull of $reference is unavailable" >&2
+              exit 0
+            fi
+            exit 1
+          fi
+          os/tests/parity-sweep.sh hydrangeaos-agent-test "$reference"
+          docker image rm "$reference"
+      - name: Push to GHCR
+        if: ${{ github.event_name != 'pull_request' && env.HAS_GHCR == 'true' }}
+        run: |
+          VER="$(cat os/VERSION)"
+          base="ghcr.io/abkslm/hydrangeaos-base:${VER}-${{ matrix.arch }}"
+          agent="ghcr.io/abkslm/hydrangeaos-agent:${VER}-${{ matrix.arch }}"
+          docker tag hydrangeaos-test "$base"
+          docker tag hydrangeaos-agent-test "$agent"
+          docker push "$base"
+          docker push "$agent"
+
+  index:
+    name: publish multi-arch index (base + agent)
+    needs: rootfs
+    if: ${{ github.event_name != 'pull_request' }}
+    # Manifest-list assembly only — no arch-specific work, so either runner would do; amd64
+    # is named because it is the larger pool.
+    runs-on: linux-amd64
+    env:
+      HAS_GHCR: ${{ secrets.GHCR_USER != '' && secrets.GHCR_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Log in to GHCR
+        if: ${{ env.HAS_GHCR == 'true' }}
+        uses: https://github.com/docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ secrets.GHCR_USER }}
+          password: ${{ secrets.GHCR_TOKEN }}
+      - name: Create GHCR indexes
+        if: ${{ env.HAS_GHCR == 'true' }}
+        run: |
+          VER="$(cat os/VERSION)"
+          for tier in base agent; do
+            img="ghcr.io/abkslm/hydrangeaos-${tier}"
+            docker buildx imagetools create -t "$img:$VER" -t "$img:$CHANNEL" \
+              "$img:$VER-amd64" "$img:$VER-arm64"
+          done
+
+  linux-vm:
+    # The hydrangeaos-vm rootfs flavors (HYDRANGEAOS.md §4, §7.4, milestones N4/N5). arm64 ONLY — the Linux VM
+    # guest runs on Virtualization.framework (§2.2). Emitted as rootfs *tarball artifacts* (not OCI
+    # images) that the Mac-host two-phase build boots (LINUX_VM.md): a bootable hydrangeaos base + systemd,
+    # onto which firstboot `apt install hydrangeaos-tier-vm`s the agent + tier. Published to R2 under images/.
+    #
+    #   vm          headless.
+    #   vm-desktop  GNOME 50 / Mutter from a pinned Debian FORKY snapshot (build-rootfs.sh maps
+    #               vm-desktop→forky), for computer-use + the AT-SPI semantic agent.
+    #
+    # ONE job over both flavors: they differed only in the build-rootfs.sh tier and their smoke
+    # assertions (now os/tests/smoke-rootfs.sh). Every path derives from the flavor —
+    # build-rootfs.sh emits hydrangeaos-<flavor>-<ver>-<arch>.tar.
+    name: hydrangeaos-${{ matrix.flavor }} rootfs (arm64)
+    needs: packages
+    runs-on: linux-arm64 # native arm64 — the VM guest is arm64-only
+    env:
+      HAS_SIGNING_KEY: ${{ secrets.HYDRANGEAOS_APT_SIGNING_KEY != '' }}
+      HAS_R2: ${{ secrets.R2_ACCOUNT_ID != '' && secrets.R2_ACCESS_KEY_ID != '' && secrets.R2_SECRET_ACCESS_KEY != '' }}
+      HYDRANGEAOS_RCLONE_VERSION: 1.74.2
+      HYDRANGEAOS_RCLONE_LINUX_ARM64_SHA256: bc2b2eb8269b743ed7bcea869f3782cfb4931e41efa53fc8befc6dc8308b7a50
+    strategy:
+      fail-fast: false # a desktop failure must not cancel the headless flavor
+      matrix:
+        # This workflow has no pull_request trigger, so both flavors run without fromJSON (not
+        # supported by Gitea expressions). A snapshot mirror-cache (§11) remains future work.
+        flavor: [vm, vm-desktop]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: https://github.com/christopherHX/gitea-download-artifact@v4
+        with:
+          name: hydrangeaos-pool
+          path: os/dist/pool
+      - uses: ./.github/actions/debootstrap-tools
+        with:
+          extra-packages: unzip
+      - name: Build hydrangeaos-${{ matrix.flavor }} rootfs (arm64)
+        # Preserve the same strictness gate as the base rootfs job.
+        run: |
+          strict=0
+          if [ "$HAS_SIGNING_KEY" = true ]; then strict=1; fi
+          sudo -E env \
+            HYDRANGEAOS_STRICT="$strict" \
+            DEBIAN_ARCHIVE_KEYRING=/usr/share/keyrings/debian-archive-keyring.gpg \
+            os/mkimage/build-rootfs.sh ${{ matrix.flavor }} arm64 --pool os/dist/pool --channel "$CHANNEL"
+      - name: Smoke test (${{ matrix.flavor }})
+        run: |
+          VER="$(cat os/VERSION)"
+          docker import --platform linux/arm64 \
+            "os/dist/hydrangeaos-${{ matrix.flavor }}-$VER-arm64.tar" hydrangeaos-${{ matrix.flavor }}-test
+          os/tests/smoke-rootfs.sh ${{ matrix.flavor }} hydrangeaos-${{ matrix.flavor }}-test arm64
+      - name: Compress the rootfs tarball
+        run: |
+          VER="$(cat os/VERSION)"
+          gzip -9 -c "os/dist/hydrangeaos-${{ matrix.flavor }}-$VER-arm64.tar" \
+            > "os/dist/hydrangeaos-${{ matrix.flavor }}-$VER-arm64.tar.gz"
+      - uses: https://github.com/christopherHX/gitea-upload-artifact@v4
+        with:
+          name: hydrangeaos-${{ matrix.flavor }}-rootfs-arm64
+          # The `*` stands in for os/VERSION. Each matrix leg has its own workspace and builds
+          # exactly one flavor, so the vm glob cannot pick up a vm-desktop tarball.
+          path: os/dist/hydrangeaos-${{ matrix.flavor }}-*-arm64.tar.gz
+          if-no-files-found: error
+      # Pin the same upstream rclone release/checksum pattern as the packages job, using
+      # the native arm64 archive for this runner.
+      - name: Install rclone
+        if: ${{ github.event_name != 'pull_request' && env.HAS_R2 == 'true' }}
+        run: |
+          set -euo pipefail
+          archive="rclone-v${HYDRANGEAOS_RCLONE_VERSION}-linux-arm64.zip"
+          curl --fail --location --retry 5 --retry-all-errors \
+            --output "$RUNNER_TEMP/$archive" \
+            "https://downloads.rclone.org/v${HYDRANGEAOS_RCLONE_VERSION}/$archive"
+          echo "$HYDRANGEAOS_RCLONE_LINUX_ARM64_SHA256  $RUNNER_TEMP/$archive" | sha256sum --check --strict
+          unzip -q "$RUNNER_TEMP/$archive" -d "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/bin"
+          install -m 0755 \
+            "$RUNNER_TEMP/rclone-v${HYDRANGEAOS_RCLONE_VERSION}-linux-arm64/rclone" \
+            "$RUNNER_TEMP/bin/rclone"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/rclone" version
+      # Public URL: https://apt.os.hydrangea.blakeslee.xyz/images/<object>
+      # (a nicer dedicated image hostname is a later admin nicety).
+      - name: Copy rootfs to R2 (version + channel alias)
+        if: ${{ github.event_name != 'pull_request' && env.HAS_R2 == 'true' }}
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_JURISDICTION: ${{ secrets.R2_JURISDICTION }}
+        run: |
+          set -euo pipefail
+          : "${R2_ACCOUNT_ID:?}" "${R2_ACCESS_KEY_ID:?}" "${R2_SECRET_ACCESS_KEY:?}"
+          bucket="${R2_BUCKET:-hydrangeaos-apt}"
+          if [[ ! "$R2_ACCOUNT_ID" =~ ^[[:xdigit:]]{32}$ ]]; then
+            echo "R2_ACCOUNT_ID must be the 32-character Cloudflare account ID" >&2
+            exit 2
+          fi
+          case "${R2_JURISDICTION:-default}" in
+            default) endpoint="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com" ;;
+            eu|fedramp) endpoint="https://${R2_ACCOUNT_ID}.${R2_JURISDICTION}.r2.cloudflarestorage.com" ;;
+            *) echo "R2_JURISDICTION must be default, eu, or fedramp" >&2; exit 2 ;;
+          esac
+          export RCLONE_CONFIG=/dev/null \
+                 RCLONE_CONFIG_R2_TYPE=s3 \
+                 RCLONE_CONFIG_R2_PROVIDER=Cloudflare \
+                 RCLONE_CONFIG_R2_ACCESS_KEY_ID="$R2_ACCESS_KEY_ID" \
+                 RCLONE_CONFIG_R2_SECRET_ACCESS_KEY="$R2_SECRET_ACCESS_KEY" \
+                 RCLONE_CONFIG_R2_ENDPOINT="$endpoint" \
+                 RCLONE_CONFIG_R2_REGION=auto \
+                 RCLONE_CONFIG_R2_ACL=private \
+                 RCLONE_CONFIG_R2_NO_CHECK_BUCKET=true
+          VER="$(cat os/VERSION)"
+          source="os/dist/hydrangeaos-${{ matrix.flavor }}-$VER-arm64.tar.gz"
+          versioned="hydrangeaos-${{ matrix.flavor }}-$VER-arm64.tar.gz"
+          alias="hydrangeaos-${{ matrix.flavor }}-$CHANNEL-arm64.tar.gz"
+          rclone copyto "$source" "r2:$bucket/images/$versioned" --checksum
+          rclone copyto "$source" "r2:$bucket/images/$alias" --checksum
+          echo "published https://apt.os.hydrangea.blakeslee.xyz/images/$versioned"
+          echo "aliased   https://apt.os.hydrangea.blakeslee.xyz/images/$alias"

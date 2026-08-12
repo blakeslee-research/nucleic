@@ -244,40 +244,40 @@ else
 fi
 echo "  • embedded macOS VM policy (FDA + Network Volumes; targeted notification suppression)"
 
-# nash — the Nucleic agent shell (docs/NASH.md §7.5, §8). Bake the universal darwin binary into
+# hash — the Hydrangea agent shell (docs/HYDRASHELL.md §7.5, §8). Bake the universal darwin binary into
 # Resources/macvm so base provisioning can stage it next to provision-macos-guest.sh
 # (MacVMEngine+Provision.swift), where the guest installs it to /usr/local/bin and the in-guest
-# agent runs every command under `nash -lc`.
+# agent runs every command under `hydrashell -lc`.
 #
-# REQUIRED, not best-effort: nash is the ONLY shell the guest exec surface runs (NASH.md §7.5 —
+# REQUIRED, not best-effort: hash is the ONLY shell the guest exec surface runs (HYDRASHELL.md §7.5 —
 # locked), so an app shipped without it cannot build a macOS VM base at all
-# (`resolveNashBinary` → `provisionBase` throws; the provisioner's Phase 5⅓ aborts). That used to
+# (`resolveHydrashellBinary` → `provisionBase` throws; the provisioner's Phase 5⅓ aborts). That used to
 # fail silently here — a `|| true` build plus a cheerful "keeps zsh" message — and the breakage
 # only surfaced hours later, inside someone's base build. So: fail the packaging run instead.
 # Signed with the app identity in the inside-out pass below (a bare Mach-O in Resources must be
 # signed for notarization).
-NASH_DIST="$ROOT/shell/dist/macos/nash"
-if [ ! -x "$NASH_DIST" ]; then
+HYDRASHELL_DIST="$ROOT/shell/dist/macos/hydrashell"
+if [ ! -x "$HYDRASHELL_DIST" ]; then
   if ! command -v cargo >/dev/null 2>&1; then
-    echo "  ✗ nash is missing and there is no Rust toolchain to build it." >&2
-    echo "    nash is REQUIRED: the macOS VM's exec surface runs nash and nothing else" >&2
-    echo "    (docs/NASH.md §7.5), so an app packaged without it cannot build a VM base." >&2
-    echo "    Install Rust (or prebuild shell/dist/macos/nash) and re-run." >&2
+    echo "  ✗ hash is missing and there is no Rust toolchain to build it." >&2
+    echo "    hash is REQUIRED: the macOS VM's exec surface runs hash and nothing else" >&2
+    echo "    (docs/HYDRASHELL.md §7.5), so an app packaged without it cannot build a VM base." >&2
+    echo "    Install Rust (or prebuild shell/dist/macos/hydrashell) and re-run." >&2
     exit 1
   fi
-  "$ROOT/scripts/build-nash-macos.sh"   # not silenced, not `|| true`: its failure fails packaging
+  "$ROOT/scripts/build-hydrashell-macos.sh"   # not silenced, not `|| true`: its failure fails packaging
 fi
-if [ ! -x "$NASH_DIST" ]; then
-  echo "  ✗ scripts/build-nash-macos.sh completed but produced no binary at $NASH_DIST." >&2
+if [ ! -x "$HYDRASHELL_DIST" ]; then
+  echo "  ✗ scripts/build-hydrashell-macos.sh completed but produced no binary at $HYDRASHELL_DIST." >&2
   exit 1
 fi
-cp "$NASH_DIST" "$MACVM_RES/nash"
-# The HOST copy (NASH.md §7.7/§8, M5.5): Contents/MacOS/nash is what Nucleic's own host spawns
-# (`host_exec`, host monitors, Build/Run) run under when `nucleic.host.shell` = nash — in-bundle
+cp "$HYDRASHELL_DIST" "$MACVM_RES/hydrashell"
+# The HOST copy (HYDRASHELL.md §7.7/§8, M5.5): Contents/MacOS/hydrashell is what Nucleic's own host spawns
+# (`host_exec`, host monitors, Build/Run) run under when `nucleic.host.shell` = hydrashell — in-bundle
 # distribution, no installer and no /usr/local/bin write on the user's Mac. Same binary as the
 # VM copy; it lives in Contents/MacOS per bundle convention for executables.
-cp "$NASH_DIST" "$CONTENTS/MacOS/nash"
-echo "  • embedded nash ($(lipo -archs "$MACVM_RES/nash" 2>/dev/null || echo 'archs unknown')) — macOS-VM (Resources/macvm) + host (Contents/MacOS) shell observation"
+cp "$HYDRASHELL_DIST" "$CONTENTS/MacOS/hydrashell"
+echo "  • embedded hydrashell ($(lipo -archs "$MACVM_RES/hydrashell" 2>/dev/null || echo 'archs unknown')) — macOS-VM (Resources/macvm) + host (Contents/MacOS) shell observation"
 
 # Sparkle.framework — the in-app auto-updater (direct/non-App-Store distribution). SwiftPM
 # emits it into the build products dir; it must live in Contents/Frameworks and be reachable
@@ -575,13 +575,13 @@ sign_one "$POWER_HELPER"
 # scripts/build-vm-agent.sh). sign_one is a no-op when the agent wasn't built into the bundle.
 sign_one "$CONTENTS/Resources/macvm/NucleicVMAgent.app"
 
-# The embedded nash binaries (NASH.md §7.5/§7.7/§8) are bare Mach-Os — notarization rejects
+# The embedded hydrashell binaries (HYDRASHELL.md §7.5/§7.7/§8) are bare Mach-Os — notarization rejects
 # unsigned nested code, so sign both explicitly: the Resources/macvm copy (staged into the guest and
 # re-installed to /usr/local/bin verbatim) and the Contents/MacOS host copy (runs on the user's Mac,
 # so it must carry the app identity under the hardened runtime — sign_one applies RT_FLAG).
 # No-ops when packaging skipped them (no Rust toolchain on the build host).
-sign_one "$CONTENTS/Resources/macvm/nash"
-sign_one "$CONTENTS/MacOS/nash"
+sign_one "$CONTENTS/Resources/macvm/hydrashell"
+sign_one "$CONTENTS/MacOS/hydrashell"
 
 # Finally the app bundle itself — signs the main executable with the virtualization
 # entitlement and seals the bundle.

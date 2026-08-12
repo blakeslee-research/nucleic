@@ -1,4 +1,4 @@
-# naros-base Debian package list (NAROS.md §4). Kept deliberately small — the agent
+# hydrangeaos-base Debian package list (HYDRANGEAOS.md §4). Kept deliberately small — the agent
 # toolchain lives in the agent tier. apt itself comes from --variant=apt.
 ca-certificates
 curl

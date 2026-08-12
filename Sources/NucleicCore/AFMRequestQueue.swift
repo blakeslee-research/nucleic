@@ -65,7 +65,7 @@ public actor AFMRequestQueue {
             switch self {
             case .background: "Background"
             case .completion: "Completion"
-            case .bashSummary: "Nash"
+            case .bashSummary: "hash"
             case .turnClassification: "Turn status"
             case .interactive: "Interactive"
             }

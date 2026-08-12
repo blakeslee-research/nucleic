@@ -9,9 +9,9 @@ name: Publish Linux VM kernel (+ guest-agent compile check)
 #                             base build needs no host-side zstd (see scripts/publish-linux-vm-kernel.sh)
 #
 # DISTRIBUTION NOTE: the two agents are no longer distributed from here. They are built for both
-# arches, packaged as debs and published to the hosted apt repo by naros.yml, and baked into the VM
-# rootfs from that same pool (os/mkimage/profiles/vm*.naros-pkgs) — apt is the single source of truth.
-# What remains below for the agents is a NATIVE arm64 compile check (the cross build in naros.yml uses
+# arches, packaged as debs and published to the hosted apt repo by hydrangeaos.yml, and baked into the VM
+# rootfs from that same pool (os/mkimage/profiles/vm*.hydrangeaos-pkgs) — apt is the single source of truth.
+# What remains below for the agents is a NATIVE arm64 compile check (the cross build in hydrangeaos.yml uses
 # zig/musl; this catches breakage under a stock native toolchain) plus a workflow artifact for local
 # debugging. Only the kernel job still publishes to the Gitea container registry.
 #
@@ -43,7 +43,7 @@ concurrency:
 
 jobs:
   agents:
-    # NOT a publish job — see the DISTRIBUTION NOTE above. The agents ship as debs from naros.yml.
+    # NOT a publish job — see the DISTRIBUTION NOTE above. The agents ship as debs from hydrangeaos.yml.
     name: Guest agents — native arm64 compile check (no publish)
     runs-on: linux-arm64 # native arm64 — the guest binaries are arm64
     steps:
@@ -75,8 +75,8 @@ jobs:
             guest/nucleic-a11y-agent/build/nucleic-a11y-agent
           if-no-files-found: error
 
-      # NOTE: the agents are no longer pushed as OCI artifacts. They ship as debs from the narOS apt
-      # repo (naros.yml → os/packages → os/repo/r2-sync.sh) and are baked into the rootfs from that
+      # NOTE: the agents are no longer pushed as OCI artifacts. They ship as debs from the hydrangeaOS apt
+      # repo (hydrangeaos.yml → os/packages → os/repo/r2-sync.sh) and are baked into the rootfs from that
       # pool. This job is now a native-arm64 COMPILE CHECK only — publishing an `oras push …:latest`
       # alongside the deb gave the same agent two independently-moving sources, which is precisely
       # the drift this was collapsed to remove.

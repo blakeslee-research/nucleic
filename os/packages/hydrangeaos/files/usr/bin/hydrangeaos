@@ -1,0 +1,24 @@
+#!/bin/sh
+# hydrangeaOS introspection CLI (HYDRANGEAOS.md §6.3). Reads /etc/hydrangeaos + /etc/os-release only.
+set -eu
+MANIFEST=/etc/hydrangeaos/manifest.json
+
+case "${1:-info}" in
+  version)
+    . /etc/os-release
+    echo "hydrangeaOS ${VERSION_ID:-unknown} (${VARIANT:-?}/$(cat /etc/hydrangeaos/channel 2>/dev/null || echo '?'))"
+    ;;
+  info)
+    if [ "${2:-}" = "--json" ]; then
+      cat "$MANIFEST"
+    elif command -v jq > /dev/null 2>&1; then
+      jq . "$MANIFEST"
+    else
+      cat "$MANIFEST"
+    fi
+    ;;
+  *)
+    echo "usage: hydrangeaos [info [--json] | version]" >&2
+    exit 2
+    ;;
+esac

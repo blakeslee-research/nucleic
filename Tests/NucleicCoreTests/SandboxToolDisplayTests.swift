@@ -32,13 +32,13 @@ struct SandboxToolDisplayTests {
     }
 
     /// The shell tool keeps Claude Code's `Bash` wire name — every matcher in the app still
-    /// switches on it — but the shell it actually runs is nash, so the *label* is the one place
+    /// switches on it — but the shell it actually runs is hydrashell, so the *label* is the one place
     /// that rename happens. `detail` stays nil above: the transcript's own `case "Bash"` body
     /// rendering owns that row, and this file must not start competing for it.
-    @Test func shellToolReadsAsNash() {
-        #expect(SandboxToolDisplay.label(for: "Bash") == "Nash")
-        #expect(SandboxToolDisplay.label(for: "BashOutput") == "Nash output")
-        #expect(SandboxToolDisplay.gateLabel(for: "Bash") == "Nash")
+    @Test func shellToolReadsAsHydrashell() {
+        #expect(SandboxToolDisplay.label(for: "Bash") == "hash")
+        #expect(SandboxToolDisplay.label(for: "BashOutput") == "hash output")
+        #expect(SandboxToolDisplay.gateLabel(for: "Bash") == "hash")
     }
 
     /// The working-row line names where the work is happening, and distinguishes the two OSes —

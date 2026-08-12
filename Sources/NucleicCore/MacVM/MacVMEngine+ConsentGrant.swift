@@ -321,7 +321,7 @@ extension MacVMEngine {
 #if arch(arm64)
 extension MacVMEngine {
     /// Boot the finished base with a throwaway production-shaped share and verify the whole production
-    /// path — Network Volumes file access, nash, and an exec round-trip — then power off. There is
+    /// path — Network Volumes file access, hydrashell, and an exec round-trip — then power off. There is
     /// deliberately no interactive fallback: a base whose baked-in policy didn't take is fatal (the
     /// recipe stamp is withheld) regardless of which lane delivered it.
     func networkVolumesConsentPass(bundle: MacVMBundle) async throws {

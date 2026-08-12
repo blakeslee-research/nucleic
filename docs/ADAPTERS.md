@@ -406,7 +406,7 @@ The gate is codex's Claude-Code-compatible **`PreToolUse` hook** — the analogu
 `tool_name` normalizes onto Claude's vocabulary, which is what lets the lock logic be shared rather
 than re-implemented: a patch arrives as `apply_patch` with the envelope in `tool_input.command`, and a
 shell call arrives as **`Bash`** with the command line. Nucleic maps the first onto `arbitrate` (the
-`Edit` path) and the second onto `arbitrateShellWrites` (NASH §5.6) — see `CodexToolGate` and
+`Edit` path) and the second onto `arbitrateShellWrites` (HYDRASHELL §5.6) — see `CodexToolGate` and
 LOCKING §4.6 for the semantics, trust model (a **root-owned** `/etc/codex/managed_config.toml`, so the
 hook is `managed`/auto-trusted and the agent can't delete it), and failure posture (unwired → allow;
 wired-but-unanswerable → deny).
@@ -453,7 +453,7 @@ wired-but-unanswerable → deny).
 > auto-approve wiring for Codex (`Configuration.approvalPolicy` defaults to `"on-request"` and
 > nothing constructs it otherwise); and the edit gate for **host** (unsandboxed) Codex runs —
 > `registerPreToolUse` sits inside the `controlServer` branch, so a host run starts no control
-> server and gets no hook, the same boundary the `git`/`gh` interceptors have (NASH §1).
+> server and gets no hook, the same boundary the `git`/`gh` interceptors have (HYDRASHELL §1).
 
 ---
 

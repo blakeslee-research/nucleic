@@ -1,0 +1,12 @@
+Package: hydrangeaos-tier-base
+Version: @VERSION@
+Architecture: all
+Maintainer: Nucleic <accounts@abkslm.com>
+Section: metapackages
+Priority: optional
+Depends: hydrashell, hydrashell-default-shell, hydrangeaos-init, hydrangeaos, hydrangeaos-identity, ca-certificates, curl, git, openssh-client, iproute2
+Recommends: hydrangeaos-keyring
+Description: hydrangeaOS base tier (HYDRANGEAOS.md §4)
+ The minimal hydrangeaOS surface: hydrashell forced as the default shell, hydrangeaos-init, the
+ hydrangeaos CLI, and the small always-wanted utility set. Installing this meta on a
+ stock Debian-family system converts it to a hydrangeaos-base-equivalent environment.

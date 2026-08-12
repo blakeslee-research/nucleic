@@ -1,14 +1,14 @@
 #!/bin/sh
 # nucleic-modsetup.sh — prepare the external kernel's modules on every boot (docs/LINUX_VM.md).
 #
-# The base boots an EXTERNAL Ubuntu kernel against the narOS rootfs into which the bootstrap baked
+# The base boots an EXTERNAL Ubuntu kernel against the hydrangeaOS rootfs into which the bootstrap baked
 # the matching modules under the kernel's UNTAGGED release (e.g. /lib/modules/7.0.0-28-generic) —
 # with no depmod indexes (the deb ships none; depmod normally runs in its postinst).
 #
-# Two narOS wrinkles this script absorbs (both learned from a real broken base — LINUX_VM.md
+# Two hydrangeaOS wrinkles this script absorbs (both learned from a real broken base — LINUX_VM.md
 # §Debugging a failed base build):
-#   1. naros-identity tags utsname.release (`uname -r` → …-generic-naros26.07), so kmod resolves
-#      modules through the TAGGED path. naros-identity-modules.service symlinks the tagged name
+#   1. hydrangeaos-identity tags utsname.release (`uname -r` → …-generic-hydrangeaos26.07), so kmod resolves
+#      modules through the TAGGED path. hydrangeaos-identity-modules.service symlinks the tagged name
 #      onto the real directory, but it is a peer sysinit unit — even ordered After= it, this script
 #      must not bet the control plane on another unit's presence, so it makes the same idempotent
 #      symlink itself.
@@ -17,7 +17,7 @@
 #      the journal AND the serial console (the host keeps that as provision.log / console.log).
 
 REL="$(uname -r)"
-REAL="$(NAROS_UNAME_PASSTHROUGH=1 uname -r 2>/dev/null)"
+REAL="$(HYDRANGEAOS_UNAME_PASSTHROUGH=1 uname -r 2>/dev/null)"
 [ -n "$REAL" ] || REAL="$REL"
 
 # Test hook (guest/linux-base/test/modsetup_test.sh): the module root is /lib/modules on a real
@@ -30,7 +30,7 @@ say() {
 }
 
 # Make $MODROOT/$(uname -r) resolve when the release is identity-tagged but the modules were
-# baked under the real (passthrough) release. Same guards as naros-identity-modules.service, and
+# baked under the real (passthrough) release. Same guards as hydrangeaos-identity-modules.service, and
 # safe to race it: both create the identical link, and ln -sfnT replaces atomically.
 if [ ! -e "$MODROOT/$REL" ] && [ "$REL" != "$REAL" ] && [ -d "$MODROOT/$REAL" ]; then
     if ln -sfnT "$MODROOT/$REAL" "$MODROOT/$REL"; then

@@ -1,9 +1,9 @@
-# naros-agent — the agent-experience tier (NAROS.md §4, §6; milestone N2).
+# hydrangeaos-agent — the agent-experience tier (HYDRANGEAOS.md §4, §6; milestone N2).
 #
-# Built FROM the imported naros-base rootfs (mmdebstrap tar → docker import), so the base
-# layer — trixie snapshot, narOS identity, nash FORCED via dpkg-divert, naros-init, the
-# naros CLI — is exactly the naros-base image, and this file layers only the agent tier:
-# the apt half via the naros-tier-agent meta-package (build-essential, python3, the modern
+# Built FROM the imported hydrangeaos-base rootfs (mmdebstrap tar → docker import), so the base
+# layer — trixie snapshot, hydrangeaOS identity, hydrashell FORCED via dpkg-divert, hydrangeaos-init, the
+# hydrangeaos CLI — is exactly the hydrangeaos-base image, and this file layers only the agent tier:
+# the apt half via the hydrangeaos-tier-agent meta-package (build-essential, python3, the modern
 # CLI kit, nucleic-bridge), Node 22 (NodeSource), rustup + stable Rust, Go, mise, warm
 # shared caches under /opt/cache, the `agent` user, the agent CLIs, and Playwright with a
 # bundled Chromium. It replaces containers/nucleic-sandbox (last tag: v7) as the default
@@ -11,17 +11,17 @@
 # pinned to a published tag of THIS image.
 #
 # Build via build.sh (assembles the context: this directory + the dist/pool apt pool).
-# NOTE: every RUN here executes under nash — /bin/sh is already diverted in naros-base.
-# That is deliberate dogfood (this build is part of nash's M3 validation surface); nash's
-# `-c` parse-failure fallback re-execs the preserved /usr/bin/bash.real, so a nash
+# NOTE: every RUN here executes under hydrashell — /bin/sh is already diverted in hydrangeaos-base.
+# That is deliberate dogfood (this build is part of hydrashell's M3 validation surface); hydrashell's
+# `-c` parse-failure fallback re-execs the preserved /usr/bin/bash.real, so a hydrashell
 # regression degrades loudly in CI rather than silently corrupting the image. Scripts
 # piped on stdin do not cross that fallback and must choose their interpreter explicitly.
-ARG BASE=naros-base:build
+ARG BASE=hydrangeaos-base:build
 FROM ${BASE}
 
 # arm64 | amd64, set by buildx (or build.sh). Toolchain pins live here — bump them
 # together with os/VERSION so a release records one coherent toolchain set (§6.2); the
-# versions actually installed are recorded in /etc/naros/manifest.json either way.
+# versions actually installed are recorded in /etc/hydrangeaos/manifest.json either way.
 ARG TARGETARCH
 ARG NODE_MAJOR=22
 ARG GO_VERSION=1.26.5
@@ -36,8 +36,8 @@ ARG SWIFT_SHA256_ARM64=ecba8ef87b54a5048d466af500f3169c939a6b8a2cb7c600f76b51844
 
 # Warm shared caches at fixed world-readable paths (§6.3). Exported here so the BUILD's
 # own installs warm them; the runtime equivalent for agent shells is
-# /etc/profile.d/naros-env.sh (ContainerEngine ignores OCI env — nash -l sources
-# profile.d), and `naros info` records them in the manifest.
+# /etc/profile.d/hydrangeaos-env.sh (ContainerEngine ignores OCI env — hydrashell -l sources
+# profile.d), and `hydrangeaos info` records them in the manifest.
 ENV npm_config_cache=/opt/cache/npm \
     PIP_CACHE_DIR=/opt/cache/pip \
     UV_CACHE_DIR=/opt/cache/uv \
@@ -48,24 +48,24 @@ ENV npm_config_cache=/opt/cache/npm \
     PATH=/opt/mise/shims:/opt/cache/cargo/bin:/usr/local/go/bin:/opt/swift/usr/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 
 # The local apt pool (CI's just-built Nucleic packages) rides in only for this stage's
-# installs; the hosted signed repo (naros-keyring, already in the base) is the runtime
+# installs; the hosted signed repo (hydrangeaos-keyring, already in the base) is the runtime
 # channel. The Debian half still resolves from the snapshot mirror already present in
 # /etc/apt/sources.list — same pin, same bytes, as the base build.
-COPY pool /tmp/naros-pool
+COPY pool /tmp/hydrangeaos-pool
 
-# Node 22 first (NodeSource — narOS no longer inherits node from a base image): its
+# Node 22 first (NodeSource — hydrangeaOS no longer inherits node from a base image): its
 # `nodejs` deb must be the one satisfying nucleic-bridge's Depends before the tier meta
 # resolves, or apt would pull trixie's older nodejs alongside it.
 RUN set -eu; \
-    echo "deb [trusted=yes] copy:///tmp/naros-pool ./" > /etc/apt/sources.list.d/naros-pool.list; \
-    # The base bakes naros-keyring's hosted-repo entry (naros.sources) — the runtime
+    echo "deb [trusted=yes] copy:///tmp/hydrangeaos-pool ./" > /etc/apt/sources.list.d/hydrangeaos-pool.list; \
+    # The base bakes hydrangeaos-keyring's hosted-repo entry (hydrangeaos.sources) — the runtime
     # apt channel. Set it aside for the whole build (here, and under playwright
     # --with-deps below) so THIS stage installs only from the local pool + Node source
-    # above: the freshly built naros-tier-agent must resolve from this run's pool, not a
+    # above: the freshly built hydrangeaos-tier-agent must resolve from this run's pool, not a
     # same-version deb already published to the hosted channel. It also keeps the image
     # build independent of the hosted repo — the same reason the base rootfs smoke test
     # scopes sources.list.d away. Restored in the final stage so the image ships it.
-    mv /etc/apt/sources.list.d/naros.sources /tmp/naros.sources.disabled 2>/dev/null || true; \
+    mv /etc/apt/sources.list.d/hydrangeaos.sources /tmp/hydrangeaos.sources.disabled 2>/dev/null || true; \
     mkdir -p -m 755 /etc/apt/keyrings; \
     curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
       -o /etc/apt/keyrings/nodesource.asc; \
@@ -73,8 +73,8 @@ RUN set -eu; \
       > /etc/apt/sources.list.d/nodesource.list; \
     apt-get update; \
     apt-get install -y --no-install-recommends nodejs; \
-    apt-get install -y --no-install-recommends naros-tier-agent; \
-    rm -rf /var/lib/apt/lists/* /etc/apt/sources.list.d/naros-pool.list /tmp/naros-pool; \
+    apt-get install -y --no-install-recommends hydrangeaos-tier-agent; \
+    rm -rf /var/lib/apt/lists/* /etc/apt/sources.list.d/hydrangeaos-pool.list /tmp/hydrangeaos-pool; \
     node --version | grep -q "^v${NODE_MAJOR}\."; \
     # Debian ships fd as fdfind; agents reach for `fd`.
     ln -sf /usr/bin/fdfind /usr/local/bin/fd
@@ -84,7 +84,7 @@ RUN set -eu; \
 # Everything world-readable so the non-root agent uses them in place (§6.1: no /root
 # permission hacks — system paths or /opt by convention).
 RUN set -eu; \
-    # nash's parse fallback applies to `-c`, not scripts supplied on stdin.
+    # hydrashell's parse fallback applies to `-c`, not scripts supplied on stdin.
     # Upstream installers are outside the dogfood surface, so run them with the
     # preserved Debian bash instead of feeding them to the diverted sh/bash.
     curl -fsSL https://sh.rustup.rs | /usr/bin/bash.real -s -- -y --profile minimal \
@@ -125,7 +125,7 @@ RUN set -eu; \
 #
 # The `debian12` slice is the newest Debian build swift.org publishes; it runs unmodified on
 # trixie (verified: swift build/test/swiftc on the 26.07 image) once libncurses6 is present,
-# which naros-tier-agent now pulls along with the rest of the toolchain's runtime libs
+# which hydrangeaos-tier-agent now pulls along with the rest of the toolchain's runtime libs
 # (libxml2, libcurl4, libsqlite3-0, libuuid1, libtinfo6, zlib1g). Debian's own `swiftlang`
 # is deliberately NOT used here: trixie carries 6.0.3, too old for a swift-tools-version 6.2
 # package like this repo's. (The VM desktop rootfs is the mirror-image case — forky's
@@ -155,26 +155,26 @@ RUN set -eu; \
     swift --version | grep -q "Swift version ${SWIFT_VERSION}"
 
 # Runtime environment for agent shells: cache paths, toolchain PATH entries, mise
-# activation. nash -l sources /etc/profile.d, which is how every containerized exec
-# (ContainerEngine exec → nash -lc) sees this without OCI env.
-COPY files/etc/profile.d/naros-env.sh /etc/profile.d/naros-env.sh
+# activation. hydrashell -l sources /etc/profile.d, which is how every containerized exec
+# (ContainerEngine exec → hydrashell -lc) sees this without OCI env.
+COPY files/etc/profile.d/hydrangeaos-env.sh /etc/profile.d/hydrangeaos-env.sh
 
 # The `agent` user (§6.1): fixed uid 501 — the uid ContainerEngine execs as on a
 # default single-user Mac (getuid() of the first macOS user), so bind-mount ownership
-# and the baked passwd entry agree without seeding. Login shell nash; passwordless sudo
+# and the baked passwd entry agree without seeding. Login shell hydrashell; passwordless sudo
 # via a drop-in mirroring the Linux VM guest. (Asserted in CI smoke + a Swift test
-# against ContainerSpec.narosAgentUID — keep the three in lockstep.)
-COPY files/etc/sudoers.d/naros-agent /etc/sudoers.d/naros-agent
+# against ContainerSpec.hydrangeaosAgentUID — keep the three in lockstep.)
+COPY files/etc/sudoers.d/hydrangeaos-agent /etc/sudoers.d/hydrangeaos-agent
 RUN set -eu; \
     useradd --uid 501 --user-group --create-home --home-dir /home/agent \
-      --shell /usr/local/bin/nash agent; \
-    chmod 0440 /etc/sudoers.d/naros-agent; \
-    visudo -cf /etc/sudoers.d/naros-agent; \
+      --shell /usr/local/bin/hydrashell agent; \
+    chmod 0440 /etc/sudoers.d/hydrangeaos-agent; \
+    visudo -cf /etc/sudoers.d/hydrangeaos-agent; \
     chmod 0755 /home/agent
 
 # Agent CLIs, pinned @latest at build so every rebuild ships the current releases (and
 # the models they unlock); they update in place via ContainerManager.updateAgentCLIs
-# between rebuilds. Deliberately npm/vendor installs, not debs (NAROS.md §3.1). The npm
+# between rebuilds. Deliberately npm/vendor installs, not debs (HYDRANGEAOS.md §3.1). The npm
 # installs run with the shared cache env above, warming /opt/cache/npm as a side effect.
 RUN npm install -g @anthropic-ai/claude-code@latest \
     && npm install -g @openai/codex@latest \
@@ -185,7 +185,7 @@ RUN npm install -g @anthropic-ai/claude-code@latest \
 
 # xAI Grok Build via its official installer, relocated from the 0700 /root to a
 # world-traversable /opt and relinked onto PATH (same dance as nucleic-sandbox v4+ —
-# narOS keeps agent-reachable installs out of /root by convention). As with rustup, the
+# hydrangeaOS keeps agent-reachable installs out of /root by convention). As with rustup, the
 # stdin-fed upstream script needs the preserved real bash rather than diverted `bash`.
 RUN curl -fsSL https://x.ai/cli/install.sh | /usr/bin/bash.real \
     && rm -f /usr/local/bin/grok /usr/local/bin/agent \
@@ -220,11 +220,11 @@ RUN set -eu; \
     chmod -R a+rX /opt/rustup /usr/local/go
 
 # Stamp the tier: os-release VARIANT and the §6.3 capability manifest (tier, every baked
-# toolchain + version, cache paths) so `naros info` / the host probe read one file
+# toolchain + version, cache paths) so `hydrangeaos info` / the host probe read one file
 # instead of probing binary-by-binary.
 RUN set -eu; \
     # Restore the hosted runtime apt channel set aside at the start of the build.
-    mv /tmp/naros.sources.disabled /etc/apt/sources.list.d/naros.sources 2>/dev/null || true; \
+    mv /tmp/hydrangeaos.sources.disabled /etc/apt/sources.list.d/hydrangeaos.sources 2>/dev/null || true; \
     sed -i -e 's/^VARIANT=.*/VARIANT="agent"/' -e 's/^VARIANT_ID=.*/VARIANT_ID=agent/' /etc/os-release; \
     node_v="$(node --version)"; \
     python_v="$(python3 -c 'import platform; print(platform.python_version())')"; \
@@ -243,9 +243,9 @@ RUN set -eu; \
         | .caches = {npm: "/opt/cache/npm", pip: "/opt/cache/pip", uv: "/opt/cache/uv", \
                      cargo: "/opt/cache/cargo", gomod: "/opt/cache/gomod"} \
         | .playwright = {version: $playwright, browsers: "/opt/playwright-browsers", chromium: true}' \
-       /etc/naros/manifest.json > /etc/naros/manifest.json.new; \
-    mv /etc/naros/manifest.json.new /etc/naros/manifest.json; \
-    naros info --json \
+       /etc/hydrangeaos/manifest.json > /etc/hydrangeaos/manifest.json.new; \
+    mv /etc/hydrangeaos/manifest.json.new /etc/hydrangeaos/manifest.json; \
+    hydrangeaos info --json \
       | jq -e '.tier == "agent" and .variant == "agent" and .toolchains.node != null' > /dev/null
 
 WORKDIR /workspace

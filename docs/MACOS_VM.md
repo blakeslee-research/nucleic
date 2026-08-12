@@ -266,7 +266,7 @@ recorded in the bundle's `bundle.json` and surfaced as "Installed guest macOS" i
 >
 > 1. **Minimal control plane** — `VZMacGuestProvisioningOptions` creates the `agent` account and
 >    auto-login. The host-side surface types a bootstrap from Apple's safe VirtioFS automount; it
->    installs only durable sudo, nash, `NucleicVMAgent.app`, and its LaunchAgent, then powers off.
+>    installs only durable sudo, hydrashell, `NucleicVMAgent.app`, and its LaunchAgent, then powers off.
 >    No custom mount, toolchain download, optional app, or TCC database write occurs here.
 > 2. **Mode A policy** — a second boot reaches the direct `MacVMInstance` over the new vsock agent.
 >    It derives the host-facing NAT gateway, starts the persisted local MDM identity/server, stages

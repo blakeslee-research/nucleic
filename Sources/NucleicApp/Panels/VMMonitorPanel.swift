@@ -20,7 +20,7 @@ struct VMMonitorPanel: View {
     /// captured twice.
     var isPictureInPicture = false
     @Environment(AppStore.self) private var store
-    /// The panel kinds sharing this monitor's column or bottom row. A full Nash Viewer among them
+    /// The panel kinds sharing this monitor's column or bottom row. A full Hydrashell Viewer among them
     /// already shows every row the under-screen log would, so the monitor gives its space back to
     /// the screen rather than printing the same stream twice a few inches apart.
     @Environment(\.panelRegionKinds) private var regionKinds
@@ -37,12 +37,12 @@ struct VMMonitorPanel: View {
     /// background…" overlay so a frozen-looking frame doesn't read as a hang. Only meaningful while a
     /// live frame is showing.
     @State private var workingInBackground = false
-    /// The nash environment of whichever guest this monitor is currently showing — `mac-vm:<name>` or
+    /// The hydrashell environment of whichever guest this monitor is currently showing — `mac-vm:<name>` or
     /// `linux-vm:<name>`, the same identity `ClaudeCodeBackend` attributes that VM's drained shell
-    /// events to. It is what scopes the under-screen ``NashViewerPanel`` to this guest's shell, so it
+    /// events to. It is what scopes the under-screen ``HydrashellViewerPanel`` to this guest's shell, so it
     /// tracks the running VM rather than the session (a session has a name reserved for both guests,
     /// but only the one that is actually up has a shell to show). Nil when no VM is running.
-    @State private var vmEnvironment: NashEnvironment?
+    @State private var vmEnvironment: HydrashellEnvironment?
     /// The guest is suspended (frozen in RAM) via a `mac_vm_control`/`linux_vm_control` `suspend`. Its
     /// screen is a still grabbed the instant it paused; we lay a dark "Paused" overlay over it so
     /// the frozen frame reads as deliberately stopped, not hung. Only meaningful over a live frame.
@@ -79,7 +79,7 @@ struct VMMonitorPanel: View {
     /// nothing while dormant (nobody can see it), so this is just the wake-up latency when the window
     /// returns — short enough to feel instant.
     private static let dormantPollInterval: Duration = .milliseconds(500)
-    /// Preserve the log's previous useful minimum in short/wide panels, plus the height of the Nash
+    /// Preserve the log's previous useful minimum in short/wide panels, plus the height of the Hydrashell
     /// Viewer's filter row so its first rows are still visible at the minimum; in taller panels it
     /// expands to consume all space left below the aspect-correct monitor.
     private static let shellLogMinimumHeight: CGFloat = 180
@@ -101,11 +101,11 @@ struct VMMonitorPanel: View {
         return [MacVMManager.vmName(for: session.id), MacVMManager.linuxVMName(for: session.id)]
     }
 
-    /// The nash environment a running guest's shell events are filed under. Told apart by name rather
+    /// The hydrashell environment a running guest's shell events are filed under. Told apart by name rather
     /// than by asking the manager for the guest's OS: the two names are what the session reserved, and
     /// `ClaudeCodeBackend` builds the environment from the same pair — so this is the identity the log
     /// actually holds, not a re-derivation of it.
-    private static func nashEnvironment(forVM name: String, session: Session?) -> NashEnvironment {
+    private static func hydrashellEnvironment(forVM name: String, session: Session?) -> HydrashellEnvironment {
         guard let session, name == MacVMManager.linuxVMName(for: session.id) else {
             return .macVM(name: name)
         }
@@ -147,20 +147,20 @@ struct VMMonitorPanel: View {
     }
 
     /// Whether to show the under-screen shell log: the docked monitor only (the PiP is sized to the
-    /// guest's aspect and has nowhere to put it), no Nash Viewer already open beside it, a guest
-    /// actually running, and something to show — either nash has already reported from this guest, or
+    /// guest's aspect and has nowhere to put it), no Hydrashell Viewer already open beside it, a guest
+    /// actually running, and something to show — either hydrashell has already reported from this guest, or
     /// it's working headless and about to.
     ///
     /// Deliberately *not* gated on ``workingInBackground`` alone, the way the old `mac_vm_exec` console
-    /// was: nash's spool is drained on an interval as well as at each exec's return (docs/NASH.md §6.2),
+    /// was: hydrashell's spool is drained on an interval as well as at each exec's return (docs/HYDRASHELL.md §6.2),
     /// so the rows for a long command keep landing after it finishes — and a log that retracted the
     /// instant the guest went idle would take them away exactly when they became readable.
     private var showShellLog: Bool {
-        guard !isPictureInPicture, !regionKinds.contains(.nashViewer),
+        guard !isPictureInPicture, !regionKinds.contains(.hydrashellViewer),
             let session, let vmEnvironment
         else { return false }
         return workingInBackground
-            || store.nashEvents.environments(for: session.id).contains(vmEnvironment)
+            || store.hydrashellEvents.environments(for: session.id).contains(vmEnvironment)
     }
 
     /// The live framebuffer's aspect, with the VM's standard 16:10 display as the pre-frame fallback.
@@ -230,17 +230,17 @@ struct VMMonitorPanel: View {
         }
     }
 
-    /// The guest's shell, under the guest's screen: a ``NashViewerPanel`` pinned to this VM's nash
-    /// environment, so the rows are exactly what nash saw inside *this* guest.
+    /// The guest's shell, under the guest's screen: a ``HydrashellViewerPanel`` pinned to this VM's hydrashell
+    /// environment, so the rows are exactly what hydrashell saw inside *this* guest.
     ///
     /// It replaces the `mac_vm_exec` output tail this panel used to mirror here. That console could only
-    /// show the stdout/stderr of commands the agent ran through the exec tool, as flat text; nash's own
+    /// show the stdout/stderr of commands the agent ran through the exec tool, as flat text; hydrashell's own
     /// gates see every command the guest runs — including the ones a script or a GUI action spawns, which
     /// no tool call announces — plus the data crossing each pipe, redirect, and `$(…)`, one click away
-    /// (docs/NASH.md §5). The viewer's filters and search come with it, so a busy guest is narrowable
+    /// (docs/HYDRASHELL.md §5). The viewer's filters and search come with it, so a busy guest is narrowable
     /// instead of a wall of scrolling text.
     private var shellLog: some View {
-        NashViewerPanel(session: session, pinnedEnvironment: vmEnvironment)
+        HydrashellViewerPanel(session: session, pinnedEnvironment: vmEnvironment)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .transition(.move(edge: .bottom).combined(with: .opacity))
     }
@@ -337,7 +337,7 @@ struct VMMonitorPanel: View {
                 notFoundStreak = 0
                 // Scope the under-screen log to the guest that's actually up. Assign only on a change so
                 // an unchanged environment doesn't invalidate the log's view every capture tick.
-                let environment = Self.nashEnvironment(forVM: entry.name, session: session)
+                let environment = Self.hydrashellEnvironment(forVM: entry.name, session: session)
                 if vmEnvironment != environment { vmEnvironment = environment }
                 if let data = await store.captureMacVMScreenData(name: entry.name),
                     let image = await Self.decode(data) {

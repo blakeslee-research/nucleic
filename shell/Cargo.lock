@@ -1060,6 +1060,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "hydrangeaos-init"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "hydrashell"
+version = "0.1.0"
+dependencies = [
+ "brush-parser",
+ "brush-shell",
+ "hydrashell-observe",
+ "serde_json",
+]
+
+[[package]]
+name = "hydrashell-observe"
+version = "0.1.0"
+dependencies = [
+ "brush-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "iana-time-zone"
 version = "0.1.65"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1364,32 +1390,6 @@ dependencies = [
  "log",
  "wasi 0.11.1+wasi-snapshot-preview1",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "naros-init"
-version = "0.1.0"
-dependencies = [
- "libc",
-]
-
-[[package]]
-name = "nash"
-version = "0.1.0"
-dependencies = [
- "brush-parser",
- "brush-shell",
- "nash-observe",
- "serde_json",
-]
-
-[[package]]
-name = "nash-observe"
-version = "0.1.0"
-dependencies = [
- "brush-core",
- "serde",
- "serde_json",
 ]
 
 [[package]]

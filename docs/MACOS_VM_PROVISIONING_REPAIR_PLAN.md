@@ -154,7 +154,7 @@ A base is releasable only when a clean macOS 27 build proves:
 - `mdm-state.json` now retains a versioned CA, configuration, device certificate/private key,
   PKCS#12 password, and the profile identifiers verified in the guest. It is mode `0600`, remains in
   the golden-base directory, and is deliberately excluded by the explicit clone copier.
-- Mode A accepts a direct maintenance `MacVMInstance` and uses the existing bounded vsock/nash exec
+- Mode A accepts a direct maintenance `MacVMInstance` and uses the existing bounded vsock/hydrashell exec
   channel instead of requiring the base to appear in the ordinary session registry.
 - A drained MDM queue is no longer sufficient: every UUID from the current policy batch must report
   `Acknowledged`, enrollment must report User Approved, and the guest's XML profile inventory must
@@ -165,7 +165,7 @@ A base is releasable only when a clean macOS 27 build proves:
 
 ## Implementation checkpoint — production Mode A activation
 
-- Recipe v8 runs three ordered writable-base boots: (1) declarative account creation plus only nash,
+- Recipe v8 runs three ordered writable-base boots: (1) declarative account creation plus only hydrashell,
   durable sudo, auto-login, and `NucleicVMAgent`; (2) mandatory MDM enrollment/policy verification;
   (3) the complete toolchain, apps, packages, and optional SIP-off semantic-AX work. No protected
   custom mount or heavyweight provisioning occurs before policy exists.

@@ -399,7 +399,7 @@ asked for:
   guests exist only on Apple-silicon Virtualization.framework, so the subsystem WINDOWS_PORT
   excludes as "cannot exist on Windows" becomes *reachable* instead of impossible;
 - an **Apple-silicon** host's agent gets a **native x86_64** Linux VM/container from an amd64
-  member (a naros box, a Windows machine, a self-host runner) instead of qemu emulation — and
+  member (a hydrangeaos box, a Windows machine, a self-host runner) instead of qemu emulation — and
   an amd64 member borrows native arm64 the other way;
 - **any member's** agent gets a **Windows VM** from a Windows member — Hyper-V on Windows
   metal is the native, efficient home for a Windows guest (anywhere else it is emulated,
@@ -423,7 +423,7 @@ Design — every piece reuses an existing discipline; nothing here is a new prot
   (`linuxContainer`, `linuxVM`, `macVM`, `windowsVM`, `android`), native + emulated arches,
   per-class capacity and in-use counts. A class names what the guest *is*; the engine that
   serves it is the member's own business (Apple containerization / Virtualization.framework
-  on a Mac, KVM/QEMU on a naros box, Hyper-V and WSL on Windows) — the borrower never sees
+  on a Mac, KVM/QEMU on a hydrangeaos box, Hyper-V and WSL on Windows) — the borrower never sees
   the engine, only the class. Placement prefers the native platform and native arch over
   emulation, and a LAN/tailnet path over the relay (computer-use frames are heavy), then
   least-loaded — the same `MeshDispatchScorer` discipline that places sessions.

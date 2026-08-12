@@ -60,32 +60,32 @@ private actor TestGate {
     }
 }
 
-/// Holds Nash's first durable read until the test releases it. This makes the transcript's
+/// Holds Hydrashell's first durable read until the test releases it. This makes the transcript's
 /// readiness edge observable without relying on database size or wall-clock timing.
-private final class GatedNashPersistence: NashEventPersisting, @unchecked Sendable {
+private final class GatedHydrashellPersistence: HydrashellEventPersisting, @unchecked Sendable {
     private let readStarted = TestGate()
     private let releaseRead = TestGate()
 
     func waitUntilReadStarts() async { await readStarted.wait() }
     func release() async { await releaseRead.open() }
 
-    func saveNashEvents(_ records: [NashEventRecord], retention: NashRetention) async throws {}
+    func saveHydrashellEvents(_ records: [HydrashellEventRecord], retention: HydrashellRetention) async throws {}
 
-    func loadNashEvents(
+    func loadHydrashellEvents(
         sessionID: SessionID, excludingLaunch: String, limit: Int
-    ) async throws -> [NashEventRecord] {
+    ) async throws -> [HydrashellEventRecord] {
         []
     }
 
-    func nashEventTotals(
+    func hydrashellEventTotals(
         sessionID: SessionID, excludingLaunch: String
-    ) async throws -> [NashEvent.Kind: Int] {
+    ) async throws -> [HydrashellEvent.Kind: Int] {
         await readStarted.open()
         await releaseRead.wait()
         return [:]
     }
 
-    func deleteNashEvents(sessionID: SessionID) async throws {}
+    func deleteHydrashellEvents(sessionID: SessionID) async throws {}
 }
 
 /// Counts group-gist passes STARTED, per group, and holds each in flight on a gate — so a
@@ -149,7 +149,7 @@ private struct FixedTrunkSummaryIntelligence: IntelligenceProviding {
 struct AppStoreTests {
     private func makeStore(
         repo: GitTestRepo,
-        nashEventLog: NashEventLog? = nil,
+        hydrashellEventLog: HydrashellEventLog? = nil,
         now: @escaping @Sendable () -> Date = { Date(timeIntervalSince1970: 1_700_000_000) }
     ) -> AppStore {
         let database = try! GRDBMetadataStore(path: nil)
@@ -158,7 +158,7 @@ struct AppStoreTests {
             .appendingPathComponent("transcripts"))
         return AppStore(
             database: database, worktrees: worktrees, transcriptsDir: transcriptsDir,
-            nashEventLog: nashEventLog,
+            hydrashellEventLog: hydrashellEventLog,
             now: now
         ) { session in
             // A scripted agent that writes a file into its worktree, then finishes.
@@ -711,26 +711,26 @@ struct AppStoreTests {
         #expect(note.text.contains("merged into main"))
     }
 
-    @Test func transcriptBecomesReadyBeforeNashHistoryFinishesLoading() async throws {
+    @Test func transcriptBecomesReadyBeforeHydrashellHistoryFinishesLoading() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
-        let nashPersistence = GatedNashPersistence()
-        let nashLog = NashEventLog(store: nashPersistence, launchID: "readiness-test")
-        let store = makeStore(repo: repo, nashEventLog: nashLog)
+        let hydrashellPersistence = GatedHydrashellPersistence()
+        let hydrashellLog = HydrashellEventLog(store: hydrashellPersistence, launchID: "readiness-test")
+        let store = makeStore(repo: repo, hydrashellEventLog: hydrashellLog)
         let project = await store.addProject(
             name: "demo", rootPath: repo.root, defaultBranch: "main")!
         let sessionID = try await store.createSession(
             in: project, title: "long history", prompt: "go")
 
         store.openSessionID = sessionID
-        // Nash hydration is the final phase of reloadOpen and is now blocked inside its first
+        // Hydrashell hydration is the final phase of reloadOpen and is now blocked inside its first
         // database read. Reaching that call proves every preceding post-open operation finished;
         // transcript readiness must already have crossed before this unrelated panel I/O.
-        await nashPersistence.waitUntilReadStarts()
+        await hydrashellPersistence.waitUntilReadStarts()
         #expect(store.openTranscriptReadySessionID == sessionID)
         #expect(!store.openTranscript.isEmpty)
 
-        await nashPersistence.release()
+        await hydrashellPersistence.release()
         await store.awaitOpenSessionSettled()
     }
 

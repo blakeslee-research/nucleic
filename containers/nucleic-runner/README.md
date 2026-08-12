@@ -1,13 +1,13 @@
 # nucleic-runner container image
 
 The Hydrangea runner's host-of-record container (design:
-[docs/HYDRANGEA_RUNNER.md](../../docs/HYDRANGEA_RUNNER.md) §2, §9; narOS milestone N3:
-[docs/NAROS.md](../../docs/NAROS.md) §7.2). Extends the **narOS agent tier**
-(`ghcr.io/abkslm/naros-agent`, built from [`os/`](../../os) — it replaced
+[docs/HYDRANGEA_RUNNER.md](../../docs/HYDRANGEA_RUNNER.md) §2, §9; hydrangeaOS milestone N3:
+[docs/HYDRANGEAOS.md](../../docs/HYDRANGEAOS.md) §7.2). Extends the **hydrangeaOS agent tier**
+(`ghcr.io/abkslm/hydrangeaos-agent`, built from [`os/`](../../os) — it replaced
 [`nucleic-sandbox`](../nucleic-sandbox)) with the `nucleicd` daemon, so a single container
 is both the sync host of record and the agent sandbox — the CLOUD_RUNTIME `RunSpec.container =
-nil` model, where the container *is* the sandbox. The base brings nash forced as `/bin/sh`
-(docs/NASH.md §7.3), the narOS identity/manifest, and the full agent toolchain; this image
+nil` model, where the container *is* the sandbox. The base brings hydrashell forced as `/bin/sh`
+(docs/HYDRASHELL.md §7.3), the hydrangeaOS identity/manifest, and the full agent toolchain; this image
 stamps the runner-tier VARIANT on top.
 
 ## Building
@@ -59,11 +59,11 @@ Wrangler don't support GHCR as a pull source, and any external registry needs an
 none of that — `wrangler containers push` authenticates with the account's
 `CLOUDFLARE_API_TOKEN` and Cloudflare pulls it at deploy time with no further config.
 `.github/workflows/runner-image.yml` does the build + push in CI (below); the base
-`naros-agent` image is published to Gitea with a transitional GHCR dual-push because the runner still pulls GHCR at *build* time (by Docker in
-CI), never by Cloudflare. The FROM tag is pinned by the Dockerfile's `NAROS_VERSION` arg,
+`hydrangeaos-agent` image is published to Gitea with a transitional GHCR dual-push because the runner still pulls GHCR at *build* time (by Docker in
+CI), never by Cloudflare. The FROM tag is pinned by the Dockerfile's `HYDRANGEAOS_VERSION` arg,
 whose default must match `os/VERSION` (CI asserts the lockstep) — and the tag exists only
-after `.gitea/workflows/naros.yml` has published that release, so sequence a version bump
-as: naros.yml green first, then this image.
+after `.gitea/workflows/hydrangeaos.yml` has published that release, so sequence a version bump
+as: hydrangeaos.yml green first, then this image.
 
 One gate before this image deploys to Cloudflare: `runner-image.yml` must run once (on a
 `main`/`dev` push or via `workflow_dispatch`) to publish

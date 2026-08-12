@@ -314,7 +314,7 @@ final class ChildProcess: ProcessHandle, @unchecked Sendable {
         // Underlay the user's login-shell env delta (Homebrew/version-manager/toolchain exports)
         // beneath the composed env — the non-PATH half of what `zsh -lc` used to re-source per
         // command. Additive only (explicit spec/app values and the Managed Git pins always win),
-        // gated by `nucleic.host.loginEnvSnapshot`. See ``LoginShellEnv`` (docs/NASH.md §7.7.2).
+        // gated by `nucleic.host.loginEnvSnapshot`. See ``LoginShellEnv`` (docs/HYDRASHELL.md §7.7.2).
         // The spec's removals run AFTER the underlay so the snapshot can never re-introduce a key
         // the spawn site asked to drop (its own credential filter already ran at snapshot time).
         childEnv = LoginShellEnv.inject(into: childEnv)

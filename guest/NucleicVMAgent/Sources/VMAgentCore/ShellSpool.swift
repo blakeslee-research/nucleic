@@ -1,28 +1,28 @@
 import Foundation
 
-/// nash's on-disk spool of shell-event batches inside a macOS guest (docs/NASH.md §6.2, §7.5).
+/// hydrashell's on-disk spool of shell-event batches inside a macOS guest (docs/HYDRASHELL.md §6.2, §7.5).
 ///
-/// nash is the forced default shell in the guest, but inside a VM it can't reach the host's control
-/// socket the way container nash does — so it spools each `shell-batch` as a line of JSONL. The exec op
-/// points nash at ``defaultDir`` via `NUCLEIC_SHELL_SPOOL`; the `shell-events` op drains it and the host
+/// hydrashell is the forced default shell in the guest, but inside a VM it can't reach the host's control
+/// socket the way container hydrashell does — so it spools each `shell-batch` as a line of JSONL. The exec op
+/// points hydrashell at ``defaultDir`` via `NUCLEIC_SHELL_SPOOL`; the `shell-events` op drains it and the host
 /// polls that after every `mac_vm_exec`. Both sides share ``defaultDir`` so they always agree.
 ///
 /// Framework-light and unit-tested here (plain `FileManager`), which is why it lives in `VMAgentCore`
 /// rather than in the executable target alongside the op handlers.
 public enum ShellSpool {
-    /// The env var nash reads to learn where to spool (and the signal that spooling is on at all).
+    /// The env var hydrashell reads to learn where to spool (and the signal that spooling is on at all).
     public static let spoolEnvKey = "NUCLEIC_SHELL_SPOOL"
-    /// The env var nash reads for capture depth (`off` | `meta` | `tap`).
+    /// The env var hydrashell reads for capture depth (`off` | `meta` | `tap`).
     public static let captureEnvKey = "NUCLEIC_SHELL_CAPTURE"
 
     /// Default cap on bytes returned in one drain (the host re-polls for the rest).
     public static let defaultCap = 4 * 1024 * 1024
 
     /// Per-user spool directory. The macOS agent runs as the `agent` login account (not root) — so,
-    /// unlike the Linux agent's root-owned `/var/spool/nucleic-nash`, the spool lives under the user's
+    /// unlike the Linux agent's root-owned `/var/spool/nucleic-hydrashell`, the spool lives under the user's
     /// caches, which is always writable by both the agent and the shells it execs.
     public static var defaultDir: String {
-        (NSHomeDirectory() as NSString).appendingPathComponent("Library/Caches/nucleic-nash")
+        (NSHomeDirectory() as NSString).appendingPathComponent("Library/Caches/nucleic-hydrashell")
     }
 
     /// The result of a drain: the concatenated NDJSON bytes, how many files contributed, whether more

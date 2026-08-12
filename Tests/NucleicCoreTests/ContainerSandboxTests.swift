@@ -603,7 +603,7 @@ struct ContainerSandboxTests {
         #expect(off["NUCLEIC_SHELL_ENVIRONMENT_ID"] == "agent")
         #expect(off["NUCLEIC_SHELL_ENVIRONMENT_LABEL"] == "Agent")
         // Command tracer is NOT activated — no BASH_ENV, no command hook. The shared hook token
-        // stays: nash's always-on shell observation (M2, `/shell-event`) authenticates with it.
+        // stays: hydrashell's always-on shell observation (M2, `/shell-event`) authenticates with it.
         #expect(off["BASH_ENV"] == nil)
         #expect(off["NUCLEIC_CMD_HOOK_URL"] == nil)
         #expect(off["NUCLEIC_HOOK_TOKEN"] == "tok")
@@ -616,9 +616,9 @@ struct ContainerSandboxTests {
         #expect(on["NUCLEIC_HOOK_TOKEN"] == "tok")
     }
 
-    /// nash shell observation is always wired into the hook env (docs/NASH.md §6.2). The
+    /// hydrashell shell observation is always wired into the hook env (docs/HYDRASHELL.md §6.2). The
     /// `legacyShell` rollback lever is **not** here any more: it used to ride as
-    /// `NUCLEIC_NASH_DISABLE=1`, which put nash's kill switch in the agent's own environment
+    /// `NUCLEIC_HYDRASHELL_DISABLE=1`, which put hydrashell's kill switch in the agent's own environment
     /// (§4.3). It now travels in the root-owned policy file the seed writes, so the hook env must
     /// stay clean of it whichever way the setting is thrown.
     @Test func hookEnvWiresShellObservationAndCarriesNoKillSwitch() {
@@ -628,7 +628,7 @@ struct ContainerSandboxTests {
             host: "10.0.0.1", port: 9099, token: "tok", sessionID: id, commandTracing: false)
         #expect(env["NUCLEIC_SHELL_HOOK_URL"]?.contains(MCPApprovalServer.shellEventPath) == true)
         #expect(env["NUCLEIC_SHELL_CAPTURE"] == "tap")
-        #expect(env["NUCLEIC_NASH_DISABLE"] == nil)  // lever off → nash runs
+        #expect(env["NUCLEIC_HYDRASHELL_DISABLE"] == nil)  // lever off → hydrashell runs
 
         let scratch = CommandInterceptor.hookEnv(
             host: "10.0.0.1", port: 9099, token: "tok", sessionID: id,
@@ -646,27 +646,27 @@ struct ContainerSandboxTests {
             host: "10.0.0.1", port: 9099, token: "tok", sessionID: id, commandTracing: false)
         // Even with the lever ON, the kill switch never enters the agent's environment — an agent
         // that can read it can set it, and setting it is the bypass §4.3 closed.
-        #expect(legacy["NUCLEIC_NASH_DISABLE"] == nil)
+        #expect(legacy["NUCLEIC_HYDRASHELL_DISABLE"] == nil)
         // It rides in the trusted policy instead.
-        #expect(CommandInterceptor.nashPolicySource().contains("disable=1"))
+        #expect(CommandInterceptor.hydrashellPolicySource().contains("disable=1"))
     }
 
-    /// nash's trusted operator policy (docs/NASH.md §4.3) — the channel that replaced the env
+    /// hydrashell's trusted operator policy (docs/HYDRASHELL.md §4.3) — the channel that replaced the env
     /// levers. What matters is that the seed writes it as **root-owned and not group/other
-    /// writable**, since that ownership is the entire reason nash trusts a line in it, and that
+    /// writable**, since that ownership is the entire reason hydrashell trusts a line in it, and that
     /// `require_observation` is on so a shell whose transport env was stripped still spools.
-    @Test func nashPolicyIsSeededRootOwnedAndRequiresObservation() {
-        let observing = CommandInterceptor.nashPolicySource(legacyShell: false)
+    @Test func hydrashellPolicyIsSeededRootOwnedAndRequiresObservation() {
+        let observing = CommandInterceptor.hydrashellPolicySource(legacyShell: false)
         #expect(observing.contains("require_observation=1"))
         #expect(observing.contains("real_bash=\(CommandInterceptor.realBashPath)"))
         #expect(observing.contains("disable=0"))
 
-        #expect(CommandInterceptor.nashPolicySource(legacyShell: true).contains("disable=1"))
+        #expect(CommandInterceptor.hydrashellPolicySource(legacyShell: true).contains("disable=1"))
 
-        let script = CommandInterceptor.nashPolicyInstallScript(legacyShell: false)
-        #expect(script.contains(CommandInterceptor.nashPolicyPath))
-        #expect(script.contains("chown 0:0 \(CommandInterceptor.nashPolicyPath)"))
-        #expect(script.contains("chmod 0644 \(CommandInterceptor.nashPolicyPath)"))
+        let script = CommandInterceptor.hydrashellPolicyInstallScript(legacyShell: false)
+        #expect(script.contains(CommandInterceptor.hydrashellPolicyPath))
+        #expect(script.contains("chown 0:0 \(CommandInterceptor.hydrashellPolicyPath)"))
+        #expect(script.contains("chmod 0644 \(CommandInterceptor.hydrashellPolicyPath)"))
         // The body travels base64-encoded, so no shell-quoting layer can mangle a policy line.
         #expect(script.contains("base64 -d"))
     }
@@ -686,47 +686,51 @@ struct ContainerSandboxTests {
         #expect(ContainerEngine.seedRecipeStamp != plain)
     }
 
-    /// Nucleic's own containerized exec argv (docs/NASH.md §7.2): prefer nash when the image has
+    /// Nucleic's own containerized exec argv (docs/HYDRASHELL.md §7.2): prefer hydrashell when the image has
     /// it, degrade to `/bin/sh` when it doesn't, and pass the command byte-for-byte as `$0`.
     /// Under the `legacyShell` lever the preference inverts to the preserved real bash.
-    @Test func agentShellArgvPrefersNashAndHonorsLegacyShell() {
+    @Test func agentShellArgvPrefersHydrashellAndHonorsLegacyShell() {
         let argv = CommandInterceptor.agentShellArgv("echo 'it''s' \"quoted\"")
         #expect(argv.first == "/bin/sh")
-        #expect(argv[2].contains(CommandInterceptor.nashPath))
+        #expect(argv[2].contains(CommandInterceptor.hydrashellPath))
         #expect(argv.last == "echo 'it''s' \"quoted\"")  // rides as $0 — no quoting layer
 
         ContainerServiceSettings.defaults.set(true, forKey: ContainerServiceSettings.legacyShellKey)
         let legacy = CommandInterceptor.agentShellArgv("echo hi")
         #expect(legacy[2].contains(CommandInterceptor.realBashPath))
-        #expect(!legacy[2].contains(CommandInterceptor.nashPath))
+        #expect(!legacy[2].contains(CommandInterceptor.hydrashellPath))
         #expect(legacy.last == "echo hi")
     }
 
-    /// The HOST shell argv (docs/NASH.md §7.7.6): `/bin/zsh -lc` by default (the shell setting
+    /// The HOST shell argv (docs/HYDRASHELL.md §7.7.6): `/bin/zsh -lc` by default (the shell setting
     /// defaults to zsh until M5.5's gates pass), zsh under the per-call escape hatch and under the
-    /// `nucleic.host.legacyShell` lever even when the setting says nash, and nash only when the
+    /// `nucleic.host.legacyShell` lever even when the setting says hydrashell, and hydrashell only when the
     /// bundled binary actually exists (silent, total degradation otherwise — §7.7.6).
     @Test func hostShellArgvDefaultsToZshAndHonorsEscapeHatches() {
         #expect(CommandInterceptor.hostShellArgv("echo hi") == ["/bin/zsh", "-lc", "echo hi"])
 
+        // Frozen: the persisted pre-rename value still opts in on upgraded installations.
         ContainerServiceSettings.defaults.set("nash", forKey: HostShellSettings.shellKey)
+        #expect(HostShellSettings.hydrashellEnabled)
+
+        ContainerServiceSettings.defaults.set("hydrashell", forKey: HostShellSettings.shellKey)
         #expect(CommandInterceptor.hostShellArgv("x", forceZsh: true) == ["/bin/zsh", "-lc", "x"])
 
         ContainerServiceSettings.defaults.set(true, forKey: HostShellSettings.legacyShellKey)
-        #expect(!HostShellSettings.nashEnabled)
+        #expect(!HostShellSettings.hydrashellEnabled)
         #expect(CommandInterceptor.hostShellArgv("x") == ["/bin/zsh", "-lc", "x"])
 
         ContainerServiceSettings.defaults.set(false, forKey: HostShellSettings.legacyShellKey)
-        #expect(HostShellSettings.nashEnabled)
+        #expect(HostShellSettings.hydrashellEnabled)
         let argv = CommandInterceptor.hostShellArgv("x")
-        if let nash = CommandInterceptor.bundledNashPath() {
-            #expect(argv == [nash, "-c", "x"])
+        if let hydrashell = CommandInterceptor.bundledHydrashellPath() {
+            #expect(argv == [hydrashell, "-c", "x"])
         } else {
             #expect(argv == ["/bin/zsh", "-lc", "x"])  // no binary → degrade, never refuse
         }
     }
 
-    /// Host capture depth defaults to `meta` and rejects junk (docs/NASH.md §7.7.4): the host
+    /// Host capture depth defaults to `meta` and rejects junk (docs/HYDRASHELL.md §7.7.4): the host
     /// filesystem is the user's own machine, so data-flow previews are strictly opt-in there.
     @Test func hostShellCaptureDefaultsToMeta() {
         #expect(HostShellSettings.shellCapture == "meta")
@@ -736,27 +740,27 @@ struct ContainerSandboxTests {
         #expect(HostShellSettings.shellCapture == "meta")
     }
 
-    /// The narOS `agent` user's uid is a three-way lockstep: this constant (what host seeding
+    /// The hydrangeaOS `agent` user's uid is a three-way lockstep: this constant (what host seeding
     /// assumes is baked), `os/images/agent/Dockerfile`'s `useradd --uid` (what IS baked — CI
     /// smoke asserts it), and the default single-user macOS uid SessionController passes as
-    /// `runAsUID`. NAROS.md §6.1.
-    @Test func narosAgentUIDMatchesBakedImageUser() {
-        #expect(ContainerSpec.narosAgentUID == 501)
+    /// `runAsUID`. HYDRANGEAOS.md §6.1.
+    @Test func hydrangeaosAgentUIDMatchesBakedImageUser() {
+        #expect(ContainerSpec.hydrangeaosAgentUID == 501)
     }
 
-    /// The default sandbox image is the narOS agent tier (NAROS.md N2 — supersedes
+    /// The default sandbox image is the hydrangeaOS agent tier (HYDRANGEAOS.md N2 — supersedes
     /// nucleic-sandbox v7, which stays published as the image-level rollback pin).
-    @Test func defaultImagePinsNarosAgentWithLegacyRollback() {
-        #expect(ProjectSandbox.defaultImage.hasPrefix("ghcr.io/abkslm/naros-agent:"))
+    @Test func defaultImagePinsHydrangeaOSAgentWithLegacyRollback() {
+        #expect(ProjectSandbox.defaultImage.hasPrefix("ghcr.io/abkslm/hydrangeaos-agent:"))
         #expect(ProjectSandbox.legacyImage == "ghcr.io/abkslm/nucleic-sandbox:v7")
     }
 
-    /// The narOS version lockstep (NAROS.md §8): `os/VERSION` is the one version constant, and
+    /// The hydrangeaOS version lockstep (HYDRANGEAOS.md §8): `os/VERSION` is the one version constant, and
     /// every in-tree pin must carry it — the sandbox default image tag (`Project.swift`), the
-    /// runner Dockerfile's `NAROS_VERSION` base arg (N3; also asserted by runner-image.yml's CI
+    /// runner Dockerfile's `HYDRANGEAOS_VERSION` base arg (N3; also asserted by runner-image.yml's CI
     /// preflight), and the Linux-VM rootfs image tag + reported OS version (N4). Catching a drifted
     /// pin here means it never leaves a local build.
-    @Test func narosVersionLockstepAcrossPins() throws {
+    @Test func hydrangeaOSVersionLockstepAcrossPins() throws {
         let repoRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()  // ContainerSandboxTests.swift
             .deletingLastPathComponent()  // NucleicCoreTests
@@ -765,31 +769,31 @@ struct ContainerSandboxTests {
             contentsOf: repoRoot.appendingPathComponent("os/VERSION"), encoding: .utf8
         ).trimmingCharacters(in: .whitespacesAndNewlines)
         #expect(!version.isEmpty)
-        #expect(ProjectSandbox.defaultImage == "ghcr.io/abkslm/naros-agent:\(version)")
+        #expect(ProjectSandbox.defaultImage == "ghcr.io/abkslm/hydrangeaos-agent:\(version)")
         let runnerDockerfile = try String(
             contentsOf: repoRoot.appendingPathComponent("containers/nucleic-runner/Dockerfile"),
             encoding: .utf8)
-        #expect(runnerDockerfile.contains("ARG NAROS_VERSION=\(version)\n"))
-        #expect(runnerDockerfile.contains("FROM ghcr.io/abkslm/naros-agent:${NAROS_VERSION}"))
+        #expect(runnerDockerfile.contains("ARG HYDRANGEAOS_VERSION=\(version)\n"))
+        #expect(runnerDockerfile.contains("FROM ghcr.io/abkslm/hydrangeaos-agent:${HYDRANGEAOS_VERSION}"))
         // N4/N5: the default Linux-VM rootfs pin (§7.4 — the desktop flavor is the default) and the
         // OS version the base reports. Both track os/VERSION.
-        #expect(MacVMSettings.defaultLinuxRootfsImage == "ghcr.io/abkslm/naros-vm-desktop:\(version)")
+        #expect(MacVMSettings.defaultLinuxRootfsImage == "ghcr.io/abkslm/hydrangeaos-vm-desktop:\(version)")
         #expect(MacVMSettings.defaultLinuxOSVersion == version)
     }
 
-    /// narOS host detection (NAROS.md N3): on the Hydrangea runner image the host-of-record
-    /// container is itself narOS (`RunSpec.container = nil` — no seeding step), and the host-run
-    /// backends key nash observation wiring off `ID=naros`. The parse must ignore `ID_LIKE`
-    /// (narOS sets `ID_LIKE=debian`; a debian-derived *other* distro must not match) and accept
+    /// hydrangeaOS host detection (HYDRANGEAOS.md N3): on the Hydrangea runner image the host-of-record
+    /// container is itself hydrangeaOS (`RunSpec.container = nil` — no seeding step), and the host-run
+    /// backends key hydrashell observation wiring off `ID=hydrangeaos`. The parse must ignore `ID_LIKE`
+    /// (hydrangeaOS sets `ID_LIKE=debian`; a debian-derived *other* distro must not match) and accept
     /// the quoted form.
-    @Test func narosOsReleaseDetection() {
+    @Test func hydrangeaOSReleaseDetection() {
         #expect(
-            CommandInterceptor.isNarOSRelease(
-                "PRETTY_NAME=\"narOS 26.07\"\nID=naros\nID_LIKE=debian\nVARIANT_ID=runner\n"))
-        #expect(CommandInterceptor.isNarOSRelease("ID=\"naros\"\n"))
-        #expect(!CommandInterceptor.isNarOSRelease("ID=debian\nID_LIKE=naros\n"))
-        #expect(!CommandInterceptor.isNarOSRelease("PRETTY_NAME=\"Debian\"\nID=debian\n"))
-        #expect(!CommandInterceptor.isNarOSRelease(""))
+            CommandInterceptor.isHydrangeaOSRelease(
+                "PRETTY_NAME=\"hydrangeaOS 26.07\"\nID=hydrangeaos\nID_LIKE=debian\nVARIANT_ID=runner\n"))
+        #expect(CommandInterceptor.isHydrangeaOSRelease("ID=\"hydrangeaos\"\n"))
+        #expect(!CommandInterceptor.isHydrangeaOSRelease("ID=debian\nID_LIKE=hydrangeaos\n"))
+        #expect(!CommandInterceptor.isHydrangeaOSRelease("PRETTY_NAME=\"Debian\"\nID=debian\n"))
+        #expect(!CommandInterceptor.isHydrangeaOSRelease(""))
     }
 
     // MARK: - sandbox build-environment guidance

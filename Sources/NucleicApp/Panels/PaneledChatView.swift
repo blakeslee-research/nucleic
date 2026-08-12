@@ -65,8 +65,8 @@ struct PaneledChatView: View {
             fileSelection.selected.map { ($0.path as NSString).lastPathComponent } ?? "No file open"
         case .workers:
             workersSubtitle
-        case .nashViewer:
-            nashViewerSubtitle
+        case .hydrashellViewer:
+            hydrashellViewerSubtitle
         case .plan:
             planSubtitle
         }
@@ -82,15 +82,15 @@ struct PaneledChatView: View {
         return pending ? "Awaiting your review" : "Current proposal"
     }
 
-    /// The Nash Viewer header's status line: how many shell emissions this chat has produced (the
+    /// The Hydrashell Viewer header's status line: how many shell emissions this chat has produced (the
     /// lifetime total, not the retained ring — it keeps counting past the trim, and includes what
-    /// previous runs left in the durable feed), plus how many bytes nash intercepted crossing
+    /// previous runs left in the durable feed), plus how many bytes hydrashell intercepted crossing
     /// pipes, redirects, and `$(…)`. That byte figure is
     /// the panel's whole claim — data nothing else in the app can see — so it belongs in the header
     /// rather than costing a row of the narrow panel to display.
-    private var nashViewerSubtitle: String {
+    private var hydrashellViewerSubtitle: String {
         guard let id = session?.id else { return "No chat open" }
-        let count = store.nashEvents.total(for: id)
+        let count = store.hydrashellEvents.total(for: id)
         let emissions = switch count {
         case 0: "No emissions"
         case 1: "1 emission"
@@ -98,11 +98,11 @@ struct PaneledChatView: View {
         }
         // Retained rows only: the lifetime totals count events, not their sizes, and re-deriving
         // bytes past the ring trim would need payloads that were deliberately dropped.
-        let bytes = store.nashEvents.events(for: id)
+        let bytes = store.hydrashellEvents.events(for: id)
             .filter(\.kind.carriesPayload)
             .reduce(0) { $0 + ($1.bytes ?? 0) }
         guard bytes > 0 else { return emissions }
-        return "\(emissions) · \(NashEventLog.formatBytes(bytes)) intercepted"
+        return "\(emissions) · \(HydrashellEventLog.formatBytes(bytes)) intercepted"
     }
 
     /// The Workers header's status line: a live count of the workers this chat has spawned.
@@ -124,7 +124,7 @@ struct PaneledChatView: View {
     private func headerAccessory(for kind: PanelKind) -> AnyView {
         switch kind {
         case .editor: AnyView(EditorHeaderControls())
-        case .fileExplorer, .terminal, .vmMonitor, .workers, .nashViewer, .plan:
+        case .fileExplorer, .terminal, .vmMonitor, .workers, .hydrashellViewer, .plan:
             AnyView(EmptyView())
         }
     }

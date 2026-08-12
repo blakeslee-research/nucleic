@@ -1659,12 +1659,12 @@ public final class AppStore: ConflictArbiter {
     /// mesh choke points; every record also lands on the "mesh" unified-logging category.
     public let meshDiagnostics = MeshDiagnosticsLog()
 
-    /// Everything the nash agent shell emitted, per session (NashEventLog.swift) — the Nash Viewer
+    /// Everything the hydrashell agent shell emitted, per session (HydrashellEventLog.swift) — the Hydrashell Viewer
     /// panel's source. Fed at the top of `observeShellEvent`, so it holds *every* kind, including
     /// the data-flow ones (redirect/cmdsub/pipe) that the command feed drops on the floor. Backed
-    /// by the `nash_event` table when the metadata store persists them, so a chat's shell history
-    /// outlives the app run that produced it (`hydrateNashEvents`).
-    public let nashEvents: NashEventLog
+    /// by the durable event table when the metadata store persists them, so a chat's shell history
+    /// outlives the app run that produced it (`hydrateHydrashellEvents`).
+    public let hydrashellEvents: HydrashellEventLog
 
     /// The Home stat counts folded across the mesh (mesh session sync): this Mac's counts plus every
     /// connected peer's, so the Home stat cards show the *union* — and, because summing is symmetric,
@@ -2687,7 +2687,7 @@ public final class AppStore: ConflictArbiter {
         grokCredentialBroker: GrokCredentialBroker? = nil,
         macVMManager: MacVMManager? = nil,
         conflictCoordinator: ConflictCoordinator? = nil,
-        nashEventLog: NashEventLog? = nil,
+        hydrashellEventLog: HydrashellEventLog? = nil,
         githubService: GitHubService? = nil,
         codexSubscriptionPlanProvider: @escaping @Sendable () -> String? = {
             CodexAuthFile.currentSubscriptionPlanType()
@@ -2697,9 +2697,9 @@ public final class AppStore: ConflictArbiter {
     ) {
         self.database = database
         // Same `database as? …` shape the cast store uses: a metadata store that doesn't persist
-        // shell events just leaves the Nash Viewer in-memory-only (docs/NASH.md §9.4). The explicit
+        // shell events just leaves the Hydrashell Viewer in-memory-only (docs/HYDRASHELL.md §9.4). The explicit
         // injection keeps the transcript-readiness ordering deterministically testable.
-        self.nashEvents = nashEventLog ?? NashEventLog(store: database as? NashEventPersisting)
+        self.hydrashellEvents = hydrashellEventLog ?? HydrashellEventLog(store: database as? HydrashellEventPersisting)
         self.worktrees = worktrees
         self.transcriptsDir = transcriptsDir
         self.containerManager = containerManager
@@ -2714,8 +2714,8 @@ public final class AppStore: ConflictArbiter {
         self.now = now
         self.nvrsionGovernor = NvrsionReleaseGovernor(now: now)
         self.backendFactory = backendFactory
-        // App-scoped host-shell observation (docs/NASH.md §7.7.3): install the one sink on the
-        // shared listener so Build/Run spawns under nash can report. Everything stays lazy — the
+        // App-scoped host-shell observation (docs/HYDRASHELL.md §7.7.3): install the one sink on the
+        // shared listener so Build/Run spawns under hydrashell can report. Everything stays lazy — the
         // listener binds no port until a spawn actually registers.
         Task {
             await HostShellEventListener.shared.install { [weak self] origin, calls in
@@ -7836,31 +7836,31 @@ public final class AppStore: ConflictArbiter {
             "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=\(call.source.rawValue, privacy: .public) cmd=\(op.command, privacy: .public) exit=\(call.exitCode, privacy: .public) dur=\(call.durationMs ?? -1, privacy: .public)ms label=\(op.label, privacy: .public)")
     }
 
-    /// `ConflictArbiter`: an event the nash agent shell observed for `sessionID` (docs/NASH.md §9).
-    /// nash is the agent's own shell, so its exec gate is the ground truth for every simple command
+    /// `ConflictArbiter`: an event the hydrashell agent shell observed for `sessionID` (docs/HYDRASHELL.md §9).
+    /// hydrashell is the agent's own shell, so its exec gate is the ground truth for every simple command
     /// — the convergence path that supersedes the git/gh shims and the bash tracer. Routing:
     ///
     ///   * `exec` of `git`/`gh` → the existing `observeGitOp`/`observeGhOp` (drives locks + autoship
     ///     + the git/gh feed), so a shell exec of git is recorded exactly once, on the git feed.
     ///   * any other `exec` → the existing `observeCommand` path (classify → command feed + NVRSION
-    ///     residue backstop + `CMDTRACE`), tagged `source: .nash`.
+    ///     residue backstop + `CMDTRACE`), tagged `source: .hydrashell`.
     ///   * `cd` / `export` (names only) / `fallback` / `dropped` → `CMDTRACE`-logged for now; the
-    ///     data-flow feed rows that render them are M2 (docs/NASH.md §9.5).
+    ///     data-flow feed rows that render them are M2 (docs/HYDRASHELL.md §9.5).
     ///
-    /// While the shims and nash coexist, exec events dedupe naturally by feed. Purely observational
+    /// While the shims and hydrashell coexist, exec events dedupe naturally by feed. Purely observational
     /// for the non-git kinds.
     ///
-    /// Delivered one nash batch at a time (docs/NASH_STREAM_PERF_PLAN.md §P1): the viewer's feed
+    /// Delivered one hydrashell batch at a time (docs/HYDRASHELL_STREAM_PERF_PLAN.md §P1): the viewer's feed
     /// takes the whole batch in a single append, and only then is each event routed onward. Order
-    /// within the batch is nash's own, which is what keeps an `exec-start` ahead of the `exec` that
+    /// within the batch is hydrashell's own, which is what keeps an `exec-start` ahead of the `exec` that
     /// retires it.
     public func observeShellEvents(
         sessionID: SessionID, calls: [MCPApprovalServer.ShellReportCall]
     ) async {
-        // The Nash Viewer's feed, recorded first and for *every* kind — the routing below is lossy
+        // The Hydrashell Viewer's feed, recorded first and for *every* kind — the routing below is lossy
         // by design (it forwards exec onto the git/command feeds and reduces the rest to a log
         // line), whereas the viewer's promise is the complete emission stream for this session.
-        nashEvents.record(sessionID: sessionID, calls: calls, at: now())
+        hydrashellEvents.record(sessionID: sessionID, calls: calls, at: now())
         for call in calls {
             await routeShellEvent(sessionID: sessionID, call: call)
         }
@@ -7870,10 +7870,10 @@ public final class AppStore: ConflictArbiter {
     /// viewer's feed, for one event. Split out so the feed can take the batch whole.
     ///
     /// The `CMDTRACE` lines here are at `.debug` rather than `.notice`
-    /// (docs/NASH_STREAM_PERF_PLAN.md §P1.3): nash emits one per pipe link, per redirect and per
+    /// (docs/HYDRASHELL_STREAM_PERF_PLAN.md §P1.3): hydrashell emits one per pipe link, per redirect and per
     /// `cd`, so a build storm writes thousands of them a minute per agent — a volume at which
     /// os_log's public-interpolation formatting is itself measurable, and at which the trail is
-    /// unreadable anyway. The durable feed (`nash_event`) is the record that survives; these are the
+    /// unreadable anyway. The durable feed table is the record that survives; these are the
     /// live tail, and `log stream --level debug` still shows them. `.policy` keeps `.error`: it is
     /// rare and never routine.
     private func routeShellEvent(
@@ -7881,12 +7881,12 @@ public final class AppStore: ConflictArbiter {
     ) async {
         switch call.kind {
         case .execStart(let argv, let cwd, _, _):
-            // Announcement only (docs/NASH.md §5.1) — the command hasn't returned, so there is no
+            // Announcement only (docs/HYDRASHELL.md §5.1) — the command hasn't returned, so there is no
             // outcome to route: no git/gh op to record, nothing to classify for the command feed,
-            // no residue to capture. The Nash Viewer's in-flight row above is the whole point of
+            // no residue to capture. The Hydrashell Viewer's in-flight row above is the whole point of
             // it; here it is a trace line, and the `exec` that follows does the real work.
             commandLog.debug(
-                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=exec-start argv=\(argv.joined(separator: " "), privacy: .public) cwd=\(cwd, privacy: .public)")
+                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=hydrashell kind=exec-start argv=\(argv.joined(separator: " "), privacy: .public) cwd=\(cwd, privacy: .public)")
         case .exec(let argv, let cwd, let exitCode, let durationMs, _):
             guard let head = argv.first else { return }
             if head == "git" {
@@ -7902,64 +7902,64 @@ public final class AppStore: ConflictArbiter {
                 call: MCPApprovalServer.CommandReportCall(
                     command: nil, argv: argv, commandLine: nil, cwd: cwd, exitCode: exitCode,
                     durationMs: durationMs, stdout: "", stderr: "", truncated: false,
-                    source: .nash, sessionID: sessionID.rawValue))
+                    source: .hydrashell, sessionID: sessionID.rawValue))
         case .cd(let from, let to):
             commandLog.debug(
-                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=cd from=\(from, privacy: .public) to=\(to, privacy: .public)")
+                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=hydrashell kind=cd from=\(from, privacy: .public) to=\(to, privacy: .public)")
         case .export(let op, let names):
-            // Names only — values are never reported by nash (docs/NASH.md §5.4).
+            // Names only — values are never reported by hydrashell (docs/HYDRASHELL.md §5.4).
             commandLog.debug(
-                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=\(op, privacy: .public) names=\(names.joined(separator: ","), privacy: .public)")
+                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=hydrashell kind=\(op, privacy: .public) names=\(names.joined(separator: ","), privacy: .public)")
         case .redirect(let op, _, let target, let bytes, _, _, _):
-            // Data-flow observation (docs/NASH.md §5.2). Feed rows that render the preview are a
+            // Data-flow observation (docs/HYDRASHELL.md §5.2). Feed rows that render the preview are a
             // follow-up (§9.5); for now the operator/target/size is logged.
             commandLog.debug(
-                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=redirect op=\(op, privacy: .public) target=\(target ?? "-", privacy: .public) bytes=\(bytes, privacy: .public)")
+                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=hydrashell kind=redirect op=\(op, privacy: .public) target=\(target ?? "-", privacy: .public) bytes=\(bytes, privacy: .public)")
             // A write redirection is a file edit the agent made with raw shell. The approval gate
             // already locked the targets it could name statically; this is the ground-truth half —
-            // nash reports the path the shell actually opened — so it holds the lock for anything
-            // that parse missed and lands the bytes in the trunk (docs/NASH.md §5.2, LOCKING §4).
+            // hydrashell reports the path the shell actually opened — so it holds the lock for anything
+            // that parse missed and lands the bytes in the trunk (docs/HYDRASHELL.md §5.2, LOCKING §4).
             if let target, Self.isWriteRedirect(op) {
                 await claimShellWrite(sessionID: sessionID, path: target)
             }
         case .cmdsub(let bytes, _, _, _):
             commandLog.debug(
-                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=cmdsub bytes=\(bytes, privacy: .public)")
+                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=hydrashell kind=cmdsub bytes=\(bytes, privacy: .public)")
         case .pipe(_, let fromIndex, let toIndex, _, _, let bytes, _, _, _):
             commandLog.debug(
-                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=pipe link=\(fromIndex, privacy: .public)->\(toIndex, privacy: .public) bytes=\(bytes, privacy: .public)")
+                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=hydrashell kind=pipe link=\(fromIndex, privacy: .public)->\(toIndex, privacy: .public) bytes=\(bytes, privacy: .public)")
         case .fallback(let reason, _):
-            // Rare and structural — nash gave up on an input and re-execed bash. Stays at `.notice`
+            // Rare and structural — hydrashell gave up on an input and re-execed bash. Stays at `.notice`
             // for the same reason `.policy` stays at `.error`: it is never part of the flood.
             commandLog.notice(
-                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=fallback reason=\(reason, privacy: .public)")
+                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=hydrashell kind=fallback reason=\(reason, privacy: .public)")
         case .dropped(let count):
             // Back-pressure: the stream lost events. Also rare, and worth seeing without a debug
             // filter, since it bounds how much the rest of this trail can be trusted.
             commandLog.notice(
-                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=dropped count=\(count, privacy: .public)")
+                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=hydrashell kind=dropped count=\(count, privacy: .public)")
         case .policy(let lever, let value, let action, _):
-            // A refused lever is an agent trying to switch off the layer recording it (docs/NASH.md
+            // A refused lever is an agent trying to switch off the layer recording it (docs/HYDRASHELL.md
             // §4.3), so this logs at `error` — it is the one kind here that is never routine.
             commandLog.error(
-                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=policy action=\(action, privacy: .public) lever=\(lever, privacy: .public) value=\(value, privacy: .public)")
+                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=hydrashell kind=policy action=\(action, privacy: .public) lever=\(lever, privacy: .public) value=\(value, privacy: .public)")
         }
     }
 
-    /// The app-scoped twin of ``observeShellEvents(sessionID:calls:)`` (docs/NASH.md §7.7.3): shell
+    /// The app-scoped twin of ``observeShellEvents(sessionID:calls:)`` (docs/HYDRASHELL.md §7.7.3): shell
     /// events from host spawns with no session — Build/Run today — delivered through
     /// ``HostShellEventListener`` and attributed by a **synthetic origin id**
-    /// (`buildrun:<projectID>`) rather than a fake session. They join the Nash Viewer's feed under
+    /// (`buildrun:<projectID>`) rather than a fake session. They join the Hydrashell Viewer's feed under
     /// that id; none of the session-only semantics apply (git/gh convergence feeds a session's
     /// locks/autoship, residue capture targets a session's worktree — neither exists here), so the
     /// rest is the CMDTRACE log, same as the session path's non-exec kinds.
     ///
-    /// Batch-shaped for the same reason as the session path (docs/NASH_STREAM_PERF_PLAN.md §P1): a
+    /// Batch-shaped for the same reason as the session path (docs/HYDRASHELL_STREAM_PERF_PLAN.md §P1): a
     /// Build & Run posts one body per 200 events, and the feed takes it in one append.
     public func observeAppScopedShellEvents(
         origin: String, calls: [MCPApprovalServer.ShellReportCall]
     ) async {
-        nashEvents.record(
+        hydrashellEvents.record(
             sessionID: SessionID(rawValue: origin), calls: calls,
             environment: .app(
                 origin: origin, label: origin.hasPrefix("buildrun:") ? "Build & Run" : "App"),
@@ -7967,20 +7967,20 @@ public final class AppStore: ConflictArbiter {
         for call in calls {
             if case .exec(let argv, let cwd, let exitCode, _, _) = call.kind {
                 commandLog.debug(
-                    "CMDTRACE origin=\(origin, privacy: .public) src=nash kind=exec argv=\(argv.joined(separator: " "), privacy: .public) cwd=\(cwd, privacy: .public) exit=\(exitCode, privacy: .public)"
+                    "CMDTRACE origin=\(origin, privacy: .public) src=hydrashell kind=exec argv=\(argv.joined(separator: " "), privacy: .public) cwd=\(cwd, privacy: .public) exit=\(exitCode, privacy: .public)"
                 )
             }
         }
     }
 
-    /// Whether a nash redirection operator wrote to its target. `<` and `<<`/`<<<` only read, and
+    /// Whether a hydrashell redirection operator wrote to its target. `<` and `<<`/`<<<` only read, and
     /// `<>` is a read-write open the shell uses for coprocess-style plumbing rather than authoring.
     static func isWriteRedirect(_ op: String) -> Bool {
         guard !op.hasPrefix("<") else { return false }  // "<", "<<", "<<<", "<>"
         return op.contains(">")  // ">", ">>", ">|", "2>", "&>"
     }
 
-    /// A raw-shell write nash observed, brought into the lock system after the fact (docs/NASH.md
+    /// A raw-shell write hydrashell observed, brought into the lock system after the fact (docs/HYDRASHELL.md
     /// §5.2 → LOCKING §4).
     ///
     /// The approval gate is the *primary* half: it names a command's write targets before the
@@ -11488,7 +11488,7 @@ public final class AppStore: ConflictArbiter {
         sessionActivities[id] = nil  // nothing left to be doing anything
         workerTokenTallies[id] = nil  // …and nothing left to have cost anything
         controllerHydrationTasks.removeValue(forKey: id)?.cancel()
-        nashEvents.forget(sessionID: id)  // the shell feed is keyed by session; nothing can view it now
+        hydrashellEvents.forget(sessionID: id)  // the shell feed is keyed by session; nothing can view it now
         forgetShipState(id)
         try? await database.deleteSession(id: id)
         // Delete is permanent — drop the transcript files (jsonl + render sidecars + agent home),
@@ -12785,7 +12785,7 @@ public final class AppStore: ConflictArbiter {
 
         // Readiness is the critical edge: let SwiftUI project, warm the visible Markdown tail,
         // and install the scroll surface before doing whole-history summary bookkeeping or
-        // unrelated sidebar/Nash restoration on the main actor.
+        // unrelated sidebar/Hydrashell restoration on the main actor.
         await Task.yield()
         if let settled = openTranscriptSettledHistory {
             let hydrated = await Task.detached(priority: .utility) {
@@ -12817,7 +12817,7 @@ public final class AppStore: ConflictArbiter {
         if !hasCachedSummary { regenerateSummary() }
 
         // These restore auxiliary UI state but do not affect transcript completeness. Keeping
-        // them after readiness prevents an unread-marker write or a large Nash event-log read from
+        // them after readiness prevents an unread-marker write or a large Hydrashell event-log read from
         // leaving the transcript canvas blank. Each guard also makes a quick session switch cheap.
         guard !Task.isCancelled, sessionID == openSessionID else { return }
         await clearAutoShipFailedSeen(sessionID)
@@ -12825,7 +12825,7 @@ public final class AppStore: ConflictArbiter {
         let seenSnapshot = await controller.snapshot
         await reconcileUnseenCompletion(sessionID, seenSnapshot)
         guard !Task.isCancelled, sessionID == openSessionID else { return }
-        await nashEvents.hydrate(sessionID: sessionID)
+        await hydrashellEvents.hydrate(sessionID: sessionID)
     }
 
     // MARK: - Open a remote (peer Mac) session (mesh session sync)

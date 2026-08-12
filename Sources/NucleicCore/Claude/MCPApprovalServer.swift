@@ -46,8 +46,8 @@ public actor MCPApprovalServer {
         /// on the approval card as an *unverified claim* beside the command-derived summary.
         public let reason: String
         /// Optional shell override: `"zsh"` forces `/bin/zsh -lc` for this one call even when the
-        /// host shell is nash — the per-call escape hatch for a zsh-ism nash can't parse
-        /// (docs/NASH.md §7.7.6), mirroring the macOS-VM wire op's `shell` field.
+        /// host shell is hydrashell — the per-call escape hatch for a zsh-ism hydrashell can't parse
+        /// (docs/HYDRASHELL.md §7.7.6), mirroring the macOS-VM wire op's `shell` field.
         public let shell: String?
         public init(command: String, reason: String = "", shell: String? = nil) {
             self.command = command
@@ -672,8 +672,8 @@ public actor MCPApprovalServer {
     /// (the tracer batches a whole Bash tool call), so the route fans out to one call each.
     public struct CommandReportCall: Sendable {
         /// How the command was observed: the output-capturing shim, the bash `BASH_ENV` tracer,
-        /// or (nash) the agent shell's own exec gate (`POST /shell-event`).
-        public enum Source: String, Sendable { case shim, tracer, nash }
+        /// or (hydrashell) the agent shell's own exec gate (`POST /shell-event`).
+        public enum Source: String, Sendable { case shim, tracer, hydrashell }
         /// The resolved command name (shim), or nil when only a raw command line is available
         /// (tracer) — the consumer derives it by tokenizing `commandLine`.
         public let command: String?
@@ -712,7 +712,7 @@ public actor MCPApprovalServer {
         }
     }
 
-    /// One event decoded from a nash `shell-batch` (`POST /shell-event`; docs/NASH.md §6.1). nash
+    /// One event decoded from a hydrashell `shell-batch` (`POST /shell-event`; docs/HYDRASHELL.md §6.1). hydrashell
     /// is the agent's own shell, so its exec gate reports every simple command it runs — structured
     /// argv, cwd, exit code, duration — plus derived `cd` / names-only `export` events, compat
     /// `fallback` warnings, and a `dropped` back-pressure counter. Delivered as a batch; the route
@@ -722,69 +722,69 @@ public actor MCPApprovalServer {
         public enum Kind: Sendable, Equatable {
             /// A simple command that ran (external, builtin, or function). `pipeline` is present
             /// only when it ran as a stage of `a | b | c`, and shares its id with that pipeline's
-            /// `pipe` events so the two can be joined (docs/NASH.md §5.1).
+            /// `pipe` events so the two can be joined (docs/HYDRASHELL.md §5.1).
             case exec(
                 argv: [String], cwd: String, exitCode: Int, durationMs: Int?,
-                pipeline: NashPipelineSlot?)
-            /// A command nash has been running for a while that has **not returned** (docs/NASH.md
+                pipeline: HydrashellPipelineSlot?)
+            /// A command hydrashell has been running for a while that has **not returned** (docs/HYDRASHELL.md
             /// §5.1). Purely an "it is still in flight" announcement: there is no exit code or
             /// duration yet, and the matching ``exec`` arrives when the command finally returns,
-            /// carrying the same ``ShellReportCall/execToken``. Only commands that outlive nash's
+            /// carrying the same ``ShellReportCall/execToken``. Only commands that outlive hydrashell's
             /// announce threshold are reported this way — a fast command is reported once, on exit.
             ///
-            /// `elapsedMs` is how long it had already been running when nash announced it, which is
+            /// `elapsedMs` is how long it had already been running when hydrashell announced it, which is
             /// what lets a row show elapsed time from when the command *started* rather than from
             /// when the host heard about it.
-            case execStart(argv: [String], cwd: String, elapsedMs: Int, pipeline: NashPipelineSlot?)
+            case execStart(argv: [String], cwd: String, elapsedMs: Int, pipeline: HydrashellPipelineSlot?)
             /// A successful `cd`.
             case cd(from: String, to: String)
-            /// A successful environment mutation — **names only**, never values (docs/NASH.md §5.4).
+            /// A successful environment mutation — **names only**, never values (docs/HYDRASHELL.md §5.4).
             case export(op: String, names: [String])
-            /// Data crossing a redirection operator (docs/NASH.md §5.2): `op` (`>`,`>>`,`<`,`2>`,
+            /// Data crossing a redirection operator (docs/HYDRASHELL.md §5.2): `op` (`>`,`>>`,`<`,`2>`,
             /// `&>`,`<<`,`<<<`), target path (nil for heredoc/here-string), total `bytes`, and a
             /// bounded, redacted base64 `previewB64` (empty for special files like `/dev/null`).
             case redirect(
                 op: String, fd: Int, target: String?, bytes: Int, truncated: Bool,
                 hash: String, previewB64: String)
-            /// Command-substitution `$(…)` output (docs/NASH.md §5.3): total `bytes` + bounded,
+            /// Command-substitution `$(…)` output (docs/HYDRASHELL.md §5.3): total `bytes` + bounded,
             /// redacted base64 preview.
             case cmdsub(bytes: Int, truncated: Bool, hash: String, previewB64: String)
-            /// Data crossing one pipe link `a | b` (docs/NASH.md §5.3): the pipeline id, the
+            /// Data crossing one pipe link `a | b` (docs/HYDRASHELL.md §5.3): the pipeline id, the
             /// producing/consuming stage indices and their source text, total `bytes`, and a
             /// bounded, redacted preview. `fromText`/`toText` are rendered from the AST at spawn,
             /// so they name a compound stage correctly and arrive with the link itself; they are
-            /// empty only for a batch from a nash that predates them.
+            /// empty only for a batch from a hydrashell that predates them.
             case pipe(
                 pipelineID: Int, fromIndex: Int, toIndex: Int, fromText: String, toText: String,
                 bytes: Int, truncated: Bool, hash: String, previewB64: String)
-            /// nash re-execed the real bash because it could not handle `input` (docs/NASH.md §4.1).
+            /// hydrashell re-execed the real bash because it could not handle `input` (docs/HYDRASHELL.md §4.1).
             case fallback(reason: String, input: String)
-            /// An operator lever nash was asked to act on (docs/NASH.md §4.3). `action` is
+            /// An operator lever hydrashell was asked to act on (docs/HYDRASHELL.md §4.3). `action` is
             /// `ignored` when the lever arrived through the environment — which the observed
-            /// process writes, so nash refuses it — and `honored` when the trusted policy file set
+            /// process writes, so hydrashell refuses it — and `honored` when the trusted policy file set
             /// it. The `ignored` rows are the interesting ones: they are an agent's attempt to turn
             /// off the layer watching it, and they exist so that attempt shows up as a row instead
             /// of as a shell that quietly stopped reporting.
             case policy(lever: String, value: String, action: String, note: String)
-            /// nash dropped `count` events under back-pressure (best-effort; docs/NASH.md §5.4).
+            /// hydrashell dropped `count` events under back-pressure (best-effort; docs/HYDRASHELL.md §5.4).
             case dropped(count: Int)
         }
         public let kind: Kind
         public let sessionID: String?
         /// Emitter attribution from the batch envelope. Nil is backward-compatible and means the
         /// session's own agent unless the ingestion site (for example a VM spool drain) overrides it.
-        public let environment: NashEnvironment?
-        /// The emitting nash process (`shellId` on the batch envelope). Scopes that process's
-        /// pipeline counter, which restarts at 1 in every shell — see ``NashPipelineKey``.
+        public let environment: HydrashellEnvironment?
+        /// The emitting hydrashell process (`shellId` on the batch envelope). Scopes that process's
+        /// pipeline counter, which restarts at 1 in every shell — see ``HydrashellPipelineKey``.
         public let shellID: String?
-        /// nash's gate token for this command, carried by the ``Kind/execStart`` that announced it
+        /// hydrashell's gate token for this command, carried by the ``Kind/execStart`` that announced it
         /// as still running and by the ``Kind/exec`` that later reports how it ended. Together with
         /// ``shellID`` it identifies one command run, which is what lets the in-flight row become
         /// the finished row instead of the two appearing as separate commands. Nil for every other
-        /// kind, and for a batch from a nash that predates the announcement.
+        /// kind, and for a batch from a hydrashell that predates the announcement.
         public let execToken: Int?
         public init(
-            kind: Kind, sessionID: String?, environment: NashEnvironment? = nil,
+            kind: Kind, sessionID: String?, environment: HydrashellEnvironment? = nil,
             shellID: String? = nil, execToken: Int? = nil
         ) {
             self.kind = kind
@@ -794,7 +794,7 @@ public actor MCPApprovalServer {
             self.execToken = execToken
         }
 
-        public func attributed(to environment: NashEnvironment) -> ShellReportCall {
+        public func attributed(to environment: HydrashellEnvironment) -> ShellReportCall {
             ShellReportCall(
                 kind: kind, sessionID: sessionID, environment: environment, shellID: shellID,
                 execToken: execToken)
@@ -886,13 +886,13 @@ public actor MCPApprovalServer {
     /// arbitrates the call's file locks and the reply decides whether codex runs the tool, so it
     /// suspends exactly as long as an `Edit`'s `arbitrate` would.
     public typealias PreToolUseHandler = @Sendable (PreToolUseCall) async -> PreToolUseDecision
-    /// As ``GitReportHandler``, for the nash agent shell's exec gate (`POST /shell-event`).
+    /// As ``GitReportHandler``, for the hydrashell agent shell's exec gate (`POST /shell-event`).
     ///
-    /// Takes the **whole batch** rather than one call at a time (docs/NASH_STREAM_PERF_PLAN.md §P1):
-    /// nash posts up to 200 events per body, and a build storm posts thousands per minute across
+    /// Takes the **whole batch** rather than one call at a time (docs/HYDRASHELL_STREAM_PERF_PLAN.md §P1):
+    /// hydrashell posts up to 200 events per body, and a build storm posts thousands per minute across
     /// every concurrent agent. Delivering per event made each one its own hop to the main actor —
     /// and, because those hops were unstructured `Task`s, let a batch's rows land out of the order
-    /// nash emitted them (an `exec` overtaking its own `exec-start`). One call per batch fixes both.
+    /// hydrashell emitted them (an `exec` overtaking its own `exec-start`). One call per batch fixes both.
     public typealias ShellReportHandler = @Sendable ([ShellReportCall]) -> Void
 
     /// The dedicated POST path the `git` interceptor shim reports to — bearer-token gated like
@@ -902,7 +902,7 @@ public actor MCPApprovalServer {
     public static let ghEventPath = "/gh-event"
     /// The dedicated POST path the non-git command shims + bash tracer report to.
     public static let commandEventPath = CommandInterceptor.eventPath
-    /// The dedicated POST path the nash agent shell reports its exec gate to (docs/NASH.md §6.1).
+    /// The dedicated POST path the hydrashell agent shell reports its exec gate to (docs/HYDRASHELL.md §6.1).
     public static let shellEventPath = "/shell-event"
     /// The dedicated POST path codex's `PreToolUse` hook consults before each tool call
     /// (docs/LOCKING.md §4.6). A *gate*, not a report: the response decides whether the tool runs.
@@ -1578,7 +1578,7 @@ public actor MCPApprovalServer {
         commandReportHandlers[token] = handler
     }
 
-    /// Register the per-session nash shell-event handler (`POST /shell-event`).
+    /// Register the per-session hydrashell shell-event handler (`POST /shell-event`).
     public func registerShellReport(token: String, handler: @escaping ShellReportHandler) {
         shellReportHandlers[token] = handler
     }
@@ -1795,7 +1795,7 @@ public actor MCPApprovalServer {
         if request.path == Self.commandEventPath {
             return handleCommandEvent(request)
         }
-        // The nash agent shell posts its exec gate here (not JSON-RPC).
+        // The hydrashell agent shell posts its exec gate here (not JSON-RPC).
         if request.path == Self.shellEventPath {
             return handleShellEvent(request)
         }
@@ -4172,13 +4172,13 @@ public actor MCPApprovalServer {
             source: .shim, sessionID: sessionID)]
     }
 
-    /// Handle a `POST /shell-event` from the nash agent shell (docs/NASH.md §6.1): bearer-token
-    /// gated like `/git-event`. Body is a `shell-batch` (`{type, source:"nash", sessionId, shellId,
+    /// Handle a `POST /shell-event` from the hydrashell agent shell (docs/HYDRASHELL.md §6.1): bearer-token
+    /// gated like `/git-event`. Body is a `shell-batch` (`{type, source:"hydrashell", sessionId, shellId,
     /// events:[…]}`), decoded to one ``ShellReportCall`` per event and delivered to the handler as
     /// **one batch** — the ingest cost is per delivery, not per event, so a 200-event body must not
-    /// become 200 hops (docs/NASH_STREAM_PERF_PLAN.md §P1). Fire-and-forget: the handler returns
-    /// immediately. Always 202s a known token (even on a malformed body) so nash never retries or
-    /// stalls; 401s an unknown one (which nash treats as "spool instead").
+    /// become 200 hops (docs/HYDRASHELL_STREAM_PERF_PLAN.md §P1). Fire-and-forget: the handler returns
+    /// immediately. Always 202s a known token (even on a malformed body) so hydrashell never retries or
+    /// stalls; 401s an unknown one (which hydrashell treats as "spool instead").
     private func handleShellEvent(_ request: HTTPRequest) -> HTTPResponse {
         let authorization = request.headers["authorization"] ?? ""
         let token = authorization.hasPrefix("Bearer ") ? String(authorization.dropFirst(7)) : ""
@@ -4248,20 +4248,20 @@ public actor MCPApprovalServer {
     /// viewer, so a nonsensical slot is dropped here rather than trusted downstream — a negative
     /// `len` reached a SwiftUI range and trapped. Dropping the slot costs only the stage's
     /// pipeline attribution.
-    static func pipelineSlot(_ slot: JSONValue?) -> NashPipelineSlot? {
+    static func pipelineSlot(_ slot: JSONValue?) -> HydrashellPipelineSlot? {
         guard let slot, let id = slot["id"]?.intValue, let index = slot["index"]?.intValue,
             let length = slot["len"]?.intValue,
             length > 0, length <= maxPipelineStages, index >= 0, index < length
         else { return nil }
-        return NashPipelineSlot(id: id, index: index, length: length)
+        return HydrashellPipelineSlot(id: id, index: index, length: length)
     }
 
-    /// Decode a nash `shell-batch` body into zero or more ``ShellReportCall``s — one per `events[]`
+    /// Decode a hydrashell `shell-batch` body into zero or more ``ShellReportCall``s — one per `events[]`
     /// entry, skipping any event whose `kind` is unknown or whose required fields are absent.
     static func parseShellBatch(_ message: JSONValue) -> [ShellReportCall] {
         guard message["type"]?.stringValue == "shell-batch" else { return [] }
         let sessionID = message["sessionId"]?.stringValue
-        let environment = NashEnvironment.fromWire(
+        let environment = HydrashellEnvironment.fromWire(
             kind: message["environmentKind"]?.stringValue,
             id: message["environmentId"]?.stringValue,
             label: message["environmentLabel"]?.stringValue)
@@ -4277,7 +4277,7 @@ public actor MCPApprovalServer {
                     durationMs: event["durationMs"]?.intValue,
                     pipeline: pipelineSlot(event["pipeline"]))
             case "exec-start":
-                // The in-flight half of an exec (docs/NASH.md §5.1). A command with no argv says
+                // The in-flight half of an exec (docs/HYDRASHELL.md §5.1). A command with no argv says
                 // nothing a viewer could render as a running row, and the `exec` that follows will
                 // report it anyway, so drop it rather than spin an empty row.
                 let argv = (event["argv"]?.arrayValue ?? []).compactMap { $0.stringValue }

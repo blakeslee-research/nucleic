@@ -96,7 +96,7 @@ public actor CodexAppServerBackend: AgentBackend {
     private var sessionID: SessionID?
     /// The directory the agent's shell runs in (the session container's workdir when sandboxed,
     /// else the host worktree), used to resolve a raw-shell write's relative target into a lockable
-    /// path before the command runs (docs/NASH.md §5.2).
+    /// path before the command runs (docs/HYDRASHELL.md §5.2).
     private var agentShellWorkdir: String?
     private var provisionalSeq: UInt64 = 0
     private var interruptRequested = false
@@ -745,7 +745,7 @@ public actor CodexAppServerBackend: AgentBackend {
         await conflictCoordinator.observeCommand(sessionID: sessionID, call: call)
     }
 
-    /// Forward a nash agent-shell event (`/shell-event`) for the feeds (docs/NASH.md §9).
+    /// Forward a hydrashell agent-shell event (`/shell-event`) for the feeds (docs/HYDRASHELL.md §9).
     private func handleShellReport(_ calls: [MCPApprovalServer.ShellReportCall]) async {
         guard let sessionID, let conflictCoordinator else { return }
         await conflictCoordinator.observeShellEvents(sessionID: sessionID, calls: calls)
@@ -828,7 +828,7 @@ public actor CodexAppServerBackend: AgentBackend {
         }
 
         // Raw-shell writes take real locks instead of being refused (shared with Claude/Grok;
-        // docs/NASH.md §5.2). Every workspace file the command authors is arbitrated exactly like a
+        // docs/HYDRASHELL.md §5.2). Every workspace file the command authors is arbitrated exactly like a
         // fileChange's paths, so the write is conflict-checked before it happens and lands in the
         // trunk after; only a target too dynamic to name is still denied. Best-effort at this layer
         // — Codex only asks when its sandbox/approval policy requires it; the residue-capture

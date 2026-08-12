@@ -354,25 +354,6 @@
   .layer-dark .lcard p{color:#b6b0c4}
   .layer-dark .lfoot{color:#7d7690}
 
-  /* ---------- narOS + nash — the ground underneath, given its own beat ---------- */
-  .ground{margin-top:76px}
-  .ground .ghead{text-align:center;max-width:640px;margin:0 auto 30px}
-  .ground .ghead .gk,.gcard .gk{
-    font-family:var(--mono);font-size:11px;letter-spacing:.15em;text-transform:uppercase;
-    color:var(--acc);-webkit-user-select:none;user-select:none;
-  }
-  .ground .ghead h3{font-size:clamp(22px,3.2vw,32px);font-weight:600;letter-spacing:-.025em;margin:14px 0 0;color:#f0edf6}
-  .ground .ghead p{margin:12px auto 0;font-size:15px;color:#b6b0c4;max-width:52ch}
-  .gcards{display:grid;grid-template-columns:1fr 1fr;gap:14px}
-  @media (max-width:760px){.gcards{grid-template-columns:1fr}}
-  .gcard{border:1px solid #2c2738;border-radius:18px;background:rgba(255,255,255,.035);padding:26px 24px}
-  .gcard .gk{color:#7d7690}
-  .gcard .gname{font-size:27px;font-weight:600;letter-spacing:-.02em;margin:12px 0 0;color:#f0edf6}
-  .gcard>p{margin:10px 0 0;font-size:14px;color:#b6b0c4;line-height:1.6}
-  .gcard>p b{color:#f0edf6;font-weight:500}
-  .gcard .gmore{display:inline-block;margin-top:20px;font-size:13.5px;font-weight:500;color:#f0edf6;text-decoration:none;border-bottom:1px solid #3a3448}
-  .gcard .gmore:hover{border-bottom-color:var(--acc)}
-
   /* ---------- "one stack" band (the investor beat) ---------- */
   .stack{padding:92px 0 12px;text-align:center}
   .stack h2{font-size:clamp(26px,4vw,42px);font-weight:600;letter-spacing:-.03em;margin:12px 0 0}
@@ -558,7 +539,7 @@
   <div class="wrap">
     <h2 class="lede">The agents grew up. Where they live <em>didn't</em>.</h2>
     <p>Today an agent's whole life is one process in one terminal on one machine. Close the laptop and it stops. Lose the disk and its work is gone. Run several at once and they collide — and you see almost none of what they did.</p>
-    <p>Nucleic is what's been missing underneath them: a place where agents persist beyond any one machine, are backed up as they work, run on whichever host suits them best, and are observed down to the kernel. <strong>You stay in command.</strong></p>
+    <p>Nucleic is what's been missing underneath them: a place where agents persist beyond any one machine, are backed up as they work, run on whichever host suits them best, and are watched the whole time. <strong>You stay in command.</strong></p>
   </div>
 </section>
 
@@ -588,8 +569,8 @@
       </div>
       <div class="pillar" style="--pc:#8f6ae4">
         <div class="pk"><span>04 · observed</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12s-3.5 6.5-9.5 6.5S2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/></svg></div>
-        <h3>Observed, down to the kernel</h3>
-        <p>On its own ground, Nucleic sees by construction: nash, its shell, witnesses every command and every byte through a pipe — and narOS is reaching further down, to kernel-level observation of every file an agent touches. Facts, not inference.</p>
+        <h3>Observed by construction</h3>
+        <p>Nucleic doesn't watch from the outside — it witnesses every command and every byte through a pipe as it happens. Facts, not inference.</p>
       </div>
     </div>
   </div>
@@ -658,30 +639,7 @@
       <div class="lcard">
         <svg class="lk-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12.5 9 17.5 20 6.5"/><path d="M4 19h16"/></svg>
         <h3>Work you can hand over</h3>
-        <p>Put a repository under Nucleic's control and it earns clearance for work you'd otherwise babysit: branches merged in order, releases cut and shipped, versions kept straight — because every command and every git operation is witnessed by nash as it happens. Facts, not inferences.</p>
-      </div>
-    </div>
-
-    <!-- the ground the machines themselves stand on: Nucleic's own OS and shell -->
-    <div class="ground">
-      <div class="ghead">
-        <div class="gk">Built for agents, all the way down</div>
-        <h3>Their own OS. Their own shell.</h3>
-        <p>Most tools hand agents a borrowed Linux and watch from the outside. Nucleic built the ground itself.</p>
-      </div>
-      <div class="gcards">
-        <div class="gcard">
-          <div class="gk">The operating system</div>
-          <div class="gname">narOS</div>
-          <p>The <b>n</b>ucleic <b>a</b>gent <b>r</b>untime <b>OS</b> — one purpose-built Linux that is the same machine everywhere agents work, with toolchains and caches already warm at turn zero.</p>
-          <a class="gmore" href="/technologies/naros.html">narOS in depth →</a>
-        </div>
-        <div class="gcard">
-          <div class="gk">The shell</div>
-          <div class="gname">nash</div>
-          <p>The <b>N</b>ucleic <b>a</b>gent <b>sh</b>ell. Nucleic doesn't watch a shell from the outside — it <b>is</b> the shell, so every command, pipe, and redirect is on the record by construction.</p>
-          <a class="gmore" href="/technologies/nash.html">nash in depth →</a>
-        </div>
+        <p>Put a repository under Nucleic's control and it earns clearance for work you'd otherwise babysit: branches merged in order, releases cut and shipped, versions kept straight — because every command and every git operation is witnessed as it happens. Facts, not inferences.</p>
       </div>
     </div>
 
@@ -695,7 +653,7 @@
       </a>
     </div>
 
-    <p class="lfoot">the lightest machine that fits · its own OS, its own shell · nothing unseen</p>
+    <p class="lfoot">the lightest machine that fits · nothing unseen</p>
   </div>
 </section>
 
@@ -704,10 +662,10 @@
   <div class="wrap">
     <div class="kicker">Why it matters</div>
     <h2>One stack, owned <span class="em">end to end</span>.</h2>
-    <p>Most tools rent their foundations. Nucleic wrote its own, in a single native codebase — Hydrangea underneath everything, and further down still, the operating system, the shell, and the version control its agents work in. The whole path from keystroke to merged branch runs on ground Nucleic commands.</p>
+    <p>Most tools rent their foundations. Nucleic wrote its own, in a single native codebase — Hydrangea underneath everything, and the version control its agents work in. The whole path from keystroke to merged branch runs on ground Nucleic commands.</p>
     <div class="proof">
       <span class="pchip">one technology · one codebase</span>
-      <span class="pchip">own OS · own shell · own VCS</span>
+      <span class="pchip">own VCS</span>
       <span class="pchip">100% Swift &amp; SwiftUI</span>
       <span class="pchip">end-to-end encrypted</span>
       <span class="pchip">local-first · no cloud required</span>

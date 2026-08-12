@@ -1092,9 +1092,9 @@ private struct MacVMSettingsTab: View {
                 LabeledContent("Base image") {
                     HStack(spacing: 3) {
                         Text(linuxDistroLabel(s))
-                        // The arrow reads as "there's more to this name" — narOS gets its own page.
+                        // The arrow reads as "there's more to this name" — hydrangeaOS gets its own page.
                         Link(destination: URL(
-                            string: "https://nucleic.blakeslee.xyz/features/naros.html")!) {
+                            string: "https://nucleic.blakeslee.xyz/technologies.html")!) {
                             Image(systemName: "arrow.up.right").imageScale(.small)
                         }
                     }
@@ -1110,7 +1110,7 @@ private struct MacVMSettingsTab: View {
                             detail: phase == baseProgress.phase ? baseProgress.detail : nil)
                     }
                 }
-                Text("This can take a while — downloading and assembling the narOS base, then "
+                Text("This can take a while — downloading and assembling the hydrangeaOS base, then "
                     + "installing the desktop and toolchain. It runs in the background; you can keep "
                     + "working.")
                     .settingsCaption()
@@ -1175,7 +1175,7 @@ private struct MacVMSettingsTab: View {
     /// ``baseStatusView`` for macOS.
     @ViewBuilder private func linuxBaseStatusView(_ status: MacVMBaseStatus) -> some View {
         if status.provisioned {
-            Label("Ready — narOS desktop guest (GNOME 50 + computer use).", systemImage: "checkmark.seal.fill")
+            Label("Ready — hydrangeaOS desktop guest (GNOME 50 + computer use).", systemImage: "checkmark.seal.fill")
                 .font(.caption).foregroundStyle(.green)
         } else {
             Label("Installed — firstboot provisioning incomplete; rebuild.",
@@ -1183,11 +1183,11 @@ private struct MacVMSettingsTab: View {
         }
     }
 
-    /// A friendly distro label for the installed Linux base (e.g. "narOS 26.07"), the Linux
+    /// A friendly distro label for the installed Linux base (e.g. "hydrangeaOS 26.07"), the Linux
     /// counterpart to the macOS "Installed guest macOS" version line.
     private func linuxDistroLabel(_ status: MacVMBaseStatus) -> String {
-        if let v = status.osVersion, !v.isEmpty { return "narOS \(v)" }
-        return "narOS"
+        if let v = status.osVersion, !v.isEmpty { return "hydrangeaOS \(v)" }
+        return "hydrangeaOS"
     }
 
     // MARK: - Shared sections (apply across both guests)
@@ -3170,7 +3170,7 @@ private struct IntelligenceSettingsTab: View {
                 Toggle("Summarize tool calls with AI", isOn: $summarizeToolCalls)
                 if summarizeToolCalls {
                     Picker("AI summarizes", selection: $toolSummaryScopeRaw) {
-                        Text("Nash commands only").tag(ToolSummaryScope.bashOnly.rawValue)
+                        Text("Shell commands only").tag(ToolSummaryScope.bashOnly.rawValue)
                         Text("All tool calls").tag(ToolSummaryScope.all.rawValue)
                     }
                 }

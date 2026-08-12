@@ -1,12 +1,12 @@
 import Foundation
 
 /// Recovers the user's *login-shell* *environment delta* — the non-`PATH` exported state their rc
-/// files set up — so a host spawn under a non-zsh shell keeps working (docs/NASH.md §7.7.2).
+/// files set up — so a host spawn under a non-zsh shell keeps working (docs/HYDRASHELL.md §7.7.2).
 ///
 /// **Why this exists.** `zsh -lc` re-sources the user's login files on every host command, so
 /// Homebrew/toolchain variables (`HOMEBREW_PREFIX`, `NVM_DIR`, `rbenv`/`asdf` state, `ANDROID_HOME`,
-/// `JAVA_HOME`, …) are simply *there*. nash's `-l` reads `/etc/profile` + `~/.profile`, which on a
-/// typical Mac don't exist — so flipping the host argv to `nash -c` would silently drop all of that
+/// `JAVA_HOME`, …) are simply *there*. hydrashell's `-l` reads `/etc/profile` + `~/.profile`, which on a
+/// typical Mac don't exist — so flipping the host argv to `hydrashell -c` would silently drop all of that
 /// and commands would fail `command not found` (the PATH half is already solved by
 /// ``LoginShellPATH/augment(_:)``; this type is the other half). The generalization also improves the
 /// status quo: with the snapshot injected, host spawns are deterministic and skip per-command
@@ -53,7 +53,7 @@ enum LoginShellEnv {
             snapshot: resolve() ?? [:],
             appEnvironment: ProcessInfo.processInfo.environment)
 
-    /// Whether host spawns inject the snapshot (`nucleic.host.loginEnvSnapshot`, NASH.md §7.7.2 /
+    /// Whether host spawns inject the snapshot (`nucleic.host.loginEnvSnapshot`, HYDRASHELL.md §7.7.2 /
     /// §9.6) — its own lever, shippable and revertible independently of the host shell flip.
     static var injectionEnabled: Bool {
         ContainerServiceSettings.defaults.bool(forKey: loginEnvSnapshotKey)

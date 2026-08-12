@@ -653,7 +653,7 @@ user, and end with "carry on with the rest of your task". (The asymmetry that su
 agents wait briefly and then proceed regardless, so the wording only ever mattered for the agents
 that honor it.) Asserted in `LockDenialWordingTests`.
 
-**Raw-shell writes acquire through the same seam (2026-07-28; NASH §5.6).** The structured edit
+**Raw-shell writes acquire through the same seam (2026-07-28; HYDRASHELL §5.6).** The structured edit
 tools are no longer the only callers. A Bash command that authors a worktree file (`echo … > f`,
 `cat > f`, `sed -i`, `tee`, `dd of=`, `truncate`) used to be *denied* by
 `WorktreeMutationGuard` — it emitted no `fileChange`, so it would otherwise have written a file
@@ -667,7 +667,7 @@ unchanged — the write lands in the trunk and the content-verified reconcile (�
 Two boundaries. A target that can't be named *before* the command runs (`patch` reading a diff, a
 glob, an unexpanded `$VAR`) is still denied, because a lock needs a path. And a write **outside**
 the worktree isn't a worktree mutation, so no lock is taken — the approval prompt and
-`HostExecPolicy` remain its gate. What a static parse misses is caught after the fact by nash's
+`HostExecPolicy` remain its gate. What a static parse misses is caught after the fact by hydrashell's
 `redirect` event (`AppStore.claimShellWrite`), which claims the lock **non-blocking**: the write
 has already happened, so there is nothing left to gate, and a path another session holds is left
 alone rather than queued behind.
@@ -675,12 +675,12 @@ alone rather than queued behind.
 **Every way of writing a file, not just redirection (2026-08-04).** The parse above was the whole
 gate for a `Bash` call, and it modeled only redirection and the in-place editors — so a command
 that put bytes in a file any *other* way read as writing nothing and ran with no lock at all. That
-is not a gap nash closes later: nash observes redirections the **shell** performs, so bytes a child
+is not a gap hydrashell closes later: hydrashell observes redirections the **shell** performs, so bytes a child
 process writes through its own descriptors emit no `redirect` event and never reach
 `claimShellWrite`. Codex sessions found the hole and used it: blocked on the `apply_patch` tool by a
 contended lock, the model re-ran the identical envelope as `apply_patch <<'EOF'` in a shell command
 — which reaches the hook as `Bash` (codex normalizes it) and, worse, which codex applies
-*internally* without spawning a process, so nash sees literally nothing. Reproduced against
+*internally* without spawning a process, so hydrashell sees literally nothing. Reproduced against
 codex-cli 0.146.0; the file changed with the gate consulted and satisfied.
 
 So `WorktreeMutationGuard` now models the rest of the ways an agent authors a file, each one
@@ -735,8 +735,8 @@ Everything else (`view_image`, `update_plan`, `web_search`, Nucleic's own MCP to
 without touching the lock system. Mechanics that matter:
 
 - **Where the hook lives.** Declared in the container's **root-owned** managed config
-  (`/etc/codex/managed_config.toml`, written by the container seed beside nash's operator policy —
-  NASH §4.3), not in the agent-writable `$HOME/.codex`. Codex reports a managed hook as
+  (`/etc/codex/managed_config.toml`, written by the container seed beside hydrashell's operator policy —
+  HYDRASHELL §4.3), not in the agent-writable `$HOME/.codex`. Codex reports a managed hook as
   `trustStatus: "managed"`, so it runs with no trust prompt and no `hooks.state` hash bookkeeping, and
   it covers **every** codex in the box — app-server, `codex exec`, a nested `codex` the agent runs
   itself. A gate the gated party can delete is not a gate.

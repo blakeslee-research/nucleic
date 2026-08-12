@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""Transcript-replay compat harness for nash (docs/NASH.md §10.3, M0 gate).
+"""Transcript-replay compat harness for hash (docs/HYDRASHELL.md §10.3, M0 gate).
 
-Runs every corpus command under bash and nash in identical fresh workspaces and
+Runs every corpus command under bash and hash in identical fresh workspaces and
 compares exit code, stdout, and resulting filesystem state. stderr is compared
 separately and does NOT count against parity (error-message wording legitimately
 differs between shells); a stderr-only difference is reported for review.
 
-Usage: replay.py [--nash PATH] [--bash PATH] [--corpus PATH] [--json PATH]
+Usage: replay.py [--hydrashell PATH] [--bash PATH] [--corpus PATH] [--json PATH]
                  [--observe-spool DIR]
 Parity target (M0/M3 gate): >= 99%.
 
---observe-spool DIR turns nash observation ON during the replay (spool
+--observe-spool DIR turns hash observation ON during the replay (spool
 transport; the env is set identically for bash, where it is inert), proving
-the gate hooks don't perturb command semantics (docs/NASH.md §10.1).
+the gate hooks don't perturb command semantics (docs/HYDRASHELL.md §10.1).
 """
 
 import argparse
@@ -68,7 +68,7 @@ def snapshot(workdir):
 
 
 def run_one(shell, cmd, mode="-c", extra_env=None):
-    parent = tempfile.mkdtemp(prefix="nash-corpus-")
+    parent = tempfile.mkdtemp(prefix="hydrashell-corpus-")
     workdir = os.path.join(parent, "workspace")
     os.makedirs(workdir)
     seed(workdir)
@@ -113,14 +113,14 @@ def classify(b, n):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--nash", default=os.environ.get("NASH_BIN", "nash"))
+    ap.add_argument("--hydrashell", default=os.environ.get("HYDRASHELL_BIN", "hydrashell"))
     ap.add_argument("--bash", default="/bin/bash")
     ap.add_argument(
         "--corpus",
         default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "corpus.jsonl"),
     )
     ap.add_argument("--json", help="also write the full report to this path")
-    ap.add_argument("--observe-spool", help="enable nash observation, spooling to this dir")
+    ap.add_argument("--observe-spool", help="enable hash observation, spooling to this dir")
     args = ap.parse_args()
 
     observe_env = None
@@ -141,10 +141,10 @@ def main():
     results = []
     for entry in entries:
         b = run_one(args.bash, entry["cmd"], extra_env=observe_env)
-        n = run_one(args.nash, entry["cmd"], extra_env=observe_env)
+        n = run_one(args.hydrashell, entry["cmd"], extra_env=observe_env)
         verdict = classify(b, n)
         results.append({"id": entry["id"], "cmd": entry["cmd"], "verdict": verdict,
-                        "bash": b, "nash": n})
+                        "bash": b, "hydrashell": n})
         marker = {"PASS": ".", "STDERR_ONLY": "s", "DIVERGE": "X"}[verdict]
         print(marker, end="", flush=True)
     print()
@@ -156,8 +156,8 @@ def main():
         ("mode--c-args", "-c", "echo argv0-test"),
     ]:
         b = run_one(args.bash, cmd, mode=mode)
-        n = run_one(args.nash, cmd, mode=mode)
-        modes.append({"id": mode_id, "verdict": classify(b, n), "bash": b, "nash": n})
+        n = run_one(args.hydrashell, cmd, mode=mode)
+        modes.append({"id": mode_id, "verdict": classify(b, n), "bash": b, "hydrashell": n})
 
     passes = sum(1 for r in results if r["verdict"] in ("PASS", "STDERR_ONLY"))
     stderr_only = [r for r in results if r["verdict"] == "STDERR_ONLY"]
@@ -171,12 +171,12 @@ def main():
     for r in diverges:
         print(f"\nDIVERGE {r['id']}: {r['cmd']!r}")
         print(f"  bash: code={r['bash']['code']} stdout={r['bash']['stdout']!r}")
-        print(f"  nash: code={r['nash']['code']} stdout={r['nash']['stdout']!r}")
-        if r["bash"]["fs"] != r["nash"]["fs"]:
-            keys = set(r["bash"]["fs"]) ^ set(r["nash"]["fs"])
+        print(f"  hydrashell: code={r['hydrashell']['code']} stdout={r['hydrashell']['stdout']!r}")
+        if r["bash"]["fs"] != r["hydrashell"]["fs"]:
+            keys = set(r["bash"]["fs"]) ^ set(r["hydrashell"]["fs"])
             same = {
-                k for k in set(r["bash"]["fs"]) & set(r["nash"]["fs"])
-                if r["bash"]["fs"][k] != r["nash"]["fs"][k]
+                k for k in set(r["bash"]["fs"]) & set(r["hydrashell"]["fs"])
+                if r["bash"]["fs"][k] != r["hydrashell"]["fs"][k]
             }
             print(f"  fs delta: only-one-side={sorted(keys)} content-differs={sorted(same)}")
     for m in modes:

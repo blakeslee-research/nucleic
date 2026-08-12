@@ -1,5 +1,5 @@
 [Unit]
-Description=Nucleic Linux base first-boot provisioning (apt install naros-tier-vm)
+Description=Nucleic Linux base first-boot provisioning (apt install hydrangeaos-tier-vm)
 # Needs the network up for apt; runs before the graphical session is expected.
 After=network-online.target systemd-networkd.service
 Wants=network-online.target

@@ -41,7 +41,7 @@ AGENT_USER="agent"
 AGENT_HOME="$(/usr/bin/dscl . -read "/Users/$AGENT_USER" NFSHomeDirectory 2>/dev/null | awk '{print $2}' || true)"
 AGENT_HOME="${AGENT_HOME:-/Users/$AGENT_USER}"
 
-# Where this script itself is staged. Everything the host stages for us (nash, NucleicVMAgent.app,
+# Where this script itself is staged. Everything the host stages for us (hydrashell, NucleicVMAgent.app,
 # install-packages.sh, user-apps/) sits beside it, so this is the anchor for those lookups.
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
@@ -417,46 +417,46 @@ if [ "${#MISSING_TOOLS[@]}" -ne 0 ]; then
 fi
 echo "  ✓ required Homebrew toolchains resolve in the provisioning shell."
 
-# ── Phase 5⅓: nash — the Nucleic agent shell (docs/NASH.md §7.5) ─────────────────────────────────
-# nash is the ONLY shell agent commands run under in a virtualized guest (locked decision: no zsh
-# fallback on the exec surface — the in-guest agent refuses to exec when nash is missing). On macOS
-# the system shell can't be diverted (SIP), so we install nash to /usr/local/bin and the agent runs
-# every command under `nash -lc`. Because a non-login `nash -l` sources /etc/profile + /etc/profile.d
+# ── Phase 5⅓: hash — the Hydrangea agent shell (docs/HYDRASHELL.md §7.5) ─────────────────────────────────
+# hash is the ONLY shell agent commands run under in a virtualized guest (locked decision: no zsh
+# fallback on the exec surface — the in-guest agent refuses to exec when hash is missing). On macOS
+# the system shell can't be diverted (SIP), so we install hash to /usr/local/bin and the agent runs
+# every command under `hydrashell -lc`. Because a non-login `hydrashell -l` sources /etc/profile + /etc/profile.d
 # (not /etc/zshenv), we MIRROR the same toolchain PATH into a profile.d drop-in so
-# node/npm/python/xcodebuild resolve there too. A base with no staged nash is therefore NOT a usable
+# node/npm/python/xcodebuild resolve there too. A base with no staged hash is therefore NOT a usable
 # base: this phase HARD-FAILS the provision rather than quietly producing a guest whose exec surface
-# is dead. The universal nash binary is a build artifact (NASH.md §8); stage it next to this script
+# is dead. The universal hydrashell binary is a build artifact (HYDRASHELL.md §8); stage it next to this script
 # the way NucleicVMAgent.app is staged.
-echo "▸ [5⅓] Installing nash (the Nucleic agent shell) …"
-NASH_SRC=""
+echo "▸ [5⅓] Installing hydrashell (the Hydrangea agent shell) …"
+HYDRASHELL_SRC=""
 for cand in \
-  "$SCRIPT_DIR/nash" \
-  "$AGENT_HOME/nash" \
-  "${SHARED_WORKSPACE:-}/nash"; do
-  if [ -n "$cand" ] && [ -f "$cand" ]; then NASH_SRC="$cand"; break; fi
+  "$SCRIPT_DIR/hydrashell" \
+  "$AGENT_HOME/hydrashell" \
+  "${SHARED_WORKSPACE:-}/hydrashell"; do
+  if [ -n "$cand" ] && [ -f "$cand" ]; then HYDRASHELL_SRC="$cand"; break; fi
 done
-if [ -n "$NASH_SRC" ]; then
+if [ -n "$HYDRASHELL_SRC" ]; then
   sudo mkdir -p /usr/local/bin
-  sudo cp "$NASH_SRC" /usr/local/bin/nash
-  sudo chmod 0755 /usr/local/bin/nash
-  # Mirror the toolchain PATH into a profile.d drop-in that `nash -l` sources (sh syntax; same value
+  sudo cp "$HYDRASHELL_SRC" /usr/local/bin/hydrashell
+  sudo chmod 0755 /usr/local/bin/hydrashell
+  # Mirror the toolchain PATH into a profile.d drop-in that `hydrashell -l` sources (sh syntax; same value
   # as the /etc/zshenv block above). Idempotent — overwrite the file each run.
   sudo mkdir -p /etc/profile.d
-  sudo tee /etc/profile.d/nucleic-nash-path.sh >/dev/null <<EOF
-# Added by scripts/provision-macos-guest.sh so \`nash -l\` shells find the toolchain (NASH.md §7.5).
+  sudo tee /etc/profile.d/nucleic-hydrashell-path.sh >/dev/null <<EOF
+# Added by scripts/provision-macos-guest.sh so \`hydrashell -l\` shells find the toolchain (HYDRASHELL.md §7.5).
 # Mirrors the /etc/zshenv PATH block used by the guest's zsh shells.
 export PATH="$BREW_PREFIX/bin:$BREW_PREFIX/sbin:\$HOME/.cargo/bin:\$HOME/go/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:\$PATH"
 EOF
-  # Set the agent account's login shell to nash (dscl). The vsock agent spawns nash directly, so this
+  # Set the agent account's login shell to hash (dscl). The vsock agent spawns hash directly, so this
   # is belt-and-suspenders for any interactive/SSH shell; re-provisioning (or pointing it back to
   # /bin/zsh) fully reverts it.
-  sudo /usr/bin/dscl . -create "/Users/$AGENT_USER" UserShell /usr/local/bin/nash || \
-    echo "    ⚠ could not set login shell to nash (non-fatal; exec still uses nash directly)." >&2
-  echo "  ✓ nash installed → /usr/local/bin/nash ($("/usr/local/bin/nash" --version 2>/dev/null || echo 'version unknown')); PATH mirrored to /etc/profile.d."
+  sudo /usr/bin/dscl . -create "/Users/$AGENT_USER" UserShell /usr/local/bin/hydrashell || \
+    echo "    ⚠ could not set login shell to hash (non-fatal; exec still uses hash directly)." >&2
+  echo "  ✓ hash installed → /usr/local/bin/hydrashell ($("/usr/local/bin/hydrashell" --version 2>/dev/null || echo 'version unknown')); PATH mirrored to /etc/profile.d."
 else
-  echo "  ✗ no nash binary staged — ABORTING. nash is the required agent shell in every virtualized" >&2
-  echo "    environment (NASH.md §7.5): without it the guest's exec surface refuses to run. Build the" >&2
-  echo "    darwin binary (scripts/build-nash-macos.sh) or use a packaged app that embeds it, then" >&2
+  echo "  ✗ no hydrashell binary staged — ABORTING. hash is the required agent shell in every virtualized" >&2
+  echo "    environment (HYDRASHELL.md §7.5): without it the guest's exec surface refuses to run. Build the" >&2
+  echo "    darwin binary (scripts/build-hydrashell-macos.sh) or use a packaged app that embeds it, then" >&2
   echo "    rebuild the base." >&2
   exit 1
 fi

@@ -30,19 +30,19 @@ ssh_key_secret = "CONTAINERIZATION_BOT_SSH_KEY"
 pat_secret = "CONTAINERIZATION_BOT_PAT"
 scan_policy = "every-outbound"
 
-# Phase 2.5: shell/ is already a clean single prefix (no restructuring).
+# Phase 2.5: shell/ is hydrashell's clean single prefix (no restructuring).
 # Prerequisite: nucleic-brush must be public first — shell/'s Cargo git-deps
 # on nucleic-brush must resolve publicly from the child. License: MIT
 # (shell/LICENSE). Public-candidate.
 [[children]]
-name = "nash"
+name = "hydrashell"
 prefix = "shell"
 enabled = true
 branches = ["dev", "main"]
 visibility_policy = "public-candidate"
 build_cmd = "cargo test --workspace"
-ssh_key_secret = "NASH_BOT_SSH_KEY"
-pat_secret = "NASH_BOT_PAT"
+ssh_key_secret = "HYDRASHELL_BOT_SSH_KEY"
+pat_secret = "HYDRASHELL_BOT_PAT"
 scan_policy = "every-outbound"
 
 # Phase 3: the prefix is already in its end-state location.
@@ -119,17 +119,17 @@ ssh_key_secret = "NUCLEIC_SANDBOX_BOT_SSH_KEY"
 pat_secret = "NUCLEIC_SANDBOX_BOT_PAT"
 scan_policy = "pre-publish"
 
-# Phase 7: os/ is the narOS source tree. shell/ is not part of this projection;
-# it projects separately as nash. Public-candidate; license MIT.
+# Phase 7: os/ is the hydrangeaOS source tree. shell/ is not part of this projection;
+# it projects separately as hydrashell. Public-candidate; license MIT.
 [[children]]
-name = "naros"
+name = "hydrangeaos"
 prefix = "os"
 enabled = true
 branches = ["dev", "main"]
 visibility_policy = "public-candidate"
 build_cmd = "make test"
-ssh_key_secret = "NAROS_BOT_SSH_KEY"
-pat_secret = "NAROS_BOT_PAT"
+ssh_key_secret = "HYDRANGEAOS_BOT_SSH_KEY"
+pat_secret = "HYDRANGEAOS_BOT_PAT"
 scan_policy = "every-outbound"
 
 # Phase 8: the prefix is already in its end-state location.

@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# Sync the published apt tree to Cloudflare R2 (served as apt.naros.nucleic.blakeslee.xyz;
-# NAROS.md §3.2).
+# Sync the published apt tree to Cloudflare R2 (served as apt.os.hydrangea.blakeslee.xyz;
+# HYDRANGEAOS.md §3.2).
 # Uses rclone's S3 backend with env-provided credentials (CI secrets):
-#   R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET (default naros-apt)
+#   R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET (default hydrangeaos-apt)
 #   R2_JURISDICTION (optional: default, eu, or fedramp)
 set -euo pipefail
 
 OS_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 REPO="$OS_DIR/dist/repo"
 : "${R2_ACCOUNT_ID:?}" "${R2_ACCESS_KEY_ID:?}" "${R2_SECRET_ACCESS_KEY:?}"
-BUCKET="${R2_BUCKET:-naros-apt}"
+BUCKET="${R2_BUCKET:-hydrangeaos-apt}"
 [ -d "$REPO" ] || { echo "no repo at $REPO — run repo/publish.sh first" >&2; exit 2; }
 
 if [[ ! "$R2_ACCOUNT_ID" =~ ^[[:xdigit:]]{32}$ ]]; then

@@ -1,0 +1,12 @@
+Package: hydrashell
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: Nucleic <accounts@abkslm.com>
+Section: shells
+Priority: optional
+Description: Hydrangea agent shell (brush fork)
+ Bourne/bash-compatible shell whose job is to make every shell action an agent
+ takes observable by construction (docs/HYDRASHELL.md). Static musl binary; installs
+ as /usr/bin/hydrashell with the locked /usr/local/bin/hydrashell path provided as a
+ symlink. This package does NOT change the default shell — that is
+ hydrashell-default-shell's job.

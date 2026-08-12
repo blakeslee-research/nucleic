@@ -1,0 +1,12 @@
+Package: hydrangeaos
+Version: @VERSION@
+Architecture: all
+Maintainer: Nucleic <accounts@abkslm.com>
+Section: utils
+Priority: optional
+Description: hydrangeaOS introspection CLI (HYDRANGEAOS.md §6.3)
+ `hydrangeaos info [--json]` prints the capability manifest (/etc/hydrangeaos/manifest.json:
+ tier, version, channel, snapshot, toolchains, caches); `hydrangeaos version` prints
+ the release. Lets agents and the host ask "what can this box do" instead of
+ probing binary-by-binary. v1 is a POSIX sh script; a compiled multi-call
+ binary shared with hydrangeaos-init can replace it without interface change.

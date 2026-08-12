@@ -352,7 +352,7 @@ import UniformTypeIdentifiers
             #expect(!label.contains("macOS"))
             #expect(!label.contains("restore image"))
         }
-        #expect(MacVMBaseProgress(phase: .ready).label(for: .linux) == "Base narOS image ready")
+        #expect(MacVMBaseProgress(phase: .ready).label(for: .linux) == "Base hydrangeaOS image ready")
         // The macOS phrasing stays macOS-worded.
         #expect(MacVMBaseProgress(phase: .ready).label(for: .macOS) == "Base macOS image ready")
     }
@@ -1400,21 +1400,21 @@ import UniformTypeIdentifiers
         #expect(script.contains("chmod 0440 /private/etc/sudoers.d/nucleic-agent"))
     }
 
-    @Test func macOSGuestProvisionerRequiresNashAndWritesNoTCC() throws {
-        // NASH.md §7.5 (M5, locked): nash is the ONLY shell the in-guest exec surface runs, so the
-        // provisioner must install the staged nash to /usr/local/bin and HARD-FAIL when none is
-        // staged — a nash-less base has a dead exec surface (the agent refuses to run commands
-        // under anything else). The staging side is MacVMEngine.resolveNashBinary() → the
+    @Test func macOSGuestProvisionerRequiresHydrashellAndWritesNoTCC() throws {
+        // HYDRASHELL.md §7.5 (M5, locked): hydrashell is the ONLY shell the in-guest exec surface runs, so the
+        // provisioner must install the staged hydrashell to /usr/local/bin and HARD-FAIL when none is
+        // staged — a hydrashell-less base has a dead exec surface (the agent refuses to run commands
+        // under anything else). The staging side is MacVMEngine.resolveHydrashellBinary() → the
         // provisioning share (which likewise throws when no binary is available).
         let repoRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let provisioner = repoRoot.appendingPathComponent("scripts/provision-macos-guest.sh")
         let script = try String(contentsOf: provisioner, encoding: .utf8)
-        #expect(script.contains(#"sudo cp "$NASH_SRC" /usr/local/bin/nash"#))
-        #expect(script.contains("UserShell /usr/local/bin/nash"))  // agent account login shell
-        #expect(script.contains("no nash binary staged — ABORTING"))  // required, not optional
+        #expect(script.contains(#"sudo cp "$HYDRASHELL_SRC" /usr/local/bin/hydrashell"#))
+        #expect(script.contains("UserShell /usr/local/bin/hydrashell"))  // agent account login shell
+        #expect(script.contains("no hydrashell binary staged — ABORTING"))  // required, not optional
         #expect(!script.contains("SKIPPING. The in-guest agent will run commands under /bin/zsh"))
-        #expect(script.contains("/etc/profile.d/nucleic-nash-path.sh"))  // PATH for `nash -l`
+        #expect(script.contains("/etc/profile.d/nucleic-hydrashell-path.sh"))  // PATH for `hydrashell -l`
 
         // This TOOLCHAIN provisioner writes NO TCC rows and touches SIP not at all. Under Lane B
         // (docs/MACOS_VM_POLICY_ALTERNATIVE.md) the datastore grants ARE written under transient
@@ -1546,7 +1546,7 @@ import UniformTypeIdentifiers
     }
 
     /// The readiness gate's probe must exercise the PRODUCTION path: the real host-path mount script
-    /// (`mount_virtiofs` at the mount's own guest mountpoint) plus a read of it, the nash the exec
+    /// (`mount_virtiofs` at the mount's own guest mountpoint) plus a read of it, the hydrashell the exec
     /// surface requires, and an exec round-trip. Probing anything easier — an automount, a path the
     /// engine doesn't actually use — is what let a broken base be stamped as good.
     @Test func baseReadinessScriptExercisesTheProductionPath() throws {
@@ -1573,21 +1573,21 @@ import UniformTypeIdentifiers
         #expect(!script.contains("/bin/ls '\(MacVMEngine.macOSShareRoot)"))
         // Each leg reports its own marker, so a partial failure names what broke.
         #expect(script.contains(MacVMEngine.ReadinessMarker.mounted))
-        #expect(script.contains(MacVMEngine.ReadinessMarker.nash))
+        #expect(script.contains(MacVMEngine.ReadinessMarker.hydrashell))
         #expect(script.contains(MacVMEngine.ReadinessMarker.exec))
-        #expect(script.contains(MacVMEngine.guestNashPath))
+        #expect(script.contains(MacVMEngine.guestHydrashellPath))
     }
 
     /// A report is ready only when every leg passed; failures carry actionable text.
     @Test func baseReadinessReportIsReadyOnlyWithNoFailures() {
         var report = MacVMEngine.BaseReadinessReport()
         report.workspaceMounted = true
-        report.nashInstalled = true
+        report.hydrashellInstalled = true
         report.execWorks = true
         #expect(report.isReady)
-        report.failures.append("nash is missing")
+        report.failures.append("hydrashell is missing")
         #expect(!report.isReady)
-        #expect(report.summary.contains("nash=true"))
+        #expect(report.summary.contains("hydrashell=true"))
     }
 
     @Test func macOSGuestProvisionerDownloadsMetalAfterImportedApplications() throws {
@@ -1832,8 +1832,8 @@ import UniformTypeIdentifiers
         #expect(!MacVMManager.shouldShowBackgroundOverlay(execCount: 1, computerCount: 1))
     }
 
-    /// The narOS-era first-boot provisioner: flavor-driven (desktop bakes everything at image build;
-    /// headless pulls `naros-tier-vm`, which owns the sudoers/agent setup the old script did by
+    /// The hydrangeaOS-era first-boot provisioner: flavor-driven (desktop bakes everything at image build;
+    /// headless pulls `hydrangeaos-tier-vm`, which owns the sudoers/agent setup the old script did by
     /// hand), and it must seal the base with the readiness flag the host polls for.
     @Test func linuxFirstBootProvisionerIsFlavorDrivenAndSealsTheBase() throws {
         let repoRoot = URL(fileURLWithPath: #filePath)
@@ -1841,8 +1841,8 @@ import UniformTypeIdentifiers
         let provisioner = repoRoot.appendingPathComponent(
             "guest/linux-base/provision/provision-linux-guest.sh")
         let script = try String(contentsOf: provisioner, encoding: .utf8)
-        #expect(script.contains("/etc/naros/manifest.json"))              // flavor comes from the manifest
-        #expect(script.contains("apt-get install -y naros-tier-vm"))      // headless pulls the tier
+        #expect(script.contains("/etc/hydrangeaos/manifest.json"))              // flavor comes from the manifest
+        #expect(script.contains("apt-get install -y hydrangeaos-tier-vm"))      // headless pulls the tier
         #expect(script.contains("systemctl disable nucleic-firstboot"))   // runs once
         #expect(script.contains("touch /var/lib/nucleic/provisioned"))    // the host's readiness gate
     }
@@ -1879,11 +1879,11 @@ import UniformTypeIdentifiers
             #expect(MacVMSettings.linuxServiceEnabled == false)
             #expect(MacVMSettings.linuxExposeByDefault == false)  // false while service off
             #expect(MacVMSettings.linuxBasePrebuiltPath == nil)
-            // Pinned defaults when unset: Ubuntu kernel/initrd, narOS OCI rootfs (the plain-URL
+            // Pinned defaults when unset: Ubuntu kernel/initrd, hydrangeaOS OCI rootfs (the plain-URL
             // rootfs override is an escape hatch and stays empty).
             #expect(MacVMSettings.linuxKernelURL == MacVMSettings.defaultLinuxKernelURL)
             #expect(MacVMSettings.linuxRootfsURL.isEmpty)
-            #expect(MacVMSettings.linuxRootfsImage.contains("naros-vm"))
+            #expect(MacVMSettings.linuxRootfsImage.contains("hydrangeaos-vm"))
             #expect(MacVMSettings.linuxBaseBuildDebug == false)
 
             suite.set(true, forKey: MacVMSettings.linuxServiceEnabledKey)
@@ -2080,7 +2080,7 @@ import UniformTypeIdentifiers
 
     @Test func minimalAgentBootstrapDoesOnlyPreMDMControlPlaneWork() throws {
         let script = MacVMEngine.minimalAgentBootstrapScript(user: "agent")
-        #expect(script.contains("/usr/local/bin/nash"))
+        #expect(script.contains("/usr/local/bin/hydrashell"))
         #expect(script.contains("/Applications/NucleicVMAgent.app"))
         #expect(script.contains("sysadminctl -autologin set"))
         #expect(!script.contains("run_required sudo /usr/sbin/sysadminctl"))

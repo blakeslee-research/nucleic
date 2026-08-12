@@ -621,7 +621,7 @@ final class MacVMComputerSurface: MacVMSurfaceHost {
             // keyboard, whose interrupt endpoint has a finite queue. Synthesizing a whole payload in
             // one tight loop overruns it: the guest silently coalesces away the reports it can't
             // take, so the TAIL of the burst vanishes while the send still reports success. Observed
-            // on Linux guests as a chunk's tail dropping (`narOS VM input-in` + the next chunk), and
+            // on Linux guests as a chunk's tail dropping (`hydrangeaOS VM input-in` + the next chunk), and
             // as a shifted character surviving its dropped keyDown — a stray capital — when the
             // overrun split a `flagsChanged` from the key it modified. The mouse path pays the same
             // tax deliberately (see `postMouseSequence`); this one had no pacing at all.

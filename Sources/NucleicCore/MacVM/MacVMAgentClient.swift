@@ -47,18 +47,18 @@ enum MacVMAgentWire {
         static let codeKey = "code"
         static let messageKey = "m"
         static let signalKey = "n"
-        // No shell-selection field, deliberately: nash is the only shell the guest exec surface
-        // runs (docs/NASH.md §7.5 — locked), so the wire offers nothing to override it with.
+        // No shell-selection field, deliberately: hydrashell is the only shell the guest exec surface
+        // runs (docs/HYDRASHELL.md §7.5 — locked), so the wire offers nothing to override it with.
     }
-    /// The **`shell-events`** drain op (docs/NASH.md §6.2, §7.4), mirror of the guest agent's op.
-    /// Inside a VM nash can't POST to the host socket, so it spools each `shell-batch` as a line of
-    /// JSONL under `/var/spool/nucleic-nash/*.jsonl`; the host polls this op after each exec to collect
+    /// The **`shell-events`** drain op (docs/HYDRASHELL.md §6.2, §7.4), mirror of the guest agent's op.
+    /// Inside a VM hydrashell can't POST to the host socket, so it spools each `shell-batch` as a line of
+    /// JSONL under `/var/spool/nucleic-hydrashell/*.jsonl`; the host polls this op after each exec to collect
     /// them. One request → one reply (not the streaming exec sub-protocol). Request fields are optional;
     /// the reply carries the concatenated JSONL base64 in ``eventsKey``.
     enum ShellEvents {
         static let op = "shell-events"
         // request (all optional)
-        static let dirKey = "dir"           // spool dir override (default /var/spool/nucleic-nash)
+        static let dirKey = "dir"           // spool dir override (default /var/spool/nucleic-hydrashell)
         static let maxBytesKey = "maxBytes" // cap on bytes returned this poll
         static let truncateKey = "truncate" // nonzero → delete fully-drained files after the reply
         // reply

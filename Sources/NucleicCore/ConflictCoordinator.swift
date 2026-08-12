@@ -32,7 +32,7 @@ public actor ConflictCoordinator {
     }
 
     /// Take the file locks a raw-shell write needs *before* the command runs — the Bash-tool twin
-    /// of the edit gate (docs/NASH.md §5.2, docs/LOCKING.md §4.2).
+    /// of the edit gate (docs/HYDRASHELL.md §5.2, docs/LOCKING.md §4.2).
     ///
     /// `command` is the shell command about to run and `workdir` the directory it runs in (the
     /// container workdir for a sandboxed session, else the host worktree), which is what turns the
@@ -136,7 +136,7 @@ public actor ConflictCoordinator {
         await arbiter?.observeCommand(sessionID: sessionID, call: call)
     }
 
-    /// Forward one nash batch — every event of a `/shell-event` post, in order — to the arbiter.
+    /// Forward one hydrashell batch — every event of a `/shell-event` post, in order — to the arbiter.
     /// Best-effort, as above.
     public func observeShellEvents(
         sessionID: SessionID, calls: [MCPApprovalServer.ShellReportCall]
@@ -145,7 +145,7 @@ public actor ConflictCoordinator {
         await arbiter?.observeShellEvents(sessionID: sessionID, calls: calls)
     }
 
-    /// Forward a single nash agent-shell event to the arbiter. Best-effort, as above.
+    /// Forward a single hydrashell agent-shell event to the arbiter. Best-effort, as above.
     public func observeShellEvent(sessionID: SessionID, call: MCPApprovalServer.ShellReportCall) async {
         await arbiter?.observeShellEvents(sessionID: sessionID, calls: [call])
     }

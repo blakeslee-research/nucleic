@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-/// The streaming **`exec`** engine (docs/MACOS_VM_NATIVE_AGENT.md §4.4, docs/NASH.md §7.5): spawns the
+/// The streaming **`exec`** engine (docs/MACOS_VM_NATIVE_AGENT.md §4.4, docs/HYDRASHELL.md §7.5): spawns the
 /// requested command under the guest's shell and pumps its stdio over one connection fd as base64
 /// NDJSON frames until it exits, forwarding host→guest `stdin`/`signal`/`eof` frames to the child.
 ///
@@ -11,11 +11,11 @@ import Foundation
 /// output pipes, so there are no handler races and strict concurrency has nothing to object to.
 ///
 /// Two guarantees this type exists to enforce — both regressions the Foundation-`Process` + pipe-EOF
-/// implementation it replaced could not make (the "mac_vm_exec never returns" wedge, NASH.md §7.5):
+/// implementation it replaced could not make (the "mac_vm_exec never returns" wedge, HYDRASHELL.md §7.5):
 ///
 /// 1. **The exit frame always arrives once the shell exits.** The old loop waited for the process AND
 ///    EOF on both output pipes. `zsh -c` mostly hid the difference by `exec`ing a single command in
-///    place; nash (brush) always forks its children — so a backgrounded child, or any descendant
+///    place; hydrashell (brush) always forks its children — so a backgrounded child, or any descendant
 ///    surviving a kill of the shell's pid, inherited the pipe write-ends and held EOF off forever, and
 ///    the host never got its exit frame. Now: once the child is reaped, remaining output gets a short
 ///    ``pipeGraceMillis`` to drain, then the exit frame is sent regardless. A survivor (e.g. a
@@ -25,8 +25,8 @@ import Foundation
 ///    (`kill(-pid, …)`, falling back to the pid). Killing only the shell's pid was how orphans got
 ///    made in the first place.
 public final class ExecSession {
-    /// Where provisioning installs the universal nash binary (docs/NASH.md §7.5, §8).
-    public static let defaultNashPath = "/usr/local/bin/nash"
+    /// Where provisioning installs the universal hydrashell binary (docs/HYDRASHELL.md §7.5, §8).
+    public static let defaultHydrashellPath = "/usr/local/bin/hydrashell"
     /// How long, after the shell itself has exited, to keep draining output pipes still held open by
     /// surviving descendants before sending the exit frame anyway. Long enough for a normal child's
     /// final buffered output to arrive; short enough that a survivor can't wedge the tool call.
@@ -34,17 +34,17 @@ public final class ExecSession {
 
     private let fd: Int32
     private var lines: LineSplitBuffer
-    private let nashPath: String
+    private let hydrashellPath: String
     private let graceMillis: Int32
 
     public init(
         fd: Int32, buffered: LineSplitBuffer = LineSplitBuffer(),
-        nashPath: String = ExecSession.defaultNashPath,
+        hydrashellPath: String = ExecSession.defaultHydrashellPath,
         pipeGraceMillis: Int32 = ExecSession.defaultPipeGraceMillis
     ) {
         self.fd = fd
         self.lines = buffered
-        self.nashPath = nashPath
+        self.hydrashellPath = hydrashellPath
         self.graceMillis = pipeGraceMillis
         // A frame write racing the peer's hangup must fail with EPIPE, not raise SIGPIPE — the agent
         // ignores SIGPIPE process-wide, but this type must not depend on its host process doing so
@@ -52,42 +52,42 @@ public final class ExecSession {
         _ = fcntl(fd, F_SETNOSIGPIPE, 1)
     }
 
-    // MARK: - Shell selection (docs/NASH.md §7.5)
+    // MARK: - Shell selection (docs/HYDRASHELL.md §7.5)
 
-    /// Pick the shell for one exec: **nash, and only nash** (locked decision — nash is the sole
+    /// Pick the shell for one exec: **hydrashell, and only hydrashell** (locked decision — hydrashell is the sole
     /// agent-accessible shell on every virtualized surface, so its observation has no gaps). There
-    /// is no zsh fallback and no per-request override: a guest without nash installed refuses the
+    /// is no zsh fallback and no per-request override: a guest without hydrashell installed refuses the
     /// exec (`nil` — the caller replies with an actionable `spawnError`) rather than silently
-    /// degrading the observability boundary to zsh; provisioning hard-requires nash for exactly
+    /// degrading the observability boundary to zsh; provisioning hard-requires hydrashell for exactly
     /// that reason. The one exception is the §4.1 operator break-glass — `disable=1` in the trusted
-    /// policy file (``NashPolicy/path``), which an operator writes with `sudo` inside the guest.
-    /// It used to be `NUCLEIC_NASH_DISABLE=1` in the agent daemon's environment; that channel is
-    /// gone on purpose (docs/NASH.md §4.3), because nash itself no longer honors the variable and
+    /// policy file (``HydrashellPolicy/hydrashellPolicyPath``), which an operator writes with `sudo` inside the guest.
+    /// It used to be `NUCLEIC_HYDRASHELL_DISABLE=1` in the agent daemon's environment; that channel is
+    /// gone on purpose (docs/HYDRASHELL.md §4.3), because hydrashell itself no longer honors the variable and
     /// leaving it here would mean the top-level shell degraded while every shell it spawned kept
-    /// observing. When nash runs, the returned env adds the spool config (NASH.md §6.2)
+    /// observing. When hydrashell runs, the returned env adds the spool config (HYDRASHELL.md §6.2)
     /// so the command's events land where the `shell-events` drain looks. Pure given its inputs;
     /// the file-system probes are injectable for tests.
     public static func shellInvocation(
-        command: String, nashPath: String,
+        command: String, hydrashellPath: String,
         environment: [String: String],
         isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) },
-        policyDisablesNash: () -> Bool = { NashPolicy.load().disable }
+        policyDisablesHydrashell: () -> Bool = { HydrashellPolicy.load().disable }
     ) -> (path: String, args: [String], environment: [String: String])? {
-        if policyDisablesNash() {
+        if policyDisablesHydrashell() {
             return ("/bin/zsh", ["-c", command], environment)
         }
-        guard isExecutable(nashPath) else { return nil }
+        guard isExecutable(hydrashellPath) else { return nil }
         var env = environment
         env[ShellSpool.spoolEnvKey] = ShellSpool.defaultDir
         if env[ShellSpool.captureEnvKey] == nil { env[ShellSpool.captureEnvKey] = "tap" }
-        return (nashPath, ["-lc", command], env)
+        return (hydrashellPath, ["-lc", command], env)
     }
 
-    /// The `spawnError` message a nash-less guest replies with instead of running the command under
+    /// The `spawnError` message a hydrashell-less guest replies with instead of running the command under
     /// another shell. Names the fix (rebuild the base) so the failure is actionable, not mysterious.
-    public static let nashMissingMessage =
-        "nash is not installed in this guest (\(ExecSession.defaultNashPath)) — nash is the required "
-        + "agent shell in every virtualized environment (docs/NASH.md §7.5), so the exec surface "
+    public static let hydrashellMissingMessage =
+        "hydrashell is not installed in this guest (\(ExecSession.defaultHydrashellPath)) — hydrashell is the required "
+        + "agent shell in every virtualized environment (docs/HYDRASHELL.md §7.5), so the exec surface "
         + "refuses to run without it. Rebuild the macOS VM base image so provisioning installs it."
 
     // MARK: - The session
@@ -104,14 +104,14 @@ public final class ExecSession {
         }
         guard
             let shell = Self.shellInvocation(
-                command: command, nashPath: nashPath,
+                command: command, hydrashellPath: hydrashellPath,
                 environment: ProcessInfo.processInfo.environment)
         else {
-            // nash-only surface: a guest without nash refuses the exec with an actionable error
-            // instead of silently running another shell (docs/NASH.md §7.5).
+            // hydrashell-only surface: a guest without hydrashell refuses the exec with an actionable error
+            // instead of silently running another shell (docs/HYDRASHELL.md §7.5).
             sendFrame([
                 AgentWire.Exec.tagKey: AgentWire.Exec.spawnError,
-                AgentWire.Exec.messageKey: Self.nashMissingMessage,
+                AgentWire.Exec.messageKey: Self.hydrashellMissingMessage,
             ])
             return
         }

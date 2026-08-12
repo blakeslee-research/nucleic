@@ -5,7 +5,7 @@ import Foundation
 ///
 /// **Why this exists.** Claude routes *every* tool call through Nucleic's `canUseTool` bridge, so
 /// each `Edit`/`Write`/`MultiEdit` — and each raw-shell write — acquires its file locks before it
-/// lands (LOCKING §4.2, NASH §5.6). Codex has no such choke point: it edits with the internal
+/// lands (LOCKING §4.2, HYDRASHELL §5.6). Codex has no such choke point: it edits with the internal
 /// `apply_patch` tool (the `*** Update File:` patch envelope, invoked directly or from inside a
 /// code-mode `exec` isolate), and Nucleic only ever saw that as an **approval request** —
 /// `item/fileChange/requestApproval`, which codex sends *only* when its approval policy requires
@@ -29,7 +29,7 @@ import Foundation
 /// | `tool_name` | `tool_input` | arbitrated as |
 /// | --- | --- | --- |
 /// | `apply_patch` | `{command: "*** Begin Patch…"}` | the patch's paths → `arbitrate` (an `Edit`) |
-/// | `Bash` | `{command: "echo … > f"}` | `arbitrateShellWrites` (NASH §5.6) |
+/// | `Bash` | `{command: "echo … > f"}` | `arbitrateShellWrites` (HYDRASHELL §5.6) |
 /// | `write_stdin` | `{session_id, chars: "echo … > f\n"}` | `arbitrateShellWrites` on the typed text |
 ///
 /// (codex normalizes its shell tool to `Bash` for hook compatibility — verified against 0.146.0,
@@ -42,15 +42,15 @@ import Foundation
 /// (already gated by Nucleic's own handlers) — is allowed without a round-trip.
 ///
 /// **Where the gate lives.** The hook is declared in the container's **root-owned** managed config
-/// (``managedConfigPath``), written by the container seed like nash's operator policy
-/// (`CommandInterceptor.nashPolicyInstallScript`), not in the agent-writable `$HOME/.codex`. Codex
+/// (``managedConfigPath``), written by the container seed like hydrashell's operator policy
+/// (`CommandInterceptor.hydrashellPolicyInstallScript`), not in the agent-writable `$HOME/.codex`. Codex
 /// reports such a hook as `trustStatus: "managed"`, so it runs with no trust prompt and no
 /// `hooks.state` hash bookkeeping — and it covers **every** codex in the box (app-server, `codex
 /// exec`, a nested `codex` the agent runs itself), not just the process Nucleic spawned.
 ///
 /// Scope matches locking's (LOCKING §4.4): Nucleic Control containers only. A host (unsandboxed)
 /// codex run starts no control server, so there is no gate endpoint to consult — the same boundary
-/// the `git`/`gh` interceptors already have (NASH §1).
+/// the `git`/`gh` interceptors already have (HYDRASHELL §1).
 public enum CodexToolGate {
     /// Root-owned managed config declaring the hook. Codex reads `/etc/codex/managed_config.toml`
     /// as a managed layer, which is what makes the hook `managed` (auto-trusted) and beyond the
@@ -186,7 +186,7 @@ public enum CodexToolGate {
     /// Resolve a patch's paths for arbitration: relative paths are joined onto the turn's `cwd`
     /// (the worktree, which the container mounts at its host path), and anything that lands outside
     /// `root` is dropped — a write outside the worktree isn't a worktree mutation, so it takes no
-    /// lock (its gate is the sandbox + approval policy, exactly as for a raw-shell write, NASH §5.6).
+    /// lock (its gate is the sandbox + approval policy, exactly as for a raw-shell write, HYDRASHELL §5.6).
     public static func lockablePaths(_ paths: [String], cwd: String?, root: String?) -> [String] {
         let base = (cwd?.isEmpty == false ? cwd : root) ?? root
         var out: [String] = []
@@ -218,7 +218,7 @@ public enum CodexToolGate {
     /// `codex exec` runs enforce one contract.
     ///
     /// Both branches are the paths Claude/Grok already take: a structured edit arbitrates the paths
-    /// its patch writes, a shell command arbitrates the files it authors (NASH §5.6). Contention
+    /// its patch writes, a shell command arbitrates the files it authors (HYDRASHELL §5.6). Contention
     /// suspends the call inside `arbitrate` until the holder's work lands; a defer/cancel or an
     /// update-on-grant re-ground comes back as a denial carrying the reason the model reads.
     ///
@@ -259,8 +259,8 @@ public enum CodexToolGate {
             // The hook's `cwd` is the directory the command runs in, which is what turns a relative
             // redirect target into a lockable path; in a Nucleic run it *is* the worktree (the
             // container mounts it at the host path), so the two agree and the run's workdir is only
-            // a fallback. A target that resolves outside it takes no lock either way, and nash's
-            // `redirect` event still claims what the static parse missed (NASH §5.6).
+            // a fallback. A target that resolves outside it takes no lock either way, and hydrashell's
+            // `redirect` event still claims what the static parse missed (HYDRASHELL §5.6).
             let clearance = await coordinator.arbitrateShellWrites(
                 sessionID: sessionID, command: command, workdir: call.cwd ?? worktreeRoot,
                 toolUseID: call.toolUseID)
@@ -457,7 +457,7 @@ public enum CodexToolGate {
     /// `sh` snippet installing the hook program + managed config, run as root from the container
     /// seed (``ContainerEngine/seed(_:in:)``). `0555`/`0644` and `root:root`: the agent must read
     /// and execute both but never rewrite them — the gate is only worth having if the gated party
-    /// can't remove it (the same reasoning as nash's operator policy, NASH §4.3).
+    /// can't remove it (the same reasoning as hydrashell's operator policy, HYDRASHELL §4.3).
     public static func installScript() -> String {
         let hookB64 = base64(hookScriptSource.replacingOccurrences(
             of: "__DEADLINE_MS__", with: String(clientDeadlineMs)))

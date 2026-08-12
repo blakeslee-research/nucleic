@@ -73,7 +73,7 @@ import Testing
     /// is denied on a contended file, so the model re-runs the identical envelope as a shell
     /// command. It arrives as `Bash` (confirmed against 0.146.0), and the shell-write analysis has
     /// to find the same file the patch branch would have locked — otherwise the edit runs unlocked
-    /// and nash never sees it (codex applies the envelope internally, spawning no process).
+    /// and hydrashell never sees it (codex applies the envelope internally, spawning no process).
     @Test func aShellApplyPatchLocksTheSameFileAsTheToolCall() {
         let envelope =
             "*** Begin Patch\n*** Update File: Sources/App/Auth.swift\n@@\n-old\n+new\n"
@@ -173,7 +173,7 @@ import Testing
 
     @Test func dropsWritesOutsideTheWorktree() {
         // Not a worktree mutation ⇒ no lock: its gate is the sandbox + approval policy, exactly as
-        // for a raw-shell write (NASH §5.6). `/work/tree2` must not pass as inside `/work/tree`.
+        // for a raw-shell write (HYDRASHELL §5.6). `/work/tree2` must not pass as inside `/work/tree`.
         let paths = CodexToolGate.lockablePaths(
             ["/etc/passwd", "/work/tree2/x.swift", "../outside.txt", "in.swift"],
             cwd: "/work/tree", root: "/work/tree")
@@ -241,7 +241,7 @@ import Testing
         #expect(script.contains(CodexToolGate.hookScriptPath))
         #expect(script.contains(CodexToolGate.managedConfigPath))
         // Root-owned and not agent-writable: a gate the gated party can rewrite is not a gate
-        // (the same reasoning as nash's operator policy, NASH §4.3).
+        // (the same reasoning as hydrashell's operator policy, HYDRASHELL §4.3).
         #expect(script.contains("chown 0:0 \(CodexToolGate.hookScriptPath)"))
         #expect(script.contains("chown 0:0 \(CodexToolGate.managedConfigPath)"))
         #expect(script.contains("chmod 0555 \(CodexToolGate.hookScriptPath)"))

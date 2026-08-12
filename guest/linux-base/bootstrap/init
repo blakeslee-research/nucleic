@@ -2,7 +2,7 @@
 # Phase-1 bootstrap init for the Nucleic Linux base build (docs/LINUX_VM.md §base build).
 #
 # macOS has no Linux filesystem tooling, so the ext4 root disk is assembled *inside the guest*: this
-# runs as PID 1 from a tiny busybox initramfs, formats the raw block device, unpacks the narOS rootfs
+# runs as PID 1 from a tiny busybox initramfs, formats the raw block device, unpacks the hydrangeaOS rootfs
 # tarball handed in as a raw tar on a second virtio-blk disk, bakes in the first-boot provisioning
 # hooks, then powers off. The host then boots phase 2 (the installed rootfs) to provision the desktop
 # + toolchain. The guest agents themselves come from the rootfs (their debs), never from here.
@@ -75,7 +75,7 @@ else
 fi
 
 # The guest agents are NOT installed here: they are baked into the rootfs by their debs from the
-# narOS apt pool (os/mkimage/profiles/vm*.naros-pkgs), which is the single source of truth. This
+# hydrangeaOS apt pool (os/mkimage/profiles/vm*.hydrangeaos-pkgs), which is the single source of truth. This
 # bootstrap used to overlay a separately-published GHCR build of nucleic-linux-agent (and the
 # optional a11y agent) on top, which meant a rootfs could ship one build and boot another. The deb
 # also ships the unit at /usr/lib/systemd/system + its own static multi-user.target.wants enable
@@ -113,7 +113,7 @@ if [ -f /mnt/prov/nucleic-provision.env ]; then
 fi
 # The AT-SPI semantic agent (vsock 2036) and the Mutter geometry helper GNOME Shell extension are
 # likewise rootfs-baked, not overlaid: the desktop flavor pulls them in via nucleic-a11y-agent and
-# naros-desktop-config (os/mkimage/profiles/vm-desktop.naros-pkgs). The headless flavor has no
+# hydrangeaos-desktop-config (os/mkimage/profiles/vm-desktop.hydrangeaos-pkgs). The headless flavor has no
 # graphical session, so it ships without them and the host falls back to screenshot + pixels.
 
 # Enable: module setup EARLY (sysinit, before the agent), then first-boot provisioning (removes
