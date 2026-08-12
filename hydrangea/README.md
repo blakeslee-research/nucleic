@@ -1,0 +1,120 @@
+# Hydrangea
+
+Hydrangea is Nucleic's technology for durable, encrypted session and worktree data and for moving
+that data safely between a person's own devices. It covers four things:
+
+- **Durability.** Content-addressed encrypted shards, manifests, periodic snapshots, and restore —
+  a session's working tree and index can be reconstructed on any device that holds the shards and
+  the project key.
+- **Replication.** A private device mesh speaking a Noise-encrypted CBOR wire protocol, over LAN,
+  Tailnet, relay, or direct-path transports.
+- **Coordination.** Distributed locks backed by an append-only ledger, with release fencing so a
+  stale holder cannot clobber a lock that has already moved on.
+- **Continuity.** Cross-host dispatch, parked work, and session movement, so work follows the
+  person rather than the machine.
+
+This repository was extracted from the Nucleic monorepo on 2026-08-12. The specifications it was
+built against are copied into [`docs/`](docs/) with provenance headers prepended.
+
+## Package layout
+
+| Target | What it is |
+| --- | --- |
+| `NucleicProtocol` | The portable wire layer: CBOR codec, Noise handshake and secure channel, frame channels, relay and direct-path transports, the message envelope, and the full wire vocabulary (including `HydrangeaMessages`). Type and module names are kept exactly as they are in the monorepo so imports stay verbatim on both sides. |
+| `NucleicTailnet` | Tailnet transport support. |
+| `HydrangeaCore` | The durability and locking engine: `HydrangeaService`, `HydrangeaCrypto`, `HydrangeaShardStore`, `HydrangeaManifest`, `HydrangeaPayload`, `HydrangeaPlacement`, `HydrangeaSnapshotter`, `HydrangeaRestore`, `HydrangeaSyncCoordinator`, `HydrangeaCadence`, `HydrangeaKeyCustody`, `HydrangeaLockManager`, `HydrangeaLockLedger`, `HydrangeaLockFence`, plus the Support shims that stand in for monorepo-only facilities. |
+| `HydrangeaContinuity` | Mesh dispatch queue and session mirror. |
+| `NucleicProtocolTests` | Wire-layer tests, including the golden ABI corpus under `fixtures/protocol-abi/v1`. That corpus is **byte-frozen**: it exists to catch accidental wire changes, so never regenerate it casually — a regenerated fixture that "fixes" a failing test has usually just erased the evidence of a mesh-splitting change. |
+| `NucleicHydrangeaTests` | Durability and locking tests. |
+
+## Building & testing
+
+- swift-tools **6.2**
+- Platforms: macOS 27, iOS 18.1 — and Linux is fully supported.
+- `swift package resolve`, `swift build`, `swift test`
+- Verified extraction baseline: 432 tests in 46 suites (348 tests / 36 suites in
+  `NucleicProtocolTests`; 84 tests / 10 suites in `NucleicHydrangeaTests`).
+- Suggested CI command, per monorepo convention: `swift test --disable-automatic-resolution`
+- The **`git` executable is a runtime requirement**: snapshot and restore shell out to `git`.
+
+## External dependencies
+
+| Dependency | Version |
+| --- | --- |
+| [swift-crypto](https://github.com/apple/swift-crypto) | `>= 3.0` |
+| [swift-nio](https://github.com/apple/swift-nio) | `>= 2.101.3` |
+| swift-nio-ssl ([Joannis fork](https://github.com/Joannis/swift-nio-ssl)) | pinned revision `bc3bd90098701c6c1d7aa6275b6911860fe9d439` |
+| TailscaleKit xcframework | optional, local, Darwin-only; declared conditionally when the artifact is present |
+
+## Compatibility freeze — read before renaming anything
+
+**Every serialized string in this package keeps its historical spelling, byte for byte.** Several
+of them read as if they belong to an older name. They are not stale: they are on the wire and on
+disk in existing installations. Renaming any of them causes **silent data loss or a mesh split** —
+sealed shards that no key can open, git refs no restore can find, or peers that can no longer
+speak to each other. A global search-and-replace over this table is the single most damaging edit
+you can make to this repository.
+
+| Frozen literal | Where | Breaking it costs you |
+| --- | --- | --- |
+| `nucleic.carbon.enc.v1`, `nucleic.carbon.siv.v1` (HKDF info strings) | `HydrangeaCrypto` | Every sealed shard becomes unopenable. |
+| `nucleic.carbon.projectKey` (Keychain service) | `HydrangeaCrypto` | Every escrowed project key is orphaned. |
+| `refs/nucleic/carbon/<sessionID>/wt`, `refs/nucleic/carbon/<sessionID>/idx` (git refs) | `HydrangeaSnapshotter` | Existing snapshots in users' own repos become unreachable. |
+| `nucleic-carbon-index` (scratch index) | `HydrangeaSnapshotter` | Snapshot/restore loses its on-disk scratch state. |
+| `canServeCarbon`, `canMirrorCarbon` (capability keys) | `MessageEnvelope` / `ProtocolJSON` wire layer | Peers stop advertising and recognizing capabilities. |
+| The `carbon*` wire discriminator family — `fetchCarbonHeads`, `carbonShardData`, `carbonLockAcquire`, … | `MessageEnvelope` / `ProtocolJSON`, pinned by the ABI fixture corpus | A mesh split: old and new peers cannot decode each other. |
+| `covalenceOriginDeviceID`, with legacy decode fallback `carbonOriginDeviceID` | `Dashboard` / `TransferMessages` | Transferred sessions lose their origin attribution. |
+| `nucleic.covalenceSessionMirror` (UserDefaults key) | `HydrangeaSessionMirror` | Existing installs silently reset their mirror state. |
+
+The historical record of how these spellings came to be frozen is
+[`docs/BRANDING_LAYERS_PLAN.md`](docs/BRANDING_LAYERS_PLAN.md), kept here for exactly that reason.
+It documents superseded naming; do not read it as a description of how Hydrangea is described
+today.
+
+## Seams — what deliberately stayed in the Nucleic monorepo
+
+This package is the engine, not the application. The following stayed behind on purpose:
+
+- **`AppStore` orchestration** — service lifecycle, the cadence ticker, head broadcasting, lock
+  authority wiring, and viewer state.
+- **Concrete mesh host adapters** — `PeerClient`, `ConnectionHandler`, `SyncHost` /
+  `SyncHostBridge`, and the LAN, Tailnet, and relay transports in `NucleicCore/Sync`.
+- **GRDB persistence**, including the frozen `covalence_origin_device_id` column.
+- **Session-transfer implementation** — `SessionHydrangeaCopy`, the transfer coordinator and
+  importer.
+- **Transcript mirror.**
+- **Continuity test seams.** `MeshDispatchQueueTests.swift` depends on `AppStore`, GRDB, git
+  fixtures, and scripted backend machinery; `MeshUnifiedSidebarTests.swift` exercises the mirror
+  through app-level sidebar/`AppStore` behavior. There is therefore no
+  `HydrangeaContinuityTests` target yet.
+- **All macOS and iOS UI.**
+- **Cloud services** — the `nucleic-edge` relay and the `nucleic-runner` control plane — and the
+  `nucleicd` headless host.
+
+Inside this package those seams appear as injected abstractions rather than missing code: a
+closure-injected transport in `HydrangeaSyncCoordinator`, a lightweight git-executor shim, and
+persistence protocols such as `MeshDispatchPersisting`.
+
+## Provenance
+
+| Here | Monorepo origin |
+| --- | --- |
+| `Sources/NucleicProtocol` | `Sources/NucleicProtocol` |
+| `Sources/NucleicTailnet` | `Sources/NucleicTailnet` |
+| `Sources/HydrangeaCore` | `Sources/NucleicCore/Hydrangea/` plus named helpers from the `NucleicCore` root and its Windows sources |
+| `Sources/HydrangeaContinuity` | `Sources/NucleicCore/Cast/` |
+| `Tests/` | `Tests/NucleicProtocolTests`, `Tests/NucleicHydrangeaTests` |
+| `fixtures/` | `fixtures/protocol-abi` |
+| `docs/` | `docs/` |
+
+Copies are **verbatim**, with three exceptions:
+
+1. New files that exist only here — `Package.swift`, this README, and extraction shims (each
+   marked with a `// Extraction shim` comment).
+2. Test import lines rewritten from `NucleicCore` to `HydrangeaCore`.
+3. The provenance header comment prepended to each file in `docs/`.
+
+## License
+
+No license file yet. All rights reserved by the owner pending an explicit licensing decision — the
+Nucleic monorepo has no root `LICENSE` for this repository to inherit.
