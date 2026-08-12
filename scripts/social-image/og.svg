@@ -2,35 +2,41 @@
 <!--
   Source for website/og.png — the site-wide Open Graph / Twitter card image.
 
-  Hand-authored rather than screenshotted so the card stays crisp at any scale and
-  keeps rendering identically as the homepage evolves. Everything here is lifted
-  from website/index.html: the paper + graph-paper dotting, the brand atom (three
-  orbits at 80/20/140 around one nucleus), the h1 and its rust→pink→magenta→blue
-  gradient, and the Hanken Grotesk / Spline Sans Mono pair.
+  Edit THIS, then run ./render.sh. Never edit the PNG.
 
-  Text is hand-positioned — SVG does not wrap — so re-check line breaks after any
-  copy change. Render with scripts/social-image/render.sh.
+  The card is sized 1200x630 but almost never seen at that size: a feed thumbnail
+  renders it around 500px wide, so everything here is scaled for legibility at
+  roughly 40%. That is why there is no fine print — no URL kicker, no BETA pill.
+  Anything that would land under ~12px on screen was cut rather than shrunk.
+
+  Type is hand-positioned because SVG has no wrapping, and the line widths below
+  were measured against the real variable fonts at their real weights (advances
+  differ per weight instance). The left column ends at x=687 at its widest; the
+  atom starts at x=754. Changing a string means re-measuring before re-rendering.
+
+  Colours and shapes mirror website/index.html: same paper, same dotting, same
+  headline gradient, same three-orbit atom.
 -->
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
   <defs>
-    <!-- body background-image: the graph-paper dotting, 26px grid offset by half a cell -->
-    <pattern id="dots" width="26" height="26" patternUnits="userSpaceOnUse">
-      <circle cx="13" cy="13" r="1" fill="#e6ded4"/>
+    <!-- body background-image: the graph-paper dotting. Coarser than the site's
+         26px grid so it survives as texture at thumbnail scale instead of vanishing. -->
+    <pattern id="dots" width="32" height="32" patternUnits="userSpaceOnUse">
+      <circle cx="16" cy="16" r="1.2" fill="#e6ded4"/>
     </pattern>
 
-    <!-- h1 .em: linear-gradient(100deg, rust, pink 45%, magenta 70%, blue) -->
     <!-- background-clip:text maps the ramp across the text box, so the stops are
          pinned to the measured extent of "agents live." — not to the canvas. -->
-    <linearGradient id="em" gradientUnits="userSpaceOnUse" x1="80" y1="318" x2="381" y2="371">
+    <linearGradient id="em" gradientUnits="userSpaceOnUse" x1="80" y1="317" x2="495" y2="390">
       <stop offset="0" stop-color="#c47e69"/>
       <stop offset=".45" stop-color="#db5f97"/>
       <stop offset=".7" stop-color="#c264ad"/>
       <stop offset="1" stop-color="#5e9bd8"/>
     </linearGradient>
 
-    <!-- .node: drop-shadow(0 1px 3px rgba(0,0,0,.18)) -->
+    <!-- .node: drop-shadow(0 1px 3px rgba(0,0,0,.18)), scaled with the atom -->
     <filter id="nodeShadow" x="-60%" y="-60%" width="220%" height="220%">
-      <feDropShadow dx="0" dy="1" stdDeviation="1.5" flood-color="#000" flood-opacity=".18"/>
+      <feDropShadow dx="0" dy="1.5" stdDeviation="2" flood-color="#000" flood-opacity=".18"/>
     </filter>
   </defs>
 
@@ -40,39 +46,32 @@
 
   <!-- ===== brand lockup ===== -->
   <g>
-    <g fill="none" stroke-width="7" transform="translate(80 60) scale(.36)">
+    <g fill="none" stroke-width="7" transform="translate(80 52) scale(.52)">
       <ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(80 50 50)" stroke="#7AA7DD"/>
       <ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(20 50 50)" stroke="#DF619B"/>
       <ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(140 50 50)" stroke="#C5826F"/>
     </g>
-    <text x="130" y="87" font-family="Hanken Grotesk" font-size="27" font-weight="600"
-          letter-spacing="-.27" fill="#181520">Nucleic</text>
-    <!-- .tag pill -->
-    <rect x="242" y="64" width="55" height="24" rx="12" fill="none" stroke="#e6ded4"/>
-    <text x="254" y="80" font-family="Spline Sans Mono" font-size="10.5" letter-spacing="1.5"
-          fill="#8b8590">BETA</text>
+    <text x="150" y="92" font-family="Hanken Grotesk" font-size="40" font-weight="600"
+          letter-spacing="-.4" fill="#181520">Nucleic</text>
   </g>
 
   <!-- ===== headline ===== -->
   <!-- h1: 600 weight, letter-spacing -.03em, line-height ~1.05 -->
-  <g font-family="Hanken Grotesk" font-size="64" font-weight="600" letter-spacing="-1.92">
-    <text x="80" y="300" fill="#181520">Nucleic is where</text>
-    <text x="80" y="367" fill="url(#em)">agents live.</text>
+  <g font-family="Hanken Grotesk" font-size="88" font-weight="600" letter-spacing="-2.64">
+    <text x="80" y="288" fill="#181520">Nucleic is where</text>
+    <text x="80" y="380" fill="url(#em)">agents live.</text>
   </g>
 
   <!-- ===== subhead ===== -->
-  <g font-family="Hanken Grotesk" font-size="22" fill="#5b5560">
-    <text x="82" y="424">Persisted, backed up, orchestrated, and observed —</text>
-    <text x="82" y="456">on one machine made of every machine you own.</text>
+  <g font-family="Hanken Grotesk" font-size="36" fill="#5b5560">
+    <text x="82" y="450">Persisted, backed up, orchestrated,</text>
+    <text x="82" y="496">and observed — on one machine</text>
+    <text x="82" y="542">made of every machine you own.</text>
   </g>
 
-  <!-- ===== kicker ===== -->
-  <text x="82" y="518" font-family="Spline Sans Mono" font-size="13" letter-spacing="2.1"
-        fill="#8b8590">NUCLEIC.BLAKESLEE.XYZ</text>
-
   <!-- ===== the atom: agents (nodes) orbiting one nucleus of control ===== -->
-  <!-- viewBox 0 0 400 400 from index.html, scaled .98 and centred at (935,330) -->
-  <g transform="translate(739 134) scale(.98)">
+  <!-- viewBox 0 0 400 400 from index.html, scaled 1.33 and centred at (940,308) -->
+  <g transform="translate(674 42) scale(1.33)">
     <!-- blue orbit -->
     <g transform="rotate(80 200 200)">
       <ellipse cx="200" cy="200" rx="140" ry="58" fill="none" stroke="#5e9bd8" stroke-width="5" opacity=".92"/>
