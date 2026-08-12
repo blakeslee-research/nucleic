@@ -9884,6 +9884,21 @@ public final class AppStore: ConflictArbiter {
          OrchestrationMode.qualifiedEffortSentinel(defaultSupervisorEffort))
     }
 
+    /// The SKU a worker spawned by `parent` may not run: an Orchestra supervisor's own model.
+    ///
+    /// The fan-out's cost story only holds if the expensive model *supervises* — a worker on the
+    /// supervisor's SKU is the supervisor's price paid twice for work that didn't ask for it. It is
+    /// also quota contention: on Claude, `claude-fable-5` is metered in its own weekly window, so a
+    /// long fan-out on Fable can starve the conductor running it.
+    ///
+    /// `parent.model` is the truth of what is conducting; `defaultSupervisorModel` covers a
+    /// supervisor whose model hasn't been applied to the row yet. Nil for any non-Orchestra parent,
+    /// which is what scopes this to Orchestra — a plain chat's blocking worker is untouched.
+    func orchestraReservedWorkerModel(parent: Session) -> String? {
+        guard OrchestrationMode.isOrchestra(parent.effort) else { return nil }
+        return parent.model ?? defaultSupervisorModel
+    }
+
     /// The model + effort one worker should run at, and the routing provenance when the Intelligence
     /// router chose them.
     ///
@@ -9904,7 +9919,9 @@ public final class AppStore: ConflictArbiter {
     ///
     /// What the supervisor cannot state is a model. That stays entirely with the router, the only
     /// place that can weigh the user's connected providers, pin, and live quota — see
-    /// ``OrchestraTaskIntent``.
+    /// ``OrchestraTaskIntent``. One model is off the table before the router even looks: an
+    /// Orchestra supervisor's own SKU is reserved for it (``orchestraReservedWorkerModel``), and a
+    /// pin that lands on it is routed around rather than honored.
     ///
     /// `fallbackEffort` is what a pinned-SKU worker runs at (Orchestra's `xhigh` for a supervised
     /// worker, the parent's effort for a blocking worker); a routed worker uses the router's effort
@@ -9913,8 +9930,17 @@ public final class AppStore: ConflictArbiter {
         task: String, prompt: String, parent: Session, fallbackEffort: String?,
         intent: OrchestraTaskIntent = .unspecified
     ) -> (model: String?, effort: String?, routing: RoutingNote?) {
-        guard OrchestrationMode.isIntelligentWorkerModel(defaultOrchestraWorkerModel) else {
-            return (defaultOrchestraWorkerModel ?? parent.model, fallbackEffort, nil)
+        // The supervisor's own SKU is reserved (``orchestraReservedWorkerModel``). A pin that lands
+        // on it — or the old implicit inheritance of `parent.model` — falls through to routing
+        // rather than being blindly substituted: a per-task route is a better answer than a blunt
+        // second choice, and the router's own bypass still covers an account with nothing else.
+        let reserved = orchestraReservedWorkerModel(parent: parent)
+        let pinned = defaultOrchestraWorkerModel ?? parent.model
+        let pinnedIsReserved = reserved != nil && pinned == reserved
+        if !OrchestrationMode.isIntelligentWorkerModel(defaultOrchestraWorkerModel),
+            !pinnedIsReserved
+        {
+            return (pinned, fallbackEffort, nil)
         }
         // Fallback classification reads the short label plus the full instructions: the label carries
         // the supervisor's own summary of the subtask, often the clearest statement of the work.
@@ -9925,9 +9951,16 @@ public final class AppStore: ConflictArbiter {
             level: intent.level ?? defaultIntelligenceLevel,
             connected: connectedProviders,
             limits: intelligenceRoutingLimits,
+            excluding: reserved.map {
+                IntelligenceRouter.Exclusion(model: $0, reason: "reserved for the supervisor")
+            },
             codexPro: isCodexPro,
             fallback: (
-                parent.model ?? defaultModel ?? OrchestrationMode.intelligentWorkerFallbackModel,
+                // The fallback inherits the parent's model — except when that is the reserved one,
+                // which would smuggle the supervisor's SKU back in by the one door routing can't
+                // close.
+                (reserved == nil ? parent.model : nil) ?? defaultModel
+                    ?? OrchestrationMode.intelligentWorkerFallbackModel,
                 fallbackEffort ?? EffortLadder.fallbackEffort
             ))
         return (resolution.model, resolution.effort, RoutingNote(resolution))

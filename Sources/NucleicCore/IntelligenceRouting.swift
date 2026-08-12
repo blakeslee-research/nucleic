@@ -415,6 +415,31 @@ public enum IntelligenceRouter {
         }
     }
 
+    /// SKUs this route may not choose, and why — a caller-supplied constraint the matrix itself
+    /// knows nothing about. Orchestra uses it to keep a supervisor's own model away from the
+    /// workers it spawns; the router stays domain-neutral and just quotes `reason` back.
+    ///
+    /// Deliberately **soft**. Excluded candidates are filtered out of the tier walk exactly like
+    /// quota-blocked ones, but if that leaves the route with nothing runnable the exclusion is
+    /// dropped rather than the route: a constraint that would break the work is a preference the
+    /// account can't afford, and the reason says so. Same shape as the pin, which is likewise
+    /// bypassed when quota blocks every candidate on the pinned lane.
+    public struct Exclusion: Sendable, Equatable {
+        public var models: Set<String>
+        /// Why these are off the table, in the routing reason's voice and reading after the SKU —
+        /// e.g. "reserved for the supervisor".
+        public var reason: String
+
+        public init(models: Set<String>, reason: String) {
+            self.models = models
+            self.reason = reason
+        }
+
+        public init(model: String, reason: String) {
+            self.init(models: [model], reason: reason)
+        }
+    }
+
     /// What the router decided and why — the composer passes `model`/`effort` straight into
     /// the existing start path (concrete strings; downstream plumbing unchanged), and the
     /// resolved chip + session routing note surface `reason`.
@@ -682,6 +707,8 @@ public enum IntelligenceRouter {
     ///   model-family limit may choose the nearest model on that same backend.
     /// - `degraded`: active provider incidents are demoted, never eliminated.
     /// - `limits`: reached provider or model-family quota windows are hard exclusions.
+    /// - `excluding`: SKUs the caller reserves elsewhere — soft, and bypassed rather than
+    ///   allowed to leave the route with nothing (see ``Exclusion``).
     /// - `fallback`: the resolved app default used when routing has no catalog candidate.
     public static func route(
         purpose: PromptPurpose,
@@ -691,6 +718,7 @@ public enum IntelligenceRouter {
         backendLock: BackendID? = nil,
         degraded: Set<BackendID> = [],
         limits: Limits = Limits(),
+        excluding: Exclusion? = nil,
         codexPro: Bool = false,
         fallback: (model: String, effort: String)
     ) -> Resolution {
@@ -711,46 +739,68 @@ public enum IntelligenceRouter {
             return lockedLane == nil || backend == lockedLane
         }
 
+        func isExcluded(_ sku: String) -> Bool { excluding?.models.contains(sku) ?? false }
+
         // Whether the pin holds is a whole-route decision (it depends on there being *no*
         // usable candidate on the pinned lane anywhere), so it is settled before walking the
         // tiers; the per-tier filter below just applies the verdict.
         let pinnedLane = pinned.map(lane)
-        let quotaEligible = ranked.filter {
-            structurallyEligible($0) && !limits.contains(model: $0.sku)
+        // Candidates that clear every hard filter — what "the pinned lane still has something to
+        // run" has to mean. With no exclusion this is exactly the quota-eligible set, so a
+        // caller that passes none sees the behaviour unchanged.
+        let unconstrained = ranked.filter {
+            structurallyEligible($0) && !limits.contains(model: $0.sku) && !isExcluded($0.sku)
         }
-        let limitedOnPin = ranked.contains {
-            structurallyEligible($0) && candidateLane($0) == pinnedLane
-                && limits.contains(model: $0.sku)
+        let pinHasNothingLeft =
+            !unconstrained.contains { candidateLane($0) == pinnedLane }
+        func pinIs(_ blocked: (Candidate) -> Bool) -> Bool {
+            ranked.contains {
+                structurallyEligible($0) && candidateLane($0) == pinnedLane && blocked($0)
+            }
         }
         // A pin expresses preference, not a request to launch against a provider known to be
-        // rejecting work. Restore it automatically after the reset.
+        // rejecting work — nor a lever for forcing a reserved model back into play. Restore it
+        // automatically once the lane has something to run again.
         let pinBypassedForLimit =
-            pinnedLane != nil && limitedOnPin && lockedLane == nil
-            && !quotaEligible.contains { candidateLane($0) == pinnedLane }
-        let honorsPin = pinnedLane != nil && !pinBypassedForLimit
+            pinnedLane != nil && pinIs { limits.contains(model: $0.sku) } && lockedLane == nil
+            && pinHasNothingLeft
+        let pinBypassedForExclusion =
+            pinnedLane != nil && !pinBypassedForLimit && pinIs { isExcluded($0.sku) }
+            && lockedLane == nil && pinHasNothingLeft
+        let honorsPin = pinnedLane != nil && !pinBypassedForLimit && !pinBypassedForExclusion
         let degradedLanes = Set(degraded.map(lane))
 
         // Walk the tiers (requested cell, then the fallback chain) and stop at the first one
         // with a usable candidate. Everything after this point works inside that single cell,
         // so a cost/quota swap can never quietly resolve out of a different level.
-        var demoted = false
-        var cell: [Candidate] = []
-        for tier in tiers {
-            var usable = tier.filter { structurallyEligible($0) && !limits.contains(model: $0.sku) }
-            if honorsPin { usable = usable.filter { candidateLane($0) == pinnedLane } }
-            guard !usable.isEmpty else { continue }
-            // Demote (never drop) degraded lanes. A healthy alternative in the same cell
-            // wins, but if every lane in it has an incident the purpose ranking stands —
-            // an incident is a reason to prefer a sibling, not to leave the level.
-            let healthy = usable.filter { candidate in
-                candidateLane(candidate).map { !degradedLanes.contains($0) } ?? false
+        func walk(honoringExclusion: Bool) -> (cell: [Candidate], demoted: Bool) {
+            for tier in tiers {
+                var usable = tier.filter {
+                    structurallyEligible($0) && !limits.contains(model: $0.sku)
+                        && !(honoringExclusion && isExcluded($0.sku))
+                }
+                if honorsPin { usable = usable.filter { candidateLane($0) == pinnedLane } }
+                guard !usable.isEmpty else { continue }
+                // Demote (never drop) degraded lanes. A healthy alternative in the same cell
+                // wins, but if every lane in it has an incident the purpose ranking stands —
+                // an incident is a reason to prefer a sibling, not to leave the level.
+                let healthy = usable.filter { candidate in
+                    candidateLane(candidate).map { !degradedLanes.contains($0) } ?? false
+                }
+                if !healthy.isEmpty, healthy.count < usable.count { return (healthy, true) }
+                return (usable, false)
             }
-            if !healthy.isEmpty, healthy.count < usable.count {
-                demoted = true
-                usable = healthy
-            }
-            cell = usable
-            break
+            return ([], false)
+        }
+
+        var (cell, demoted) = walk(honoringExclusion: true)
+        // The exclusion is a preference the account may not be able to afford: rather than drop
+        // the route onto the app default, drop the exclusion and say so. One retry only — quota
+        // and structural eligibility still stand, so this can still come up empty.
+        var exclusionBypassed = false
+        if cell.isEmpty, excluding != nil {
+            (cell, demoted) = walk(honoringExclusion: false)
+            exclusionBypassed = !cell.isEmpty
         }
 
         guard let preferred = cell.first else {
@@ -799,7 +849,17 @@ public enum IntelligenceRouter {
         let preferredWasLimited = ranked[..<selectedIndex].contains {
             structurallyEligible($0) && limits.contains(model: $0.sku)
         }
+        let skippedForExclusion = ranked[..<selectedIndex].first {
+            structurallyEligible($0) && !limits.contains(model: $0.sku) && isExcluded($0.sku)
+        }
         var reason = "\(purpose.displayName) · \(level.displayName) — \(rationale(for: pick.sku, effort: effort))"
+        if let excluding, exclusionBypassed {
+            reason += " (\(pick.sku) is \(excluding.reason), but it is the only model this account can run)"
+        } else if pinBypassedForExclusion, let excluding {
+            reason += " (the pinned provider only offers models \(excluding.reason); using the nearest available provider)"
+        } else if let excluding, let skipped = skippedForExclusion {
+            reason += " (\(skipped.sku) is \(excluding.reason); using the nearest available match)"
+        }
         if pinBypassedForLimit {
             reason += " (pinned provider is at its usage limit; using the nearest available provider)"
         } else if preferredWasLimited {
@@ -839,18 +899,19 @@ public enum IntelligenceRouter {
         backendLock: BackendID? = nil,
         degraded: Set<BackendID> = [],
         limits: Limits = Limits(),
+        excluding: Exclusion? = nil,
         codexPro: Bool = false,
         fallback: (model: String, effort: String)
     ) -> Resolution {
         let primaryRoute = route(
             purpose: primary, level: level, connected: connected, pinned: pinned,
             backendLock: backendLock, degraded: degraded, limits: limits,
-            codexPro: codexPro, fallback: fallback)
+            excluding: excluding, codexPro: codexPro, fallback: fallback)
         guard primary != secondary else { return primaryRoute }
         let secondaryRoute = route(
             purpose: secondary, level: level, connected: connected, pinned: pinned,
             backendLock: backendLock, degraded: degraded, limits: limits,
-            codexPro: codexPro, fallback: fallback)
+            excluding: excluding, codexPro: codexPro, fallback: fallback)
         guard primaryRoute.isAvailable, secondaryRoute.isAvailable else { return primaryRoute }
 
         let secondaryFloor = costTier(of: secondaryRoute.model)
@@ -864,7 +925,7 @@ public enum IntelligenceRouter {
             var candidate = route(
                 purpose: primary, level: candidateLevel, connected: connected, pinned: pinned,
                 backendLock: backendLock, degraded: degraded, limits: limits,
-                codexPro: codexPro, fallback: fallback)
+                excluding: excluding, codexPro: codexPro, fallback: fallback)
             guard candidate.isAvailable, costTier(of: candidate.model) >= secondaryFloor else {
                 continue
             }

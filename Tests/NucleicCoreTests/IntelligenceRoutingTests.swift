@@ -939,6 +939,139 @@ import Testing
     }
 }
 
+/// `IntelligenceRouter.Exclusion` is a caller-supplied "not this SKU" that the matrix knows nothing
+/// about — Orchestra's way of keeping a supervisor's model away from the workers it spawns. What
+/// these lock is its *softness*: it degrades the route the same way quota does (sibling in the same
+/// cell first, lower level of the same purpose second) and is dropped, loudly, rather than allowed
+/// to push a single-provider account onto the app default.
+@Suite struct IntelligenceRouterExclusionTests {
+    /// Deliberately not a matrix model, so "fell through to the default" is unmistakable — no cell
+    /// can produce this SKU on its own.
+    private let fallback = (model: "app-default-model", effort: "high")
+    private let reserved = IntelligenceRouter.Exclusion(
+        model: "claude-fable-5", reason: "reserved for the supervisor")
+
+    /// The first stop is a sibling at the *same* level — the slider's ask is preserved, only the
+    /// SKU moves.
+    @Test func excludedPreferredResolvesToASiblingInTheSameCell() {
+        let resolution = IntelligenceRouter.route(
+            purpose: .planning, level: .max, connected: [.claudeCode, .codex, .grok],
+            excluding: reserved, fallback: fallback)
+
+        #expect(resolution.model != "claude-fable-5")
+        #expect(resolution.isAvailable)
+        #expect(
+            IntelligenceRouter.matrix[.planning]?[.max]?
+                .contains { $0.sku == resolution.model } == true,
+            "an exclusion should not move the route out of the requested cell")
+        #expect(resolution.reason.contains("claude-fable-5 is reserved for the supervisor"))
+    }
+
+    /// With one provider connected the sibling doesn't exist, so the walk drops a level within the
+    /// same purpose. The point is that it lands on Planning · Deep's Claude candidate rather than on
+    /// `fallback` — a reserved model costs the account a level, not the whole routing rail.
+    @Test func excludedSoleCandidateDegradesWithinThePurposeNotToTheDefault() {
+        let resolution = IntelligenceRouter.route(
+            purpose: .planning, level: .max, connected: [.claudeCode],
+            excluding: reserved, fallback: fallback)
+
+        #expect(resolution.model == "claude-opus-5")
+        #expect(resolution.effort == "high")
+        #expect(resolution.model != fallback.model)
+        #expect(resolution.isAvailable)
+        #expect(resolution.reason.contains("claude-fable-5 is reserved for the supervisor"))
+    }
+
+    /// The last-resort case the exclusion is explicitly documented as losing: every Adversarial
+    /// Review tier offers Claude exactly one SKU, so honoring the exclusion on a Claude-only account
+    /// would leave nothing at all. The work proceeds on the excluded model and the reason says why.
+    @Test func exclusionIsBypassedWhenItWouldLeaveNothingRunnable() {
+        let resolution = IntelligenceRouter.route(
+            purpose: .adversarialReview, level: .deep, connected: [.claudeCode],
+            excluding: IntelligenceRouter.Exclusion(
+                model: "claude-opus-5", reason: "reserved for the supervisor"),
+            fallback: fallback)
+
+        #expect(resolution.model == "claude-opus-5")
+        #expect(resolution.isAvailable)
+        #expect(
+            resolution.reason.contains(
+                "claude-opus-5 is reserved for the supervisor, but it is the only model this account can run"
+            ))
+    }
+
+    /// Precedence: a pin is a provider preference, the exclusion is a structural rule, so the pin
+    /// yields — but only because the pinned lane has nothing left to run, mirroring how a pin gives
+    /// way to a usage limit.
+    @Test func pinnedLaneYieldsWhenEverythingOnItIsExcluded() {
+        let resolution = IntelligenceRouter.route(
+            purpose: .adversarialReview, level: .deep, connected: [.claudeCode, .codex],
+            pinned: .claudeCode,
+            excluding: IntelligenceRouter.Exclusion(
+                model: "claude-opus-5", reason: "reserved for the supervisor"),
+            fallback: fallback)
+
+        #expect(resolution.model == "gpt-5.6-sol")
+        #expect(resolution.isAvailable)
+        #expect(resolution.reason.contains("the pinned provider only offers models reserved"))
+    }
+
+    /// A pin that still has a runnable candidate keeps its lane: the exclusion removes a SKU, not a
+    /// provider.
+    @Test func pinnedLaneSurvivesAnExclusionItCanRouteAround() {
+        let resolution = IntelligenceRouter.route(
+            purpose: .planning, level: .max, connected: [.claudeCode, .codex],
+            pinned: .claudeCode, excluding: reserved, fallback: fallback)
+
+        #expect(BackendID.forModel(resolution.model) == .claudeCode)
+        #expect(resolution.model != "claude-fable-5")
+        #expect(resolution.isAvailable)
+    }
+
+    /// The whole grid, both directions: excluding a SKU the matrix never offers changes nothing, and
+    /// excluding whatever the route just picked still returns something runnable. Together these are
+    /// the softness guarantee — callers can hand the router an exclusion without checking first
+    /// whether it can afford one.
+    @Test func exclusionsNeverStrandARoute() {
+        let combos: [Set<BackendID>] = [
+            [.claudeCode], [.codex], [.grok],
+            [.claudeCode, .codex], [.claudeCode, .grok], [.codex, .grok],
+            [.claudeCode, .codex, .grok],
+        ]
+        for purpose in PromptPurpose.allCases {
+            for level in IntelligenceLevel.allCases {
+                for connected in combos {
+                    let base = IntelligenceRouter.route(
+                        purpose: purpose, level: level, connected: connected, fallback: fallback)
+                    let irrelevant = IntelligenceRouter.route(
+                        purpose: purpose, level: level, connected: connected,
+                        excluding: IntelligenceRouter.Exclusion(
+                            model: "not-a-routed-model", reason: "reserved for the supervisor"),
+                        fallback: fallback)
+                    #expect(
+                        irrelevant.model == base.model && irrelevant.effort == base.effort
+                            && irrelevant.reason == base.reason,
+                        "\(purpose)/\(level) with \(connected) changed under an exclusion that matches nothing"
+                    )
+
+                    let excludingThePick = IntelligenceRouter.route(
+                        purpose: purpose, level: level, connected: connected,
+                        excluding: IntelligenceRouter.Exclusion(
+                            model: base.model, reason: "reserved for the supervisor"),
+                        fallback: fallback)
+                    #expect(
+                        excludingThePick.isAvailable,
+                        "\(purpose)/\(level) with \(connected) lost its route to an exclusion")
+                    #expect(
+                        excludingThePick.model != fallback.model,
+                        "\(purpose)/\(level) with \(connected) fell to the app default rather than degrading"
+                    )
+                }
+            }
+        }
+    }
+}
+
 /// `IntelligenceLevel.effortToken` is the vocabulary an Orchestra supervisor states a delegated
 /// task's ambition in: it names a rung in words every provider already speaks, and Nucleic reads it
 /// back as a routing level. That only works while the two ladders stay aligned — a token that isn't

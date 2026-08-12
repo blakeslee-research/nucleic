@@ -264,6 +264,29 @@ enum ModelCatalog {
     /// Workers default to Intelligent: a fan-out's subtasks vary far more in difficulty than one
     /// chat's turns do, so per-task routing is a better default than any single pinned SKU.
     static let fallbackOrchestraWorkerModel = intelligentWorkerModel
+
+    /// The SKUs a worker may be pinned to, given the model `supervisor` conducts on: the composer's
+    /// groups minus that one model.
+    ///
+    /// The supervisor's SKU is reserved for the supervisor (`AppStore.orchestraReservedWorkerModel`),
+    /// and the core routes around a pin that lands on it. Hiding it here keeps the picker from
+    /// promising something the spawn would override — a setting that silently doesn't apply is worse
+    /// than one that was never offered. A group emptied by the removal is dropped so the menu
+    /// doesn't grow a divider with nothing under it.
+    static func orchestraWorkerGroups(supervisor: String?) -> [[String]] {
+        modelGroups.compactMap { group in
+            let kept = group.filter { $0 != supervisor }
+            return kept.isEmpty ? nil : kept
+        }
+    }
+
+    /// The worker model to *show* for a stored value, given the current supervisor. A stored SKU
+    /// that has since become the supervisor's — the user changed the supervisor, or an older build
+    /// wrote it — resolves to Intelligent rather than leaving the picker blank, which matches what
+    /// the core would do with it anyway.
+    static func orchestraWorkerModel(stored: String, supervisor: String?) -> String {
+        stored == supervisor ? intelligentWorkerModel : stored
+    }
     /// How many Orchestra workers the supervisor may run at once by default. The fan-out
     /// multiplies token usage, so this bounds a single supervisor's concurrent workers rather
     /// than letting an over-eager fan-out spawn an unlimited wave. `0` means "unlimited".
@@ -384,6 +407,13 @@ enum ModelCatalog {
     }
     static var storedDefaultOrchestraWorkerModel: String {
         UserDefaults.standard.string(forKey: defaultOrchestraWorkerModelKey) ?? fallbackOrchestraWorkerModel
+    }
+    /// The stored worker model, normalized through ``orchestraWorkerModel(stored:supervisor:)`` so a
+    /// value that collides with the current supervisor reads as Intelligent — the counterpart of
+    /// ``storedSupervisorChoice``, and what the app pushes into the store at launch.
+    static var storedOrchestraWorkerChoice: String {
+        orchestraWorkerModel(
+            stored: storedDefaultOrchestraWorkerModel, supervisor: storedSupervisorChoice.model)
     }
     /// The stored concurrent-worker cap, or the fallback when unset. `object(forKey:)` (not
     /// `integer(forKey:)`) so an explicit `0` (Unlimited) is preserved rather than read as unset.

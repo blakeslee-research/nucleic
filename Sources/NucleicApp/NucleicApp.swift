@@ -210,7 +210,7 @@ struct NucleicApp: App {
             // shortened (or with an effort no longer offered) launches on a real entry.
             store.defaultSupervisorModel = ModelCatalog.storedSupervisorChoice.model
             store.defaultSupervisorEffort = ModelCatalog.storedSupervisorChoice.effort
-            store.defaultOrchestraWorkerModel = ModelCatalog.storedDefaultOrchestraWorkerModel
+            store.defaultOrchestraWorkerModel = ModelCatalog.storedOrchestraWorkerChoice
             store.defaultOrchestraMaxConcurrentWorkers = ModelCatalog.storedDefaultOrchestraMaxWorkers
             store.defaultIntelligenceLevel = ModelCatalog.storedDefaultIntelligenceLevel
             // The same two settings the Mac's own composers read, handed to the store so a paired

@@ -2898,13 +2898,19 @@ private struct AgentsSettingsTab: View {
                     }
                 }
                 .help("The model that plans the work and drives the workers. Deep runs at xhigh effort; Max runs at max.")
-                Picker("Worker model", selection: $defaultOrchestraWorkerModel) {
+                Picker("Worker model", selection: orchestraWorkerBinding) {
                     // Intelligent first, above the fixed SKUs it chooses among.
                     Text(ModelCatalog.intelligentWorkerDisplayName)
                         .tag(ModelCatalog.intelligentWorkerModel)
                     Divider()
-                    // Providers set apart by a separator, as in the composer's model menu.
-                    ForEach(Array(ModelCatalog.modelGroups.enumerated()), id: \.offset) { index, group in
+                    // Providers set apart by a separator, as in the composer's model menu. The
+                    // supervisor's own SKU is absent: it is reserved for the supervisor, so
+                    // offering it would promise a pin the spawn routes around.
+                    ForEach(
+                        Array(
+                            ModelCatalog.orchestraWorkerGroups(supervisor: defaultSupervisorModel)
+                                .enumerated()), id: \.offset
+                    ) { index, group in
                         if index > 0 { Divider() }
                         ForEach(group, id: \.self) { sku in
                             let badge = ModelCatalog.contextBadge(for: sku).map { Text(" \($0)").foregroundColor(.secondary) } ?? Text("")
@@ -2913,7 +2919,11 @@ private struct AgentsSettingsTab: View {
                         }
                     }
                 }
-                .help(ModelCatalog.intelligentWorkerBlurb)
+                .help(
+                    ModelCatalog.intelligentWorkerBlurb
+                        + " The supervisor's own model isn't offered — it stays reserved for the "
+                        + "supervisor, so a fan-out can't spend the conductor's allowance on its "
+                        + "own workers.")
                 Picker("Max concurrent workers", selection: $defaultOrchestraMaxWorkers) {
                     ForEach(ModelCatalog.orchestraMaxWorkerChoices, id: \.self) { count in
                         Text(count <= 0 ? "Unlimited" : "\(count)").tag(count)
@@ -3071,13 +3081,33 @@ private struct AgentsSettingsTab: View {
             set: { choice in
                 defaultSupervisorModel = choice.model
                 defaultSupervisorEffort = choice.effort
+                // Choosing a supervisor retires that SKU as a worker pin — it is about to
+                // disappear from the worker menu, and the spawn would route around it anyway.
+                // Move the pin to Intelligent here so the two rows never disagree.
+                defaultOrchestraWorkerModel = ModelCatalog.orchestraWorkerModel(
+                    stored: defaultOrchestraWorkerModel, supervisor: choice.model)
             })
+    }
+
+    /// The worker picker's selection. Reads through `orchestraWorkerModel(stored:supervisor:)` so a
+    /// stored SKU that is now the supervisor's shows as Intelligent rather than as a tag with no
+    /// matching row.
+    private var orchestraWorkerBinding: Binding<String> {
+        Binding(
+            get: {
+                ModelCatalog.orchestraWorkerModel(
+                    stored: defaultOrchestraWorkerModel, supervisor: defaultSupervisorModel)
+            },
+            set: { defaultOrchestraWorkerModel = $0 })
     }
 
     private func pushDefaults() {
         store.defaultSupervisorModel = defaultSupervisorModel
         store.defaultSupervisorEffort = defaultSupervisorEffort
-        store.defaultOrchestraWorkerModel = defaultOrchestraWorkerModel
+        // Normalized, so a stored pin that collides with the supervisor reaches the store as
+        // Intelligent rather than as a value the spawn would have to route around.
+        store.defaultOrchestraWorkerModel = ModelCatalog.orchestraWorkerModel(
+            stored: defaultOrchestraWorkerModel, supervisor: defaultSupervisorModel)
         store.defaultOrchestraMaxConcurrentWorkers = defaultOrchestraMaxWorkers
         store.defaultIntelligenceLevel =
             IntelligenceLevel(rawValue: defaultIntelligenceLevel) ?? .fallback
