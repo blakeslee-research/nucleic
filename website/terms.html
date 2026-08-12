@@ -46,7 +46,10 @@
   }
 
   *{box-sizing:border-box}
-  html{scroll-behavior:smooth}
+  /* Smooth scrolling is for the in-page anchors only, and only for readers who
+     have not asked for less motion. It applies to programmatic scrolls too, so
+     anything that must land instantly has to opt out explicitly. */
+  @media (prefers-reduced-motion:no-preference){html{scroll-behavior:smooth}}
   body{
     margin:0;
     overflow-x:clip;

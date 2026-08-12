@@ -46,7 +46,10 @@
   }
 
   *{box-sizing:border-box}
-  html{scroll-behavior:smooth}
+  /* Smooth scrolling is for the in-page anchors only, and only for readers who
+     have not asked for less motion. It applies to programmatic scrolls too, so
+     anything that must land instantly has to opt out explicitly. */
+  @media (prefers-reduced-motion:no-preference){html{scroll-behavior:smooth}}
   body{
     margin:0;
     overflow-x:clip;
@@ -468,10 +471,41 @@
   // restoration can land mid-page on reload, and a fresh visit reads best
   // from the hero — so disable it and pin to the top on load (honoring an
   // explicit #hash if one is ever used).
+  //
+  // The pin has to be INSTANT. `html` carries scroll-behavior:smooth for the
+  // in-page anchors, and a bare scrollTo(0, 0) inherits it — so whenever the
+  // browser actually had a position to restore, pinning became a ~1.3s
+  // animated scroll across the full document (measured; it even overshoots
+  // downward before reversing). Dragging the sticky, backdrop-filtered header
+  // over thousands of pixels of composited SVG for over a second is what could
+  // leave the page rendered blank on a repeat visit — a private window never
+  // hit it, because there was no scroll position to restore, and emptying the
+  // cache never helped, because session scroll state isn't the cache.
+  //
+  // The options form is what opts this one scroll out; the CSS rule still
+  // governs the anchors.
   if ("scrollRestoration" in history) history.scrollRestoration = "manual";
-  window.addEventListener("pageshow", function () {
-    if (!location.hash) window.scrollTo(0, 0);
-  });
+  function pinTop() {
+    if (location.hash) return;
+    try {
+      window.scrollTo({ top: 0, left: 0, behavior: "instant" });
+    } catch (e) {
+      // Engines predating the "instant" keyword reject the options form, so
+      // override the stylesheet inline instead. Reading the computed value
+      // back is load-bearing, not a paranoia flush: style recalc is lazy, and
+      // without it scrollTo still sees "smooth" and animates anyway.
+      var root = document.documentElement;
+      var prev = root.style.scrollBehavior;
+      root.style.scrollBehavior = "auto";
+      void getComputedStyle(root).scrollBehavior;
+      window.scrollTo(0, 0);
+      root.style.scrollBehavior = prev;
+    }
+  }
+  // Once now, in case the position was restored before this script ran, and
+  // again on pageshow to cover reloads and back/forward (bfcache) restores.
+  pinTop();
+  window.addEventListener("pageshow", pinTop);
 </script>
 
 <!-- ===== top bar ===== -->
