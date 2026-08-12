@@ -474,7 +474,13 @@ Each subsystem below states: the concrete files that move, the refactor they nee
 refactor, never rewrite — decision 9's rule generalized), what ships at the end of the phase,
 and what Nucleic looks like afterwards. Ordering and dependency edges are summarized in §9.
 Unless stated otherwise a "move" lands the files in the named SDK target with tests, while the
-monorepo copy is deleted and the app repointed in the same change.
+monorepo copy is deleted and the app repointed in the same change. **The `Sync/`, `Transfer/`
+and `Mirror/` subsystems (§5.1–5.5) are the standing exception** (amended 2026-08-12, pending
+owner approval): their "move" *copies* into the SDK target for the parallel period — the
+monorepo copy stays live under §8.2's drift policy and is deleted only at the §8.3 flip, which
+is where §8.3 step 1 already lists those files. A phase's "Nucleic after" clause therefore
+describes the post-flip end state, not that phase's own exit criterion; the phase exits when
+the SDK target ships green and the convergence gate holds both copies identical.
 
 ### 5.1 Mesh adapters → `HydrangeaMesh`
 
@@ -482,16 +488,22 @@ monorepo copy is deleted and the app repointed in the same change.
 `SyncHost.swift`, `SyncHostBridge.swift`, `PeerDialer.swift`, `MeshRosterMerge.swift`,
 `MeshPathMonitor.swift`, `SyncTransport.swift`, plus the mesh halves of
 `MeshIntelligence.swift`/`RemoteIntelligence.swift` (the delegated-job plumbing; the AFM
-provider stays app-side behind `HydrangeaIntelligenceExecutor`).
+provider stays app-side behind `HydrangeaIntelligenceExecutor`). Implementation found that
+split is uneven: `RemoteIntelligence.swift` is *entirely* the app-side AFM/routing half (an
+`AppStore` extension) with an empty mesh half, so it stays app-side whole, while
+`MeshIntelligenceQueue` (`MeshIntelligence.swift`) is the mesh half and moves whole.
 **Refactor.** `SyncHostBridge` moves as the seed of `HydrangeaHostDelegate` (§3.3).
 `PeerClient`'s ten `set*Handler` closure installations (`AppStore.swift:15810–15870`) split:
 SDK-internal concerns (roster merge, head observation, cast cursors, revert application) get
 wired by `HydrangeaNode`; app concerns become delegate calls. `MacPeerDialer`
-(`AppStore.swift:15794`) generalizes to a platform-conditional dialer inside the target.
+(`Sources/NucleicCore/Sync/PeerDialer.swift:67`) is already substantially the
+platform-conditional dialer the target wants — it is only *instantiated* in `AppStore`, so the
+generalization is a matter of finishing its conditionals, not writing one.
 **Ships:** `HydrangeaMesh` target with the moved unit tests; app still hand-wires it (facade
 comes next), proving the move is behavior-neutral.
 **Nucleic after:** `Sources/NucleicCore/Sync/` shrinks to app-specific glue (credential
-provider, runner vault); `AppStore` imports `HydrangeaMesh`.
+provider, runner vault, `RunnerPoolClient.swift` — which §5.10 claims at Phase 11);
+`AppStore` imports `HydrangeaMesh`.
 
 ### 5.2 Identity & pairing (Hydrangea-owned outright)
 
@@ -851,8 +863,8 @@ visibility revisited only after the licensing decision the README leaves open.
 ### 8.2 Parallel-period drift policy
 
 While the monorepo still holds live copies (`Sources/NucleicProtocol`, `NucleicTailnet`,
-`NucleicCore/Hydrangea`, `NucleicCore/Cast`), two copies of moved code exist. Policy —
-recommended and assumed by the rest of this document:
+`NucleicCore/Hydrangea`, `NucleicCore/Cast`, and — from Phase 1 (§5.1) — `NucleicCore/Sync`),
+two copies of moved code exist. Policy — recommended and assumed by the rest of this document:
 
 - **`hydrangea/` is authoritative for moved code, immediately.** Fixes and features to moved
   code land in `hydrangea/` first (via either repo — the projection is bidirectional), then
@@ -863,6 +875,13 @@ recommended and assumed by the rest of this document:
 - **Normalized full-tree diff is the convergence gate:** CI applies §2.1's inverse rename map
   and requires the shared source/test trees to match. The ABI corpus independently catches wire
   drift only for its covered fixtures; it cannot prove source convergence or adapter parity.
+
+The `Sync/` copy is partial by design (amended 2026-08-12, pending owner approval): four files
+deliberately did **not** move and remain app-side singletons, outside the drift policy above —
+`RemoteIntelligence.swift` (§5.1), `CredentialProvider.swift`, `RunnerCredentialVault.swift`
+and `RunnerPoolClient.swift` (the latter three claimed by §5.10 at Phase 11). The convergence
+gate at `tools/hydrangea-convergence/` encodes that file-level mapping and enforces it, so
+"which side owns this file" is checked by CI rather than remembered.
 
 This keeps the parallel period safe but not free — every moved-code change is applied twice.
 That cost is the schedule pressure for §5's phases: each phase permanently shrinks the
@@ -899,7 +918,7 @@ releasable. Dependencies run downward unless noted.
 | --- | --- | --- | --- |
 | 0 | Target rename (§2.1) + projection entry (§8.1) | Renamed package, 432 tests green; child repo live and syncing | — |
 | 1 | Mesh adapters, identity/pairing, transports move (§5.1–5.3) | `HydrangeaMesh` target; app hand-wires it (proves behavior-neutral move) | 0 |
-| 2 | `HydrangeaNode` facade v1 (§3) | App replaces `startSyncServer`/`startPeerClient`/producer wiring with `node.start()` | 1 |
+| 2 | `HydrangeaNode` facade v1 (§3; checkpoints §9.1) | App replaces `startSyncServer`/`startPeerClient`/producer wiring with `node.start()` | 1 |
 | 3 | Lock wiring internal (§5.7) | Lock protocol code leaves the app | 2 |
 | 4 | Transfer engine (§5.4) | `HydrangeaTransfer`; payload delegate | 2 |
 | 5 | Mirroring (§5.5) | `HydrangeaMirror`; format ownership | 2 |
@@ -921,6 +940,143 @@ independent of each other.
 > node-owned client/correlation; replication/producer) with the old adapter path retained until
 > each checkpoint passes app-level start/stop/race tests. The public end state remains one
 > `HydrangeaNode`; this is implementation staging, not a second facade.
+> Resolved by §9.1 (2026-08-12, pending owner approval).
+
+### 9.1 Phase 2 checkpoints
+
+Phase 2 remains one public `HydrangeaNode`, delivered through three internal compatibility
+checkpoints. From 2a onward the app constructs that node; there is no server-only or producer-only
+facade. During the migration an app-internal, launch-snapshotted `HydrangeaNodeRollout` selector has
+four cumulative values — `.legacy`, `.server`, `.client`, `.replicationProducer` — persisted at
+`nucleic.hydrangea.nodeCheckpoint`, with `NUCLEIC_HYDRANGEA_NODE_CHECKPOINT` as the test/canary
+override. A value selects one complete ownership boundary for the process lifetime; independent
+booleans and live switching are forbidden because they permit two owners of a listener, client or
+ticker. This selector and the temporary adapter hooks are not SDK API. Each new value ships dark
+beside the immediately preceding value, becomes the default only after its gate below passes, and
+can be reverted by selecting that preceding value and restarting; the displaced adapter is deleted
+only after the checkpoint is accepted. After 2c, the selector and all three adapter paths disappear
+and `node.start()` / `node.stop()` are unconditional.
+
+**2a — node-owned server.**
+
+- **Takes over.** The node absorbs the launch edge that currently calls `startSyncServer`
+  (`Sources/NucleicCore/AppStore.swift:14887`); identity and paired-store load, `SyncHost`
+  construction, listener selection, relay/tailnet/LAN parallel bring-up, failure collection,
+  abandon/retry loop and the server commit point (`AppStore.swift:14897–15071,
+  15073–15080`); and the server-owned halves of stop — in-flight cancellation and pairing
+  rejection, then host/listener/transport teardown (`AppStore.swift:15756–15761,
+  15784–15804`). Inbound confirmation, pairing-window lifetime and paired-device refresh become
+  node API/delegate traffic rather than direct store access (`AppStore.swift:16189–16210,
+  16231–16283, 16314–16319`). The existing call to
+  `startPeerClient` at `AppStore.swift:15072` is the deliberate boundary: after a successful node
+  server commit, a temporary migration hook starts the unchanged app adapter for 2b.
+- **App afterwards.** `AppStore` still constructs and installs the peer client, owns its presence
+  tasks and correlations, binds replication, constructs `HydrangeaService`, and drives the
+  producer. Pairing presentation/approval remains app UX through `HydrangeaHostDelegate`; it no
+  longer owns identity, the paired-device file or listener state. Transport status is folded from
+  node diagnostics rather than written directly.
+- **Compatibility path.** `.server` selects the node server plus the temporary post-commit client
+  hook; `.legacy` runs the retained `startSyncServer` / `stopSyncServer` adapter end-to-end. The
+  hook is migration-only, module-internal and DTO/actor-shaped — it is not a closure added to the
+  public `Configuration` or `Delegates` surface forbidden by §4.
+- **Gate.** App-level lifecycle tests run both values and require: (a) start→stop→start while a
+  tailnet login or `host.start` is suspended leaves exactly one committed host/listener set, honors
+  the stop at both commit checks and re-reads methods changed mid-start; (b) one child-listener
+  failure degrades to its health row while healthy children keep the node running, whereas no
+  viable listener leaves it off with `lastError`; and (c) pairing mid-restart fails the old pending
+  confirmation closed, clears its QR, ignores a stale approval, reloads the durable paired-device
+  store and permits a fresh pairing on the new host generation.
+
+**Ships:** node-owned identity, pairing, `SyncHost`, listeners and transport diagnostics with the
+app still releasable on the legacy peer-client/replication/producer adapters.
+
+**2b — node-owned client and correlation.**
+
+- **Takes over.** Against the node's committed host generation, the node builds `PeerClient` and
+  LAN discovery, installs roster, runner-credential, credential, intelligence, cast, revert,
+  `chatStarted` and `projectCreated` handlers, starts the client and publishes it only after the
+  post-start race guard (`AppStore.swift:15811–15915`). It replaces `peerPresenceTask` with its
+  typed peer event stream and owns the address/path lifecycle (`AppStore.swift:15946–15961,
+  15971–16028`) and matching client-side stop slices (`AppStore.swift:15762–15763,
+  15775–15783`). Outbound join and revoke/leave reconciliation move with the client
+  (`AppStore.swift:16211–16229, 16286–16312`). Request-ID state and outcome delivery move with it:
+  today's waiter maps (`AppStore.swift:1592–1595`), outcome handlers
+  (`AppStore.swift:18700–18708`) and timed send/wait paths (`AppStore.swift:18721–18757`) become
+  node-internal correlation; app work is reached through the named §3.3 delegates and events.
+- **App afterwards.** The app still supplies credential, intelligence, dispatch and host delegate
+  answers and folds peer events into UI state; the per-presence app work currently embedded at
+  `AppStore.swift:15949–15959` becomes a temporary event consumer. It owns transcript mirroring
+  and its periodic trigger (`AppStore.swift:15916–15926, 15962–15969`), the Hydrangea replication
+  binding/head observer
+  (`AppStore.swift:15927–15945`), both reconciliation triggers (`AppStore.swift:15959, 15968`),
+  `HydrangeaService` construction and the producer. Peer lock-authority answering also remains on
+  `SyncHostBridge` until phase 3.
+- **Compatibility path.** `.client` selects node-owned server + client; `.server` retains the
+  checkpoint-2a node server but routes its post-commit hook through the old `startPeerClient`
+  adapter. Rolling back therefore changes one cumulative selector, never server and client flags
+  independently, and never changes ownership in a running generation.
+- **Gate.** App-level tests require: (a) start→stop→start with suspension in handler installation
+  or `client.start()` never publishes a half-installed or orphan client, and a late presence stream
+  cannot repopulate state after stop; (b) pairing a peer Mac mid-restart either completes wholly on
+  the old generation or fails `.meshOffline`, never mutates the new generation's store, and the
+  reconnected peer appears once; and (c) a `chatStarted` or `projectCreated` reply racing stop,
+  timeout and restart resumes at most its matching request, while a late old-generation reply
+  cannot satisfy a reused/new-generation waiter.
+
+**Ships:** node-owned dialer, peer lifecycle, handler installation, presence stream and request-ID
+correlation, with replication, durability production and subsystem delegates still app-backed.
+
+**2c — node-owned replication and producer.**
+
+- **Takes over.** The node constructs the durability service and its escrow/recovery/owner-device
+  dependencies (`AppStore.swift:1233–1248`); activates the peer transport and head observer
+  (`AppStore.swift:15927–15945`), owns the presence/periodic reconcile edges
+  (`AppStore.swift:15959, 15968`) and their reconcile/head-push/transport-class helpers
+  (`AppStore.swift:16138–16162`), and deactivates that transport with the client generation
+  (`AppStore.swift:15772–15774`). It also installs both head-advance broadcasts and the single
+  ten-second ticker (`AppStore.swift:16069–16090`) and serves heads/manifests/shards without an app
+  bridge (`AppStore.swift:17571–17580`). The ambient closure wiring remains private inside the node;
+  only the batch-shaped durability delegate crosses the §4 facade.
+- **App afterwards.** `AppStore` implements `HydrangeaDurabilityDataSource` by mapping live,
+  non-terminal, non-archived, non-transferring controllers and projects
+  (`AppStore.swift:16092–16122`), then consumes node events/diagnostics; it no longer owns a
+  replication transport, observer or ticker. Transcript mirroring remains until phase 5. Lock
+  authority is explicitly not smuggled into this checkpoint: the app still answers would-block,
+  acquire and release, including remote-session authorization (`AppStore.swift:17587–17673`),
+  until phase 3 moves that policy with its typed lock-context/worktree hooks.
+- **Compatibility path.** `.replicationProducer` selects the complete node; `.client` leaves the
+  node-owned server/client in place but retains `AppStore`'s `hydrangeaService`, replication and
+  producer adapter. The two paths use separate process-lifetime service instances selected before
+  startup — never dual producers or dual head observers — and rollback is `.client` plus restart.
+- **Gate.** App-level tests require: (a) start→stop→start creates one ticker, one head observer and
+  one replication transport, a transport restart deactivates replication without stopping the
+  mandatory local producer, and full `node.stop()` cancels both; (b) a peer reconnect during a
+  suspended producer tick cannot send through the retired client — the tick commits once, its head
+  is announced once on the new generation, and reconcile uses only the new peer transport; and
+  (c) stop racing head fetch/observer delivery drains or drops old-generation work, while a
+  subsequent local-only tick still snapshots the complete delegate batch and never captures a
+  transferring session.
+
+**Ships:** `AppStore` replaces server, client/correlation, replication and producer orchestration
+with one `HydrangeaNode`; only typed delegates, event folding and the phase-3–7 app seams remain.
+
+**Ordering and unlocked work.** Server precedes client because the client shares the server's
+identity/store and uses the just-committed `SyncHost` as its stop-race generation token
+(`AppStore.swift:15806–15813`). Client precedes replication because `PeerTransport` and the head
+observer capture that exact client (`AppStore.swift:15927–15945`); reversing them would preserve
+the ambient cross-owner closures §4 forbids. Producer lands with replication because its two
+advance callbacks broadcast over the same peer generation and stop intentionally detaches
+replication while local production continues (`AppStore.swift:15772–15774, 16069–16090`).
+
+The split refines the phase table's broad “depends on 2” edges. Phase 3 (locks) and phase 4
+(transfer) may start after 2b exposes node-owned messaging, but ship after 2c because ledger/head
+fences and the transfer-vs-durability claim require the node-owned service/ticker. Phase 5
+(mirroring) needs only 2b's client and presence lifecycle and may start and ship then. Phase 6
+(continuity) likewise needs 2b's request-ID correlation and dispatch delegates, so it may start and
+ship before 2c behind its existing persistence adapter. Phase 7 can begin its identity/pairing
+import slice after 2a, but its full node-data-directory release still waits for 2c and consumes the
+phase-3–6 stores as they land. Thus 2b, not the end of 2c, releases mirroring and continuity from
+the facade critical path; the public end state and phase numbers do not change.
 
 **Top risks** (beyond §7.6's ABI register):
 

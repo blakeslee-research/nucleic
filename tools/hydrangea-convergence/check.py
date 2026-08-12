@@ -163,6 +163,53 @@ CONTINUITY_FILES = (
     "MeshDispatchQueue.swift",
 )
 
+MESH_FILES = (
+    "ConnectionHandler.swift",
+    "CredentialTombstoneStore.swift",
+    "FilePairedDeviceStore.swift",
+    "HostIdentityStore.swift",
+    "LANAddress.swift",
+    "LANBrowser.swift",
+    "LANTransport.swift",
+    "MeshIntelligence.swift",
+    "MeshPathMonitor.swift",
+    "MeshRosterMerge.swift",
+    "PairedDeviceStore.swift",
+    "PeerClient.swift",
+    "PeerDialer.swift",
+    "PushRelayClient.swift",
+    "RelayAccess.swift",
+    "RelayListener.swift",
+    "SyncHost.swift",
+    "SyncHostBridge.swift",
+    "SyncTransport.swift",
+    "TailnetTransport.swift",
+)
+
+MESH_TEST_FILES = (
+    "CastSyncTests.swift",
+    "CompositeSyncListenerTests.swift",
+    "FilePairedDeviceStoreTests.swift",
+    "HydrangeaWireLoopbackTests.swift",
+    "MeshDispatchSyncTests.swift",
+    "MeshIntelligenceQueueTests.swift",
+    "MeshRosterMergeTests.swift",
+    "PeerClientTests.swift",
+    "RelayListenerTests.swift",
+    "SyncHostLivenessTests.swift",
+    "SyncHostReconnectNudgeTests.swift",
+    "SyncHostTests.swift",
+    "SyncTestSupport.swift",
+    "SyncTransportSettingTests.swift",
+)
+
+PROTOCOL_RENAMES = (("HydrangeaProtocol", "NucleicProtocol"),)
+CORE_TEST_RENAMES = PROTOCOL_RENAMES + (("HydrangeaCore", "NucleicCore"),)
+MESH_RENAMES = PROTOCOL_RENAMES + (
+    ("HydrangeaTailnet", "NucleicTailnet"),
+    ("HydrangeaMesh", "NucleicCore"),
+)
+
 
 @dataclass(frozen=True)
 class TreeMapping:
@@ -172,6 +219,8 @@ class TreeMapping:
     files: tuple[str, ...]
     hydrangea_ignored: tuple[str, ...] = ()
     monorepo_ignored: tuple[str, ...] = ()
+    module_renames: tuple[tuple[str, str], ...] = ()
+    scan_monorepo_root: bool = True
 
 
 TREE_MAPPINGS = (
@@ -186,12 +235,14 @@ TREE_MAPPINGS = (
         "hydrangea/Sources/HydrangeaTailnet",
         "Sources/NucleicTailnet",
         TAILNET_FILES,
+        module_renames=PROTOCOL_RENAMES,
     ),
     TreeMapping(
         "protocol tests",
         "hydrangea/Tests/HydrangeaProtocolTests",
         "Tests/NucleicProtocolTests",
         PROTOCOL_TEST_FILES,
+        module_renames=PROTOCOL_RENAMES,
     ),
     TreeMapping(
         "core sources",
@@ -209,12 +260,14 @@ TREE_MAPPINGS = (
             "Support/GitRunner.swift",
             "Support/TransferGit.swift",
         ),
+        module_renames=PROTOCOL_RENAMES,
     ),
     TreeMapping(
         "core tests",
         "hydrangea/Tests/HydrangeaCoreTests",
         "Tests/NucleicHydrangeaTests",
         CORE_TEST_FILES,
+        module_renames=CORE_TEST_RENAMES,
     ),
     TreeMapping(
         "continuity sources",
@@ -230,26 +283,103 @@ TREE_MAPPINGS = (
             "MeshGraph.swift",
             "MeshMessaging.swift",
         ),
+        module_renames=PROTOCOL_RENAMES,
+    ),
+    TreeMapping(
+        "mesh sources",
+        "hydrangea/Sources/HydrangeaMesh",
+        "Sources/NucleicCore/Sync",
+        MESH_FILES,
+        hydrangea_ignored=(
+            # Five relocated helpers are compared by EXPLICIT_FILE_MAPPINGS below.
+            "Support/FilePermissions.swift",
+            "Support/KeychainOwnedAccess.swift",
+            "Support/PortableLogging.swift",
+            "Support/SecretFile.swift",
+            "Support/SecretStore.swift",
+            # Deliberately divergent extraction shims.
+            "Support/LinuxSecretStore.swift",
+            "Support/NucleicPaths.swift",
+            "Support/NucleicProtocolNamespace.swift",
+            "Support/SyncHostBridgeTypes.swift",
+            "Support/TransferChannel.swift",
+        ),
+        monorepo_ignored=(
+            # These Sync files deliberately remain app-side in Phase 1.
+            "CredentialProvider.swift",
+            "RemoteIntelligence.swift",
+            "RunnerCredentialVault.swift",
+            "RunnerPoolClient.swift",
+        ),
+        module_renames=MESH_RENAMES,
+    ),
+    TreeMapping(
+        "mesh tests",
+        "hydrangea/Tests/HydrangeaMeshTests",
+        "Tests/NucleicCoreTests",
+        MESH_TEST_FILES,
+        module_renames=MESH_RENAMES,
+        # NucleicCoreTests contains many unrelated app tests. The explicit file tuple is the
+        # complete monorepo-side scope; Hydrangea is still scanned for unmapped additions.
+        scan_monorepo_root=False,
     ),
 )
 
 # These helpers are byte-for-byte shared, but their locations do not have a common tree root.
 EXPLICIT_FILE_MAPPINGS = (
     (
+        "core helper",
         "hydrangea/Sources/HydrangeaCore/Support/SecretFile.swift",
         "Sources/NucleicCore/SecretFile.swift",
+        PROTOCOL_RENAMES,
     ),
     (
+        "core helper",
         "hydrangea/Sources/HydrangeaCore/Support/PortableLogging.swift",
         "Sources/NucleicCore/PortableLogging.swift",
+        PROTOCOL_RENAMES,
     ),
     (
+        "core helper",
         "hydrangea/Sources/HydrangeaCore/Support/WindowsFileIO.swift",
         "Sources/NucleicCore/Windows/WindowsFileIO.swift",
+        PROTOCOL_RENAMES,
     ),
     (
+        "core helper",
         "hydrangea/Sources/HydrangeaCore/Support/FilePermissions.swift",
         "Sources/NucleicCore/Windows/FilePermissions.swift",
+        PROTOCOL_RENAMES,
+    ),
+    (
+        "mesh helper",
+        "hydrangea/Sources/HydrangeaMesh/Support/SecretStore.swift",
+        "Sources/NucleicCore/SecretStore.swift",
+        MESH_RENAMES,
+    ),
+    (
+        "mesh helper",
+        "hydrangea/Sources/HydrangeaMesh/Support/KeychainOwnedAccess.swift",
+        "Sources/NucleicCore/KeychainOwnedAccess.swift",
+        MESH_RENAMES,
+    ),
+    (
+        "mesh helper",
+        "hydrangea/Sources/HydrangeaMesh/Support/PortableLogging.swift",
+        "Sources/NucleicCore/PortableLogging.swift",
+        MESH_RENAMES,
+    ),
+    (
+        "mesh helper",
+        "hydrangea/Sources/HydrangeaMesh/Support/SecretFile.swift",
+        "Sources/NucleicCore/SecretFile.swift",
+        MESH_RENAMES,
+    ),
+    (
+        "mesh helper",
+        "hydrangea/Sources/HydrangeaMesh/Support/FilePermissions.swift",
+        "Sources/NucleicCore/Windows/FilePermissions.swift",
+        MESH_RENAMES,
     ),
 )
 
@@ -261,6 +391,11 @@ DELIBERATE_EXCLUSIONS = (
     "hydrangea/Sources/HydrangeaCore/Support/ConflictDetector.swift",
     "hydrangea/Sources/HydrangeaCore/Support/TransferGit.swift (TransferGitProbe shim)",
     "hydrangea/Sources/HydrangeaContinuity/WireSessionSummary.swift",
+    "hydrangea/Sources/HydrangeaMesh/Support/LinuxSecretStore.swift (LinuxSecretStore extracted from app-fused LinuxSupport.swift)",
+    "hydrangea/Sources/HydrangeaMesh/Support/NucleicPaths.swift (minimal data-root extraction shim)",
+    "hydrangea/Sources/HydrangeaMesh/Support/NucleicProtocolNamespace.swift (old-module namespace alias for SyncHostBridge)",
+    "hydrangea/Sources/HydrangeaMesh/Support/SyncHostBridgeTypes.swift (three app-fused bridge types extracted with provenance)",
+    "hydrangea/Sources/HydrangeaMesh/Support/TransferChannel.swift (transfer protocol declarations extracted with provenance)",
     "hydrangea/Package.swift",
     "hydrangea/README.md",
     "hydrangea/docs/**",
@@ -284,17 +419,27 @@ PINNED_FILE_DIFFERENCES = {
             '            "Sources/NucleicProtocol/Sync/MessageEnvelope.swift")\n',
             "renamed source path literal used by the fixture test",
         ),
-    )
-}
-
-# Normalize the authoritative Hydrangea copy back to the live monorepo's module names.
-# Replacements are limited to import declarations and qualified module references in Swift code.
-INVERSE_MODULE_RENAMES = {
-    "HydrangeaProtocol": "NucleicProtocol",
-    "HydrangeaTailnet": "NucleicTailnet",
-    "HydrangeaCore": "NucleicCore",
-    "HydrangeaProtocolTests": "NucleicProtocolTests",
-    "HydrangeaCoreTests": "NucleicHydrangeaTests",
+    ),
+    (
+        "hydrangea/Tests/HydrangeaMeshTests/SyncTestSupport.swift",
+        "Tests/NucleicCoreTests/SyncTestSupport.swift",
+    ): (
+        (
+            "@testable import HydrangeaMesh\n@testable import HydrangeaCore\n",
+            "@testable import NucleicCore\n",
+            "one monorepo test module split across mesh and core targets",
+        ),
+    ),
+    (
+        "hydrangea/Tests/HydrangeaMeshTests/HydrangeaWireLoopbackTests.swift",
+        "Tests/NucleicCoreTests/HydrangeaWireLoopbackTests.swift",
+    ): (
+        (
+            "@testable import HydrangeaMesh\n@testable import HydrangeaCore\n",
+            "@testable import NucleicCore\n",
+            "one monorepo test module split across mesh and core targets",
+        ),
+    ),
 }
 
 EXPECTED_GROUP_COUNTS = {
@@ -304,32 +449,37 @@ EXPECTED_GROUP_COUNTS = {
     "core sources": 14,
     "core tests": 10,
     "continuity sources": 2,
+    "mesh sources": 20,
+    "mesh tests": 14,
 }
 
-IMPORT_RE = re.compile(
-    r"(?m)(^|(?<=\n))([ \t]*(?:(?:@testable|@_exported|@_implementationOnly)[ \t]+)?"
-    r"import[ \t]+(?:(?:typealias|struct|class|enum|protocol|let|var|func)[ \t]+)?)"
-    r"(" + "|".join(map(re.escape, INVERSE_MODULE_RENAMES)) + r")\b"
-)
-QUALIFIED_RE = re.compile(
-    r"\b(" + "|".join(map(re.escape, INVERSE_MODULE_RENAMES)) + r")\b(?=[ \t]*\.)"
-)
 
-
-def normalize_code_chunk(chunk: str) -> str:
-    chunk = IMPORT_RE.sub(
+def normalize_code_chunk(chunk: str, module_renames: dict[str, str]) -> str:
+    if not module_renames:
+        return chunk
+    module_pattern = "|".join(map(re.escape, module_renames))
+    import_re = re.compile(
+        r"(?m)(^|(?<=\n))([ \t]*(?:(?:@testable|@_exported|@_implementationOnly)[ \t]+)?"
+        r"import[ \t]+(?:(?:typealias|struct|class|enum|protocol|let|var|func)[ \t]+)?)"
+        rf"({module_pattern})\b"
+    )
+    qualified_re = re.compile(rf"\b({module_pattern})\b(?=[ \t]*\.)")
+    chunk = import_re.sub(
         lambda match: match.group(1)
         + match.group(2)
-        + INVERSE_MODULE_RENAMES[match.group(3)],
+        + module_renames[match.group(3)],
         chunk,
     )
-    return QUALIFIED_RE.sub(
-        lambda match: INVERSE_MODULE_RENAMES[match.group(1)], chunk
+    return qualified_re.sub(
+        lambda match: module_renames[match.group(1)], chunk
     )
 
 
-def normalize_hydrangea_source(source: str) -> str:
+def normalize_hydrangea_source(
+    source: str, module_rename_pairs: tuple[tuple[str, str], ...]
+) -> str:
     """Normalize module references while leaving comments and string literals untouched."""
+    module_renames = dict(module_rename_pairs)
     output: list[str] = []
     code_start = 0
     index = 0
@@ -337,7 +487,7 @@ def normalize_hydrangea_source(source: str) -> str:
 
     def flush_code(end: int) -> None:
         nonlocal code_start
-        output.append(normalize_code_chunk(source[code_start:end]))
+        output.append(normalize_code_chunk(source[code_start:end], module_renames))
 
     while index < len(source):
         if block_comment_depth:
@@ -469,16 +619,18 @@ def validate_manifest() -> None:
         raise ValueError("invalid convergence manifest:\n  " + "\n  ".join(errors))
 
 
-def all_mappings() -> Iterable[tuple[str, str, str]]:
+def all_mappings() -> Iterable[
+    tuple[str, str, str, tuple[tuple[str, str], ...]]
+]:
     for group in TREE_MAPPINGS:
         for relative in group.files:
             yield (
                 group.label,
                 f"{group.hydrangea_root}/{relative}",
                 f"{group.monorepo_root}/{relative}",
+                group.module_renames,
             )
-    for hydrangea_path, monorepo_path in EXPLICIT_FILE_MAPPINGS:
-        yield ("core helper", hydrangea_path, monorepo_path)
+    yield from EXPLICIT_FILE_MAPPINGS
 
 
 def main() -> int:
@@ -504,7 +656,7 @@ def main() -> int:
     missing = 0
     unmapped = 0
 
-    for label, hydrangea_relative, monorepo_relative in all_mappings():
+    for label, hydrangea_relative, monorepo_relative, module_renames in all_mappings():
         hydrangea_path = repo_root / hydrangea_relative
         monorepo_path = repo_root / monorepo_relative
         absent = [
@@ -523,7 +675,9 @@ def main() -> int:
                 f"(missing: {', '.join(absent)})"
             )
             hydrangea_text = (
-                normalize_hydrangea_source(hydrangea_path.read_text(encoding="utf-8"))
+                normalize_hydrangea_source(
+                    hydrangea_path.read_text(encoding="utf-8"), module_renames
+                )
                 if hydrangea_path.is_file()
                 else ""
             )
@@ -549,7 +703,9 @@ def main() -> int:
             hydrangea_relative,
             monorepo_relative,
         )
-        normalized_hydrangea_text = normalize_hydrangea_source(hydrangea_text)
+        normalized_hydrangea_text = normalize_hydrangea_source(
+            hydrangea_text, module_renames
+        )
         if normalized_hydrangea_text == monorepo_text and not pinned_errors:
             passed += 1
             pinned_note = (
@@ -586,6 +742,8 @@ def main() -> int:
             ("Hydrangea", group.hydrangea_root, set(group.hydrangea_ignored)),
             ("monorepo", group.monorepo_root, set(group.monorepo_ignored)),
         ):
+            if side == "monorepo" and not group.scan_monorepo_root:
+                continue
             root = repo_root / root_relative
             if not root.is_dir():
                 # Mapped files already reported the missing tree; avoid duplicate noise.
@@ -607,7 +765,9 @@ def main() -> int:
                 if side == "Hydrangea":
                     print(
                         unified_diff(
-                            normalize_hydrangea_source(actual_text),
+                            normalize_hydrangea_source(
+                                actual_text, group.module_renames
+                            ),
                             "",
                             actual_relative,
                             expected_other,

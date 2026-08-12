@@ -8,10 +8,12 @@ This tool enforces the parallel-period drift policy in
 > **Normalized full-tree diff is the convergence gate.**
 
 `check.py` compares every explicitly mapped shared source and test file with its live monorepo
-copy. It applies §2.1's inverse target rename only to Swift import declarations and
+copy. It applies each root's §2.1 inverse target-renames only to Swift import declarations and
 module-qualified references; comments, strings, type names, wire discriminators, storage paths,
-and other literals are never normalized. Missing files, content differences, and new files under
-a covered tree that are not in the allowlist are all drift.
+and other literals are never normalized. In particular, `HydrangeaMesh` → `NucleicCore` is
+enabled only for the mesh source and test roots. It is never a global rewrite, so a
+`NucleicCore` reference in another shared tree cannot be hidden. Missing files, content
+differences, and new files under a covered tree that are not in the allowlist are all drift.
 
 `ProtocolABIFixtureTests.swift` has two unavoidable, exact structural differences: its comment
 names its renamed test target, and its source-lookup string points into the renamed protocol
@@ -25,7 +27,7 @@ Run it from anywhere in the checkout:
 python3 tools/hydrangea-convergence/check.py
 ```
 
-A converged tree exits zero after printing a `PASS` line for each of the 135 mapped files and a
+A converged tree exits zero after printing a `PASS` line for each of the 174 mapped files and a
 summary. Drift exits nonzero and includes a normalized unified diff for every affected file.
 
 ## Manifest
@@ -42,21 +44,40 @@ two trees at runtime. Its current shared mappings are:
 | `Sources/HydrangeaCore/Support/{SecretFile,PortableLogging,WindowsFileIO,FilePermissions}.swift` | Their named `Sources/NucleicCore` and `Sources/NucleicCore/Windows` origins | 4 |
 | `Tests/HydrangeaCoreTests` | `Tests/NucleicHydrangeaTests` | 10 |
 | `Sources/HydrangeaContinuity/{MeshDispatchQueue,HydrangeaSessionMirror}.swift` | Their `Sources/NucleicCore/Cast` origins | 2 |
-| **Total** |  | **135** |
+| `Sources/HydrangeaMesh` | 20 moved files from `Sources/NucleicCore/Sync` | 20 |
+| `Sources/HydrangeaMesh/Support/{SecretStore,KeychainOwnedAccess,PortableLogging,SecretFile,FilePermissions}.swift` | Their named `Sources/NucleicCore` and `Sources/NucleicCore/Windows` origins | 5 |
+| `Tests/HydrangeaMeshTests` | 14 explicitly scoped files from `Tests/NucleicCoreTests` | 14 |
+| **Total** |  | **174** |
 
-Seven Hydrangea paths/scopes are deliberately excluded: the three extraction reimplementations
-(`GitRunner.swift`, `ConflictDetector.swift`, and the `TransferGitProbe` implementation in
-`TransferGit.swift`), the `WireSessionSummary.swift` alias shim, `Package.swift`, `README.md`, and
-`docs/**`. Five existing monorepo-only `NucleicCore/Cast` files are also named as scope ignores
-because they have not moved; naming them makes any *new* unmapped file in that directory fail the
-gate. The ABI fixture corpus is outside this source/test comparison and remains protected by its
-independent fixture tests, as §8.2 specifies.
+The mesh source root has 25 mapped files: 20 files with the common `Sync` root and five relocated
+verbatim Support helpers. Its four monorepo-side ignores are the Phase 1 files that deliberately
+did not move: `RemoteIntelligence.swift`, `CredentialProvider.swift`,
+`RunnerCredentialVault.swift`, and `RunnerPoolClient.swift`. Its five Hydrangea-side exclusions
+are the hand-written or extracted Support shims: `LinuxSecretStore.swift`, `NucleicPaths.swift`,
+`NucleicProtocolNamespace.swift`, `SyncHostBridgeTypes.swift`, and `TransferChannel.swift`.
+Every file under `Sources/HydrangeaMesh` is therefore mapped or excluded.
+
+The mesh test root maps an explicit 14-file allowlist. `Tests/NucleicCoreTests` currently has 147
+other files, but that broad app-test directory is deliberately outside this mapping rather than
+being copied into a brittle 147-name ignore list; the Hydrangea side is still scanned for any
+unmapped addition. Two tests split one monorepo `@testable import NucleicCore` into imports of both
+`HydrangeaMesh` and `HydrangeaCore`; those exact two-line/one-line pairs are byte-pinned.
+
+Across the older roots, seven Hydrangea paths/scopes remain deliberately excluded: the three
+extraction reimplementations (`GitRunner.swift`, `ConflictDetector.swift`, and the
+`TransferGitProbe` implementation in `TransferGit.swift`), the `WireSessionSummary.swift` alias
+shim, `Package.swift`, `README.md`, and `docs/**`. Five existing monorepo-only
+`NucleicCore/Cast` files are also named as scope ignores because they have not moved; naming them
+makes any *new* unmapped file in that directory fail the gate. The ABI fixture corpus is outside
+this source/test comparison and remains protected by its independent fixture tests, as §8.2
+specifies. The summary's 12 documented exclusions are the seven older scopes plus the five mesh
+Support shims.
 
 When a later phase moves more code, add every new relative path to the appropriate explicit file
 tuple (or add a new `TreeMapping`), add relocated files to `EXPLICIT_FILE_MAPPINGS`, remove any
 now-moved path from the relevant ignored list, and update the counts in
-`EXPECTED_GROUP_COUNTS` and this table. If a new module is renamed, extend
-`INVERSE_MODULE_RENAMES`; never add type or literal substitutions.
+`EXPECTED_GROUP_COUNTS` and this table. If a new module is renamed, add it only to the affected
+root's `module_renames`; never add a global, type, or literal substitution.
 
 This command should be wired into CI as the convergence gate once the monorepo has a general-CI
 workflow. None of the current `.gitea/workflows` files is that home.

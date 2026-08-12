@@ -25,18 +25,22 @@ is specified in [`docs/HYDRANGEA_SDK_DESIGN.md`](docs/HYDRANGEA_SDK_DESIGN.md).
 | --- | --- |
 | `HydrangeaProtocol` | The portable wire layer: CBOR codec, Noise handshake and secure channel, frame channels, relay and direct-path transports, the message envelope, and the full wire vocabulary (including `HydrangeaMessages`). Module targets are renamed to `Hydrangea*` per [`HYDRANGEA_SDK_DESIGN.md` §2.1](docs/HYDRANGEA_SDK_DESIGN.md#21-rename-map-first-implementation-step); type names and frozen literals remain unchanged, and parallel-period comparisons use the normalized diffing described in [§8.2](docs/HYDRANGEA_SDK_DESIGN.md#82-parallel-period-drift-policy). |
 | `HydrangeaTailnet` | Tailnet transport support. |
+| `HydrangeaMesh` | The HydrangeaCore-independent mesh runtime: peer client/host adapters, dialer, roster and path monitoring, identity and pairing stores, and LAN, Tailnet, relay, and push transports. Depends only on `HydrangeaProtocol` and `HydrangeaTailnet`. |
 | `HydrangeaCore` | The durability and locking engine: `HydrangeaService`, `HydrangeaCrypto`, `HydrangeaShardStore`, `HydrangeaManifest`, `HydrangeaPayload`, `HydrangeaPlacement`, `HydrangeaSnapshotter`, `HydrangeaRestore`, `HydrangeaSyncCoordinator`, `HydrangeaCadence`, `HydrangeaKeyCustody`, `HydrangeaLockManager`, `HydrangeaLockLedger`, `HydrangeaLockFence`, plus the Support shims that stand in for monorepo-only facilities. |
 | `HydrangeaContinuity` | Mesh dispatch queue and session mirror. |
 | `HydrangeaProtocolTests` | Wire-layer tests, including the golden ABI corpus under `fixtures/protocol-abi/v1`. That corpus is **byte-frozen**: it exists to catch accidental wire changes, so never regenerate it casually — a regenerated fixture that "fixes" a failing test has usually just erased the evidence of a mesh-splitting change. |
 | `HydrangeaCoreTests` | Durability and locking tests. |
+| `HydrangeaMeshTests` | Portable mesh, host, pairing, transport, intelligence-queue, cast/dispatch, and mesh-to-durability wire-loopback tests duplicated from the monorepo. |
 
 ## Building & testing
 
 - swift-tools **6.2**
 - Platforms: macOS 27, iOS 18.1 — and Linux is fully supported.
 - `swift package resolve`, `swift build`, `swift test`
-- Verified extraction baseline: 432 tests in 46 suites (348 tests / 36 suites in
+- Historical extraction baseline: 432 tests in 46 suites (348 tests / 36 suites in
   `HydrangeaProtocolTests`; 84 tests / 10 suites in `HydrangeaCoreTests`).
+- Current verified baseline: 551 tests in 59 suites, including 119 tests / 13 suites in
+  `HydrangeaMeshTests`.
 - Suggested CI command, per monorepo convention: `swift test --disable-automatic-resolution`
 - The **`git` executable is a runtime requirement**: snapshot and restore shell out to `git`.
 
@@ -104,18 +108,79 @@ persistence protocols such as `MeshDispatchPersisting`.
 | --- | --- |
 | `Sources/HydrangeaProtocol` | `Sources/NucleicProtocol` |
 | `Sources/HydrangeaTailnet` | `Sources/NucleicTailnet` |
+| `Sources/HydrangeaMesh` | `Sources/NucleicCore/Sync/` plus the explicitly listed Support origins below |
 | `Sources/HydrangeaCore` | `Sources/NucleicCore/Hydrangea/` plus named helpers from the `NucleicCore` root and its Windows sources |
 | `Sources/HydrangeaContinuity` | `Sources/NucleicCore/Cast/` |
 | `Tests/HydrangeaProtocolTests`, `Tests/HydrangeaCoreTests` | `Tests/NucleicProtocolTests`, `Tests/NucleicHydrangeaTests` |
+| `Tests/HydrangeaMeshTests` | The portable files listed in the HydrangeaMeshTests provenance table below, duplicated from `Tests/NucleicCoreTests` |
 | `fixtures/` | `fixtures/protocol-abi` |
 | `docs/` | `docs/` |
+
+### HydrangeaMesh provenance
+
+| Monorepo origin | Hydrangea path | Disposition |
+| --- | --- | --- |
+| `Sources/NucleicCore/Sync/PeerClient.swift` | `Sources/HydrangeaMesh/PeerClient.swift` | Verbatim modulo module-import rewrites. |
+| `Sources/NucleicCore/Sync/ConnectionHandler.swift` | `Sources/HydrangeaMesh/ConnectionHandler.swift` | Verbatim modulo module-import rewrites. |
+| `Sources/NucleicCore/Sync/SyncHost.swift` | `Sources/HydrangeaMesh/SyncHost.swift` | Verbatim modulo module-import rewrites. |
+| `Sources/NucleicCore/Sync/SyncHostBridge.swift` | `Sources/HydrangeaMesh/SyncHostBridge.swift` | Verbatim modulo module-import rewrites. |
+| `Sources/NucleicCore/Sync/PeerDialer.swift` | `Sources/HydrangeaMesh/PeerDialer.swift` | Verbatim modulo module-import rewrites. |
+| `Sources/NucleicCore/Sync/MeshRosterMerge.swift` | `Sources/HydrangeaMesh/MeshRosterMerge.swift` | Verbatim modulo module-import rewrites. |
+| `Sources/NucleicCore/Sync/MeshPathMonitor.swift` | `Sources/HydrangeaMesh/MeshPathMonitor.swift` | Verbatim modulo module-import rewrites. |
+| `Sources/NucleicCore/Sync/SyncTransport.swift` | `Sources/HydrangeaMesh/SyncTransport.swift` | Verbatim modulo module-import rewrites. |
+| `Sources/NucleicCore/Sync/MeshIntelligence.swift` | `Sources/HydrangeaMesh/MeshIntelligence.swift` | Verbatim modulo module-import rewrites. |
+| `Sources/NucleicCore/Sync/HostIdentityStore.swift` | `Sources/HydrangeaMesh/HostIdentityStore.swift` | Verbatim modulo module-import rewrites. |
+| `Sources/NucleicCore/Sync/PairedDeviceStore.swift` | `Sources/HydrangeaMesh/PairedDeviceStore.swift` | Verbatim modulo module-import rewrites. |
+| `Sources/NucleicCore/Sync/FilePairedDeviceStore.swift` | `Sources/HydrangeaMesh/FilePairedDeviceStore.swift` | Verbatim modulo module-import rewrites. |
+| `Sources/NucleicCore/Sync/CredentialTombstoneStore.swift` | `Sources/HydrangeaMesh/CredentialTombstoneStore.swift` | Verbatim modulo module-import rewrites. |
+| `Sources/NucleicCore/Sync/LANTransport.swift` | `Sources/HydrangeaMesh/LANTransport.swift` | Verbatim modulo module-import rewrites. |
+| `Sources/NucleicCore/Sync/LANBrowser.swift` | `Sources/HydrangeaMesh/LANBrowser.swift` | Verbatim modulo module-import rewrites. |
+| `Sources/NucleicCore/Sync/LANAddress.swift` | `Sources/HydrangeaMesh/LANAddress.swift` | Verbatim modulo module-import rewrites. |
+| `Sources/NucleicCore/Sync/TailnetTransport.swift` | `Sources/HydrangeaMesh/TailnetTransport.swift` | Verbatim modulo module-import rewrites. |
+| `Sources/NucleicCore/Sync/RelayListener.swift` | `Sources/HydrangeaMesh/RelayListener.swift` | Verbatim modulo module-import rewrites. |
+| `Sources/NucleicCore/Sync/RelayAccess.swift` | `Sources/HydrangeaMesh/RelayAccess.swift` | Verbatim modulo module-import rewrites. |
+| `Sources/NucleicCore/Sync/PushRelayClient.swift` | `Sources/HydrangeaMesh/PushRelayClient.swift` | Verbatim modulo module-import rewrites. |
+| `Sources/NucleicCore/SecretStore.swift` | `Sources/HydrangeaMesh/Support/SecretStore.swift` | Vendored verbatim. |
+| `Sources/NucleicCore/KeychainOwnedAccess.swift` | `Sources/HydrangeaMesh/Support/KeychainOwnedAccess.swift` | Vendored verbatim. |
+| `Sources/NucleicCore/PortableLogging.swift` | `Sources/HydrangeaMesh/Support/PortableLogging.swift` | Vendored verbatim. |
+| `Sources/NucleicCore/SecretFile.swift` | `Sources/HydrangeaMesh/Support/SecretFile.swift` | Vendored verbatim. |
+| `Sources/NucleicCore/Windows/FilePermissions.swift` | `Sources/HydrangeaMesh/Support/FilePermissions.swift` | Vendored verbatim. |
+| `Sources/NucleicCore/LinuxSupport.swift` (`LinuxSecretStore` only) | `Sources/HydrangeaMesh/Support/LinuxSecretStore.swift` | Shim: verbatim declaration with extraction header. |
+| `Sources/NucleicCore/NucleicPaths.swift` (`dataRoot` only) | `Sources/HydrangeaMesh/Support/NucleicPaths.swift` | Shim: minimal data-root surface. |
+| `Sources/NucleicCore/Transfer/TransferChannel.swift` (`TransferReply`, `TransferChannel`) | `Sources/HydrangeaMesh/Support/TransferChannel.swift` | Shim: verbatim declarations with extraction header. |
+| `Sources/NucleicCore/Transcript.swift` (`SessionHeader`), `Sources/NucleicCore/Cast/CastPersistence.swift` (`CastTip`), `Sources/NucleicCore/Transfer/SessionTransferCoordinator.swift` (`SessionTransferError`) | `Sources/HydrangeaMesh/Support/SyncHostBridgeTypes.swift` | Shim: three verbatim declarations with per-type provenance. |
+| `Sources/NucleicCore/Sync/SyncHostBridge.swift` (`NucleicProtocol.SessionSummary` qualification) | `Sources/HydrangeaMesh/Support/NucleicProtocolNamespace.swift` | Shim: old-module namespace alias for the convergent source. |
+
+### HydrangeaMeshTests provenance
+
+Test bodies are byte-identical to their monorepo origins. Only the import lines shown below differ;
+the two one-to-many `NucleicCore` rewrites let the test target exercise the original cross-module
+mesh/durability seam without adding `HydrangeaCore` to the `HydrangeaMesh` library target.
+
+| Monorepo origin | Hydrangea path | Import-line rewrite |
+| --- | --- | --- |
+| `Tests/NucleicCoreTests/SyncTestSupport.swift` | `Tests/HydrangeaMeshTests/SyncTestSupport.swift` | `import NucleicProtocol` → `import HydrangeaProtocol`; `@testable import NucleicCore` → `@testable import HydrangeaMesh` + `@testable import HydrangeaCore`. |
+| `Tests/NucleicCoreTests/SyncHostTests.swift` | `Tests/HydrangeaMeshTests/SyncHostTests.swift` | `import NucleicProtocol` → `import HydrangeaProtocol`; `@testable import NucleicCore` → `@testable import HydrangeaMesh`. |
+| `Tests/NucleicCoreTests/PeerClientTests.swift` | `Tests/HydrangeaMeshTests/PeerClientTests.swift` | `import NucleicProtocol` → `import HydrangeaProtocol`; `@testable import NucleicCore` → `@testable import HydrangeaMesh`. |
+| `Tests/NucleicCoreTests/RelayListenerTests.swift` | `Tests/HydrangeaMeshTests/RelayListenerTests.swift` | `import NucleicProtocol` → `import HydrangeaProtocol`; `@testable import NucleicCore` → `@testable import HydrangeaMesh`. |
+| `Tests/NucleicCoreTests/FilePairedDeviceStoreTests.swift` | `Tests/HydrangeaMeshTests/FilePairedDeviceStoreTests.swift` | `import NucleicProtocol` → `import HydrangeaProtocol`; `@testable import NucleicCore` → `@testable import HydrangeaMesh`. |
+| `Tests/NucleicCoreTests/MeshIntelligenceQueueTests.swift` | `Tests/HydrangeaMeshTests/MeshIntelligenceQueueTests.swift` | `import NucleicProtocol` → `import HydrangeaProtocol`; `@testable import NucleicCore` → `@testable import HydrangeaMesh`. |
+| `Tests/NucleicCoreTests/MeshRosterMergeTests.swift` | `Tests/HydrangeaMeshTests/MeshRosterMergeTests.swift` | `import NucleicProtocol` → `import HydrangeaProtocol`; `@testable import NucleicCore` → `@testable import HydrangeaMesh`. |
+| `Tests/NucleicCoreTests/CastSyncTests.swift` | `Tests/HydrangeaMeshTests/CastSyncTests.swift` | `import NucleicProtocol` → `import HydrangeaProtocol`; `@testable import NucleicCore` → `@testable import HydrangeaMesh`. |
+| `Tests/NucleicCoreTests/CompositeSyncListenerTests.swift` | `Tests/HydrangeaMeshTests/CompositeSyncListenerTests.swift` | `import NucleicProtocol` → `import HydrangeaProtocol`; `@testable import NucleicCore` → `@testable import HydrangeaMesh`. |
+| `Tests/NucleicCoreTests/SyncTransportSettingTests.swift` | `Tests/HydrangeaMeshTests/SyncTransportSettingTests.swift` | `import NucleicProtocol` → `import HydrangeaProtocol`; `import NucleicTailnet` → `import HydrangeaTailnet`; `@testable import NucleicCore` → `@testable import HydrangeaMesh`. |
+| `Tests/NucleicCoreTests/MeshDispatchSyncTests.swift` | `Tests/HydrangeaMeshTests/MeshDispatchSyncTests.swift` | `import NucleicProtocol` → `import HydrangeaProtocol`; `@testable import NucleicCore` → `@testable import HydrangeaMesh`. |
+| `Tests/NucleicCoreTests/SyncHostLivenessTests.swift` | `Tests/HydrangeaMeshTests/SyncHostLivenessTests.swift` | `import NucleicProtocol` → `import HydrangeaProtocol`; `@testable import NucleicCore` → `@testable import HydrangeaMesh`. |
+| `Tests/NucleicCoreTests/SyncHostReconnectNudgeTests.swift` | `Tests/HydrangeaMeshTests/SyncHostReconnectNudgeTests.swift` | `import NucleicProtocol` → `import HydrangeaProtocol`; `@testable import NucleicCore` → `@testable import HydrangeaMesh`. |
+| `Tests/NucleicCoreTests/HydrangeaWireLoopbackTests.swift` | `Tests/HydrangeaMeshTests/HydrangeaWireLoopbackTests.swift` | `import NucleicProtocol` → `import HydrangeaProtocol`; `@testable import NucleicCore` → `@testable import HydrangeaMesh` + `@testable import HydrangeaCore`. |
 
 Shared copies are compared with the module-name normalization described in §8.2. Apart from the
 Hydrangea-side target-directory and module-import renames, differences are limited to:
 
 1. New files that exist only here — `Package.swift`, this README, and extraction shims (each
    marked with a `// Extraction shim` comment).
-2. Test import lines rewritten from `NucleicCore` to `HydrangeaCore`.
+2. Test import lines rewritten from monorepo modules to the corresponding `Hydrangea*` modules,
+   including the documented one-to-many `NucleicCore` splits in `HydrangeaMeshTests`.
 3. The provenance header comment prepended to each file in `docs/`.
 
 ## License
