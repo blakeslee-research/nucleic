@@ -356,7 +356,7 @@ struct AppStoreTests {
 
     /// Answering an approval rides the mesh: the `responded` bookend casts onto the activity
     /// channel (mesh-wide, alongside the `needsApproval` request) and the answer shows in the
-    /// Covalence Mesh Viewer as an `approval` diagnostics row.
+    /// Hydrangea Mesh Viewer as an `approval` diagnostics row.
     @Test func approvalResponseCastsAndLogsToMesh() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
@@ -402,7 +402,7 @@ struct AppStoreTests {
         let responded = try #require(store.activityFeed.first { $0.event.kind == .responded })
         #expect(responded.event.approvalID == approvalID)
         #expect(responded.event.detail == "Approved: Write a.txt")
-        // …and shows in the Covalence Mesh Viewer as an `approval` diagnostics row.
+        // …and shows in the Hydrangea Mesh Viewer as an `approval` diagnostics row.
         #expect(store.meshDiagnostics.events.contains {
             $0.category == .approval && $0.message.contains("approved")
         })
@@ -1672,7 +1672,7 @@ struct AppStoreTests {
         #expect(FileManager.default.fileExists(atPath: wtPath))  // nothing reclaimed
     }
 
-    /// End-to-end idle-chat storage compression (the Carbon "All Copies" role): the sweep packs
+    /// End-to-end idle-chat storage compression (the Hydrangea "All Copies" role): the sweep packs
     /// a long-idle chat's `sessions/<id>/` into `sessions/<id>.tar.gz`, the sidebar row
     /// survives, and opening the chat unpacks everything byte-identically. Both gates hold it
     /// off: a live controller (however idle the chat), and the nil-interval default the
@@ -1902,7 +1902,7 @@ struct AppStoreTests {
         await store.sweepExpiredSessionData()
         #expect(store.summaries.contains { $0.id == expired })
 
-        // Opted in at one month (Optimized storage — `carbonFullStorageEnabled` false default):
+        // Opted in at one month (Optimized storage — `hydrangeaFullStorageEnabled` false default):
         // the expired chat is deleted outright; the favorite is spared however old it gets.
         store.sessionDataRetentionInterval = 30 * 86_400
         await store.sweepExpiredSessionData()
@@ -1958,7 +1958,7 @@ struct AppStoreTests {
         #expect(!store2.hasControllerForTesting(sessionID))
 
         store2.sessionDataRetentionInterval = 30 * 86_400
-        store2.carbonFullStorageEnabled = true
+        store2.hydrangeaFullStorageEnabled = true
         await store2.sweepExpiredSessionData()
 
         let dir = transcriptsDir.appendingPathComponent(sessionID.rawValue, isDirectory: true)

@@ -40,19 +40,19 @@ public actor SyncClient {
         case transcriptChunk(TranscriptChunk)
         case transcriptFetchComplete(TranscriptFetchComplete)
         case transcriptUnavailable(TranscriptUnavailable)
-        // Carbon shard replication replies + push (docs/CARBON_SHARDING.md §8.1) — a mirror
+        // Hydrangea shard replication replies + push (docs/HYDRANGEA_SHARDING.md §8.1) — a mirror
         // drives its fetches as a client of the holder and observes the answers here (keyed by
-        // requestID); `carbonHeadAdvanced` is the owner's unsolicited push.
-        case carbonHeads(CarbonHeadsReply)
-        case carbonHeadAdvanced(CarbonHead)
-        case carbonManifestData(CarbonBlobData)
-        case carbonManifestUnavailable(CarbonBlobUnavailable)
-        case carbonShardData(CarbonBlobData)
-        case carbonShardUnavailable(CarbonBlobUnavailable)
-        // Carbon lock verbs (CARBON_SHARDING §17.5): the authority's arbitration answer for a
+        // requestID); `hydrangeaHeadAdvanced` is the owner's unsolicited push.
+        case hydrangeaHeads(HydrangeaHeadsReply)
+        case hydrangeaHeadAdvanced(HydrangeaHead)
+        case hydrangeaManifestData(HydrangeaBlobData)
+        case hydrangeaManifestUnavailable(HydrangeaBlobUnavailable)
+        case hydrangeaShardData(HydrangeaBlobData)
+        case hydrangeaShardUnavailable(HydrangeaBlobUnavailable)
+        // Hydrangea lock verbs (HYDRANGEA_SHARDING §17.5): the authority's arbitration answer for a
         // remote acquire, and its unsolicited push on every lock-ledger append.
-        case carbonLockDecision(CarbonLockDecisionMsg)
-        case carbonLockLedgerAdvanced(CarbonHead)
+        case hydrangeaLockDecision(HydrangeaLockDecisionMsg)
+        case hydrangeaLockLedgerAdvanced(HydrangeaHead)
         /// The owner pushed the current collapsed Bash summaries for a subscribed session (mesh
         /// session sync) — a viewer drops each line onto its matching card.
         case toolSummaries(ToolSummaryBatch)
@@ -88,7 +88,7 @@ public actor SyncClient {
         /// The outcome of this client's `createProject` (CLOUD_RUNTIME §4.3), keyed by its
         /// requestID — success (project id + name) or a human-readable failure.
         case projectCreated(WireProjectCreated)
-        /// The peer shared its runner-pool credential (COVALENCE_RUNNER item 4) — persist the
+        /// The peer shared its runner-pool credential (HYDRANGEA_RUNNER item 4) — persist the
         /// newest revision so this device manages the same pool.
         case runnerPoolCredential(WireRunnerPoolCredential)
         /// The definitive outcome of a mesh-dispatched `startChat` this client sent (mesh
@@ -116,7 +116,7 @@ public actor SyncClient {
         /// The host's per-provider install/auth state (and which providers it can broker a
         /// sign-in for) — pushed post-hello and on every change.
         case agentAuthStatus([WireProviderAuthStatus])
-        /// The host answered this client's `directOffer` (Covalence direct, SYNC §3.3) with its
+        /// The host answered this client's `directOffer` (Hydrangea direct, SYNC §3.3) with its
         /// own candidates/NAT/token — start punching.
         case directAnswer(DirectPunchOffer)
         /// The host's QUIC listener is up on the selected candidate — dial the direct leg now.
@@ -359,14 +359,14 @@ public actor SyncClient {
             case .transcriptChunk(let chunk): emit?.yield(.transcriptChunk(chunk))
             case .transcriptFetchComplete(let done): emit?.yield(.transcriptFetchComplete(done))
             case .transcriptUnavailable(let un): emit?.yield(.transcriptUnavailable(un))
-            case .carbonHeads(let reply): emit?.yield(.carbonHeads(reply))
-            case .carbonHeadAdvanced(let head): emit?.yield(.carbonHeadAdvanced(head))
-            case .carbonManifestData(let data): emit?.yield(.carbonManifestData(data))
-            case .carbonManifestUnavailable(let un): emit?.yield(.carbonManifestUnavailable(un))
-            case .carbonShardData(let data): emit?.yield(.carbonShardData(data))
-            case .carbonShardUnavailable(let un): emit?.yield(.carbonShardUnavailable(un))
-            case .carbonLockDecision(let d): emit?.yield(.carbonLockDecision(d))
-            case .carbonLockLedgerAdvanced(let head): emit?.yield(.carbonLockLedgerAdvanced(head))
+            case .hydrangeaHeads(let reply): emit?.yield(.hydrangeaHeads(reply))
+            case .hydrangeaHeadAdvanced(let head): emit?.yield(.hydrangeaHeadAdvanced(head))
+            case .hydrangeaManifestData(let data): emit?.yield(.hydrangeaManifestData(data))
+            case .hydrangeaManifestUnavailable(let un): emit?.yield(.hydrangeaManifestUnavailable(un))
+            case .hydrangeaShardData(let data): emit?.yield(.hydrangeaShardData(data))
+            case .hydrangeaShardUnavailable(let un): emit?.yield(.hydrangeaShardUnavailable(un))
+            case .hydrangeaLockDecision(let d): emit?.yield(.hydrangeaLockDecision(d))
+            case .hydrangeaLockLedgerAdvanced(let head): emit?.yield(.hydrangeaLockLedgerAdvanced(head))
             case .toolSummaries(let b): emit?.yield(.toolSummaries(b))
             case .transcriptReverted(let r): emit?.yield(.transcriptReverted(r))
             case .relayMembership(let m): emit?.yield(.relayMembership(m))

@@ -20,7 +20,7 @@ exactly the runner's mode) now register the git/gh/command/shell report routes a
 returns via `observeShellEvent`'s argv convergence. Codex/Grok host runs still start no
 approval server (observation there is a follow-up). Remaining for N3 exit: naros.yml green
 → rerun runner-image.yml (preflight enforces the order) → Cloudflare push + Worker roll →
-a Covalence session end-to-end on narOS with the amd64 event stream in the feed.
+a Hydrangea session end-to-end on narOS with the amd64 event stream in the feed.
 
 Prior status (N2): the agent tier now exists end-to-end in-tree: `os/images/agent/`
 builds `naros-agent` as an OCI **layer** FROM the imported naros-base (naros-tier-agent
@@ -77,7 +77,7 @@ Ubuntu VM guest).
 Related docs: [NASH.md](NASH.md) (the shell narOS forces; narOS v1 is the vehicle for its
 M3 milestone), [CONTAINER_ISOLATION.md](CONTAINER_ISOLATION.md),
 [VSOCK_CONTROL_PLANE.md](VSOCK_CONTROL_PLANE.md), [LINUX_VM.md](LINUX_VM.md),
-[COVALENCE_RUNNER.md](COVALENCE_RUNNER.md) / [CLOUD_RUNTIME.md](CLOUD_RUNTIME.md) (runner
+[HYDRANGEA_RUNNER.md](HYDRANGEA_RUNNER.md) / [CLOUD_RUNTIME.md](CLOUD_RUNTIME.md) (runner
 image consumers), [OBSERVABILITY_AND_TESTING.md](OBSERVABILITY_AND_TESTING.md).
 
 ## Locked decisions
@@ -538,7 +538,7 @@ docs/NAROS.md                  # this doc
 | **N0 — spike** | `os/` scaffold; mmdebstrap builds a snapshot-pinned trixie `naros-base` (arm64+amd64) with os-release identity; pushed to GHCR; boots as a `linux_container` | Container runs, `ID=naros`, rebuild from same snapshot → identical package manifest |
 | **N1 — packaging** | nash / nash-default-shell / naros-init / naros / nucleic-bridge / keyring / tier metas as debs; CI package pipeline; local `file://` pool wired into image builds; R2 apt repo live | `apt install naros-tier-agent` works from the hosted repo in a stock trixie container |
 | **N2 — naros-agent ≙ nash M3** | Full agent tier (toolchains, CLI kit, mise, caches, agent user, agent CLIs, Playwright); nash forced via divert; naros-init as container PID 1; host-side swap (`Project.swift` pin, NASH.md §7.2 argv/passwd changes, §7.6 probe fast-path); `legacyShell` rollback lever live | Tool-inventory parity vs `nucleic-sandbox:v7`; **nash M3 gates**: ≥99% corpus parity in-image, <3% overhead, one clean dogfood week, zero unresolved fallback regressions |
-| **N3 — runner** | `nucleic-runner` rebased FROM naros-agent (amd64); Cloudflare push; a Covalence session end-to-end on narOS | Runner enrolls, pairs, runs a session; amd64 event stream in feed |
+| **N3 — runner** | `nucleic-runner` rebased FROM naros-agent (amd64); Cloudflare push; a Hydrangea session end-to-end on narOS | Runner enrolls, pairs, runs a session; amd64 event stream in feed |
 | **N4 — VM (headless scope)** | naros-vm rootfs artifact + `naros-tier-vm`; two-phase build consumes it; provisioning script reduced to the meta-package + firstboot glue; nash forced in guest (NASH.md M4 alignment) | `linux_vm_exec` on a narOS guest with feed events; provisioning script <25% of current size |
 | **N5 — VM desktop (GNOME 50)** | Desktop flavor on the pinned forky snapshot with GNOME 50 (fallback: `naros-desktop` backport pocket, §7.4); Ubuntu pin retired | GNOME 50/Mutter running in-guest; semantic agent + `mutter-geometry-helper` parity vs the Ubuntu guest; computer-use screenshot/input flows green |
 | **N6 — distro polish** | edge channel cadence automated; in-place `apt upgrade` of Nucleic components exercised in dogfood; manifest consumed by agent prompts/host probe; SBOM emission | Two consecutive stable releases shipped purely through the channel machinery |

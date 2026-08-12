@@ -6,7 +6,7 @@ Section: metapackages
 Priority: optional
 Depends: naros-tier-agent
 Description: narOS runner tier (NAROS.md §4)
- The Covalence runner surface: everything in the agent tier. nucleicd itself is
+ The Hydrangea runner surface: everything in the agent tier. nucleicd itself is
  a direct image COPY (versioned with the app, not a deb — NAROS.md §3.1), so
  this meta currently only anchors the tier for introspection and future
  runner-only dependencies.

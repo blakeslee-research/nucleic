@@ -98,7 +98,7 @@ import Testing
             cloneURL: "https://github.com/x/demo.git").isEmpty)
     }
 
-    // MARK: - Between-turn rebalancing (Covalence)
+    // MARK: - Between-turn rebalancing (Hydrangea)
 
     @Test func rebalanceMovesOnlyPastTheHysteresisMargin() {
         let current = presence(name: "owner", active: 2)  // load 0.25
@@ -137,7 +137,7 @@ import Testing
     }
 
     @Test func rebalanceHonorsExclusions() {
-        // The Covalence origin device (and the owner itself) is excluded by the caller — even a
+        // The Hydrangea origin device (and the owner itself) is excluded by the caller — even a
         // far better host never attracts the session when excluded.
         let current = presence(name: "owner", active: 6)
         let idle = candidate("origin", presence(name: "o", active: 0), canTransfer: true)

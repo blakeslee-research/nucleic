@@ -2,7 +2,7 @@
 
 > **Status (2026-07-22): design plan, nothing built.** Authored by **Opus 4.8** — a
 > non-mythos-class model. Treat the decisions in §1 as *proposals awaiting owner sign-off*,
-> not as locked decisions in the sense [CARBON_SHARDING.md](CARBON_SHARDING.md) §0 uses that
+> not as locked decisions in the sense [HYDRANGEA_SHARDING.md](HYDRANGEA_SHARDING.md) §0 uses that
 > phrase. Every code citation below was read directly at the commit this was written against.
 >
 > **Goal.** Deleting, archiving, and viewing a session should work from any device regardless
@@ -13,11 +13,11 @@
 
 ## 0. What is and isn't true today
 
-The framing that motivated this plan was *"all sessions now live in Carbon, so this should
+The framing that motivated this plan was *"all sessions now live in Hydrangea, so this should
 already be possible."* That is half right, and the wrong half is load-bearing.
 
-**Carbon does not hold session lifecycle state.** `CarbonStreamKind`
-([`CarbonMessages.swift:22-35`](../Sources/NucleicProtocol/Sync/CarbonMessages.swift)) is four
+**Hydrangea does not hold session lifecycle state.** `HydrangeaStreamKind`
+([`HydrangeaMessages.swift:22-35`](../Sources/NucleicProtocol/Sync/HydrangeaMessages.swift)) is four
 streams of *bytes* — `worktreeSnapshot`, `history`, `nativeTranscript`, `lock`. The archived
 flag, the session's existence, its title and status live in each owner's GRDB
 (`session` table, [`GRDBMetadataStore.swift:47`](../Sources/NucleicCore/Persistence/GRDBMetadataStore.swift))
@@ -25,18 +25,18 @@ and are projected on the wire as `SessionSummary`
 ([`WireMessages.swift:529-601`](../Sources/NucleicProtocol/Sync/WireMessages.swift)). Two
 consequences that constrain every option below:
 
-- **Phones hold no Carbon at all.** Every Carbon verb is inert on iOS by contract — D13, no
+- **Phones hold no Hydrangea at all.** Every Hydrangea verb is inert on iOS by contract — D13, no
   shard store, no key custody
   ([`RemoteStore.swift:2837-2851`](../ios/NucleicRemote/NucleicRemote/Models/RemoteStore.swift)).
-  So "put it in Carbon" cannot by itself give the phone offline authority.
-- **Carbon has no delete verb, deliberately.** D11 makes GC mirror-autonomous:
-  "There is no 'evict now' message" ([CARBON_SHARDING.md](CARBON_SHARDING.md) §7.3, `:269`).
-- Carbon reconcile is additionally restricted to **non-relay** transports
+  So "put it in Hydrangea" cannot by itself give the phone offline authority.
+- **Hydrangea has no delete verb, deliberately.** D11 makes GC mirror-autonomous:
+  "There is no 'evict now' message" ([HYDRANGEA_SHARDING.md](HYDRANGEA_SHARDING.md) §7.3, `:269`).
+- Hydrangea reconcile is additionally restricted to **non-relay** transports
   ([`AppStore.swift:10461-10468`](../Sources/NucleicCore/AppStore.swift)), so it would not
   cover a phone on cellular anyway.
 
-Carbon is therefore the **design precedent** to copy — heads gossiped as *state*, not events,
-so a missed push is irrelevant ([`CarbonMessages.swift:59-61`](../Sources/NucleicProtocol/Sync/CarbonMessages.swift))
+Hydrangea is therefore the **design precedent** to copy — heads gossiped as *state*, not events,
+so a missed push is irrelevant ([`HydrangeaMessages.swift:59-61`](../Sources/NucleicProtocol/Sync/HydrangeaMessages.swift))
 — not the storage to reuse.
 
 ### 0.1 Viewing already works. Do not rebuild it.
@@ -62,7 +62,7 @@ and the 50-session / 1500-event caps mean a long history truncates offline.
 | macOS remote row | `sendToPeer` → `PeerClient.sendCommand` `guard let client = liveClients[deviceID] else { return false }` (`PeerClient.swift:825-829`, `AppStore.swift:7280-7286`) | `lastError` = "…'s Mac isn't reachable right now — nothing was changed." Honest, but the intent is lost |
 | iOS buffer | `pendingActions`, `optimisticWindow = 5s`, `expireOptimisticWindow()` drops rather than firing late (`RemoteStore.swift:772-870`) | Correct as designed — a 5-second connect-jank smoother, *not* durable intent |
 
-Delete and archive are modeled as **events against a live owner**, while Carbon heads and
+Delete and archive are modeled as **events against a live owner**, while Hydrangea heads and
 transcript mirrors are modeled as **convergent state**. That mismatch is the defect.
 
 A second, subtler defect compounds it: `sessionList` is a **wholesale replacement**
@@ -79,26 +79,26 @@ this document's author and still want a review pass.
 
 | # | Decision | Proposal | §|
 |---|---|---|---|
-| P1 | Where lifecycle state lives | A **new convergent projection** ("lifecycle ledger"), *not* a Carbon stream — Carbon is Mac/runner-only (D13) and non-relay, and phones are first-class actors here | §2 |
+| P1 | Where lifecycle state lives | A **new convergent projection** ("lifecycle ledger"), *not* a Hydrangea stream — Hydrangea is Mac/runner-only (D13) and non-relay, and phones are first-class actors here | §2 |
 | P2 | Convergence model | `deleted` = **grow-only flag** (absorbing, never resurrects); `archived` / `favorite` / `title` = **LWW registers** keyed by a Lamport `(counter, deviceID)` | §2.1 |
 | P3 | Third-party carry | **Allowed between Macs**: a mesh Mac holds and forwards a record for a session it does not own. Phones originate and hold, but do **not** carry other devices' intents | §4 |
 | P4 | Destructive work | Stays **owner-only**. `deleteSession`'s teardown (`AppStore.swift:7406-7466`) never runs anywhere but the owner | §5 |
 | P5 | Delete-while-transferring | The existing refusal (`AppStore.swift:7411-7426`) becomes a **deferral**: the tombstone persists and retries after the transfer, rather than being rejected to a device that may not be listening | §5.2 |
 | P6 | Tombstone retention | Retained **indefinitely** on Macs (bounded to the newest 10 000 rows); phones keep a separate tombstone list capped at 500, independent of the 50-session summary cache | §6 |
-| P7 | Relay | **Allowed.** Records are tens of bytes and content-free — unlike Carbon shards, there is no reason to exclude relay | §3.3 |
+| P7 | Relay | **Allowed.** Records are tens of bytes and content-free — unlike Hydrangea shards, there is no reason to exclude relay | §3.3 |
 | P8 | Rollout | Additive and capability-gated; a mesh of mixed versions degrades to today's behavior, never to data loss | §8 |
 | **P9** | **Signed records** *(owner, 2026-07-22)* | **Every record is Ed25519-signed by its originating device.** An owner rejects a record whose signature is absent, malformed, or from a non-paired originator | §4.2 |
 | **P10** | **Ledger verb set** *(owner, 2026-07-22)* | **Rename and favorite join delete and archive on the ledger** — four registers, one record | §2, §7 |
 | **P11** | **Phone scope** *(resolved from code, 2026-07-22)* | Phones already hold `.control`; the ledger verbs gate on `requireControl`, inheriting the existing fence rather than adding one | §4.1 |
 
-### 1.1 Why not a Carbon stream kind
+### 1.1 Why not a Hydrangea stream kind
 
-A `sessionLifecycle` `CarbonStreamKind` is superficially attractive — it would inherit the
-head-advance fence and the reconcile loop. It is rejected because Carbon is *encrypted project
+A `sessionLifecycle` `HydrangeaStreamKind` is superficially attractive — it would inherit the
+head-advance fence and the reconcile loop. It is rejected because Hydrangea is *encrypted project
 content addressed by shard*, replicated only to eligible members holding the project key, over
 non-relay transports, and never to phones. A lifecycle record is the opposite on every axis:
-public-ish metadata, a single small value per session, needed on exactly the devices Carbon
-excludes. Forcing it into Carbon would require weakening D13, D5, and the key-custody model to
+public-ish metadata, a single small value per session, needed on exactly the devices Hydrangea
+excludes. Forcing it into Hydrangea would require weakening D13, D5, and the key-custody model to
 carry ~40 bytes.
 
 ---
@@ -135,7 +135,7 @@ public struct LifecycleRegister<Value: Codable & Hashable & Sendable>: Sendable,
 }
 
 /// The convergent lifecycle state of one session. Gossiped as *state*, not as an event, so a
-/// missed push is irrelevant — the shape Carbon heads use (CarbonMessages.swift:59-61).
+/// missed push is irrelevant — the shape Hydrangea heads use (HydrangeaMessages.swift:59-61).
 public struct SessionLifecycle: Sendable, Codable, Hashable {
     public let sessionID: SessionID
     /// Which Mac owns the session. Needed so a carrier (§4) knows where to forward.
@@ -232,10 +232,10 @@ case lifecycleAdvanced([SessionLifecycle])  // unsolicited push; missing one is 
 ```
 
 Both directions are **idempotent state transfer**. There is no "delete this" command anywhere
-in the new protocol — that is the whole point, and it is the same reasoning behind Carbon's
+in the new protocol — that is the whole point, and it is the same reasoning behind Hydrangea's
 D11.
 
-> **Implementation cost warning** (from `CARBON_SHARDING.md:83-85`, verified still true): every
+> **Implementation cost warning** (from `HYDRANGEA_SHARDING.md:83-85`, verified still true): every
 > new `HostMsg` case needs a `SyncClient.Event` case **plus branches in all four exhaustive
 > switches, two of which are iOS-only and compile solely under `xcodebuild`**. Budget a host
 > build for this; a container-only `swift build` will not catch the iOS switches.
@@ -421,7 +421,7 @@ outlive the summary it kills, or the phone forgets it deleted something. Keep th
 
 Macs keep the newest 10 000 tombstones. A Mac offline longer than it takes to churn 10 000
 sessions can resurrect a deleted row; that is an accepted, documented limit, not a silent one —
-if a fold ever drops a record for capacity, log it, per Carbon's "no silent caps" discipline.
+if a fold ever drops a record for capacity, log it, per Hydrangea's "no silent caps" discipline.
 
 ---
 
@@ -505,10 +505,10 @@ phone scope (P11, §4.1 — no change needed). Remaining:
    iPhone = `approve`", which §4.1 shows is not what ships. Worth a separate correction —
    this plan depends on the real behavior, and a future reader trusting the doc would
    reasonably conclude the design is unsound.
-3. **Carbon GC coupling.** `CarbonShardStore.collectGarbage` (`:119`) is implemented but has
+3. **Hydrangea GC coupling.** `HydrangeaShardStore.collectGarbage` (`:119`) is implemented but has
    **no call site outside its own tests**, and the archive-time ref cleanup specified at
-   [CARBON_SHARDING.md](CARBON_SHARDING.md) §7.3 (`:479-480`) is likewise unwired — nothing in
-   `setSessionArchived` deletes `refs/nucleic/carbon/<sessionID>/*` despite
-   `CarbonSnapshotter.swift:287` providing the helper. A tombstone is the natural trigger for
+   [HYDRANGEA_SHARDING.md](HYDRANGEA_SHARDING.md) §7.3 (`:479-480`) is likewise unwired — nothing in
+   `setSessionArchived` deletes `refs/nucleic/hydrangea/<sessionID>/*` despite
+   `HydrangeaSnapshotter.swift:287` providing the helper. A tombstone is the natural trigger for
    both. Out of scope here, but this plan makes the hook available and someone should decide
    whether to take it.

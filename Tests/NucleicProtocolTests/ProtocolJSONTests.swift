@@ -117,17 +117,17 @@ import Testing
     /// thousands of JSON numbers would be both huge and hostile to `byte[]`.
     @Test func dataEncodesAsBase64() throws {
         let blob = Data([0xDE, 0xAD, 0xBE, 0xEF])
-        let msg = HostMsg.carbonShardData(
-            CarbonBlobData(requestID: "r1", projectUUID: UUID(), id: "sha", blob: blob))
+        let msg = HostMsg.hydrangeaShardData(
+            HydrangeaBlobData(requestID: "r1", projectUUID: UUID(), id: "sha", blob: blob))
         // Matched against the whole document rather than a key path: the payload nests under the
-        // envelope's own key (`carbonBlob`), and this assertion is about the *encoding* of the
+        // envelope's own key (`hydrangeaBlob`), and this assertion is about the *encoding* of the
         // bytes, not about where they sit. A byte-array encoding could not contain this literal.
         let text = try ProtocolJSON.encodeToString(msg)
         #expect(text.contains("\"\(blob.base64EncodedString())\""))
         #expect(!text.contains("[222,173,190,239]"))
         // …and it decodes back to the same bytes, which is all round-tripping needs.
         let decoded = try ProtocolJSON.decode(HostMsg.self, from: ProtocolJSON.encode(msg))
-        guard case .carbonShardData(let back) = decoded else {
+        guard case .hydrangeaShardData(let back) = decoded else {
             Issue.record("expected carbonShardData, got \(ProtocolJSON.tag(of: decoded))")
             return
         }

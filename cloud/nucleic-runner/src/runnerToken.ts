@@ -1,4 +1,4 @@
-// Runner instance tokens (docs/COVALENCE_RUNNER.md §8).
+// Runner instance tokens (docs/HYDRANGEA_RUNNER.md §8).
 //
 // A token authorizes *pool plumbing* — a runner's heartbeats — never content
 // (devices talk to the runner over the Noise-E2EE relay path; this control plane only ever sees

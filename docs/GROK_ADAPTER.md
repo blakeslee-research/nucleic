@@ -439,7 +439,7 @@ key" picker backed by `XAIControlAPIKeyStore`; remote sign-in from the iPhone ri
 `agentLoginBegin`/`agentLoginCallback` verbs with no new capability bit
 ([REMOTE_AGENT_LOGIN.md](REMOTE_AGENT_LOGIN.md) §3); and the new `grok-auth` `CredentialKind`
 lands to `~/.grok/auth.json` on runners and mirrors back, so one sign-in credentials the mesh and
-"sign out on all devices" revokes it everywhere ([COVALENCE_RUNNER.md](COVALENCE_RUNNER.md) §6).
+"sign out on all devices" revokes it everywhere ([HYDRANGEA_RUNNER.md](HYDRANGEA_RUNNER.md) §6).
 
 **API-key mode removes `auth.json`.** Grok's auth precedence is *per-model key → stored session
 token → `XAI_API_KEY`*, so setting the env var is not enough: a stale session token would win.

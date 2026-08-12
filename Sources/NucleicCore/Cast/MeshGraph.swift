@@ -1,7 +1,7 @@
 import Foundation
 import NucleicProtocol
 
-/// The mesh's **topology**, derived once from the same four sources the Covalence Mesh Viewer's
+/// The mesh's **topology**, derived once from the same four sources the Hydrangea Mesh Viewer's
 /// host list reads (dialed peers, mirrored presence cards, paired devices, live inbound
 /// connections) plus a fifth the list can't use: each connected peer's *own* peer list
 /// (`PeerPresence.remotePeers`), which is the only way this Mac learns about links it isn't an
@@ -30,7 +30,7 @@ public struct MeshGraph: Sendable, Equatable {
         /// Which path the live outbound dial went over; nil when disconnected or inbound-only.
         public let transport: SyncTransportHint?
         /// Whether a `runner.presence` card was folded for this host — without one it can't be a
-        /// Covalence dispatch candidate at all, whatever else it advertises.
+        /// Hydrangea dispatch candidate at all, whatever else it advertises.
         public let hasPresenceCard: Bool
         public let acceptsMeshDispatch: Bool
         public let canCreateProjects: Bool
@@ -313,7 +313,7 @@ public extension MeshGraph {
             if node.isSelf { center = node } else if node.online { inner.append(node) }
             else { outer.append(node) }
         }
-        // A mesh with no self node (Covalence off before an identity exists) still draws: the
+        // A mesh with no self node (Hydrangea off before an identity exists) still draws: the
         // reachable hosts take the inner ring and the center simply stays empty.
         if let center { positions[center.id] = MeshGraphPoint(x: 0, y: 0) }
         inner.sort(by: Self.stableOrder)
@@ -363,7 +363,7 @@ public extension MeshGraph {
 // MARK: - Store snapshot
 
 public extension AppStore {
-    /// The live mesh topology, for the Covalence Mesh Viewer's graph and host list. Computed from
+    /// The live mesh topology, for the Hydrangea Mesh Viewer's graph and host list. Computed from
     /// observable state, so a SwiftUI view reading it re-renders when a peer connects, a presence
     /// card folds, or a phone dials in.
     var meshGraph: MeshGraph {

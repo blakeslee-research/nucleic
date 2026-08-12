@@ -196,7 +196,7 @@ final class HostConnection {
     private var reconnectAttempts = 0
     private var seenSeq: Set<UInt64> = []
 
-    // Covalence direct (SYNC §3.3): when the current attempt is over the relay, its channel is
+    // Hydrangea direct (SYNC §3.3): when the current attempt is over the relay, its channel is
     // wrapped in a `MultipathFrameChannel` so a background hole punch can migrate the session
     // off the relay. `directBox` routes the host's `directAnswer`/`directGo`/`directDecline`
     // replies to the driver; `directTask` is the background upgrade attempt.
@@ -218,7 +218,7 @@ final class HostConnection {
     private enum TransportAttempt {
         case lan(NWEndpoint)
         case tailnet(host: String, port: UInt16)
-        /// Covalence Relay (mesh P2) — the immediate baseline whenever admission is available.
+        /// Hydrangea Relay (mesh P2) — the immediate baseline whenever admission is available.
         case relay(base: URL, membershipToken: String)
     }
 
@@ -542,7 +542,7 @@ final class HostConnection {
             releaseChannel: BuildInfo.current.channel.releaseChannel,
             // Mesh "join": advertise roster gossip so a host pushes its group view — the phone
             // then auto-learns and connects to every Mac in the mesh, not just the one it scanned.
-            // Also offer this phone as a low-tier AFM executor (COVALENCE_RUNNER §5) when the
+            // Also offer this phone as a low-tier AFM executor (HYDRANGEA_RUNNER §5) when the
             // OS has Foundation Models — a runner host's mesh queue may place background work
             // here; the interactive tiers stay on desktop-class devices by the queue's rules.
             clientCaps: WireClientCapabilities(
@@ -551,7 +551,7 @@ final class HostConnection {
                 intelligenceProfile: PhoneIntelligenceExecutor.profile,
                 // Mesh casting: receive the activity feed / messages / runner presence.
                 canCast: true,
-                // Covalence direct (SYNC §3.3): this phone runs the relay→direct upgrade.
+                // Hydrangea direct (SYNC §3.3): this phone runs the relay→direct upgrade.
                 canDirectConnect: directEnabled))
         self.client = client
         consume(client, pairingPayload: pairingPayload)
@@ -812,15 +812,15 @@ final class HostConnection {
             // Collapsed Bash summary lines the owner pushes to peer *Macs* (mesh session sync).
             // The phone renders its own deterministic command summaries, so it ignores these.
             break
-        case .carbonHeads, .carbonHeadAdvanced, .carbonManifestData, .carbonManifestUnavailable,
-            .carbonShardData, .carbonShardUnavailable:
-            // Carbon shard replication (docs/CARBON_SHARDING.md §8.6, D13): phones hold no
-            // Carbon store, no key custody, and never mirror — every case is inert here. The
-            // phone never sends the fetch verbs (it doesn't advertise `canMirrorCarbon`), so
+        case .hydrangeaHeads, .hydrangeaHeadAdvanced, .hydrangeaManifestData, .hydrangeaManifestUnavailable,
+            .hydrangeaShardData, .hydrangeaShardUnavailable:
+            // Hydrangea shard replication (docs/HYDRANGEA_SHARDING.md §8.6, D13): phones hold no
+            // Hydrangea store, no key custody, and never mirror — every case is inert here. The
+            // phone never sends the fetch verbs (it doesn't advertise `canMirrorHydrangea`), so
             // these arrive only if a future host misroutes; ignoring them is the contract.
             break
-        case .carbonLockDecision, .carbonLockLedgerAdvanced:
-            // Carbon lock verbs (CARBON_SHARDING §17.5): phones never acquire and hold no
+        case .hydrangeaLockDecision, .hydrangeaLockLedgerAdvanced:
+            // Hydrangea lock verbs (HYDRANGEA_SHARDING §17.5): phones never acquire and hold no
             // ledger fold — the lock viewer rides the sync-protocol snapshots. Inert (D13).
             break
         case .transcriptReverted(let reverted):
@@ -874,7 +874,7 @@ final class HostConnection {
             // resolves (success or failure). Correlation by requestID happens in RemoteStore.
             callbacks.projectCreated(outcome)
         case .intelligenceRequest(let request):
-            // A runner host delegated one AFM job here (docs/COVALENCE_RUNNER.md §5) — it only
+            // A runner host delegated one AFM job here (docs/HYDRANGEA_RUNNER.md §5) — it only
             // ever sends these after this app advertised `canProvideIntelligence`. Generate off
             // the event stream (a model call takes seconds) and answer with the same id.
             Task { [weak self] in
@@ -1004,7 +1004,7 @@ final class HostConnection {
         }
     }
 
-    // MARK: - Covalence direct upgrade (SYNC §3.3)
+    // MARK: - Hydrangea direct upgrade (SYNC §3.3)
 
     /// Once a relay session is live, arm its mux and start the background hole-punch upgrade.
     /// The relay stays the session's spine; a successful punch just moves the frames off it.

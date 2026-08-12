@@ -30,7 +30,7 @@ struct StashedAttachment: Identifiable, Codable, Equatable {
 
 /// The composer configuration a prompt was written under — the project and branch it was
 /// meant for, the intelligence level (or the manual model/effort) it was to run at, and the
-/// Auto/Ship/worktree/Covalence choices around it. A stashed prompt is usually half a decision
+/// Auto/Ship/worktree/Hydrangea choices around it. A stashed prompt is usually half a decision
 /// ("run *this*, on *that* repo, with *that* much thinking"), so restoring the words without
 /// the settings would leave the other half to be remembered by hand.
 ///
@@ -60,7 +60,7 @@ struct StashedComposerSettings: Codable, Equatable {
     var effort: String?
     var auto: Bool?
     var ship: Bool?
-    /// Covalence: the chat was aimed at the mesh rather than this Mac.
+    /// Hydrangea: the chat was aimed at the mesh rather than this Mac.
     var runOnMesh: Bool?
     /// The prompt was written for a scratch (out-of-project) chat.
     var ephemeral: Bool?
@@ -704,7 +704,7 @@ private struct PromptStashRow: View {
     /// The composer setup the prompt was written under, as a row of small chips — what a pull
     /// will put back, or (in a chat that keeps its own setup) simply where the prompt came from.
     /// Scrolls sideways rather than wrapping, so a fully-specified prompt (project, branch,
-    /// level, Auto, Ship, Covalence) never makes the row two lines taller.
+    /// level, Auto, Ship, Hydrangea) never makes the row two lines taller.
     private func settingsChips(_ settings: StashedComposerSettings) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 4) {
@@ -731,7 +731,7 @@ private struct PromptStashRow: View {
                 if let effort = settings.effortDisplay { chip("gauge.with.dots.needle.50percent", effort) }
                 if settings.auto == true { chip("bolt.fill", "Auto") }
                 if settings.ship == true { chip("shippingbox.fill", "Ship") }
-                if settings.runOnMesh == true { chip("circle.dotted.and.circle", "Covalence") }
+                if settings.runOnMesh == true { chip("circle.dotted.and.circle", "Hydrangea") }
                 if settings.ephemeral == true { chip("bolt", "Scratch") }
             }
             .padding(.vertical, 1)

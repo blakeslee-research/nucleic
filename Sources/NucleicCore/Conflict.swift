@@ -193,8 +193,8 @@ public struct WaitingSession: Sendable, Equatable, Identifiable {
 public struct LockQueueSnapshot: Sendable, Equatable {
     public let files: [FileLock]
     public let waiters: [WaitingSession]
-    /// Paths whose release is published but fenced on Carbon content this device doesn't
-    /// hold yet (CARBON_SHARDING §17.4) — rendered `releasing — syncing files`.
+    /// Paths whose release is published but fenced on Hydrangea content this device doesn't
+    /// hold yet (HYDRANGEA_SHARDING §17.4) — rendered `releasing — syncing files`.
     public let releasing: [String]
     public init(files: [FileLock], waiters: [WaitingSession], releasing: [String] = []) {
         self.files = files

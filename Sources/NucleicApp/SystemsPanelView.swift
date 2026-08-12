@@ -1,14 +1,13 @@
 import SwiftUI
 import NucleicCore
 
-/// The sidebar's compact systems overview: terse Carbon and Covalence health, followed by one
-/// row for every live VM and every materialized shared or per-session container. The heavier
-/// Control pane keeps the operational feeds; this pane answers only "what infrastructure is up
-/// right now?".
+/// The sidebar's compact systems overview: terse Hydrangea health, followed by one row for every
+/// live VM and every materialized shared or per-session container. The heavier Control pane keeps
+/// the operational feeds; this pane answers only "what infrastructure is up right now?".
 struct SidebarSystemsPanel: View {
     let bodyHeight: CGFloat
-    /// Used only to narrow VMs to chats matching the sidebar omnisearch. Carbon, Covalence, and
-    /// containers are system-wide and remain visible while a chat search is active.
+    /// Used only to narrow VMs to chats matching the sidebar omnisearch. Hydrangea and containers
+    /// are system-wide and remain visible while a chat search is active.
     var query: String = ""
 
     @Environment(AppStore.self) private var store
@@ -32,7 +31,7 @@ struct SidebarSystemsPanel: View {
 
     // MARK: - Header
 
-    /// Every live Covalence member except this Mac. Session-owning peers (Macs/runners) are
+    /// Every live Hydrangea member except this Mac. Session-owning peers (Macs/runners) are
     /// normally represented by the outbound dialer's `meshPeers`, while phones and iPads connect
     /// only inbound and therefore live in `inboundConnectedDeviceIDs`. A Mac can appear in both,
     /// so form a set union before counting.
@@ -44,8 +43,8 @@ struct SidebarSystemsPanel: View {
 
     private var summary: String {
         let control = store.systemsControlSnapshot
-        let carbon = store.systemsCarbonSnapshot
-        guard let control, carbon != nil else { return "Loading systems…" }
+        let hydrangea = store.systemsHydrangeaSnapshot
+        guard let control, hydrangea != nil else { return "Loading systems…" }
         let vmCount = control.vms.count
         let containerCount = control.container.entries.count
         return [
@@ -59,7 +58,7 @@ struct SidebarSystemsPanel: View {
 
     private var content: some View {
         let control = store.systemsControlSnapshot
-        let carbon = store.systemsCarbonSnapshot
+        let hydrangea = store.systemsHydrangeaSnapshot
         let q = SearchQuery(query)
         let vms: [ControlVMEntry] = {
             guard let control else { return [] }
@@ -70,8 +69,7 @@ struct SidebarSystemsPanel: View {
         }()
         return VStack(alignment: .leading, spacing: 16) {
             section("Core") {
-                carbonRow(carbon)
-                covalenceRow
+                hydrangeaRow(hydrangea)
             }
             containerSection(control?.container)
             vmSection(
@@ -92,22 +90,34 @@ struct SidebarSystemsPanel: View {
         }
     }
 
-    // MARK: - Carbon + Covalence
+    // MARK: - Hydrangea
 
-    private func carbonRow(_ snapshot: CarbonStoreSnapshot?) -> some View {
-        guard let snapshot else {
-            return SystemStatusRow(
-                symbol: "atom", tint: .secondary, title: "Carbon",
-                detail: "Initializing…", status: "")
-        }
-        let missingKeys = snapshot.projects.filter(\.keyMissing).count
+    /// One row for Hydrangea, reporting both halves of it: how far it currently reaches (peers,
+    /// and whether it's reachable at all) and whether the work it holds is safe.
+    ///
+    /// Reach is checked first — a Mac that can't see the mesh has nothing useful to say about how
+    /// many projects it's protecting — and the healthy line names peers and projects rather than
+    /// the active transports, which the Mesh Viewer covers in full.
+    private func hydrangeaRow(_ snapshot: HydrangeaStoreSnapshot?) -> some View {
+        let connected = connectedPeerCount
+        let peers = "\(connected) peer\(connected == 1 ? "" : "s")"
         let status: (text: String, detail: String, tint: Color) = {
+            if !store.syncRunning {
+                return store.syncStartInFlight
+                    ? ("Starting", "Connecting…", palette.attention)
+                    : ("Offline", "Mesh service is not running", Color.secondary)
+            }
+            if store.syncActiveTransports.isEmpty {
+                return ("Degraded", "No connection method reachable", palette.attention)
+            }
+            guard let snapshot else { return ("Online", "\(peers) · initializing…", .secondary) }
             if !snapshot.blocked.isEmpty {
                 let count = snapshot.blocked.count
                 return (
                     "Attention", "\(count) project\(count == 1 ? "" : "s") not protected",
                     palette.attention)
             }
+            let missingKeys = snapshot.projects.filter(\.keyMissing).count
             if missingKeys > 0 {
                 return (
                     "Attention",
@@ -122,38 +132,17 @@ struct SidebarSystemsPanel: View {
                     palette.attention)
             }
             if snapshot.projects.isEmpty {
-                return ("Active", "No Carbon Copies yet", palette.attention)
+                return ("Active", "\(peers) · no Copies yet", palette.attention)
             }
             let projects = snapshot.projects.count
-            let detail = "\(projects) project\(projects == 1 ? "" : "s")"
-                + " · \(snapshot.totalShards) shards"
-            return ("Active", detail, palette.success)
+            return (
+                "Active",
+                "\(peers) · \(projects) project\(projects == 1 ? "" : "s")"
+                    + " · \(snapshot.totalShards) shards",
+                palette.success)
         }()
         return SystemStatusRow(
-            symbol: "atom", tint: status.tint, title: "Carbon",
-            detail: status.detail, status: status.text)
-    }
-
-    private var covalenceRow: some View {
-        let connected = connectedPeerCount
-        let transports = store.syncActiveTransports.map(\.label).sorted()
-        let status: (text: String, detail: String, tint: Color) = {
-            if store.syncRunning, !transports.isEmpty {
-                let peers = "\(connected) peer\(connected == 1 ? "" : "s")"
-                return (
-                    "Online", "\(peers) · \(transports.joined(separator: " · "))",
-                    palette.success)
-            }
-            if store.syncRunning {
-                return ("Degraded", "No connection method reachable", palette.attention)
-            }
-            if store.syncStartInFlight {
-                return ("Starting", "Connecting…", palette.attention)
-            }
-            return ("Offline", "Mesh service is not running", .secondary)
-        }()
-        return SystemStatusRow(
-            symbol: "circle.dotted.and.circle", tint: status.tint, title: "Covalence",
+            symbol: "circle.dotted.and.circle", tint: status.tint, title: "Hydrangea",
             detail: status.detail, status: status.text)
     }
 

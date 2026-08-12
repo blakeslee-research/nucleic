@@ -183,7 +183,7 @@ struct NucleicApp: App {
             // The bundled purpose classifier, so a chat started from a paired phone is labeled by
             // the same model this Mac's composer routes on (see `RemoteIntelligence`).
             store.purposeModelClassifier = PurposeMLClassifier.shared
-            // Offer this Mac as a mesh intelligence executor (COVALENCE_RUNNER §5): a runner
+            // Offer this Mac as a mesh intelligence executor (HYDRANGEA_RUNNER §5): a runner
             // peer's AFM queue may place delegated work here. Desktop class — eligible for
             // every priority tier — with the chip name driving the queue's power bias. Only
             // where Foundation Models exist; if the model is off/unavailable at request time
@@ -225,10 +225,10 @@ struct NucleicApp: App {
             store.toolSummaryScope = TranscriptDisplay.storedToolSummaryScope
             store.autoArchiveIdleInterval = AutoArchivePolicy.stored.interval
             store.archivedWorktreeCleanupInterval = ArchivedWorktreeCleanupPolicy.stored.interval
-            // Idle-chat storage compression runs only on a Mac holding All Carbon Copies —
-            // the role that concentrates the mesh's storage burden (Settings ▸ Carbon).
+            // Idle-chat storage compression runs only on a Mac holding All Copies —
+            // the role that concentrates the mesh's storage burden (Settings ▸ Hydrangea).
             store.sessionStorageCompressionInterval =
-                SessionStorageCompressionPolicy.resolvedInterval(mode: CarbonSettings.storedStorageMode)
+                SessionStorageCompressionPolicy.resolvedInterval(mode: HydrangeaSettings.storedStorageMode)
             // Regenerable Codex runtime caches are safe to prune on Optimized-storage Macs too;
             // native thread data and the rest of claude-home remain intact.
             store.sessionRuntimePruneInterval =
@@ -236,7 +236,7 @@ struct NucleicApp: App {
             // Archived-chat retention (opt-in, "Never" default): deletes on an Optimized-storage
             // Mac, compresses on an All-Copies one — the role rides along for that branch.
             store.sessionDataRetentionInterval = SessionDataRetentionPolicy.stored.interval
-            store.carbonFullStorageEnabled = CarbonSettings.storedStorageMode == .all
+            store.hydrangeaFullStorageEnabled = HydrangeaSettings.storedStorageMode == .all
             store.setEnabledStatusProviders(StatusIndicatorSettings.storedEnabledProviders)
             // Hand the sync host the account-aware model/effort catalog so paired phones render
             // the same picker (including Sol's Pro-only level) as this Mac.
@@ -328,7 +328,7 @@ struct NucleicApp: App {
                     // maintenance waits for runDeferredStartupMaintenanceOnce() below.
                     await store.loadSessions(deferringStartupMaintenance: true)
                     // Warm the Systems sidebar before it is opened and retain its VM, container,
-                    // and Carbon snapshots on AppStore across sidebar-mode switches.
+                    // and Hydrangea snapshots on AppStore across sidebar-mode switches.
                     store.startSystemsPolling()
                     // Noncritical hydration, CONCURRENT once sessions are installed (plan item
                     // 6): the three are mutually independent — the activity feed reads the
@@ -350,7 +350,7 @@ struct NucleicApp: App {
                     // the project list to fan out over.
                     store.startGitHubPolling()
                     store.startAutoArchivePolling()
-                    // Start Covalence remote access. It's a mandatory, always-on feature, and the
+                    // Start Hydrangea remote access. It's a mandatory, always-on feature, and the
                     // sync server's running state is in-memory only, so it must start on every
                     // launch (an update relaunches the process) for paired devices to reconnect. Off
                     // the startup path — a tailnet start can block on a browser login for minutes.
@@ -431,12 +431,12 @@ struct NucleicApp: App {
                 }
                 .keyboardShortcut("t", modifiers: .command)
             }
-            // The Covalence mesh diagnostics window (docs/COVALENCE_QUEUE.md): live mesh state,
+            // The Hydrangea mesh diagnostics window (docs/HYDRANGEA_QUEUE.md): live mesh state,
             // health, and the structural event log. Lives in the Window menu — it's an
             // auxiliary observability surface, not a document.
             CommandGroup(before: .windowList) {
-                Button("Covalence Mesh Viewer") {
-                    CovalenceMeshViewerWindowController.shared.open(store: store)
+                Button("Hydrangea Mesh Viewer") {
+                    HydrangeaMeshViewerWindowController.shared.open(store: store)
                 }
                 .keyboardShortcut("m", modifiers: [.command, .option])
                 // The current project's knowledge graph (docs/KNOWLEDGE_GRAPH.md). Per-project,

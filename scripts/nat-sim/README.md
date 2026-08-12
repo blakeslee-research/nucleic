@@ -1,4 +1,4 @@
-# NAT-traversal simulation (Covalence direct, SYNC_PROTOCOL §3.3)
+# NAT-traversal simulation (Hydrangea direct, SYNC_PROTOCOL §3.3)
 
 Drives the **real** STUN + hole-punch core (`Sources/NucleicProtocol/Sync/Direct`, via the
 `nucleic-punch-harness` executable) across Linux network namespaces joined by NAT gateways —

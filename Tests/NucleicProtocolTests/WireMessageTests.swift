@@ -284,7 +284,7 @@ import Testing
         #expect(decoded.canSyncSettings == false)
     }
 
-    // MARK: Covalence direct (SYNC §3.3) — candidate exchange + capability gating
+    // MARK: Hydrangea direct (SYNC §3.3) — candidate exchange + capability gating
 
     private var punchOffer: DirectPunchOffer {
         DirectPunchOffer(
@@ -489,17 +489,17 @@ import Testing
         for msg in msgs { #expect(try roundTrip(msg) == msg) }
     }
 
-    // MARK: Covalence — the mesh session work queue's wire additions (all field-additive)
+    // MARK: Hydrangea — the session dispatch/rebalance wire additions (all field-additive)
 
-    @Test func startChatRequestCarriesCovalenceOriginWithLegacyTolerance() throws {
+    @Test func startChatRequestCarriesHydrangeaOriginWithLegacyTolerance() throws {
         let request = StartChatRequest(
             projectID: ProjectID(rawValue: "p1"), message: "go", requestID: "req-1",
-            covalenceOriginDeviceID: "origin-mac")
+            hydrangeaOriginDeviceID: "origin-mac")
         #expect(try roundTrip(ClientMsg.startChat(request)) == .startChat(request))
-        // A pre-Covalence sender omits the key — decodes nil (an ordinary, unmanaged chat).
+        // A pre-Hydrangea sender omits the key — decodes nil (an ordinary, unmanaged chat).
         let legacy = try CBORDecoder().decode(StartChatRequest.self, from: CBOREncoder().encode(
             StartChatRequest(projectID: ProjectID(rawValue: "p1"), message: "go")))
-        #expect(legacy.covalenceOriginDeviceID == nil)
+        #expect(legacy.hydrangeaOriginDeviceID == nil)
         // A pre-rename sender using the old "carbonOriginDeviceID" key — still read via fallback.
         struct LegacyStart: Encodable {
             let projectID = "p1", message = "go"
@@ -508,10 +508,10 @@ import Testing
         }
         let carried = try CBORDecoder().decode(
             StartChatRequest.self, from: CBOREncoder().encode(LegacyStart()))
-        #expect(carried.covalenceOriginDeviceID == "origin-legacy")
+        #expect(carried.hydrangeaOriginDeviceID == "origin-legacy")
     }
 
-    @Test func transferRecordCarriesCovalenceOriginWithLegacyTolerance() throws {
+    @Test func transferRecordCarriesHydrangeaOriginWithLegacyTolerance() throws {
         var offer = transferOffer
         #expect(try roundTrip(ClientMsg.transferOffer(offer)) == .transferOffer(offer))
         offer = TransferOffer(
@@ -520,13 +520,13 @@ import Testing
                 backendSessionID: nil, title: "t", branch: "nucleic/t", baseSHA: "b",
                 model: nil, effort: nil, lastSeq: 1,
                 createdAt: Date(timeIntervalSince1970: 1_700_000_000),
-                covalenceOriginDeviceID: "origin-phone"),
+                hydrangeaOriginDeviceID: "origin-phone"),
             project: offer.project, transcriptHeaderVersion: 1,
             availableBaseSHAs: [], knownItems: [])
         let carried = try roundTrip(ClientMsg.transferOffer(offer))
         guard case .transferOffer(let decoded) = carried else { Issue.record("no offer"); return }
-        #expect(decoded.record.covalenceOriginDeviceID == "origin-phone")
-        // A pre-Covalence source's record (no key) decodes nil — the session arrives unmanaged.
+        #expect(decoded.record.hydrangeaOriginDeviceID == "origin-phone")
+        // A pre-Hydrangea source's record (no key) decodes nil — the session arrives unmanaged.
         struct LegacyRecord: Encodable {
             let sessionID = "s1", backend = "claudeCode", title = "t", branch = "nucleic/t"
             let baseSHA = "b"
@@ -535,7 +535,7 @@ import Testing
         }
         let legacy = try CBORDecoder().decode(
             SessionTransferRecord.self, from: CBOREncoder().encode(LegacyRecord()))
-        #expect(legacy.covalenceOriginDeviceID == nil)
+        #expect(legacy.hydrangeaOriginDeviceID == nil)
         // A pre-rename source using the old "carbonOriginDeviceID" key — read via fallback.
         struct LegacyManagedRecord: Encodable {
             let sessionID = "s1", backend = "claudeCode", title = "t", branch = "nucleic/t"
@@ -546,7 +546,7 @@ import Testing
         }
         let carriedLegacy = try CBORDecoder().decode(
             SessionTransferRecord.self, from: CBOREncoder().encode(LegacyManagedRecord()))
-        #expect(carriedLegacy.covalenceOriginDeviceID == "origin-legacy")
+        #expect(carriedLegacy.hydrangeaOriginDeviceID == "origin-legacy")
     }
 
     @Test func transferAcceptCarriesAlreadyHaveItemsWithLegacyTolerance() throws {

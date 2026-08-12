@@ -10,7 +10,7 @@ import Crypto
 
 @testable import NucleicCore
 
-/// The credential-mesh crypto seams (docs/COVALENCE_RUNNER.md §6, item 5): the runner landing a
+/// The credential-mesh crypto seams (docs/HYDRANGEA_RUNNER.md §6, item 5): the runner landing a
 /// sealed record, and the runner→device mirror-back — both exercised without touching a real
 /// Keychain by driving the vault against a temp HOME and known keypairs. Serialized: the
 /// env-backed landing/removal tests mutate the process environment (`setenv`/`unsetenv`), so

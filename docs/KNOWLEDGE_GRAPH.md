@@ -25,7 +25,7 @@ own SQLite file next to the project's other app-owned data, never in the repo.
 ## 1. Thesis — programmatic shared context
 
 A fleet of parallel agents rediscovers the same things over and over. Every session that needs to
-know where the merge queue lives, why locks moved into Carbon, or which file owns the vsock
+know where the merge queue lives, why locks moved into Hydrangea, or which file owns the vsock
 bridge pays for that answer again with a repo-wide grep and a chain of file reads — and then
 throws the answer away when its transcript ends. `CLAUDE.md` is the usual patch for this, but a
 committed markdown file is a single blob every session reads in full, it merges badly when
@@ -374,7 +374,7 @@ The graph is **per project**, so a run gets the tools exactly when it has a proj
   is nil and the four tools are not advertised at all — the agent never sees a tool it would only
   be denied.
 
-Nothing about the graph is gated on Control, on Carbon, or on a Settings toggle.
+Nothing about the graph is gated on Control, on Hydrangea, or on a Settings toggle.
 
 ### 9.1 Every backend, not just Claude
 
@@ -404,10 +404,10 @@ it has no knowledge tools either. Containerized Codex, which is the default, is 
 
 ## 10. Limitations & future work
 
-- **Machine-local.** The graph is *not* in Carbon snapshots, *not* carried by session transfer,
-  and *not* replicated across the Covalence mesh. A project worked on from two Macs has two
+- **Machine-local.** The graph is *not* in Hydrangea snapshots, *not* carried by session transfer,
+  and *not* replicated across the Hydrangea mesh. A project worked on from two Macs has two
   independent graphs, and a dead disk takes its graph with it. This is the accepted cost of §3.2's
-  choice; the natural fix is a Carbon stream (the file is small, content-addressable, and already
+  choice; the natural fix is a Hydrangea stream (the file is small, content-addressable, and already
   outside every worktree) or a `KnowledgeDigest`-shaped reconciliation over the existing sync
   protocol. Neither is built.
 - **No embeddings, no semantic search.** Retrieval is FTS5 prefix matching unioned into an
@@ -465,7 +465,7 @@ Everything above is a machine an agent operates. The **Knowledge Graph** window 
 person can look at what accumulated in it — and fix it.
 
 **Getting there.** A `Knowledge` button in the project overview header, or **⌥⌘K** / *Window →
-Knowledge Graph* for the current project. One window *per project* (unlike the single Covalence Mesh
+Knowledge Graph* for the current project. One window *per project* (unlike the single Hydrangea Mesh
 Viewer), keyed by `ProjectID`, so two projects' graphs can sit side by side; reopening a project's
 viewer refocuses the window it already has. No entry point appears for a remote project — the graph
 is machine-local (§10) — or for the ephemeral Scratch project, which has no graph at all.

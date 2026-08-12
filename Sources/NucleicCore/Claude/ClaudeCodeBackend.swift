@@ -1536,7 +1536,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             // return immediately so a report never blocks the agent's git call.
             //
             // A host run on a narOS host takes the same routes (docs/NAROS.md N3): on the
-            // Covalence runner image the container IS the sandbox (`RunSpec.container = nil`),
+            // Hydrangea runner image the container IS the sandbox (`RunSpec.container = nil`),
             // no shims are seeded, but `/bin/sh` is nash by the base's divert — so the shell
             // route is that surface's whole interception layer, and the git/gh convergence in
             // `AppStore.observeShellEvent` (nash exec events whose argv head is git/gh feed
@@ -1860,7 +1860,7 @@ public actor ClaudeCodeBackend: AgentBackend {
                 var hostEnv = Self.pinnedChildEnv
                     .merging(run.extraEnv) { _, new in new }
                     .merging(hostManagedGitEnv) { _, new in new }
-                // narOS host (the Covalence runner container — docs/NAROS.md N3): the spawned
+                // narOS host (the Hydrangea runner container — docs/NAROS.md N3): the spawned
                 // agent's `/bin/sh` IS nash (forced by the base image's divert), so point the
                 // shell observation env at this run's loopback approval server — exec/data-flow
                 // events reach the feed exactly as a containerized run's do (docs/NASH.md §6.2,

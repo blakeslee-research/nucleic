@@ -79,7 +79,7 @@ struct NewChatComposer: View {
     /// checkout — a veto on skipping the worktree (`WorktreeNecessity.decide`). Refreshed with
     /// the branch load; the send path re-reads it for the decision that actually counts.
     @State private var mainCheckoutBusy = false
-    /// Covalence (mesh work queue): run the new chat Here (false) or on Covalence (true) — auto-routed
+    /// Hydrangea (mesh work queue): run the new chat Here (false) or on Hydrangea (true) — auto-routed
     /// to the best eligible host on the mesh *other than this Mac*, and kept on the optimal host
     /// between turns. Shown only when a connected peer could actually take it.
     @State private var runOnMesh = false
@@ -257,11 +257,11 @@ struct NewChatComposer: View {
             : "Start a throwaway, out-of-project chat in a scratch workspace instead of a project.")
     }
 
-    /// Destination selector (Covalence mesh work queue): "Here" runs the new chat on this Mac —
-    /// its glyph tracks this Mac's form factor so it reads as *this* machine; "Covalence" routes
-    /// it to the best OTHER host on the Covalence mesh (never this Mac) with an acknowledged,
+    /// Destination selector (Hydrangea mesh work queue): "Here" runs the new chat on this Mac —
+    /// its glyph tracks this Mac's form factor so it reads as *this* machine; "Hydrangea" routes
+    /// it to the best OTHER host on the Hydrangea mesh (never this Mac) with an acknowledged,
     /// idempotent start, and keeps it on the optimal host between turns. Offered whenever a runner
-    /// is live OR the Covalence Cloud runner is enabled (`showsMeshSelector`) — picking Covalence
+    /// is live OR the Hydrangea Cloud runner is enabled (`showsMeshSelector`) — picking Hydrangea
     /// with nothing running auto-provisions one. Hidden in the common single-Mac case so the
     /// composer stays uncluttered. Rendered inline on the project row for the pinned home bar, and
     /// on the row's trailing edge (in place of the old Cancel button) for the floating panel.
@@ -271,20 +271,20 @@ struct NewChatComposer: View {
             Menu {
                 Picker("Run on", selection: $runOnMesh) {
                     Text("Here").tag(false)
-                    Text("Covalence").tag(true)
+                    Text("Hydrangea").tag(true)
                 }
                 .pickerStyle(.inline)
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: runOnMesh ? "circle.dotted.and.circle" : LocalMachine.symbolName)
-                    Text(runOnMesh ? "Covalence" : "Here")
+                    Text(runOnMesh ? "Hydrangea" : "Here")
                     Image(systemName: "chevron.down").font(.caption2)
                 }
             }
             .menuStyle(.button)
             .menuIndicator(.hidden)
             .fixedSize()
-            .help("Where the new chat runs: Here (this Mac), or Covalence — auto-routed to the best other host on your Covalence mesh and moved between hosts as availability changes.")
+            .help("Where the new chat runs: Here (this Mac), or Hydrangea — auto-routed to the best other host on your Hydrangea mesh and moved between hosts as availability changes.")
         }
     }
 
@@ -341,7 +341,7 @@ struct NewChatComposer: View {
                         branchMenu
                         worktreeMenu
                     }
-                    // The destination (Here/Covalence) selector sits inline here only for the
+                    // The destination (Here/Hydrangea) selector sits inline here only for the
                     // pinned home bar; the floating panel renders it on the row's trailing edge in
                     // place of Cancel, so keep it off the left cluster there.
                     if !floating { destinationMenu }
@@ -545,8 +545,8 @@ struct NewChatComposer: View {
         return store.project(summary.id)
     }
 
-    /// Whether the destination (Here/Covalence) selector is offered for the current selection: a
-    /// local project this Mac could actually dispatch — a live runner, or the Covalence Cloud
+    /// Whether the destination (Here/Hydrangea) selector is offered for the current selection: a
+    /// local project this Mac could actually dispatch — a live runner, or the Hydrangea Cloud
     /// runner enabled. Single source of truth for the selector's presence in both presentations.
     private var showsMeshSelector: Bool {
         guard !ephemeralMode, !isRemoteProject, let project = selectedProject else { return false }
@@ -1564,7 +1564,7 @@ struct NewChatComposer: View {
         }
         // Mesh destination: hand the start to the dispatcher, which ranks eligible hosts and
         // routes with an acknowledged, idempotent start — and, when nothing is live but the
-        // Covalence Cloud runner is enabled, auto-provisions one and lands the chat once it joins.
+        // Hydrangea Cloud runner is enabled, auto-provisions one and lands the chat once it joins.
         // Attachments can't ride a dispatch (same wire limits as a remote start) — say so, keep
         // them staged.
         if runOnMesh, let project = selectedProject, store.meshDispatchPossible(for: project) {

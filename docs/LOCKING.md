@@ -11,23 +11,23 @@ worktrees** (a session whose parent is another session) and the cascade behavior
 the tree consistent as work lands upward.
 
 **Status:** shipped; doc updated 2026-08-07. The system is live — the actor is
-`CarbonLockManager` (`Sources/NucleicCore/Carbon/CarbonLockManager.swift:119`) and the parent
+`HydrangeaLockManager` (`Sources/NucleicCore/Hydrangea/HydrangeaLockManager.swift:119`) and the parent
 pointer landed as migration `v14-parent-refs`. Amends WORKTREE_MANAGER §1 (adds a parent
 pointer; "one session ↔ one worktree ↔ one branch" still holds) and §4. (Lock state itself is
-*not* a SQLite table: it lives in Carbon's replicated per-domain lock ledger — see the
+*not* a SQLite table: it lives in Hydrangea's replicated per-domain lock ledger — see the
 amendment below — so the "two new tables" this line once promised RUNTIME §4 never landed;
 `v14-parent-refs` added the parent columns to `session` instead.) Git commands
 are spelled out so the plumbing is reviewable; the Swift surface (§7) is the stable contract.
 
-> **Amended 2026-07-21 — the locking system moves into Carbon and becomes mesh-wide.** See
-> [CARBON_SHARDING.md](CARBON_SHARDING.md) §17. Everything in this doc — acquisition, the
+> **Amended 2026-07-21 — the locking system moves into Hydrangea and becomes mesh-wide.** See
+> [HYDRANGEA_SHARDING.md](HYDRANGEA_SHARDING.md) §17. Everything in this doc — acquisition, the
 > queue, grant/re-ground, cascade, landing detection — **remains normative**; what changes is
 > where the state lives (a replicated per-domain **lock ledger**), the actor's home
-> (`CarbonLockManager` in `Sources/NucleicCore/Carbon/`, run by the domain's **lock
-> authority**), and release visibility: release is **fenced on Carbon propagation** — no
-> device observes a lock as released until it holds the landed project files via Carbon
-> (CARBON_SHARDING §17.4). Carbon (the data storage/integrity layer) is the natural home for
-> locks, and Carbon + Covalence are now **mandatory features**, so the move carries no
+> (`HydrangeaLockManager` in `Sources/NucleicCore/Hydrangea/`, run by the domain's **lock
+> authority**), and release visibility: release is **fenced on Hydrangea propagation** — no
+> device observes a lock as released until it holds the landed project files via Hydrangea
+> (HYDRANGEA_SHARDING §17.4). Hydrangea is the natural home for
+> locks, and Hydrangea is now a **mandatory feature**, so the move carries no
 > on/off-state concerns.
 
 ---
@@ -101,8 +101,8 @@ The leak follows from three compounding facts:
    predecessor.
 8. **Mesh-consistent release (2026-07-21).** A release is *published* once — by the domain's
    lock authority, when the work has landed — but *observed* per device: a device treats a
-   lock as released only when it holds the landed project files via Carbon (manifests +
-   shards, packs applied — CARBON_SHARDING §17.4). The landing host observes its own release
+   lock as released only when it holds the landed project files via Hydrangea (manifests +
+   shards, packs applied — HYDRANGEA_SHARDING §17.4). The landing host observes its own release
    immediately; a device that lacks the content keeps seeing the lock held. Never fail open.
 
 ---
@@ -260,8 +260,8 @@ columns.
 ## 4. `LockManager` — the dedicated system
 
 A new `actor LockManager` (`Sources/NucleicCore/LockManager.swift`) owns all lock state.
-*(2026-07-21: the actor relocates to `Sources/NucleicCore/Carbon/CarbonLockManager.swift` and
-runs on the domain's lock authority — CARBON_SHARDING §17.3/§17.7. Its state is backed by the
+*(2026-07-21: the actor relocates to `Sources/NucleicCore/Hydrangea/HydrangeaLockManager.swift` and
+runs on the domain's lock authority — HYDRANGEA_SHARDING §17.3/§17.7. Its state is backed by the
 replicated lock ledger; every semantic in this section is unchanged.)* It is decoupled from
 git/session internals via **injected collaborators** (the same pattern as
 `MergeQueue.setIntegrator`), so it is unit-testable with fakes:
@@ -519,7 +519,7 @@ queued acquisition normally.
 
 **Mesh release fence (2026-07-21).** Each of the four release paths above is the *publication*
 half of release: the domain's lock authority appends `released(paths, requiredHeads)` to the
-Carbon lock ledger, where `requiredHeads` names the Carbon heads carrying the landed content —
+Hydrangea lock ledger, where `requiredHeads` names the Hydrangea heads carrying the landed content —
 for this (autoship/worktree) flow, the project-base `history` head covering the parent tip
 that now contains the work, emitted synchronously at the landing site before the release is
 appended (plus the session-branch `history` head for a nested child whose parent is another
@@ -527,7 +527,7 @@ session's branch). *Observation* is per-device: a device's sessions see the lock
 and can be granted — only once that device holds those heads (manifests + shards, packs
 applied, local refs fast-forwarded). The landing host holds them by construction, so local
 behavior and a mesh of one are unchanged; a remote device that hasn't synced renders
-`releasing — syncing files` and its acquires queue. Full spec: CARBON_SHARDING §17.4; the
+`releasing — syncing files` and its acquires queue. Full spec: HYDRANGEA_SHARDING §17.4; the
 nvrsion release path gets the same fence with the trunk `history` head (NVRSION §4).
 
 ### 4.5 Update-on-grant — bring parent (and ship target) in; re-ground the agent; pause on conflict
@@ -872,14 +872,14 @@ same landed-sweep that reconstruction gets for free.)
 
 ## 7. Swift surface (the stable contract)
 
-*(2026-07-21: home is now `Sources/NucleicCore/Carbon/CarbonLockManager.swift`, and the actor
-is named `CarbonLockManager` (`CarbonLockManager.swift:119`); the contract
+*(2026-07-21: home is now `Sources/NucleicCore/Hydrangea/HydrangeaLockManager.swift`, and the actor
+is named `HydrangeaLockManager` (`HydrangeaLockManager.swift:119`); the contract
 below is unchanged, plus ledger-append/fold collaborators and the authority proxy —
-CARBON_SHARDING §17.5, §17.7. Elsewhere in this doc `LockManager` names the *role*, not the
+HYDRANGEA_SHARDING §17.5, §17.7. Elsewhere in this doc `LockManager` names the *role*, not the
 Swift type.)*
 
 ```swift
-public actor CarbonLockManager {
+public actor HydrangeaLockManager {
     // Wiring (set once by AppStore, mirrors MergeQueue.setIntegrator).
     public func setCollaborators(
         context: @escaping @Sendable (SessionID) async -> LockContext?,
@@ -979,8 +979,8 @@ diff/UI and as the basis of `hasLanded`, not as the lock authority.
 | "Release File Locks" pressed | Released (all) | Manual |
 
 *(2026-07-21: every "Released" above is the release **publication**; a given device
-additionally observes the release only once it holds the landed content via Carbon —
-CARBON_SHARDING §17.4.)*
+additionally observes the release only once it holds the landed content via Hydrangea —
+HYDRANGEA_SHARDING §17.4.)*
 
 ---
 
@@ -1008,7 +1008,7 @@ Built on the existing hermetic git-temp-repo harness (`AppStoreTests`, `Autoship
 | 14 | Lock migration on re-target | Child's held locks carried to grandparent domain; contended delta queued |
 | 15 | Persistence/reconcile | Locks + queue survive restart; landed-during-downtime locks reaped; order preserved |
 | 16 | Orphan | Parent vanished → child re-targeted to nearest ancestor / default, flagged |
-| 17 | Mesh release fence (2026-07-21) | A remote member without `requiredHeads` still sees the lock held (`releasing — syncing files`); it observes release — and can be granted — only after manifests + shards are held and packs applied (CARBON_SHARDING §17.9) |
+| 17 | Mesh release fence (2026-07-21) | A remote member without `requiredHeads` still sees the lock held (`releasing — syncing files`); it observes release — and can be granted — only after manifests + shards are held and packs applied (HYDRANGEA_SHARDING §17.9) |
 | 18 | **Codex edit acquires** (2026-07-30) | A `PreToolUse` `apply_patch` call locks the envelope's paths before the patch applies; a contended path parks the tool call and it proceeds once the holder's work lands |
 | 18b | **Orchestra siblings share a file** (2026-08-05) | Two workers of one supervisor editing the same path both proceed with no queue; the lock is recorded against the **supervisor**, and an unrelated chat in the domain still queues behind it (§11.1) |
 | 18c | Orchestra scope refusal | A worker editing a path outside its assigned `files` comes back `.cancelled` with a `denialNotice` naming the refused path and restating the assignment, and nothing is locked for it; a directory scope covers files beneath it; a worker with no scope is unrestricted. The relay is asserted at the shared shell gate (`arbitrateShellWrites` prefers the notice over the contention text on both refusal shapes); the six provider gates repeat that one pattern (§11.3) |
@@ -1044,7 +1044,7 @@ work — `wouldBlock`, `contendedHolders`, `acquire`, `seedMaterializedLockWork`
 against the owner, while the *agent-facing* replies (contention notes, re-ground notices, the
 refusal) still go to the worker that stalled, because that's the agent that has to act on them.
 
-Two consequences fall out of the re-entrancy already in `CarbonLockManager.acquire` (a request
+Two consequences fall out of the re-entrancy already in `HydrangeaLockManager.acquire` (a request
 for paths the session already holds is granted immediately, `needed.isEmpty`):
 
 - **Siblings never contend.** Worker B's edit to a file worker A is holding re-grants instantly,
@@ -1297,10 +1297,10 @@ Each phase builds + `swift test` green before the next; commits land on
 | **B — `LockManager`** (§4.1–4.3, §6, §7) | Authoritative locks, all-or-nothing, demotion queue, persistence; retire the implicit machinery; rewire `arbitrate`/`lockQueueSnapshot` | Dedicated lock system; deterministic, testable. |
 | **C — Release + update-on-grant** (§4.4–4.5) | Mediated `releaseAll`, `hasLanded` poll, merge-parent-in on grant + conflict pause | Closes the agent-merge leak; worktrees refresh on grant. |
 | **D — Nesting end-to-end** (§5, §8) | Cascade re-target, lock migration, create-child flow, tree view, orphan UX, iOS parity | Full nested capability. |
-| **E — Carbon-native mesh locking** (2026-07-21; CARBON_SHARDING §17) | Relocate `LockManager` → `CarbonLockManager`; lock ledger stream + authority fencing; the release fence over both the autoship and nvrsion release paths; lock viewer re-sourced from the ledger fold | Locks work across the mesh; release visibility gated on Carbon content propagation. Requires CARBON_SHARDING phases 1–3. |
+| **E — Hydrangea-native mesh locking** (2026-07-21; HYDRANGEA_SHARDING §17) | Relocate `LockManager` → `HydrangeaLockManager`; lock ledger stream + authority fencing; the release fence over both the autoship and nvrsion release paths; lock viewer re-sourced from the ledger fold | Locks work across the mesh; release visibility gated on Hydrangea content propagation. Requires HYDRANGEA_SHARDING phases 1–3. |
 
 Phase A is independently shippable and is the fastest path to stopping the reported leak;
-B–D layer the dedicated system and nesting on top; E lifts the finished system into Carbon
+B–D layer the dedicated system and nesting on top; E lifts the finished system into Hydrangea
 and across the mesh.
 
 ---

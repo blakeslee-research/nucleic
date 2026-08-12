@@ -19,7 +19,7 @@ import Crypto
 /// so the port is whatever Nucleic (or the phone) manages to bind and only the `/callback` path is
 /// fixed. Nucleic mints the PKCE pair, opens consent in the browser, catches the redirect, exchanges
 /// the code, and writes the `~/.grok/auth.json` entry ``GrokAuthFile`` reconciles — which the
-/// credential mesh then seals to runners and paired devices over Covalence.
+/// credential mesh then seals to runners and paired devices over Hydrangea.
 ///
 /// The persisted shape was pinned against the shipping CLI (v0.2.117) rather than guessed; see
 /// ``authFileJSON(fromTokenResponse:now:fallbackRefreshToken:)`` for what each field is for and

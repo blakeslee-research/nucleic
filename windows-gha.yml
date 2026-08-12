@@ -8,12 +8,12 @@ name: Windows
 #     builds only the wire layer — NucleicCore's Windows shims land with §12 items 7–9.
 #
 #   core — the same toolchain WITHOUT the flag, driving the full Windows manifest
-#     (NucleicCore + NucleicCarbonTests + nucleic-hostd + NucleicProtocolC). Two tiers,
+#     (NucleicCore + NucleicHydrangeaTests + nucleic-hostd + NucleicProtocolC). Two tiers,
 #     because the legs are proven to different depths (docs/WINDOWS_PORT.md §12 item 9):
 #       * the x64 `swift build --target NucleicCore` step is REQUIRED — it builds green on
 #         Windows 11 amd64 as of the item-9 shims, so a regression must turn CI red;
 #       * ARM64 is still `continue-on-error` (no ARM64 hardware has run it), and
-#         NucleicCarbonTests is a per-step probe on both arches, because `swift test`
+#         NucleicHydrangeaTests is a per-step probe on both arches, because `swift test`
 #         builds EVERY declared target — nucleic-hostd, NucleicProtocolC, nucleic-smoke —
 #         and those are still §12 items 10+ work. That step's log is what remains of the
 #         M0 "corelibs/toolchain gap list". Both tiers flip to required at M2.
@@ -204,13 +204,13 @@ jobs:
         # `/LIBPATH:`, not `-LIBPATH:` — a leading `-L` is eaten by the driver's GNU-style
         # library-path flag and the linker ends up searching `IBPATH:C:\…` (§14.2).
         run: swift build --target NucleicCore -Xcc "-I$env:SQLITE_INCLUDE" -Xlinker "/LIBPATH:$env:SQLITE_LIB"
-      - name: Run NucleicCarbonTests (gap probe)
+      - name: Run NucleicHydrangeaTests (gap probe)
         # Advisory on BOTH arches, independently of the job tier: `swift test` builds every
         # declared target, so this covers nucleic-hostd / NucleicProtocolC / nucleic-smoke —
         # §12 items 10+ — not just the suite it names. Flips to required with those items.
         continue-on-error: true
         # /FORCE:MULTIPLE as in the protocol job — see §14.1.1.
-        run: swift test --filter NucleicCarbonTests -Xcc "-I$env:SQLITE_INCLUDE" -Xlinker "/LIBPATH:$env:SQLITE_LIB" -Xlinker "/FORCE:MULTIPLE"
+        run: swift test --filter NucleicHydrangeaTests -Xcc "-I$env:SQLITE_INCLUDE" -Xlinker "/LIBPATH:$env:SQLITE_LIB" -Xlinker "/FORCE:MULTIPLE"
 
   broker:
     name: Broker contract tests

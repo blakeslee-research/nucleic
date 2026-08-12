@@ -171,19 +171,19 @@ import Testing
         knownItems: [TransferItemDescriptor(
             kind: .transcript, byteCount: 4, sha256: "deadbeef", chunkCount: 1)])
 
-    private static let carbonHead = CarbonHead(
-        key: CarbonStreamKey(projectUUID: uuid, stream: .history, sessionID: sid.rawValue),
+    private static let hydrangeaHead = HydrangeaHead(
+        key: HydrangeaStreamKey(projectUUID: uuid, stream: .history, sessionID: sid.rawValue),
         manifestID: "manifest-1", ownerGeneration: 2, snapshotSeq: 7, keyMissing: false)
 
-    private static let carbonBlob = CarbonBlobData(
+    private static let hydrangeaBlob = HydrangeaBlobData(
         requestID: "request-1", projectUUID: uuid, id: "blob-1", blob: bytes)
 
-    private static let carbonUnavailable = CarbonBlobUnavailable(
+    private static let hydrangeaUnavailable = HydrangeaBlobUnavailable(
         requestID: "request-1", id: "blob-1", reason: .notHeld)
 
-    private static let carbonLock = CarbonLockRequest(
+    private static let hydrangeaLock = HydrangeaLockRequest(
         requestID: "request-1", projectUUID: uuid, domainRef: "main",
-        sessionID: sid.rawValue, paths: ["Sources/App.swift"], requiredHeads: [carbonHead])
+        sessionID: sid.rawValue, paths: ["Sources/App.swift"], requiredHeads: [hydrangeaHead])
 
     private static let directOffer = DirectPunchOffer(candidates: [], natClass: .cone, token: bytes)
 
@@ -232,7 +232,7 @@ import Testing
             projectID: pid, message: "start", model: "claude-sonnet", effort: "high",
             baseBranch: "main", useWorktree: true, auto: true,
             attachments: [WireAttachment(filename: "bytes.bin", data: bytes)],
-            requestID: "request-1", covalenceOriginDeviceID: "device-1")),
+            requestID: "request-1", hydrangeaOriginDeviceID: "device-1")),
         .captureTodo(CaptureTodoRequest(text: "Ship Windows", projectID: pid)),
         .dispatchTodo(todoID, pid),
         .setTodoStatus(todoID, .done),
@@ -263,14 +263,14 @@ import Testing
         .transferCancel("transfer-1"),
         .requestSessionTransfer(sid, "device-2"),
         .fetchTranscript(TranscriptFetch(requestID: "request-1", sessionID: sid, afterSeq: 6)),
-        .fetchCarbonHeads(CarbonHeadsFetch(requestID: "request-1", projectUUID: uuid)),
-        .fetchCarbonManifests(CarbonBlobsFetch(
+        .fetchHydrangeaHeads(HydrangeaHeadsFetch(requestID: "request-1", projectUUID: uuid)),
+        .fetchHydrangeaManifests(HydrangeaBlobsFetch(
             requestID: "request-1", projectUUID: uuid, ids: ["manifest-1"])),
-        .fetchCarbonShards(CarbonBlobsFetch(
+        .fetchHydrangeaShards(HydrangeaBlobsFetch(
             requestID: "request-1", projectUUID: uuid, ids: ["shard-1"])),
-        .carbonShardAck(CarbonShardAck(requestID: "request-1", ids: ["shard-1"])),
-        .carbonLockAcquire(carbonLock),
-        .carbonLockRelease(carbonLock),
+        .hydrangeaShardAck(HydrangeaShardAck(requestID: "request-1", ids: ["shard-1"])),
+        .hydrangeaLockAcquire(hydrangeaLock),
+        .hydrangeaLockRelease(hydrangeaLock),
         .registerLiveActivity("push-token", "activity-1"),
         .endLiveActivity("activity-1"),
         .registerPushToStartToken("push-to-start-token"),
@@ -344,16 +344,16 @@ import Testing
             headerJSON: bytes, revertEpoch: 2)),
         .transcriptUnavailable(TranscriptUnavailable(
             requestID: "request-1", sessionID: sid, reason: .notHeld)),
-        .carbonHeads(CarbonHeadsReply(requestID: "request-1", heads: [carbonHead])),
-        .carbonHeadAdvanced(carbonHead),
-        .carbonManifestData(carbonBlob),
-        .carbonManifestUnavailable(carbonUnavailable),
-        .carbonShardData(carbonBlob),
-        .carbonShardUnavailable(carbonUnavailable),
-        .carbonLockDecision(CarbonLockDecisionMsg(
+        .hydrangeaHeads(HydrangeaHeadsReply(requestID: "request-1", heads: [hydrangeaHead])),
+        .hydrangeaHeadAdvanced(hydrangeaHead),
+        .hydrangeaManifestData(hydrangeaBlob),
+        .hydrangeaManifestUnavailable(hydrangeaUnavailable),
+        .hydrangeaShardData(hydrangeaBlob),
+        .hydrangeaShardUnavailable(hydrangeaUnavailable),
+        .hydrangeaLockDecision(HydrangeaLockDecisionMsg(
             requestID: "request-1", projectUUID: uuid, domainRef: "main",
             sessionID: sid.rawValue, outcome: .granted)),
-        .carbonLockLedgerAdvanced(carbonHead),
+        .hydrangeaLockLedgerAdvanced(hydrangeaHead),
         .toolSummaries(ToolSummaryBatch(
             sessionID: sid, summaries: [ToolSummaryLine(toolCallID: "tool-1", line: "Ran git status")])),
         .transcriptReverted(TranscriptReverted(sessionID: sid, throughSeq: 4, revertEpoch: 2)),

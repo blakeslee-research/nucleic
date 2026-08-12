@@ -41,7 +41,7 @@ private func writeNoSigpipe(_ fd: Int32, _ buf: UnsafeRawPointer, _ count: Int) 
 }
 #endif
 
-/// The runner's control endpoint (docs/COVALENCE_RUNNER.md §0.2 item 3d, §11.3): a tiny HTTP
+/// The runner's control endpoint (docs/HYDRANGEA_RUNNER.md §0.2 item 3d, §11.3): a tiny HTTP
 /// listener on `<bindAddress>:<port>` (default port 9200 — `NUCLEICD_CONTROL_PORT` in
 /// cloud/nucleic-runner/src/container.ts) that the `RunnerContainer` DO proxies into.
 ///

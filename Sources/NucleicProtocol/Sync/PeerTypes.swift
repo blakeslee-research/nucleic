@@ -125,7 +125,7 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
     /// Whether this device can execute delegated intelligence requests on its local Apple
     /// Foundation Models (`HostMsg.intelligenceRequest` → `ClientMsg.intelligenceResult`) — an
     /// AFM-capable Mac/iPhone standing in for the models a cloud runner doesn't have
-    /// (docs/COVALENCE_RUNNER.md §5). A host only pushes requests to devices that set this.
+    /// (docs/HYDRANGEA_RUNNER.md §5). A host only pushes requests to devices that set this.
     /// Omitted ⇒ `false`.
     public let canProvideIntelligence: Bool
     /// How this device rates as an intelligence worker (device class + Apple Silicon chip) —
@@ -136,16 +136,16 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
     /// `HostMsg.casts`/`castCatchUp` to clients that set this (the `.unknown` fallback already
     /// protects old clients; this bit saves the metered relay bytes). Omitted ⇒ `false`.
     public let canCast: Bool
-    /// Whether this device runs the direct-path upgrade of a relay session (Covalence direct,
+    /// Whether this device runs the direct-path upgrade of a relay session (Hydrangea direct,
     /// SYNC_PROTOCOL §3.3) — it may send `ClientMsg.directOffer`/`directSelect` and it acts on
     /// `HostMsg.directAnswer`/`directGo`. A host only answers offers from devices that set this
     /// (and only sends `directAnswer` to them). Omitted ⇒ `false`.
     public let canDirectConnect: Bool
-    /// Whether this device mirrors Carbon shards (docs/CARBON_SHARDING.md §5.1) — Macs and
+    /// Whether this device mirrors Hydrangea shards (docs/HYDRANGEA_SHARDING.md §5.1) — Macs and
     /// runners only, never phones. A placement input (a member must set this to be counted in
-    /// a replica set) and the gate for `HostMsg.carbonHeadAdvanced` pushes: a host only pushes
+    /// a replica set) and the gate for `HostMsg.hydrangeaHeadAdvanced` pushes: a host only pushes
     /// heads to clients that set it. Omitted ⇒ `false`.
-    public let canMirrorCarbon: Bool
+    public let canMirrorHydrangea: Bool
     /// Whether this member is always-on (D4: a runner, or a user-pinned Mac) — pinned into
     /// every replica set it's eligible for (spec §5.2). Omitted ⇒ `false`.
     public let alwaysOn: Bool
@@ -156,7 +156,7 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         intelligenceProfile: IntelligenceWorkerProfile? = nil,
         canCast: Bool = false,
         canDirectConnect: Bool = false,
-        canMirrorCarbon: Bool = false,
+        canMirrorHydrangea: Bool = false,
         alwaysOn: Bool = false
     ) {
         self.mesh = mesh
@@ -167,7 +167,7 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         self.intelligenceProfile = intelligenceProfile
         self.canCast = canCast
         self.canDirectConnect = canDirectConnect
-        self.canMirrorCarbon = canMirrorCarbon
+        self.canMirrorHydrangea = canMirrorHydrangea
         self.alwaysOn = alwaysOn
     }
 
@@ -176,7 +176,9 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         case intelligenceProfile
         case canCast
         case canDirectConnect
-        case canMirrorCarbon, alwaysOn
+        // Pinned to its pre-Hydrangea spelling — peers already advertise this key.
+        case canMirrorHydrangea = "canMirrorCarbon"
+        case alwaysOn
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -190,7 +192,7 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
             try c.decodeIfPresent(IntelligenceWorkerProfile.self, forKey: .intelligenceProfile)
         self.canCast = try c.decodeIfPresent(Bool.self, forKey: .canCast) ?? false
         self.canDirectConnect = try c.decodeIfPresent(Bool.self, forKey: .canDirectConnect) ?? false
-        self.canMirrorCarbon = try c.decodeIfPresent(Bool.self, forKey: .canMirrorCarbon) ?? false
+        self.canMirrorHydrangea = try c.decodeIfPresent(Bool.self, forKey: .canMirrorHydrangea) ?? false
         self.alwaysOn = try c.decodeIfPresent(Bool.self, forKey: .alwaysOn) ?? false
     }
 }

@@ -18,7 +18,7 @@ import WinSDK
 /// the moral equivalent of a 0700 dir.
 ///
 /// Compiles and links on Windows 11 amd64 (2026-07-29). The DACL itself is not yet asserted by a
-/// test — nothing in the Carbon suite reads back an ACL — so treat "owner only" here as reviewed
+/// test — nothing in the Hydrangea suite reads back an ACL — so treat "owner only" here as reviewed
 /// and building, not proven. A round-trip test belongs with the DPAPI `CredentialStore` (§4.2).
 enum WindowsFilePermissions {
     struct Failure: Error, CustomStringConvertible {

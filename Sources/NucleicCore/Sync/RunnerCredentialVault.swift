@@ -6,7 +6,7 @@ import CryptoKit
 #else
 import Crypto
 #endif
-/// The runner half of the credential mesh (docs/COVALENCE_RUNNER.md §6, §0.2 item 5): the
+/// The runner half of the credential mesh (docs/HYDRANGEA_RUNNER.md §6, §0.2 item 5): the
 /// credential-**sealing** keypair a runner generates at provisioning (distinct from its Noise
 /// identity, so credentials can be re-sealed across identity rotation), the
 /// `credentialNeeded` inventory, and the landing of provisioned records as 0600 files exactly

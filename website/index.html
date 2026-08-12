@@ -293,45 +293,16 @@
   .ncard p{margin:0;color:var(--ink-soft);font-size:13.5px;line-height:1.55}
   .native .foot-note{margin:22px 0 0;font-family:var(--mono);font-size:12px;color:var(--ink-faint);text-align:center}
 
-  /* ---------- the Core 3 (Carbon · Covalence · Control) ----------
-     The architectural spine of the page: an element-tile index, then one
-     full "hero" section per layer. Each layer sets --acc (its accent) and
-     the tiles set --elc; everything else derives from those. */
-  .core3{padding:92px 0 8px}
-  .core3 .head{text-align:center;max-width:660px;margin:0 auto 44px}
-  .core3 .head h2{font-size:clamp(28px,4.6vw,46px);font-weight:600;letter-spacing:-.03em;margin:12px 0 14px}
-  .core3 .head p{margin:0;color:var(--ink-soft);font-size:16px}
-  .core3 .mnemo{margin-top:16px;font-family:var(--mono);font-size:12px;color:var(--ink-faint);letter-spacing:.02em}
-  .elements{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
-  @media (max-width:760px){.elements{grid-template-columns:1fr}}
-  .el{
-    position:relative;display:block;text-decoration:none;
-    border:1px solid var(--line);border-radius:18px;background:var(--panel);
-    padding:20px 20px 24px;transition:transform .15s ease, box-shadow .15s ease;
-  }
-  .el:hover{transform:translateY(-3px);box-shadow:0 20px 44px -30px rgba(24,21,32,.4)}
-  .el .eltop{
-    display:flex;justify-content:space-between;
-    font-family:var(--mono);font-size:10px;letter-spacing:.13em;text-transform:uppercase;color:var(--ink-faint);
-  }
-  .el .sym{font-size:58px;line-height:1;font-weight:600;letter-spacing:-.04em;margin:24px 0 16px;color:var(--elc)}
-  .el h3{margin:0 0 5px;font-size:17px;font-weight:600;letter-spacing:-.01em;color:var(--ink)}
-  .el p{margin:0;font-size:13.5px;color:var(--ink-soft);line-height:1.55}
-  .el .go{position:absolute;right:18px;top:50px;color:var(--elc);opacity:.65;font-size:17px}
-
-  /* ---------- layer heros ---------- */
+  /* ---------- full-width hero sections ----------
+     The architectural spine of the page: Hydrangea, then the dark machines
+     beat. Each section sets --acc (its accent) and everything else derives
+     from that. */
   .layer{padding:96px 0 72px}
   .layer .lhead{text-align:center;max-width:760px;margin:0 auto}
   .layer .lkick{
     display:inline-flex;align-items:center;gap:10px;
     font-family:var(--mono);font-size:11.5px;letter-spacing:.16em;text-transform:uppercase;color:var(--acc);
     -webkit-user-select:none;user-select:none;
-  }
-  .layer .lkick .lsym{
-    display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;border-radius:8px;
-    border:1px solid color-mix(in srgb,var(--acc) 45%,transparent);
-    background:color-mix(in srgb,var(--acc) 10%,transparent);
-    font-size:13px;font-weight:600;letter-spacing:0;
   }
   .layer h2{font-size:clamp(30px,5vw,54px);line-height:1.06;font-weight:600;letter-spacing:-.03em;margin:20px 0 0}
   .layer h2 .em{
@@ -366,12 +337,11 @@
   .layer-dark .llink .ld{color:#b6b0c4}
   .layer-dark .llink .arw{color:#7d7690}
 
-  /* per-layer accents + background washes */
-  .layer-carbon{--acc:#b3714e;background:radial-gradient(70% 60% at 50% 0%, color-mix(in srgb,#c47e69 8%,transparent), transparent 72%)}
-  .layer-covalence{--acc:#4d88c8;background:radial-gradient(70% 60% at 50% 0%, color-mix(in srgb,#5e9bd8 9%,transparent), transparent 72%)}
+  /* section accents + background washes */
+  .layer-hydrangea{--acc:#6a7fd2;background:radial-gradient(70% 60% at 50% 0%, color-mix(in srgb,#7f92de 9%,transparent), transparent 72%)}
 
-  /* Control — the dark hero. An opaque slab over the paper (its own text
-     tiers; the global dotted background never shows through). */
+  /* The dark hero. An opaque slab over the paper (its own text tiers; the
+     global dotted background never shows through). */
   .layer-dark{
     --acc:#a88df2;
     background:
@@ -389,11 +359,11 @@
   .layer-dark .lcard p{color:#b6b0c4}
   .layer-dark .lfoot{color:#7d7690}
 
-  /* 2×2 variant of the layer cards (Control carries four) */
+  /* 2×2 variant of the section cards (the dark hero carries four) */
   .lcards.two{grid-template-columns:1fr 1fr}
   @media (max-width:760px){.lcards.two{grid-template-columns:1fr}}
 
-  /* ---------- narOS + nash — the ground Control stands on, given its own beat ---------- */
+  /* ---------- narOS + nash — the ground underneath, given its own beat ---------- */
   .ground{margin-top:76px}
   .ground .ghead{text-align:center;max-width:640px;margin:0 auto 30px}
   .ground .ghead .gk,.gcard .gk{
@@ -622,7 +592,7 @@
       <div class="pillar" style="--pc:var(--rust)">
         <div class="pk"><span>02 · backed up</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h2"/></svg></div>
         <h3>Backed up as it happens</h3>
-        <p>Every word of every session and every change to every file is mirrored across your devices the moment it's made — byte-faithful, encrypted the whole way, on disks you own. And Carbon is engineered to keep even uncommitted work recoverable to within seconds.</p>
+        <p>Every word of every session and every change to every file is mirrored across your devices the moment it's made — byte-faithful, encrypted the whole way, on disks you own. And Hydrangea is engineered to keep even uncommitted work recoverable to within seconds.</p>
       </div>
       <div class="pillar" style="--pc:var(--blue)">
         <div class="pk"><span>03 · orchestrated</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="2.2"/><circle cx="5" cy="6" r="1.8"/><circle cx="19" cy="6" r="1.8"/><circle cx="5" cy="18" r="1.8"/><circle cx="19" cy="18" r="1.8"/><path d="M6.6 7.1 10.3 10.7M17.4 7.1 13.7 10.7M6.6 16.9 10.3 13.3M17.4 16.9 13.7 13.3"/></svg></div>
@@ -638,143 +608,17 @@
   </div>
 </section>
 
-<!-- ===== the Core 3 — element index ===== -->
-<section class="core3" id="core3">
-  <div class="wrap">
-    <div class="head">
-      <div class="kicker">The Core&nbsp;3</div>
-      <h2>Three layers. One machine.</h2>
-      <p>Under the cockpit, Nucleic is built from three elements — a memory, a nervous system, and a brain — each owned end to end, each named for what it does.</p>
-      <div class="mnemo">carbon is what you have&nbsp;&nbsp;·&nbsp;&nbsp;covalence is how it travels&nbsp;&nbsp;·&nbsp;&nbsp;control is where it runs</div>
-    </div>
-    <div class="elements">
-      <a class="el" href="#carbon" style="--elc:#b3714e">
-        <span class="eltop"><span>01</span><span>data layer</span></span>
-        <span class="go">↓</span>
-        <div class="sym">C</div>
-        <h3>Carbon</h3>
-        <p>The permanent record — every session kept faithfully and mirrored across your devices.</p>
-      </a>
-      <a class="el" href="#covalence" style="--elc:#4d88c8">
-        <span class="eltop"><span>02</span><span>network layer</span></span>
-        <span class="go">↓</span>
-        <div class="sym">Cv</div>
-        <h3>Covalence</h3>
-        <p>The bonds between your devices — one encrypted mesh, one source of truth on every screen.</p>
-      </a>
-      <a class="el" href="#control" style="--elc:#8f6ae4">
-        <span class="eltop"><span>03</span><span>system layer</span></span>
-        <span class="go">↓</span>
-        <div class="sym">Ct</div>
-        <h3>Control</h3>
-        <p>The brain — sandboxes, machines, and sessions orchestrated across everything you own.</p>
-      </a>
-    </div>
-  </div>
-</section>
-
-<!-- ===== Carbon — the data layer ===== -->
-<section class="layer layer-carbon" id="carbon">
+<!-- ===== Hydrangea — the technology underneath ===== -->
+<section class="layer layer-hydrangea" id="hydrangea">
   <div class="wrap">
     <div class="lhead">
-      <span class="lkick"><span class="lsym">C</span>Carbon · the data layer</span>
-      <h2>Everything your fleet does,<br/><span class="em">on the record</span>.</h2>
-      <p class="lsub">Carbon is the layer that remembers. Every session's full story — the conversation, the changes, even work in progress — becomes a byte-faithful Carbon&nbsp;Copy, kept on your devices, mirrored between them, and ready to pick up anywhere. Local-first. Always yours.</p>
+      <span class="lkick">Hydrangea · the technology underneath</span>
+      <h2>Everywhere at once.<br/><span class="em">Every machine as one</span>.</h2>
+      <p class="lsub">Under the cockpit is Hydrangea — the technology everything else in Nucleic stands on. It doesn't live on one machine. It lives on all of them, as one: your Macs, your iPhone, and your cloud runners each holding part of the whole, every path between them encrypted, every session free to continue anywhere. There is no home machine to lose.</p>
     </div>
 
     <div class="lgfx">
-      <!-- live work crystallizing into the permanent record -->
-      <svg viewBox="0 0 760 230" role="img" aria-label="Live session records crystallizing into the Carbon record">
-        <defs>
-          <path id="hexp" d="M18,0 L54,0 L72,31 L54,62 L18,62 L0,31 Z"/>
-          <path id="cflow1" d="M0,0 C 76,0 100,34 172,39"/>
-          <path id="cflow2" d="M0,0 C 76,0 96,8 172,11"/>
-          <path id="cflow3" d="M0,0 C 76,0 100,-26 172,-29"/>
-        </defs>
-
-        <!-- the live stream: three record rows -->
-        <g font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.5">
-          <rect x="2" y="50" width="222" height="32" rx="9" fill="#fffdfb" stroke="#e6ded4"/>
-          <text x="18" y="70" fill="#5b5560">transcript <tspan fill="#8b8590">· every word</tspan></text>
-          <rect x="2" y="94" width="222" height="32" rx="9" fill="#fffdfb" stroke="#e6ded4"/>
-          <text x="18" y="114" fill="#5b5560">session <tspan fill="#8b8590">· every change</tspan></text>
-          <rect x="2" y="138" width="222" height="32" rx="9" fill="#fffdfb" stroke="#e6ded4"/>
-          <text x="18" y="158" fill="#5b5560">workspace <tspan fill="#8b8590">· every state</tspan></text>
-        </g>
-
-        <!-- flow into the lattice -->
-        <g fill="none" stroke="#c47e69" stroke-width="1.4" opacity=".45">
-          <g transform="translate(228,66)"><use href="#cflow1"/></g>
-          <g transform="translate(228,110)"><use href="#cflow2"/></g>
-          <g transform="translate(228,154)"><use href="#cflow3"/></g>
-        </g>
-        <g transform="translate(228,66)"><circle class="dot" r="3" fill="#c47e69"><animateMotion dur="4.5s" repeatCount="indefinite"><mpath href="#cflow1"/></animateMotion></circle></g>
-        <g transform="translate(228,110)"><circle class="dot" r="3" fill="#c47e69"><animateMotion dur="5.5s" begin="-2s" repeatCount="indefinite"><mpath href="#cflow2"/></animateMotion></circle></g>
-        <g transform="translate(228,154)"><circle class="dot" r="3" fill="#c47e69"><animateMotion dur="5s" begin="-1s" repeatCount="indefinite"><mpath href="#cflow3"/></animateMotion></circle></g>
-
-        <!-- the lattice: records accreting left → right into settled cells -->
-        <g stroke="#c47e69" fill="none" stroke-opacity=".45">
-          <use href="#hexp" x="400" y="74"/>
-          <use href="#hexp" x="454" y="43"/>
-          <use href="#hexp" x="454" y="105"/>
-          <use href="#hexp" x="508" y="74"  fill="#c47e69" fill-opacity=".10"/>
-          <use href="#hexp" x="508" y="136" fill="#c47e69" fill-opacity=".07"/>
-          <use href="#hexp" x="562" y="43"  fill="#c47e69" fill-opacity=".14"/>
-          <use href="#hexp" x="562" y="105" fill="#c47e69" fill-opacity=".30"/>
-          <use href="#hexp" x="616" y="74"  fill="#c47e69" fill-opacity=".55"/>
-          <use href="#hexp" x="616" y="136" fill="#c47e69" fill-opacity=".22"/>
-          <use href="#hexp" x="670" y="105" fill="#c47e69" fill-opacity=".85"/>
-        </g>
-        <g font-family="JetBrains Mono, ui-monospace, monospace" font-size="10" text-anchor="middle">
-          <text x="598" y="140" fill="#a05c41">kept</text>
-          <text x="652" y="109" fill="#fff">sealed</text>
-          <text x="706" y="140" fill="#fff">yours</text>
-        </g>
-      </svg>
-    </div>
-
-    <div class="lcards">
-      <div class="lcard">
-        <svg class="lk-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16M4 9.5h16M4 14h16M4 18.5h10"/></svg>
-        <h3>Replay, instantly</h3>
-        <p>Reopen any session and it replays in an instant, exactly as it happened — no re-running the agent, no round-trip to anyone's cloud.</p>
-      </div>
-      <div class="lcard">
-        <svg class="lk-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h2"/></svg>
-        <h3>Copied, continuously</h3>
-        <p>Your live work — even changes you haven't committed yet — is quietly mirrored across your devices, encrypted the whole way. Losing a machine costs seconds, not days.</p>
-      </div>
-      <div class="lcard">
-        <svg class="lk-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10.5" width="16" height="9.5" rx="2"/><path d="M8 10.5V7a4 4 0 0 1 8 0v3.5"/></svg>
-        <h3>Yours, on your disk</h3>
-        <p>Code, transcripts, and everything else Carbon keeps stays on your machines, under your keys. Nothing has to be uploaded for Nucleic to run.</p>
-      </div>
-    </div>
-    <div class="llinks" style="grid-template-columns:1fr">
-      <a class="llink" href="/technologies/carbon.html">
-        <span>
-          <span class="lt">Carbon in depth</span>
-          <span class="ld">What a Carbon&nbsp;Copy actually holds, how it's mirrored, and what happens when a machine goes down.</span>
-        </span>
-        <span class="arw" aria-hidden="true">&rarr;</span>
-      </a>
-    </div>
-
-    <p class="lfoot">every word kept · every change mirrored · a lost machine costs seconds, not work</p>
-  </div>
-</section>
-
-<!-- ===== Covalence — the network layer ===== -->
-<section class="layer layer-covalence" id="covalence">
-  <div class="wrap">
-    <div class="lhead">
-      <span class="lkick"><span class="lsym">Cv</span>Covalence · the network layer</span>
-      <h2>Your devices, <span class="em">bonded</span>.</h2>
-      <p class="lsub">Covalence is the nervous system — the mesh that bonds your Macs, your iPhone, and your cloud runners into one machine. Every path end-to-end encrypted; every job free to run anywhere; every session free to move.</p>
-    </div>
-
-    <div class="lgfx">
-      <!-- three devices, every one bonded to every other; work travels the bonds -->
+      <!-- every machine bonded to every other; work travels the bonds, no center to lose -->
       <svg viewBox="0 0 760 310" role="img" aria-label="A MacBook, an iPhone, and a cloud runner — every device connected to every other, end-to-end encrypted">
         <defs>
           <path id="bondMC" d="M0,0 L336,-6"/>
@@ -790,16 +634,16 @@
         </g>
 
         <!-- bonds (double lines) — the complete mesh -->
-        <g fill="none" stroke="#5e9bd8" stroke-width="1.6" opacity=".55">
+        <g fill="none" stroke="#7f92de" stroke-width="1.6" opacity=".55">
           <path d="M212,88 L548,82"/><path d="M212,96 L548,90"/>
           <path d="M186,142 L346,226"/><path d="M180,152 L340,236"/>
           <path d="M576,132 L424,222"/><path d="M582,141 L430,231"/>
         </g>
 
         <!-- traveling work -->
-        <g transform="translate(212,92)"><circle class="dot" r="3.4" fill="#5e9bd8"><animateMotion dur="5s" repeatCount="indefinite"><mpath href="#bondMC"/></animateMotion></circle></g>
-        <g transform="translate(183,147)"><circle class="dot" r="3.4" fill="#5e9bd8"><animateMotion dur="4s" begin="-1.5s" repeatCount="indefinite"><mpath href="#bondMP"/></animateMotion></circle></g>
-        <g transform="translate(579,136)"><circle class="dot" r="3.4" fill="#5e9bd8"><animateMotion dur="4.6s" begin="-3s" repeatCount="indefinite"><mpath href="#bondCP"/></animateMotion></circle></g>
+        <g transform="translate(212,92)"><circle class="dot" r="3.4" fill="#7f92de"><animateMotion dur="5s" repeatCount="indefinite"><mpath href="#bondMC"/></animateMotion></circle></g>
+        <g transform="translate(183,147)"><circle class="dot" r="3.4" fill="#7f92de"><animateMotion dur="4s" begin="-1.5s" repeatCount="indefinite"><mpath href="#bondMP"/></animateMotion></circle></g>
+        <g transform="translate(579,136)"><circle class="dot" r="3.4" fill="#7f92de"><animateMotion dur="4.6s" begin="-3s" repeatCount="indefinite"><mpath href="#bondCP"/></animateMotion></circle></g>
 
         <!-- MacBook -->
         <g fill="none" stroke="#181520" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -830,42 +674,57 @@
 
     <div class="lcards">
       <div class="lcard">
+        <svg class="lk-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="2.2"/><circle cx="5" cy="6" r="1.8"/><circle cx="19" cy="6" r="1.8"/><circle cx="5" cy="18" r="1.8"/><circle cx="19" cy="18" r="1.8"/><path d="M6.6 7.1 10.3 10.7M17.4 7.1 13.7 10.7M6.6 16.9 10.3 13.3M17.4 16.9 13.7 13.3"/></svg>
+        <h3>No home machine</h3>
+        <p>Machines join and leave as you use them, and nothing important was ever in only one place. Close a laptop, lose a disk, walk out of range — Hydrangea heals around the gap and the fleet keeps going.</p>
+      </div>
+      <div class="lcard">
         <svg class="lk-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5a10 10 0 0 1 14 0"/><path d="M8.4 16a5 5 0 0 1 7.2 0"/><circle cx="12" cy="19.2" r="1"/></svg>
-        <h3>The fastest private path</h3>
+        <h3>A private fabric</h3>
         <p>Side by side or continents apart, your devices find the fastest private route to each other on their own. When nothing else reaches, a zero-config relay carries ciphertext — and only ciphertext.</p>
       </div>
       <div class="lcard">
-        <svg class="lk-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="2.2"/><circle cx="5" cy="6" r="1.8"/><circle cx="19" cy="6" r="1.8"/><circle cx="5" cy="18" r="1.8"/><circle cx="19" cy="18" r="1.8"/><path d="M6.6 7.1 10.3 10.7M17.4 7.1 13.7 10.7M6.6 16.9 10.3 13.3M17.4 16.9 13.7 13.3"/></svg>
-        <h3>Dispatch to the mesh</h3>
-        <p>Point a job at Covalence and it lands on the best host available — no picking a machine, no babysitting. Nothing free? It parks durably and dispatches the moment a machine appears. And when a stronger host opens up between turns, the session quietly moves there.</p>
+        <svg class="lk-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 16.5V21h4.5M20 7.5V3h-4.5M4 21l6-6M20 3l-6 6"/></svg>
+        <h3>One continuing process</h3>
+        <p>Work isn't chained to the machine it started on. Hand your laptop's session to the Mac that stays home, let it drift to the strongest idle host between turns, or close the lid mid-turn and watch it carry on somewhere else.</p>
       </div>
       <div class="lcard">
-        <svg class="lk-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 18a4 4 0 0 1-.4-8A5 5 0 0 1 16.5 8.6 3.7 3.7 0 0 1 18 18z"/></svg>
-        <h3>Covalence Cloud</h3>
-        <p>A headless Nucleic host is just another peer on your mesh — it keeps working while your Mac sleeps. Runners boot themselves when the fleet needs one and scale back to zero when it doesn't. Credentials arrive sealed, encrypted from your device to the runner, so the edge never sees a key.</p>
+        <svg class="lk-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16M4 9.5h16M4 14h16M4 18.5h10"/></svg>
+        <h3>One body of data</h3>
+        <p>Every session's full story — the conversation, the changes, even work in progress — is kept as it happens. Reopen any one of them and it replays in an instant, exactly as it went, with no round-trip to anyone's cloud.</p>
+      </div>
+      <div class="lcard">
+        <svg class="lk-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h2"/></svg>
+        <h3>Copied, continuously</h3>
+        <p>Live work — even changes you haven't committed yet — is mirrored across your devices the moment it's made, encrypted the whole way. Losing a machine costs seconds, not days.</p>
+      </div>
+      <div class="lcard">
+        <svg class="lk-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10.5" width="16" height="9.5" rx="2"/><path d="M8 10.5V7a4 4 0 0 1 8 0v3.5"/></svg>
+        <h3>Yours, on your disk</h3>
+        <p>Code, transcripts, and everything else Hydrangea holds stays on your machines, under your keys. Credentials travel sealed from device to device. Nothing has to be uploaded for Nucleic to run.</p>
       </div>
     </div>
     <div class="llinks" style="grid-template-columns:1fr">
-      <a class="llink" href="/technologies/covalence.html">
+      <a class="llink" href="/technologies/hydrangea.html">
         <span>
-          <span class="lt">Covalence in depth</span>
-          <span class="ld">How your devices find each other, how a job gets dispatched to the mesh, and what Covalence&nbsp;Cloud adds.</span>
+          <span class="lt">Hydrangea in depth</span>
+          <span class="ld">What it keeps and how it's mirrored, how your devices find each other, what happens when a machine goes down, and what the cloud runners add.</span>
         </span>
         <span class="arw" aria-hidden="true">&rarr;</span>
       </a>
     </div>
 
-    <p class="lfoot">end-to-end encrypted on every path · sealed credentials · one source of truth on every screen</p>
+    <p class="lfoot">no home machine · every word kept · end-to-end encrypted on every path · a lost machine costs seconds, not work</p>
   </div>
 </section>
 
-<!-- ===== Control — the system layer ===== -->
-<section class="layer layer-dark" id="control">
+<!-- ===== the machines, and the ground they stand on ===== -->
+<section class="layer layer-dark" id="machines">
   <div class="wrap">
     <div class="lhead">
-      <span class="lkick"><span class="lsym">Ct</span>Control · the system layer</span>
-      <h2>Virtualization, orchestrated <span class="em">across your whole mesh</span>.</h2>
-      <p class="lsub">Control is the fleet's brain. Agents work sealed off from your Mac in fast, disposable sandboxes — and when a job needs more, Control summons more: a full Linux machine, an entire Mac, even eyes and hands on a real screen. Every session runs wherever on your mesh it runs best; close the laptop mid-turn and the work picks itself up elsewhere. And it all stands on ground Nucleic built itself — its own operating system, its own shell — where nothing happens unseen.</p>
+      <span class="lkick">Machines on demand</span>
+      <h2>Every kind of machine, <span class="em">summoned for the job</span>.</h2>
+      <p class="lsub">Agents work sealed off from your Mac in fast, disposable sandboxes — and when a job needs more, Nucleic summons more: a full Linux machine, an entire Mac, even eyes and hands on a real screen. Whichever machine it is, it's one your fleet already reaches. And it all stands on ground Nucleic built itself — its own operating system, its own shell — where nothing happens unseen.</p>
     </div>
 
     <div class="lgfx">
@@ -941,9 +800,9 @@
         <p>Agents don't just run code — they can see a screen and work it. On a Mac or Linux desktop of their own, they launch the app they just built, click through it, and check that it actually looks right before they call it done.</p>
       </div>
       <div class="lcard">
-        <svg class="lk-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 16.5V21h4.5M20 7.5V3h-4.5M4 21l6-6M20 3l-6 6"/></svg>
-        <h3>Sessions that move</h3>
-        <p>A session isn't chained to the machine it started on. Hand your laptop's work to the Mac that stays home, let it drift to the strongest idle host — or close the lid mid-turn and watch it carry on somewhere else.</p>
+        <svg class="lk-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12.5 9 17.5 20 6.5"/><path d="M4 19h16"/></svg>
+        <h3>Work you can hand over</h3>
+        <p>Put a repository under Nucleic's control and it earns clearance for work you'd otherwise babysit: branches merged in order, releases cut and shipped, versions kept straight — because what happened is on the record, not inferred after the fact.</p>
       </div>
       <div class="lcard">
         <svg class="lk-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12s-3.5 6.5-9.5 6.5S2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/></svg>
@@ -952,7 +811,7 @@
       </div>
     </div>
 
-    <!-- the ground Control itself stands on: Nucleic's own OS and shell -->
+    <!-- the ground the machines themselves stand on: Nucleic's own OS and shell -->
     <div class="ground">
       <div class="ghead">
         <div class="gk">Built for agents, all the way down</div>
@@ -989,14 +848,14 @@
     <div class="llinks" style="grid-template-columns:1fr;margin-top:44px">
       <a class="llink" href="/technologies/control.html">
         <span>
-          <span class="lt">Control in depth</span>
+          <span class="lt">Nucleic Control in depth</span>
           <span class="ld">Repos Nucleic manages end to end, the machines it summons for a job, and the automation that certainty unlocks.</span>
         </span>
         <span class="arw" aria-hidden="true">&rarr;</span>
       </a>
     </div>
 
-    <p class="lfoot">one brain · every machine you own · its own OS, its own shell · work that never gets stranded</p>
+    <p class="lfoot">the lightest machine that fits · its own OS, its own shell · nothing unseen</p>
   </div>
 </section>
 
@@ -1005,9 +864,9 @@
   <div class="wrap">
     <div class="kicker">Why it matters</div>
     <h2>One stack, owned <span class="em">end to end</span>.</h2>
-    <p>Most tools rent their foundations. Nucleic owns all three layers in a single native codebase — the memory, the mesh, and the machines — and, all the way down, the operating system, the shell, and the version control its agents work in. Each one strengthens the others: the mesh moves Carbon&nbsp;Copies, the VMs report to the cockpit, and the whole path from keystroke to merged branch runs on ground Nucleic commands.</p>
+    <p>Most tools rent their foundations. Nucleic wrote its own, in a single native codebase — Hydrangea underneath everything, and further down still, the operating system, the shell, and the version control its agents work in. Each one strengthens the others: Hydrangea carries the work to whichever machine should have it, the machines report to the cockpit, and the whole path from keystroke to merged branch runs on ground Nucleic commands.</p>
     <div class="proof">
-      <span class="pchip">3 layers · 1 codebase</span>
+      <span class="pchip">one technology · one codebase</span>
       <span class="pchip">own OS · own shell · own VCS</span>
       <span class="pchip">100% Swift &amp; SwiftUI</span>
       <span class="pchip">end-to-end encrypted</span>

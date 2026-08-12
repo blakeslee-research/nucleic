@@ -1,6 +1,6 @@
-// RunnerPool Durable Object (docs/COVALENCE_RUNNER.md §7–8): one per runner pool (one pool per
+// RunnerPool Durable Object (docs/HYDRANGEA_RUNNER.md §7–8): one per runner pool (one pool per
 // owning device; `poolId = sha256(provisioning device static key)`). Owns the runner-instance
-// registry, the `maxRunners` cap the user sets in Settings ▸ Covalence ▸ Covalence Cloud, epoch
+// registry, the `maxRunners` cap the user sets in Settings ▸ Hydrangea ▸ Hydrangea Cloud, epoch
 // fencing, and idle reaping / scale-to-zero.
 //
 // The scaling unit is a whole **runner** — a full `nucleicd` host with its own mesh identity /
@@ -16,9 +16,9 @@
 //     unit-testable under node:test with fakes — the same discipline as the relay's Room DO.
 //   • Containers are driven through the RUNNER_CONTAINERS namespace via `ContainerDriver`, an
 //     injected seam so tests never need the Containers runtime — and so a self-hosted supervisor
-//     (docker/podman) can implement the same two calls (docs/COVALENCE_RUNNER.md §8).
+//     (docker/podman) can implement the same two calls (docs/HYDRANGEA_RUNNER.md §8).
 
-/** How a runner replaces Apple Foundation Models (docs/COVALENCE_RUNNER.md §5, item 6).
+/** How a runner replaces Apple Foundation Models (docs/HYDRANGEA_RUNNER.md §5, item 6).
  * Mirrors Swift's `RunnerIntelligenceMode` (keep in lockstep). Reaches the container as
  * `NUCLEIC_RUNNER_INTELLIGENCE_MODE` on its next boot — a settings change never restarts a
  * running container; the scale-to-zero lifecycle re-boots it soon enough. */
@@ -106,7 +106,7 @@ export interface InstanceRecord {
 export const HEARTBEAT_STALE_MS = 90_000;
 
 /** A runner still `starting` gets this much longer before it's declared a failed boot — a cold
- * image pull can take a couple of minutes (docs/COVALENCE_RUNNER.md §11.1), and reaping it at the
+ * image pull can take a couple of minutes (docs/HYDRANGEA_RUNNER.md §11.1), and reaping it at the
  * ready-staleness window would kill a slow first boot. */
 export const BOOT_GRACE_MS = 300_000;
 
@@ -115,7 +115,7 @@ export const BOOT_GRACE_MS = 300_000;
  * long. The delay keeps a container from being torn down the instant an agent returns, since the
  * user often sends a follow-up within a few minutes. Deliberately a fixed floor, not the user's
  * `idleTimeoutSeconds` knob: that governs a *sessionless* runner (scale-to-zero); this governs one
- * still holding finished chats (docs/COVALENCE_RUNNER.md §7). The pool learns "all Done" from the
+ * still holding finished chats (docs/HYDRANGEA_RUNNER.md §7). The pool learns "all Done" from the
  * runner's per-heartbeat `activeSessions` count. */
 export const DONE_SLEEP_MS = 300_000;
 

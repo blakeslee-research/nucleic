@@ -777,7 +777,7 @@ struct ContainerSandboxTests {
         #expect(MacVMSettings.defaultLinuxOSVersion == version)
     }
 
-    /// narOS host detection (NAROS.md N3): on the Covalence runner image the host-of-record
+    /// narOS host detection (NAROS.md N3): on the Hydrangea runner image the host-of-record
     /// container is itself narOS (`RunSpec.container = nil` — no seeding step), and the host-run
     /// backends key nash observation wiring off `ID=naros`. The parse must ignore `ID_LIKE`
     /// (narOS sets `ID_LIKE=debian`; a debian-derived *other* distro must not match) and accept

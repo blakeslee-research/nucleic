@@ -54,7 +54,7 @@ let (appProductName, channelDefine): (String, String) = {
 let appDisableIsolationChecks: [SwiftSetting] =
     channelDefine == "NUCLEIC_DEV" ? [] : [.unsafeFlags(["-disable-dynamic-actor-isolation"])]
 
-// The Linux build (docs/COVALENCE_RUNNER.md §9, docs/CLOUD_RUNTIME.md Phase 2): the headless
+// The Linux build (docs/HYDRANGEA_RUNNER.md §9, docs/CLOUD_RUNTIME.md Phase 2): the headless
 // `nucleicd` runner host compiles for Linux with the Apple-only surface gated out — no SwiftUI
 // app or spikes, no Apple containerization (the cloud container IS the sandbox;
 // `RunSpec.container` stays nil), CryptoKit backed by swift-crypto inside NucleicProtocol.
@@ -292,24 +292,24 @@ let coreProducts: [Product] = [
         // product because the iPhone client links it directly (NucleicCore is host-only).
         .library(name: "NucleicTailnet", targets: ["NucleicTailnet"]),
         .library(name: "NucleicCore", targets: ["NucleicCore"]),
-        // Headless mesh client for runner smoke tests (docs/COVALENCE_RUNNER.md §0.2 item 2):
+        // Headless mesh client for runner smoke tests (docs/HYDRANGEA_RUNNER.md §0.2 item 2):
         // pairs from a pairing code, dials the relay, starts a chat, answers approvals over the
         // wire. NucleicProtocol-only, so it builds everywhere — incl. the static musl target.
         .executable(name: "nucleic-smoke", targets: ["nucleic-smoke"]),
-        // NAT-traversal test harness (Covalence direct, SYNC §3.3): drives the real STUN +
+        // NAT-traversal test harness (Hydrangea direct, SYNC §3.3): drives the real STUN +
         // punch core (`NucleicProtocol/Sync/Direct`) so `scripts/nat-sim` can exercise it
         // across simulated NATs (netns + nftables masquerade). NucleicProtocol-only, so it
         // builds everywhere the punch core does — including inside the sim's network namespaces.
         .executable(name: "nucleic-punch-harness", targets: ["nucleic-punch-harness"]),
 ]
 
-// `nucleicd` is the Covalence *runner* host — a Mac or a Linux runner container. Windows has
+// `nucleicd` is the Hydrangea *runner* host — a Mac or a Linux runner container. Windows has
 // its own headless host (`nucleic-hostd`), and nucleicd's control endpoint is a BSD-socket
 // listener with a `DispatchSource` signal handler, neither of which exists there. Excluding it
 // from the Windows manifest is what keeps `swift test` (which builds every declared target) from
 // having to compile a daemon that platform will never run.
 let nonWindowsProducts: [Product] = [
-    // The headless Covalence runner host (docs/COVALENCE_RUNNER.md §9): the same NucleicCore
+    // The headless Hydrangea runner host (docs/HYDRANGEA_RUNNER.md §9): the same NucleicCore
     // runtime as the app, no UI. Runs on a spare Mac (self-host v0) AND on Linux — the
     // runner-container daemon.
     .executable(name: "nucleicd", targets: ["nucleicd"]),
@@ -345,13 +345,13 @@ let darwinOnlyProducts: [Product] = [
 
 let packageDependencies: [Package.Dependency] = [
         .package(url: "https://github.com/groue/GRDB.swift.git", from: "7.0.0"),
-        // The Noise/CBOR crypto on Linux (docs/COVALENCE_RUNNER.md §9): swift-crypto is the
+        // The Noise/CBOR crypto on Linux (docs/HYDRANGEA_RUNNER.md §9): swift-crypto is the
         // cross-platform CryptoKit — NucleicProtocol imports it only where CryptoKit is absent
         // (`#if canImport(CryptoKit)`), and the NucleicProtocolTests Noise/enrollment vectors
         // pin the two backends byte-for-byte. Already in the graph transitively (containerization
         // → grpc-swift), so this adds no new resolution.
         .package(url: "https://github.com/apple/swift-crypto.git", from: "3.0.0"),
-        // The relay WebSocket on Linux (docs/COVALENCE_RUNNER.md §9): corelibs-foundation's
+        // The relay WebSocket on Linux (docs/HYDRANGEA_RUNNER.md §9): corelibs-foundation's
         // URLSessionWebSocketTask rides libcurl's experimental WS support, absent from distro
         // builds — so the runner's socket is SwiftNIO end to end (TLS via NIOSSL, HTTP/1.1
         // upgrade, RFC 6455 client framing). Darwin/iOS keep URLSessionWebSocketTask; these
@@ -528,7 +528,7 @@ let crossPlatformTargets: [Target] = [
             // LinuxSupport.swift keep the shared signatures compiling; the pure value/spec
             // files — MacVMSpec/MacVMSurface/MacVMPackage/CommandInterceptor — stay) and the
             // Network.framework LAN transport (a runner listens relay/tailnet-first;
-            // docs/COVALENCE_RUNNER.md §9). Linux additionally drops the container-policy layer
+            // docs/HYDRANGEA_RUNNER.md §9). Linux additionally drops the container-policy layer
             // (`Container/ContainerManager.swift` — the LinuxSupport.swift stub is the Linux
             // story), which Windows KEEPS: there the manager compiles against the platform-
             // neutral `SandboxEngine` protocol and the wslc broker supplies the mechanism
@@ -543,11 +543,11 @@ let crossPlatformTargets: [Target] = [
         .executableTarget(name: "nucleic-smoke", dependencies: ["NucleicProtocol"]),
         .executableTarget(name: "nucleic-punch-harness", dependencies: ["NucleicProtocol"]),
         protocolTestsTarget,
-        // The Carbon data layer's suites (docs/CARBON_SHARDING.md §16), split out of the
+        // Hydrangea's shard/crypto suites (docs/HYDRANGEA_SHARDING.md §16), split out of the
         // Darwin-only NucleicCoreTests because phase acceptance requires them green on macOS
         // AND Linux (the frozen vectors pin CryptoKit and swift-crypto byte-for-byte).
         .testTarget(
-            name: "NucleicCarbonTests",
+            name: "NucleicHydrangeaTests",
             dependencies: ["NucleicCore"]
         ),
 ]

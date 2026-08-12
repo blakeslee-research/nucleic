@@ -413,7 +413,7 @@ public struct GitHubCredentialConfig: Sendable, Equatable {
     }
 }
 
-/// The user's whole Managed Git identity, packaged for the credential mesh (docs/COVALENCE_RUNNER.md
+/// The user's whole Managed Git identity, packaged for the credential mesh (docs/HYDRANGEA_RUNNER.md
 /// §6): the auth *mode*, its secret(s), and every Settings ▸ Git flag — everything
 /// `GitHubCredentialConfig.current()` reads from `UserDefaults` + `GitHubCredentialStore`. A holding
 /// device `capture()`s it and seals it to a runner (kind `.gitCredentialBundle`); the runner

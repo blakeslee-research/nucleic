@@ -1,7 +1,7 @@
 import Foundation
 import NucleicProtocol
 
-/// The mesh-wide AFM job queue (docs/COVALENCE_RUNNER.md §5, item 6): the host-side scheduler
+/// The mesh-wide AFM job queue (docs/HYDRANGEA_RUNNER.md §5, item 6): the host-side scheduler
 /// that fans delegated intelligence work out across every connected mesh member that advertised
 /// `WireClientCapabilities.canProvideIntelligence`. Jobs run **in parallel across devices** (one
 /// in flight per worker — each device's own `AFMRequestQueue` serializes on its Neural Engine

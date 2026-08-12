@@ -477,7 +477,7 @@ public enum ContainerServiceSettings {
     /// enabled for every project.
     ///
     /// Always false on Linux: the Apple-containerization service exists only on macOS, and on a
-    /// runner the surrounding container IS the sandbox (docs/COVALENCE_RUNNER.md §4 tier 0) —
+    /// runner the surrounding container IS the sandbox (docs/HYDRANGEA_RUNNER.md §4 tier 0) —
     /// sessions run in place (`RunSpec.container == nil`) and tier-1 isolation arrives through
     /// the RunnerPool acquire seam, not this switch. Without this gate, every dispatch on a
     /// controlled project (the runner's default project shape) would die in the
@@ -1254,8 +1254,8 @@ public enum MacVMSettings {
     }
 }
 
-/// Covalence runner settings (docs/COVALENCE_RUNNER.md §7): the **max runners** cap the user sets
-/// in Settings ▸ Covalence ▸ Covalence Cloud. It configures the runner *pool* (the Mac pushes it
+/// Hydrangea runner settings (docs/HYDRANGEA_RUNNER.md §7): the **max runners** cap the user sets
+/// in Settings ▸ Hydrangea ▸ Hydrangea Cloud. It configures the runner *pool* (the Mac pushes it
 /// to the control plane via `PATCH /v1/pool/settings`, which clamps it server-side too); it
 /// mirrors the macOS VM cap pattern (`MacVMSettings` maxConcurrent + `MacVMManager.ensureRunning`
 /// enforcement) onto the cloud pool — the ceiling on how many independent runner peers the pool
@@ -1298,7 +1298,7 @@ public enum RunnerSettings {
         return v.isEmpty ? nil : v
     }
 
-    /// How a runner replaces Apple Foundation Models (docs/COVALENCE_RUNNER.md §5, item 6).
+    /// How a runner replaces Apple Foundation Models (docs/HYDRANGEA_RUNNER.md §5, item 6).
     /// Persisted under ``intelligenceModeKey``; `NUCLEIC_RUNNER_INTELLIGENCE_MODE` overrides it
     /// per boot (the container path, where env is the config surface).
     public static let intelligenceModeKey = "nucleic.runner.intelligenceMode"
@@ -1312,7 +1312,7 @@ public enum RunnerSettings {
     }
 }
 
-/// The runner's `IntelligenceProviding` choice (COVALENCE_RUNNER §5): `agent` runs a small
+/// The runner's `IntelligenceProviding` choice (HYDRANGEA_RUNNER §5): `agent` runs a small
 /// SKU of the user's authenticated agent behind strict templates, `mesh` delegates to
 /// Apple-Intelligence-capable devices on the mesh, `heuristic` skips models entirely. Modes
 /// 1–2 always terminate in the heuristic fallback when they can't serve. Mirrors the

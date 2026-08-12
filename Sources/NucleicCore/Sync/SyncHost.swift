@@ -15,7 +15,7 @@ public actor SyncHost {
     /// is readable by the machine owner), so pushes are always sent by the relay, which
     /// keeps the key in Worker secrets.
     private let pushRelay: PushRelayClient?
-    /// Mints a device's relay membership (mesh P2); nil while the Covalence
+    /// Mints a device's relay membership (mesh P2); nil while the Hydrangea
     /// method is off. Called after every registration so already-paired devices adopt the
     /// relay and the ~90-day token refreshes on each connect — over any transport.
     private let relayMembership: (@Sendable (_ deviceID: String) async -> WireRelayMembership?)?
@@ -108,7 +108,7 @@ public actor SyncHost {
     private var pairingSecret: Data?
     private var acceptTask: Task<Void, Never>?
     private var broadcastTask: Task<Void, Never>?
-    /// In-flight direct-path upgrades (Covalence direct, SYNC §3.3), keyed by connection
+    /// In-flight direct-path upgrades (Hydrangea direct, SYNC §3.3), keyed by connection
     /// handler — one attempt per connection, torn down with it on unregister.
     private var directUpgraders: [UUID: DirectHostUpgrader] = [:]
 
@@ -162,7 +162,7 @@ public actor SyncHost {
     }
 
     private func accept(_ connection: any FrameChannel) {
-        // Relay connections get the multipath wrapper (Covalence direct, SYNC §3.3) — a pure
+        // Relay connections get the multipath wrapper (Hydrangea direct, SYNC §3.3) — a pure
         // passthrough until both ends advertise the capability and the handler arms it, so a
         // never-upgrading session behaves byte-for-byte as before. `transport` still reads
         // `.relay` through the mux, so nothing downstream (LAN-drop nudge, dedup) changes.
@@ -177,7 +177,7 @@ public actor SyncHost {
         Task { await handler.run() }
     }
 
-    // MARK: - Direct-path upgrade (Covalence direct, SYNC §3.3)
+    // MARK: - Direct-path upgrade (Hydrangea direct, SYNC §3.3)
 
     /// A client on this relay connection offered its punch candidates. Start (at most one)
     /// upgrade attempt for the connection; every reply routes back through the handler's
@@ -238,14 +238,14 @@ public actor SyncHost {
                 await handler?.deliverRelayMembership(membership)
             }
         }
-        // Share the runner-pool credential the same way (COVALENCE_RUNNER item 4): pushed on
+        // Share the runner-pool credential the same way (HYDRANGEA_RUNNER item 4): pushed on
         // every connect so trusted devices converge on the newest revision (the handler gates
         // on control scope). Best-effort, off the hello path.
         Task { [weak handler, bridge] in
             guard let credential = await bridge.runnerPoolCredential() else { return }
             await handler?.deliverRunnerPoolCredential(credential)
         }
-        // A runner missing credentials asks each connecting device (COVALENCE_RUNNER §6):
+        // A runner missing credentials asks each connecting device (HYDRANGEA_RUNNER §6):
         // kinds + the sealing key; a holder answers `credentialProvision`, sealed to that key.
         // Nil on a Mac host or once the runner has everything. Best-effort, off the hello path.
         Task { [weak handler, bridge] in
@@ -275,7 +275,7 @@ public actor SyncHost {
         // connect→drop; two independent Tasks here could invert and leave a ghost worker.)
     }
 
-    /// Mirror a rotated credential back to one connected device (COVALENCE_RUNNER §6, item 5) —
+    /// Mirror a rotated credential back to one connected device (HYDRANGEA_RUNNER §6, item 5) —
     /// the runner's CLI refreshed a token this turn; push the new revision, sealed to that
     /// device's key, so its Keychain converges. No-op when the device isn't currently connected.
     public func pushCredentialUpdate(to deviceID: String, _ envelope: SealedCredentialEnvelope) async {
@@ -634,8 +634,8 @@ public actor SyncHost {
                 scheduleLiveActivityPush()
             }
         case .events, .dashboard, .toolSummaries, .transcriptReverted, .macPairRequested,
-             .macPairResolved, .casts, .settings, .intelligenceCatalog, .carbonHeadAdvanced,
-             .carbonLockLedgerAdvanced:
+             .macPairResolved, .casts, .settings, .intelligenceCatalog, .hydrangeaHeadAdvanced,
+             .hydrangeaLockLedgerAdvanced:
             break
         }
     }

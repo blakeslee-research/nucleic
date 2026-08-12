@@ -12,7 +12,7 @@ import WinSDK
 
 import NucleicProtocol
 
-/// `nucleic-punch-harness` — drives the real STUN + hole-punch core (Covalence direct,
+/// `nucleic-punch-harness` — drives the real STUN + hole-punch core (Hydrangea direct,
 /// SYNC_PROTOCOL §3.3) so `scripts/nat-sim` can exercise it across simulated NATs (Linux
 /// network namespaces + nftables masquerade). It is deliberately the *production* code path:
 /// `StunClient`, `DirectCandidateGatherer`, and `PunchEngine` are what run here, so a green

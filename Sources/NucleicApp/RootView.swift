@@ -237,10 +237,10 @@ struct RootView: View {
                         // A chat sent moments ago whose worktree is still being cut: its shell,
                         // put up on the send itself, until the real session lands under it.
                         NewChatPreparingView(pending: pending)
-                    } else if let pending = store.openPendingCovalence {
-                        // A Covalence chat still waiting for a runner (item 5): live provisioning
+                    } else if let pending = store.openPendingHydrangea {
+                        // A Hydrangea chat still waiting for a runner (item 5): live provisioning
                         // progress until the real session lands and replaces this view.
-                        CovalenceProvisioningView(pending: pending)
+                        HydrangeaProvisioningView(pending: pending)
                     } else if let projectID = store.openProjectID, let project = store.project(projectID) {
                         ProjectView(project: project)
                     } else if let projectID = store.openProjectID,
@@ -617,10 +617,10 @@ struct RootView: View {
                             .opacity(isMoving ? 0.45 : 1)
                             .disabled(isMoving)
                     }
-                    // Covalence chats dispatched from this project that are still waiting for a
+                    // Hydrangea chats dispatched from this project that are still waiting for a
                     // runner (item 5) — a provisioning row until the real session lands.
-                    ForEach(store.pendingCovalenceDispatches.filter { $0.projectID == project.id }) { pending in
-                        pendingCovalenceRow(pending, pal: pal)
+                    ForEach(store.pendingHydrangeaDispatches.filter { $0.projectID == project.id }) { pending in
+                        pendingHydrangeaRow(pending, pal: pal)
                             .environment(\.appPalette, pal)
                             .listRowInsets(EdgeInsets())
                             .listRowBackground(Color.clear)
@@ -1402,11 +1402,11 @@ struct RootView: View {
                 }))
     }
 
-    /// A sidebar row for a Covalence chat still waiting for a runner (item 5): a globe, the queued
+    /// A sidebar row for a Hydrangea chat still waiting for a runner (item 5): a globe, the queued
     /// message, and a live provisioning status. Tapping it reopens the provisioning pane.
     @ViewBuilder
-    private func pendingCovalenceRow(_ pending: PendingCovalenceDispatch, pal: AppPalette) -> some View {
-        let isSelected = store.openPendingCovalence?.id == pending.id
+    private func pendingHydrangeaRow(_ pending: PendingHydrangeaDispatch, pal: AppPalette) -> some View {
+        let isSelected = store.openPendingHydrangea?.id == pending.id
         HStack(spacing: 6) {
             if pending.failure != nil {
                 Image(systemName: "exclamationmark.triangle.fill")
@@ -1420,7 +1420,7 @@ struct RootView: View {
                     Image(systemName: "globe")
                         .font(.system(size: 8)).foregroundStyle(AppTheme.softText)
                 }
-                Text(store.pendingCovalenceStatus(pending))
+                Text(store.pendingHydrangeaStatus(pending))
                     .font(.caption2).foregroundStyle(AppTheme.softText).lineLimit(1)
             }
             Spacer()
@@ -1437,10 +1437,10 @@ struct RootView: View {
             )
         }
         .contentShape(Rectangle())
-        .onTapGesture { store.reopenPendingCovalence(pending.id) }
+        .onTapGesture { store.reopenPendingHydrangea(pending.id) }
         .contextMenu {
             Button(role: .destructive) {
-                Task { await store.cancelPendingCovalence(pending.id) }
+                Task { await store.cancelPendingHydrangea(pending.id) }
             } label: {
                 Label("Cancel", systemImage: "xmark.circle")
             }
@@ -1644,7 +1644,7 @@ struct SessionRow: View {
                             .font(.caption2).foregroundStyle(AppTheme.softText)
                     }
                     if movedToName == nil, let foldedHost = summary.foldedHostLabel {
-                        // A chat running on another device — a peer Mac or a Covalence Cloud runner
+                        // A chat running on another device — a peer Mac or a Hydrangea Cloud runner
                         // — folded under this Mac's section for the same project (every device holds
                         // the same projects, so the header is shared and the row says where it runs).
                         Image(systemName: "globe").font(.system(size: 8))

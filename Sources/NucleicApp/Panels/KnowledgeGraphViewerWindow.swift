@@ -12,7 +12,7 @@ import NucleicCore
 /// and anchors *with the session that wrote them*, and exposes the full edit vocabulary so a wrong
 /// fact can be corrected or dropped by the person who noticed it.
 ///
-/// One window per project rather than one per app (unlike the Covalence Mesh Viewer): the graph is
+/// One window per project rather than one per app (unlike the Hydrangea Mesh Viewer): the graph is
 /// per-project, and comparing two projects' graphs side by side is a reasonable thing to want.
 @MainActor
 final class KnowledgeGraphViewerWindowController: NSObject, NSWindowDelegate {
@@ -471,7 +471,7 @@ struct KnowledgeGraphViewerView: View {
         .task {
             // Poll rather than observe: the graph lives behind an actor and is written by agents in
             // other processes' sessions, so there is nothing to observe from here. Two seconds is
-            // the cadence the Carbon and Covalence viewers use.
+            // the cadence the Hydrangea viewers use.
             while !Task.isCancelled {
                 await model.refresh(using: store)
                 try? await Task.sleep(for: .seconds(2))

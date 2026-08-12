@@ -91,7 +91,7 @@ public struct GitRunner: Sendable {
     ///
     /// Sharing it is the point. This method and `ChildProcess` briefly each had their own copy of
     /// the rule, the Windows leg landed in only one of them, and every `git` call on Windows failed
-    /// with corelibs' "The file doesn't exist" (13 Carbon tests). One implementation, three callers.
+    /// with corelibs' "The file doesn't exist" (13 Hydrangea tests). One implementation, three callers.
     ///
     /// The PATH handed to the search is widened (registry + well-known dirs on Windows); the
     /// child's own environment is composed by the caller and deliberately left alone, so a git
@@ -251,7 +251,7 @@ public struct GitRunner: Sendable {
 
     /// Runs a command with stdin and/or stdout redirected to **files** — for git's binary
     /// plumbing (`pack-objects --stdout`, `index-pack --fix-thin --stdin`), whose byte streams
-    /// must not round-trip through the String-decoding pipe path above (Carbon, spec §6.1/§9.1).
+    /// must not round-trip through the String-decoding pipe path above (Hydrangea, spec §6.1/§9.1).
     /// File redirection also sidesteps pipe-buffer deadlocks for multi-hundred-MB packs.
     /// stderr still rides the drained pipe for diagnostics; `result.stdout` is empty when
     /// `stdoutFile` is set.

@@ -4093,7 +4093,7 @@ struct SessionDetailView: View {
 
     /// Load a prompt pulled out of the stash back into this composer, media and all — and
     /// nothing else. A stashed prompt's recorded setup (project, branch, worktree, intelligence,
-    /// model/effort, Auto/Ship, Covalence) belongs to the composer it was written in; an
+    /// model/effort, Auto/Ship, Hydrangea) belongs to the composer it was written in; an
     /// existing chat already has its own, and quietly re-pointing a live chat's branch or model
     /// because of where a sentence was typed is not what pulling text back should mean. Those
     /// settings still travel with the entry and are still shown in the viewer — they're restored

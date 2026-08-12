@@ -12,7 +12,7 @@ public protocol SyncHostBridge: Sendable {
     var capabilities: WireCapabilities { get async }
     /// What kind of host this is (`PeerKind`), stamped into `Welcome.hostKind` so a device
     /// pairing directly with it pins the right kind. Defaulted `.mac`; a runner's bridge returns
-    /// `.cloud` (docs/COVALENCE_RUNNER.md §3).
+    /// `.cloud` (docs/HYDRANGEA_RUNNER.md §3).
     var hostKind: PeerKind { get async }
     /// The model/effort catalog the phone's pickers mirror (SYNC §5.2), sent in `Welcome`.
     var modelCatalog: WireModelCatalog { get async }
@@ -103,30 +103,30 @@ public protocol SyncHostBridge: Sendable {
     func transcriptEvents(_ id: SessionID, afterSeq: UInt64) async
         -> (header: SessionHeader?, revertEpoch: UInt64?, events: [AgentEvent])?
 
-    // Carbon shard replication serving (docs/CARBON_SHARDING.md §8.1) — this device's
-    // `CarbonShardStore`, read-only. Blobs are ciphertext, verified by the store before being
+    // Hydrangea shard replication serving (docs/HYDRANGEA_SHARDING.md §8.1) — this device's
+    // `HydrangeaShardStore`, read-only. Blobs are ciphertext, verified by the store before being
     // served (§7.2: a rotted blob answers as absent, never poisons the mesh). All three
-    // defaulted so bridges without a Carbon store keep compiling — they just shouldn't
-    // advertise `canServeCarbon`.
-    /// This member's Carbon head state (`nil` project = all enrolled projects).
-    func carbonHeads(projectUUID: UUID?) async -> [CarbonHead]
-    /// A held manifest ciphertext, or nil (⇒ `carbonManifestUnavailable(notHeld)`).
-    func carbonManifestBlob(id: String, projectUUID: UUID) async -> Data?
-    /// A held shard ciphertext, or nil (⇒ `carbonShardUnavailable(notHeld)`).
-    func carbonShardBlob(id: String, projectUUID: UUID) async -> Data?
+    // defaulted so bridges without a Hydrangea store keep compiling — they just shouldn't
+    // advertise `canServeHydrangea`.
+    /// This member's Hydrangea head state (`nil` project = all enrolled projects).
+    func hydrangeaHeads(projectUUID: UUID?) async -> [HydrangeaHead]
+    /// A held manifest ciphertext, or nil (⇒ `hydrangeaManifestUnavailable(notHeld)`).
+    func hydrangeaManifestBlob(id: String, projectUUID: UUID) async -> Data?
+    /// A held shard ciphertext, or nil (⇒ `hydrangeaShardUnavailable(notHeld)`).
+    func hydrangeaShardBlob(id: String, projectUUID: UUID) async -> Data?
 
-    // Carbon lock arbitration (CARBON_SHARDING §17.5) — served only by the domain's lock
+    // Hydrangea lock arbitration (HYDRANGEA_SHARDING §17.5) — served only by the domain's lock
     // authority (the host running the project's control container, §17.3). Both defaulted so
     // bridges without a lock authority keep compiling; a non-authority answers `cancelled`.
-    /// Whether a `carbonLockAcquire` would park (⇒ send an interim `queued` decision first).
-    func carbonLockWouldBlock(_ request: CarbonLockRequest, from deviceID: String) async -> Bool
+    /// Whether a `hydrangeaLockAcquire` would park (⇒ send an interim `queued` decision first).
+    func hydrangeaLockWouldBlock(_ request: HydrangeaLockRequest, from deviceID: String) async -> Bool
     /// Arbitrate a remote session's acquire. Suspends until granted/cancelled — the caller
     /// runs it off the message loop. The agent-side contract (LOCKING §4.6) is unchanged;
     /// the suspension just spans the wire.
-    func carbonLockAcquire(_ request: CarbonLockRequest, from deviceID: String) async
-        -> CarbonLockDecisionMsg.Outcome
+    func hydrangeaLockAcquire(_ request: HydrangeaLockRequest, from deviceID: String) async
+        -> HydrangeaLockDecisionMsg.Outcome
     /// Release a remote session's locks (`paths == nil` = all).
-    func carbonLockRelease(_ request: CarbonLockRequest, from deviceID: String) async
+    func hydrangeaLockRelease(_ request: HydrangeaLockRequest, from deviceID: String) async
 
     /// Live host-side changes to fan out to subscribed clients. One shared stream; `SyncHost`
     /// multiplexes per-connection filtering/verbosity on top.
@@ -207,8 +207,8 @@ public protocol SyncHostBridge: Sendable {
     /// `canTransferOnRequest`.
     func transferSession(_ id: SessionID, to destinationDeviceID: String) async throws
 
-    // MARK: Covalence runner — intelligence delegation + credential mesh
-    // (docs/COVALENCE_RUNNER.md §5–6.) All defaulted no-op: a Mac host today neither delegates
+    // MARK: Hydrangea runner — intelligence delegation + credential mesh
+    // (docs/HYDRANGEA_RUNNER.md §5–6.) All defaulted no-op: a Mac host today neither delegates
     // intelligence nor ingests mesh credentials — it just doesn't advertise
     // `canDelegateIntelligence` / `canReceiveSealedCredentials`. A runner host's bridge overrides
     // these.
@@ -218,7 +218,7 @@ public protocol SyncHostBridge: Sendable {
     func receiveIntelligenceResult(_ result: WireIntelligenceResult, from deviceID: String) async
 
     /// A connected device advertised `canProvideIntelligence` — enroll it as a worker in this
-    /// host's mesh AFM queue (COVALENCE_RUNNER §5). `connectionID` scopes the registration to
+    /// host's mesh AFM queue (HYDRANGEA_RUNNER §5). `connectionID` scopes the registration to
     /// one connection so a superseded socket's teardown can't unregister its replacement;
     /// `send` pushes one `HostMsg.intelligenceRequest` at the device. Defaulted no-op — a host
     /// that never delegates just ignores the offer.
@@ -252,7 +252,7 @@ public protocol SyncHostBridge: Sendable {
     /// on connect. Defaulted empty.
     func credentialTombstones() async -> [CredentialTombstone]
 
-    /// The runner-pool credential this device holds (COVALENCE_RUNNER §0.2 item 4), pushed
+    /// The runner-pool credential this device holds (HYDRANGEA_RUNNER §0.2 item 4), pushed
     /// post-hello to control-scope peers the way relay memberships are — so every trusted mesh
     /// device manages the same pool instead of PoP-enrolling its own (which rotates the secret
     /// out from under the sharer). Defaulted nil for bridges that hold none.
@@ -329,7 +329,7 @@ public protocol SyncHostBridge: Sendable {
     var syncedSettings: SyncedSettings { get async }
 
     /// Apply a device's requested settings change (`ClientMsg.updateSettings`): persist it,
-    /// enforce any dependent host state (e.g. force the Covalence method on so the
+    /// enforce any dependent host state (e.g. force the Hydrangea method on so the
     /// relayed lock-screen approval can actually reach this Mac), then broadcast the authoritative
     /// result as `HostMsg.settings` so every device converges. Defaulted no-op so bridges that
     /// don't sync settings keep compiling — they just shouldn't advertise `canSyncSettings`.
@@ -348,14 +348,14 @@ extension SyncHostBridge {
     public func sessionDiff(_ id: SessionID) async -> WireSessionDiff? { nil }
     public func transcriptEvents(_ id: SessionID, afterSeq: UInt64) async
         -> (header: SessionHeader?, revertEpoch: UInt64?, events: [AgentEvent])? { nil }
-    public func carbonHeads(projectUUID: UUID?) async -> [CarbonHead] { [] }
-    public func carbonManifestBlob(id: String, projectUUID: UUID) async -> Data? { nil }
-    public func carbonShardBlob(id: String, projectUUID: UUID) async -> Data? { nil }
-    public func carbonLockWouldBlock(_ request: CarbonLockRequest, from deviceID: String) async -> Bool { false }
-    public func carbonLockAcquire(_ request: CarbonLockRequest, from deviceID: String) async
-        -> CarbonLockDecisionMsg.Outcome
+    public func hydrangeaHeads(projectUUID: UUID?) async -> [HydrangeaHead] { [] }
+    public func hydrangeaManifestBlob(id: String, projectUUID: UUID) async -> Data? { nil }
+    public func hydrangeaShardBlob(id: String, projectUUID: UUID) async -> Data? { nil }
+    public func hydrangeaLockWouldBlock(_ request: HydrangeaLockRequest, from deviceID: String) async -> Bool { false }
+    public func hydrangeaLockAcquire(_ request: HydrangeaLockRequest, from deviceID: String) async
+        -> HydrangeaLockDecisionMsg.Outcome
     { .cancelled }
-    public func carbonLockRelease(_ request: CarbonLockRequest, from deviceID: String) async {}
+    public func hydrangeaLockRelease(_ request: HydrangeaLockRequest, from deviceID: String) async {}
     public func peerSummaries() async -> [PeerSummary] { [] }
     /// Default: no declared channel, so the channel gate is a no-op (test/minimal hosts).
     public var releaseChannel: ReleaseChannel? { get async { nil } }
@@ -487,13 +487,13 @@ public enum HostBroadcast: Sendable {
     /// screen for hours still previews the model the host would actually pick (the connect-time
     /// value rides `Welcome.intelligence`).
     case intelligenceCatalog(WireIntelligenceCatalog)
-    /// This host produced a new Carbon manifest (CARBON_SHARDING §8.2 step 1) — fanned out as
-    /// `HostMsg.carbonHeadAdvanced` to clients that advertised `canMirrorCarbon` (Macs and
+    /// This host produced a new Hydrangea manifest (HYDRANGEA_SHARDING §8.2 step 1) — fanned out as
+    /// `HostMsg.hydrangeaHeadAdvanced` to clients that advertised `canMirrorHydrangea` (Macs and
     /// runners; never phones, D13). Mirrors pull-fetch what they lack; a missed push is healed
     /// by the reconcile pass (heads are state).
-    case carbonHeadAdvanced(CarbonHead)
-    /// This host — as a lock authority — appended to a project's lock ledger (CARBON_SHARDING
-    /// §17.5): fanned out as `HostMsg.carbonLockLedgerAdvanced` to `canMirrorCarbon` clients,
+    case hydrangeaHeadAdvanced(HydrangeaHead)
+    /// This host — as a lock authority — appended to a project's lock ledger (HYDRANGEA_SHARDING
+    /// §17.5): fanned out as `HostMsg.hydrangeaLockLedgerAdvanced` to `canMirrorHydrangea` clients,
     /// which chain-sync the `lock` stream and re-fold. A missed push heals on reconcile.
-    case carbonLockLedgerAdvanced(CarbonHead)
+    case hydrangeaLockLedgerAdvanced(HydrangeaHead)
 }

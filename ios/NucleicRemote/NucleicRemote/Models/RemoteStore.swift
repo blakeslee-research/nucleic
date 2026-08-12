@@ -99,7 +99,7 @@ final class RemoteStore: ObservableObject {
     }
 
     /// The mesh's runner-presence cards (Macs / cloud runners advertising capacity), sorted by
-    /// host name — the phone's window into the Covalence dispatch candidate pool. Keyed by the full
+    /// host name — the phone's window into the Hydrangea dispatch candidate pool. Keyed by the full
     /// `deviceID` (distinct from `PairedHost.fingerprint`), so it's presented as its own section
     /// rather than cross-matched against the directly-paired Macs.
     var meshRunnerCards: [(hostID: String, presence: RunnerPresence)] {
@@ -338,11 +338,11 @@ final class RemoteStore: ObservableObject {
         return (descriptor, candidates)
     }
 
-    /// Dispatch a new chat to the abstract **Covalence** destination from the phone: rank eligible
+    /// Dispatch a new chat to the abstract **Hydrangea** destination from the phone: rank eligible
     /// hosts by the shared scorer and try them in order, one at a time with a correlated,
     /// idempotent ack (a timeout retries the same candidate once before moving on). On success
     /// routes to the landed session. Mirrors `AppStore.dispatchChatToMesh`. The phone stamps
-    /// itself as the Covalence origin, so the landed session is Covalence-managed (its owner keeps it
+    /// itself as the Hydrangea origin, so the landed session is Hydrangea-managed (its owner keeps it
     /// on the optimal host between turns); the phone can't own sessions, so the origin exclusion
     /// is naturally satisfied by every candidate.
     /// `intelligence` rides along exactly as it does for a direct start — and matters more here:
@@ -365,8 +365,8 @@ final class RemoteStore: ObservableObject {
                     backend: nil, excluding: excluded).first
                 else {
                     showError(tried == 0
-                        ? "No Covalence host can take this chat right now."
-                        : "No Covalence host could take this chat (\(tried) tried).", sessionID: nil)
+                        ? "No Hydrangea host can take this chat right now."
+                        : "No Hydrangea host could take this chat (\(tried) tried).", sessionID: nil)
                     return
                 }
                 tried += 1
@@ -379,7 +379,7 @@ final class RemoteStore: ObservableObject {
                 let request = StartChatRequest(
                     projectID: targetProjectID, message: text, model: model, effort: effort,
                     auto: auto, requestID: requestID,
-                    covalenceOriginDeviceID: IdentityStore.deviceID(),
+                    hydrangeaOriginDeviceID: IdentityStore.deviceID(),
                     intelligence: intelligence)
                 var outcome = await sendDispatch(request, on: conn, timeout: .seconds(10))
                 if outcome == nil {
@@ -679,7 +679,7 @@ final class RemoteStore: ObservableObject {
 
     /// "Add a project" (Projects tab): the phone asks a connected host advertising
     /// `canCreateProjects` to clone a git URL and register it (CLOUD_RUNTIME §4.3) — how a
-    /// fresh Covalence runner gets its first project. The outcome arrives asynchronously as
+    /// fresh Hydrangea runner gets its first project. The outcome arrives asynchronously as
     /// `HostMsg.projectCreated`, correlated by the request id below; the project row itself
     /// rides the dashboard push.
     enum AddProjectState: Equatable {
@@ -2945,13 +2945,13 @@ final class RemoteStore: ObservableObject {
         // Session-owning intents → the Mac that has this session.
         case .subscribe(let s):
             connection(owningSession: s.sessionID)?.send(msg)
-        case .fetchCarbonHeads, .fetchCarbonManifests, .fetchCarbonShards, .carbonShardAck:
-            // Carbon shard replication (docs/CARBON_SHARDING.md §8.6, D13): phones never
-            // mirror — no Carbon store, no key custody — so these verbs are never issued from
+        case .fetchHydrangeaHeads, .fetchHydrangeaManifests, .fetchHydrangeaShards, .hydrangeaShardAck:
+            // Hydrangea shard replication (docs/HYDRANGEA_SHARDING.md §8.6, D13): phones never
+            // mirror — no Hydrangea store, no key custody — so these verbs are never issued from
             // iOS. Inert by contract.
             break
-        case .carbonLockAcquire, .carbonLockRelease:
-            // Carbon lock verbs (CARBON_SHARDING §17.5): phones never acquire (D13) — the
+        case .hydrangeaLockAcquire, .hydrangeaLockRelease:
+            // Hydrangea lock verbs (HYDRANGEA_SHARDING §17.5): phones never acquire (D13) — the
             // lock viewer stays a read-only sync-protocol surface. Inert by contract.
             break
         case .unsubscribe(let id), .interrupt(let id), .deleteSession(let id), .discard(let id),
@@ -3019,7 +3019,7 @@ final class RemoteStore: ObservableObject {
              // Account-level settings go straight to every eligible host from
              // `updateSyncedSettings`, not through this owner-routing switch.
              .updateSettings,
-             // Covalence direct handshake (SYNC §3.3) goes straight to the owning
+             // Hydrangea direct handshake (SYNC §3.3) goes straight to the owning
              // `HostConnection`'s `SyncClient` from the upgrade driver — never routed here.
              .directOffer, .directSelect:
             break
@@ -3157,10 +3157,10 @@ final class RemoteStore: ObservableObject {
         switch msg {
         case .sendInput(let id, let input):
             demoRun(id, userText: input.plainText ?? "")
-        case .fetchCarbonHeads, .fetchCarbonManifests, .fetchCarbonShards, .carbonShardAck:
-            break  // Carbon replication: never issued from iOS (D13); inert in demo too.
-        case .carbonLockAcquire, .carbonLockRelease:
-            break  // Carbon locks (§17.5): phones never acquire (D13); inert in demo too.
+        case .fetchHydrangeaHeads, .fetchHydrangeaManifests, .fetchHydrangeaShards, .hydrangeaShardAck:
+            break  // Hydrangea replication: never issued from iOS (D13); inert in demo too.
+        case .hydrangeaLockAcquire, .hydrangeaLockRelease:
+            break  // Hydrangea locks (§17.5): phones never acquire (D13); inert in demo too.
         case .startChat(let req):
             demoStartChat(req)
         case .approvalRespond(let id, let decision):
@@ -3235,7 +3235,7 @@ final class RemoteStore: ObservableObject {
              // "Add a device" mint is handled directly against a live host, not via demoHandle;
              // the demo path short-circuits in `requestPairingCode()` with a stand-in code.
              .requestPairingCode, .cancelPairingCode, .respondMacPair,
-             // Covalence runner verbs (COVALENCE_RUNNER §5–6) — demo has no runner host.
+             // Hydrangea runner verbs (HYDRANGEA_RUNNER §5–6) — demo has no runner host.
              .intelligenceResult, .credentialManifest, .credentialProvision, .credentialRevoke,
              // Remote project creation (CLOUD_RUNTIME §4.3) — demo has no host to clone on.
              .createProject,
@@ -3250,7 +3250,7 @@ final class RemoteStore: ObservableObject {
              // Account-level settings sync — demo has no host to persist/enforce them; the local
              // `syncedSettings` mirror is already updated optimistically by `updateSyncedSettings`.
              .updateSettings,
-             // Covalence direct handshake (SYNC §3.3) — demo has no real relay session to upgrade.
+             // Hydrangea direct handshake (SYNC §3.3) — demo has no real relay session to upgrade.
              .directOffer, .directSelect:
             break  // passive / already handled by the seeded fixtures (demo has no mesh peers)
         }

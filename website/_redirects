@@ -1,8 +1,13 @@
 # Cloudflare Workers static-assets redirects.
 # `features/nucleic-control.html` became `features/control.html` when the page was
-# broadened from Control projects to the whole Control layer (the Core 3 trio is
-# carbon / covalence / control). Keep the old URL alive for anything already linking it.
+# briefly broadened past Control projects. It's back to being the Nucleic Control page,
+# and the old URL stays alive for anything already linking it.
 /features/nucleic-control.html /technologies/control.html 301
+
+# Carbon and Covalence were separate pages before the technology underneath Nucleic was
+# presented as one thing, Hydrangea. Both URLs have been linked and indexed.
+/technologies/carbon.html    /technologies/hydrangea.html 301
+/technologies/covalence.html /technologies/hydrangea.html 301
 
 # `features/` became `technologies/` when the section was reframed: these aren't
 # checkbox features, they're the technologies Nucleic is built out of. Keep every

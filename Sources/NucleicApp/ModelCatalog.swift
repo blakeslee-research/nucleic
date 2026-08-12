@@ -589,7 +589,7 @@ enum ArchivedWorktreeCleanupPolicy: Int, CaseIterable, Identifiable {
 
 /// How long a chat may sit idle before its *session storage* — the transcript and agent
 /// state under `Application Support/Nucleic/sessions/<id>` — is compressed on disk. At
-/// hundreds-to-thousands of sessions that storage is what balloons, and a Mac in Carbon's
+/// hundreds-to-thousands of sessions that storage is what balloons, and a Mac in Hydrangea's
 /// "All Copies" role is the one carrying the mesh's full storage burden, so whole-session
 /// compression is applied only there. The same idle choice also drives the safe Codex runtime
 /// prune on every Mac, including Optimized-storage Macs.
@@ -634,7 +634,7 @@ enum SessionStorageCompressionPolicy: Int, CaseIterable, Identifiable {
 
     static let storageKey = "nucleic.sessionStorageCompressionPolicy"
     /// Out of the box, an idle chat's session storage compresses after 7 days (on Macs in
-    /// Carbon's "All Copies" role); the user can shorten it, lengthen it, or pick "Never".
+    /// Hydrangea's "All Copies" role); the user can shorten it, lengthen it, or pick "Never".
     static let fallback = SessionStorageCompressionPolicy.afterWeek
 
     static var stored: SessionStorageCompressionPolicy {
@@ -645,23 +645,23 @@ enum SessionStorageCompressionPolicy: Int, CaseIterable, Identifiable {
     }
 
     /// The interval the app pushes to `AppStore.sessionStorageCompressionInterval`, resolving
-    /// the Carbon storage-mode gate: only a Mac holding **All Copies** compresses (it bears the
+    /// the Hydrangea storage-mode gate: only a Mac holding **All Copies** compresses (it bears the
     /// mesh's full storage burden), so an Optimized-mode Mac always resolves nil. One place, so
     /// launch (`NucleicApp`) and the Settings pane's `.onChange` pushes can't drift.
-    static func resolvedInterval(mode: CarbonStorageMode) -> TimeInterval? {
+    static func resolvedInterval(mode: HydrangeaStorageMode) -> TimeInterval? {
         mode == .all ? stored.interval : nil
     }
 
     /// Regenerable Codex caches can be pruned on either storage role without removing native
-    /// resume state, so this threshold is intentionally not gated on Carbon's All-Copies mode.
+    /// resume state, so this threshold is intentionally not gated on Hydrangea's All-Copies mode.
     static var runtimePruneInterval: TimeInterval? { stored.interval }
 }
 
 /// How long a chat may stay *archived* before Nucleic reclaims its session data outright,
 /// bounding disk use across thousands of accumulated chats. Unlike `ArchivedWorktreeCleanupPolicy`
 /// (which only reclaims the git checkout and always keeps the branch) this is a destructive
-/// action by default: with Carbon set to "Optimized" storage the chat, its branch, and its
-/// transcript are deleted outright; with Carbon set to "All Copies" (full-storage) the chat's
+/// action by default: with Hydrangea set to "Optimized" storage the chat, its branch, and its
+/// transcript are deleted outright; with Hydrangea set to "All Copies" (full-storage) the chat's
 /// storage is compressed in place instead (see `AppStore.sweepExpiredSessionData`) — nothing is
 /// deleted, since full-storage means the user wants everything kept and recoverable. `.never`
 /// (0) turns this off; that's the fallback, since reclaiming worktrees is already

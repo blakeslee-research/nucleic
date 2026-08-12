@@ -1,5 +1,5 @@
-# Nucleic runner image — the Covalence runner's host-of-record container
-# (docs/COVALENCE_RUNNER.md §2, §9; docs/NAROS.md §7.2, milestone N3).
+# Nucleic runner image — the Hydrangea runner's host-of-record container
+# (docs/HYDRANGEA_RUNNER.md §2, §9; docs/NAROS.md §7.2, milestone N3).
 #
 # Layers `nucleicd` (the headless NucleicCore host) onto the **narOS agent tier**, so one
 # container is simultaneously the host-of-record AND the agent sandbox (`RunSpec.container =

@@ -1,6 +1,6 @@
 name: Build runner image + roll out
 
-# Builds the Covalence runner image (docs/COVALENCE_RUNNER.md §2, §9; docs/NAROS.md N3 —
+# Builds the Hydrangea runner image (docs/HYDRANGEA_RUNNER.md §2, §9; docs/NAROS.md N3 —
 # naros-agent + nucleicd) and pushes it to Cloudflare's OWN managed registry
 # (registry.cloudflare.com/<account-id>/nucleic-runner) — the image the `containers` block in
 # cloud/nucleic-runner/wrangler.jsonc references (§0.2 item 3b). NOT GHCR: Wrangler / Cloudflare
@@ -135,7 +135,7 @@ jobs:
       - name: Boot smoke test (relay egress probe + live enroll)
         # The §11.1 recipe: the static binary must boot, enroll with the deployed relay, listen,
         # and mint a pairing code before it ships. Native amd64 here — no qemu needed. (This
-        # enrolls a throwaway room on the production relay; harmless per COVALENCE_RUNNER
+        # enrolls a throwaway room on the production relay; harmless per HYDRANGEA_RUNNER
         # §11.1 — hash-derived roomIds can't squat and credentials age out.)
         run: |
           chmod +x containers/nucleic-runner/nucleicd

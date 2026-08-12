@@ -2,7 +2,7 @@ import SwiftUI
 import NucleicCore
 import NucleicProtocol
 
-/// The Covalence Mesh Viewer's **graph** of the mesh: this Mac at the center, everything it can
+/// The Hydrangea Mesh Viewer's **graph** of the mesh: this Mac at the center, everything it can
 /// reach right now on an inner ring, everything known-but-unreachable on the outer one, and one
 /// line per link — our own dials (tinted by the transport they went over), the connections phones
 /// open into us, and the peer-to-peer links our peers report from their own rosters.
@@ -156,7 +156,7 @@ private struct MeshGraphNodeBadge: View {
 // MARK: - Legend
 
 /// What the lines mean. Only the transports actually in use are listed, so the legend stays a
-/// reading of *this* mesh rather than a catalogue of every path Covalence supports.
+/// reading of *this* mesh rather than a catalogue of every path Hydrangea supports.
 private struct MeshGraphLegend: View {
     let graph: MeshGraph
 

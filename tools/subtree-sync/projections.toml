@@ -147,14 +147,14 @@ scan_policy = "pre-publish"
 # Phase 9: enable only after the NucleicProtocol extraction into
 # packages/NucleicProtocol. That directory is the end-state prefix.
 [[children]]
-name = "covalence-protocol"
+name = "hydrangea-protocol"
 prefix = "packages/NucleicProtocol"
 enabled = false
 branches = ["dev", "main"]
 visibility_policy = "private"
 build_cmd = "swift test --disable-automatic-resolution"
-ssh_key_secret = "COVALENCE_PROTOCOL_BOT_SSH_KEY"
-pat_secret = "COVALENCE_PROTOCOL_BOT_PAT"
+ssh_key_secret = "HYDRANGEA_PROTOCOL_BOT_SSH_KEY"
+pat_secret = "HYDRANGEA_PROTOCOL_BOT_PAT"
 scan_policy = "pre-publish"
 
 # Phase 10: the prefix is already in its end-state location.

@@ -1,7 +1,7 @@
 # nucleic-runner container image
 
-The Covalence runner's host-of-record container (design:
-[docs/COVALENCE_RUNNER.md](../../docs/COVALENCE_RUNNER.md) §2, §9; narOS milestone N3:
+The Hydrangea runner's host-of-record container (design:
+[docs/HYDRANGEA_RUNNER.md](../../docs/HYDRANGEA_RUNNER.md) §2, §9; narOS milestone N3:
 [docs/NAROS.md](../../docs/NAROS.md) §7.2). Extends the **narOS agent tier**
 (`ghcr.io/abkslm/naros-agent`, built from [`os/`](../../os) — it replaced
 [`nucleic-sandbox`](../nucleic-sandbox)) with the `nucleicd` daemon, so a single container

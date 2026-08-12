@@ -1,7 +1,7 @@
-# Nucleic — Agent Resuscitation (Covalence)
+# Nucleic — Agent Resuscitation (Hydrangea)
 
 > **Status (2026-07-13): design draft; nothing built.** This doc specifies automatic failover
-> of live agent sessions across the Covalence mesh: when the host/runner that owns a running
+> of live agent sessions across the Hydrangea mesh: when the host/runner that owns a running
 > session goes offline, another eligible host reconstructs and resumes that session from the
 > data already streamed over the mesh — the mirrored transcript, the agent's native `--resume`
 > memory, and the durable git state — **without the dead host's cooperation**. Design derived
@@ -13,13 +13,13 @@
 > action shipped first as the proving rung; **(2)** the first wave recovers **transcript +
 > agent `--resume` memory + committed/pushed git state**; preserving *uncommitted* working-tree
 > edits is a scoped follow-up deliberately deferred — originally sketched in §7 as a
-> checkpoint-bundle stream, **now redesigned and specified as the Carbon shard layer in
-> [CARBON_SHARDING.md](CARBON_SHARDING.md)** (encrypted, content-addressed shards of the repo
+> checkpoint-bundle stream, **now redesigned and specified as the Hydrangea shard layer in
+> [HYDRANGEA_SHARDING.md](HYDRANGEA_SHARDING.md)** (encrypted, content-addressed shards of the repo
 > delta + worktree/index snapshots, replicated to a deterministic replica set). §7 below is
 > kept as a superseded stub.
 
 Builds on [MESH_TRANSFER.md](MESH_TRANSFER.md) (the transfer engine whose **destination half** is
-reused verbatim), [COVALENCE_RUNNER.md](COVALENCE_RUNNER.md) (the runner-pool epoch fence this
+reused verbatim), [HYDRANGEA_RUNNER.md](HYDRANGEA_RUNNER.md) (the runner-pool epoch fence this
 generalizes to session grain), and [CLOUD_RUNTIME.md](CLOUD_RUNTIME.md) (§3.5, the R2 checkpoint
 whose mesh analogue §7 becomes). Where MESH_TRANSFER is a *cooperative, source-driven* handoff,
 this doc is its *unilateral, source-dead* counterpart.
@@ -36,7 +36,7 @@ invariant is protected:
 | | Session Transfer (built) | Agent Resuscitation (this doc) |
 |---|---|---|
 | Source host | **alive**, drives a 2-phase commit | **dead / unreachable** |
-| Payload producer | live source packages a git bundle + transcript ([`SessionCarbonCopy`](../Sources/NucleicCore/Transfer/SessionCarbonCopy.swift)) | a surviving mesh member reconstructs from its **local mirror** + the git **remote** |
+| Payload producer | live source packages a git bundle + transcript ([`SessionHydrangeaCopy`](../Sources/NucleicCore/Transfer/SessionHydrangeaCopy.swift)) | a surviving mesh member reconstructs from its **local mirror** + the git **remote** |
 | Trigger | user picks "Move to Mac" | host confirmed **offline** → elected resuscitator claims |
 | Single-writer safety | cooperative `movedToDeviceID` tombstone written by the live source | **new per-session owner-generation fence** — the returning original detects supersession and goes inert *before it writes* |
 | Destination code | importer, staging, `createFromTransfer`, `activateTransferredSession`, stranded-recovery | **the same code, unchanged** |
@@ -115,8 +115,8 @@ reclaim (`WorktreeManager.swift:913`) — and even those pushes stay in the host
 committed *and pushed* (integrate-then-push or a PR), plus the last common ancestor `baseSHA`.
 Live working-tree edits at the instant of death are gone. The first wave **states this honestly**
 (§8) and recovers the transcript + agent memory so the resumed agent can *redo* the lost edits
-from its own recollection; the gap is closed by the **Carbon shard layer**
-([CARBON_SHARDING.md](CARBON_SHARDING.md)) — cadence snapshots of each dirty worktree, sharded
+from its own recollection; the gap is closed by the **Hydrangea shard layer**
+([HYDRANGEA_SHARDING.md](HYDRANGEA_SHARDING.md)) — cadence snapshots of each dirty worktree, sharded
 content-addressed across the mesh, restorable to within one snapshot interval (RPO ≈ 20 s).
 
 ### 2.2 There is no per-session fencing epoch in the Swift core
@@ -247,7 +247,7 @@ observation of a higher value.
 
 ---
 
-## 5. Wire additions (additive, capability-gated — the COVALENCE_RUNNER §11.4 recipe)
+## 5. Wire additions (additive, capability-gated — the HYDRANGEA_RUNNER §11.4 recipe)
 
 All changes are additive, decode-defaulted, and gated so old peers bounce cleanly
 (`ClientMsg` throws on unknown tags; `HostMsg` falls back to `.unknown`; new struct fields use
@@ -286,7 +286,7 @@ All changes are additive, decode-defaulted, and gated so old peers bounce cleanl
 
 Per the recipe: each new `ClientMsg`/`SyncClient.Event` case must be handled in all four exhaustive
 switches — `ConnectionHandler.messageLoop`, `SyncClient.messageLoop`, iOS `RemoteStore` (×2), iOS
-`HostConnection` — the iOS ones visible only under `xcodebuild` (COVALENCE_RUNNER §11.2). On a phone
+`HostConnection` — the iOS ones visible only under `xcodebuild` (HYDRANGEA_RUNNER §11.2). On a phone
 every new case is **inert** (a phone neither resuscitates nor is resuscitated).
 
 ---
@@ -313,9 +313,9 @@ network partition on the observer's side must never trigger a seizure) — it wa
 Among mesh members that (a) advertise `canResuscitate`, (b) hold a **complete** mirror of S
 (`heldSeq == SessionSummary.lastSeq`), and (c) can reach the relay, the resuscitator is chosen by
 a pure function — **lowest `hostID`** by default (deterministic, requires no messages), or the
-**user-designated backup host/runner** if one is configured (§9). Once the Carbon shard layer
+**user-designated backup host/runner** if one is configured (§9). Once the Hydrangea shard layer
 ships, eligibility gains a criterion and the tie-break gains a preference: prefer **replica-set
-members holding the newest mesh-durable `worktreeSnapshot` head** for S (CARBON_SHARDING §9.2),
+members holding the newest mesh-durable `worktreeSnapshot` head** for S (HYDRANGEA_SHARDING §9.2),
 then lowest `hostID`. The winner claims; others
 observe the claim (§5.4) or the bumped generation (§4) and stand down. `resuscitatingSessions:
 Set<SessionID>` is the in-memory single-flight guard, mirroring `transferringSessions`
@@ -338,8 +338,8 @@ source:
    `heldSeq < lastSeq`, top up the gap from another mirror-holder via `fetchTranscript` first.
 4. **Materialize the worktree** — `git fetch origin && git worktree add <path> <branch>` at the last
    durably-recoverable SHA (the pushed branch tip, else `baseSHA`). Wave 1 recovers committed+pushed
-   state only (§2.1); once Carbon shards are held for S, this step is replaced by the shard
-   restore (CARBON_SHARDING §9.1: apply `history` + `worktreeSnapshot` packs, branch at the
+   state only (§2.1); once Hydrangea shards are held for S, this step is replaced by the shard
+   restore (HYDRANGEA_SHARDING §9.1: apply `history` + `worktreeSnapshot` packs, branch at the
    recorded tip, re-dirty the tree and replay the index — uncommitted and staged edits
    byte-recovered).
 5. **Native memory** — if a peer can serve `<backendSessionID>.jsonl` (§5.5) place it and keep the
@@ -358,11 +358,11 @@ exactly as it does `.tombstoned`/`.ready` today.
 
 ---
 
-## 7. Deferred fidelity — **superseded by [CARBON_SHARDING.md](CARBON_SHARDING.md)**
+## 7. Deferred fidelity — **superseded by [HYDRANGEA_SHARDING.md](HYDRANGEA_SHARDING.md)**
 
 > **This section's original design (streaming whole checkpoint bundles, keep-newest-only) is
-> superseded.** The §2.1 gap is now closed by the **Carbon shard layer**, specified in full in
-> CARBON_SHARDING.md. Rationale for the redesign (CARBON_SHARDING §9): a bundle per checkpoint
+> superseded.** The §2.1 gap is now closed by the **Hydrangea shard layer**, specified in full in
+> HYDRANGEA_SHARDING.md. Rationale for the redesign (HYDRANGEA_SHARDING §9): a bundle per checkpoint
 > re-ships the entire snapshot and is opaque — no dedup across checkpoints, no set-difference
 > reconciliation, no partial backfill — whereas content-addressed shards of the *incremental
 > pack* ship only changed objects, satisfying "no constant git ops, no syncing of entire
@@ -370,21 +370,21 @@ exactly as it does `.tombstoned`/`.ready` today.
 
 What resuscitation needs to know about the shard layer:
 
-- **Producer (owning host):** `CarbonSnapshotter` — on a cadence (default 20 s while dirty) + at
+- **Producer (owning host):** `HydrangeaSnapshotter` — on a cadence (default 20 s while dirty) + at
   turn boundaries, a throwaway-index `git write-tree` snapshot capturing **both** the working
   files and the staged index (untracked captured, `.gitignore` respected; the `finalize(.auto)`
   recipe at `WorktreeManager.swift:449-476` generalized so the session branch/index are never
   touched) → thin incremental pack → ≤2 MiB encrypted content-addressed shards + a
-  generation-stamped manifest (CARBON_SHARDING §6).
-- **Mirror (replica set):** `CarbonShardStore` + `CarbonSyncCoordinator`, the
+  generation-stamped manifest (HYDRANGEA_SHARDING §6).
+- **Mirror (replica set):** `HydrangeaShardStore` + `HydrangeaSyncCoordinator`, the
   `TranscriptMirrorStore`/`TranscriptSyncCoordinator` pattern with set-difference reconciliation
-  (CARBON_SHARDING §7–8). Shards go to a deterministic **replica set** (R=2 beyond the owner,
+  (HYDRANGEA_SHARDING §7–8). Shards go to a deterministic **replica set** (R=2 beyond the owner,
   hybrid rendezvous + pinned always-on members), not to every member.
-- **Restore:** §6.3 step 4 is replaced by CARBON_SHARDING §9.1 — apply the manifest-chain packs,
+- **Restore:** §6.3 step 4 is replaced by HYDRANGEA_SHARDING §9.1 — apply the manifest-chain packs,
   branch at the recorded tip, two-tree `read-tree` to re-dirty the worktree, replay the index.
   RPO = one snapshot cadence, published honestly (§8).
 - **Fencing composes:** manifests carry `(ownerDeviceID, ownerGeneration)`; a stale-generation
-  manifest never advances a head (CARBON_SHARDING §10), so the shard layer inherits §4's fence
+  manifest never advances a head (HYDRANGEA_SHARDING §10), so the shard layer inherits §4's fence
   rather than weakening it.
 - The shard layer's `nativeTranscript` stream also supersedes the §5.5 peer-pull as the durable
   path to true `--resume` fidelity.
@@ -399,8 +399,8 @@ to committed+pushed state.
 - **Lost uncommitted work is the headline limit (wave 1).** Copy must say plainly: *"Resuscitation
   restores your session's conversation, the agent's memory, and code you had committed and pushed.
   Uncommitted edits at the moment of the crash are re-derived by the agent from its restored
-  memory, not byte-recovered"* — until the Carbon shard layer ships
-  ([CARBON_SHARDING.md](CARBON_SHARDING.md)); after it, the honest claim becomes "recovered to
+  memory, not byte-recovered"* — until the Hydrangea shard layer ships
+  ([HYDRANGEA_SHARDING.md](HYDRANGEA_SHARDING.md)); after it, the honest claim becomes "recovered to
   within one snapshot interval (~20 s)." Never imply a crash is lossless.
 - **Single-writer is protected by monotonicity, not consensus.** The correctness rests entirely on
   §4.2. The bounded overlap window (a partitioned original emitting events after the new owner
@@ -413,7 +413,7 @@ to committed+pushed state.
 - **Phones are viewers only.** A phone can *see* a session was resuscitated and *trigger* the manual
   action against an eligible Mac/runner, but never be a source or target (§1 limit 1).
 - **Credentials must already be on the resuscitator.** A rebuilt session's next turn needs the
-  agent credentials; the credential mesh (COVALENCE_RUNNER §6) already puts them on every eligible host,
+  agent credentials; the credential mesh (HYDRANGEA_RUNNER §6) already puts them on every eligible host,
   but a resuscitator lacking a kind must surface the existing `credentialNeeded` path, not fail
   silently.
 - **Thundering herd.** N eligible Macs all detecting death at once is bounded by §6.2 election +
@@ -429,7 +429,7 @@ to committed+pushed state.
 
 ---
 
-## 9. Settings surface (Settings ▸ Covalence ▸ Resuscitation)
+## 9. Settings surface (Settings ▸ Hydrangea ▸ Resuscitation)
 
 - **Master toggle** `nucleic.resuscitation.enabled` (default off in wave 1; the manual action is
   always available when a host is confirmed offline).
@@ -459,9 +459,9 @@ to committed+pushed state.
    backup; jitter + thundering-herd hardening; the "Resuscitated from <host>" UX (Mac + iOS, the
    latter `xcodebuild`-only).
 5. **Native-memory pull (§5.5)** — lift the fresh-context fallback to true `--resume` where a peer
-   can serve the native transcript. (Interim rung only — the Carbon `nativeTranscript` stream
+   can serve the native transcript. (Interim rung only — the Hydrangea `nativeTranscript` stream
    makes this durable rather than peer-luck; skip straight to 6 if sequencing allows.)
-6. **The Carbon shard layer** ([CARBON_SHARDING.md](CARBON_SHARDING.md), its own phased queue) —
+6. **The Hydrangea shard layer** ([HYDRANGEA_SHARDING.md](HYDRANGEA_SHARDING.md), its own phased queue) —
    the uncommitted-work fidelity upgrade; the largest, last, and fully additive. Its phase 4 is
    the integration point back into §6.3 step 4 and the §6.2 election preference.
 
@@ -510,9 +510,9 @@ Everything the four-lane reconnaissance surfaced, so the next agent starts from 
 
 **Trip-wires (learned from transfer's own hardening, MESH_TRANSFER Phase 5):**
 - `ClientMsg` decode **throws** on unknown tags — gate every new client→host verb on an advertised
-  `WireCapabilities` flag, or old hosts disconnect (COVALENCE_RUNNER §11.2).
+  `WireCapabilities` flag, or old hosts disconnect (HYDRANGEA_RUNNER §11.2).
 - A new `ClientMsg`/`SyncClient.Event` case breaks **four** exhaustive switches incl. two iOS ones
-  the `swift build` won't catch — build iOS with `xcodebuild` (COVALENCE_RUNNER §11.1).
+  the `swift build` won't catch — build iOS with `xcodebuild` (HYDRANGEA_RUNNER §11.1).
 - The "never runs in two places" gap the transfer review found (`transferringSessions`, tombstone
   hides from `sessionSummaries`/`snapshot`, refuses `sendInput`) is *exactly* the property the fence
   must give resuscitation — port that discipline, don't reinvent it (MESH_TRANSFER Phase 5 hardening).

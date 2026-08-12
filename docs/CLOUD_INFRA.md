@@ -7,7 +7,7 @@
 > `cloud/nucleic-edge/src/{room,relayEnroll,relayToken}.ts`), and the host-side relay client and
 > transport selection shipped (`RelayTransport` — whose `defaultBaseURL` is that relay host —
 > `RelayAccess`, `SyncHost`). The runner path is written against it end-to-end (see
-> [COVALENCE_RUNNER.md](COVALENCE_RUNNER.md) §0 and
+> [HYDRANGEA_RUNNER.md](HYDRANGEA_RUNNER.md) §0 and
 > [REMOTE_AGENT_LOGIN.md](REMOTE_AGENT_LOGIN.md) §10 — Linux runners enrol, pair and stream
 > turns through the relay). Phase C **push is shipped code-side**: worker
 > `src/{push,apns}.ts`, host `PushRelayClient` (`Sources/NucleicCore/Sync/PushRelayClient.swift`),

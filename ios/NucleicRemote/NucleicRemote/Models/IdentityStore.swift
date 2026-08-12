@@ -21,7 +21,7 @@ struct PairedHost: Codable, Equatable {
     var transport: String?
     var tailnetHost: String?
     var tailnetPort: UInt16?
-    /// Covalence Relay bootstrap (mesh P2): the host's room, this device's membership
+    /// Hydrangea Relay bootstrap (mesh P2): the host's room, this device's membership
     /// token, and an optional base-URL override. Set from the pairing QR and refreshed by
     /// the host's `relayMembership` push on every connect; nil while the host has the relay
     /// method off (records predating the relay decode them as nil).

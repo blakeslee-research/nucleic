@@ -6,7 +6,7 @@
 > Linux/macOS-verified, with its native Windows integration gate still pending**,
 > **item 12's first portable presentation-model slice is implemented and Linux-verified,
 > with the actual WinUI project/XAML still pending**,
-> and **M0 + M1 (a) both complete**: the whole Windows manifest builds and NucleicCarbonTests
+> and **M0 + M1 (a) both complete**: the whole Windows manifest builds and NucleicHydrangeaTests
 > passes on Windows 11 amd64, and the wslc API is verified against a live service. See "Execution
 > status" below for per-item state, and §13.1 for the wslc findings. This
 > document is the working spec for the native Windows port. It is written to be
@@ -26,7 +26,7 @@
 Work began in worktree `keen-river-gecko-yexx` and has continued in normal dev worktrees.
 Verification tiers used below:
 **[macOS ✓]** full host build and/or named suites green on a real Mac; **[Linux ✓]**
-`nucleicd` build + `NucleicProtocolTests`/`NucleicCarbonTests` green under Swift 6.2.1
+`nucleicd` build + `NucleicProtocolTests`/`NucleicHydrangeaTests` green under Swift 6.2.1
 Linux; **[Windows ✓]** built and/or tested on a real Windows 11 amd64 box via
 `windows/build.ps1` (the tier that replaced the old **[CI-pending]** marker once hardware
 became available, 2026-07-29). The full macOS suite state:
@@ -63,7 +63,7 @@ until the §4.2 DPAPI `CredentialStore` lands). ~10 call-site files collapsed to
 code. Constraints honored (audit findings): absent `kSecAttrService` is load-bearing (most
 items have none — a default service would orphan them); `ControlAuth`'s Darwin and Linux key
 names deliberately differ and both are preserved; `ClaudeLoginKeychain`'s Linux leg stays
-Claude's own credentials file; `CarbonKeyEscrow` (iCloud-synchronizable) stays OUTSIDE the
+Claude's own credentials file; `HydrangeaKeyEscrow` (iCloud-synchronizable) stays OUTSIDE the
 protocol. No `list` yet — no consumer exists; add with its first caller.
 
 **Item 4 — SandboxEngine seam. Done [macOS ✓][Linux ✓].**
@@ -231,7 +231,7 @@ touched suites green)][Windows leg CI-pending].** Five new files under
   host that suspends mid-turn kills the agent, the container and the sync link at once — but
   it reads the same `nucleic.power.blockSleep` key, so one lever governs both.
 - `WindowsFileIO.swift` — `MoveFileExW(REPLACE_EXISTING|WRITE_THROUGH)` for
-  `CarbonShardStore.atomicWrite`: the CRT's `rename` *fails* on an existing destination, which
+  `HydrangeaShardStore.atomicWrite`: the CRT's `rename` *fails* on an existing destination, which
   for a content-addressed store turns every idempotent re-write into an error.
 - Shared seams: `SecretFile.swift` (owner-only create/write/restrict — the POSIX legs are the
   byte-identical `FileManager` calls they replaced, ~12 credential sites retargeted) and
@@ -253,10 +253,10 @@ its control endpoint is a BSD-socket listener with a `DispatchSource` signal han
 `swift test` builds every declared target). `FileWatcher` from the §4.3 table proved
 unnecessary — see the table's note.
 
-**M0 gap closed, 2026-07-29 — the WHOLE Windows manifest builds, and NucleicCarbonTests
+**M0 gap closed, 2026-07-29 — the WHOLE Windows manifest builds, and NucleicHydrangeaTests
 runs.** `build.ps1 -Target core -Test` compiled *every* declared target on Windows 11 amd64
-— `NucleicCore`, `nucleic-hostd`, `NucleicProtocolC`, `nucleic-smoke`, `NucleicCarbonTests`
-— and ran 74 Carbon tests, of which 61 passed on the first attempt. All 13 failures had a
+— `NucleicCore`, `nucleic-hostd`, `NucleicProtocolC`, `nucleic-smoke`, `NucleicHydrangeaTests`
+— and ran 74 Hydrangea tests, of which 61 passed on the first attempt. All 13 failures had a
 single cause, and it was a **port bug, not a gap**: `GitRunner` has its own spawn path, and
 item 9 taught only `ChildProcess` to PATH-search, leaving `GitRunner` pointing at
 `/usr/bin/env`. Windows has no such file, so every `git` invocation failed with corelibs'
@@ -278,7 +278,7 @@ shims in place. That was the M0/M2 risk the whole plan was sequenced around, and
 behind us: the port is no longer speculative on the Swift side. Consequences recorded in the
 tooling — the `core` job's `swift build --target NucleicCore` step is **required** on x64
 (ARM64 stays `continue-on-error`, no ARM64 box has run it), and `build.ps1` no longer bills a
-core failure as an expected gap. `swift test --filter NucleicCarbonTests` stays a per-step
+core failure as an expected gap. `swift test --filter NucleicHydrangeaTests` stays a per-step
 probe on both arches, because it builds EVERY declared target — `nucleic-hostd`,
 `NucleicProtocolC`, `nucleic-smoke` — which are items 10+ work, not NucleicCore.
 
@@ -350,7 +350,7 @@ path, and transcript projection entry points are present.
   header entry points. A live PowerShell-hosted C# P/Invoke smoke loaded that PE, created and
   closed a client, persisted all three identity files, observed `NP_INVALID_STATE` (`-2`) for
   an intent before connect, projected a canonical `pong` to `{"splices":[],"version":1}`, and
-  freed the returned string. `NucleicCarbonTests` passed 83/83. The protocol suite passed
+  freed the returned string. `NucleicHydrangeaTests` passed 83/83. The protocol suite passed
   302/303 on its first run; the only miss was the 16 MiB RUDP loopback reaching the old
   30-second test deadline. It failed identically in isolation, then passed with a larger timing
   probe; Linux measured completion at ~33.7 seconds, so the committed budget is 60 seconds.
@@ -534,7 +534,7 @@ which is how §13.2's findings were obtained).
   `os.Logger` shim, so shared call sites compile unchanged on non-Darwin. **This is the
   template for `WindowsSupport.swift`.**
 - `Sources/nucleicd/` (645 LOC: `Nucleicd.swift`, `ControlEndpoint.swift`) is a proven
-  headless host over `NucleicCore` for Linux (the Covalence Cloud Runner): one `AppStore`
+  headless host over `NucleicCore` for Linux (the Hydrangea Cloud Runner): one `AppStore`
   graph, `startSyncServer()`, pairing mint, signal-driven shutdown. **This is the template
   for `nucleic-hostd`.**
 - `NucleicProtocol` builds for macOS, iOS, and Linux already. On non-Apple platforms it
@@ -936,7 +936,7 @@ Everything else — `session.ensure`/`terminate`, `image.*`, `container.create`/
   (excluded on non-Windows), the `NucleicProtocolC` dynamic-library target/product, and
   the `nucleic-hostd` executable target.
 - `nucleicd` is excluded from the Windows manifest (`nonWindowsTargets` /
-  `nonWindowsProducts`, item 9). It is the Covalence *runner* host; Windows has `nucleic-hostd`,
+  `nonWindowsProducts`, item 9). It is the Hydrangea *runner* host; Windows has `nucleic-hostd`,
   and `ControlEndpoint.swift` is a BSD-socket listener whose libc ladder has no Windows arm,
   with a `DispatchSource` signal handler in `Nucleicd.swift`. Since `swift test` builds every
   declared target, leaving it in would mean porting a daemon Windows will never run.
@@ -965,8 +965,8 @@ DACL via `SecretFile`; the DPAPI layer adds encryption at rest on top of the sam
 Retarget the ~24 `Security` call sites (~14 files) onto the protocol; macOS behavior
 unchanged. Files: `KeychainOwnedAccess.swift`, `Claude/ClaudeLoginKeychain.swift`,
 `Claude/ClaudeCredentialBroker.swift`, `Codex/CodexAuthFile.swift`,
-`Codex/CodexCredentialBroker.swift`, `Carbon/CarbonKeyCustody.swift`,
-`Carbon/CarbonCrypto.swift`, `Git/GitHubCredentials.swift`, `HeartbeatReporter.swift`,
+`Codex/CodexCredentialBroker.swift`, `Hydrangea/HydrangeaKeyCustody.swift`,
+`Hydrangea/HydrangeaCrypto.swift`, `Git/GitHubCredentials.swift`, `HeartbeatReporter.swift`,
 `ControlAuth.swift`, `SubscriptionUsage.swift`, `Sync/HostIdentityStore.swift`,
 `Sync/CredentialProvider.swift`, `Sync/RunnerCredentialVault.swift`,
 `Sync/PushRelayClient.swift`, `Sync/RelayAccess.swift`, `Sync/RunnerPoolClient.swift`
@@ -983,11 +983,11 @@ excluded anyway). Land Darwin-first like the SandboxEngine seam.
 | `WindowsDNSSD.swift` | Bonjour advertise/browse | dnsapi.dll `DnsServiceRegister`/`DnsServiceBrowse`/`DnsServiceResolve` (WinSDK module) for `_nucleic._tcp` with the pairing TXT payload. Fallback documented: in-process NIO mDNS responder if dnsapi TXT limits bite. |
 | `WindowsSignals.swift` **[landed]** | `pid_t`, `SIGKILL`/`SIGTERM`/`SIGINT` (ucrt has no SIGKILL and no `kill`) | Module-internal stand-in declarations, so ~30 shared call sites keep their POSIX spelling. In a file that does NOT import WinSDK, so it can't collide with ucrt's own SIGINT/SIGTERM. |
 | `ProcessTree.swift` **[landed]** | POSIX signal semantics in `ChildProcess.sendSignal`; the `hostProcessTable`/CPU/IO samplers | Assign every host child to a **Job Object** at spawn (`CreateJobObjectW` + `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, attached right after `Process.run()` — corelibs exposes no creation flags). SIGKILL → `TerminateJobObject`/`TerminateProcess` **with exit code 137**, so `Backend.isSIGKILL` reads a killed host command the same on every platform; SIGTERM/SIGINT → `GenerateConsoleCtrlEvent`, then job-terminate after grace. Process table via Toolhelp, CPU via `GetProcessTimes`, I/O via `GetProcessIoCounters`. (Container processes get real POSIX signals via wslc — no shim needed there.) |
-| `FilePermissions.swift` **[landed]** | `chmod 0600` / `posixPermissions` hardening (~12 sites: `Carbon/CarbonKeyCustody.swift`, `Claude/ClaudeLoginKeychain.swift`, `SessionController.swift`, `Codex/{CodexCredentialBroker,CodexAuthFile}.swift`, `Sync/{CredentialProvider,RunnerCredentialVault}.swift`, `Git/GitHubCredentials.swift`, `LinuxSupport.swift`'s file secret store) | `SetEntriesInAclW` + `SetNamedSecurityInfoW` protected single-ACE DACL, behind the shared `SecretFile` (`createDirectory` / `write` / `restrictToOwner` / `createEmptyFile`) that both platforms call. The unix-socket `chmod`s in `ClaudeTokenProxy`/`MCPApprovalServer` are NOT retargeted — those paths don't exist on Windows. |
+| `FilePermissions.swift` **[landed]** | `chmod 0600` / `posixPermissions` hardening (~12 sites: `Hydrangea/HydrangeaKeyCustody.swift`, `Claude/ClaudeLoginKeychain.swift`, `SessionController.swift`, `Codex/{CodexCredentialBroker,CodexAuthFile}.swift`, `Sync/{CredentialProvider,RunnerCredentialVault}.swift`, `Git/GitHubCredentials.swift`, `LinuxSupport.swift`'s file secret store) | `SetEntriesInAclW` + `SetNamedSecurityInfoW` protected single-ACE DACL, behind the shared `SecretFile` (`createDirectory` / `write` / `restrictToOwner` / `createEmptyFile`) that both platforms call. The unix-socket `chmod`s in `ClaudeTokenProxy`/`MCPApprovalServer` are NOT retargeted — those paths don't exist on Windows. |
 | ~~`FileWatcher.swift`~~ **[not needed]** | — | The `DispatchSource` uses attributed here to file watching are socket **accept** sources (`MCPApprovalServer`, `ClaudeTokenProxy`), and both already sit behind platform legs — NIO on Windows, Darwin-only respectively. Nothing in NucleicCore watches a file with `DispatchSource`. |
 | `PowerBlocker.swift` **[landed]** | `NucleicPowerHelper` + `SleepBlocker` | `SetThreadExecutionState(ES_CONTINUOUS \| ES_SYSTEM_REQUIRED)` held while a turn is in flight; released on idle and at shutdown. Driven from a 5-second main-actor tick in hostd over `store.localTurnInFlightCount` (headless has no `onChange`); one thread throughout, because the state dies with its thread. Default-**on** (see the item-9 status note), same `nucleic.power.blockSleep` key as the Mac. |
 | `WindowsEnvironment.swift` **[landed]** — the `LoginShellEnv` / `LoginShellPATH` Windows legs | POSIX login-shell probing; `setenv`/`unsetenv` | No shell probe: a Windows process is born with the merged machine+user environment, so `LoginShellEnv.resolve` returns nil. `LoginShellPATH` instead reads `HKLM\…\Session Manager\Environment` + `HKCU\Environment` (an installer's PATH edit is invisible to a running host otherwise) and splits/joins on `;` — splitting a Windows PATH on `:` shreds every `C:\…` entry. Also supplies `setenv`/`unsetenv` over `SetEnvironmentVariableW`. |
-| `WindowsFileIO.swift` **[landed]** | `write temp → fsync → rename(2)` (`CarbonShardStore`) | `MoveFileExW(REPLACE_EXISTING \| WRITE_THROUGH)`. The CRT's `rename` fails when the destination exists, which for a content-addressed store would turn every idempotent re-write into an error; `WRITE_THROUGH` buys back what `fsync` did. |
+| `WindowsFileIO.swift` **[landed]** | `write temp → fsync → rename(2)` (`HydrangeaShardStore`) | `MoveFileExW(REPLACE_EXISTING \| WRITE_THROUGH)`. The CRT's `rename` fails when the destination exists, which for a content-addressed store would turn every idempotent re-write into an error; `WRITE_THROUGH` buys back what `fsync` did. |
 | `WindowsSupport.swift` **[landed]** | `/usr/bin/env` PATH resolution in `ChildProcess` | `windowsResolveExecutable` — PATH × PATHEXT, against the same widened PATH the child will get. `Process` resolves `executableURL` against the cwd, so a bare `git` would otherwise spawn `<cwd>\git`. |
 
 ### 4.4 Storage & paths
@@ -1432,7 +1432,7 @@ the Trusted Signing cert.
 Swift 6.3-windows (pinned in `windows/props/swift-version.txt`, x64 + arm64 toolchains;
 the pin has a floor — the hosted runners' VS 2026 STL hard-errors STL1000 on a bundled
 clang older than 20, which rules out Swift 6.2.x)
-builds `NucleicProtocol`; `NucleicProtocolTests` + `NucleicCarbonTests` (the designated
+builds `NucleicProtocol`; `NucleicProtocolTests` + `NucleicHydrangeaTests` (the designated
 cross-platform suites, `Package.swift:391-401`) green on hosted `windows-2025` (x64) and
 `windows-11-arm` runners, including GRDB/SQLite linkage.
 *Exit: `windows.yml` green on both arches; corelibs/toolchain gap list filed as issues.*
@@ -2257,7 +2257,7 @@ readOnly)` — no cache mode, no metadata option.
 touches the Windows legs:
 
 ```powershell
-./windows/build.ps1 -Target core -Test      # every declared target + NucleicCarbonTests
+./windows/build.ps1 -Target core -Test      # every declared target + NucleicHydrangeaTests
 ./windows/build.ps1 -Target protocol -Test  # the wire layer under the protocol-only manifest
 ./windows/build.ps1 -Target broker          # the C# contract tests
 ```
@@ -2279,7 +2279,7 @@ there first. §14.1 below is kept as the design record for whenever a runner bec
 
 ### 14.1-and-below: the original CI plan (retained, not in force)
 
-- **Every CI run (from M0):** `NucleicProtocolTests` + `NucleicCarbonTests` on Windows
+- **Every CI run (from M0):** `NucleicProtocolTests` + `NucleicHydrangeaTests` on Windows
   x64 + ARM64; the full macOS suite must stay green through the Darwin-first
   SandboxEngine/SecretStore refactors; DLL golden fixtures from Swift and C#.
 - **Broker:** C# unit tests against a fake `IWslc`; Swift `WslcBrokerClient` tests against
@@ -2416,7 +2416,7 @@ machine has none. Note that `%LOCALAPPDATA%\vcpkg` itself is vcpkg's per-user *d
 
 ```powershell
 ./windows/build.ps1 -Target protocol -Test    # the required leg
-./windows/build.ps1 -Target core -Test         # full manifest + NucleicCarbonTests
+./windows/build.ps1 -Target core -Test         # full manifest + NucleicHydrangeaTests
 ./windows/build.ps1 -Target broker            # C# contract tests, no Swift
 ./windows/build.ps1 -Target core -Persist     # + make plain `swift build` work forever
 ```
@@ -2528,7 +2528,7 @@ rather than porting the libtailscale fd plumbing.
 | Intelligence seam | `Sources/NucleicCore/Intelligence.swift`, `AFMRequestQueue.swift` |
 | wslc API — measured surface + findings | `docs/WINDOWS_PORT.md` §1.5, §13.1; `windows/spikes/WslcApiDump/FacadeAssumptions.cs` |
 | wslc COM interfaces (open source) | `microsoft/WSL`: `src/windows/service/inc/WSLCCompat.idl` (stable, SDK-facing) and `src/windows/service/inc/wslc.idl` (internal, what the CLI uses) |
-| Contracts docs | `docs/VSOCK_CONTROL_PLANE.md`, `docs/CONTAINER_ISOLATION.md`, `docs/NAROS.md`, `docs/NASH.md`, `docs/RUNTIME_ARCHITECTURE.md`, `docs/COVALENCE_RUNNER.md` |
+| Contracts docs | `docs/VSOCK_CONTROL_PLANE.md`, `docs/CONTAINER_ISOLATION.md`, `docs/NAROS.md`, `docs/NASH.md`, `docs/RUNTIME_ARCHITECTURE.md`, `docs/HYDRANGEA_RUNNER.md` |
 | Release pipeline references | `scripts/package-app.sh`, `scripts/release-macos.sh`, `cloud/nucleic-updates`, `.github/workflows/{naros,sandbox-image}.yml` |
 
 External references: [WSL container overview](https://learn.microsoft.com/en-us/windows/wsl/wsl-container) ·

@@ -144,7 +144,7 @@ public enum ClaudeLoginKeychain {
     // `~/.claude/.credentials.json`, exactly where the Linux `claude` CLI keeps its login. The
     // reconciliation semantics above (newest-wins by `expiresAt`, never fabricate, never
     // downgrade) apply unchanged; only the hub moves from the Keychain to that file. Credentials
-    // arrive here via the sealed credential mesh (COVALENCE_RUNNER §6).
+    // arrive here via the sealed credential mesh (HYDRANGEA_RUNNER §6).
 
     /// Claude's credentials file on Linux (`$CLAUDE_CONFIG_DIR` honored like the CLI does).
     static var linuxCredentialsFile: URL {
