@@ -58,6 +58,16 @@ let hydrangeaContinuityTarget: Target = .target(
     name: "HydrangeaContinuity",
     dependencies: ["HydrangeaProtocol"])
 
+let hydrangeaNodeTarget: Target = .target(
+    name: "HydrangeaNode",
+    dependencies: [
+        "HydrangeaProtocol",
+        "HydrangeaTailnet",
+        "HydrangeaMesh",
+        "HydrangeaCore",
+        "HydrangeaContinuity",
+    ])
+
 let protocolTestsTarget: Target = .testTarget(
     name: "HydrangeaProtocolTests",
     dependencies: ["HydrangeaProtocol"])
@@ -75,6 +85,10 @@ let hydrangeaMeshTestsTarget: Target = .testTarget(
         "HydrangeaTailnet",
     ])
 
+let hydrangeaNodeTestsTarget: Target = .testTarget(
+    name: "HydrangeaNodeTests",
+    dependencies: ["HydrangeaNode", "HydrangeaProtocol"])
+
 let package = Package(
     name: "Hydrangea",
     platforms: [.macOS("27.0"), .iOS("18.1")],
@@ -84,6 +98,7 @@ let package = Package(
         .library(name: "HydrangeaMesh", targets: ["HydrangeaMesh"]),
         .library(name: "HydrangeaCore", targets: ["HydrangeaCore"]),
         .library(name: "HydrangeaContinuity", targets: ["HydrangeaContinuity"]),
+        .library(name: "HydrangeaNode", targets: ["HydrangeaNode"]),
     ],
     dependencies: [
         .package(url: "https://github.com/apple/swift-crypto.git", from: "3.0.0"),
@@ -98,9 +113,11 @@ let package = Package(
         hydrangeaMeshTarget,
         hydrangeaCoreTarget,
         hydrangeaContinuityTarget,
+        hydrangeaNodeTarget,
         protocolTestsTarget,
         hydrangeaTestsTarget,
         hydrangeaMeshTestsTarget,
+        hydrangeaNodeTestsTarget,
     ] + (tailscaleKitAvailable
         ? [.binaryTarget(
             name: "TailscaleKit",

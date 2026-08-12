@@ -1481,6 +1481,13 @@ public final class AppStore: ConflictArbiter {
     /// connected iPhone via `SyncHost`, which consumes this stream. Set lazily on the first
     /// `hostBroadcasts()` call; `broadcast(_:)` is a no-op until then.
     private var syncBroadcastContinuation: AsyncStream<HostBroadcast>.Continuation?
+    /// Immutable process-host rollout selection. Every AppStore-backed executable resolves the
+    /// same precedence at construction, before any lifecycle entry point can run.
+    public let hydrangeaNodeRollout: HydrangeaNodeRollout
+    @ObservationIgnored var hydrangeaNode: HydrangeaNode?
+    @ObservationIgnored var hydrangeaNodeEventsTask: Task<Void, Never>?
+    var hydrangeaNodePairingWindowID: UUID?
+    var hydrangeaInboundPairingRequestID: UUID?
     /// Display name advertised to paired devices (the Mac's name).
     public var syncHostName: String = "Mac"
 
@@ -1500,7 +1507,7 @@ public final class AppStore: ConflictArbiter {
     public var meshAutoApprovePairing: Bool = false
 
     /// The running sync server (nil when remote access is off).
-    private var syncHost: SyncHost?
+    var syncHost: SyncHost?
     private var syncListener: (any SyncListener)?
     /// The child listeners behind `syncListener` (a composite on tailnet), kept for the
     /// pairing QR's connection hints: the LAN port is OS-assigned, the tailnet port fixed.
@@ -1529,14 +1536,14 @@ public final class AppStore: ConflictArbiter {
     private var relayAccess: RelayAccess?
     /// The connection methods whose listeners actually came up (⊆ the Settings selection).
     /// Snapshotted at `startSyncServer`; changing the checkboxes restarts the server.
-    public private(set) var syncActiveTransports: Set<SyncTransportHint> = []
+    public internal(set) var syncActiveTransports: Set<SyncTransportHint> = []
     /// Per-method start failures for the Settings status rows ("Tailnet: login pending…").
     /// A method missing here and present in `syncActiveTransports` is healthy.
-    public private(set) var syncTransportHealth: [SyncTransportHint: String] = [:]
+    public internal(set) var syncTransportHealth: [SyncTransportHint: String] = [:]
     /// The canonical host identifier (full SHA-256 of the host static key) advertised in
     /// `Welcome.host.hostID` — rename-proof, unlike `syncHostName`. Set when the sync
     /// server loads the host identity.
-    public private(set) var syncHostID: String?
+    public internal(set) var syncHostID: String?
     /// The merged fleet feed (mesh casting), oldest-first — every origin's activity casts this
     /// host holds (its own and mirrored peers'). Seeded from the durable cast table at launch
     /// (`seedActivityFeed`), appended live from publish/ingest. The bell renders it reversed.
@@ -1631,23 +1638,23 @@ public final class AppStore: ConflictArbiter {
     @ObservationIgnored
     private lazy var localDeviceFingerprint: String = HostIdentityStore.loadOrCreate().fingerprint
     /// Whether the iPhone remote server is currently listening.
-    public private(set) var syncRunning = false
+    public internal(set) var syncRunning = false
     /// The embedded Tailscale node's state, for Settings ▸ Remote (nil = not running).
-    public private(set) var tailnetStatus: String?
+    public internal(set) var tailnetStatus: String?
     /// The Tailscale interactive-login URL while the node waits for a browser login (a
     /// first tailnet start with no auth key). Settings auto-opens it and shows a button.
-    public private(set) var tailnetLoginURL: URL?
+    public internal(set) var tailnetLoginURL: URL?
     /// Single-flight guard for `startSyncServer`: the tailnet path can await for many
     /// seconds (node login — minutes for a browser login), and the `syncHost == nil` check
     /// alone doesn't cover that window. A stop requested mid-start is honored at the
     /// commit points. Public read-only so the Settings toggle can show the in-flight start
     /// as ON instead of snapping back for the whole login window.
-    public private(set) var syncStartInFlight = false
-    private var syncStopRequested = false
+    public internal(set) var syncStartInFlight = false
+    var syncStopRequested = false
     /// The active pairing QR string to render (nil unless an "Add iPhone" window is open).
-    public private(set) var pairingQR: String?
+    public internal(set) var pairingQR: String?
     /// Labels of currently paired devices (for the Settings list).
-    public private(set) var pairedDevices: [PairedDevice] = []
+    public internal(set) var pairedDevices: [PairedDevice] = []
     /// The Mac-side mesh dialer (mesh P4): keeps outbound connections to paired sibling Macs
     /// while the sync server runs. Its lifecycle rides `startSyncServer`/`stopSyncServer`.
     private var peerClient: PeerClient?
@@ -1659,7 +1666,7 @@ public final class AppStore: ConflictArbiter {
     private var tailnetAddressTask: Task<Void, Never>?
     /// The shared paired-device store the running sync server + peer dialer both use (mesh "join").
     /// Held here so the roster merge / gossip can read and mutate it. Rides the server lifecycle.
-    private var syncPairedStore: (any PairedDeviceStore)?
+    var syncPairedStore: (any PairedDeviceStore)?
     /// The last roster we gossiped, to skip a redundant re-push when nothing actually changed
     /// (breaks a two-node re-gossip ping-pong — the merge already reports no-change, this guards
     /// the membership-changed callers too).
@@ -1823,7 +1830,7 @@ public final class AppStore: ConflictArbiter {
 
     /// Devices holding a live *inbound* connection right now (they dialed us) — refreshed on
     /// every mesh change, so the peers list can show presence for a Mac we can't dial back.
-    public private(set) var inboundConnectedDeviceIDs: Set<String> = []
+    public internal(set) var inboundConnectedDeviceIDs: Set<String> = []
     /// Single-flight guard for `reconcileSupersededMacIdentities` — it tombstones + reconciles,
     /// which re-enters the mesh-refresh path; the guard keeps two overlapping calls from racing.
     private var reconcilingSupersededIdentities = false
@@ -1844,7 +1851,7 @@ public final class AppStore: ConflictArbiter {
     /// A Mac is mid-pairing and needs the user's confirm (mesh P4 — pairing a Mac grants it
     /// control of this one, so QR possession alone isn't enough). Drives a dialog on the
     /// pairing sheet; `resolveMacPairing` answers it.
-    public private(set) var pendingMacPairRequest: MacPairRequest?
+    public internal(set) var pendingMacPairRequest: MacPairRequest?
     /// Inbound transfers stranded at `.ready` by a relaunch (mesh P5) — staged + verified here, but
     /// the source vanished before commit. The UI offers each an "Activate anyway" / "Discard".
     /// Populated by `recoverInterruptedTransfers`; cleared as the user resolves each.
@@ -2710,6 +2717,8 @@ public final class AppStore: ConflictArbiter {
         now: @escaping @Sendable () -> Date = { Date() },
         backendFactory: @escaping BackendFactory
     ) {
+        self.hydrangeaNodeRollout = Self.hydrangeaNodeRolloutOverride
+            ?? HydrangeaNodeRollout.resolve()
         self.database = database
         // Same `database as? …` shape the cast store uses: a metadata store that doesn't persist
         // shell events just leaves the Hydrashell Viewer in-memory-only (docs/HYDRASHELL.md §9.4). The explicit
@@ -14899,6 +14908,11 @@ public final class AppStore: ConflictArbiter {
 
     // MARK: - Sync server lifecycle (iPhone remote access)
 
+    var hydrangeaNodePairedStoreURL: URL {
+        transcriptsDir.deletingLastPathComponent()
+            .appendingPathComponent("paired-devices.json")
+    }
+
     /// Start remote access on launch. Hydrangea is a mandatory, always-on feature, so this starts
     /// the sync server unconditionally — there is no user toggle to gate it. Called once from the
     /// app's startup task; needed on every launch because the sync server's running state is
@@ -14920,6 +14934,18 @@ public final class AppStore: ConflictArbiter {
     /// node login for seconds, and a toggle-off or method change during that window is
     /// honored at the commit point).
     public func startSyncServer(additionalListeners: [any SyncListener] = []) async {
+        switch hydrangeaNodeRollout {
+        case .legacy:
+            await legacyStartSyncServer(additionalListeners: additionalListeners)
+        case .server, .client, .replicationProducer:
+            let node = hydrangeaNodeForStart(additionalListeners: additionalListeners)
+            await node.restartTransports(resolvedHydrangeaTransportSelection())
+            await node.start()
+            await foldHydrangeaNode(snapshot: await node.diagnostics.serverSnapshot())
+        }
+    }
+
+    private func legacyStartSyncServer(additionalListeners: [any SyncListener] = []) async {
         guard syncHost == nil, !syncStartInFlight else {
             // A follow-up start while one is already in flight supersedes any stop that raced
             // in between (restartIfRunning's stop→start pair landing mid-start): the in-flight
@@ -14935,7 +14961,8 @@ public final class AppStore: ConflictArbiter {
             syncStopRequested = false
         }
         if syncHostName == "Mac" { syncHostName = Host.current().localizedName ?? "Mac" }
-        let identity = HostIdentityStore.loadOrCreate()
+        let identity = Self.hydrangeaLegacyIdentityLoaderOverride?()
+            ?? HostIdentityStore.loadOrCreate()
         syncHostID = identity.hostID
         // Persist paired-device pins to disk so they survive a sync-server restart (notably a
         // canary auto-update relaunch); an in-memory store forgot every phone on each launch,
@@ -15754,6 +15781,16 @@ public final class AppStore: ConflictArbiter {
     /// finds the node already registered and just binds its listener. A no-op while a sync
     /// start is already in flight (that path brings the node up itself).
     public func startTailnetNode() async {
+        switch hydrangeaNodeRollout {
+        case .legacy:
+            await legacyStartTailnetNode()
+        case .server, .client, .replicationProducer:
+            await hydrangeaNodeForStart(additionalListeners: [])
+                .restartTransports(resolvedHydrangeaTransportSelection())
+        }
+    }
+
+    private func legacyStartTailnetNode() async {
         guard TailnetSupport.isBuiltIn, !syncStartInFlight else { return }
         syncTransportHealth[.tailnet] = nil
         do {
@@ -15771,6 +15808,16 @@ public final class AppStore: ConflictArbiter {
     /// remote access is off. A no-op once remote access is running — the sync server owns the
     /// node's lifecycle then, and `stopSyncServer` tears it down.
     public func stopTailnetNode() async {
+        switch hydrangeaNodeRollout {
+        case .legacy:
+            await legacyStopTailnetNode()
+        case .server, .client, .replicationProducer:
+            await hydrangeaNodeForStart(additionalListeners: [])
+                .restartTransports(resolvedHydrangeaTransportSelection())
+        }
+    }
+
+    private func legacyStopTailnetNode() async {
         guard !syncRunning, syncTailnetListener == nil else { return }
         await TailnetNode.shared.stop()
         tailnetStatus = nil
@@ -15779,6 +15826,17 @@ public final class AppStore: ConflictArbiter {
     }
 
     public func stopSyncServer() async {
+        switch hydrangeaNodeRollout {
+        case .legacy:
+            await legacyStopSyncServer()
+        case .server, .client, .replicationProducer:
+            guard let hydrangeaNode else { return }
+            await hydrangeaNode.stop()
+            await foldHydrangeaNode(snapshot: await hydrangeaNode.diagnostics.serverSnapshot())
+        }
+    }
+
+    private func legacyStopSyncServer() async {
         // A start may be mid-flight (node login); it checks this at its commit point and
         // abandons what it brought up.
         if syncStartInFlight { syncStopRequested = true }
@@ -15828,12 +15886,39 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
+    func stopHydrangeaNodeClientSlice() async {
+        syncStopRequested = true
+        peerPresenceTask?.cancel()
+        peerPresenceTask = nil
+        cloudTombstonePruneTask?.cancel()
+        cloudTombstonePruneTask = nil
+        cloudPeerDisconnectedSince = [:]
+        tailnetAddressTask?.cancel()
+        tailnetAddressTask = nil
+        transcriptSyncTicker?.cancel()
+        transcriptSyncTicker = nil
+        transcriptSyncCoordinator = nil
+        // Hydrangea: replication dies with the mesh; the producer keeps running (mandatory, D17
+        // — a mesh of one still snapshots locally).
+        hydrangeaService.deactivateReplication()
+        await peerClient?.stop()
+        peerClient = nil
+        meshPeers = []
+        #if canImport(Network)
+        syncLANBrowser?.stop()
+        syncLANBrowser = nil
+        meshPathMonitor?.stop()
+        meshPathMonitor = nil
+        #endif
+        lastGossipedRoster = nil
+    }
+
     /// Bring up the mesh dialer alongside the sync server (mesh P4): this Mac is a host to
     /// its phones *and* a client of its paired sibling Macs, sharing one identity and one
     /// paired-device store across both roles. `host` is the just-committed `SyncHost` — the
     /// commit token: if a `stopSyncServer` raced our post-commit awaits (`syncHost` is no longer
     /// this one), the client we built is orphaned, so we stop it instead of publishing it.
-    private func startPeerClient(
+    func startPeerClient(
         identity: DeviceIdentity, store: any PairedDeviceStore, host: SyncHost
     ) async {
         // Bonjour rediscovery for sibling Macs (mesh LAN reconnect), live only while the LAN method
@@ -16229,6 +16314,20 @@ public final class AppStore: ConflictArbiter {
     /// pending request's `deviceID` so a stale answer (the request already resolved/withdrawn, or a
     /// different Mac is now pending) is ignored.
     public func respondToMacPairing(deviceID: String, approve: Bool) async {
+        switch hydrangeaNodeRollout {
+        case .legacy:
+            await legacyRespondToMacPairing(deviceID: deviceID, approve: approve)
+        case .server, .client, .replicationProducer:
+            guard pendingMacPairRequest?.deviceID == deviceID,
+                  let requestID = hydrangeaInboundPairingRequestID,
+                  let hydrangeaNode
+            else { return }
+            await hydrangeaNode.respondToInboundPairing(
+                HydrangeaInboundPairingResponse(requestID: requestID, approved: approve))
+        }
+    }
+
+    private func legacyRespondToMacPairing(deviceID: String, approve: Bool) async {
         guard pendingMacPairRequest?.deviceID == deviceID else { return }
         resolveMacPairing(approve)
     }
@@ -16258,6 +16357,22 @@ public final class AppStore: ConflictArbiter {
     /// LAN is up (Bonjour is only a fallback), plus the tailnet IP + fixed port when the
     /// tailnet is on — the phone tries LAN first and falls back to the tailnet.
     public func beginPairing() async {
+        switch hydrangeaNodeRollout {
+        case .legacy:
+            await legacyBeginPairing()
+        case .server, .client, .replicationProducer:
+            guard let hydrangeaNode else { return }
+            do {
+                let window = try await hydrangeaNode.openPairingWindow()
+                hydrangeaNodePairingWindowID = window.id
+                pairingQR = window.qrString
+            } catch {
+                lastError = "Couldn't begin pairing: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func legacyBeginPairing() async {
         guard let syncHost else { return }
         let tailnetActive = syncActiveTransports.contains(.tailnet) && syncTailnetListener != nil
         let addrs = tailnetActive ? await TailnetNode.shared.addresses : nil
@@ -16302,6 +16417,17 @@ public final class AppStore: ConflictArbiter {
     }
 
     public func endPairing() async {
+        switch hydrangeaNodeRollout {
+        case .legacy:
+            await legacyEndPairing()
+        case .server, .client, .replicationProducer:
+            guard let hydrangeaNode, let id = hydrangeaNodePairingWindowID else { return }
+            await hydrangeaNode.closePairingWindow(id: id)
+            await foldHydrangeaNode(snapshot: await hydrangeaNode.diagnostics.serverSnapshot())
+        }
+    }
+
+    private func legacyEndPairing() async {
         await syncHost?.cancelPairing()
         pairingQR = nil
         resolveMacPairing(false)  // closing the window answers a pending confirm with "no"
@@ -16312,7 +16438,12 @@ public final class AppStore: ConflictArbiter {
         // Mesh "join" group-wide revoke: tombstone (not just remove) so the death rides gossip and
         // other members drop the device too — and can't re-introduce it. The pin is gone, so its
         // next handshake to us fails `.unauthorized`; it also stops being dialed.
-        await syncHost?.tombstone(deviceID: deviceID)
+        switch hydrangeaNodeRollout {
+        case .legacy:
+            await syncHost?.tombstone(deviceID: deviceID)
+        case .server, .client, .replicationProducer:
+            await hydrangeaNode?.revokePairedDevice(id: deviceID)
+        }
         await peerClient?.reconcile()
         // Drop every transcript mirror synced from the revoked device (full-transcript mesh sync)
         // — a single directory removal; we no longer trust or serve its history.
@@ -16350,7 +16481,7 @@ public final class AppStore: ConflictArbiter {
     /// Hydrangea Mesh Viewer log at all. Scoped to non-session-owning kinds (phones): a Mac peer's
     /// connect/disconnect is already logged from the dialer's presence stream, and double-logging an
     /// inbound+outbound Mac would just be noise. Runs on the main actor alongside `meshDiag`.
-    private func recordInboundDeviceChanges(from old: Set<String>, to new: Set<String>) {
+    func recordInboundDeviceChanges(from old: Set<String>, to new: Set<String>) {
         guard old != new else { return }
         let byID = Dictionary(
             pairedDevices.map { ($0.deviceID, $0) }, uniquingKeysWith: { a, _ in a })
@@ -16376,6 +16507,25 @@ public final class AppStore: ConflictArbiter {
     /// restarts on the fresh identity afterward — every existing pairing QR/relay room is invalidated
     /// regardless, so this is a clean re-mint (fresh identity, empty roster), not a silent bounce.
     public func resetHydrangeaMeshConfig() async {
+        switch hydrangeaNodeRollout {
+        case .legacy:
+            await legacyResetHydrangeaMeshConfig()
+        case .server, .client, .replicationProducer:
+            let node = hydrangeaNodeForStart(additionalListeners: [])
+            for device in pairedDevices {
+                await mirrorStore.removeSource(device.deviceID)
+                try? await castStore?.removeCasts(origin: device.deviceID)
+            }
+            pairedDevices = []
+            RelayRoomCredentialStore.clear()
+            syncHostID = nil
+            await node.resetIdentityAndPairings()
+            await node.start()
+            await foldHydrangeaNode(snapshot: await node.diagnostics.serverSnapshot())
+        }
+    }
+
+    private func legacyResetHydrangeaMeshConfig() async {
         await stopSyncServer()
         for device in pairedDevices {
             await mirrorStore.removeSource(device.deviceID)
@@ -16415,7 +16565,7 @@ public final class AppStore: ConflictArbiter {
 
     // MARK: - Sync host bridge support
 
-    private func broadcast(_ event: HostBroadcast) {
+    func broadcast(_ event: HostBroadcast) {
         syncBroadcastContinuation?.yield(event)
     }
 
@@ -16462,7 +16612,15 @@ public final class AppStore: ConflictArbiter {
         set.insert(.relay)
         SyncTransportSetting.saveEnabled(set)
         guard syncRunning else { return }
-        Task { await self.stopSyncServer(); await self.startSyncServer() }
+        switch hydrangeaNodeRollout {
+        case .legacy:
+            Task { await self.stopSyncServer(); await self.startSyncServer() }
+        case .server, .client, .replicationProducer:
+            Task {
+                await self.hydrangeaNode?.restartTransports(
+                    self.resolvedHydrangeaTransportSelection())
+            }
+        }
     }
 
     /// The model/effort catalog projected to paired phones. Injected by the app layer at

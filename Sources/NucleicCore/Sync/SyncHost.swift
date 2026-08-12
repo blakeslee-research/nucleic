@@ -39,6 +39,9 @@ public actor SyncHost {
     /// link is never falsely dropped; slightly above the client's own 55s deadline so the client
     /// reconnects first and this is the backstop. Tests shrink it.
     private let connectionLivenessDeadline: Duration
+    /// An owning node supplies an explicit policy. Legacy callers omit it and retain the ambient
+    /// `DirectPathSetting` behavior byte-for-byte.
+    private let directPathEnabled: Bool?
 
     /// Phones we push Live Activity updates to (UX_IOS §5.3): device id → its activity's APNS
     /// update token. Kept across disconnects on purpose — the whole point is to refresh the
@@ -120,7 +123,8 @@ public actor SyncHost {
         relayMembership: (@Sendable (_ deviceID: String) async -> WireRelayMembership?)? = nil,
         dedupGrace: Duration = .seconds(2),
         reconnectNudgeGrace: Duration = .seconds(3),
-        connectionLivenessDeadline: Duration = .seconds(60)
+        connectionLivenessDeadline: Duration = .seconds(60),
+        directPathEnabled: Bool? = nil
     ) {
         self.identity = identity
         self.bridge = bridge
@@ -130,6 +134,7 @@ public actor SyncHost {
         self.dedupGrace = dedupGrace
         self.reconnectNudgeGrace = reconnectNudgeGrace
         self.connectionLivenessDeadline = connectionLivenessDeadline
+        self.directPathEnabled = directPathEnabled
     }
 
     // MARK: - Lifecycle
@@ -167,7 +172,8 @@ public actor SyncHost {
         // never-upgrading session behaves byte-for-byte as before. `transport` still reads
         // `.relay` through the mux, so nothing downstream (LAN-drop nudge, dedup) changes.
         var channel: any FrameChannel = connection
-        if connection.transport == .relay, DirectPathSetting.enabled() {
+        if connection.transport == .relay,
+           directPathEnabled ?? DirectPathSetting.enabled() {
             channel = MultipathFrameChannel(primary: connection)
         }
         let handler = ConnectionHandler(
@@ -183,7 +189,7 @@ public actor SyncHost {
     /// upgrade attempt for the connection; every reply routes back through the handler's
     /// sealed sender so the signaling never leaves the Noise session.
     func handleDirectOffer(_ offer: DirectPunchOffer, from handler: ConnectionHandler) async {
-        guard DirectPathSetting.enabled(),
+        guard directPathEnabled ?? DirectPathSetting.enabled(),
               let mux = handler.muxChannel, mux.canAttachDirect,
               directUpgraders[handler.id] == nil
         else {

@@ -203,11 +203,35 @@ MESH_TEST_FILES = (
     "SyncTransportSettingTests.swift",
 )
 
+NODE_FILES = (
+    "HydrangeaHostDelegate.swift",
+    "HydrangeaNode.swift",
+    "HydrangeaNodeConfiguration.swift",
+    "HydrangeaNodeDiagnostics.swift",
+    "HydrangeaNodePairing.swift",
+    "Server/HydrangeaServerBridgeAdapter.swift",
+    "Server/HydrangeaServerLifecycle.swift",
+    "Server/HydrangeaTransportManager.swift",
+)
+
+NODE_TEST_FILES = (
+    "HydrangeaNodeDTOCodingTests.swift",
+    "HydrangeaNodePairingTests.swift",
+    "HydrangeaNodeServerTests.swift",
+    "HydrangeaNodeTestSupport.swift",
+)
+
 PROTOCOL_RENAMES = (("HydrangeaProtocol", "NucleicProtocol"),)
 CORE_TEST_RENAMES = PROTOCOL_RENAMES + (("HydrangeaCore", "NucleicCore"),)
 MESH_RENAMES = PROTOCOL_RENAMES + (
     ("HydrangeaTailnet", "NucleicTailnet"),
     ("HydrangeaMesh", "NucleicCore"),
+)
+NODE_RENAMES = PROTOCOL_RENAMES + (
+    ("HydrangeaTailnet", "NucleicTailnet"),
+    ("HydrangeaMesh", "NucleicCore"),
+    ("HydrangeaCore", "NucleicCore"),
+    ("HydrangeaContinuity", "NucleicCore"),
 )
 
 
@@ -219,6 +243,8 @@ class TreeMapping:
     files: tuple[str, ...]
     hydrangea_ignored: tuple[str, ...] = ()
     monorepo_ignored: tuple[str, ...] = ()
+    hydrangea_scan_excluded_subtrees: tuple[str, ...] = ()
+    monorepo_scan_excluded_subtrees: tuple[str, ...] = ()
     module_renames: tuple[tuple[str, str], ...] = ()
     scan_monorepo_root: bool = True
 
@@ -267,6 +293,8 @@ TREE_MAPPINGS = (
         "hydrangea/Tests/HydrangeaCoreTests",
         "Tests/NucleicHydrangeaTests",
         CORE_TEST_FILES,
+        # Node is independently and exhaustively scanned by the narrower Node test root below.
+        monorepo_scan_excluded_subtrees=("Node",),
         module_renames=CORE_TEST_RENAMES,
     ),
     TreeMapping(
@@ -322,6 +350,24 @@ TREE_MAPPINGS = (
         # NucleicCoreTests contains many unrelated app tests. The explicit file tuple is the
         # complete monorepo-side scope; Hydrangea is still scanned for unmapped additions.
         scan_monorepo_root=False,
+    ),
+    TreeMapping(
+        "node sources",
+        "hydrangea/Sources/HydrangeaNode",
+        "Sources/NucleicCore/Node",
+        NODE_FILES,
+        hydrangea_ignored=(
+            # Documented package-only compatibility shim.
+            "Support/LegacyNodePaths.swift",
+        ),
+        module_renames=NODE_RENAMES,
+    ),
+    TreeMapping(
+        "node tests",
+        "hydrangea/Tests/HydrangeaNodeTests",
+        "Tests/NucleicHydrangeaTests/Node",
+        NODE_TEST_FILES,
+        module_renames=NODE_RENAMES,
     ),
 )
 
@@ -396,6 +442,7 @@ DELIBERATE_EXCLUSIONS = (
     "hydrangea/Sources/HydrangeaMesh/Support/NucleicProtocolNamespace.swift (old-module namespace alias for SyncHostBridge)",
     "hydrangea/Sources/HydrangeaMesh/Support/SyncHostBridgeTypes.swift (three app-fused bridge types extracted with provenance)",
     "hydrangea/Sources/HydrangeaMesh/Support/TransferChannel.swift (transfer protocol declarations extracted with provenance)",
+    "hydrangea/Sources/HydrangeaNode/Support/LegacyNodePaths.swift (package-only compatibility shim)",
     "hydrangea/Package.swift",
     "hydrangea/README.md",
     "hydrangea/docs/**",
@@ -440,6 +487,96 @@ PINNED_FILE_DIFFERENCES = {
             "one monorepo test module split across mesh and core targets",
         ),
     ),
+    (
+        "hydrangea/Sources/HydrangeaNode/HydrangeaHostDelegate.swift",
+        "Sources/NucleicCore/Node/HydrangeaHostDelegate.swift",
+    ): (
+        (
+            "import HydrangeaProtocol\nimport HydrangeaMesh\n",
+            "import NucleicProtocol\n",
+            "package protocol and mesh imports collapse to protocol inside NucleicCore",
+        ),
+    ),
+    (
+        "hydrangea/Sources/HydrangeaNode/HydrangeaNodePairing.swift",
+        "Sources/NucleicCore/Node/HydrangeaNodePairing.swift",
+    ): (
+        (
+            "import HydrangeaProtocol\nimport HydrangeaMesh\n",
+            "import NucleicProtocol\n",
+            "package protocol and mesh imports collapse to protocol inside NucleicCore",
+        ),
+    ),
+    (
+        "hydrangea/Sources/HydrangeaNode/Server/HydrangeaServerBridgeAdapter.swift",
+        "Sources/NucleicCore/Node/Server/HydrangeaServerBridgeAdapter.swift",
+    ): (
+        (
+            "import HydrangeaProtocol\nimport HydrangeaMesh\n",
+            "import NucleicProtocol\n",
+            "package protocol and mesh imports collapse to protocol inside NucleicCore",
+        ),
+    ),
+    (
+        "hydrangea/Sources/HydrangeaNode/Server/HydrangeaServerLifecycle.swift",
+        "Sources/NucleicCore/Node/Server/HydrangeaServerLifecycle.swift",
+    ): (
+        (
+            "import HydrangeaProtocol\nimport HydrangeaMesh\n",
+            "import NucleicProtocol\n",
+            "package protocol and mesh imports collapse to protocol inside NucleicCore",
+        ),
+    ),
+    (
+        "hydrangea/Sources/HydrangeaNode/Server/HydrangeaTransportManager.swift",
+        "Sources/NucleicCore/Node/Server/HydrangeaTransportManager.swift",
+    ): (
+        (
+            "import HydrangeaProtocol\nimport HydrangeaTailnet\nimport HydrangeaMesh\n",
+            "import NucleicProtocol\nimport NucleicTailnet\n",
+            "package protocol, tailnet, and mesh imports collapse inside NucleicCore",
+        ),
+    ),
+    (
+        "hydrangea/Tests/HydrangeaNodeTests/HydrangeaNodeDTOCodingTests.swift",
+        "Tests/NucleicHydrangeaTests/Node/HydrangeaNodeDTOCodingTests.swift",
+    ): (
+        (
+            "import HydrangeaProtocol\n@testable import HydrangeaNode\n",
+            "import NucleicProtocol\n@testable import NucleicCore\n",
+            "package protocol and node test imports collapse to monorepo modules",
+        ),
+    ),
+    (
+        "hydrangea/Tests/HydrangeaNodeTests/HydrangeaNodePairingTests.swift",
+        "Tests/NucleicHydrangeaTests/Node/HydrangeaNodePairingTests.swift",
+    ): (
+        (
+            "import HydrangeaProtocol\nimport HydrangeaMesh\n@testable import HydrangeaNode\n",
+            "import NucleicProtocol\n@testable import NucleicCore\n",
+            "package protocol, mesh, and node test imports collapse inside NucleicCore",
+        ),
+    ),
+    (
+        "hydrangea/Tests/HydrangeaNodeTests/HydrangeaNodeServerTests.swift",
+        "Tests/NucleicHydrangeaTests/Node/HydrangeaNodeServerTests.swift",
+    ): (
+        (
+            "import HydrangeaProtocol\nimport HydrangeaMesh\n@testable import HydrangeaNode\n",
+            "import NucleicProtocol\n@testable import NucleicCore\n",
+            "package protocol, mesh, and node test imports collapse inside NucleicCore",
+        ),
+    ),
+    (
+        "hydrangea/Tests/HydrangeaNodeTests/HydrangeaNodeTestSupport.swift",
+        "Tests/NucleicHydrangeaTests/Node/HydrangeaNodeTestSupport.swift",
+    ): (
+        (
+            "import HydrangeaProtocol\nimport HydrangeaMesh\n@testable import HydrangeaNode\n",
+            "import NucleicProtocol\n@testable import NucleicCore\n",
+            "package protocol, mesh, and node test imports collapse inside NucleicCore",
+        ),
+    ),
 }
 
 EXPECTED_GROUP_COUNTS = {
@@ -451,6 +588,8 @@ EXPECTED_GROUP_COUNTS = {
     "continuity sources": 2,
     "mesh sources": 20,
     "mesh tests": 14,
+    "node sources": 8,
+    "node tests": 4,
 }
 
 
@@ -738,9 +877,19 @@ def main() -> int:
     # copies fails until the manifest is deliberately extended.
     for group in TREE_MAPPINGS:
         expected = set(group.files)
-        for side, root_relative, ignored in (
-            ("Hydrangea", group.hydrangea_root, set(group.hydrangea_ignored)),
-            ("monorepo", group.monorepo_root, set(group.monorepo_ignored)),
+        for side, root_relative, ignored, scan_excluded_subtrees in (
+            (
+                "Hydrangea",
+                group.hydrangea_root,
+                set(group.hydrangea_ignored),
+                group.hydrangea_scan_excluded_subtrees,
+            ),
+            (
+                "monorepo",
+                group.monorepo_root,
+                set(group.monorepo_ignored),
+                group.monorepo_scan_excluded_subtrees,
+            ),
         ):
             if side == "monorepo" and not group.scan_monorepo_root:
                 continue
@@ -748,7 +897,15 @@ def main() -> int:
             if not root.is_dir():
                 # Mapped files already reported the missing tree; avoid duplicate noise.
                 continue
-            unexpected = files_under(root) - expected - ignored
+            scanned = files_under(root)
+            for subtree in scan_excluded_subtrees:
+                prefix = subtree.rstrip("/") + "/"
+                scanned = {
+                    relative
+                    for relative in scanned
+                    if relative != subtree and not relative.startswith(prefix)
+                }
+            unexpected = scanned - expected - ignored
             for relative in sorted(unexpected):
                 drifted += 1
                 unmapped += 1
