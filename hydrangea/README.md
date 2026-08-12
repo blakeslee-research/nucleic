@@ -23,12 +23,12 @@ is specified in [`docs/HYDRANGEA_SDK_DESIGN.md`](docs/HYDRANGEA_SDK_DESIGN.md).
 
 | Target | What it is |
 | --- | --- |
-| `NucleicProtocol` | The portable wire layer: CBOR codec, Noise handshake and secure channel, frame channels, relay and direct-path transports, the message envelope, and the full wire vocabulary (including `HydrangeaMessages`). Type and module names are kept exactly as they are in the monorepo so imports stay verbatim on both sides. |
-| `NucleicTailnet` | Tailnet transport support. |
+| `HydrangeaProtocol` | The portable wire layer: CBOR codec, Noise handshake and secure channel, frame channels, relay and direct-path transports, the message envelope, and the full wire vocabulary (including `HydrangeaMessages`). Module targets are renamed to `Hydrangea*` per [`HYDRANGEA_SDK_DESIGN.md` §2.1](docs/HYDRANGEA_SDK_DESIGN.md#21-rename-map-first-implementation-step); type names and frozen literals remain unchanged, and parallel-period comparisons use the normalized diffing described in [§8.2](docs/HYDRANGEA_SDK_DESIGN.md#82-parallel-period-drift-policy). |
+| `HydrangeaTailnet` | Tailnet transport support. |
 | `HydrangeaCore` | The durability and locking engine: `HydrangeaService`, `HydrangeaCrypto`, `HydrangeaShardStore`, `HydrangeaManifest`, `HydrangeaPayload`, `HydrangeaPlacement`, `HydrangeaSnapshotter`, `HydrangeaRestore`, `HydrangeaSyncCoordinator`, `HydrangeaCadence`, `HydrangeaKeyCustody`, `HydrangeaLockManager`, `HydrangeaLockLedger`, `HydrangeaLockFence`, plus the Support shims that stand in for monorepo-only facilities. |
 | `HydrangeaContinuity` | Mesh dispatch queue and session mirror. |
-| `NucleicProtocolTests` | Wire-layer tests, including the golden ABI corpus under `fixtures/protocol-abi/v1`. That corpus is **byte-frozen**: it exists to catch accidental wire changes, so never regenerate it casually — a regenerated fixture that "fixes" a failing test has usually just erased the evidence of a mesh-splitting change. |
-| `NucleicHydrangeaTests` | Durability and locking tests. |
+| `HydrangeaProtocolTests` | Wire-layer tests, including the golden ABI corpus under `fixtures/protocol-abi/v1`. That corpus is **byte-frozen**: it exists to catch accidental wire changes, so never regenerate it casually — a regenerated fixture that "fixes" a failing test has usually just erased the evidence of a mesh-splitting change. |
+| `HydrangeaCoreTests` | Durability and locking tests. |
 
 ## Building & testing
 
@@ -36,7 +36,7 @@ is specified in [`docs/HYDRANGEA_SDK_DESIGN.md`](docs/HYDRANGEA_SDK_DESIGN.md).
 - Platforms: macOS 27, iOS 18.1 — and Linux is fully supported.
 - `swift package resolve`, `swift build`, `swift test`
 - Verified extraction baseline: 432 tests in 46 suites (348 tests / 36 suites in
-  `NucleicProtocolTests`; 84 tests / 10 suites in `NucleicHydrangeaTests`).
+  `HydrangeaProtocolTests`; 84 tests / 10 suites in `HydrangeaCoreTests`).
 - Suggested CI command, per monorepo convention: `swift test --disable-automatic-resolution`
 - The **`git` executable is a runtime requirement**: snapshot and restore shell out to `git`.
 
@@ -102,15 +102,16 @@ persistence protocols such as `MeshDispatchPersisting`.
 
 | Here | Monorepo origin |
 | --- | --- |
-| `Sources/NucleicProtocol` | `Sources/NucleicProtocol` |
-| `Sources/NucleicTailnet` | `Sources/NucleicTailnet` |
+| `Sources/HydrangeaProtocol` | `Sources/NucleicProtocol` |
+| `Sources/HydrangeaTailnet` | `Sources/NucleicTailnet` |
 | `Sources/HydrangeaCore` | `Sources/NucleicCore/Hydrangea/` plus named helpers from the `NucleicCore` root and its Windows sources |
 | `Sources/HydrangeaContinuity` | `Sources/NucleicCore/Cast/` |
-| `Tests/` | `Tests/NucleicProtocolTests`, `Tests/NucleicHydrangeaTests` |
+| `Tests/HydrangeaProtocolTests`, `Tests/HydrangeaCoreTests` | `Tests/NucleicProtocolTests`, `Tests/NucleicHydrangeaTests` |
 | `fixtures/` | `fixtures/protocol-abi` |
 | `docs/` | `docs/` |
 
-Copies are **verbatim**, with three exceptions:
+Shared copies are compared with the module-name normalization described in §8.2. Apart from the
+Hydrangea-side target-directory and module-import renames, differences are limited to:
 
 1. New files that exist only here — `Package.swift`, this README, and extraction shims (each
    marked with a `// Extraction shim` comment).

@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// The owner-side Hydrangea producer (docs/HYDRANGEA_SHARDING.md §6): captures a live session
 /// worktree's uncommitted state (two trees, D10), the branch history origin doesn't have, and

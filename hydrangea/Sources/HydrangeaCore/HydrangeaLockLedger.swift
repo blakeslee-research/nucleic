@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// One event in a project's **lock ledger** (docs/HYDRANGEA_SHARDING.md §17.2) — the manifest
 /// payload of the `lock` stream (`payloadKind = .lockEvent`, usually one shard). The ledger is

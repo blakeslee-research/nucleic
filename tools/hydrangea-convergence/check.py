@@ -1,0 +1,634 @@
+#!/usr/bin/env python3
+"""Check normalized convergence between Hydrangea and its monorepo copies."""
+
+from __future__ import annotations
+
+import argparse
+import difflib
+import re
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable
+
+
+# This is intentionally an allowlist, not a runtime-discovered mapping. Adding a moved file
+# requires a reviewed manifest change; otherwise the checker reports it as unmapped drift.
+PROTOCOL_FILES = (
+    "ActivityScale.swift",
+    "ActivityShading.swift",
+    "AgentEvent.swift",
+    "Approval.swift",
+    "AskUserQuestion.swift",
+    "CBOR/CBORDecoder.swift",
+    "CBOR/CBOREncoder.swift",
+    "CBOR/CBORValue.swift",
+    "CBOR/WireFraming.swift",
+    "CodexUsage.swift",
+    "CoreIdentifiers.swift",
+    "ExitPlanMode.swift",
+    "GrokUsage.swift",
+    "Intelligence/IntelligenceSliderMath.swift",
+    "Intelligence/PromptPurpose.swift",
+    "JSONValue.swift",
+    "LockDigest.swift",
+    "Noise/NoiseHandshake.swift",
+    "Noise/NoisePrimitives.swift",
+    "Noise/SecureChannel.swift",
+    "PlanReview.swift",
+    "QueuedMessage.swift",
+    "QuotaDuration.swift",
+    "StreakState.swift",
+    "SubscriptionPlan.swift",
+    "Sync/AgentLoginMessages.swift",
+    "Sync/CastLedger.swift",
+    "Sync/CastMessages.swift",
+    "Sync/CredentialFreshness.swift",
+    "Sync/Dashboard.swift",
+    "Sync/Direct/DirectCandidates.swift",
+    "Sync/Direct/DirectSocketShim.swift",
+    "Sync/Direct/DirectUpgrade.swift",
+    "Sync/Direct/MultipathFrameChannel.swift",
+    "Sync/Direct/PunchEngine.swift",
+    "Sync/Direct/RUDPFrameChannel.swift",
+    "Sync/Direct/StunClient.swift",
+    "Sync/Direct/UDPSocket.swift",
+    "Sync/FrameChannel.swift",
+    "Sync/Handshake.swift",
+    "Sync/HydrangeaMessages.swift",
+    "Sync/IntelligenceCatalog.swift",
+    "Sync/IntelligenceDelegation.swift",
+    "Sync/LiveActivity.swift",
+    "Sync/MeshCastChannels.swift",
+    "Sync/MeshDispatch.swift",
+    "Sync/MessageEnvelope.swift",
+    "Sync/ModelCatalog.swift",
+    "Sync/ModelOutput.swift",
+    "Sync/NIOClientFrameChannel.swift",
+    "Sync/PeerTypes.swift",
+    "Sync/ProtocolJSON.swift",
+    "Sync/RelayEnrollment.swift",
+    "Sync/RelayEnvelope.swift",
+    "Sync/RelayTransport.swift",
+    "Sync/ReleaseChannel.swift",
+    "Sync/RunnerMessages.swift",
+    "Sync/SealedCredential.swift",
+    "Sync/StatusProjections.swift",
+    "Sync/SyncClient.swift",
+    "Sync/SyncTransportHint.swift",
+    "Sync/SyncedSettings.swift",
+    "Sync/ToolSummarySync.swift",
+    "Sync/TranscriptSyncMessages.swift",
+    "Sync/TransferMessages.swift",
+    "Sync/WireMessages.swift",
+    "Telemetry/Heartbeat.swift",
+    "TokenCount.swift",
+    "WindowsEnvironment.swift",
+)
+
+TAILNET_FILES = (
+    "FDFrameChannel.swift",
+    "TailnetListener.swift",
+    "TailnetNode.swift",
+    "TailnetSupport.swift",
+)
+
+PROTOCOL_TEST_FILES = (
+    "ActivityScaleTests.swift",
+    "ActivityShadingTests.swift",
+    "AgentLoginMessageTests.swift",
+    "CBORTests.swift",
+    "CastWireTests.swift",
+    "CodexUsageTests.swift",
+    "ComposerTypingTests.swift",
+    "CoreTypesTests.swift",
+    "DirectUpgradeLoopbackTests.swift",
+    "GrokUsageTests.swift",
+    "HeartbeatTests.swift",
+    "HydrangeaWireTests.swift",
+    "IntelligenceCatalogTests.swift",
+    "LiveActivitySnapshotTests.swift",
+    "LockDigestTests.swift",
+    "MeshDispatchScorerTests.swift",
+    "ModelOutputTests.swift",
+    "MultipathChannelTests.swift",
+    "NoiseTests.swift",
+    "PairingPayloadTransportTests.swift",
+    "ProtocolABIFixtureTests.swift",
+    "ProtocolJSONTests.swift",
+    "PunchEngineTests.swift",
+    "RUDPTests.swift",
+    "RelayEnrollmentTests.swift",
+    "RelayEnvelopeTests.swift",
+    "RelayTransportTests.swift",
+    "RunnerMessagesTests.swift",
+    "StreakStateTests.swift",
+    "StunTests.swift",
+    "TranscriptSyncWireTests.swift",
+    "WireMessageTests.swift",
+)
+
+CORE_FILES = (
+    "HydrangeaCadence.swift",
+    "HydrangeaCrypto.swift",
+    "HydrangeaKeyCustody.swift",
+    "HydrangeaLockFence.swift",
+    "HydrangeaLockLedger.swift",
+    "HydrangeaLockManager.swift",
+    "HydrangeaManifest.swift",
+    "HydrangeaPayload.swift",
+    "HydrangeaPlacement.swift",
+    "HydrangeaRestore.swift",
+    "HydrangeaService.swift",
+    "HydrangeaShardStore.swift",
+    "HydrangeaSnapshotter.swift",
+    "HydrangeaSyncCoordinator.swift",
+)
+
+CORE_TEST_FILES = (
+    "HydrangeaCadenceTests.swift",
+    "HydrangeaCryptoTests.swift",
+    "HydrangeaLockFenceTests.swift",
+    "HydrangeaLockLedgerTests.swift",
+    "HydrangeaManifestTests.swift",
+    "HydrangeaPlacementTests.swift",
+    "HydrangeaServiceTests.swift",
+    "HydrangeaShardStoreTests.swift",
+    "HydrangeaSnapshotRestoreTests.swift",
+    "HydrangeaSyncCoordinatorTests.swift",
+)
+
+CONTINUITY_FILES = (
+    "HydrangeaSessionMirror.swift",
+    "MeshDispatchQueue.swift",
+)
+
+
+@dataclass(frozen=True)
+class TreeMapping:
+    label: str
+    hydrangea_root: str
+    monorepo_root: str
+    files: tuple[str, ...]
+    hydrangea_ignored: tuple[str, ...] = ()
+    monorepo_ignored: tuple[str, ...] = ()
+
+
+TREE_MAPPINGS = (
+    TreeMapping(
+        "protocol sources",
+        "hydrangea/Sources/HydrangeaProtocol",
+        "Sources/NucleicProtocol",
+        PROTOCOL_FILES,
+    ),
+    TreeMapping(
+        "tailnet sources",
+        "hydrangea/Sources/HydrangeaTailnet",
+        "Sources/NucleicTailnet",
+        TAILNET_FILES,
+    ),
+    TreeMapping(
+        "protocol tests",
+        "hydrangea/Tests/HydrangeaProtocolTests",
+        "Tests/NucleicProtocolTests",
+        PROTOCOL_TEST_FILES,
+    ),
+    TreeMapping(
+        "core sources",
+        "hydrangea/Sources/HydrangeaCore",
+        "Sources/NucleicCore/Hydrangea",
+        CORE_FILES,
+        hydrangea_ignored=(
+            # Four relocated helpers are compared by EXPLICIT_FILE_MAPPINGS below.
+            "Support/FilePermissions.swift",
+            "Support/PortableLogging.swift",
+            "Support/SecretFile.swift",
+            "Support/WindowsFileIO.swift",
+            # Deliberately divergent extraction shims.
+            "Support/ConflictDetector.swift",
+            "Support/GitRunner.swift",
+            "Support/TransferGit.swift",
+        ),
+    ),
+    TreeMapping(
+        "core tests",
+        "hydrangea/Tests/HydrangeaCoreTests",
+        "Tests/NucleicHydrangeaTests",
+        CORE_TEST_FILES,
+    ),
+    TreeMapping(
+        "continuity sources",
+        "hydrangea/Sources/HydrangeaContinuity",
+        "Sources/NucleicCore/Cast",
+        CONTINUITY_FILES,
+        hydrangea_ignored=("WireSessionSummary.swift",),
+        monorepo_ignored=(
+            # These Cast files have not moved to Hydrangea yet; §8.2 covers only moved code.
+            "CastPersistence.swift",
+            "MeshDebugLog.swift",
+            "MeshDiagnostics.swift",
+            "MeshGraph.swift",
+            "MeshMessaging.swift",
+        ),
+    ),
+)
+
+# These helpers are byte-for-byte shared, but their locations do not have a common tree root.
+EXPLICIT_FILE_MAPPINGS = (
+    (
+        "hydrangea/Sources/HydrangeaCore/Support/SecretFile.swift",
+        "Sources/NucleicCore/SecretFile.swift",
+    ),
+    (
+        "hydrangea/Sources/HydrangeaCore/Support/PortableLogging.swift",
+        "Sources/NucleicCore/PortableLogging.swift",
+    ),
+    (
+        "hydrangea/Sources/HydrangeaCore/Support/WindowsFileIO.swift",
+        "Sources/NucleicCore/Windows/WindowsFileIO.swift",
+    ),
+    (
+        "hydrangea/Sources/HydrangeaCore/Support/FilePermissions.swift",
+        "Sources/NucleicCore/Windows/FilePermissions.swift",
+    ),
+)
+
+# Auditable exclusions outside or within the covered roots. The scoped ignored entries above
+# make directory-addition detection exact; this list documents why divergent Hydrangea files
+# and non-source package material are outside the convergence gate.
+DELIBERATE_EXCLUSIONS = (
+    "hydrangea/Sources/HydrangeaCore/Support/GitRunner.swift",
+    "hydrangea/Sources/HydrangeaCore/Support/ConflictDetector.swift",
+    "hydrangea/Sources/HydrangeaCore/Support/TransferGit.swift (TransferGitProbe shim)",
+    "hydrangea/Sources/HydrangeaContinuity/WireSessionSummary.swift",
+    "hydrangea/Package.swift",
+    "hydrangea/README.md",
+    "hydrangea/docs/**",
+)
+
+# The ABI test must follow the renamed directory layout to find its source under test. These are
+# exact, byte-pinned differences rather than general normalization rules: if either expected line
+# changes, the pair drifts. All other bytes in the file remain comparable.
+PINNED_FILE_DIFFERENCES = {
+    (
+        "hydrangea/Tests/HydrangeaProtocolTests/ProtocolABIFixtureTests.swift",
+        "Tests/NucleicProtocolTests/ProtocolABIFixtureTests.swift",
+    ): (
+        (
+            "        .deletingLastPathComponent() // HydrangeaProtocolTests\n",
+            "        .deletingLastPathComponent() // NucleicProtocolTests\n",
+            "test-target name in comment",
+        ),
+        (
+            '            "Sources/HydrangeaProtocol/Sync/MessageEnvelope.swift")\n',
+            '            "Sources/NucleicProtocol/Sync/MessageEnvelope.swift")\n',
+            "renamed source path literal used by the fixture test",
+        ),
+    )
+}
+
+# Normalize the authoritative Hydrangea copy back to the live monorepo's module names.
+# Replacements are limited to import declarations and qualified module references in Swift code.
+INVERSE_MODULE_RENAMES = {
+    "HydrangeaProtocol": "NucleicProtocol",
+    "HydrangeaTailnet": "NucleicTailnet",
+    "HydrangeaCore": "NucleicCore",
+    "HydrangeaProtocolTests": "NucleicProtocolTests",
+    "HydrangeaCoreTests": "NucleicHydrangeaTests",
+}
+
+EXPECTED_GROUP_COUNTS = {
+    "protocol sources": 69,
+    "tailnet sources": 4,
+    "protocol tests": 32,
+    "core sources": 14,
+    "core tests": 10,
+    "continuity sources": 2,
+}
+
+IMPORT_RE = re.compile(
+    r"(?m)(^|(?<=\n))([ \t]*(?:(?:@testable|@_exported|@_implementationOnly)[ \t]+)?"
+    r"import[ \t]+(?:(?:typealias|struct|class|enum|protocol|let|var|func)[ \t]+)?)"
+    r"(" + "|".join(map(re.escape, INVERSE_MODULE_RENAMES)) + r")\b"
+)
+QUALIFIED_RE = re.compile(
+    r"\b(" + "|".join(map(re.escape, INVERSE_MODULE_RENAMES)) + r")\b(?=[ \t]*\.)"
+)
+
+
+def normalize_code_chunk(chunk: str) -> str:
+    chunk = IMPORT_RE.sub(
+        lambda match: match.group(1)
+        + match.group(2)
+        + INVERSE_MODULE_RENAMES[match.group(3)],
+        chunk,
+    )
+    return QUALIFIED_RE.sub(
+        lambda match: INVERSE_MODULE_RENAMES[match.group(1)], chunk
+    )
+
+
+def normalize_hydrangea_source(source: str) -> str:
+    """Normalize module references while leaving comments and string literals untouched."""
+    output: list[str] = []
+    code_start = 0
+    index = 0
+    block_comment_depth = 0
+
+    def flush_code(end: int) -> None:
+        nonlocal code_start
+        output.append(normalize_code_chunk(source[code_start:end]))
+
+    while index < len(source):
+        if block_comment_depth:
+            if source.startswith("/*", index):
+                block_comment_depth += 1
+                output.append("/*")
+                index += 2
+            elif source.startswith("*/", index):
+                block_comment_depth -= 1
+                output.append("*/")
+                index += 2
+                if not block_comment_depth:
+                    code_start = index
+            else:
+                output.append(source[index])
+                index += 1
+            continue
+
+        if source.startswith("//", index):
+            flush_code(index)
+            newline = source.find("\n", index)
+            if newline == -1:
+                output.append(source[index:])
+                return "".join(output)
+            output.append(source[index : newline + 1])
+            index = newline + 1
+            code_start = index
+            continue
+
+        if source.startswith("/*", index):
+            flush_code(index)
+            output.append("/*")
+            index += 2
+            block_comment_depth = 1
+            continue
+
+        # Swift strings may be ordinary, multiline, or raw (#"..."#, ##"""..."""##).
+        hashes = 0
+        while index + hashes < len(source) and source[index + hashes] == "#":
+            hashes += 1
+        quote_at = index + hashes
+        if quote_at < len(source) and source[quote_at] == '"':
+            flush_code(index)
+            triple = source.startswith('"""', quote_at)
+            opener_length = hashes + (3 if triple else 1)
+            terminator = ('"""' if triple else '"') + ("#" * hashes)
+            cursor = index + opener_length
+            while cursor < len(source):
+                if hashes == 0 and source[cursor] == "\\":
+                    cursor = min(cursor + 2, len(source))
+                    continue
+                if source.startswith(terminator, cursor):
+                    cursor += len(terminator)
+                    break
+                cursor += 1
+            output.append(source[index:cursor])
+            index = cursor
+            code_start = index
+            continue
+
+        index += 1
+
+    if not block_comment_depth:
+        flush_code(len(source))
+    return "".join(output)
+
+
+def apply_pinned_differences(
+    hydrangea_text: str,
+    monorepo_text: str,
+    hydrangea_path: str,
+    monorepo_path: str,
+) -> tuple[str, str, tuple[str, ...]]:
+    """Mask exact structural differences, refusing to mask an unexpected line."""
+    pinned = PINNED_FILE_DIFFERENCES.get((hydrangea_path, monorepo_path), ())
+    errors: list[str] = []
+    for index, (hydrangea_line, monorepo_line, reason) in enumerate(pinned, start=1):
+        hydrangea_count = hydrangea_text.count(hydrangea_line)
+        monorepo_count = monorepo_text.count(monorepo_line)
+        if hydrangea_count != 1 or monorepo_count != 1:
+            errors.append(
+                f"pinned difference {index} ({reason}) did not match exactly once "
+                f"(Hydrangea={hydrangea_count}, monorepo={monorepo_count})"
+            )
+            continue
+        sentinel = f"/* hydrangea-convergence pinned difference {index}: {reason} */\n"
+        hydrangea_text = hydrangea_text.replace(hydrangea_line, sentinel, 1)
+        monorepo_text = monorepo_text.replace(monorepo_line, sentinel, 1)
+    return hydrangea_text, monorepo_text, tuple(errors)
+
+
+def files_under(root: Path) -> set[str]:
+    if not root.is_dir():
+        return set()
+    return {
+        path.relative_to(root).as_posix()
+        for path in root.rglob("*")
+        if path.is_file()
+    }
+
+
+def unified_diff(
+    hydrangea_text: str,
+    monorepo_text: str,
+    hydrangea_path: str,
+    monorepo_path: str,
+) -> str:
+    return "".join(
+        difflib.unified_diff(
+            monorepo_text.splitlines(keepends=True),
+            hydrangea_text.splitlines(keepends=True),
+            fromfile=monorepo_path,
+            tofile=f"{hydrangea_path} (normalized)",
+        )
+    )
+
+
+def validate_manifest() -> None:
+    errors: list[str] = []
+    for group in TREE_MAPPINGS:
+        expected = EXPECTED_GROUP_COUNTS[group.label]
+        if len(group.files) != expected:
+            errors.append(
+                f"{group.label}: manifest has {len(group.files)} files, expected {expected}"
+            )
+        if len(set(group.files)) != len(group.files):
+            errors.append(f"{group.label}: duplicate relative file in manifest")
+    if errors:
+        raise ValueError("invalid convergence manifest:\n  " + "\n  ".join(errors))
+
+
+def all_mappings() -> Iterable[tuple[str, str, str]]:
+    for group in TREE_MAPPINGS:
+        for relative in group.files:
+            yield (
+                group.label,
+                f"{group.hydrangea_root}/{relative}",
+                f"{group.monorepo_root}/{relative}",
+            )
+    for hydrangea_path, monorepo_path in EXPLICIT_FILE_MAPPINGS:
+        yield ("core helper", hydrangea_path, monorepo_path)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Check §8.2 normalized convergence of shared Hydrangea source/test files."
+    )
+    parser.add_argument(
+        "--root",
+        type=Path,
+        help="repository root (normally detected from this script's location)",
+    )
+    args = parser.parse_args()
+    repo_root = (args.root or Path(__file__).resolve().parents[2]).resolve()
+
+    try:
+        validate_manifest()
+    except ValueError as error:
+        print(f"DRIFT manifest: {error}")
+        return 2
+
+    passed = 0
+    drifted = 0
+    missing = 0
+    unmapped = 0
+
+    for label, hydrangea_relative, monorepo_relative in all_mappings():
+        hydrangea_path = repo_root / hydrangea_relative
+        monorepo_path = repo_root / monorepo_relative
+        absent = [
+            relative
+            for relative, path in (
+                (hydrangea_relative, hydrangea_path),
+                (monorepo_relative, monorepo_path),
+            )
+            if not path.is_file()
+        ]
+        if absent:
+            drifted += 1
+            missing += 1
+            print(
+                f"DRIFT [{label}] {hydrangea_relative} <-> {monorepo_relative} "
+                f"(missing: {', '.join(absent)})"
+            )
+            hydrangea_text = (
+                normalize_hydrangea_source(hydrangea_path.read_text(encoding="utf-8"))
+                if hydrangea_path.is_file()
+                else ""
+            )
+            monorepo_text = (
+                monorepo_path.read_text(encoding="utf-8")
+                if monorepo_path.is_file()
+                else ""
+            )
+            print(
+                unified_diff(
+                    hydrangea_text,
+                    monorepo_text,
+                    hydrangea_relative,
+                    monorepo_relative,
+                ),
+                end="",
+            )
+            continue
+
+        hydrangea_text, monorepo_text, pinned_errors = apply_pinned_differences(
+            hydrangea_path.read_text(encoding="utf-8"),
+            monorepo_path.read_text(encoding="utf-8"),
+            hydrangea_relative,
+            monorepo_relative,
+        )
+        normalized_hydrangea_text = normalize_hydrangea_source(hydrangea_text)
+        if normalized_hydrangea_text == monorepo_text and not pinned_errors:
+            passed += 1
+            pinned_note = (
+                f" ({len(PINNED_FILE_DIFFERENCES.get((hydrangea_relative, monorepo_relative), ()))} "
+                "pinned differences)"
+                if (hydrangea_relative, monorepo_relative) in PINNED_FILE_DIFFERENCES
+                else ""
+            )
+            print(
+                f"PASS  [{label}] {hydrangea_relative} <-> {monorepo_relative}"
+                f"{pinned_note}"
+            )
+        else:
+            drifted += 1
+            print(f"DRIFT [{label}] {hydrangea_relative} <-> {monorepo_relative}")
+            for error in pinned_errors:
+                print(f"  {error}")
+            print(
+                unified_diff(
+                    normalized_hydrangea_text,
+                    monorepo_text,
+                    hydrangea_relative,
+                    monorepo_relative,
+                ),
+                end="",
+            )
+
+    # Detect additions and unexpected files in either covered tree. This uses the explicit
+    # allowlists above, never the other tree's runtime contents, so even a file added to both
+    # copies fails until the manifest is deliberately extended.
+    for group in TREE_MAPPINGS:
+        expected = set(group.files)
+        for side, root_relative, ignored in (
+            ("Hydrangea", group.hydrangea_root, set(group.hydrangea_ignored)),
+            ("monorepo", group.monorepo_root, set(group.monorepo_ignored)),
+        ):
+            root = repo_root / root_relative
+            if not root.is_dir():
+                # Mapped files already reported the missing tree; avoid duplicate noise.
+                continue
+            unexpected = files_under(root) - expected - ignored
+            for relative in sorted(unexpected):
+                drifted += 1
+                unmapped += 1
+                actual_relative = f"{root_relative}/{relative}"
+                other_root = (
+                    group.monorepo_root if side == "Hydrangea" else group.hydrangea_root
+                )
+                expected_other = f"{other_root}/{relative}"
+                print(
+                    f"DRIFT [{group.label}] {actual_relative} "
+                    f"(unmapped {side} file; expected counterpart {expected_other})"
+                )
+                actual_text = (repo_root / actual_relative).read_text(encoding="utf-8")
+                if side == "Hydrangea":
+                    print(
+                        unified_diff(
+                            normalize_hydrangea_source(actual_text),
+                            "",
+                            actual_relative,
+                            expected_other,
+                        ),
+                        end="",
+                    )
+                else:
+                    print(
+                        unified_diff("", actual_text, expected_other, actual_relative),
+                        end="",
+                    )
+
+    total = passed + drifted
+    print(
+        "SUMMARY "
+        f"{passed} PASS, {drifted} DRIFT, {total} checked "
+        f"({missing} missing, {unmapped} unmapped); "
+        f"{len(DELIBERATE_EXCLUSIONS)} documented exclusions"
+    )
+    return 1 if drifted else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

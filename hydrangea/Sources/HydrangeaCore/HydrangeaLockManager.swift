@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 // os.Logger on Darwin; the stderr shim in LinuxSupport.swift elsewhere.
 #if canImport(os)

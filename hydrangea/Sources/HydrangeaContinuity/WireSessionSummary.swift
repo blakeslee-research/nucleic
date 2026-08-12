@@ -1,4 +1,4 @@
 // Extraction shim: WireSessionSummary alias from Sync/SyncHostBridge.swift
-import NucleicProtocol
+import HydrangeaProtocol
 
 public typealias WireSessionSummary = SessionSummary

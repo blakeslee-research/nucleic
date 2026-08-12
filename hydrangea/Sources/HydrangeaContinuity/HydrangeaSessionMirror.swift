@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// One Hydrangea session this device dispatched onto the mesh, remembered so the sidebar can (1)
 /// fold the runner's session under the **local** project it was issued from — a cloud runner clones

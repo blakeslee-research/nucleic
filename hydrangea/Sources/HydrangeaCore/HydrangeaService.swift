@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// The host-side Hydrangea orchestrator `AppStore` owns (docs/HYDRANGEA_SHARDING.md §15 phase 3):
 /// one store + key custody + producer + (when the mesh is up) a sync coordinator, behind a

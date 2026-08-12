@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// The observation half of the release fence (docs/HYDRANGEA_SHARDING.md §17.4 stage 2): does
 /// *this device* hold a release's `requiredHeads`?

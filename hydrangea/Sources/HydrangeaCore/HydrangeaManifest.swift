@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// One snapshot event in a Hydrangea stream chain (docs/HYDRANGEA_SHARDING.md §6.3): what was
 /// captured, which generation/seq fences it, which manifest precedes it, and the ordered

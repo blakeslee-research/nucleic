@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 #if canImport(Darwin)
 import Darwin
 #elseif canImport(Musl)

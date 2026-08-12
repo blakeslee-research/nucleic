@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// Materialize a session worktree — branch, working files, staged/unstaged split, native
 /// transcript — from Hydrangea shards (docs/HYDRANGEA_SHARDING.md §9.1). Ownership-agnostic: the

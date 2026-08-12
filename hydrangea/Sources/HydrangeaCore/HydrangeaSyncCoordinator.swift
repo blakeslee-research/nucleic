@@ -1,5 +1,5 @@
 import Foundation
-import NucleicProtocol
+import HydrangeaProtocol
 
 /// Keeps this member's Hydrangea store caught up with the mesh (docs/HYDRANGEA_SHARDING.md §8.2,
 /// §8.5): on a pushed `hydrangeaHeadAdvanced` — or a reconcile pass against a peer's full head

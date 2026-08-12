@@ -3,12 +3,12 @@ import Foundation
 import PackageDescription
 
 // TailscaleKit has no SwiftPM distribution. Declare its binary target only when
-// the locally built artifact exists; NucleicTailnet builds without it.
+// the locally built artifact exists; HydrangeaTailnet builds without it.
 let tailscaleKitAvailable = FileManager.default.fileExists(
     atPath: Context.packageDirectory + "/third_party/TailscaleKit/TailscaleKit.xcframework")
 
 let protocolTarget: Target = .target(
-    name: "NucleicProtocol",
+    name: "HydrangeaProtocol",
     dependencies: [
         .product(
             name: "Crypto", package: "swift-crypto",
@@ -38,13 +38,13 @@ let protocolTarget: Target = .target(
     ])
 
 let tailnetTarget: Target = .target(
-    name: "NucleicTailnet",
-    dependencies: ["NucleicProtocol"] + (tailscaleKitAvailable ? ["TailscaleKit"] : []))
+    name: "HydrangeaTailnet",
+    dependencies: ["HydrangeaProtocol"] + (tailscaleKitAvailable ? ["TailscaleKit"] : []))
 
 let hydrangeaCoreTarget: Target = .target(
     name: "HydrangeaCore",
     dependencies: [
-        "NucleicProtocol",
+        "HydrangeaProtocol",
         .product(
             name: "Crypto", package: "swift-crypto",
             condition: .when(platforms: [.linux, .windows])),
@@ -52,22 +52,22 @@ let hydrangeaCoreTarget: Target = .target(
 
 let hydrangeaContinuityTarget: Target = .target(
     name: "HydrangeaContinuity",
-    dependencies: ["NucleicProtocol"])
+    dependencies: ["HydrangeaProtocol"])
 
 let protocolTestsTarget: Target = .testTarget(
-    name: "NucleicProtocolTests",
-    dependencies: ["NucleicProtocol"])
+    name: "HydrangeaProtocolTests",
+    dependencies: ["HydrangeaProtocol"])
 
 let hydrangeaTestsTarget: Target = .testTarget(
-    name: "NucleicHydrangeaTests",
+    name: "HydrangeaCoreTests",
     dependencies: ["HydrangeaCore"])
 
 let package = Package(
     name: "Hydrangea",
     platforms: [.macOS("27.0"), .iOS("18.1")],
     products: [
-        .library(name: "NucleicProtocol", targets: ["NucleicProtocol"]),
-        .library(name: "NucleicTailnet", targets: ["NucleicTailnet"]),
+        .library(name: "HydrangeaProtocol", targets: ["HydrangeaProtocol"]),
+        .library(name: "HydrangeaTailnet", targets: ["HydrangeaTailnet"]),
         .library(name: "HydrangeaCore", targets: ["HydrangeaCore"]),
         .library(name: "HydrangeaContinuity", targets: ["HydrangeaContinuity"]),
     ],
