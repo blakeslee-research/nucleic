@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Source for website/og.png — the site-wide Open Graph / Twitter card image.
+
+  Hand-authored rather than screenshotted so the card stays crisp at any scale and
+  keeps rendering identically as the homepage evolves. Everything here is lifted
+  from website/index.html: the paper + graph-paper dotting, the brand atom (three
+  orbits at 80/20/140 around one nucleus), the h1 and its rust→pink→magenta→blue
+  gradient, and the Hanken Grotesk / Spline Sans Mono pair.
+
+  Text is hand-positioned — SVG does not wrap — so re-check line breaks after any
+  copy change. Render with scripts/social-image/render.sh.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
+  <defs>
+    <!-- body background-image: the graph-paper dotting, 26px grid offset by half a cell -->
+    <pattern id="dots" width="26" height="26" patternUnits="userSpaceOnUse">
+      <circle cx="13" cy="13" r="1" fill="#e6ded4"/>
+    </pattern>
+
+    <!-- h1 .em: linear-gradient(100deg, rust, pink 45%, magenta 70%, blue) -->
+    <!-- background-clip:text maps the ramp across the text box, so the stops are
+         pinned to the measured extent of "agents live." — not to the canvas. -->
+    <linearGradient id="em" gradientUnits="userSpaceOnUse" x1="80" y1="318" x2="381" y2="371">
+      <stop offset="0" stop-color="#c47e69"/>
+      <stop offset=".45" stop-color="#db5f97"/>
+      <stop offset=".7" stop-color="#c264ad"/>
+      <stop offset="1" stop-color="#5e9bd8"/>
+    </linearGradient>
+
+    <!-- .node: drop-shadow(0 1px 3px rgba(0,0,0,.18)) -->
+    <filter id="nodeShadow" x="-60%" y="-60%" width="220%" height="220%">
+      <feDropShadow dx="0" dy="1" stdDeviation="1.5" flood-color="#000" flood-opacity=".18"/>
+    </filter>
+  </defs>
+
+  <!-- ===== paper ===== -->
+  <rect width="1200" height="630" fill="#faf7f3"/>
+  <rect width="1200" height="630" fill="url(#dots)"/>
+
+  <!-- ===== brand lockup ===== -->
+  <g>
+    <g fill="none" stroke-width="7" transform="translate(80 60) scale(.36)">
+      <ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(80 50 50)" stroke="#7AA7DD"/>
+      <ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(20 50 50)" stroke="#DF619B"/>
+      <ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(140 50 50)" stroke="#C5826F"/>
+    </g>
+    <text x="130" y="87" font-family="Hanken Grotesk" font-size="27" font-weight="600"
+          letter-spacing="-.27" fill="#181520">Nucleic</text>
+    <!-- .tag pill -->
+    <rect x="242" y="64" width="55" height="24" rx="12" fill="none" stroke="#e6ded4"/>
+    <text x="254" y="80" font-family="Spline Sans Mono" font-size="10.5" letter-spacing="1.5"
+          fill="#8b8590">BETA</text>
+  </g>
+
+  <!-- ===== headline ===== -->
+  <!-- h1: 600 weight, letter-spacing -.03em, line-height ~1.05 -->
+  <g font-family="Hanken Grotesk" font-size="64" font-weight="600" letter-spacing="-1.92">
+    <text x="80" y="300" fill="#181520">Nucleic is where</text>
+    <text x="80" y="367" fill="url(#em)">agents live.</text>
+  </g>
+
+  <!-- ===== subhead ===== -->
+  <g font-family="Hanken Grotesk" font-size="22" fill="#5b5560">
+    <text x="82" y="424">Persisted, backed up, orchestrated, and observed —</text>
+    <text x="82" y="456">on one machine made of every machine you own.</text>
+  </g>
+
+  <!-- ===== kicker ===== -->
+  <text x="82" y="518" font-family="Spline Sans Mono" font-size="13" letter-spacing="2.1"
+        fill="#8b8590">NUCLEIC.BLAKESLEE.XYZ</text>
+
+  <!-- ===== the atom: agents (nodes) orbiting one nucleus of control ===== -->
+  <!-- viewBox 0 0 400 400 from index.html, scaled .98 and centred at (935,330) -->
+  <g transform="translate(739 134) scale(.98)">
+    <!-- blue orbit -->
+    <g transform="rotate(80 200 200)">
+      <ellipse cx="200" cy="200" rx="140" ry="58" fill="none" stroke="#5e9bd8" stroke-width="5" opacity=".92"/>
+      <circle cx="68.4" cy="180.2" r="8" fill="#5e9bd8" filter="url(#nodeShadow)"/>
+    </g>
+    <!-- pink orbit -->
+    <g transform="rotate(20 200 200)">
+      <ellipse cx="200" cy="200" rx="140" ry="58" fill="none" stroke="#db5f97" stroke-width="5" opacity=".92"/>
+      <circle cx="299" cy="241" r="8" fill="#db5f97" filter="url(#nodeShadow)"/>
+    </g>
+    <!-- rust orbit -->
+    <g transform="rotate(140 200 200)">
+      <ellipse cx="200" cy="200" rx="140" ry="58" fill="none" stroke="#c47e69" stroke-width="5" opacity=".92"/>
+      <circle cx="270" cy="149.8" r="8" fill="#c47e69" filter="url(#nodeShadow)"/>
+    </g>
+
+    <circle cx="200" cy="200" r="9" fill="#181520"/>
+    <circle cx="200" cy="200" r="16" fill="none" stroke="#181520" stroke-width="1.5" opacity=".25"/>
+  </g>
+</svg>
