@@ -3017,6 +3017,7 @@ import Testing
             "operations": [
                 ["op": "rename_entity", "name": " MergeQueue ", "new_name": " MergeCoordinator "],
                 ["op": "set_entity_type", "name": "MergeQueue", "type": "component"],
+                ["op": "merge_entities", "source": " Merge queue ", "into": " MergeQueue "],
                 ["op": "delete_entity", "name": "Stale"],
                 ["op": "update_observation", "id": 7, "text": " Now true. "],
                 ["op": "delete_observation", "id": 9],
@@ -3030,6 +3031,7 @@ import Testing
         #expect(request.operations == [
             .renameEntity(name: "MergeQueue", newName: "MergeCoordinator"),
             .setEntityType(name: "MergeQueue", type: "component"),
+            .mergeEntities(source: "Merge queue", into: "MergeQueue"),
             .deleteEntity(name: "Stale"),
             .updateObservation(id: 7, text: "Now true."),
             .deleteObservation(id: 9),
@@ -3053,6 +3055,7 @@ import Testing
                 ["op": "update_observation", "id": 3],  // missing text
                 ["op": "delete_relation", "from": "A", "to": "B"],  // missing type
                 ["op": "add_anchor", "entity": "A"],  // missing path
+                ["op": "merge_entities", "source": "A"],  // missing into
                 ["op": "delete_entity", "name": "Stale"],  // the one good one
             ]
         ])

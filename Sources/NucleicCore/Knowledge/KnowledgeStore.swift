@@ -652,6 +652,9 @@ public actor KnowledgeStore {
                 arguments: [trimmed, stamp, entity.id])
             return "set type of \(entity.name) to \(trimmed.isEmpty ? "(none)" : trimmed)"
 
+        case .mergeEntities(let source, let target):
+            return try merge(db, source: source, into: target, at: stamp)
+
         case .deleteEntity(let name):
             let entity = try require(db, named: name)
             // Losing an edge changes a neighbor as surely as deleting one of its own does, so the
@@ -740,6 +743,126 @@ public actor KnowledgeStore {
             try touch(db, entityID: entity.id, at: stamp)
             return "removed anchor \(trimmed) from \(entity.name)"
         }
+    }
+
+    /// Folds `source` into `target` and deletes it.
+    ///
+    /// Everything is **moved**, never copied and re-stamped: an observation keeps its row, so it
+    /// keeps its id, its text and the session that first recorded it. A merge is a correction to the
+    /// graph's shape, and it must not read afterwards as though the survivor had learned the source's
+    /// facts itself at merge time.
+    ///
+    /// What is dropped rather than moved is everything the survivor already has — a verbatim
+    /// duplicate observation, an anchor on a path it is already anchored at, a relation it already
+    /// carries — plus the edges that ran *between* the two entities, which said "these two are
+    /// related" and would otherwise become a self-loop asserting that a thing relates to itself.
+    private static func merge(
+        _ db: Database, source sourceName: String, into targetName: String, at stamp: Date
+    ) throws -> String {
+        let source = try require(db, named: sourceName)
+        let target = try require(db, named: targetName)
+        guard source.id != target.id else {
+            throw EditFailure(reason: "\(target.name) cannot be merged into itself")
+        }
+
+        // Read the far ends before anything moves. An edge that changes which entity it hangs off
+        // changes what is known about the entity at the other end of it, so those rows are touched
+        // the way `deleteEntity` touches the survivors of its cascade — otherwise the digest keeps
+        // quoting a recency that is now a lie.
+        let neighbors = try Int64.fetchAll(
+            db,
+            sql: """
+                SELECT to_entity_id FROM relation WHERE from_entity_id IN (?, ?)
+                UNION
+                SELECT from_entity_id FROM relation WHERE to_entity_id IN (?, ?)
+                """,
+            arguments: [source.id, target.id, source.id, target.id])
+
+        // Observations. Duplicate suppression is the case-sensitive trimmed-text rule `add` uses:
+        // "Uses WAL." and "uses wal." are different claims and collapsing them would silently drop
+        // one.
+        var known = Set(try String.fetchAll(
+            db, sql: "SELECT text FROM observation WHERE entity_id = ?", arguments: [target.id]))
+        var movedObservations = 0, droppedObservations = 0
+        for row in try Row.fetchAll(
+            db, sql: "SELECT id, text FROM observation WHERE entity_id = ? ORDER BY id",
+            arguments: [source.id])
+        {
+            let id: Int64 = row["id"]
+            let text: String = row["text"]
+            if known.contains(text) {
+                try db.execute(sql: "DELETE FROM observation WHERE id = ?", arguments: [id])
+                droppedObservations += 1
+            } else {
+                known.insert(text)
+                try db.execute(
+                    sql: "UPDATE observation SET entity_id = ? WHERE id = ?",
+                    arguments: [target.id, id])
+                movedObservations += 1
+            }
+        }
+
+        // Anchors. `UPDATE OR IGNORE` against the (entity, path) unique index moves what it can and
+        // leaves a path the survivor already carries where it is — the leftover row goes with the
+        // source in the cascade below, and the survivor keeps its own `detail` note.
+        let sourceAnchors = try Int.fetchOne(
+            db, sql: "SELECT COUNT(*) FROM anchor WHERE entity_id = ?", arguments: [source.id]) ?? 0
+        try db.execute(
+            sql: "UPDATE OR IGNORE anchor SET entity_id = ? WHERE entity_id = ?",
+            arguments: [target.id, source.id])
+        let movedAnchors = db.changesCount
+
+        // Relations. The edges between the two go first, then both ends are repointed; whatever
+        // still names the source afterwards lost a race with the (from, to, type) unique index and
+        // is a duplicate of an edge the survivor already had.
+        try db.execute(
+            sql: """
+                DELETE FROM relation
+                WHERE (from_entity_id = ? AND to_entity_id = ?)
+                   OR (from_entity_id = ? AND to_entity_id = ?)
+                """,
+            arguments: [source.id, target.id, target.id, source.id])
+        let droppedBetween = db.changesCount
+        let sourceRelations = try Int.fetchOne(
+            db,
+            sql: "SELECT COUNT(*) FROM relation WHERE from_entity_id = ? OR to_entity_id = ?",
+            arguments: [source.id, source.id]) ?? 0
+        try db.execute(
+            sql: "UPDATE OR IGNORE relation SET from_entity_id = ? WHERE from_entity_id = ?",
+            arguments: [target.id, source.id])
+        try db.execute(
+            sql: "UPDATE OR IGNORE relation SET to_entity_id = ? WHERE to_entity_id = ?",
+            arguments: [target.id, source.id])
+        let strandedRelations = try Int.fetchOne(
+            db,
+            sql: "SELECT COUNT(*) FROM relation WHERE from_entity_id = ? OR to_entity_id = ?",
+            arguments: [source.id, source.id]) ?? 0
+        let movedRelations = sourceRelations - strandedRelations
+
+        // A survivor with no type of its own inherits the source's rather than losing it. The other
+        // direction is left alone: a deliberate classification outranks the one being folded in.
+        if target.type.isEmpty, !source.type.isEmpty {
+            try db.execute(
+                sql: "UPDATE entity SET type = ? WHERE id = ?", arguments: [source.type, target.id])
+        }
+
+        // The cascade takes the duplicates left behind with it.
+        try db.execute(sql: "DELETE FROM entity WHERE id = ?", arguments: [source.id])
+        try touch(db, entityID: target.id, at: stamp)
+        for neighbor in neighbors where neighbor != source.id && neighbor != target.id {
+            try touch(db, entityID: neighbor, at: stamp)
+        }
+
+        var moved: [String] = []
+        if movedObservations > 0 { moved.append("\(movedObservations) observation(s)") }
+        if movedAnchors > 0 { moved.append("\(movedAnchors) anchor(s)") }
+        if movedRelations > 0 { moved.append("\(movedRelations) relation(s)") }
+        let dropped = droppedObservations + (sourceAnchors - movedAnchors) + strandedRelations
+            + droppedBetween
+        var description = "merged \(source.name) into \(target.name)"
+        description += moved.isEmpty ? ", which had nothing attached" : ": moved " + moved.joined(separator: ", ")
+        if dropped > 0 { description += " (\(dropped) duplicate(s) dropped)" }
+        return description
     }
 
     private static func require(_ db: Database, named name: String) throws -> EntityRecord {

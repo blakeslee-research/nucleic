@@ -292,6 +292,21 @@ public enum KnowledgeEditOperation: Sendable, Equatable {
     case renameEntity(name: String, newName: String)
     /// Reclassify an entity.
     case setEntityType(name: String, type: String)
+    /// Fold `source` into `into` and delete it: one thing that got recorded under two names becomes
+    /// one entity again.
+    ///
+    /// The survivor keeps its own name, type and creation date; everything hanging off `source`
+    /// moves to it **with its provenance intact** — an observation keeps its id, its text and the
+    /// session that first wrote it, so a merge launders nothing. Exact-duplicate observations, an
+    /// anchor path the survivor already carries, and a relation it already has are dropped rather
+    /// than duplicated, as are the edges that ran *between* the two entities (they were the "these
+    /// are related" links that the merge just made vacuous). An untyped survivor adopts the
+    /// source's type; a typed one keeps its own.
+    ///
+    /// This is the operation to reach for when `rename_entity` would collide — renaming
+    /// `MergeQueue` onto an existing `Merge queue` is refused precisely because it would silently
+    /// have to discard one of them.
+    case mergeEntities(source: String, into: String)
     /// Delete an entity **and everything hanging off it** — its observations, its anchors, and every
     /// relation with it at either end. The entities on the far end of those relations survive and
     /// count as updated: losing an edge changes what is known about them, so their `updated_at`

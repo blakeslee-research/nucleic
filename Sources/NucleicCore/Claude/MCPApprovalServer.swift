@@ -3461,7 +3461,10 @@ public actor MCPApprovalServer {
                                 + "`delete_entity` CASCADES — it takes the entity's observations, "
                                 + "its anchors, and every relation at either end — so prefer "
                                 + "renaming or reclassifying when the thing still exists under "
-                                + "another guise. Operations are applied IN ORDER and reported "
+                                + "another guise, and `merge_entities` when it exists TWICE: two "
+                                + "names for one thing become one entity with both names' facts "
+                                + "rather than one of them thrown away. Operations are applied IN "
+                                + "ORDER and reported "
                                 + "individually: a failure (a stale id, a name that moved) does not "
                                 + "abandon the operations after it, so read every entry of "
                                 + "`operations` in the reply rather than just `ok`. An operation "
@@ -3483,8 +3486,13 @@ public actor MCPApprovalServer {
                                             + "discriminated by `op`: `rename_entity` {name, "
                                             + "new_name} keeps observations/relations/anchors; "
                                             + "`set_entity_type` {name, type} reclassifies; "
-                                            + "`delete_entity` {name} removes the entity AND "
-                                            + "everything hanging off it; `update_observation` "
+                                            + "`merge_entities` {source, into} folds one entity "
+                                            + "into another and deletes it, moving observations "
+                                            + "(with their ids and provenance), anchors and "
+                                            + "relations onto the survivor and dropping whatever "
+                                            + "it already had; `delete_entity` {name} removes the "
+                                            + "entity AND everything hanging off it; "
+                                            + "`update_observation` "
                                             + "{id, text} rewrites one fact in place; "
                                             + "`delete_observation` {id} retracts one fact; "
                                             + "`delete_relation` {from, to, type} removes one "
@@ -3499,6 +3507,7 @@ public actor MCPApprovalServer {
                                                 "enum": .array([
                                                     .string("rename_entity"),
                                                     .string("set_entity_type"),
+                                                    .string("merge_entities"),
                                                     .string("delete_entity"),
                                                     .string("update_observation"),
                                                     .string("delete_observation"),
@@ -3519,7 +3528,21 @@ public actor MCPApprovalServer {
                                                 "type": .string("string"),
                                                 "description": .string(
                                                     "The new name — rename_entity only. Fails if "
-                                                        + "already taken."),
+                                                        + "already taken; use merge_entities when "
+                                                        + "the name is taken by the same thing."),
+                                            ]),
+                                            "source": .object([
+                                                "type": .string("string"),
+                                                "description": .string(
+                                                    "The entity to fold in and delete — "
+                                                        + "merge_entities only."),
+                                            ]),
+                                            "into": .object([
+                                                "type": .string("string"),
+                                                "description": .string(
+                                                    "The entity that survives the merge, keeping "
+                                                        + "its own name and type — merge_entities "
+                                                        + "only."),
                                             ]),
                                             "type": .object([
                                                 "type": .string("string"),
@@ -4710,6 +4733,11 @@ public actor MCPApprovalServer {
                         let type = trimmedNonEmpty(element["type"]?.stringValue)
                     else { return nil }
                     return .setEntityType(name: name, type: type)
+                case "merge_entities":
+                    guard let source = trimmedNonEmpty(element["source"]?.stringValue),
+                        let target = trimmedNonEmpty(element["into"]?.stringValue)
+                    else { return nil }
+                    return .mergeEntities(source: source, into: target)
                 case "delete_entity":
                     guard let name = trimmedNonEmpty(element["name"]?.stringValue) else {
                         return nil

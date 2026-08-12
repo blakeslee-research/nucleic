@@ -110,6 +110,13 @@ final class KnowledgeGraphViewerModel {
             to: snapshot.nodes, query: query, type: typeFilter, sort: sort)
     }
 
+    /// Every relation type this graph already uses, for the inspector's type menu. Read off the
+    /// edges rather than kept as a column: the store has no relation-type table, and the snapshot
+    /// already carries every edge the canvas draws.
+    var relationTypes: [String] {
+        Array(Set(snapshot.edges.map(\.type)))
+    }
+
     /// Whether a node passes the current filter — the canvas dims the rest rather than removing
     /// them, so typing in the filter field doesn't reshuffle the layout under the pointer.
     func matchesFilter(_ node: KnowledgeGraphSnapshot.Node) -> Bool {
@@ -226,6 +233,15 @@ final class KnowledgeGraphViewerModel {
         await apply([.renameEntity(name: oldName, newName: newName)], using: store)
         guard status?.isEntirelyApplied == true else { return }
         selection = newName
+        await loadRecord(using: store)
+    }
+
+    /// A merge leaves the survivor selected, since that is where everything the source held has just
+    /// gone — and the source is about to disappear from the list under the refresh.
+    func merge(_ source: String, into target: String, using store: AppStore) async {
+        await apply([.mergeEntities(source: source, into: target)], using: store)
+        guard status?.isEntirelyApplied == true else { return }
+        selection = target
         await loadRecord(using: store)
     }
 

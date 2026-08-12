@@ -243,9 +243,9 @@ same call. Within that:
 
 ### 5.2 Edit is per-operation
 
-`edit` carries an ordered batch of eight operation kinds: `rename_entity`, `set_entity_type`,
-`delete_entity`, `update_observation`, `delete_observation`, `delete_relation`, `add_anchor`,
-`remove_anchor`.
+`edit` carries an ordered batch of nine operation kinds: `rename_entity`, `set_entity_type`,
+`merge_entities`, `delete_entity`, `update_observation`, `delete_observation`, `delete_relation`,
+`add_anchor`, `remove_anchor`.
 
 - Operations are applied **in order**, each in **its own transaction**, and each is reported
   independently. One stale id must not lose a batch of unrelated corrections, so a failure rolls
@@ -256,6 +256,16 @@ same call. Within that:
 - `delete_entity` **cascades** — observations, anchors, and every relation at either end — so
   renaming or reclassifying is preferred when the thing still exists under another guise.
 - A pure re-casing (`mergequeue` → `MergeQueue`) is the same row, not a name collision.
+- `merge_entities {source, into}` is the answer to the *other* failure of a rename: not "this thing
+  changed name" but "this thing got recorded twice". `rename_entity` onto an existing name is
+  refused precisely because it would have to discard one of the two, so merge folds `source` into
+  `into` and deletes it. The survivor keeps its own name, type and creation date; observations,
+  anchors and relations **move** rather than being copied, so an observation keeps its id and the
+  session that first wrote it and a merge launders no provenance. What the survivor already has is
+  dropped rather than doubled — a verbatim-duplicate observation, an anchor on the same path, an
+  identical relation — as are the edges that ran *between* the two, which the merge has just made
+  vacuous. An untyped survivor adopts the source's type; a typed one keeps its own. Every neighbor
+  of a moved edge is touched, so recency stays honest on both sides of the change.
 
 ---
 
@@ -272,7 +282,7 @@ write it, and a session with no graph sees no knowledge tools in `tools/list` at
 | `nucleic_knowledge_search` | `query?`, `entity_type?`, `path?`, `limit?` (1–100, default 20) | All optional. Blank/absent `query` ⇒ overview. `readOnlyHint`, so the CLI may run it concurrently with sibling calls — "search first" is meant to cost nothing. |
 | `nucleic_knowledge_get` | `names` (array of strings, required) | `readOnlyHint`. Entries return in request order; misses carry `suggestions`. |
 | `nucleic_knowledge_add` | `entities[]` — `{name, type?, observations[]?, anchors[]?}` where an anchor is `{path, detail?}` — and `relations[]` — `{from, to, type}` | An entity with no usable `name`, a blank observation, or a relation missing a field is dropped. The reply includes the post-write `unlinked_entities` connectivity review. |
-| `nucleic_knowledge_edit` | `operations[]`, each discriminated by `op` | `rename_entity {name, new_name}`, `set_entity_type {name, type}`, `delete_entity {name}`, `update_observation {id, text}`, `delete_observation {id}`, `delete_relation {from, to, type}`, `add_anchor {entity, path, detail?}`, `remove_anchor {entity, path}`. The reply identifies degree-zero nodes an edit left behind. |
+| `nucleic_knowledge_edit` | `operations[]`, each discriminated by `op` | `rename_entity {name, new_name}`, `set_entity_type {name, type}`, `merge_entities {source, into}`, `delete_entity {name}`, `update_observation {id, text}`, `delete_observation {id}`, `delete_relation {from, to, type}`, `add_anchor {entity, path, detail?}`, `remove_anchor {entity, path}`. The reply identifies degree-zero nodes an edit left behind. |
 
 Replies are one of three shapes, always serialized through `wireJSON()`: the success payload
 (`{"ok":true, …}`), `{"denied":true,"message":…}` when the call was refused, or
@@ -505,12 +515,34 @@ case, plus adds:
 | Relation trash | `.deleteRelation` |
 | Anchor trash | `.removeAnchor` |
 | Anchor path field → *Anchor* | `.addAnchor` |
+| Merge arrows in the header → the merge sheet | `.mergeEntities` (§5.2) |
 | Trash in the header, behind a confirmation | `.deleteEntity` (it cascades — §5.2) |
 | *Add* an observation / *Link* a relation / *New Entity* | `KnowledgeAddRequest` |
 
 They go through the same `KnowledgeStore` methods the tools call, so the UI cannot develop its own
 idea of what "delete" means. Because `edit` is per-operation and never abandons a batch (§5.2), the
 status bar renders the per-operation outcomes rather than a single ok/fail.
+
+**Naming an entity is a search, not a spelling test.** The two fields that name an entity *other*
+than the selected one — the far end of a new relation, and a merge target — are
+`KnowledgeEntitySearchField`: they rank the graph's own names under the cursor (exact, then prefix,
+then substring, then a type match; better-connected first within a tier) and say which entity the
+text currently means, or that it is about to create one. This matters because names fold
+case-insensitively: a typo doesn't collide loudly, it quietly conjures a second entity meaning the
+same thing as the first — the very duplication `merge_entities` then has to undo. The merge sheet
+takes only existing entities, since creating one to merge into would be a rename with extra steps.
+Suggestions are shown on text, deliberately **not** gated on focus: a list that vanishes on the
+mouse-down of the click meant to choose from it is the classic way this control breaks.
+
+**Relation types come from a menu.** `KnowledgeRelationVocabulary` offers the types this graph
+already uses first, then a short starter set, then *Custom…* — the same reasoning one level up, since
+a hand-typed type is how a graph ends up with `depends_on`, `dependsOn` and `depends on` as three
+unrelated kinds of edge. Menu entries are pretty-printed (`depends_on` → "depends on") with casing
+that means something left alone (`HTTP_route` → "HTTP route"), but the **raw** string is what is
+stored — the label is display only. Under the form, the pending edge is spelled out as a sentence
+(`MergeQueue depends on WorktreeStore`), because which way round a relation points is the one thing
+about it that is easy to get backwards and invisible afterwards. The type and direction survive a
+*Link*; only the far end clears, since linking several entities with one verb is the common case.
 
 **Viewer writes carry no session.** They are made with `sessionID: nil`, which §2 already defines as
 "written outside a session" — which is exactly what a person clicking a trash can is. The inspector
