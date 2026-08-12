@@ -570,11 +570,18 @@ public enum GitHubCredentialProvisioner {
     /// vars reference them — equal to the host path when the home is bind-mounted at its
     /// identical path, as for the shared control container). Returns the env to merge into the
     /// container exec environment; `[:]` when nothing is configured.
+    ///
+    /// `extraSSHConfig` is per-*project* ssh config Nucleic generates rather than the user typing it
+    /// — today only the "SSH over cloudflared" stanza (``CloudflaredSSH``). It's appended after the
+    /// user's own "Extra OpenSSH config", never prepended: a config file's directives take effect
+    /// from where they appear, so inserting a `Host` block ahead of the user's text would silently
+    /// swallow any global (pre-first-`Host`) directives it starts with into our stanza.
     @discardableResult
     public static func provision(
         _ config: GitHubCredentialConfig,
         hostHomeDir: String,
-        containerHomeDir: String
+        containerHomeDir: String,
+        extraSSHConfig: String? = nil
     ) -> [String: String] {
         guard config.isActive else { return [:] }
 
@@ -620,9 +627,13 @@ public enum GitHubCredentialProvisioner {
             var sshCommand =
                 "ssh -i \(singleQuoted(containerKey)) -o IdentitiesOnly=yes -o IdentityAgent=none"
                 + " -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=\(singleQuoted(containerKnown))"
-            if let extraConfig = config.sshConfig?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !extraConfig.isEmpty {
-                // The user's extra ssh config (a custom Hostname/Port, a ProxyCommand…). Written to a
+            let extraConfig = [config.sshConfig, extraSSHConfig]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .joined(separator: "\n\n")
+            if !extraConfig.isEmpty {
+                // The extra ssh config — the user's own (a custom Hostname/Port, a ProxyCommand…)
+                // and/or the project's generated cloudflared stanza. Written to a
                 // file ssh reads via `-F`, so its connectivity directives are honored. Identity/agent
                 // are pinned on the command line above, which wins over anything the config sets
                 // (first-obtained-value), so a stray `IdentityFile`/`IdentityAgent` here can't divert

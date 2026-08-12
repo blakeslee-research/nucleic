@@ -865,7 +865,10 @@ public actor SessionController {
     /// credentials refreshed each turn) so both models share one code path. Git worktree links
     /// and the cwd-hash resolve because every host path is mounted at its identical canonical
     /// path (git stores symlink-resolved absolute paths, e.g. `/private/tmp/...`).
-    private func containerSpec() -> ContainerSpec? {
+    ///
+    /// `cloudflaredSSHHost` is the project's `origin` host when "SSH over cloudflared" is on
+    /// (resolved by the async caller, since it takes a `git` invocation), and `nil` otherwise.
+    private func containerSpec(cloudflaredSSHHost: String? = nil) -> ContainerSpec? {
         // The app-wide service switch gates everything (respected even for Nucleic Control):
         // with it off, sessions run on the host regardless of the project's sandbox state.
         guard ContainerServiceSettings.serviceEnabled else { return nil }
@@ -1113,9 +1116,19 @@ public actor SessionController {
         // `writableHost`, visible inside the container at `writablePath`). No-op when unset. Every
         // sandbox gets it — a Control session's shared container has no other way to reach GitHub,
         // and a per-session sandbox that can't reach GitHub can't do the work either.
+        // "SSH over cloudflared" (Project Settings ▸ Remotes): the same ProxyCommand stanza goes into
+        // BOTH of the sandbox's ssh configs — Managed Git's `-F` file below, so git's push/fetch to
+        // `origin` tunnels, and the agent's own `~/.ssh/config` here, so a plain `ssh <host>` it (or a
+        // build script) runs tunnels too. The second is also the only one that applies in the
+        // Managed Git modes that write no `-F` file (`.none`/`.token`), where git falls back to stock
+        // ssh and reads `~/.ssh/config` like anything else. A nil stanza rewrites the file WITHOUT the
+        // block, so unticking the checkbox takes the route back out on the next turn.
+        let cloudflaredStanza = cloudflaredSSHHost.map(CloudflaredSSH.configStanza(host:))
+        CloudflaredSSH.writeUserSSHConfig(stanza: cloudflaredStanza, homeDir: writableHost)
         env.merge(
             GitHubCredentialProvisioner.provision(
-                .current(), hostHomeDir: writableHost, containerHomeDir: writablePath)
+                .current(), hostHomeDir: writableHost, containerHomeDir: writablePath,
+                extraSSHConfig: cloudflaredStanza)
         ) { _, new in new }
 
         // Control plane: EVERY containerized run rides the vsock-relayed unix socket (no IP
@@ -1147,6 +1160,7 @@ public actor SessionController {
             claudeHomeStaging: stagingPath,
             claudeHomeWritable: writablePath,
             installGitInterceptor: installGitInterceptor,
+            installCloudflared: cloudflaredSSHHost != nil,
             cpus: cpus,
             memoryGiB: memoryGiB,
             runAsUID: hostUID,
@@ -1158,7 +1172,7 @@ public actor SessionController {
     /// Build the turn's container spec, then let the shared Claude broker refresh and re-export
     /// subscription OAuth before the backend starts. Host runs and non-Claude backends are unchanged.
     private func preparedContainerSpec() async -> ContainerSpec? {
-        let spec = containerSpec()
+        let spec = containerSpec(cloudflaredSSHHost: await cloudflaredSSHHost())
         guard session.backend == .claudeCode, let spec, let claudeCredentialBroker else {
             return spec
         }
@@ -1176,6 +1190,20 @@ public actor SessionController {
             // Nucleic's native Log in row.
             return spec
         }
+    }
+
+    /// The host this project's ssh should reach through a Cloudflare tunnel — its `origin` remote's
+    /// ssh host — or `nil` when the project has "SSH over cloudflared" off or its origin isn't an ssh
+    /// URL (an https origin has no host to tunnel; the checkbox says so).
+    ///
+    /// Read from git each turn rather than cached with the flag, so repointing `origin` (from the
+    /// Remotes card or by hand) moves the tunnel with it instead of leaving a stanza for the old host.
+    private func cloudflaredSSHHost() async -> String? {
+        guard let project, project.effectiveSandbox?.sshOverCloudflared == true else { return nil }
+        guard let url = try? await GitRunner().checked(
+            ["remote", "get-url", "origin"], in: project.rootPath)
+        else { return nil }
+        return CloudflaredSSH.sshHost(fromRemoteURL: url)
     }
 
     /// The per-session writable claude-home (sibling of the transcript), canonicalized to the same

@@ -96,6 +96,14 @@ public struct ProjectSandbox: Sendable, Codable, Equatable {
     /// per-session containers is deferred. Only meaningful for Nucleic Control projects.
     public var perSessionContainers: Bool
 
+    /// Route ssh to this project's `origin` host through a Cloudflare tunnel. When on, the session's
+    /// sandbox gets a `ProxyCommand … cloudflared access ssh --hostname %h` stanza for that host in
+    /// both ssh configs it uses (Managed Git's `-F` file and the agent's `~/.ssh/config`), and
+    /// `cloudflared` itself is installed into the container on demand. See ``CloudflaredSSH``.
+    /// Container-only: the Mac host's own git route is untouched. Off for sandboxes persisted
+    /// before this field existed.
+    public var sshOverCloudflared: Bool
+
     /// The default sandbox image, used when `image` is nil — a **registry reference** the app pulls
     /// + unpacks at runtime (`ContainerEngine`), cached by this exact ref.
     ///
@@ -147,18 +155,21 @@ public struct ProjectSandbox: Sendable, Codable, Equatable {
         image: String? = nil,
         idleTimeoutSeconds: Int = ProjectSandbox.defaultIdleTimeoutSeconds,
         allowHostExec: Bool = true,
-        perSessionContainers: Bool = false
+        perSessionContainers: Bool = false,
+        sshOverCloudflared: Bool = false
     ) {
         self.enabled = enabled
         self.image = image
         self.idleTimeoutSeconds = idleTimeoutSeconds
         self.allowHostExec = allowHostExec
         self.perSessionContainers = perSessionContainers
+        self.sshOverCloudflared = sshOverCloudflared
     }
 
-    // Tolerant decode: rows persisted before `allowHostExec` / `perSessionContainers` existed
-    // decode with the default rather than failing the whole blob — the store decodes sandbox
-    // config with `try?`, so a strict miss would silently drop the entire sandbox config.
+    // Tolerant decode: rows persisted before `allowHostExec` / `perSessionContainers` /
+    // `sshOverCloudflared` existed decode with the default rather than failing the whole blob —
+    // the store decodes sandbox config with `try?`, so a strict miss would silently drop the
+    // entire sandbox config.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
@@ -169,6 +180,8 @@ public struct ProjectSandbox: Sendable, Codable, Equatable {
         allowHostExec = try c.decodeIfPresent(Bool.self, forKey: .allowHostExec) ?? false
         perSessionContainers =
             try c.decodeIfPresent(Bool.self, forKey: .perSessionContainers) ?? false
+        sshOverCloudflared =
+            try c.decodeIfPresent(Bool.self, forKey: .sshOverCloudflared) ?? false
     }
 
     /// The image actually used to run containers (resolved override or bundled default).

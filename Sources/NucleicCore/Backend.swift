@@ -88,6 +88,12 @@ public struct ContainerSpec: Sendable, Equatable {
     /// are injected into the exec env by `ClaudeCodeBackend` (gateway/port/token aren't known
     /// until the container and approval server are up), so the spec only carries the flag.
     public let installGitInterceptor: Bool
+    /// Install the `cloudflared` client into the container (``CloudflaredSSH/binaryPath``) before the
+    /// turn runs — set when the project has "SSH over cloudflared" on, so the `ProxyCommand` written
+    /// into the session's ssh configs has a binary to run. Installed at start rather than baked into
+    /// the image so flipping the checkbox works on the already-built shared control container;
+    /// idempotent, and a no-op for every project that leaves it off.
+    public let installCloudflared: Bool
     /// CPU count for the container VM (`container run --cpus`).
     public let cpus: Int
     /// Memory for the container VM in GiB (`container run --memory Ng`).
@@ -162,6 +168,7 @@ public struct ContainerSpec: Sendable, Equatable {
         claudeHomeStaging: String,
         claudeHomeWritable: String,
         installGitInterceptor: Bool = false,
+        installCloudflared: Bool = false,
         cpus: Int = ContainerServiceSettings.defaultContainerCPUs,
         memoryGiB: Int = ContainerServiceSettings.defaultContainerMemoryGiB,
         runAsUID: Int? = nil,
@@ -178,6 +185,7 @@ public struct ContainerSpec: Sendable, Equatable {
         self.claudeHomeStaging = claudeHomeStaging
         self.claudeHomeWritable = claudeHomeWritable
         self.installGitInterceptor = installGitInterceptor
+        self.installCloudflared = installCloudflared
         self.cpus = max(1, cpus)
         self.memoryGiB = max(1, memoryGiB)
         self.runAsUID = runAsUID
@@ -194,6 +202,7 @@ public struct ContainerSpec: Sendable, Equatable {
             env: env.merging(additional) { _, new in new },
             idleTimeout: idleTimeout, claudeHomeStaging: claudeHomeStaging,
             claudeHomeWritable: claudeHomeWritable, installGitInterceptor: installGitInterceptor,
+            installCloudflared: installCloudflared,
             cpus: cpus, memoryGiB: memoryGiB, runAsUID: runAsUID, runAsGID: runAsGID,
             controlSocketHostPath: controlSocketHostPath,
             proxySocketHostPath: proxySocketHostPath)
@@ -208,6 +217,7 @@ public struct ContainerSpec: Sendable, Equatable {
             name: newName, image: image, mounts: mounts, workdir: workdir, env: env,
             idleTimeout: idleTimeout, claudeHomeStaging: claudeHomeStaging,
             claudeHomeWritable: claudeHomeWritable, installGitInterceptor: installGitInterceptor,
+            installCloudflared: installCloudflared,
             cpus: cpus, memoryGiB: memoryGiB, runAsUID: runAsUID, runAsGID: runAsGID,
             controlSocketHostPath: controlSocketHostPath,
             proxySocketHostPath: proxySocketHostPath)
@@ -223,6 +233,7 @@ public struct ContainerSpec: Sendable, Equatable {
             env: env.merging(extra) { _, new in new },
             idleTimeout: idleTimeout, claudeHomeStaging: claudeHomeStaging,
             claudeHomeWritable: claudeHomeWritable, installGitInterceptor: installGitInterceptor,
+            installCloudflared: installCloudflared,
             cpus: cpus, memoryGiB: memoryGiB, runAsUID: runAsUID, runAsGID: runAsGID,
             controlSocketHostPath: controlSocketHostPath,
             proxySocketHostPath: proxySocketHostPath)

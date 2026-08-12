@@ -12,10 +12,16 @@ import SwiftUI
 ///
 /// Scope note the UI states out loud: Nucleic itself always pushes, opens PRs, and autoships to
 /// `origin`. Other remotes are for fetching and for the agent's own git.
+///
+/// Also home to "SSH over cloudflared" (``CloudflaredSSH``), because the host it tunnels to *is* the
+/// origin URL shown here — the setting is unreadable anywhere else.
 struct ProjectRemotesSection: View {
     @Environment(AppStore.self) private var store
 
     let root: String
+    /// The project's "SSH over cloudflared" flag. Bound rather than applied inline like the remote
+    /// edits above: it's a field of the project record, so it lands with the sheet's Save.
+    @Binding var sshOverCloudflared: Bool
 
     /// Which field of a row is being edited inline. Editing happens in place rather than in a
     /// nested sheet — this card already lives inside `ProjectSettingsSheet`, and sheet-on-sheet
@@ -65,6 +71,8 @@ struct ProjectRemotesSection: View {
 
             Divider()
             addSection
+            Divider()
+            cloudflaredSection
         }
         .padding(14)
         .background(AppTheme.surface, in: .rect(cornerRadius: 12))
@@ -252,6 +260,40 @@ struct ProjectRemotesSection: View {
                 + "are for fetching — and for the agent's own git commands.")
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// The ssh host of `origin`, when it has one — what the generated `Host` stanza matches, and
+    /// `nil` for an https/local origin (which nothing can tunnel).
+    private var originSSHHost: String? {
+        guard let origin = remotes.first(where: { $0.name == "origin" }) else { return nil }
+        return CloudflaredSSH.sshHost(fromRemoteURL: origin.fetchURL)
+    }
+
+    /// Route the sandbox's ssh to `origin` through a Cloudflare tunnel. Lives under the remotes list
+    /// because the destination is whatever `origin` points at right now — the caption names the host
+    /// so the effect isn't a guess.
+    private var cloudflaredSection: some View {
+        Toggle(isOn: $sshOverCloudflared) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("SSH over cloudflared")
+                Group {
+                    if let host = originSSHHost {
+                        Text("Sessions reach `\(host)` through a Cloudflare tunnel: both git and the "
+                            + "agent's own `ssh` get `ProxyCommand cloudflared access ssh`. "
+                            + "cloudflared is installed in the sandbox container the first time a "
+                            + "chat runs; your Mac isn't touched.")
+                    } else if loaded {
+                        Text("Nothing to tunnel to yet — this needs an SSH `origin` "
+                            + "(`git@host:org/repo.git`). Turn it on now and it applies as soon as "
+                            + "`origin` is an SSH URL.")
+                    } else {
+                        Text("Routes this project's SSH through a Cloudflare tunnel.")
+                    }
+                }
+                .font(.caption).foregroundStyle(.secondary)
+            }
+            .fixedSize(horizontal: false, vertical: true)
         }
     }
 
