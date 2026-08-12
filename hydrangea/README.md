@@ -16,6 +16,9 @@ that data safely between a person's own devices. It covers four things:
 This repository was extracted from the Nucleic monorepo on 2026-08-12. The specifications it was
 built against are copied into [`docs/`](docs/) with provenance headers prepended.
 
+Where this package is headed — the full SDK, the `HydrangeaNode` facade, and the migration plan —
+is specified in [`docs/HYDRANGEA_SDK_DESIGN.md`](docs/HYDRANGEA_SDK_DESIGN.md).
+
 ## Package layout
 
 | Target | What it is |
