@@ -1,6 +1,6 @@
 # Font provenance
 
-- `jetbrains-mono.woff2` is JetBrains Mono, from [JetBrains/JetBrainsMono](https://github.com/JetBrains/JetBrainsMono), licensed under the SIL Open Font License 1.1.  Its upstream license text is reproduced in `OFL-JetBrainsMono.txt`.
-- `space-grotesk.woff2` is Space Grotesk, from [floriankarsten/space-grotesk](https://github.com/floriankarsten/space-grotesk), licensed under the SIL Open Font License 1.1.  Its upstream license text is reproduced in `OFL-SpaceGrotesk.txt`.
+- `familjen-grotesk.woff2` is Familjen Grotesk, from [Familjen-Sthlm/Familjen-Grotesk](https://github.com/Familjen-Sthlm/Familjen-Grotesk), licensed under the SIL Open Font License 1.1. Its upstream license text is reproduced in `OFL-FamiljenGrotesk.txt`.
+- `spline-sans-mono.woff2` is Spline Sans Mono, from [SorkinType/SplineSansMono](https://github.com/SorkinType/SplineSansMono), licensed under the SIL Open Font License 1.1. Its upstream license text is reproduced in `OFL-SplineSansMono.txt`.
 
-The exact upstream font-file versions were not recorded when these webfont files were vendored. The accompanying OFL texts were fetched from the upstream repositories for this attribution update.
+Both are subset to the latin range and repackaged as variable woff2 files from the versions vendored in the [google/fonts](https://github.com/google/fonts) repository (`ofl/familjengrotesk`, `ofl/splinesansmono`).

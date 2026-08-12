@@ -7,11 +7,11 @@
 <!-- Self-hosted fonts (latin subset). The woff2 binaries live in fonts/ and are
      preloaded so they download in parallel with the HTML; @font-face is inlined
      (no render-blocking stylesheet) and the page never contacts Google. -->
-<link rel="preload" href="fonts/space-grotesk.woff2" as="font" type="font/woff2" crossorigin />
-<link rel="preload" href="fonts/jetbrains-mono.woff2" as="font" type="font/woff2" crossorigin />
+<link rel="preload" href="fonts/familjen-grotesk.woff2" as="font" type="font/woff2" crossorigin />
+<link rel="preload" href="fonts/spline-sans-mono.woff2" as="font" type="font/woff2" crossorigin />
 <style>
-@font-face{font-family:'Space Grotesk';font-style:normal;font-weight:400 700;font-display:swap;src:url(fonts/space-grotesk.woff2) format('woff2');unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}
-@font-face{font-family:'JetBrains Mono';font-style:normal;font-weight:400 500;font-display:swap;src:url(fonts/jetbrains-mono.woff2) format('woff2');unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}
+@font-face{font-family:'Familjen Grotesk';font-style:normal;font-weight:400 700;font-display:swap;src:url(fonts/familjen-grotesk.woff2) format('woff2');unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}
+@font-face{font-family:'Spline Sans Mono';font-style:normal;font-weight:400 500;font-display:swap;src:url(fonts/spline-sans-mono.woff2) format('woff2');unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}
 </style>
 
 <!--
@@ -51,7 +51,7 @@
   Below 860px it drops the sidebar and grows to natural height (the page scrolls).
 
   A verified reference render sits beside it at website/cockpit-preview.png
-  (captured headless with a DejaVu fallback font; the live site's Space Grotesk
+  (captured headless with a DejaVu fallback font; the live site's Familjen Grotesk
   will look crisper — layout and colors are identical).
   ============================================================================
 -->
@@ -92,9 +92,9 @@
   --c-l3:rgba(77,204,115,.88);
   --c-l4:#4dcc73;
 
-  --mono:"JetBrains Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+  --mono:"Spline Sans Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
 
-  font-family:-apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", "Space Grotesk", Arial, sans-serif;
+  font-family:-apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", "Familjen Grotesk", Arial, sans-serif;
   color:var(--tx);
   background:var(--bg);
   border:1px solid var(--hair);
@@ -387,7 +387,7 @@
 <link rel="stylesheet" href="/dark-mode.css" />
 </head>
 
-<body style="margin:0;background:#faf7f3;background-image:radial-gradient(#e6ded4 1px,transparent 1px);background-size:26px 26px;background-position:-13px -13px;padding:40px 24px;font-family:'Space Grotesk',-apple-system,sans-serif;">
+<body style="margin:0;background:#faf7f3;background-image:radial-gradient(#e6ded4 1px,transparent 1px);background-size:26px 26px;background-position:-13px -13px;padding:40px 24px;font-family:'Familjen Grotesk',-apple-system,sans-serif;">
 <div style="max-width:1120px;margin:0 auto;">
 
 <!-- ===== COPY FROM HERE: cockpit markup ====================================== -->
@@ -706,7 +706,7 @@
 </div>
 <!-- ===== COPY TO HERE ======================================================= -->
 
-<p style="text-align:center;margin:16px 0 0;font-family:'JetBrains Mono',monospace;font-size:12px;color:#8b8590">The Nucleic cockpit — Control panel open over the project's chats. Illustrative.</p>
+<p style="text-align:center;margin:16px 0 0;font-family:'Spline Sans Mono',monospace;font-size:12px;color:#8b8590">The Nucleic cockpit — Control panel open over the project's chats. Illustrative.</p>
 </div>
 
 <!-- ===== COPY: scoped script that sizes the activity grid to its column ===== -->
