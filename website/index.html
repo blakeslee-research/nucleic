@@ -75,10 +75,10 @@
 
   /* ---------- selection ----------
      Chrome that isn't prose — buttons, the brand lockup, eyebrow labels,
-     badges/pills, agent chips, decorative index numbers, and ornamental
-     separators — has no text worth selecting; only the page's actual copy
-     (headlines, paragraphs, captions) stays selectable. */
-  .btn,.brand,.kicker,.hero-badge,.ach,.card .no,.beta,.dotsep{
+     the hero badge, decorative index numbers, and ornamental separators —
+     has no text worth selecting; only the page's actual copy (headlines,
+     paragraphs, captions) stays selectable. */
+  .btn,.brand,.kicker,.hero-badge,.card .no,.dotsep{
     -webkit-user-select:none;user-select:none;
   }
 
@@ -226,40 +226,6 @@
   .band p{margin:0;color:var(--ink-soft);font-size:15.5px;max-width:46ch}
   .band .lede{color:var(--ink)}
 
-  /* ---------- the home layer — thesis pillars ---------- */
-  /* Bottom padding here is load-bearing: the next section (Hydrangea) paints a
-     radial wash from its own top edge, and without a gap that glow starts right
-     against the bottom row of pillar cards. */
-  .pillars{padding:64px 0 84px}
-  .pillars .phead{text-align:center;max-width:660px;margin:0 auto 30px}
-  .pillars .phead h2{font-size:clamp(24px,3.6vw,36px);font-weight:600;letter-spacing:-.025em;margin:10px 0 12px}
-  .pillars .phead p{margin:0;color:var(--ink-soft);font-size:15.5px}
-  .pillar-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}
-  @media (max-width:760px){.pillar-grid{grid-template-columns:1fr}}
-  .pillar{border:1px solid var(--line);border-radius:16px;background:var(--panel);padding:24px 22px 26px}
-  .pillar .pk{
-    display:flex;align-items:center;justify-content:space-between;
-    font-family:var(--mono);font-size:10.5px;letter-spacing:.14em;text-transform:uppercase;color:var(--ink-faint);
-    -webkit-user-select:none;user-select:none;
-  }
-  .pillar .pk svg{width:22px;height:22px;color:var(--pc)}
-  .pillar h3{font-size:18px;font-weight:600;letter-spacing:-.015em;margin:14px 0 8px}
-  .pillar p{margin:0;font-size:14px;color:var(--ink-soft);line-height:1.6}
-
-  /* ---------- supported agents ---------- */
-  .agents{padding:6px 0 48px}
-  .agents .ak{text-align:center}
-  .agent-chips{display:flex;flex-wrap:wrap;justify-content:center;gap:9px;margin-top:16px}
-  .ach{font-size:14px;border:1px solid var(--line);background:var(--panel);border-radius:999px;padding:7px 14px;color:var(--ink);white-space:nowrap;text-align:center}
-  .ach.any{background:transparent;color:var(--ink-faint);border-style:dashed}
-  .agent-any{text-align:center;margin-top:14px}
-  /* On phones, lay pills out 3 equal columns per line: the middle pill (and its
-     centered text) lands on the page's center axis, and a leftover row centers too. */
-  @media (max-width:600px){
-    .agent-chips{gap:8px}
-    .agent-chips .ach{flex:0 0 calc((100% - 16px)/3);font-size:12px;padding:7px 8px}
-  }
-
   /* ---------- features ---------- */
   .features{padding:52px 0 24px}
   .sechead{display:flex;align-items:flex-end;justify-content:space-between;gap:20px;margin-bottom:30px;flex-wrap:wrap}
@@ -274,21 +240,8 @@
   .card .accent{position:absolute;top:24px;right:22px;width:22px;height:22px}
   .card h3{font-size:17px;font-weight:600;letter-spacing:-.01em;margin:16px 0 7px}
   .card p{margin:0;color:var(--ink-soft);font-size:14px;line-height:1.55}
-  .card .beta{font-family:var(--mono);font-size:9.5px;letter-spacing:.12em;text-transform:uppercase;color:var(--magenta);border:1px solid color-mix(in srgb,var(--magenta) 35%,transparent);border-radius:999px;padding:2px 6px;margin-left:8px;vertical-align:middle}
   .card .more{display:inline-block;margin-top:12px;font-size:13.5px;font-weight:500;color:var(--ink);text-decoration:none;border-bottom:1px solid var(--line)}
   .card .more:hover{border-bottom-color:var(--ink)}
-  .card .gold{color:var(--amber);border-color:color-mix(in srgb,var(--amber) 45%,transparent)}
-
-  /* ---------- native to Apple ---------- */
-  .native{padding:34px 0 10px}
-  .native .head{max-width:62ch;margin:0 0 18px}
-  .native .head h2{font-size:clamp(24px,3.4vw,34px);font-weight:600;letter-spacing:-.025em;margin:8px 0 12px}
-  .native .head h2 .em{
-    background:linear-gradient(100deg,var(--rust),var(--pink) 45%,var(--magenta) 70%,var(--blue));
-    -webkit-background-clip:text;background-clip:text;color:transparent;
-  }
-  .native .head p{margin:0;color:var(--ink-soft);font-size:15.5px;max-width:60ch}
-  .native .foot-note{margin:18px 0 0;font-family:var(--mono);font-size:12px;color:var(--ink-faint)}
 
   /* ---------- full-width hero sections ----------
      The architectural spine of the page: Hydrangea, then the dark machines
@@ -313,7 +266,6 @@
   .lcard .lk-ic{width:24px;height:24px;display:block;margin-bottom:13px;color:var(--acc)}
   .lcard h3{font-size:16px;font-weight:600;letter-spacing:-.01em;margin:0 0 6px}
   .lcard p{margin:0;font-size:13.5px;color:var(--ink-soft);line-height:1.6}
-  .layer .lfoot{margin:28px 0 0;text-align:center;font-family:var(--mono);font-size:12px;color:var(--ink-faint)}
 
   /* two-up link cards under a layer's cards — the ground a layer itself stands on */
   .llinks{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:14px}
@@ -352,7 +304,6 @@
   .layer-dark .lsub{color:#b6b0c4}
   .layer-dark .lcard{background:rgba(255,255,255,.035);border-color:#2c2738}
   .layer-dark .lcard p{color:#b6b0c4}
-  .layer-dark .lfoot{color:#7d7690}
 
   /* ---------- "one stack" band (the investor beat) ---------- */
   .stack{padding:92px 0 12px;text-align:center}
@@ -478,13 +429,13 @@
     <div>
       <span class="hero-badge">Built for macOS&nbsp;27</span>
       <h1>Nucleic is where<br/><span class="em">agents live</span>.</h1>
-      <p class="sub">One place for your coding agents, fused from your Macs, iPhone, and cloud runners — where their work is backed up as it happens, their sessions outlive any one machine, and nothing they do goes unseen. Always answering to you.</p>
+      <p class="sub">One place for your coding agents, fused from your Macs, iPhone, and cloud runners. Their work outlives any one machine — and always answers to you.</p>
       <div class="cta-row">
         <div class="dl">
           <span id="hero-dl" class="btn" aria-disabled="true" title="Coming soon" style="cursor:not-allowed;opacity:.55;transform:none">Coming soon</span>
         </div>
       </div>
-      <div class="cta-row" style="margin-top:16px"><span class="cta-note">No account required · private by design · runs offline</span></div>
+      <div class="cta-row" style="margin-top:16px"><span class="cta-note">No account required · runs offline</span></div>
     </div>
 
     <div class="atom-wrap">
@@ -538,41 +489,8 @@
 <section class="band" id="how">
   <div class="wrap">
     <h2 class="lede">The agents grew up. Where they live <em>didn't</em>.</h2>
-    <p>Today an agent's whole life is one process in one terminal on one machine. Close the laptop and it stops. Lose the disk and its work is gone. Run several at once and they collide — and you see almost none of what they did.</p>
+    <p>An agent's whole life is one process in one terminal on one machine. Close the laptop and it stops. Lose the disk and its work is gone. Run several and they collide.</p>
     <p>Nucleic is what's been missing underneath them: a place where agents persist beyond any one machine, are backed up as they work, run on whichever host suits them best, and are watched the whole time. <strong>You stay in command.</strong></p>
-  </div>
-</section>
-
-<!-- ===== the home layer — what a home gives an agent ===== -->
-<section class="pillars" id="home-layer">
-  <div class="wrap">
-    <div class="phead">
-      <div class="kicker">The home layer</div>
-      <h2>Everything a terminal never gave them.</h2>
-      <p>Four things a process in a terminal never had — and the reason a fleet you can trust becomes possible at all.</p>
-    </div>
-    <div class="pillar-grid">
-      <div class="pillar" style="--pc:var(--pink)">
-        <div class="pk"><span>01 · persisted</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 0 1 15.5-6.2M21 12a9 9 0 0 1-15.5 6.2"/><path d="M18.5 2.5v3.5H15M5.5 21.5V18H9"/></svg></div>
-        <h3>A life beyond one machine</h3>
-        <p>A session isn't a process squatting in a terminal — it's a durable thing Nucleic keeps. Close the lid mid-turn and the work carries on. Hand a live session to the Mac that stays home. And if a machine dies outright, the mesh already holds what it takes to bring the agent back.</p>
-      </div>
-      <div class="pillar" style="--pc:var(--rust)">
-        <div class="pk"><span>02 · backed up</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h2"/></svg></div>
-        <h3>Backed up as it happens</h3>
-        <p>Every word of every session and every change to every file is mirrored across your devices the moment it's made — byte-faithful, encrypted the whole way, on disks you own. And Hydrangea is engineered to keep even uncommitted work recoverable to within seconds.</p>
-      </div>
-      <div class="pillar" style="--pc:var(--blue)">
-        <div class="pk"><span>03 · orchestrated</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="2.2"/><circle cx="5" cy="6" r="1.8"/><circle cx="19" cy="6" r="1.8"/><circle cx="5" cy="18" r="1.8"/><circle cx="19" cy="18" r="1.8"/><path d="M6.6 7.1 10.3 10.7M17.4 7.1 13.7 10.7M6.6 16.9 10.3 13.3M17.4 16.9 13.7 13.3"/></svg></div>
-        <h3>Orchestrated, intelligently</h3>
-        <p>Work goes to the machine that suits it best, not the one it happened to start on. Jobs park durably when no host is free, sessions rebalance between turns when a stronger machine opens up, and cloud runners boot on demand — then scale back to zero.</p>
-      </div>
-      <div class="pillar" style="--pc:#8f6ae4">
-        <div class="pk"><span>04 · observed</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12s-3.5 6.5-9.5 6.5S2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/></svg></div>
-        <h3>Observed by construction</h3>
-        <p>Nucleic doesn't watch from the outside — it witnesses every command and every byte through a pipe as it happens. Facts, not inference.</p>
-      </div>
-    </div>
   </div>
 </section>
 
@@ -582,14 +500,14 @@
     <div class="lhead">
       <span class="lkick">Hydrangea · the technology underneath</span>
       <h2>Everywhere at once.<br/><span class="em">Every machine as one</span>.</h2>
-      <p class="lsub">Under the cockpit is Hydrangea — the technology everything else in Nucleic stands on. It doesn't live on one machine. It lives on all of them, as one: your Macs, your iPhone, and your cloud runners each holding part of the whole, every path between them encrypted, every session free to continue anywhere. There is no home machine to lose.</p>
+      <p class="lsub">The technology everything else in Nucleic stands on. It doesn't live on one machine — it lives on all of them, as one: your Macs, your iPhone, and your cloud runners each holding part of the whole. There is no home machine to lose.</p>
     </div>
 
     <div class="lcards">
       <div class="lcard">
         <svg class="lk-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="2.2"/><circle cx="5" cy="6" r="1.8"/><circle cx="19" cy="6" r="1.8"/><circle cx="5" cy="18" r="1.8"/><circle cx="19" cy="18" r="1.8"/><path d="M6.6 7.1 10.3 10.7M17.4 7.1 13.7 10.7M6.6 16.9 10.3 13.3M17.4 16.9 13.7 13.3"/></svg>
         <h3>No home machine</h3>
-        <p>Nothing important was ever in only one place, and work isn't chained to the machine it started on. Close a laptop, lose a disk, walk out of range — Hydrangea heals around the gap and the session carries on elsewhere.</p>
+        <p>Nothing important was ever in only one place. Close a laptop, lose a disk, walk out of range — Hydrangea heals around the gap and the session carries on elsewhere.</p>
       </div>
       <div class="lcard">
         <svg class="lk-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5a10 10 0 0 1 14 0"/><path d="M8.4 16a5 5 0 0 1 7.2 0"/><circle cx="12" cy="19.2" r="1"/></svg>
@@ -599,20 +517,18 @@
       <div class="lcard">
         <svg class="lk-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10.5" width="16" height="9.5" rx="2"/><path d="M8 10.5V7a4 4 0 0 1 8 0v3.5"/></svg>
         <h3>Yours, on your disk</h3>
-        <p>Every session's full story — conversation, changes, even uncommitted work — is mirrored the moment it's made, under your keys, on machines you own. Nothing has to be uploaded for Nucleic to run.</p>
+        <p>Every session's full story — conversation, changes, even uncommitted work — mirrored the moment it's made, under your keys, on machines you own.</p>
       </div>
     </div>
     <div class="llinks" style="grid-template-columns:1fr">
       <a class="llink" href="/technologies/hydrangea.html">
         <span>
           <span class="lt">Hydrangea in depth</span>
-          <span class="ld">What it keeps and how it's mirrored, how your devices find each other, what happens when a machine goes down, and what the cloud runners add.</span>
+          <span class="ld">How it keeps your work, heals around a lost machine, and adds cloud runners to your fleet.</span>
         </span>
         <span class="arw" aria-hidden="true">&rarr;</span>
       </a>
     </div>
-
-    <p class="lfoot">no home machine · every word kept · end-to-end encrypted on every path · a lost machine costs seconds, not work</p>
   </div>
 </section>
 
@@ -622,24 +538,24 @@
     <div class="lhead">
       <span class="lkick">Machines on demand</span>
       <h2>Every kind of machine, <span class="em">summoned for the job</span>.</h2>
-      <p class="lsub">Agents work sealed off from your Mac in fast, disposable sandboxes — and when a job needs more, Nucleic summons more: a full Linux machine, an entire Mac, even eyes and hands on a real screen. It all stands on ground Nucleic built itself, where nothing happens unseen.</p>
+      <p class="lsub">Agents work sealed off from your Mac — and when a job needs more, Nucleic summons more: a full Linux machine, an entire Mac, even eyes and hands on a real screen.</p>
     </div>
 
     <div class="lcards">
       <div class="lcard">
         <svg class="lk-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l9 5-9 5-9-5 9-5z"/><path d="M3 13l9 5 9-5"/></svg>
         <h3>The lightest machine that works</h3>
-        <p>Every job gets the smallest world that fits it — a fast, disposable sandbox by default, a real Linux machine when it needs a kernel of its own, an entire Mac when it needs Xcode and the Simulator. Summoned on demand, thrown away when the job is done.</p>
+        <p>Every job gets the smallest world that fits it — a disposable sandbox by default, a real Linux machine when it needs a kernel of its own, an entire Mac when it needs Xcode. Thrown away when the job is done.</p>
       </div>
       <div class="lcard">
         <svg class="lk-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 9 11 4.4-4.9 1.7L13.4 20 9 9z"/><path d="M4 4l2 2M10 2.5V5M2.5 10H5"/></svg>
         <h3>Eyes and hands</h3>
-        <p>Agents don't just run code — they can see a screen and work it. On a Mac or Linux desktop of their own, they launch the app they just built, click through it, and check that it actually looks right before they call it done.</p>
+        <p>On a Mac or Linux desktop of their own, agents launch the app they just built, click through it, and check that it actually looks right before they call it done.</p>
       </div>
       <div class="lcard">
         <svg class="lk-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12.5 9 17.5 20 6.5"/><path d="M4 19h16"/></svg>
         <h3>Work you can hand over</h3>
-        <p>Put a repository under Nucleic's control and it earns clearance for work you'd otherwise babysit: branches merged in order, releases cut and shipped, versions kept straight — because every command and every git operation is witnessed as it happens. Facts, not inferences.</p>
+        <p>Put a repository under Nucleic's control and it earns clearance for work you'd otherwise babysit: branches merged in order, releases cut and shipped — because every command is witnessed as it happens. Facts, not inferences.</p>
       </div>
     </div>
 
@@ -647,13 +563,11 @@
       <a class="llink" href="/technologies/control.html">
         <span>
           <span class="lt">Nucleic Control in depth</span>
-          <span class="ld">Repos Nucleic manages end to end, the machines it summons for a job, and the automation that certainty unlocks.</span>
+          <span class="ld">What Nucleic manages end to end, and the automation that certainty unlocks.</span>
         </span>
         <span class="arw" aria-hidden="true">&rarr;</span>
       </a>
     </div>
-
-    <p class="lfoot">the lightest machine that fits · nothing unseen</p>
   </div>
 </section>
 
@@ -662,13 +576,11 @@
   <div class="wrap">
     <div class="kicker">Why it matters</div>
     <h2>One stack, owned <span class="em">end to end</span>.</h2>
-    <p>Most tools rent their foundations. Nucleic wrote its own, in a single native codebase — Hydrangea underneath everything, and the version control its agents work in. The whole path from keystroke to merged branch runs on ground Nucleic commands.</p>
+    <p>Most tools rent their foundations. Nucleic wrote its own — Hydrangea underneath everything, and the version control its agents work in — in a single native codebase. No Electron, no web wrapper: 100% Swift and SwiftUI, real Apple virtualization, born on your Mac.</p>
     <div class="proof">
-      <span class="pchip">one technology · one codebase</span>
+      <span class="pchip">one codebase</span>
       <span class="pchip">own VCS</span>
       <span class="pchip">100% Swift &amp; SwiftUI</span>
-      <span class="pchip">end-to-end encrypted</span>
-      <span class="pchip">local-first · no cloud required</span>
     </div>
   </div>
 </section>
@@ -695,7 +607,7 @@
         <span class="no">02</span>
         <svg class="accent" viewBox="0 0 24 24" fill="none" stroke="var(--green)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12M7 10l5 5 5-5"/><path d="M5 19h14"/></svg>
         <h3>Work that ships itself</h3>
-        <p>Every session gets its own worktree and branch, and finished work merges automatically — queued, conflict-aware, never mid-task. In nvrsion mode, agents share one live trunk with edits serialized per file, so conflicts are structurally impossible.</p>
+        <p>Every session gets its own worktree and branch, and finished work merges itself — queued, conflict-aware, never mid-task. Or share one live trunk, with edits serialized per file so conflicts are structurally impossible.</p>
       </div>
       <div class="card">
         <span class="no">03</span>
@@ -707,7 +619,7 @@
         <span class="no">04</span>
         <svg class="accent" viewBox="0 0 24 24" fill="none" stroke="var(--amber)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.64 3.64-1.28-1.28a1.21 1.21 0 0 0-1.72 0L2.36 18.64a1.21 1.21 0 0 0 0 1.72l1.28 1.28a1.2 1.2 0 0 0 1.72 0L21.64 5.36a1.2 1.2 0 0 0 0-1.72Z"/><path d="m14 7 3 3"/><path d="M5 6v4"/><path d="M19 14v4"/><path d="M10 2v2"/><path d="M7 8H3"/><path d="M21 16h-4"/><path d="M11 3H9"/></svg>
         <h3>Orchestra</h3>
-        <p>One frontier model conducts. A fleet of leaner workers plays in parallel — Fable&nbsp;5 orchestrating, Sonnet&nbsp;5 doing the heavy lifting. Frontier-grade thoroughness, at a fraction of the cost.</p>
+        <p>One frontier model conducts; a fleet of leaner workers plays in parallel — Fable&nbsp;5 orchestrating, Sonnet&nbsp;5 doing the lifting. Frontier-grade thoroughness, at a fraction of the cost.</p>
       </div>
       <div class="card">
         <span class="no">05</span>
@@ -726,18 +638,6 @@
   </div>
 </section>
 
-<!-- ===== native to Apple ===== -->
-<section class="native" id="native">
-  <div class="wrap">
-    <div class="head">
-      <div class="kicker">Native to Apple platforms</div>
-      <h2>Made for the Mac. <span class="em">Every pixel of it</span>.</h2>
-      <p>No Electron. No web wrapper. Nucleic is 100% Swift and SwiftUI, with a native iPhone remote at its side — on-device intelligence for the local work, real Apple virtualization for the machines, and accessibility built into every pane. It looks, feels, and performs like it was born on your Mac, because it was.</p>
-    </div>
-    <p class="foot-note">macOS&nbsp;27 (public beta) on Apple&nbsp;Silicon <span class="dotsep">·</span> native iPhone remote <span class="dotsep">·</span> signed &amp; notarized</p>
-  </div>
-</section>
-
 <!-- ===== access ===== -->
 <section class="access" id="access">
   <div class="wrap">
@@ -750,8 +650,7 @@
           <span class="btn" aria-disabled="true" title="Coming soon" style="cursor:not-allowed;opacity:.55;transform:none">Coming soon</span>
         </div>
       </div>
-      <div class="panel-trust mono"><strong style="color:var(--ink);font-weight:600">No account required</strong></div>
-      <div class="panel-trust mono">private by design <span class="dotsep">·</span> local-first <span class="dotsep">·</span> end-to-end encrypted</div>
+      <div class="panel-trust mono"><strong style="color:var(--ink);font-weight:600">No account required</strong> <span class="dotsep">·</span> private by design <span class="dotsep">·</span> local-first <span class="dotsep">·</span> end-to-end encrypted <span class="dotsep">·</span> signed &amp; notarized</div>
     </div>
   </div>
 </section>
