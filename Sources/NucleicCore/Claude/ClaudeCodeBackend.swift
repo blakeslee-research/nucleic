@@ -667,9 +667,17 @@ public actor ClaudeCodeBackend: AgentBackend {
     private var hostTokenProxy: ClaudeTokenProxy?
     /// Memoized host-run base URL, so repeated turns reuse the one loopback listener.
     private var hostTokenProxyBaseURL: String?
-    /// The container whose shared proxy this backend leased. Kept across turns and released only
-    /// when the backend shuts down; ending one chat therefore cannot tear down a sibling's proxy.
-    private var containerTokenProxyName: String?
+    /// Translated host listeners are target-specific so genuine Claude runs retain the exact
+    /// existing OAuth proxy path while mid-session GPT/Grok model changes select the right lane.
+    private var hostTranslationTokenProxies: [TranslationTarget: ClaudeTokenProxy] = [:]
+    private var hostTranslationTokenProxyBaseURLs: [TranslationTarget: String] = [:]
+    private struct ContainerTokenProxyLease: Sendable, Equatable {
+        let containerName: String
+        let target: TranslationTarget?
+    }
+    /// The container + translation lane this backend leased. The registry shares one physical
+    /// model-dispatching listener while accounting logical leases by this pair.
+    private var containerTokenProxyLease: ContainerTokenProxyLease?
     /// In-flight host `host_exec` command handles, keyed by a monotonic id. Tracked so Stop
     /// (``interrupt``) and session teardown (``shutdown``) can reap a running host build/test — and
     /// its whole process tree — instead of leaving it orphaned on the shared host (see ``runOnHost``).
@@ -1307,10 +1315,15 @@ public actor ClaudeCodeBackend: AgentBackend {
         await hostTokenProxy?.stop()
         hostTokenProxy = nil
         hostTokenProxyBaseURL = nil
+        for proxy in hostTranslationTokenProxies.values { await proxy.stop() }
+        hostTranslationTokenProxies.removeAll()
+        hostTranslationTokenProxyBaseURLs.removeAll()
         #endif
-        if let containerTokenProxyName {
-            await approvalServerRegistry?.releaseTokenProxy(for: containerTokenProxyName)
-            self.containerTokenProxyName = nil
+        if let containerTokenProxyLease {
+            await approvalServerRegistry?.releaseTokenProxy(
+                for: containerTokenProxyLease.containerName,
+                target: containerTokenProxyLease.target)
+            self.containerTokenProxyLease = nil
         }
         guard let handle else { return }
         handle.closeStdin()
@@ -1346,30 +1359,74 @@ public actor ClaudeCodeBackend: AgentBackend {
         #endif
     }
 
+    /// Start (once per target) a host translating proxy. Keeping these separate from
+    /// ``hostTokenProxy`` guarantees a genuine Claude SKU stays on its unchanged OAuth path.
+    private func ensureHostTranslationProxyBaseURL(
+        target: TranslationTarget
+    ) async -> String? {
+        #if canImport(Network) || os(Linux)
+        if let base = hostTranslationTokenProxyBaseURLs[target] { return base }
+        let proxy = ClaudeTokenProxy(
+            tokenProvider: { nil }, upstream: TranslatingUpstream.make(target: target))
+        do {
+            let port = try await proxy.start(host: "127.0.0.1")
+            let base = "http://127.0.0.1:\(port)"
+            hostTranslationTokenProxies[target] = proxy
+            hostTranslationTokenProxyBaseURLs[target] = base
+            return base
+        } catch {
+            claudeAuthLog.error(
+                "Claude translation proxy failed to start: \(String(describing: error), privacy: .public)")
+            return nil
+        }
+        #else
+        _ = target
+        return nil
+        #endif
+    }
+
+    private static func applyTranslationEnvironment(
+        target: TranslationTarget, to environment: inout [String: String]
+    ) {
+        environment["ANTHROPIC_API_KEY"] = "nucleic-translated"
+        environment.removeValue(forKey: "CLAUDE_CODE_OAUTH_TOKEN")
+        environment["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = target.backgroundModelID
+        environment["ANTHROPIC_DEFAULT_OPUS_MODEL"] = target.upstreamModelID
+        environment["ANTHROPIC_DEFAULT_SONNET_MODEL"] = target.upstreamModelID
+        environment["ANTHROPIC_DEFAULT_FABLE_MODEL"] = target.upstreamModelID
+        environment["ANTHROPIC_SMALL_FAST_MODEL"] = target.backgroundModelID
+        environment["CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"] = "1"
+    }
+
     /// Start (once) the session's token proxy on the relayed unix socket for a container run. Returns
     /// whether it's listening — the caller sets `ANTHROPIC_BASE_URL` only then, so a bind failure
     /// leaves `claude` on the static token rather than pointing it at a dead endpoint.
     private func startContainerTokenProxy(
         containerName: String,
         socketPath: String,
+        target: TranslationTarget?,
         tokenProvider: @escaping @Sendable () async -> String?
     ) async -> Bool {
         #if canImport(Network)
         guard let approvalServerRegistry else { return false }
-        if containerTokenProxyName == containerName {
-            if await approvalServerRegistry.tokenProxyIsActive(for: containerName) { return true }
-            containerTokenProxyName = nil
+        let requestedLease = ContainerTokenProxyLease(containerName: containerName, target: target)
+        if containerTokenProxyLease == requestedLease {
+            if await approvalServerRegistry.tokenProxyIsActive(
+                for: containerName, target: target) { return true }
+            containerTokenProxyLease = nil
         }
-        if let previous = containerTokenProxyName {
-            await approvalServerRegistry.releaseTokenProxy(for: previous)
-            containerTokenProxyName = nil
+        if let previous = containerTokenProxyLease {
+            await approvalServerRegistry.releaseTokenProxy(
+                for: previous.containerName, target: previous.target)
+            containerTokenProxyLease = nil
         }
         let acquired = await approvalServerRegistry.acquireTokenProxy(
-            for: containerName, socketPath: socketPath, tokenProvider: tokenProvider)
-        if acquired { containerTokenProxyName = containerName }
+            for: containerName, socketPath: socketPath, target: target,
+            tokenProvider: tokenProvider)
+        if acquired { containerTokenProxyLease = requestedLease }
         return acquired
         #else
-        _ = (containerName, socketPath, tokenProvider)
+        _ = (containerName, socketPath, target, tokenProvider)
         return false
         #endif
     }
@@ -1781,22 +1838,38 @@ public actor ClaudeCodeBackend: AgentBackend {
                             commandTracing: ContainerServiceSettings.commandTracingEnabled)
                     ) { _, new in new }
                 }
-                // Claude token proxy: start the host end of the relayed proxy socket and
-                // point the guest `claude` at it via `ANTHROPIC_BASE_URL`, so every request is
-                // re-bearered with a broker-fresh token — fixing mid-turn expiry while the refresh
-                // token stays broker-only. `CLAUDE_CODE_OAUTH_TOKEN` (in cspec.env) still lets
-                // `claude` start; the proxy supersedes it per request. On any failure we leave the
-                // static token alone (no base-URL override), so the turn is never worse off.
-                if ContainerServiceSettings.claudeTokenProxyEnabled,
-                   let proxySocket = cspec.proxySocketHostPath,
-                   let stagedOAuthToken = env["CLAUDE_CODE_OAUTH_TOKEN"],
-                   !stagedOAuthToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                   let oauthTokenProvider,
-                   await startContainerTokenProxy(
-                       containerName: name,
-                       socketPath: proxySocket,
-                       tokenProvider: oauthTokenProvider) {
-                    env["ANTHROPIC_BASE_URL"] = "http://127.0.0.1:\(ContainerSpec.proxyBridgePort)"
+                if let target = TranslationTarget.forSKU(run.model) {
+                    guard let proxySocket = cspec.proxySocketHostPath else {
+                        throw BackendError.protocolViolation(
+                            "Translated Claude session has no container proxy socket")
+                    }
+                    let provider = oauthTokenProvider ?? { nil }
+                    guard await startContainerTokenProxy(
+                        containerName: name, socketPath: proxySocket, target: target,
+                        tokenProvider: provider)
+                    else {
+                        throw BackendError.protocolViolation(
+                            "Translated Claude session could not start its container proxy")
+                    }
+                    Self.applyTranslationEnvironment(target: target, to: &env)
+                    env["ANTHROPIC_BASE_URL"] =
+                        "http://127.0.0.1:\(ContainerSpec.proxyBridgePort)"
+                } else {
+                    // Claude token proxy: start the host end of the relayed proxy socket and
+                    // point the guest `claude` at it via `ANTHROPIC_BASE_URL`, so every request is
+                    // re-bearered with a broker-fresh token — fixing mid-turn expiry while the
+                    // refresh token stays broker-only. The genuine-Claude path is unchanged.
+                    if ContainerServiceSettings.claudeTokenProxyEnabled,
+                       let proxySocket = cspec.proxySocketHostPath,
+                       let stagedOAuthToken = env["CLAUDE_CODE_OAUTH_TOKEN"],
+                       !stagedOAuthToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                       let oauthTokenProvider,
+                       await startContainerTokenProxy(
+                           containerName: name, socketPath: proxySocket, target: nil,
+                           tokenProvider: oauthTokenProvider) {
+                        env["ANTHROPIC_BASE_URL"] =
+                            "http://127.0.0.1:\(ContainerSpec.proxyBridgePort)"
+                    }
                 }
                 // Exec inside the running container VM; the returned handle streams the guest
                 // process's stdio over vsock and satisfies the same `ProcessHandle` contract as a
@@ -1877,28 +1950,36 @@ public actor ClaudeCodeBackend: AgentBackend {
                             sessionID: run.sessionID, commandTracing: false)
                     ) { _, new in new }
                 }
-                // Host-run `claude` reads its OWN credential store, not Nucleic's mediated login, so a
-                // stale external login fails auth ("OAuth session expired and could not be refreshed").
-                // Inject the token the user signed into through Nucleic (refreshed on demand) so a
-                // host-run turn authenticates with the mediated credential. Skipped when there's no
-                // Nucleic login (nil) — claude then falls back to its own auth / surfaces the login row.
-                let configuredAPIKey =
-                    hostEnv["ANTHROPIC_API_KEY"]
-                    ?? ProcessInfo.processInfo.environment["ANTHROPIC_API_KEY"]
-                let usesAPIKey = configuredAPIKey.map {
-                    !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                } ?? false
-                if !usesAPIKey, let oauthTokenProvider, let token = await oauthTokenProvider(),
-                   !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    hostEnv["CLAUDE_CODE_OAUTH_TOKEN"] = token
-                    // A static `CLAUDE_CODE_OAUTH_TOKEN` can't rotate for the
-                    // life of the process, so a turn outliving the token 401s mid-turn. We
-                    // also point `claude` at the loopback proxy, which overwrites the bearer
-                    // with a broker-fresh token on every request — the static token above still lets
-                    // `claude` start and is simply superseded per request.
-                    if ContainerServiceSettings.claudeTokenProxyEnabled,
-                       let base = await ensureHostTokenProxyBaseURL(tokenProvider: oauthTokenProvider) {
-                        hostEnv["ANTHROPIC_BASE_URL"] = base
+                if let target = TranslationTarget.forSKU(run.model) {
+                    guard let base = await ensureHostTranslationProxyBaseURL(target: target) else {
+                        throw BackendError.protocolViolation(
+                            "Translated Claude session could not start its host proxy")
+                    }
+                    Self.applyTranslationEnvironment(target: target, to: &hostEnv)
+                    hostEnv["ANTHROPIC_BASE_URL"] = base
+                } else {
+                    // Host-run `claude` reads its OWN credential store, not Nucleic's mediated login,
+                    // so a stale external login fails auth. This genuine-Claude branch deliberately
+                    // retains the existing API-key gate and mediated OAuth path byte-for-byte.
+                    let configuredAPIKey =
+                        hostEnv["ANTHROPIC_API_KEY"]
+                        ?? ProcessInfo.processInfo.environment["ANTHROPIC_API_KEY"]
+                    let usesAPIKey = configuredAPIKey.map {
+                        !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    } ?? false
+                    if !usesAPIKey, let oauthTokenProvider, let token = await oauthTokenProvider(),
+                       !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        hostEnv["CLAUDE_CODE_OAUTH_TOKEN"] = token
+                        // A static `CLAUDE_CODE_OAUTH_TOKEN` can't rotate for the
+                        // life of the process, so a turn outliving the token 401s mid-turn. We
+                        // also point `claude` at the loopback proxy, which overwrites the bearer
+                        // with a broker-fresh token on every request — the static token above still
+                        // lets `claude` start and is simply superseded per request.
+                        if ContainerServiceSettings.claudeTokenProxyEnabled,
+                           let base = await ensureHostTokenProxyBaseURL(
+                               tokenProvider: oauthTokenProvider) {
+                            hostEnv["ANTHROPIC_BASE_URL"] = base
+                        }
                     }
                 }
                 let spec = ProcessSpec(

@@ -904,11 +904,14 @@ public actor SessionController {
         // token OUT of the container so host and container can't revoke each other's rotation.
         let codexAPIKey: String? = Self.codexControlUsesAPIKey ? CodexControlAPIKeyStore.load() : nil
         let xaiAPIKey: String? = Self.grokControlUsesAPIKey ? XAIControlAPIKeyStore.load() : nil
+        let translationTarget = TranslationTarget.forSKU(session.model)
         let external = ExternalAgentIntegrationSettings.enabledIntegrations(for: session.model)
         switch session.backend {
         case .claudeCode:
             if isNewHome { Self.seedClaudeHomeTemplate(into: writableHost, external: external) }
-            Self.exportLoginCredentials(into: writableHost)
+            if translationTarget == nil {
+                Self.exportLoginCredentials(into: writableHost)
+            }
             Self.ensureClaudeConfigFile(into: writableHost)
         case .codex, .codexExec:
             let containerAuth = (writableHost as NSString).appendingPathComponent(".codex/auth.json")
@@ -1146,7 +1149,7 @@ public actor SessionController {
         // a later Claude session may reuse that same box. Per-session sandboxes need it only for
         // Claude. API-key Claude sessions retain the relay but never start/use the proxy.
         let proxySocketHostPath: String? =
-            (ContainerServiceSettings.claudeTokenProxyEnabled
+            ((translationTarget != nil || ContainerServiceSettings.claudeTokenProxyEnabled)
                 && (session.backend == .claudeCode || shared))
             ? ApprovalServerRegistry.proxySocketPath(for: name) : nil
 
@@ -1173,6 +1176,13 @@ public actor SessionController {
     /// subscription OAuth before the backend starts. Host runs and non-Claude backends are unchanged.
     private func preparedContainerSpec() async -> ContainerSpec? {
         let spec = containerSpec(cloudflaredSSHHost: await cloudflaredSSHHost())
+        if session.backend == .claudeCode,
+           TranslationTarget.forSKU(session.model) != nil,
+           let spec {
+            // Translation never needs Anthropic OAuth. The dummy satisfies Claude Code's startup
+            // precondition and is replaced by the proxy's provider credential on every request.
+            return spec.mergingEnvironment(["ANTHROPIC_API_KEY": "nucleic-translated"])
+        }
         guard session.backend == .claudeCode, let spec, let claudeCredentialBroker else {
             return spec
         }
@@ -1516,6 +1526,8 @@ public actor SessionController {
             sessionID: session.id,
             backendSessionID: backendSessionID,
             worktree: worktreePath,
+            model: session.model,
+            effort: resolvedEffort,
             container: container,
             allowHostExec: allowsHostExec,
             allowMacVMExec: allowsMacVMExec,

@@ -593,6 +593,22 @@ public enum ContainerServiceSettings {
             ?? .oauth
     }
 
+    /// Run OpenAI models in the Claude Code harness. Off by default; affects newly created
+    /// sessions and workers only.
+    public static let gptViaClaudeEnabledKey = "nucleic.harness.gptViaClaude"
+
+    public static var gptViaClaudeEnabled: Bool {
+        defaults.bool(forKey: gptViaClaudeEnabledKey)
+    }
+
+    /// Run xAI models in the Claude Code harness. Off by default; affects newly created
+    /// sessions and workers only.
+    public static let grokViaClaudeEnabledKey = "nucleic.harness.grokViaClaude"
+
+    public static var grokViaClaudeEnabled: Bool {
+        defaults.bool(forKey: grokViaClaudeEnabledKey)
+    }
+
     /// When on, each agent family gets its *own* shared Nucleic Control container instead of all
     /// piling into the one `nucleic-control`. The model families can otherwise turn competitive in
     /// a shared sandbox — killing each other's processes ("agenticide") — so this isolates them into

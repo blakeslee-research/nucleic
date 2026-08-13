@@ -67,6 +67,20 @@ public actor ClaudeTokenProxy {
             try await streamingBody?.next()
         }
 
+        /// Materialize a live transport request for an upstream that must rewrite the complete JSON
+        /// body. Buffered unit-test requests return their existing bytes unchanged.
+        public func collectBody(maximumBytes: Int = 32 * 1024 * 1024) async throws -> Data {
+            guard streamingBody != nil else { return body }
+            var collected = Data()
+            while let chunk = try await nextStreamingBodyChunk() {
+                guard chunk.count <= maximumBytes - collected.count else {
+                    throw ProxyError.upstreamBufferOverflow
+                }
+                collected.append(chunk)
+            }
+            return collected
+        }
+
         fileprivate func makeUploadPump() -> BoundPairUploadPump? {
             streamingBody.map(BoundPairUploadPump.init)
         }
@@ -102,6 +116,12 @@ public actor ClaudeTokenProxy {
             self.headers = headers
             self.body = body
             self.cancelBodyProduction = cancelBodyProduction
+        }
+
+        /// Stop an upstream body before consuming it (used when a header-only 401 is retried with
+        /// the next translated-provider credential).
+        public func cancelBody() {
+            cancelBodyProduction?()
         }
     }
 

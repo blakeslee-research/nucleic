@@ -98,7 +98,10 @@ enum ModelCatalog {
         models.filter { sku in
             let modelBackend = BackendID.forModel(sku) ?? .claudeCode
             switch backend {
-            case .claudeCode: return modelBackend == .claudeCode
+            case .claudeCode:
+                return modelBackend == .claudeCode
+                    || (modelBackend == .codex && HarnessRouting.gptViaClaudeEnabled)
+                    || (modelBackend == .grok && HarnessRouting.grokViaClaudeEnabled)
             case .codex, .codexExec: return modelBackend == .codex
             case .grok: return modelBackend == .grok
             case .opencode: return modelBackend == .opencode

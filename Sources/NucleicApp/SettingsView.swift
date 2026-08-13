@@ -2752,6 +2752,8 @@ private struct AgentsSettingsTab: View {
     private var externalPluginModels = ExternalAgentIntegration.plugins.defaultModelSelection
     @AppStorage(ACPAgent.genericExecutableDefaultsKey) private var genericACPExecutable = ""
     @AppStorage(ACPAgent.genericArgumentsDefaultsKey) private var genericACPArguments = ""
+    @AppStorage(ContainerServiceSettings.gptViaClaudeEnabledKey) private var gptViaClaude = false
+    @AppStorage(ContainerServiceSettings.grokViaClaudeEnabledKey) private var grokViaClaude = false
 
     /// Live install + auth state per provider, populated by an async probe on appearance and
     /// re-run whenever this tab comes back into view (so logging in/out elsewhere reflects).
@@ -2952,6 +2954,21 @@ private struct AgentsSettingsTab: View {
                 Text("Configure any command that speaks Agent Client Protocol over stdio. Arguments are split without invoking a shell; quotes and backslash escaping are supported.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+
+            Section("Claude Code harness") {
+                Toggle("Run GPT models in the Claude Code harness", isOn: $gptViaClaude)
+                Text(
+                    "Runs the model via the Claude Code CLI against your OpenAI credentials for "
+                        + "newly created sessions and workers. Anthropic-only features such as "
+                        + "server-side web search and prompt caching don't apply.")
+                    .settingsCaption()
+                Toggle("Run Grok models in the Claude Code harness", isOn: $grokViaClaude)
+                Text(
+                    "Runs the model via the Claude Code CLI against your xAI credentials for "
+                        + "newly created sessions and workers. Anthropic-only features such as "
+                        + "server-side web search and prompt caching don't apply.")
+                    .settingsCaption()
             }
 
             Section("Backend") {

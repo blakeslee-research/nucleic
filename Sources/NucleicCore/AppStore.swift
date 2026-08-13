@@ -9442,7 +9442,7 @@ public final class AppStore: ConflictArbiter {
         }
         // The chosen model drives the backend (the picker doubles as the backend selector);
         // an unrecognized SKU falls back to the project default, then Claude.
-        let backendID = BackendID.forModel(resolvedModel) ?? project.defaultBackend ?? .claudeCode
+        let backendID = HarnessRouting.resolvedBackend(forModel: resolvedModel) ?? project.defaultBackend ?? .claudeCode
         let resolvedBase = base ?? project.defaultBranch
 
         // nvrsion (NVRSION §2): the whole project shares one `nucleic/trunk` checkout — the session
@@ -20334,7 +20334,7 @@ extension AppStore {
             model = supervisor.model
             effort = supervisor.effort
         }
-        let backendID = BackendID.forModel(model) ?? project.defaultBackend ?? .claudeCode
+        let backendID = HarnessRouting.resolvedBackend(forModel: model) ?? project.defaultBackend ?? .claudeCode
         var factorySession = (await controller.snapshot).session
         factorySession.setBackendFromController(backendID)
         factorySession.model = model
