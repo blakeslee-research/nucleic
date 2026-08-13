@@ -76,7 +76,7 @@ suite: `ExecSessionTests` (background-child, group-kill, stdin, spawn-mechanics 
 repeat-run clean).
 The darwin-binary pipeline now exists end to end:
 `.gitea/workflows/hydrashell.yml` builds the arm64 darwin slice on a macOS runner (native `cargo test` as
-the gate) and publishes the GHCR OCI single-blob artifact `nucleic-hydrashell-darwin`
+the gate) and publishes the GHCR OCI single-blob artifact `hydrangea-hydrashell-darwin`
 (crate-version + `latest` tags); `scripts/build-hydrashell-macos.sh` is the same build for a dev host;
 `scripts/package-app.sh` embeds the binary at `Resources/macvm/hydrashell` (signed in the inside-out pass);
 and `MacVMEngine+Provision.swift` (`resolveHydrashellBinary`) stages it next to the provisioner in the
@@ -1067,7 +1067,7 @@ not scheduled work in this plan.
     This single artifact is the shared dependency of M5 and M5.5. It is built by
     `.gitea/workflows/hydrashell.yml` (macOS runner: native `cargo test` gate, `aarch64-apple-darwin`,
     smoke `--version`/`-lc`), published as the GHCR OCI single-blob artifact
-    `ghcr.io/blakeslee-research/nucleic-hydrashell-darwin:<ver>` (+ `latest`) — the same registry and
+    `ghcr.io/blakeslee-research/hydrangea-hydrashell-darwin:<ver>` (+ `latest`) — the same registry and
     `GHCR_USER`/`GHCR_TOKEN` credentials the hydrangeaos images use — with `scripts/build-hydrashell-macos.sh` as the shared local build
     path. `scripts/package-app.sh` embeds it at `Resources/macvm/hydrashell` (best-effort: prebuilt
     `shell/dist/macos/hydrashell`, else built when cargo exists) and `MacVMEngine+Provision.swift`
