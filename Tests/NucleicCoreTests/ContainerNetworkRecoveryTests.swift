@@ -3,8 +3,37 @@ import Testing
 
 @testable import NucleicCore
 
-@Suite("Container network recovery")
+@Suite("Container network recovery", .isolatedContainerSettings)
 struct ContainerNetworkRecoveryTests {
+    @Test @MainActor func appStoreConstructionStartsImagePrefetchExactlyOnce() async throws {
+        // Production has no off switch; the suite normally sets the test-only override so other
+        // tests cannot touch the real container service. Enable it only inside this task, where a
+        // fake engine records the launch-time prefetch without doing any I/O.
+        ContainerServiceSettings.defaults.removeObject(
+            forKey: ContainerServiceSettings.serviceDisabledForTestingKey)
+        let engine = NetworkRecoveryTestEngine(dnsProbe: .responsive)
+        let manager = ContainerManager(engine: engine)
+        let database = try GRDBMetadataStore(path: nil)
+        let transcripts = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nucleic-prefetch-test-\(UUID().uuidString)")
+        let store = AppStore(
+            database: database, worktrees: GitWorktreeManager(), transcriptsDir: transcripts,
+            containerManager: manager
+        ) { _ in ScriptedBackend { _, _ in } }
+
+        for _ in 0..<100 where await engine.imagePrefetchCount() == 0 {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await engine.imagePrefetchCount() == 1)
+
+        // Later lifecycle seams may still ask for a prefetch; the store's retained task keeps the
+        // launch request single-flight for the process.
+        store.prefetchSandboxImageIfNeeded()
+        store.prefetchSandboxImageIfNeeded()
+        await Task.yield()
+        #expect(await engine.imagePrefetchCount() == 1)
+    }
+
     @Test func waitsForEveryActiveContainerBeforeResettingSharedNetwork() async throws {
         let engine = NetworkRecoveryTestEngine(dnsProbe: .lookupFailed("EAI_AGAIN"))
         let manager = ContainerManager(engine: engine)
@@ -79,6 +108,7 @@ private actor NetworkRecoveryTestEngine: SandboxEngine {
     private var running: Set<String> = []
     private var resetCount = 0
     private var hostnames: [String] = []
+    private var prefetchCount = 0
     private let dnsProbe: SandboxDNSProbe
 
     init(dnsProbe: SandboxDNSProbe) {
@@ -155,11 +185,12 @@ private actor NetworkRecoveryTestEngine: SandboxEngine {
 
     func reconcileDisk(keepNames: Set<String>) async {}
     func removeDefaultRootfs() async {}
-    func prefetchDefaultImage() async {}
+    func prefetchDefaultImage() async { prefetchCount += 1 }
     func checkDefaultImageUpdate() async -> ImageUpdateStatus { .idle }
     func reclaimMemoryNow() async {}
 
     func networkResetCount() -> Int { resetCount }
     func runningCount() -> Int { running.count }
     func probedHostnames() -> [String] { hostnames }
+    func imagePrefetchCount() -> Int { prefetchCount }
 }

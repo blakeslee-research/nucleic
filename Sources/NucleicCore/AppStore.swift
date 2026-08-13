@@ -2753,6 +2753,10 @@ public final class AppStore: ConflictArbiter {
                 await self?.observeAppScopedShellEvents(origin: origin, calls: calls)
             }
         }
+        // Start the first-install image fetch as soon as the app's object graph exists. Keeping
+        // this behind session/environment reconciliation made a fresh install idle through launch
+        // and begin the multi-GB pull only after the user was already able to start a chat.
+        prefetchSandboxImageIfNeeded()
     }
 
     // MARK: - Claude authentication
@@ -3101,9 +3105,6 @@ public final class AppStore: ConflictArbiter {
         // Begin the background base-image asset auto-update check (cheap digest HEADs; gated on the
         // service + preference). Launch is the first check; the loop then re-checks periodically.
         startImageUpdateChecksIfNeeded()
-        // A fresh install has no sandbox image yet — fetch it now (in the background) rather than
-        // making the user's first Control chat wait out the pull.
-        prefetchSandboxImageIfNeeded()
     }
 
     // MARK: - Launch split: lock gate + deferred maintenance (plan item 6)
@@ -4072,7 +4073,9 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
-    /// Download the Nucleic Control sandbox image on launch when this install doesn't have it yet.
+    /// Download the Nucleic Control sandbox image when this install doesn't have it yet. AppStore
+    /// construction calls this immediately, before project/session hydration or deferred startup
+    /// maintenance, so the first-install pull gets the whole launch window to make progress.
     /// Nucleic Control is on for every project, so the image is a launch-time prerequisite rather
     /// than something to fetch lazily when the user's first chat happens to need it — a fresh
     /// install would otherwise stall that first turn behind a multi-GB pull.
