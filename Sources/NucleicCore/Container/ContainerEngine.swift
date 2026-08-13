@@ -668,25 +668,25 @@ public actor ContainerEngine {
         do {
             container = try LinuxContainer(spec.name, rootfs: rootfs, vmm: vmm) { config in
                 // Keep the VM alive for `exec`: a long-lived init process (the agent and all
-                // tooling run as subsequent `exec`s, exactly like `container exec` did). In narOS
-                // images that init is **naros-init** (docs/NAROS.md §5): real zombie reaping,
-                // signal forwarding, and — when a control socket is relayed in (NAROS_BRIDGE=1) —
+                // tooling run as subsequent `exec`s, exactly like `container exec` did). In hydrangeaOS
+                // images that init is **hydrangeaos-init** (docs/HYDRANGEAOS.md §5): real zombie reaping,
+                // signal forwarding, and — when a control socket is relayed in (HYDRANGEAOS_BRIDGE=1) —
                 // supervised restart-with-backoff of the in-container control bridge (loopback
                 // TCP → the relayed socket). The root init can reach the root-owned relayed
-                // socket while the non-root agent only ever touches loopback TCP. Non-narOS
+                // socket while the non-root agent only ever touches loopback TCP. Non-hydrangeaOS
                 // images (legacy v7, custom) fall back to the old arrangement in the same probe:
                 // a restart-looped bridge under a sleep keepalive. The bridge is SUPERVISED
                 // either way — it is the single in-guest hop every session's MCP/control traffic
                 // crosses, so a bridge that dies (guest OOM kill, a crash) without a restart
                 // would sever the whole container's control plane until the container is
                 // recreated.
-                let narosInit = "/usr/sbin/naros-init"
+                let hydrangeaosInit = "/usr/sbin/hydrangeaos-init"
                 if spec.controlSocketHostPath != nil {
                     // When the token-proxy socket is relayed (opt-in), pass its bridge port + guest
                     // socket to the SAME `control-bridge.js` via env — it opens a second forwarder
                     // (loopback `proxyBridgePort` → the relayed proxy socket) alongside the control
-                    // one. The env is set inline before both the `naros-init` exec (whose supervised
-                    // `node` inherits it) and the non-narOS fallback `node`, so no init change is
+                    // one. The env is set inline before both the `hydrangeaos-init` exec (whose supervised
+                    // `node` inherits it) and the non-hydrangeaOS fallback `node`, so no init change is
                     // needed. Absent when the proxy isn't relayed → the bridge opens only the control
                     // forwarder, exactly as before.
                     let proxyBridgeEnv = spec.proxySocketHostPath != nil
@@ -695,14 +695,14 @@ public actor ContainerEngine {
                         : ""
                     config.process.arguments = [
                         "/bin/sh", "-c",
-                        "if [ -x \(narosInit) ]; then \(proxyBridgeEnv)NAROS_BRIDGE=1 exec \(narosInit); fi; "
+                        "if [ -x \(hydrangeaosInit) ]; then \(proxyBridgeEnv)HYDRANGEAOS_BRIDGE=1 exec \(hydrangeaosInit); fi; "
                             + "(while true; do \(proxyBridgeEnv)node \(Self.controlBridgeGuestPath); sleep 1; done) & "
                             + "exec /bin/sleep infinity",
                     ]
                 } else {
                     config.process.arguments = [
                         "/bin/sh", "-c",
-                        "if [ -x \(narosInit) ]; then exec \(narosInit); fi; "
+                        "if [ -x \(hydrangeaosInit) ]; then exec \(hydrangeaosInit); fi; "
                             + "exec /bin/sleep infinity",
                     ]
                 }

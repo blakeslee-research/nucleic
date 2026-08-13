@@ -3,15 +3,15 @@ description: >
   Installs mmdebstrap and provisions /usr/share/keyrings/debian-archive-keyring.gpg from a
   checksum-pinned debian-archive-keyring .deb — the toolchain every os/mkimage/build-rootfs.sh
   invocation needs. Pinned here ONCE: this block used to be copy-pasted into all three rootfs
-  jobs in naros.yml, so a keyring bump meant editing the version and the SHA256 in three places
+  jobs in hydrangeaos.yml, so a keyring bump meant editing the version and the SHA256 in three places
   and a missed copy failed only that one job.
 
 inputs:
   extra-packages:
     description: >
-      Additional apt packages to install alongside mmdebstrap/dpkg-dev. The OCI rootfs job needs
-      qemu-user-static + binfmt-support + arch-test to strap a foreign arch; the native-arm64 VM
-      jobs need nothing extra.
+      Additional apt packages to install alongside mmdebstrap/dpkg-dev. Every caller now straps
+      its own native arch on an arch-specific Gitea runner, so none of them needs the
+      qemu-user-static + binfmt-support + arch-test foreign-strap set; the VM jobs only add unzip.
     required: false
     default: ""
   keyring-version:

@@ -3,12 +3,13 @@ import NucleicCore
 
 /// The Knowledge Graph viewer's right-hand pane: one entity in full, and every way to change it.
 ///
-/// This is the whole edit vocabulary — the same eight operations `nucleic_knowledge_edit` exposes,
+/// This is the whole edit vocabulary — the same nine operations `nucleic_knowledge_edit` exposes,
 /// plus the adds from `nucleic_knowledge_add` — put in front of a person. The graph is written
 /// almost entirely by agents, and an agent that recorded something wrong a month ago has no reason
 /// to revisit it; docs/KNOWLEDGE_GRAPH.md §10 calls that out as the reason the graph needs a review
 /// surface rather than only a write path. So: rename, reclassify, correct an observation, retract
-/// one, drop a relation or an anchor, delete an entity outright.
+/// one, drop a relation or an anchor, merge two entities that turned out to be one, delete an
+/// entity outright.
 ///
 /// Every write goes through `KnowledgeGraphViewerModel`, which routes it to the same store method
 /// the tool calls — the UI cannot develop its own semantics for what "delete" means.
@@ -27,10 +28,14 @@ struct KnowledgeGraphInspector: View {
     @State private var observationDraft = ""
     @State private var newAnchorPath = ""
     @State private var newAnchorDetail = ""
-    @State private var newRelationType = ""
+    /// The relation type menu's selection: a real type, `unchosen`, or the `custom` sentinel that
+    /// reveals `customRelationType`.
+    @State private var newRelationType = KnowledgeRelationVocabulary.unchosen
+    @State private var customRelationType = ""
     @State private var newRelationNeighbor = ""
     @State private var newRelationIsOutgoing = true
     @State private var confirmingDelete = false
+    @State private var merging = false
 
     var body: some View {
         Group {
@@ -73,6 +78,9 @@ struct KnowledgeGraphInspector: View {
                 + "\(record.anchors.count) anchor(s), and all \(record.relations.count) relation(s) "
                 + "at either end. The entities on the far side survive.")
         }
+        .sheet(isPresented: $merging) {
+            KnowledgeGraphMergeSheet(model: model, record: record)
+        }
     }
 
     // MARK: Identity — rename, reclassify, delete
@@ -86,6 +94,12 @@ struct KnowledgeGraphInspector: View {
                     .font(.title3.weight(.semibold))
                     .textSelection(.enabled)
                 Spacer()
+                Button {
+                    merging = true
+                } label: {
+                    Image(systemName: "arrow.triangle.merge")
+                }
+                .help("Fold this entity into another one — the same thing recorded twice becomes one")
                 Button(role: .destructive) {
                     confirmingDelete = true
                 } label: {
@@ -248,27 +262,87 @@ struct KnowledgeGraphInspector: View {
             ForEach(record.relations) { relation in
                 relationRow(relation, of: record)
             }
-            VStack(alignment: .leading, spacing: 6) {
-                Picker("", selection: $newRelationIsOutgoing) {
-                    Text("This → other").tag(true)
-                    Text("Other → this").tag(false)
+            relationEditor(record)
+        }
+    }
+
+    /// The add-a-relation form: direction, a type chosen from the graph's own vocabulary, and the
+    /// far end searched rather than spelled.
+    ///
+    /// All three fields exist because a relation is a sentence — *this* entity, *this* verb, *that*
+    /// entity — and the caption under the form spells that sentence out before you commit it, since
+    /// "which way round does `part_of` go?" is the one thing about an edge that's easy to get
+    /// backwards and invisible afterwards.
+    private func relationEditor(_ record: KnowledgeEntityRecord) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Picker("", selection: $newRelationIsOutgoing) {
+                Text("This → other").tag(true)
+                Text("Other → this").tag(false)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
+            HStack(spacing: 6) {
+                Picker("", selection: $newRelationType) {
+                    Text("Relation type…").tag(KnowledgeRelationVocabulary.unchosen)
+                    let options = KnowledgeRelationVocabulary.options(existing: model.relationTypes)
+                    if !options.used.isEmpty {
+                        Section("In this graph") {
+                            ForEach(options.used, id: \.self) { type in
+                                Text(KnowledgeRelationVocabulary.label(type)).tag(type)
+                            }
+                        }
+                    }
+                    if !options.suggested.isEmpty {
+                        Section("Common") {
+                            ForEach(options.suggested, id: \.self) { type in
+                                Text(KnowledgeRelationVocabulary.label(type)).tag(type)
+                            }
+                        }
+                    }
+                    Divider()
+                    Text("Custom…").tag(KnowledgeRelationVocabulary.custom)
                 }
-                .pickerStyle(.segmented)
+                .pickerStyle(.menu)
                 .labelsHidden()
-                HStack(spacing: 6) {
-                    TextField("type (e.g. depends_on)", text: $newRelationType)
+                if newRelationType == KnowledgeRelationVocabulary.custom {
+                    TextField("depends_on", text: $customRelationType)
                         .textFieldStyle(.roundedBorder)
-                    TextField("other entity", text: $newRelationNeighbor)
-                        .textFieldStyle(.roundedBorder)
-                    Button("Link") { addRelation(to: record) }
-                        .disabled(!canAddRelation)
+                        .help("Stored verbatim — match the spelling the graph already uses")
                 }
-                Text("An entity that doesn't exist yet is created to hold the link.")
+            }
+
+            KnowledgeEntitySearchField(
+                text: $newRelationNeighbor,
+                nodes: model.snapshot.nodes,
+                placeholder: "other entity",
+                excluding: record.name)
+
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(relationPreview(record))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 6)
+                Button("Link") { addRelation(to: record) }
+                    .disabled(!canAddRelation)
             }
-            .padding(.top, 2)
         }
+        .padding(.top, 2)
+    }
+
+    /// The edge as a sentence, or the instruction for whatever is still missing.
+    private func relationPreview(_ record: KnowledgeEntityRecord) -> String {
+        let type = effectiveRelationType
+        let other = newRelationNeighbor.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !type.isEmpty else { return "Pick a relation type." }
+        guard !other.isEmpty else { return "Name the entity on the other end." }
+        let verb = KnowledgeRelationVocabulary.label(type)
+        let sentence = newRelationIsOutgoing
+            ? "\(record.name) \(verb) \(other)"
+            : "\(other) \(verb) \(record.name)"
+        let exists = KnowledgeEntitySearch.exactMatch(other, in: model.snapshot.nodes) != nil
+        return exists ? sentence : sentence + " — creates \(other)"
     }
 
     private func relationRow(
@@ -310,16 +384,28 @@ struct KnowledgeGraphInspector: View {
         .padding(.vertical, 2)
     }
 
+    /// The type the menu selection amounts to: a picked one verbatim, or whatever the custom field
+    /// holds. Empty means nothing usable is chosen yet.
+    private var effectiveRelationType: String {
+        switch newRelationType {
+        case KnowledgeRelationVocabulary.unchosen: ""
+        case KnowledgeRelationVocabulary.custom:
+            customRelationType.trimmingCharacters(in: .whitespacesAndNewlines)
+        default: newRelationType
+        }
+    }
+
     private var canAddRelation: Bool {
-        !newRelationType.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !effectiveRelationType.isEmpty
             && !newRelationNeighbor.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private func addRelation(to record: KnowledgeEntityRecord) {
-        let type = newRelationType.trimmingCharacters(in: .whitespacesAndNewlines)
+        let type = effectiveRelationType
         let other = newRelationNeighbor.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !type.isEmpty, !other.isEmpty else { return }
-        newRelationType = ""
+        // Keep the type and direction: linking several entities with the same verb is the common
+        // case, and re-picking it every time is the tedious part. Only the far end clears.
         newRelationNeighbor = ""
         let upsert = newRelationIsOutgoing
             ? KnowledgeRelationUpsert(from: record.name, to: other, type: type)
@@ -427,9 +513,11 @@ struct KnowledgeGraphInspector: View {
         observationDraft = ""
         newAnchorPath = ""
         newAnchorDetail = ""
-        newRelationType = ""
+        newRelationType = KnowledgeRelationVocabulary.unchosen
+        customRelationType = ""
         newRelationNeighbor = ""
         confirmingDelete = false
+        merging = false
     }
 
     /// The record arrives after the selection does (and again after a rename), so the identity
@@ -438,6 +526,85 @@ struct KnowledgeGraphInspector: View {
         guard let record = model.record else { return }
         nameDraft = record.name
         typeDraft = record.type
+    }
+}
+
+// MARK: - Merge
+
+/// Folding one entity into another.
+///
+/// The graph acquires duplicates the ordinary way: two sessions, weeks apart, record the same
+/// component under `MergeQueue` and `Merge queue`, and neither knows about the other. Deleting one
+/// throws away whatever only it knew, and renaming it onto the other is refused precisely because
+/// the store won't quietly discard the loser. Merging is the operation that keeps both halves.
+///
+/// The sheet is mostly explanation, because the one thing that isn't obvious from a button is which
+/// of the two names survives — this one is the *source*, and the entity picked here is what remains.
+struct KnowledgeGraphMergeSheet: View {
+    let model: KnowledgeGraphViewerModel
+    let record: KnowledgeEntityRecord
+
+    @Environment(AppStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var target = ""
+
+    /// The merge only runs against an entity that already exists — creating one to merge into would
+    /// be a rename with extra steps.
+    private var resolved: KnowledgeGraphSnapshot.Node? {
+        guard let node = KnowledgeEntitySearch.exactMatch(target, in: model.snapshot.nodes),
+            node.name != record.name
+        else { return nil }
+        return node
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Merge \(record.name)").font(.headline)
+
+            KnowledgeEntitySearchField(
+                text: $target,
+                nodes: model.snapshot.nodes,
+                placeholder: "merge into…",
+                excluding: record.name,
+                allowsCreation: false,
+                suggestsWhenEmpty: true)
+
+            Text(explanation)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button("Merge") { merge() }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(resolved == nil)
+            }
+        }
+        .padding(16)
+        .frame(width: 460)
+    }
+
+    private var explanation: String {
+        let contents = "\(record.observations.count) observation(s), "
+            + "\(record.anchors.count) anchor(s) and \(record.relations.count) relation(s)"
+        guard let resolved else {
+            return "Moves \(record.name)'s \(contents) onto another entity, then deletes it. "
+                + "Pick the entity that should survive."
+        }
+        return "Moves \(record.name)'s \(contents) onto \(resolved.name), then deletes \(record.name). "
+            + "\(resolved.name) keeps its own name and type. Observations keep their ids and the "
+            + "session that wrote them; anything \(resolved.name) already has — a duplicate "
+            + "observation, the same anchor path, the same link — is dropped rather than doubled, "
+            + "along with any relation that ran between the two."
+    }
+
+    private func merge() {
+        guard let resolved else { return }
+        dismiss()
+        Task { await model.merge(record.name, into: resolved.name, using: store) }
     }
 }
 

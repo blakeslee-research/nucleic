@@ -208,9 +208,9 @@ public actor MacVMManager {
             timeoutNanos: timeoutNanos, longRunning: longRunning, logPath: logPath)
     }
 
-    /// Drain nash's spooled shell-event batches from a Linux guest (docs/NASH.md §6.2, §7.4; forwards to
+    /// Drain hydrashell's spooled shell-event batches from a Linux guest (docs/HYDRASHELL.md §6.2, §7.4; forwards to
     /// ``MacVMEngine/drainShellEvents(name:)``). The `linux_vm_exec` handler polls this after each run to
-    /// pull nash's observations out of the VM and into the feed. Best-effort, no lifecycle effect;
+    /// pull hydrashell's observations out of the VM and into the feed. Best-effort, no lifecycle effect;
     /// returns `[]` when there's nothing to drain.
     public func drainShellEvents(name: String) async -> [JSONValue] {
         await engine.drainShellEvents(name: name)

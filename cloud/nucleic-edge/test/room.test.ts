@@ -77,7 +77,7 @@ function ws(role: "host" | "client", deviceId: string): FakeWS {
   return w;
 }
 
-// MARK: - Runner wake (relay presence → pool wake, COVALENCE_RUNNER §3)
+// MARK: - Runner wake (relay presence → pool wake, HYDRANGEA_RUNNER §3)
 
 function roomWithEnv(state: FakeState, env: Record<string, string>): Room {
   return new Room(state as unknown as DurableObjectState, env as never);

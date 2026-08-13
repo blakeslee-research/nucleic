@@ -1,8 +1,8 @@
 //! Information about this shell project.
 
-// nash: rebranded from "brush" for the Nucleic agent shell fork (docs/NASH.md §2).
+// hydrashell: rebranded from "brush" for the Nucleic agent shell fork (docs/HYDRASHELL.md §2).
 /// The formal name of this product.
-pub const PRODUCT_NAME: &str = "nash";
+pub const PRODUCT_NAME: &str = "hydrashell";
 
 const PRODUCT_HOMEPAGE: &str = env!("CARGO_PKG_HOMEPAGE");
 const PRODUCT_REPO: &str = env!("CARGO_PKG_REPOSITORY");
@@ -27,8 +27,8 @@ pub const PRODUCT_GIT_VERSION: &str = git_version::git_version!(
 );
 
 pub(crate) fn get_product_display_str() -> String {
-    // nash: identify as the Nucleic agent shell fork of brush.
+    // hydrashell: identify as the Nucleic agent shell fork of brush.
     std::format!(
-        "{PRODUCT_NAME} (Nucleic agent shell, brush fork) {PRODUCT_VERSION} ({PRODUCT_GIT_VERSION}) - {PRODUCT_DISPLAY_URI}"
+        "{PRODUCT_NAME} (hash — Hydrangea agent shell, brush fork) {PRODUCT_VERSION} ({PRODUCT_GIT_VERSION}) - {PRODUCT_DISPLAY_URI}"
     )
 }

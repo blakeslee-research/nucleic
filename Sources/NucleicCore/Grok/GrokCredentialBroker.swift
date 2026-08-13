@@ -7,7 +7,7 @@ import Foundation
 /// ``loginInteractively()`` runs Authorization-Code-with-PKCE through ``GrokOAuth``: it binds an
 /// *ephemeral* loopback (x.ai registers `127.0.0.1:<any>/callback` per RFC 8252, unlike Codex's one
 /// fixed port), opens x.ai's consent page in the browser, exchanges the code, and merges the result
-/// into `~/.grok/auth.json` — the file the host, every containerized `grok`, and the Covalence
+/// into `~/.grok/auth.json` — the file the host, every containerized `grok`, and the Hydrangea
 /// credential mesh reconcile (``GrokAuthFile``). The CLI hot-reloads that file, so a login takes
 /// effect without restarting anything.
 ///

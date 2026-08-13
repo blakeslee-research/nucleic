@@ -1,9 +1,9 @@
-//! nash: the observation/enforcement gate (docs/NASH.md §4.2).
+//! hydrashell: the observation/enforcement gate (docs/HYDRASHELL.md §4.2).
 //!
 //! A process-global, verdict-shaped hook at the shell's command choke point.
 //! The default implementation allows everything and observes nothing, so an
-//! unconfigured shell behaves exactly like upstream brush. nash installs a
-//! recording gate at startup (`nash-observe`); a future enforcement mode may
+//! unconfigured shell behaves exactly like upstream brush. hash installs a
+//! recording gate at startup (`hydrashell-observe`); a future enforcement mode may
 //! return `Deny` (and, later, hold pending a host policy round-trip) without
 //! any further changes to this crate.
 
@@ -19,15 +19,15 @@ pub struct ExecStart {
     pub argv: Vec<String>,
     /// The shell's working directory at execution time.
     pub cwd: PathBuf,
-    /// nash: the redirections applied to this command (docs/NASH.md §5.2). The
+    /// hydrashell: the redirections applied to this command (docs/HYDRASHELL.md §5.2). The
     /// observer reads back the affected byte range after the command completes.
     pub redirects: Vec<RedirectRecord>,
-    /// nash: the pipeline stage this command occupies, when it runs as part of
-    /// `a | b | c` (docs/NASH.md §5.1). `None` for a standalone command.
+    /// hydrashell: the pipeline stage this command occupies, when it runs as part of
+    /// `a | b | c` (docs/HYDRASHELL.md §5.1). `None` for a standalone command.
     pub pipeline: Option<PipelineSlot>,
 }
 
-/// Where a command sits in the pipeline it belongs to (docs/NASH.md §5.1).
+/// Where a command sits in the pipeline it belongs to (docs/HYDRASHELL.md §5.1).
 ///
 /// Shares its `id` with the [`PipeEvent`]s of the same pipeline, which is what
 /// lets an observer name the commands either side of a link (`curl … | sh`)
@@ -42,7 +42,7 @@ pub struct PipelineSlot {
     pub len: usize,
 }
 
-/// How a redirection's data is captured after the command runs (docs/NASH.md §5.2).
+/// How a redirection's data is captured after the command runs (docs/HYDRASHELL.md §5.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RedirectReadback {
     /// A truncating write (`>`, `>|`, `&>`): read the head of the final file.
@@ -55,7 +55,7 @@ pub enum RedirectReadback {
     Inline,
 }
 
-/// One redirection observed on a command. For regular files nash hands the child
+/// One redirection observed on a command. For regular files hash hands the child
 /// the *real* fd (semantics untouched) and reads back a bounded range afterward;
 /// for heredoc/here-string the body is captured inline at setup.
 #[derive(Clone, Debug)]
@@ -81,7 +81,7 @@ pub struct ExecEnd {
     pub exit_code: i32,
 }
 
-/// Data observed flowing across one pipe link `a | b` (docs/NASH.md §5.3).
+/// Data observed flowing across one pipe link `a | b` (docs/HYDRASHELL.md §5.3).
 /// Reported once the link drains (producer closed or consumer went away).
 #[derive(Clone, Debug)]
 pub struct PipeEvent {
@@ -133,10 +133,10 @@ pub trait Gate: Send + Sync {
     /// Called when a simple command completes, with the token issued by
     /// `on_exec`.
     fn on_exit(&self, token: u64, ev: ExecEnd);
-    /// nash: called with the (trimmed) output of a command substitution
-    /// `$(…)` / backticks (docs/NASH.md §5.3). Default no-op.
+    /// hydrashell: called with the (trimmed) output of a command substitution
+    /// `$(…)` / backticks (docs/HYDRASHELL.md §5.3). Default no-op.
     fn on_cmdsub(&self, _output: &str) {}
-    /// nash: called once a pipe link `a | b` drains (docs/NASH.md §5.3).
+    /// hydrashell: called once a pipe link `a | b` drains (docs/HYDRASHELL.md §5.3).
     /// Invoked from the tee copier thread. Default no-op.
     fn on_pipe(&self, _ev: PipeEvent) {}
 }
@@ -165,7 +165,7 @@ pub(crate) fn gate() -> &'static dyn Gate {
 }
 
 /// Whether a real (non-default) gate is installed. Pipe teeing — which adds a
-/// thread + extra pipe per link — is only done when this is true (docs/NASH.md §5.3).
+/// thread + extra pipe per link — is only done when this is true (docs/HYDRASHELL.md §5.3).
 pub(crate) fn is_active() -> bool {
     GATE.get().is_some()
 }

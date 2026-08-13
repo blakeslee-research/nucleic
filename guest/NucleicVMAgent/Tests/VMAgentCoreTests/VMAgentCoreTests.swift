@@ -68,12 +68,12 @@ import Testing
     #expect(KeyMap.stroke(forChord: "") == nil)
 }
 
-// MARK: - nash shell-event spool drain (docs/NASH.md §6.2, §7.5)
+// MARK: - hydrashell shell-event spool drain (docs/HYDRASHELL.md §6.2, §7.5)
 
 @Test func drainConcatenatesJSONLBatchesAndListsDrainedFiles() throws {
     let fm = FileManager.default
     let dir = (NSTemporaryDirectory() as NSString)
-        .appendingPathComponent("nash-drain-\(UUID().uuidString)")
+        .appendingPathComponent("hydrashell-drain-\(UUID().uuidString)")
     try fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
     defer { try? fm.removeItem(atPath: dir) }
 
@@ -98,7 +98,7 @@ import Testing
 }
 
 @Test func drainMissingDirIsEmptyNotAnError() {
-    let result = ShellSpool.drain(dir: "/tmp/nash-does-not-exist-\(UUID().uuidString)")
+    let result = ShellSpool.drain(dir: "/tmp/hydrashell-does-not-exist-\(UUID().uuidString)")
     #expect(result.files == 0)
     #expect(result.data.isEmpty)
     #expect(result.drainedPaths.isEmpty)
@@ -108,7 +108,7 @@ import Testing
 @Test func drainLeavesOversizeFileForNextPoll() throws {
     let fm = FileManager.default
     let dir = (NSTemporaryDirectory() as NSString)
-        .appendingPathComponent("nash-drain-\(UUID().uuidString)")
+        .appendingPathComponent("hydrashell-drain-\(UUID().uuidString)")
     try fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
     defer { try? fm.removeItem(atPath: dir) }
     // One small batch that fits, one file bigger than the tiny budget that must be left whole.

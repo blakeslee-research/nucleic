@@ -28,7 +28,7 @@ let claudeAuthLog = Logger(subsystem: "com.nucleic", category: "claudeauth")
 /// redirect on a localhost loopback (or a pasted code), exchanges it for the access/refresh pair,
 /// and hands the result back as the exact `{ "claudeAiOauth": { … } }` credential shape
 /// ``ClaudeLoginKeychain`` persists — which is what the credential mesh then seals to runners and
-/// paired devices over Covalence. Refresh uses the same token endpoint, so once a user signs in
+/// paired devices over Hydrangea. Refresh uses the same token endpoint, so once a user signs in
 /// through Nucleic every rotation is Nucleic-owned too; the CLI is never in the loop.
 ///
 /// The parsing/URL-building surface is pure and unit-tested; the two networked calls run through an

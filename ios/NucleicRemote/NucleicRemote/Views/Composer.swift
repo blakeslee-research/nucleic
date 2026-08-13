@@ -36,9 +36,9 @@ struct StartChatComposer: View {
     /// project page's "+", so the chat always lands in that project.
     var lockedProject: WireProject? = nil
     @State private var projectID: ProjectID?
-    /// Covalence (mesh work queue): run on the project's own Mac (false) or on Covalence (true) —
+    /// Hydrangea (mesh work queue): run on the project's own Mac (false) or on Hydrangea (true) —
     /// auto-routed to the best eligible mesh host and kept on the optimal host between turns.
-    /// The phone itself can't run sessions, so every Covalence candidate is already "not here".
+    /// The phone itself can't run sessions, so every Hydrangea candidate is already "not here".
     /// Shown only when a connected peer could actually take it.
     @State private var runOnMesh = false
     @State private var autoOverride: Bool?
@@ -166,10 +166,10 @@ struct StartChatComposer: View {
                 Label(selected?.name ?? "", systemImage: "folder")
                     .font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
             }
-            // Covalence (mesh work queue): shown inline only when the chat is actually going
+            // Hydrangea (mesh work queue): shown inline only when the chat is actually going
             // somewhere other than its owner, so the common single-Mac case says nothing at all.
             if runOnMesh && meshAvailable {
-                Label("Covalence", systemImage: "antenna.radiowaves.left.and.right")
+                Label("Hydrangea", systemImage: "antenna.radiowaves.left.and.right")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(Palette.accent)
                     .lineLimit(1)
@@ -197,7 +197,7 @@ struct StartChatComposer: View {
             if meshAvailable {
                 Picker("Run on", selection: $runOnMesh) {
                     Label("This Mac", systemImage: "desktopcomputer").tag(false)
-                    Label("Covalence", systemImage: "antenna.radiowaves.left.and.right").tag(true)
+                    Label("Hydrangea", systemImage: "antenna.radiowaves.left.and.right").tag(true)
                 }
                 .pickerStyle(.inline)
             }

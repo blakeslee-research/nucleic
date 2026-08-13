@@ -4,7 +4,7 @@ import Foundation
 // corresponding `ContainerServiceSettings.*AuthMode == .apiKey`. On macOS these are Keychain
 // generic-password items Nucleic owns (never UserDefaults, a plist, or a command line); on
 // Linux (the runner) they live in the 0600-file `LinuxSecretStore` — the CLOUD_RUNTIME §3.1
-// Keychain seam — where they land via the sealed credential mesh (COVALENCE_RUNNER §6).
+// Keychain seam — where they land via the sealed credential mesh (HYDRANGEA_RUNNER §6).
 // All operations are best-effort and synchronous.
 
 /// Shared shape of the two control-key stores: load/save/clear one secret string.

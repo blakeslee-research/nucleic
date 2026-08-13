@@ -18,12 +18,17 @@ import Foundation
 public actor ApprovalServerRegistry {
     private var servers: [String: MCPApprovalServer] = [:]
     #if canImport(Network)
-    /// A container has one relayed token-proxy socket, just as it has one relayed approval socket.
-    /// Backends sharing that container lease this one listener instead of unlinking/rebinding each
-    /// other's socket. The provider closures all reach the same app-level credential broker.
+    private enum TokenProxyRoute: Hashable {
+        case anthropic
+        case translated(TranslationTarget)
+    }
+
+    /// A container has one physical relayed token-proxy socket. Logical leases are target-keyed,
+    /// while the listener dispatches each body by model so Anthropic, OpenAI, and xAI sessions can
+    /// safely coexist behind that one fixed guest relay.
     private struct TokenProxyEntry {
         let proxy: ClaudeTokenProxy
-        var references: Int
+        var leases: [TokenProxyRoute: Int]
     }
     private var tokenProxies: [String: TokenProxyEntry] = [:]
     #endif
@@ -45,18 +50,33 @@ public actor ApprovalServerRegistry {
     public func acquireTokenProxy(
         for containerName: String,
         socketPath: String,
+        target: TranslationTarget? = nil,
         tokenProvider: @escaping ClaudeTokenProxy.TokenProvider
     ) async -> Bool {
         #if canImport(Network)
+        let route = target.map(TokenProxyRoute.translated) ?? .anthropic
         if var existing = tokenProxies[containerName] {
-            existing.references += 1
+            // Swift closures have no comparable identity, so the incoming tokenProvider cannot be
+            // asserted equal to the provider captured by the physical proxy. Log every re-lease at
+            // debug level instead; today all production callers use the same process-wide broker.
+            claudeAuthLog.debug(
+                "Claude token proxy (container) re-leased; tokenProvider identity is not comparable for \(containerName, privacy: .public)")
+            existing.leases[route, default: 0] += 1
             tokenProxies[containerName] = existing
             return true
         }
-        let proxy = ClaudeTokenProxy(tokenProvider: tokenProvider)
+        // Always construct the physical proxy with the OAuth provider. A translated session may
+        // create the shared listener first, then a genuine Anthropic session can lease it later.
+        let proxy = ClaudeTokenProxy(
+            tokenProvider: tokenProvider,
+            upstream: TranslatingUpstream.makeDispatching(
+                activeTranslationTargets: { [weak self] in
+                    guard let self else { return [] }
+                    return await self.activeTranslationTargets(for: containerName)
+                }))
         do {
             try await proxy.start(unixSocketPath: socketPath)
-            tokenProxies[containerName] = TokenProxyEntry(proxy: proxy, references: 1)
+            tokenProxies[containerName] = TokenProxyEntry(proxy: proxy, leases: [route: 1])
             return true
         } catch {
             claudeAuthLog.error(
@@ -64,37 +84,64 @@ public actor ApprovalServerRegistry {
             return false
         }
         #else
-        _ = (containerName, socketPath, tokenProvider)
+        _ = (containerName, socketPath, target, tokenProvider)
         return false
         #endif
     }
 
     /// Release one backend's proxy lease. The listener remains until the final session using that
     /// container releases it, so ending chat A can never interrupt chat B.
-    public func releaseTokenProxy(for containerName: String) async {
+    public func releaseTokenProxy(
+        for containerName: String, target: TranslationTarget? = nil
+    ) async {
         #if canImport(Network)
         guard var existing = tokenProxies[containerName] else { return }
-        existing.references -= 1
-        guard existing.references <= 0 else {
+        let route = target.map(TokenProxyRoute.translated) ?? .anthropic
+        guard let references = existing.leases[route] else { return }
+        if references > 1 {
+            existing.leases[route] = references - 1
+        } else {
+            existing.leases.removeValue(forKey: route)
+        }
+        guard existing.leases.isEmpty else {
             tokenProxies[containerName] = existing
             return
         }
         tokenProxies.removeValue(forKey: containerName)
         await existing.proxy.stop()
         #else
-        _ = containerName
+        _ = (containerName, target)
         #endif
     }
 
     /// Whether this container still owns a live proxy entry. A backend keeps its lease across turns,
     /// but a container deletion tears registry services down; checking before reuse lets the next
     /// turn reacquire the listener instead of trusting stale backend-local lease state.
-    public func tokenProxyIsActive(for containerName: String) -> Bool {
+    public func tokenProxyIsActive(
+        for containerName: String, target: TranslationTarget? = nil
+    ) -> Bool {
         #if canImport(Network)
-        return tokenProxies[containerName] != nil
+        let route = target.map(TokenProxyRoute.translated) ?? .anthropic
+        return tokenProxies[containerName]?.leases[route] != nil
+        #else
+        _ = (containerName, target)
+        return false
+        #endif
+    }
+
+    /// Snapshot the translated routes currently leased behind a container's one physical socket.
+    /// The dispatching upstream calls this for every request so acquiring or releasing a logical
+    /// lease changes routing immediately without replacing the listener.
+    public func activeTranslationTargets(for containerName: String) -> Set<TranslationTarget> {
+        #if canImport(Network)
+        guard let entry = tokenProxies[containerName] else { return [] }
+        return Set(entry.leases.keys.compactMap { route in
+            guard case .translated(let target) = route else { return nil }
+            return target
+        })
         #else
         _ = containerName
-        return false
+        return []
         #endif
     }
 

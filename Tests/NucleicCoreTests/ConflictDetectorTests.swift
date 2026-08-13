@@ -203,7 +203,7 @@ struct ConflictCoordinatorTests {
         #expect(resolution.resolution == .deferred)
     }
 
-    // MARK: Raw-shell writes (docs/NASH.md §5.2 → LOCKING §4)
+    // MARK: Raw-shell writes (docs/HYDRASHELL.md §5.2 → LOCKING §4)
 
     @Test @MainActor func shellWriteAcquiresLocksAndClears() async {
         // The point of the feature: `echo … > f` is no longer refused — it acquires the same lock

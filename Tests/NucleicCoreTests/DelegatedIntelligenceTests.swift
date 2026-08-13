@@ -4,7 +4,7 @@ import Testing
 
 @testable import NucleicCore
 
-/// Contracts of the delegated intelligence provider (docs/COVALENCE_RUNNER.md §5, item 6):
+/// Contracts of the delegated intelligence provider (docs/HYDRANGEA_RUNNER.md §5, item 6):
 /// per-kind request encoding, output parsing, the heuristics-as-guardrails discipline, and the
 /// fail-closed host-exec audit — all against a scripted backend, so they hold identically for
 /// the mesh and agent-CLI paths.

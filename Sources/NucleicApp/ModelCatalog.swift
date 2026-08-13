@@ -98,7 +98,10 @@ enum ModelCatalog {
         models.filter { sku in
             let modelBackend = BackendID.forModel(sku) ?? .claudeCode
             switch backend {
-            case .claudeCode: return modelBackend == .claudeCode
+            case .claudeCode:
+                return modelBackend == .claudeCode
+                    || (modelBackend == .codex && HarnessRouting.gptViaClaudeEnabled)
+                    || (modelBackend == .grok && HarnessRouting.grokViaClaudeEnabled)
             case .codex, .codexExec: return modelBackend == .codex
             case .grok: return modelBackend == .grok
             case .opencode: return modelBackend == .opencode
@@ -264,6 +267,29 @@ enum ModelCatalog {
     /// Workers default to Intelligent: a fan-out's subtasks vary far more in difficulty than one
     /// chat's turns do, so per-task routing is a better default than any single pinned SKU.
     static let fallbackOrchestraWorkerModel = intelligentWorkerModel
+
+    /// The SKUs a worker may be pinned to, given the model `supervisor` conducts on: the composer's
+    /// groups minus that one model.
+    ///
+    /// The supervisor's SKU is reserved for the supervisor (`AppStore.orchestraReservedWorkerModel`),
+    /// and the core routes around a pin that lands on it. Hiding it here keeps the picker from
+    /// promising something the spawn would override — a setting that silently doesn't apply is worse
+    /// than one that was never offered. A group emptied by the removal is dropped so the menu
+    /// doesn't grow a divider with nothing under it.
+    static func orchestraWorkerGroups(supervisor: String?) -> [[String]] {
+        modelGroups.compactMap { group in
+            let kept = group.filter { $0 != supervisor }
+            return kept.isEmpty ? nil : kept
+        }
+    }
+
+    /// The worker model to *show* for a stored value, given the current supervisor. A stored SKU
+    /// that has since become the supervisor's — the user changed the supervisor, or an older build
+    /// wrote it — resolves to Intelligent rather than leaving the picker blank, which matches what
+    /// the core would do with it anyway.
+    static func orchestraWorkerModel(stored: String, supervisor: String?) -> String {
+        stored == supervisor ? intelligentWorkerModel : stored
+    }
     /// How many Orchestra workers the supervisor may run at once by default. The fan-out
     /// multiplies token usage, so this bounds a single supervisor's concurrent workers rather
     /// than letting an over-eager fan-out spawn an unlimited wave. `0` means "unlimited".
@@ -384,6 +410,13 @@ enum ModelCatalog {
     }
     static var storedDefaultOrchestraWorkerModel: String {
         UserDefaults.standard.string(forKey: defaultOrchestraWorkerModelKey) ?? fallbackOrchestraWorkerModel
+    }
+    /// The stored worker model, normalized through ``orchestraWorkerModel(stored:supervisor:)`` so a
+    /// value that collides with the current supervisor reads as Intelligent — the counterpart of
+    /// ``storedSupervisorChoice``, and what the app pushes into the store at launch.
+    static var storedOrchestraWorkerChoice: String {
+        orchestraWorkerModel(
+            stored: storedDefaultOrchestraWorkerModel, supervisor: storedSupervisorChoice.model)
     }
     /// The stored concurrent-worker cap, or the fallback when unset. `object(forKey:)` (not
     /// `integer(forKey:)`) so an explicit `0` (Unlimited) is preserved rather than read as unset.
@@ -589,10 +622,10 @@ enum ArchivedWorktreeCleanupPolicy: Int, CaseIterable, Identifiable {
 
 /// How long a chat may sit idle before its *session storage* — the transcript and agent
 /// state under `Application Support/Nucleic/sessions/<id>` — is compressed on disk. At
-/// hundreds-to-thousands of sessions that storage is what balloons, and a Mac in Carbon's
-/// "All Copies" role is the one carrying the mesh's full storage burden, so compression is
-/// applied only there (the Settings pane resolves the Carbon storage mode before pushing an
-/// interval to `AppStore.sessionStorageCompressionInterval`; Optimized-mode Macs push nil).
+/// hundreds-to-thousands of sessions that storage is what balloons, and a Mac in Hydrangea's
+/// "All Copies" role is the one carrying the mesh's full storage burden, so whole-session
+/// compression is applied only there. The same idle choice also drives the safe Codex runtime
+/// prune on every Mac, including Optimized-storage Macs.
 /// Opening, resuming, or transferring a compressed chat unpacks it transparently. Persisted
 /// as the raw seconds value; `.never` (0) turns compression off. Like its sibling policies,
 /// the `AppStore` only ever sees the resolved `interval`.
@@ -634,7 +667,7 @@ enum SessionStorageCompressionPolicy: Int, CaseIterable, Identifiable {
 
     static let storageKey = "nucleic.sessionStorageCompressionPolicy"
     /// Out of the box, an idle chat's session storage compresses after 7 days (on Macs in
-    /// Carbon's "All Copies" role); the user can shorten it, lengthen it, or pick "Never".
+    /// Hydrangea's "All Copies" role); the user can shorten it, lengthen it, or pick "Never".
     static let fallback = SessionStorageCompressionPolicy.afterWeek
 
     static var stored: SessionStorageCompressionPolicy {
@@ -645,19 +678,23 @@ enum SessionStorageCompressionPolicy: Int, CaseIterable, Identifiable {
     }
 
     /// The interval the app pushes to `AppStore.sessionStorageCompressionInterval`, resolving
-    /// the Carbon storage-mode gate: only a Mac holding **All Copies** compresses (it bears the
+    /// the Hydrangea storage-mode gate: only a Mac holding **All Copies** compresses (it bears the
     /// mesh's full storage burden), so an Optimized-mode Mac always resolves nil. One place, so
     /// launch (`NucleicApp`) and the Settings pane's `.onChange` pushes can't drift.
-    static func resolvedInterval(mode: CarbonStorageMode) -> TimeInterval? {
+    static func resolvedInterval(mode: HydrangeaStorageMode) -> TimeInterval? {
         mode == .all ? stored.interval : nil
     }
+
+    /// Regenerable Codex caches can be pruned on either storage role without removing native
+    /// resume state, so this threshold is intentionally not gated on Hydrangea's All-Copies mode.
+    static var runtimePruneInterval: TimeInterval? { stored.interval }
 }
 
 /// How long a chat may stay *archived* before Nucleic reclaims its session data outright,
 /// bounding disk use across thousands of accumulated chats. Unlike `ArchivedWorktreeCleanupPolicy`
 /// (which only reclaims the git checkout and always keeps the branch) this is a destructive
-/// action by default: with Carbon set to "Optimized" storage the chat, its branch, and its
-/// transcript are deleted outright; with Carbon set to "All Copies" (full-storage) the chat's
+/// action by default: with Hydrangea set to "Optimized" storage the chat, its branch, and its
+/// transcript are deleted outright; with Hydrangea set to "All Copies" (full-storage) the chat's
 /// storage is compressed in place instead (see `AppStore.sweepExpiredSessionData`) — nothing is
 /// deleted, since full-storage means the user wants everything kept and recoverable. `.never`
 /// (0) turns this off; that's the fallback, since reclaiming worktrees is already

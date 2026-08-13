@@ -93,7 +93,7 @@ struct SettingsView: View {
 
                     if store.isPaired {
                         // Read-only diagnostics view of the mesh — the iOS analogue of the Mac's
-                        // Covalence Mesh Viewer.
+                        // Hydrangea Mesh Viewer.
                         NavigationLink {
                             MeshInfoView()
                         } label: {
@@ -171,7 +171,7 @@ struct SettingsView: View {
                     Button {
                         showScanner = true
                     } label: {
-                        Label("Join a Covalence mesh", systemImage: "circle.dotted.and.circle")
+                        Label("Join a Hydrangea mesh", systemImage: "circle.dotted.and.circle")
                     }
                     Button {
                         showManualPair = true
@@ -475,7 +475,7 @@ struct AddDeviceView: View {
         } header: {
             Text("Scan to join")
         } footer: {
-            Text("On a new iPhone or iPad, open Nucleic Remote ▸ Join a Covalence mesh and scan this. "
+            Text("On a new iPhone or iPad, open Nucleic Remote ▸ Join a Hydrangea mesh and scan this. "
                  + "It joins the whole group — every Mac and device here.")
         }
 

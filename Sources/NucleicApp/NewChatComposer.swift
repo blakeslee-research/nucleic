@@ -79,7 +79,7 @@ struct NewChatComposer: View {
     /// checkout — a veto on skipping the worktree (`WorktreeNecessity.decide`). Refreshed with
     /// the branch load; the send path re-reads it for the decision that actually counts.
     @State private var mainCheckoutBusy = false
-    /// Covalence (mesh work queue): run the new chat Here (false) or on Covalence (true) — auto-routed
+    /// Hydrangea (mesh work queue): run the new chat Here (false) or on Hydrangea (true) — auto-routed
     /// to the best eligible host on the mesh *other than this Mac*, and kept on the optimal host
     /// between turns. Shown only when a connected peer could actually take it.
     @State private var runOnMesh = false
@@ -257,11 +257,11 @@ struct NewChatComposer: View {
             : "Start a throwaway, out-of-project chat in a scratch workspace instead of a project.")
     }
 
-    /// Destination selector (Covalence mesh work queue): "Here" runs the new chat on this Mac —
-    /// its glyph tracks this Mac's form factor so it reads as *this* machine; "Covalence" routes
-    /// it to the best OTHER host on the Covalence mesh (never this Mac) with an acknowledged,
+    /// Destination selector (Hydrangea mesh work queue): "Here" runs the new chat on this Mac —
+    /// its glyph tracks this Mac's form factor so it reads as *this* machine; "Hydrangea" routes
+    /// it to the best OTHER host on the Hydrangea mesh (never this Mac) with an acknowledged,
     /// idempotent start, and keeps it on the optimal host between turns. Offered whenever a runner
-    /// is live OR the Covalence Cloud runner is enabled (`showsMeshSelector`) — picking Covalence
+    /// is live OR the Hydrangea Cloud runner is enabled (`showsMeshSelector`) — picking Hydrangea
     /// with nothing running auto-provisions one. Hidden in the common single-Mac case so the
     /// composer stays uncluttered. Rendered inline on the project row for the pinned home bar, and
     /// on the row's trailing edge (in place of the old Cancel button) for the floating panel.
@@ -271,20 +271,20 @@ struct NewChatComposer: View {
             Menu {
                 Picker("Run on", selection: $runOnMesh) {
                     Text("Here").tag(false)
-                    Text("Covalence").tag(true)
+                    Text("Hydrangea").tag(true)
                 }
                 .pickerStyle(.inline)
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: runOnMesh ? "circle.dotted.and.circle" : LocalMachine.symbolName)
-                    Text(runOnMesh ? "Covalence" : "Here")
+                    Text(runOnMesh ? "Hydrangea" : "Here")
                     Image(systemName: "chevron.down").font(.caption2)
                 }
             }
             .menuStyle(.button)
             .menuIndicator(.hidden)
             .fixedSize()
-            .help("Where the new chat runs: Here (this Mac), or Covalence — auto-routed to the best other host on your Covalence mesh and moved between hosts as availability changes.")
+            .help("Where the new chat runs: Here (this Mac), or Hydrangea — auto-routed to the best other host on your Hydrangea mesh and moved between hosts as availability changes.")
         }
     }
 
@@ -341,7 +341,7 @@ struct NewChatComposer: View {
                         branchMenu
                         worktreeMenu
                     }
-                    // The destination (Here/Covalence) selector sits inline here only for the
+                    // The destination (Here/Hydrangea) selector sits inline here only for the
                     // pinned home bar; the floating panel renders it on the row's trailing edge in
                     // place of Cancel, so keep it off the left cluster there.
                     if !floating { destinationMenu }
@@ -382,9 +382,11 @@ struct NewChatComposer: View {
                     placeholder: ephemeralMode ? "Start a scratch chat…" : "Start a new chat…",
                     submitMode: submitMode, isEnabled: ephemeralMode || selectedSummary != nil,
                     height: $composerHeight, onSend: { start(background: $0) },
-                    // Paste/drag can't stage files for a remote or ephemeral chat — they don't ride
-                    // the mesh start verb / have no worktree (the attach button is already disabled).
-                    onAttach: { if !isRemoteProject && !ephemeralMode { attachments.append(contentsOf: $0) } },
+                    // A remote project's files would need to ride the mesh start verb, which does
+                    // not carry them yet. Scratch chats are local and stage into their scratch dir.
+                    onAttach: {
+                        if ephemeralMode || !isRemoteProject { attachments.append(contentsOf: $0) }
+                    },
                     onDropTargetedChanged: { composerDropTargeted = $0 },
                     // Overlay affordances for the floating panel: Escape closes it even while the
                     // text view is first responder (an in-window overlay has no sheet cancel
@@ -456,9 +458,11 @@ struct NewChatComposer: View {
                 }
                 // Attach files/images. Sits with the left-hand controls (not beside the field) so
                 // it never indents the composer. Disabled for a remote project — attachments
-                // materialize into a local worktree, and they don't ride the mesh start verb — and
-                // for an ephemeral chat, which has no project worktree to stage them into.
-                ComposerAttachButton(isEnabled: selectedProject != nil && !ephemeralMode) { picked in
+                // materialize into a local working directory and don't ride the mesh start verb.
+                // Scratch chats have their own local working directory, so they support attachments.
+                ComposerAttachButton(
+                    isEnabled: ephemeralMode || (!isRemoteProject && selectedProject != nil)
+                ) { picked in
                     attachments.append(contentsOf: picked)
                 }
                 Spacer()
@@ -541,8 +545,8 @@ struct NewChatComposer: View {
         return store.project(summary.id)
     }
 
-    /// Whether the destination (Here/Covalence) selector is offered for the current selection: a
-    /// local project this Mac could actually dispatch — a live runner, or the Covalence Cloud
+    /// Whether the destination (Here/Hydrangea) selector is offered for the current selection: a
+    /// local project this Mac could actually dispatch — a live runner, or the Hydrangea Cloud
     /// runner enabled. Single source of truth for the selector's presence in both presentations.
     private var showsMeshSelector: Bool {
         guard !ephemeralMode, !isRemoteProject, let project = selectedProject else { return false }
@@ -1332,8 +1336,7 @@ struct NewChatComposer: View {
                 || pendingAutomaticSelectionRequest != nil else { return false }
         let prompt = composerModelOverride?.promptText(in: draft) ?? draft
         let hasText = !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        // An ephemeral chat has no project and no attachments — text is the only requirement.
-        if ephemeralMode { return hasText }
+        if ephemeralMode { return hasText || !attachments.isEmpty }
         // A project chat needs a resolved project selection (the send button would otherwise start
         // nothing); a local one may also start attachment-only, a remote one needs text.
         guard selectedSummary != nil else { return false }
@@ -1394,15 +1397,14 @@ struct NewChatComposer: View {
     }
 
     /// Load a prompt pulled out of the stash back into this composer, with the settings it was
-    /// written under. Its media comes back as staged chips — except where this composer can't
-    /// stage any (a remote project has no local worktree to materialize them into, an ephemeral
-    /// chat no project at all), where the text still lands and the files are left out.
+    /// written under. Its media comes back as staged chips — except when the selected project is
+    /// remote and this isn't a Scratch chat, where the text still lands and the files are left out.
     private func pull(_ prompt: StashedPrompt) {
         // Settings first: they decide whether this is a project or scratch chat, and so
         // whether the attachments below can be staged at all.
         if let settings = prompt.settings { apply(settings) }
         appendPulledPrompt(prompt.text, to: &draft)
-        guard !isRemoteProject && !ephemeralMode else { return }
+        guard ephemeralMode || !isRemoteProject else { return }
         attachments.append(contentsOf: prompt.attachments.map(\.composerAttachment))
     }
 
@@ -1502,19 +1504,26 @@ struct NewChatComposer: View {
         // detail pane, whose sidebar has no reserved project to reveal). `background` is irrelevant
         // here; the popup window is the destination either way.
         if ephemeralMode {
-            guard !trimmed.isEmpty else { return }
+            guard !trimmed.isEmpty || !attachments.isEmpty else { return }
+            let staged = attachments
             draft = ""
+            attachments = []
             let text = SingularityPreparation.prepare(trimmed)
             let auto = effectiveAuto
             Task {
+                // Read file-backed attachments away from the main actor before materializing them
+                // into the new chat's scratch working directory.
+                let pending = await Task.detached {
+                    staged.compactMap { try? $0.pending() }
+                }.value
                 let id: SessionID?
                 if let picked {
                     id = await store.startEphemeralChat(
                         message: text, model: picked.model, effort: picked.effort,
-                        routing: picked.routing, auto: auto)
+                        routing: picked.routing, auto: auto, attachments: pending)
                 } else {
                     id = await store.startEphemeralChatAwaitingModelSelection(
-                        message: text, auto: auto,
+                        message: text, auto: auto, attachments: pending,
                         resolveModel: { PendingChatModelSelection(await pendingSelection!.value) })
                 }
                 if let id {
@@ -1555,7 +1564,7 @@ struct NewChatComposer: View {
         }
         // Mesh destination: hand the start to the dispatcher, which ranks eligible hosts and
         // routes with an acknowledged, idempotent start — and, when nothing is live but the
-        // Covalence Cloud runner is enabled, auto-provisions one and lands the chat once it joins.
+        // Hydrangea Cloud runner is enabled, auto-provisions one and lands the chat once it joins.
         // Attachments can't ride a dispatch (same wire limits as a remote start) — say so, keep
         // them staged.
         if runOnMesh, let project = selectedProject, store.meshDispatchPossible(for: project) {

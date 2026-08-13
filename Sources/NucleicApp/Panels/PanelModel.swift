@@ -11,7 +11,8 @@ enum PanelKind: String, Codable, CaseIterable, Identifiable, Hashable, Sendable 
     /// every saved panel layout, and changing it would fail the whole `PanelLayout` decode and
     /// silently discard the user's arrangement.
     case workers = "subagents"
-    case nashViewer
+    /// Frozen: `"nashViewer"` is persisted in saved panel layouts from before the rename.
+    case hydrashellViewer = "nashViewer"
     case plan
 
     var id: String { rawValue }
@@ -23,7 +24,7 @@ enum PanelKind: String, Codable, CaseIterable, Identifiable, Hashable, Sendable 
         case .terminal: "Terminal"
         case .vmMonitor: "VM Monitor"
         case .workers: "Workers"
-        case .nashViewer: "Nash Viewer"
+        case .hydrashellViewer: "hash Viewer"
         case .plan: "Plan"
         }
     }
@@ -35,7 +36,7 @@ enum PanelKind: String, Codable, CaseIterable, Identifiable, Hashable, Sendable 
         case .terminal: "terminal"
         case .vmMonitor: "display"
         case .workers: "person.2"
-        case .nashViewer: "waveform"
+        case .hydrashellViewer: "waveform"
         case .plan: "list.bullet.clipboard"
         }
     }
@@ -65,7 +66,7 @@ enum PanelSlot: String, Codable, CaseIterable, Hashable, Sendable {
 
 /// The kinds sharing the region (column or bottom row) a panel is rendered in, itself included.
 /// Published by the paneling root so a panel can stand down a feature another pane beside it
-/// already covers — the VM Monitor drops its embedded shell log when a full Nash Viewer sits in the
+/// already covers — the VM Monitor drops its embedded shell log when a full Hydrashell Viewer sits in the
 /// same region, since the two would otherwise show the same rows a few inches apart.
 ///
 /// Empty outside the paneling root, which is what the PiP monitor gets: a floating window has no

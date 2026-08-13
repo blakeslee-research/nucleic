@@ -9,7 +9,7 @@ import Virtualization
 /// host-side narration that explains what the engine did with it).
 private let provisionLog = Logger(subsystem: "com.nucleic", category: "macvm.provision")
 
-/// Three-stage provisioning of the golden macOS base: a minimal automount/HID boot installs nash and
+/// Three-stage provisioning of the golden macOS base: a minimal automount/HID boot installs hydrashell and
 /// the native vsock agent; a direct-instance boot enrolls the lightweight MDM and verifies policy;
 /// only then does a final automount/HID boot run `provision-macos-guest.sh` for the toolchain, apps,
 /// packages, and optional SIP-off semantic-AX grants. The recipe stamp follows a production-shaped
@@ -111,25 +111,25 @@ extension MacVMEngine {
         return FileManager.default.fileExists(atPath: dist.path) ? dist : nil
     }
 
-    /// The universal `nash` binary to bake into the guest (docs/NASH.md §7.5) — bundled under
+    /// The universal `hydrashell` binary to bake into the guest (docs/HYDRASHELL.md §7.5) — bundled under
     /// `Resources/macvm/` (`scripts/package-app.sh`, which now *fails* rather than shipping without
-    /// it), or, for a dev run, the `scripts/build-nash-macos.sh` output.
+    /// it), or, for a dev run, the `scripts/build-hydrashell-macos.sh` output.
     ///
-    /// `nil` is a **fatal** condition for a base build, not a degradation: nash is the only shell
+    /// `nil` is a **fatal** condition for a base build, not a degradation: hydrashell is the only shell
     /// the guest exec surface runs (§7.5 — locked), so a base without it has a dead exec surface and
     /// `provisionBase` refuses to provision one (the provisioner's Phase 5⅓ aborts in-guest for the
     /// same reason). The superseded "no binary, no swap" posture silently produced zsh guests.
     /// Unlike the VM agent there is deliberately no build-on-demand fallback: a silent multi-minute
     /// cargo build inside provisioning (on hosts that mostly have no Rust toolchain) is worse than
     /// failing fast with a message that names the fix.
-    func resolveNashBinary() -> URL? {
-        if let bundled = Bundle.main.resourceURL?.appendingPathComponent("macvm/nash"),
+    func resolveHydrashellBinary() -> URL? {
+        if let bundled = Bundle.main.resourceURL?.appendingPathComponent("macvm/hydrashell"),
             FileManager.default.isExecutableFile(atPath: bundled.path)
         {
             return bundled
         }
         guard let root = Self.devRepoRoot() else { return nil }
-        let dist = root.appendingPathComponent("shell/dist/macos/nash")
+        let dist = root.appendingPathComponent("shell/dist/macos/hydrashell")
         return FileManager.default.isExecutableFile(atPath: dist.path) ? dist : nil
     }
 
@@ -287,9 +287,9 @@ extension MacVMEngine {
         }
 
         // The old consent click is not allowed to rescue a broken policy. Boot the finished base and
-        // require the exact production-shaped custom mount, nash, and an exec round-trip to succeed
+        // require the exact production-shaped custom mount, hydrashell, and an exec round-trip to succeed
         // immediately; a prompt or a dead exec surface is failure.
-        hostLog("Phase 4: booting the finished base to verify readiness (mount + nash + exec)")
+        hostLog("Phase 4: booting the finished base to verify readiness (mount + hydrashell + exec)")
         baseProgress = MacVMBaseProgress(phase: .verifyingReadiness, fraction: nil)
         do {
             try await networkVolumesConsentPass(bundle: bundle)
@@ -350,7 +350,7 @@ extension MacVMEngine {
     /// non-interactively (``MDMAdminTrustSettings``).
     static let minimalAgentTrustSettingsName = "nucleic-mdm-trust-admin.plist"
 
-    /// The only pre-MDM guest mutation: durable sudo, nash, auto-login, the native vsock agent, and
+    /// The only pre-MDM guest mutation: durable sudo, hydrashell, auto-login, the native vsock agent, and
     /// system trust for the MDM CA. It deliberately performs no toolchain download, custom mount, TCC
     /// write, or optional app copy.
     static func minimalAgentBootstrapScript(user: String) -> String {
@@ -377,9 +377,9 @@ extension MacVMEngine {
         printf '%s\\n' "$PW" | sudo -S sh -c 'grep -q "includedir /private/etc/sudoers.d" /etc/sudoers || printf "%s\\n" "@includedir /private/etc/sudoers.d" >> /etc/sudoers; mkdir -p /etc/sudoers.d; printf "%s\\n" "\(user) ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/nucleic-agent; chmod 0440 /etc/sudoers.d/nucleic-agent' 2>/dev/null || CODE=1
 
         run_required sudo /bin/mkdir -p /usr/local/bin
-        run_required sudo /bin/cp "$SHARE/nash" /usr/local/bin/nash
-        run_required sudo /bin/chmod 0755 /usr/local/bin/nash
-        run_required sudo /usr/bin/dscl . -create "/Users/\(user)" UserShell /usr/local/bin/nash
+        run_required sudo /bin/cp "$SHARE/hydrashell" /usr/local/bin/hydrashell
+        run_required sudo /bin/chmod 0755 /usr/local/bin/hydrashell
+        run_required sudo /usr/bin/dscl . -create "/Users/\(user)" UserShell /usr/local/bin/hydrashell
 
         run_required sudo /bin/rm -rf /Applications/NucleicVMAgent.app
         run_required sudo /bin/cp -R "$SHARE/NucleicVMAgent.app" /Applications/NucleicVMAgent.app
@@ -538,7 +538,7 @@ extension MacVMEngine {
           sudo /usr/bin/plutil -p "$ADMIN_TRUST" 2>&1 | /usr/bin/head -40 || true
         fi
 
-        test -x /usr/local/bin/nash || CODE=1
+        test -x /usr/local/bin/hydrashell || CODE=1
         test -d /Applications/NucleicVMAgent.app || CODE=1
         test -f "\(plist)" || CODE=1
         SIP=$(csrutil status 2>/dev/null | grep -qi disabled && echo 1 || echo 0)
@@ -570,9 +570,9 @@ extension MacVMEngine {
             throw MacVMError.provisionFailed(
                 "the signed NucleicVMAgent.app could not be located")
         }
-        guard let nash = resolveNashBinary() else {
+        guard let hydrashell = resolveHydrashellBinary() else {
             throw MacVMError.provisionFailed(
-                "no darwin nash binary is available for the minimal exec-agent pass")
+                "no darwin hydrashell binary is available for the minimal exec-agent pass")
         }
         let user = MacVMSettings.sshUser
         let password = try resolveAgentPassword()
@@ -591,7 +591,7 @@ extension MacVMEngine {
             [.posixPermissions: 0o600],
             ofItemAtPath: stageDir.appendingPathComponent("password").path)
         try fm.copyItem(at: app, to: stageDir.appendingPathComponent("NucleicVMAgent.app"))
-        try fm.copyItem(at: nash, to: stageDir.appendingPathComponent("nash"))
+        try fm.copyItem(at: hydrashell, to: stageDir.appendingPathComponent("hydrashell"))
         let stagedPlist = stageDir.appendingPathComponent(
             "xyz.blakeslee.nucleic.vmagent.plist")
         if let sourcePlist = resolveVMAgentPlist(near: app) {
@@ -755,19 +755,19 @@ extension MacVMEngine {
         }
         let agentStaged = true
 
-        // Stage nash next to the provisioner (docs/NASH.md §7.5): Phase 5⅓ installs the `nash`
+        // Stage hydrashell next to the provisioner (docs/HYDRASHELL.md §7.5): Phase 5⅓ installs the `hydrashell`
         // found beside itself to /usr/local/bin — the ONLY shell the in-guest agent runs commands
-        // under (no zsh fallback on the exec surface). A base without nash has a dead exec surface,
+        // under (no zsh fallback on the exec surface). A base without hydrashell has a dead exec surface,
         // so fail the build up front (Phase 5⅓ also hard-fails in-guest) rather than provisioning
         // a guest that can't run anything.
-        guard let nash = resolveNashBinary() else {
+        guard let hydrashell = resolveHydrashellBinary() else {
             throw MacVMError.provisionFailed(
-                "no darwin nash binary is available to stage — nash is the required agent shell in "
-                    + "every virtualized environment (docs/NASH.md §7.5). Build it with "
-                    + "scripts/build-nash-macos.sh (staged from shell/dist/macos/nash) or use a "
-                    + "packaged app that embeds it at Resources/macvm/nash.")
+                "no darwin hydrashell binary is available to stage — hydrashell is the required agent shell in "
+                    + "every virtualized environment (docs/HYDRASHELL.md §7.5). Build it with "
+                    + "scripts/build-hydrashell-macos.sh (staged from shell/dist/macos/hydrashell) or use a "
+                    + "packaged app that embeds it at Resources/macvm/hydrashell.")
         }
-        try fm.copyItem(at: nash, to: stageDir.appendingPathComponent("nash"))
+        try fm.copyItem(at: hydrashell, to: stageDir.appendingPathComponent("hydrashell"))
 
         // Stage any user-picked `.app` bundles (Settings → "Included apps") into a `user-apps/`
         // subdir of the share, each as a single `<Name>.app.tar`; the provisioner unpacks them into the
@@ -786,7 +786,7 @@ extension MacVMEngine {
         let userApps = Self.dedupedByLeaf(
             Self.existingAppBundles(Self.orderedUnion(MacVMSettings.bundledAppPaths, carryAppPaths)))
         // Bake the host's FULL Xcode in too, unasked — it is the ONLY way a guest can have a `metal`
-        // compiler. The Command Line Tools ship no `xcodebuild` (so `-downloadComponent MetalToolchain`,
+        // compiler. The Command Line Tools ship no `xcodebuild` (so `-downloadComponent metalToolchain`,
         // the only supported Metal installer, is unreachable) and `xcrun` can't resolve `metal` unless a
         // full Xcode is the selected developer dir, so a CLT-only clone simply cannot build a shader.
         // Not recorded in `installedAppPaths`: this is re-derived from the host on every build rather

@@ -61,7 +61,7 @@ internal static class FacadeAssumptions
 
         // ---- Images ----
         new("Session", "PullImageAsync", Kind.Method,
-            "image.pull RPC (naros-agent from GHCR). The async form specifically: the sync "
+            "image.pull RPC (hydrangeaos-agent from GHCR). The async form specifically: the sync "
             + "PullImage reports no progress at all"),
         new("PullImageOptions", ".ctor", Kind.Constructor, "PullImageOptions(uri)"),
         new("PullImageOptions", "RegistryAuth", Kind.Property,
@@ -88,7 +88,7 @@ internal static class FacadeAssumptions
         new("ContainerSettings", "NetworkingMode", Kind.Property,
             "None | Bridged — NOT the NAT/mirrored pair §5 assumed"),
         new("ContainerSettings", "Volumes", Kind.Property, "the NTFS worktree bind mount (D8)"),
-        new("ContainerSettings", "InitProcess", Kind.Property, "naros-init as PID 1 (docs/NAROS.md)"),
+        new("ContainerSettings", "InitProcess", Kind.Property, "hydrangeaos-init as PID 1 (docs/HYDRANGEAOS.md)"),
         new("ContainerVolume", ".ctor", Kind.Constructor,
             "ContainerVolume(windowsPath, containerPath, readOnly)"),
         new("ContainerNetworkingMode", "Bridged", Kind.EnumValue,

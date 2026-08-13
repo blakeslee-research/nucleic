@@ -3,7 +3,7 @@ import Testing
 
 @testable import NucleicProtocol
 
-/// The reliable-UDP direct transport (Covalence direct, SYNC §3.3): wire codec vectors plus a
+/// The reliable-UDP direct transport (Hydrangea direct, SYNC §3.3): wire codec vectors plus a
 /// live two-socket loopback proving reliable, in-order, framed delivery both ways — including
 /// a maximum-size frame (the 16 MiB contract every transport carries), which forces the
 /// window/ACK/reassembly path through thousands of datagrams.

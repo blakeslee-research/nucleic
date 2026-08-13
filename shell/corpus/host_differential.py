@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Differential replay harness for the macOS HOST surface (docs/NASH.md §10.6 — the M5.5 gate).
+"""Differential replay harness for the macOS HOST surface (docs/HYDRASHELL.md §10.6 — the M5.5 gate).
 
-The host risk is *semantic divergence*, not parse failure: a command that parses under nash but
+The host risk is *semantic divergence*, not parse failure: a command that parses under hash but
 means something different under zsh (unquoted word splitting, no-match globbing) runs to
 completion with different results and no fallback event. So this harness replays each corpus
-command under BOTH `zsh -lc` (today's host shell) and `nash -c` (the M5.5 flip: login sourcing is
+command under BOTH `zsh -lc` (today's host shell) and `hydrashell -c` (the M5.5 flip: login sourcing is
 replaced by the LoginShellEnv snapshot, hence `-c`) in identical disposable workspaces, then
 diffs exit code, stdout, AND the resulting file-system tree. stderr is compared separately and
 never counts against parity (error wording legitimately differs).
@@ -21,10 +21,10 @@ Workspaces: a synthetic fixture tree by default; pass --worktree PATH to clone a
 tree instead (cp -R into the scratch dir) so toolchain commands (`swift build`, `make`) replay
 against real inputs — §10.6's "disposable clone".
 
-Verifying the harness before a darwin nash exists: `--nash /bin/bash` is a faithful stand-in for
+Verifying the harness before a darwin hash exists: `--hydrashell /bin/bash` is a faithful stand-in for
 the divergence semantics under test (bash word-splits and passes unmatched globs through exactly
-as nash's brush core does; zsh does neither), so the self-test entries must report DIVERGE and
-real entries' verdicts are meaningful. The real gate run uses the built nash.
+as hash's brush core does; zsh does neither), so the self-test entries must report DIVERGE and
+real entries' verdicts are meaningful. The real gate run uses the built hash.
 
 Exit status: 0 iff every replayable expect-match entry matched AND every expect-diverge
 self-test diverged AND at least one self-test ran.
@@ -87,7 +87,7 @@ def snapshot(workdir):
 
 
 def run_one(shell, mode, cmd, worktree=None):
-    parent = tempfile.mkdtemp(prefix="nash-hostdiff-")
+    parent = tempfile.mkdtemp(prefix="hydrashell-hostdiff-")
     workdir = os.path.join(parent, "workspace")
     os.makedirs(workdir, exist_ok=True)
     seed(workdir, worktree)
@@ -132,8 +132,8 @@ def classify_outcome(z, n):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--nash", default=os.environ.get("NASH_BIN", "nash"),
-                    help="nash binary (or /bin/bash as a semantics stand-in pre-nash)")
+    ap.add_argument("--hydrashell", default=os.environ.get("HYDRASHELL_BIN", "hydrashell"),
+                    help="hydrashell binary (or /bin/bash as a semantics stand-in pre-hydrashell)")
     ap.add_argument("--zsh", default="/bin/zsh")
     ap.add_argument(
         "--corpus",
@@ -157,7 +157,7 @@ def main():
     results = []
     for entry in replayable:
         z = run_one(args.zsh, "-lc", entry["cmd"], args.worktree)
-        n = run_one(args.nash, "-c", entry["cmd"], args.worktree)
+        n = run_one(args.hydrashell, "-c", entry["cmd"], args.worktree)
         outcome = classify_outcome(z, n)
         expect = entry.get("expect", "match")
         if expect == "diverge":
@@ -166,7 +166,7 @@ def main():
             verdict = {"MATCH": "PASS", "STDERR_ONLY": "STDERR_ONLY", "DIVERGE": "DIVERGE"}[outcome]
         results.append({
             "id": entry["id"], "cmd": entry["cmd"], "expect": expect,
-            "verdict": verdict, "zsh": z, "nash": n,
+            "verdict": verdict, "zsh": z, "hydrashell": n,
         })
         marker = {"PASS": ".", "STDERR_ONLY": "s", "DIVERGE": "X",
                   "SELFTEST_OK": "+", "SELFTEST_BLIND": "!"}[verdict]
@@ -188,12 +188,12 @@ def main():
     for r in diverges + blind:
         print(f"\n{r['verdict']} {r['id']}: {r['cmd']!r}")
         print(f"  zsh : code={r['zsh']['code']} stdout={r['zsh']['stdout']!r}")
-        print(f"  nash: code={r['nash']['code']} stdout={r['nash']['stdout']!r}")
-        if r["zsh"]["fs"] != r["nash"]["fs"]:
-            only = set(r["zsh"]["fs"]) ^ set(r["nash"]["fs"])
+        print(f"  hydrashell: code={r['hydrashell']['code']} stdout={r['hydrashell']['stdout']!r}")
+        if r["zsh"]["fs"] != r["hydrashell"]["fs"]:
+            only = set(r["zsh"]["fs"]) ^ set(r["hydrashell"]["fs"])
             differs = {
-                k for k in set(r["zsh"]["fs"]) & set(r["nash"]["fs"])
-                if r["zsh"]["fs"][k] != r["nash"]["fs"][k]
+                k for k in set(r["zsh"]["fs"]) & set(r["hydrashell"]["fs"])
+                if r["zsh"]["fs"][k] != r["hydrashell"]["fs"][k]
             }
             print(f"  fs delta: only-one-side={sorted(only)} content-differs={sorted(differs)}")
 

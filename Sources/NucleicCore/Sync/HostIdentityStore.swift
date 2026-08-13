@@ -19,7 +19,7 @@ public enum HostIdentityStore {
     }
 
     /// Drop the stored identity so the next `loadOrCreate()` mints a fresh keypair/`hostID` —
-    /// the "reset Covalence" path. Every device paired against the old identity stops matching its
+    /// the "reset Hydrangea" path. Every device paired against the old identity stops matching its
     /// pin regardless (the reset also forgets the pairings), so this is safe to call standalone.
     public static func reset() {
         SecretStores.default.remove(service: nil, account: account)

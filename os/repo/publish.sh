@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# Publish dist/pool as a static apt tree (NAROS.md §3.2): dist/repo/dists/<channel>/main/
+# Publish dist/pool as a static apt tree (HYDRANGEAOS.md §3.2): dist/repo/dists/<channel>/main/
 # with per-arch Packages(.xz) and a signed InRelease when a key is available.
 #
 #   publish.sh [--channel edge|stable] [--sign KEYID]
 #
 # Unsigned mode is for local/dev use only (consume with [trusted=yes]); CI always signs
-# (key from the NAROS_APT_SIGNING_KEY secret). Sync to R2 is r2-sync.sh's job.
+# (key from the HYDRANGEAOS_APT_SIGNING_KEY secret). Sync to R2 is r2-sync.sh's job.
 set -euo pipefail
 
 OS_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-CHANNEL="${NAROS_CHANNEL:-edge}" KEYID="${NAROS_APT_KEYID:-}"
+CHANNEL="${HYDRANGEAOS_CHANNEL:-edge}" KEYID="${HYDRANGEAOS_APT_KEYID:-}"
 while [ $# -gt 0 ]; do
   case "$1" in
     --channel) CHANNEL="$2"; shift 2 ;;
@@ -38,8 +38,8 @@ for arch in arm64 amd64; do
 done
 
 apt-ftparchive \
-  -o "APT::FTPArchive::Release::Origin=narOS" \
-  -o "APT::FTPArchive::Release::Label=narOS" \
+  -o "APT::FTPArchive::Release::Origin=hydrangeaOS" \
+  -o "APT::FTPArchive::Release::Label=hydrangeaOS" \
   -o "APT::FTPArchive::Release::Suite=$CHANNEL" \
   -o "APT::FTPArchive::Release::Codename=$CHANNEL" \
   -o "APT::FTPArchive::Release::Architectures=arm64 amd64" \

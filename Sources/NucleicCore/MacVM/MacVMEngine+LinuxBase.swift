@@ -76,10 +76,10 @@ extension MacVMEngine {
     /// Linux filesystem tooling, so the ext4 root disk is assembled *inside the guest* across two boots:
     ///
     ///   1. **bootstrap** — boot the downloaded kernel + a tiny busybox initramfs with the empty root
-    ///      disk attached and the provisioning payload (narOS-vm rootfs tarball, the vsock agent, the
+    ///      disk attached and the provisioning payload (hydrangeaOS-vm rootfs tarball, the vsock agent, the
     ///      provisioning script + systemd units) handed in on a virtio-blk disk. Its `/init` formats the
     ///      disk, unpacks the rootfs, bakes in the agent + first-boot unit, and powers off.
-    ///   2. **provision** — boot the installed rootfs; the first-boot unit `apt install`s naros-tier-vm
+    ///   2. **provision** — boot the installed rootfs; the first-boot unit `apt install`s hydrangeaos-tier-vm
     ///      (the vsock agent + tier), then writes the readiness flag the host waits on before sealing.
     ///
     /// Long-running (multi-GB download, then two boots with an `apt` install); progress rides
@@ -120,7 +120,7 @@ extension MacVMEngine {
 
         // 1. Resolve (download + cache) the boot artifacts and the guest payload.
         baseProgress = MacVMBaseProgress(
-            phase: .downloadingRestoreImage, fraction: 0, detail: "Downloading the narOS kernel, initrd, and root filesystem")
+            phase: .downloadingRestoreImage, fraction: 0, detail: "Downloading the hydrangeaOS kernel, initrd, and root filesystem")
         let artifacts = try await resolveLinuxArtifacts()
 
         // Build into a temp bundle, publish atomically so an interrupted build never looks complete.
@@ -154,7 +154,7 @@ extension MacVMEngine {
             // 3. Provision boot — install the desktop + toolchain; wait for the readiness flag.
             let base = MacVMBundle(root: builtLinuxBaseDir)
             baseProgress = MacVMBaseProgress(
-                phase: .provisioning, fraction: nil, detail: "Installing the narOS desktop + toolchain")
+                phase: .provisioning, fraction: nil, detail: "Installing the hydrangeaOS desktop + toolchain")
             try await runLinuxProvisionBoot(bundle: base)
 
             status.provisioned = true
@@ -176,12 +176,12 @@ extension MacVMEngine {
     struct LinuxArtifacts {
         let kernel: URL           // uncompressed arm64 Image (external Ubuntu kernel)
         let initrd: URL           // external Ubuntu generic initrd (phase-2 boot)
-        let rootfsTarball: URL     // narOS-vm root tarball (.tar.gz/.xz), fed to the bootstrap
+        let rootfsTarball: URL     // hydrangeaOS-vm root tarball (.tar.gz/.xz), fed to the bootstrap
     }
 
-    /// Download (and cache) the external kernel + initrd and resolve the narOS-vm rootfs tarball. The
+    /// Download (and cache) the external kernel + initrd and resolve the hydrangeaOS-vm rootfs tarball. The
     /// kernel is gunzipped/zboot-unwrapped if needed (VZLinuxBootLoader needs an uncompressed `Image`);
-    /// the rootfs comes from the narOS OCI artifact (``resolveLinuxRootfs``).
+    /// the rootfs comes from the hydrangeaOS OCI artifact (``resolveLinuxRootfs``).
     func resolveLinuxArtifacts() async throws -> LinuxArtifacts {
         guard let kernelSrc = URL(string: MacVMSettings.linuxKernelURL),
             let initrdSrc = URL(string: MacVMSettings.linuxInitrdURL)
@@ -193,32 +193,32 @@ extension MacVMEngine {
         // kernel against the new kernel's modules (MacVMEngine+LinuxArtifactCache).
         let vmlinux = linuxArtifactsDir.appendingPathComponent("vmlinux")
         let kernelDL = try await downloadLinuxArtifact(
-            from: kernelSrc, label: "the narOS kernel", derived: [vmlinux])
+            from: kernelSrc, label: "the hydrangeaOS kernel", derived: [vmlinux])
         let kernel = try prepareBootableKernel(kernelDL, to: vmlinux)
-        let initrd = try await downloadLinuxArtifact(from: initrdSrc, label: "the narOS initrd")
+        let initrd = try await downloadLinuxArtifact(from: initrdSrc, label: "the hydrangeaOS initrd")
         let rootfs = try await resolveLinuxRootfs()
         return LinuxArtifacts(kernel: kernel, initrd: initrd, rootfsTarball: rootfs)
     }
 
-    /// Resolve the payload rootfs tarball. Default: the **narOS-vm** single-blob OCI artifact
+    /// Resolve the payload rootfs tarball. Default: the **hydrangeaOS-vm** single-blob OCI artifact
     /// (``MacVMSettings/linuxRootfsImage``), cached like the other artifacts. Escape hatch: a non-empty
     /// plain ``MacVMSettings/linuxRootfsURL`` override (e.g. a `file://` local tarball) takes precedence.
     func resolveLinuxRootfs() async throws -> URL {
         let override = MacVMSettings.linuxRootfsURL
         if !override.isEmpty, let url = URL(string: override) {
-            return try await downloadLinuxArtifact(from: url, label: "the narOS VM rootfs")
+            return try await downloadLinuxArtifact(from: url, label: "the hydrangeaOS VM rootfs")
         }
         let ref = MacVMSettings.linuxRootfsImage
         // The OCI blob is a gzip tar; name the cache `.tar.gz` so the payload stager + bootstrap `/init`
         // take the gunzip path (stageProvisioningPayload keys on the file extension). The tag stays in
         // the name so a *tag* bump is visible on disk, but freshness is decided by the layer digest —
         // `:26.07` is republished in place whenever os/ is rebuilt at the same version.
-        let cached = linuxArtifactsDir.appendingPathComponent("naros-vm-" + Self.linuxRefSlug(ref) + ".tar.gz")
+        let cached = linuxArtifactsDir.appendingPathComponent("hydrangeaos-vm-" + Self.linuxRefSlug(ref) + ".tar.gz")
         do {
-            return try await cachedOCIArtifact(ref: ref, cache: cached, label: "the narOS VM rootfs")
+            return try await cachedOCIArtifact(ref: ref, cache: cached, label: "the hydrangeaOS VM rootfs")
         } catch {
             throw MacVMError.installFailed(
-                "couldn't download the narOS VM rootfs from \(ref): \(error). Check your network "
+                "couldn't download the hydrangeaOS VM rootfs from \(ref): \(error). Check your network "
                     + "connection, or set \(MacVMSettings.linuxRootfsURLKey) to a local rootfs tarball.")
         }
     }

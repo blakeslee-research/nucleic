@@ -65,7 +65,7 @@ public struct CommandInterceptorEvent: Identifiable, Sendable, Equatable {
     public enum Source: String, Sendable, Equatable {
         case shim     // the per-command Node shim — carries capped stdout/stderr
         case tracer   // the bash BASH_ENV tracer — metadata only (line/cwd/exit/duration)
-        case nash     // the nash agent shell's exec gate — structured argv, metadata only
+        case hydrashell     // the hydrashell agent shell's exec gate — structured argv, metadata only
     }
 
     public let id: UUID
@@ -179,6 +179,16 @@ public struct ControlContainerEntry: Sendable, Equatable, Identifiable {
         self.activeSessions = activeSessions
         self.usage = usage
     }
+}
+
+/// One container the manager has materialized during this app run. The manager deliberately keeps
+/// the logical name as its public identity while exposing the physical runtime name for trusted UI.
+/// AppStore uses this narrow read model to attach per-session containers (including Orchestra
+/// workers) to their owning chats in the Systems sidebar.
+struct MaterializedContainerEntry: Sendable, Equatable {
+    let logicalName: String
+    let physicalName: String
+    let running: Bool
 }
 
 /// Outcome of an in-place agent-CLI update (Settings ▸ Control ▸ "Check for updates") for a single

@@ -66,7 +66,7 @@ public protocol TransferImportEnvironment: Sendable {
     /// is **complete through `minSeq`** (full-transcript mesh sync keeps active sessions
     /// mirrored on every Mac). A non-nil URL lets the importer adopt the mirror instead of
     /// having the source stream the transcript — the "the mesh already synced it" fast path for
-    /// between-turn Covalence moves. Return nil when unmirrored or behind; the transcript then
+    /// between-turn Hydrangea moves. Return nil when unmirrored or behind; the transcript then
     /// rides the ordinary chunk stream. Default: nil (hosts without a mirror store).
     func mirroredTranscript(sessionID: SessionID, from deviceID: String, minSeq: UInt64) async -> URL?
 }

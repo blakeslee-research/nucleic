@@ -192,7 +192,7 @@ opens a **dedicated** vsock connection per exec (the listener is one thread per 
 execs + the control channel never interfere).
 
 - **Request** (one line): `{"op":"exec","command":<shell script>}`. The host composes env exports +
-  `cd <workdir>` + the body into `command` and the guest runs it under nash. Protocol v3 optionally
+  `cd <workdir>` + the body into `command` and the guest runs it under hydrashell. Protocol v3 optionally
   adds `"longRunning":true,"logPath":<absolute guest path>`; the guest starts that command as a
   detached process-group leader, redirects stdout/stderr to the log, and returns its PID as the sole
   stdout frame before the terminal success frame.

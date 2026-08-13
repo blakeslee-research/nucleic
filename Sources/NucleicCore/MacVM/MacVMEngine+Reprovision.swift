@@ -29,11 +29,11 @@ extension MacVMEngine {
     //     setup during provisioning — xcode-select it, accept the license, run `-runFirstLaunch`, and
     //     pre-download the Metal toolchain — so clones don't pay first-launch + Metal on every run.
     // v5: re-staged the rebuilt NucleicVMAgent (`ExecSession`: exit frame never blocks on pipe EOF,
-    //     process-group signalling; the exec surface is nash-ONLY — a nash-less guest refuses with
-    //     an actionable spawnError instead of falling back to zsh, NASH.md §7.5).
+    //     process-group signalling; the exec surface is hydrashell-ONLY — a hydrashell-less guest refuses with
+    //     an actionable spawnError instead of falling back to zsh, HYDRASHELL.md §7.5).
     // v6: the "mac_vm_exec never returns" hang fix — the guest's network-volume file-access consent
     //     (kTCCServiceSystemPolicyNetworkVolumes, prompted against the agent bundle because the
-    //     virtiofs share counts as a network volume; nash was not implicated) is now pre-answered in
+    //     virtiofs share counts as a network volume; hydrashell was not implicated) is now pre-answered in
     //     the base. SIP off: provisioning writes the row into the agent user's TCC.db (Phase 7d).
     //     SIP on (the supported macOS 27 base — no db write possible): the engine boots the base and
     //     clicks the real consent's Allow via the host-side surface (MacVMEngine+ConsentGrant).
@@ -66,7 +66,7 @@ extension MacVMEngine {
     // v11: every base now bakes in the HOST's full Xcode (`addingHostXcode`, staged with the operator's
     //      "Included apps"), so clones ship a working `metal`. A CLT-only guest cannot have one at all:
     //      the Command Line Tools ship no `xcodebuild`, so Apple's only supported Metal installer
-    //      (`-downloadComponent MetalToolchain`) is unreachable, and `xcrun` won't resolve `metal`
+    //      (`-downloadComponent metalToolchain`) is unreachable, and `xcrun` won't resolve `metal`
     //      unless a full Xcode is the selected developer dir. Provisioner Phase 7⅞ now also VERIFIES
     //      the result by compiling a probe kernel. Every v10 base is Metal-less, so force them all.
     // v12: the baked-in Xcode is now made READY, not just present. Phase 7⅞ accepts its license and
@@ -110,8 +110,8 @@ extension MacVMEngine {
     /// assets change in a way that must re-provision an already-built base — a new step in
     /// `guest/linux-base/provision/provision-linux-guest.sh`, a new `nucleic-linux-agent` build, the
     /// a11y agent / desktop helper, etc.
-    // v2: default rootfs flipped from Ubuntu to narOS and then to the narOS desktop flavor
-    //     (naros-vm-desktop, N5) — force a rebuild so existing Ubuntu/headless bases pick up narOS.
+    // v2: default rootfs flipped from Ubuntu to hydrangeaOS and then to the hydrangeaOS desktop flavor
+    //     (hydrangeaos-vm-desktop, N5) — force a rebuild so existing Ubuntu/headless bases pick up hydrangeaOS.
     // v3: the Linux agent gains the same detached long-running exec with PID and log handoff.
     public static let linuxProvisioningRecipe = 3
 

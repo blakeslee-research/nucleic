@@ -128,11 +128,10 @@ enum AppTheme {
         light: NSColor(srgbRed: 0.80, green: 0.57, blue: 0.09, alpha: 1),
         dark: NSColor(srgbRed: 1.0, green: 0.82, blue: 0.34, alpha: 1))
 
-    /// A `Color` that resolves to `light`/`dark` against the view's effective
-    /// appearance (driven by `.preferredColorScheme`). When High Contrast is on
-    /// (Settings → Appearance → Vision) the `contrast*` variants are used instead; pass them
-    /// wherever a color carries real meaning, and omit them for decorative fills that are
-    /// already fine as-is.
+    /// A `Color` that resolves to `light`/`dark` against the view's effective appearance (driven by
+    /// `.preferredColorScheme`). With Settings → Appearance → Vision → High Contrast on, the
+    /// `contrast*` values are used instead; pass them wherever a color carries real meaning, and
+    /// omit them for decorative fills that are already fine as-is.
     private static func dynamic(
         light: NSColor,
         dark: NSColor,
@@ -166,22 +165,38 @@ enum AppTheme {
 /// (or lighter) sidebar selection, and hairlines heavy enough to actually delimit a card.
 /// Independent of ``ColorVisionMode`` — that one remaps *hues* for color-vision deficiency,
 /// this one raises *luminance* separation — so the two can be on together.
+///
+/// The setting can't be carried by the `NSAppearance` the way light/dark is, even though AppKit
+/// has names for it: `NSAppearance(named: .accessibilityHighContrastAqua)` returns the *same
+/// object* as `.aqua` (verified — identical instance, `name` reports `NSAppearanceNameAqua`).
+/// Those names are vended only by the system, when System Settings → Accessibility → Display →
+/// Increase contrast is on; an app cannot construct one for itself. So the flag has to live in app
+/// state that the providers read, and something has to make them re-read it.
 enum HighContrast {
     static let enabledKey = "nucleic.appearance.highContrast"
 
     /// Cached mirror of the stored flag. The dynamic-color providers above run en masse on the
     /// main thread during render (see ``AppearanceClassifier`` for why that path is kept cheap),
     /// so they read this rather than hitting `UserDefaults` on every single resolve.
-    /// Main-thread-only: written from the settings toggle, read from the render pass.
+    /// Main-thread-only: written by ``sync(_:)`` during a view update, read from the render pass.
     nonisolated(unsafe) private(set) static var isEnabled =
         UserDefaults.standard.bool(forKey: enabledKey)
 
-    /// Re-read the stored flag. An `NSColor` dynamic provider only re-resolves on an *appearance*
-    /// change, so flipping this alone would leave the already-resolved colors on screen — the
-    /// window root is `.id`-keyed on the same stored value, which rebuilds the tree and forces
-    /// every provider to run again against the new setting.
-    static func refresh() {
-        isEnabled = UserDefaults.standard.bool(forKey: enabledKey)
+    /// Point the mirror at `enabled` and hand it straight back, so the *same* value both updates
+    /// the providers and keys the caller's `.id`.
+    ///
+    /// This shape is the fix for the toggle disagreeing with the screen. An `NSColor` dynamic
+    /// provider only re-resolves when the view using it is rebuilt, so the mirror and the rebuild
+    /// used to be driven separately — the Settings pane's `.onChange` wrote the mirror while the
+    /// main window's `.id` did the rebuilding. One `UserDefaults` write woke both, in no
+    /// particular order, and when the rebuild went first every color resolved against the previous
+    /// value and the screen sat one toggle behind. Writing the mirror *as* the `.id` is computed
+    /// collapses the two into one ordered step: whatever value rebuilds the tree is, by
+    /// construction, the value the providers see while that tree resolves its colors.
+    @discardableResult
+    static func sync(_ enabled: Bool) -> Bool {
+        isEnabled = enabled
+        return enabled
     }
 }
 

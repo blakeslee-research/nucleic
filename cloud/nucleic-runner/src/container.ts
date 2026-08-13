@@ -41,7 +41,7 @@ export function buildContainerEnv(base: {
   instanceToken: string;
   controlPlaneURL: string;
   relayURL?: string;
-  /** How nucleicd replaces AFMs (COVALENCE_RUNNER §5, item 6): "mesh" | "agent" |
+  /** How nucleicd replaces AFMs (HYDRANGEA_RUNNER §5, item 6): "mesh" | "agent" |
    * "heuristic", from the pool settings. Omitted ⇒ nucleicd's own default (mesh). */
   intelligenceMode?: string;
 }): Record<string, string> {

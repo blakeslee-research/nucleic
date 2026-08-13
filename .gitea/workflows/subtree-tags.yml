@@ -1,0 +1,175 @@
+name: Propagate subtree release tags
+
+# Kept separate from subtree-sync.yml: branch and tag filters in one push block
+# are ORed, while path filters do not compose safely with tag pushes.
+on:
+  push:
+    tags:
+      - '*/v*'
+
+jobs:
+  propagate:
+    runs-on: nucleic-sync
+    env:
+      NUCLEIC_SYNC_MIRROR: /var/lib/nucleic-sync/nucleic.git
+      NUCLEIC_SOURCE_URL: ssh://git@gitea:22/blakeslee-research/nucleic.git
+      NUCLEIC_CHILD_REMOTE_BASE: ssh://git@gitea:22/blakeslee-research
+      GITEA_SSH_KNOWN_HOSTS_FILE: /etc/ssh/ssh_known_hosts
+      GITEA_SSH_KNOWN_HOSTS: ${{ vars.RUNNERS_SSH_KNOWN_HOSTS }}
+      NUCLEIC_SUBTREE_SYNC_BOT_SSH_KEY: ${{ secrets.NUCLEIC_SUBTREE_SYNC_BOT_SSH_KEY }}
+    steps:
+      - name: Verify split and create annotated child tag
+        env:
+          TAG_REF: ${{ gitea.ref }}
+        run: |
+          set -euo pipefail
+
+          tag_name=${TAG_REF#refs/tags/}
+          if [[ ! "$tag_name" =~ ^([^/]+)/v([^/]+)$ ]]; then
+            echo "Not a child release tag; root application tags never propagate: $tag_name"
+            exit 0
+          fi
+          child=${BASH_REMATCH[1]}
+          version=${BASH_REMATCH[2]}
+
+          scratch=$(mktemp -d "${RUNNER_TEMP:-/tmp}/nucleic-subtree-tag.XXXXXXXX")
+          worktree="$scratch/source"
+          run_ref="refs/nucleic-sync/run/tag-$$-$RANDOM"
+          tag_check_ref="$run_ref-tag"
+          local_tag="nucleic-sync-tmp-$$-$RANDOM"
+          cleanup() {
+            git --git-dir="$NUCLEIC_SYNC_MIRROR" worktree remove "$worktree" >/dev/null 2>&1 || true
+            git --git-dir="$NUCLEIC_SYNC_MIRROR" update-ref -d "$run_ref" >/dev/null 2>&1 || true
+            git --git-dir="$NUCLEIC_SYNC_MIRROR" update-ref -d "$tag_check_ref" >/dev/null 2>&1 || true
+            git --git-dir="$NUCLEIC_SYNC_MIRROR" update-ref -d "refs/tags/$local_tag" >/dev/null 2>&1 || true
+            rm -rf -- "$scratch"
+          }
+          trap cleanup EXIT
+
+          [[ -n "$NUCLEIC_SUBTREE_SYNC_BOT_SSH_KEY" ]] || {
+            echo "Missing secret NUCLEIC_SUBTREE_SYNC_BOT_SSH_KEY" >&2
+            exit 1
+          }
+          key_file="$scratch/id"
+          known_file="$scratch/known_hosts"
+          install -m 0600 /dev/null "$key_file"
+          printf '%s\n' "$NUCLEIC_SUBTREE_SYNC_BOT_SSH_KEY" > "$key_file"
+          if [[ -n "${GITEA_SSH_KNOWN_HOSTS:-}" ]]; then
+            install -m 0600 /dev/null "$known_file"
+            printf '%s\n' "$GITEA_SSH_KNOWN_HOSTS" > "$known_file"
+          else
+            install -m 0600 "$GITEA_SSH_KNOWN_HOSTS_FILE" "$known_file"
+          fi
+          if ! ssh-keygen -F gitea -f "$known_file" 2>/dev/null |
+            awk '$2 == "ssh-ed25519" { found=1 } END { exit !found }'; then
+            if [[ -z "${GITEA_SSH_KNOWN_HOSTS:-}" ]]; then
+              echo "RUNNERS_SSH_KNOWN_HOSTS is unavailable to this workflow and the runner has no ED25519 entry for gitea" >&2
+            else
+              echo "RUNNERS_SSH_KNOWN_HOSTS has no 'gitea ssh-ed25519 ...' entry" >&2
+            fi
+            exit 1
+          fi
+          export GIT_SSH_COMMAND="ssh -i $key_file -o BatchMode=yes -o IdentitiesOnly=yes -o UserKnownHostsFile=$known_file -o StrictHostKeyChecking=yes"
+
+          # No checkout: refresh the same persistent 4.15 GiB mirror used by
+          # reconciliation, then read the projection registry from main.
+          if [[ ! -e "$NUCLEIC_SYNC_MIRROR/HEAD" ]]; then
+            mkdir -p "$(dirname "$NUCLEIC_SYNC_MIRROR")"
+            git clone --mirror "$NUCLEIC_SOURCE_URL" "$NUCLEIC_SYNC_MIRROR"
+          else
+            git --git-dir="$NUCLEIC_SYNC_MIRROR" remote set-url origin "$NUCLEIC_SOURCE_URL"
+            git --git-dir="$NUCLEIC_SYNC_MIRROR" fetch --prune origin
+          fi
+          # The registry is read from main because that is the reviewed stable
+          # branch. The monorepo does not always carry main, so fall back to the
+          # other trusted branch rather than blocking every release tag; this
+          # mirrors the same fallback in subtree-sync.yml.
+          registry_ref=""
+          for candidate in refs/heads/main refs/heads/dev; do
+            if git --git-dir="$NUCLEIC_SYNC_MIRROR" show-ref --verify --quiet "$candidate"; then
+              registry_ref=$candidate
+              break
+            fi
+          done
+          if [[ -z "$registry_ref" ]]; then
+            echo "The internal Gitea clone succeeded but did not provide refs/heads/main or refs/heads/dev." >&2
+            echo "Branches visible through $NUCLEIC_SOURCE_URL:" >&2
+            git ls-remote --heads "$NUCLEIC_SOURCE_URL" |
+              awk '{ sub("refs/heads/", "", $2); print "  " $2 }' >&2
+            echo "Heads stored in the mirror:" >&2
+            git --git-dir="$NUCLEIC_SYNC_MIRROR" for-each-ref --format='  %(refname:short)' refs/heads >&2
+            exit 1
+          fi
+          if [[ "$registry_ref" != refs/heads/main ]]; then
+            echo "refs/heads/main is absent from the monorepo; reading the projection registry from $registry_ref instead."
+          fi
+
+          git --git-dir="$NUCLEIC_SYNC_MIRROR" show "$registry_ref:tools/subtree-sync/projections.toml" > "$scratch/projections.toml"
+          mapfile -t projection < <(python3 - "$scratch/projections.toml" "$child" <<'PY'
+          import sys
+          import tomllib
+          with open(sys.argv[1], "rb") as handle:
+              config = tomllib.load(handle)
+          for item in config.get("children", []):
+              if item["name"] == sys.argv[2]:
+                  print("true" if item["enabled"] else "false")
+                  print(item["prefix"])
+                  break
+          PY
+          )
+          if ((${#projection[@]} == 0)); then
+            echo "Unknown child tag; refusing propagation: $tag_name" >&2
+            exit 1
+          fi
+          if [[ "${projection[0]}" != true ]]; then
+            echo "Projection disabled; skipping child tag: $tag_name"
+            exit 0
+          fi
+          prefix=${projection[1]}
+
+          child_url="${NUCLEIC_CHILD_REMOTE_BASE%/}/$child.git"
+          source_sha=$(git --git-dir="$NUCLEIC_SYNC_MIRROR" rev-list -n 1 "$TAG_REF")
+          git --git-dir="$NUCLEIC_SYNC_MIRROR" cat-file -e "$source_sha:$prefix" || {
+            echo "Prefix $prefix is absent from source tag $tag_name" >&2
+            exit 1
+          }
+
+          git --git-dir="$NUCLEIC_SYNC_MIRROR" worktree add --detach "$worktree" "$source_sha" >/dev/null
+          split_sha=$(git -C "$worktree" subtree split --prefix="$prefix")
+          split_sha=${split_sha##*$'\n'}
+          git --git-dir="$NUCLEIC_SYNC_MIRROR" cat-file -e "$split_sha^{commit}"
+
+          child_main=$(git --git-dir="$NUCLEIC_SYNC_MIRROR" ls-remote --heads "$child_url" refs/heads/main | awk '{print $1}')
+          [[ -n "$child_main" ]] || { echo "Child main is absent: $child" >&2; exit 1; }
+          git --git-dir="$NUCLEIC_SYNC_MIRROR" fetch --no-tags "$child_url" "refs/heads/main:$run_ref" >/dev/null
+          if ! git --git-dir="$NUCLEIC_SYNC_MIRROR" merge-base --is-ancestor "$split_sha" "$child_main"; then
+            echo "Tagged split $split_sha is not present on $child main ($child_main); refusing tag" >&2
+            exit 1
+          fi
+
+          child_tag="v$version"
+          remote_tag=$(git --git-dir="$NUCLEIC_SYNC_MIRROR" ls-remote --tags "$child_url" "refs/tags/$child_tag" | awk '$2 !~ /\^\{\}$/ {print $1}')
+          if [[ -n "$remote_tag" ]]; then
+            peeled=$(git --git-dir="$NUCLEIC_SYNC_MIRROR" ls-remote --tags "$child_url" "refs/tags/$child_tag^{}" | awk '{print $1}')
+            git --git-dir="$NUCLEIC_SYNC_MIRROR" fetch --no-tags "$child_url" "refs/tags/$child_tag:$tag_check_ref" >/dev/null
+            tag_trailers=$(git --git-dir="$NUCLEIC_SYNC_MIRROR" cat-file -p "$remote_tag" | git interpret-trailers --parse)
+            if [[ "$(git --git-dir="$NUCLEIC_SYNC_MIRROR" cat-file -t "$remote_tag")" == tag &&
+                  "$peeled" == "$split_sha" &&
+                  "$tag_trailers" == *"Nucleic-Source-Tag: $tag_name"* &&
+                  "$tag_trailers" == *"Nucleic-Monorepo-SHA: $source_sha"* ]]; then
+              echo "Child tag already exists at the expected split: $child_tag -> $split_sha"
+              exit 0
+            fi
+            echo "Child tag exists with a different object or annotation; force updates are forbidden: $child_tag" >&2
+            exit 1
+          fi
+
+          export GIT_COMMITTER_NAME=${GIT_COMMITTER_NAME:-Nucleic subtree sync}
+          export GIT_COMMITTER_EMAIL=${GIT_COMMITTER_EMAIL:-nucleic-sync@invalid}
+          message="Release $child $child_tag
+
+          Nucleic-Source-Tag: $tag_name
+          Nucleic-Monorepo-SHA: $source_sha"
+          git --git-dir="$NUCLEIC_SYNC_MIRROR" tag -a "$local_tag" "$split_sha" -m "$message"
+          git --git-dir="$NUCLEIC_SYNC_MIRROR" push "$child_url" "refs/tags/$local_tag:refs/tags/$child_tag"
+          echo "Published annotated $child_tag at $split_sha (source $tag_name, monorepo $source_sha)"

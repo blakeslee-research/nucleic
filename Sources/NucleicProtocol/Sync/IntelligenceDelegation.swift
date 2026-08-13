@@ -1,6 +1,6 @@
 import Foundation
 
-// The mesh-wide AFM queue's shared vocabulary (docs/COVALENCE_RUNNER.md §5, item 6): job
+// The mesh-wide AFM queue's shared vocabulary (docs/HYDRANGEA_RUNNER.md §5, item 6): job
 // priorities, the worker profile a device advertises (device class + Apple Silicon chip), the
 // chip hierarchy the host's scheduler biases placement with, and the prompt templates every
 // executor renders a delegated request through. Lives in NucleicProtocol because BOTH sides

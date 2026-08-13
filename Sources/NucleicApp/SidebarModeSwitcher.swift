@@ -4,7 +4,7 @@ import NucleicCore
 
 /// The three things the top region of the sidebar can show. "Recents" is the default
 /// (recent chats across every project, with the project list beneath it); "Systems" gives a
-/// compact health overview of Carbon, Covalence, VMs, and containers; and "Control" gathers
+/// compact health overview of Hydrangea, VMs, and containers; and "Control" gathers
 /// autoship, file locks, and intercepted command activity alongside its resource detail.
 enum SidebarMode: String, CaseIterable, Identifiable {
     case recents
@@ -116,7 +116,7 @@ struct SidebarModeSwitcher: View {
         case .recents:
             return "Recent chats across every project"
         case .systems:
-            return "Carbon, Covalence, virtual machines, and containers"
+            return "Hydrangea, virtual machines, and containers"
         case .control:
             return deadlocked
                 ? "Nucleic Control — file-lock deadlock detected; release one holder to break it"

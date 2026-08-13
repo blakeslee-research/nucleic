@@ -17,9 +17,10 @@
 #   NUCLEIC_FEED_BASE   download base for enclosure URLs
 #                       (default: https://updates.nucleic.blakeslee.xyz)
 #   GENERATE_APPCAST    path to the generate_appcast tool (default: auto-detect)
-#   NUCLEIC_APPCAST_MAX_VERSIONS  items to keep per branch in the feed, passed to
-#                       generate_appcast --maximum-versions (default 0 = keep all history;
-#                       set e.g. 10 to bound the feed + disk, pruning older DMGs to old_updates/)
+#   NUCLEIC_APPCAST_MAX_VERSIONS  releases to retain per channel (default and maximum: 25;
+#                       smaller positive values are allowed)
+# upload-r2.sh uses this bounded feed as the source of truth and removes artifacts that fell out of
+# it from R2 before publishing.
 
 set -euo pipefail
 
@@ -34,6 +35,17 @@ esac
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 FEED_BASE="${NUCLEIC_FEED_BASE:-https://updates.nucleic.blakeslee.xyz}"
+RELEASE_LIMIT="${NUCLEIC_APPCAST_MAX_VERSIONS:-25}"
+case "$RELEASE_LIMIT" in
+  ''|*[!0-9]*)
+    echo "generate-appcast: NUCLEIC_APPCAST_MAX_VERSIONS must be an integer from 1 to 25" >&2
+    exit 2
+    ;;
+esac
+if [ "$RELEASE_LIMIT" -lt 1 ] || [ "$RELEASE_LIMIT" -gt 25 ]; then
+  echo "generate-appcast: NUCLEIC_APPCAST_MAX_VERSIONS must be from 1 to 25" >&2
+  exit 2
+fi
 
 # Locate generate_appcast: explicit env, then PATH, then the Sparkle SwiftPM artifact.
 GEN="${GENERATE_APPCAST:-}"
@@ -113,8 +125,9 @@ done
 echo "▸ Generating appcast for $CHANNEL ($staged new DMG(s); reusing $STAGE)"
 # Enclosure URLs land under the channel folder → updates.nucleic.blakeslee.xyz/<channel>/<dmg>
 # (scripts/upload-r2.sh uploads the DMGs to that same key prefix). Trailing slash is required.
-# --maximum-versions 0 (default) keeps full history in the feed; a positive value bounds it, moving
-# older DMGs to old_updates/ (--auto-prune-update-files then deletes those after 2 weeks).
+# Keep at most the newest RELEASE_LIMIT versions in each channel feed. generate_appcast moves older
+# local DMGs to old_updates/ (--auto-prune-update-files then deletes those after 2 weeks), while
+# upload-r2.sh immediately removes the corresponding remote DMGs and deltas from R2.
 #
 # generate_appcast mounts each *new* DMG to read its version/build metadata, and Sparkle's compiled
 # tool still does that through the deprecated `hdiutil attach -mountpoint -nobrowse` path — printing a
@@ -125,7 +138,7 @@ echo "▸ Generating appcast for $CHANNEL ($staged new DMG(s); reusing $STAGE)"
 # tripping pipefail, while a real generate_appcast failure still propagates (pipefail).
 { "$GEN" \
     --download-url-prefix "$FEED_BASE/$CHANNEL/" \
-    --maximum-versions "${NUCLEIC_APPCAST_MAX_VERSIONS:-0}" \
+    --maximum-versions "$RELEASE_LIMIT" \
     --auto-prune-update-files \
     -o "$STAGE/$APPCAST_NAME" \
     "$STAGE" 2>&1 1>&3 \

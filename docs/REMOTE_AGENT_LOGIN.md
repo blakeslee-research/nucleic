@@ -2,12 +2,12 @@
 
 > **Status (2026-08-09): M1–M6 built; Grok added as a third brokered provider; live vendor E2E
 > pending.** Design for signing in to agent CLIs (Claude, Codex, Grok) **from the iPhone
-> app**, with the OAuth flow *brokered by* a mesh host — either a connected Mac or a Covalence
+> app**, with the OAuth flow *brokered by* a mesh host — either a connected Mac or a Hydrangea
 > Cloud Runner — and the resulting credential propagated to every other mesh member by the
 > existing credential mesh. Closes the gap called out in [CLOUD_RUNTIME.md](CLOUD_RUNTIME.md)
 > §7.3: *"tokens expire and Codex device-auth is interactive… sealed re-injection from the
 > phone is the recovery path. Design this in Phase 3."* Builds directly on
-> [COVALENCE_RUNNER.md](COVALENCE_RUNNER.md) §6 (credential mesh) and the in-app OAuth brokers
+> [HYDRANGEA_RUNNER.md](HYDRANGEA_RUNNER.md) §6 (credential mesh) and the in-app OAuth brokers
 > that already exist on the Mac.
 >
 > **What shipped (this branch):**
@@ -131,7 +131,7 @@ posture. ACP agents stay env-key-only.
   (Linux); sessions receive only `CLAUDE_CODE_OAUTH_TOKEN`. Codex: `~/.codex/auth.json` 0600,
   newest-wins by `last_refresh` (`CodexAuthFile`). Seeding into session homes is
   `SessionController`'s job and needs no change.
-- **The credential mesh (both directions) is done** (COVALENCE_RUNNER §6):
+- **The credential mesh (both directions) is done** (HYDRANGEA_RUNNER §6):
   `HostMsg.credentialNeeded {kinds, sealingPublicKey}` → `ClientMsg.credentialProvision`
   (sealed via `SealedCredentialBox`), landing table in
   `RunnerCredentialVault.landings` (`Sources/NucleicCore/Sync/RunnerCredentialVault.swift:96`),
@@ -146,7 +146,7 @@ posture. ACP agents stay env-key-only.
   (`Sources/NucleicApp/TranscriptRow.swift:613`) string-matches `401` /
   `authentication_error` / `please run /login` / `oauth token has expired` and renders the
   "Log in" row.
-- **Additive-verb discipline** (COVALENCE_RUNNER §11.4): new `ClientMsg` verbs are gated on a
+- **Additive-verb discipline** (HYDRANGEA_RUNNER §11.4): new `ClientMsg` verbs are gated on a
   `WireCapabilities` bit (unknown client tags **throw** on old hosts; `HostMsg` decodes
   unknown tags to `.unknown`, so new host→phone messages are automatically tolerable).
 
@@ -348,7 +348,7 @@ This piece is separable; ship it after M3 if schedule pressure hits.
 
 - Auth codes, tokens, and API keys transit **only** the Noise E2EE channel; relay and control
   plane carry ciphertext (same claim as the credential mesh — keep the honesty note from
-  COVALENCE_RUNNER §9: a runner *is* a trusted endpoint like your Mac; never claim E2EE for
+  HYDRANGEA_RUNNER §9: a runner *is* a trusted endpoint like your Mac; never claim E2EE for
   cloud execution).
 - PKCE verifier and refresh tokens never leave the executing host. The phone sees the
   authorize URL and the single-use code only.
@@ -368,7 +368,7 @@ This piece is separable; ship it after M3 if schedule pressure hits.
 | **M3 iOS flow** | Agent Accounts UI, `AgentLoginFlowController`, `SFSafariViewController` + `NWListener` capture, paste fallback, in-chat auth-error CTA | Manual E2E phone→Mac for both providers on LAN + relay; auth-status chips live-update |
 | **M4 Runner** | `nucleicd` broker wiring + vault inventory hook | E2E over the **production relay**: phone→runner Claude sign-in, then a real authenticated turn (`nucleic-smoke` extension), then `credentialUpdate` observed landing on a Mac |
 | **M5 API keys** (separable) | Phone-side sealing (de-stub `HostConnection.swift:803`), Mac vault-lite | Sealed key from phone lands + exports on runner and Mac; session uses it |
-| **M6 Docs** | Update COVALENCE_RUNNER §6 (phone as login originator), UX_IOS (new flow), CLOUD_RUNTIME §7.3 (mark designed) | — |
+| **M6 Docs** | Update HYDRANGEA_RUNNER §6 (phone as login originator), UX_IOS (new flow), CLOUD_RUNTIME §7.3 (mark designed) | — |
 
 Sequencing: M1→M2→M3 is the critical path; M4 is small once M2 exists (the RemoteDriver is
 host-agnostic); M5 is independent after M1.
@@ -386,6 +386,6 @@ host-agnostic); M5 is independent after M1.
    the status push is the mitigation (show *who* you're signed in as before overwriting);
    true multi-account is out of scope.
 4. **Phone-originated first runner provision** (the pool credential rides the mesh already;
-   the composer gate needs a host-advertised "runner-enabled" capability — COVALENCE_RUNNER
+   the composer gate needs a host-advertised "runner-enabled" capability — HYDRANGEA_RUNNER
    status note). Adjacent, not blocking: story 2 assumes the runner exists; provisioning from
    the phone is its own follow-up.

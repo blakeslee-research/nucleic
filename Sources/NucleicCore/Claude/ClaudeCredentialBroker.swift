@@ -7,7 +7,7 @@ import Foundation
 /// ``ClaudeOAuth``: it opens Anthropic's consent page in the browser, catches the redirect on a
 /// localhost loopback (falling back to a pasted code), exchanges it for the access/refresh pair, and
 /// writes the credential straight into ``ClaudeLoginKeychain`` — the same store the credential mesh
-/// seals to runners and paired devices over Covalence. The moment a user signs in through Nucleic,
+/// seals to runners and paired devices over Hydrangea. The moment a user signs in through Nucleic,
 /// every device sharing that mesh can use the login.
 ///
 /// **Per-turn preparation.** Containerized Claude processes cannot read the Keychain, so before a

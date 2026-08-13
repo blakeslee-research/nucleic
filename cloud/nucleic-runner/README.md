@@ -1,6 +1,6 @@
 # nucleic-runner
 
-The Covalence Cloud runner control plane (design: [docs/COVALENCE_RUNNER.md](../../docs/COVALENCE_RUNNER.md)).
+The Hydrangea Cloud runner control plane (design: [docs/HYDRANGEA_RUNNER.md](../../docs/HYDRANGEA_RUNNER.md)).
 Provisions, wakes, scales, caps, and load-balances the Cloudflare Containers a runner — a
 headless `nucleicd` host users dispatch agents onto as if it were a macOS host — runs in.
 It never sees content: devices talk to the runner over the Noise-E2EE relay path
@@ -14,7 +14,7 @@ It never sees content: devices talk to the runner over the Noise-E2EE relay path
 - `src/runnerToken.ts` — HMAC instance tokens (`payload.signature`), ~30 d, re-minted on every
   accepted heartbeat.
 - `src/pool.ts` — `RunnerPoolCore`: instance registry, the load balancer (`placeSandbox`,
-  `least-sessions` | `round-robin`), the **max containers** cap (Settings ▸ Covalence ▸
+  `least-sessions` | `round-robin`), the **max containers** cap (Settings ▸ Hydrangea ▸
   Runner), monotonic epoch fencing (zombie writers get 409), idle reaping via DO alarms.
 - `src/container.ts` — `RunnerContainer` DO: thin start/stop/status/pairing-proxy over one
   container slot.

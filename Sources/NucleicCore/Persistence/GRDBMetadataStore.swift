@@ -297,17 +297,17 @@ public final class GRDBMetadataStore: SessionMetadataStore {
                 """)
         }
         migrator.registerMigration("v29-carbon") { db in
-            // HISTORICAL — do not edit. Originally the "Carbon" (mesh work queue) origin marker.
+            // HISTORICAL — do not edit. Originally the "Hydrangea" (mesh work queue) origin marker.
             // The column is renamed to `covalence_origin_device_id` in v30 (branding: the network
-            // layer is now "Covalence"). This migration's identifier and SQL are frozen so existing
+            // layer is now "Hydrangea"). This migration's identifier and SQL are frozen so existing
             // databases replay identically before the v30 rename runs.
             try db.execute(sql: "ALTER TABLE session ADD COLUMN carbon_origin_device_id TEXT;")
         }
         migrator.registerMigration("v30-covalence-rename") { db in
-            // Covalence (mesh work queue): the device a Covalence-dispatched chat was issued from.
-            // Non-null ⇒ the session is Covalence-managed (between-turn rebalancing; the origin
-            // device is never a destination). Renames the v29 column to the Covalence brand; the
-            // value is preserved for every existing row. See `Session.covalenceOriginDeviceID`.
+            // Hydrangea (mesh work queue): the device a Hydrangea-dispatched chat was issued from.
+            // Non-null ⇒ the session is Hydrangea-managed (between-turn rebalancing; the origin
+            // device is never a destination). Renames the v29 column to the Hydrangea brand; the
+            // value is preserved for every existing row. See `Session.hydrangeaOriginDeviceID`.
             try db.execute(
                 sql: "ALTER TABLE session RENAME COLUMN carbon_origin_device_id TO covalence_origin_device_id;")
         }
@@ -349,8 +349,9 @@ public final class GRDBMetadataStore: SessionMetadataStore {
                 );
                 """)
         }
+        // Frozen: this migration identifier is persisted in existing databases.
         migrator.registerMigration("v35-nash-event") { db in
-            // The Nash Viewer's durable feed (docs/NASH.md §9.4, locked decision): every nash
+            // The Hydrashell Viewer's durable feed (docs/HYDRASHELL.md §9.4, locked decision): every hydrashell
             // emission — redacted previews included — so a session's shell history survives a
             // relaunch instead of dying with the in-memory ring. Deliberately **no** foreign key
             // to `session`: app-scoped emissions are keyed by a synthetic origin id
@@ -359,6 +360,7 @@ public final class GRDBMetadataStore: SessionMetadataStore {
             //
             // `AUTOINCREMENT` rather than a bare rowid: retention deletes oldest-first, and a
             // reused rowid would file a new row in front of history it postdates.
+            // Frozen: the pre-rename table name below is part of the persisted schema.
             try db.execute(sql: """
                 CREATE TABLE nash_event (
                   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -380,6 +382,7 @@ public final class GRDBMetadataStore: SessionMetadataStore {
                 );
                 """)
             // Both reads are "this session, newest first", and so is the per-session trim.
+            // Frozen: the pre-rename index and table names are part of the persisted schema.
             try db.execute(sql: "CREATE INDEX idx_nash_event_session ON nash_event(session_id, id);")
         }
         migrator.registerMigration("v36-intelligence-routing") { db in
@@ -864,7 +867,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
         moved_at = s.movedAt
         arrived_from_device_id = s.arrivedFromDeviceID
         arrived_at = s.arrivedAt
-        covalence_origin_device_id = s.covalenceOriginDeviceID
+        covalence_origin_device_id = s.hydrangeaOriginDeviceID
         unseen_completion = s.unseenCompletion
         last_event_was_autoship = s.lastEventWasAutoship
         auto_ship_failed = s.autoShipFailed
@@ -931,7 +934,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
             movedAt: moved_at,
             arrivedFromDeviceID: arrived_from_device_id,
             arrivedAt: arrived_at,
-            covalenceOriginDeviceID: covalence_origin_device_id,
+            hydrangeaOriginDeviceID: covalence_origin_device_id,
             unseenCompletion: unseen_completion,
             lastEventWasAutoship: last_event_was_autoship,
             autoShipFailed: auto_ship_failed,

@@ -3,7 +3,7 @@ import Testing
 
 @testable import NucleicProtocol
 
-/// The full Covalence direct upgrade end to end on loopback (SYNC §3.3): the client driver
+/// The full Hydrangea direct upgrade end to end on loopback (SYNC §3.3): the client driver
 /// and host upgrader exchange offer → answer over an in-memory "relay", both punch real UDP
 /// sockets, bring up RUDP over the punched sockets, and migrate a live mux session onto the
 /// direct path — asserting frames sent before, during, and after the switch arrive in order

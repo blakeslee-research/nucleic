@@ -12,7 +12,7 @@ import WinSDK
 #endif
 
 /// `nucleic-smoke` — a headless mesh client for exercising a runner end to end
-/// (docs/COVALENCE_RUNNER.md §0.2 item 2: the "first real agent turn on a Linux runner").
+/// (docs/HYDRANGEA_RUNNER.md §0.2 item 2: the "first real agent turn on a Linux runner").
 ///
 /// It plays the iPhone's part programmatically: pair with a host from its pairing code
 /// (`nucleic://pair?d=…`, the `--print-pairing` line), dial through the relay, start a chat in
@@ -24,7 +24,7 @@ import WinSDK
 ///     nucleic-smoke '<pairing-code>' --prompt "run `echo hi` in the shell" [--project name]
 ///                   [--model sku] [--timeout 300] [--deny] [--expect-intelligence]
 ///
-/// It also plays an **intelligence worker** (COVALENCE_RUNNER §5, item 6): it advertises
+/// It also plays an **intelligence worker** (HYDRANGEA_RUNNER §5, item 6): it advertises
 /// `canProvideIntelligence` (desktop class, so every priority tier is eligible) and answers any
 /// delegated `intelligenceRequest` with deterministic canned output — no model needed; the point
 /// is proving the wire path. With `--expect-intelligence` the exercise PASSES when a delegated
@@ -91,7 +91,7 @@ struct Smoke {
             mode: .pair(secret: payload.pairingSecret),
             deviceID: DeviceIdentity.hostID(ofStaticKey: identity.staticPublicKey),
             deviceLabel: "nucleic-smoke", scopeClaim: .control,
-            // Offer this process as a mesh AFM worker (COVALENCE_RUNNER §5): desktop class so
+            // Offer this process as a mesh AFM worker (HYDRANGEA_RUNNER §5): desktop class so
             // every priority tier may land here, with a fake top-rank chip so a mesh-mode
             // runner's queue prefers it. Answers are canned — the wire path is what's tested.
             clientCaps: WireClientCapabilities(
@@ -126,7 +126,7 @@ struct Smoke {
             case .ready(let welcome):
                 log("paired: host “\(welcome.host.hostName)” (\(welcome.hostKind ?? "mac")) "
                     + "scope=\(welcome.grantedScope) canCreateProjects=\(welcome.capabilities.canCreateProjects)")
-                // Credential settling (COVALENCE_RUNNER §6): a host that ingests sealed
+                // Credential settling (HYDRANGEA_RUNNER §6): a host that ingests sealed
                 // credentials pushes its `credentialNeeded` right after registration. Delay the
                 // dashboard pull so that push is consumed (and answered) BEFORE the dashboard
                 // arrives and triggers `startChat` — the turn then runs on the credentials we
@@ -203,12 +203,12 @@ struct Smoke {
             case .approvalRequested(let approval):
                 answer(approval, client: client, deny: options.deny, count: &approvalsAnswered)
             case .intelligenceRequest(let request):
-                // A mesh-mode runner delegated one AFM job here (COVALENCE_RUNNER §5). Render
+                // A mesh-mode runner delegated one AFM job here (HYDRANGEA_RUNNER §5). Render
                 // the shared template (proves the kind decodes) and answer canned output.
                 intelligenceServed += 1
                 await serveIntelligence(request, client: client)
             case .credentialNeeded(let need):
-                // The runner lacks credentials (COVALENCE_RUNNER §6) — play the holding
+                // The runner lacks credentials (HYDRANGEA_RUNNER §6) — play the holding
                 // device: read the local files, seal each requested kind to the runner's key,
                 // and provision. This is how a real device answers; here it's the E2E harness.
                 await provideCredentials(need, client: client)

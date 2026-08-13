@@ -211,6 +211,9 @@ struct ProjectSettingsSheet: View {
     @State private var image: String
     @State private var idleMinutes: Int
     @State private var allowHostExec: Bool
+    /// Lives in the Remotes card (its host is the origin URL), but it's a field of the sandbox
+    /// record, so it's held here and written by `save()` like everything else.
+    @State private var sshOverCloudflared: Bool
     // nvrsion (Beta) — shared-trunk versioning; control-only (NVRSION §10).
     @State private var nvrsionEnabled: Bool
     @State private var nvrsionKeepWarm: Int
@@ -243,6 +246,7 @@ struct ProjectSettingsSheet: View {
         _image = State(initialValue: sandbox.image ?? "")
         _idleMinutes = State(initialValue: max(1, sandbox.idleTimeoutSeconds / 60))
         _allowHostExec = State(initialValue: sandbox.allowHostExec)
+        _sshOverCloudflared = State(initialValue: sandbox.sshOverCloudflared)
         let nvrsion = project.nvrsion ?? ProjectNvrsion()
         _nvrsionEnabled = State(initialValue: nvrsion.enabled)
         _nvrsionKeepWarm = State(initialValue: nvrsion.keepWarmIdleSeconds)
@@ -467,7 +471,8 @@ struct ProjectSettingsSheet: View {
                 .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(AppTheme.hairline, lineWidth: 1))
             }
 
-            ProjectRemotesSection(root: project.rootPath)
+            ProjectRemotesSection(
+                root: project.rootPath, sshOverCloudflared: $sshOverCloudflared)
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .firstTextBaseline) {
@@ -586,7 +591,8 @@ struct ProjectSettingsSheet: View {
             idleTimeoutSeconds: idleMinutes * 60,
             allowHostExec: allowHostExec,
             // Per-session containers aren't user-settable yet; preserve any existing choice.
-            perSessionContainers: project.sandbox?.perSessionContainers ?? false)
+            perSessionContainers: project.sandbox?.perSessionContainers ?? false,
+            sshOverCloudflared: sshOverCloudflared)
         // nvrsion (Beta) — only meaningful on control projects; store nil when off so the model
         // stays clean. Preserve the trunk-branch name from any existing config.
         let hook = nvrsionPrelandHook.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -9,7 +9,8 @@ import Testing
 /// cost never decreases as the slider rises; and the per-model rules hold for the whole
 /// matrix (Opus 5 past `high` only on the two documented top cells, Fable only on the two
 /// long-horizon Max cells, Haiku never off the light review/writing rows, `max` effort only
-/// at the top of Planning/Debugging, `ultra` only for a Pro account at Max on Sol) — so a
+/// at the top of Planning/Debugging or on cheap-tier Luna, `ultra` only for a Pro account at
+/// Max on Sol) — so a
 /// future matrix edit can't silently reintroduce the misrouting failure modes the slider
 /// exists to prevent. Where the current matrix takes a deliberate exception to a rule, the
 /// exception is an explicit allowlist here rather than a loosened bound, so anything *else*
@@ -191,6 +192,11 @@ import Testing
     /// `max` effort is the top of the ladder and stays at the top of the three rows that earn
     /// it: Planning (on the specialist), and Debugging and Adversarial review (on Opus) — the
     /// two rows whose top stop is spent looking for something that is hiding.
+    ///
+    /// Luna is the standing exception, and the only SKU exempted here: on every other model
+    /// `max` is a splurge, while on Luna it is the sole rung where the model is competitive at
+    /// all — and it still lands a cost tier *below* the mid-tier models it replaced. Guarding
+    /// by SKU rather than dropping the rule keeps the splurge check live for everything else.
     @Test func maxEffortReservedForTheTopOfTheRowsThatEarnIt() {
         let allowed: [PromptPurpose: String] = [
             .planning: "claude-fable-5", .debugging: "claude-opus-5",
@@ -199,11 +205,51 @@ import Testing
         for (purpose, row) in IntelligenceRouter.matrix {
             for (level, cell) in row {
                 for candidate in cell where candidate.effort == "max" {
+                    if candidate.sku == "gpt-5.6-luna" {
+                        #expect(
+                            IntelligenceRouter.costTier(of: candidate.sku) == 0,
+                            "Luna's max-effort exemption is priced on it staying the cheap tier")
+                        continue
+                    }
                     #expect(level == .max, "\(purpose)/\(level)")
                     #expect(
                         allowed[purpose] == candidate.sku,
                         "\(purpose)/\(level): \(candidate.sku) can't carry max effort")
                 }
+            }
+        }
+    }
+
+    /// The swap this change exists to make: outside `frontendImpl`, Sonnet is never what a
+    /// multi-provider account routes to — Luna at `max` measures above it and costs a tier
+    /// less. Sonnet stays *in* those cells as the Claude lane, which the next test pins.
+    @Test func sonnetIsNotRoutedOutsideTheFrontendRow() {
+        for purpose in allPurposes where purpose != .frontendImpl {
+            for level in allLevels {
+                let r = IntelligenceRouter.route(
+                    purpose: purpose, level: level,
+                    connected: [.claudeCode, .codex, .grok], fallback: fallback)
+                #expect(
+                    !r.model.hasPrefix("claude-sonnet"),
+                    "\(purpose)/\(level) still routes to \(r.model)")
+            }
+        }
+    }
+
+    /// …and a Claude-only account still gets Sonnet on exactly the cells it used to, at its own
+    /// level. Luna replacing Sonnet as the *route* must not cost the Claude lane its coverage.
+    @Test func claudeOnlyAccountsKeepSonnetOnTheLightStops() {
+        for purpose in allPurposes {
+            for level in allLevels {
+                let claudeCandidates = (IntelligenceRouter.matrix[purpose]?[level] ?? [])
+                    .filter { BackendID.forModel($0.sku) == .claudeCode }
+                #expect(
+                    claudeCandidates.count == 1,
+                    "\(purpose)/\(level) offers \(claudeCandidates.count) Claude candidates")
+                let r = IntelligenceRouter.route(
+                    purpose: purpose, level: level, connected: [.claudeCode],
+                    fallback: fallback)
+                #expect(r.model == claudeCandidates.first?.sku)
             }
         }
     }
@@ -893,15 +939,26 @@ import Testing
 
     // MARK: Misroute damage bound
 
-    /// Purpose pairs allowed to drift two tiers instead of one. `quickFix` is now capped at
-    /// the mid tier at *every* level — deliberately, so a "quick fix" can never turn into a
-    /// scope-expanding refactor — while Debugging and Refactor climb to the top of their
-    /// rows. That makes a quickFix↔heavy misclassification a two-tier move by construction.
-    /// It is an allowlist rather than a loosened bound so every other pair still gets the
-    /// one-tier guarantee.
+    /// Purpose pairs allowed to drift two tiers instead of one. `quickFix` is capped at
+    /// *every* level — deliberately, so a "quick fix" can never turn into a scope-expanding
+    /// refactor — and since Luna at `max` took the light stops that cap is now the cheap
+    /// tier rather than the mid tier, while Debugging, Refactor, and the implementation and
+    /// general rows climb to the top of theirs. That makes a quickFix↔heavy
+    /// misclassification a two-tier move by construction, and does the same for the light
+    /// writing stop against Debugging's analytical row, which never cheapens.
+    ///
+    /// Note the direction these actually fail in: the cheap row is the *predicted* purpose
+    /// in the quickFix pairs and the *true* one in `debugging`↔`writing`, so the drift is a
+    /// bounded overpay on a small task or a cap on a task the classifier already judged
+    /// small — not a hard task silently landing on a toy model. It stays an allowlist rather
+    /// than a loosened bound so every other pair keeps the one-tier guarantee.
     private let twoTierDriftPairs: [Set<PromptPurpose>] = [
         [.quickFix, .debugging],
         [.quickFix, .refactor],
+        [.quickFix, .backendImpl],
+        [.quickFix, .frontendImpl],
+        [.quickFix, .general],
+        [.debugging, .writing],
     ]
 
     /// The binding accuracy invariant: even when the heuristic classifier mislabels a
@@ -933,6 +990,139 @@ import Testing
                         "\(fixture.prompt)": predicted \(predicted) vs true \(truth) drifts \
                         \(drift) tiers at \(level) with \(connected) (bound \(bound))
                         """)
+                }
+            }
+        }
+    }
+}
+
+/// `IntelligenceRouter.Exclusion` is a caller-supplied "not this SKU" that the matrix knows nothing
+/// about — Orchestra's way of keeping a supervisor's model away from the workers it spawns. What
+/// these lock is its *softness*: it degrades the route the same way quota does (sibling in the same
+/// cell first, lower level of the same purpose second) and is dropped, loudly, rather than allowed
+/// to push a single-provider account onto the app default.
+@Suite struct IntelligenceRouterExclusionTests {
+    /// Deliberately not a matrix model, so "fell through to the default" is unmistakable — no cell
+    /// can produce this SKU on its own.
+    private let fallback = (model: "app-default-model", effort: "high")
+    private let reserved = IntelligenceRouter.Exclusion(
+        model: "claude-fable-5", reason: "reserved for the supervisor")
+
+    /// The first stop is a sibling at the *same* level — the slider's ask is preserved, only the
+    /// SKU moves.
+    @Test func excludedPreferredResolvesToASiblingInTheSameCell() {
+        let resolution = IntelligenceRouter.route(
+            purpose: .planning, level: .max, connected: [.claudeCode, .codex, .grok],
+            excluding: reserved, fallback: fallback)
+
+        #expect(resolution.model != "claude-fable-5")
+        #expect(resolution.isAvailable)
+        #expect(
+            IntelligenceRouter.matrix[.planning]?[.max]?
+                .contains { $0.sku == resolution.model } == true,
+            "an exclusion should not move the route out of the requested cell")
+        #expect(resolution.reason.contains("claude-fable-5 is reserved for the supervisor"))
+    }
+
+    /// With one provider connected the sibling doesn't exist, so the walk drops a level within the
+    /// same purpose. The point is that it lands on Planning · Deep's Claude candidate rather than on
+    /// `fallback` — a reserved model costs the account a level, not the whole routing rail.
+    @Test func excludedSoleCandidateDegradesWithinThePurposeNotToTheDefault() {
+        let resolution = IntelligenceRouter.route(
+            purpose: .planning, level: .max, connected: [.claudeCode],
+            excluding: reserved, fallback: fallback)
+
+        #expect(resolution.model == "claude-opus-5")
+        #expect(resolution.effort == "high")
+        #expect(resolution.model != fallback.model)
+        #expect(resolution.isAvailable)
+        #expect(resolution.reason.contains("claude-fable-5 is reserved for the supervisor"))
+    }
+
+    /// The last-resort case the exclusion is explicitly documented as losing: every Adversarial
+    /// Review tier offers Claude exactly one SKU, so honoring the exclusion on a Claude-only account
+    /// would leave nothing at all. The work proceeds on the excluded model and the reason says why.
+    @Test func exclusionIsBypassedWhenItWouldLeaveNothingRunnable() {
+        let resolution = IntelligenceRouter.route(
+            purpose: .adversarialReview, level: .deep, connected: [.claudeCode],
+            excluding: IntelligenceRouter.Exclusion(
+                model: "claude-opus-5", reason: "reserved for the supervisor"),
+            fallback: fallback)
+
+        #expect(resolution.model == "claude-opus-5")
+        #expect(resolution.isAvailable)
+        #expect(
+            resolution.reason.contains(
+                "claude-opus-5 is reserved for the supervisor, but it is the only model this account can run"
+            ))
+    }
+
+    /// Precedence: a pin is a provider preference, the exclusion is a structural rule, so the pin
+    /// yields — but only because the pinned lane has nothing left to run, mirroring how a pin gives
+    /// way to a usage limit.
+    @Test func pinnedLaneYieldsWhenEverythingOnItIsExcluded() {
+        let resolution = IntelligenceRouter.route(
+            purpose: .adversarialReview, level: .deep, connected: [.claudeCode, .codex],
+            pinned: .claudeCode,
+            excluding: IntelligenceRouter.Exclusion(
+                model: "claude-opus-5", reason: "reserved for the supervisor"),
+            fallback: fallback)
+
+        #expect(resolution.model == "gpt-5.6-sol")
+        #expect(resolution.isAvailable)
+        #expect(resolution.reason.contains("the pinned provider only offers models reserved"))
+    }
+
+    /// A pin that still has a runnable candidate keeps its lane: the exclusion removes a SKU, not a
+    /// provider.
+    @Test func pinnedLaneSurvivesAnExclusionItCanRouteAround() {
+        let resolution = IntelligenceRouter.route(
+            purpose: .planning, level: .max, connected: [.claudeCode, .codex],
+            pinned: .claudeCode, excluding: reserved, fallback: fallback)
+
+        #expect(BackendID.forModel(resolution.model) == .claudeCode)
+        #expect(resolution.model != "claude-fable-5")
+        #expect(resolution.isAvailable)
+    }
+
+    /// The whole grid, both directions: excluding a SKU the matrix never offers changes nothing, and
+    /// excluding whatever the route just picked still returns something runnable. Together these are
+    /// the softness guarantee — callers can hand the router an exclusion without checking first
+    /// whether it can afford one.
+    @Test func exclusionsNeverStrandARoute() {
+        let combos: [Set<BackendID>] = [
+            [.claudeCode], [.codex], [.grok],
+            [.claudeCode, .codex], [.claudeCode, .grok], [.codex, .grok],
+            [.claudeCode, .codex, .grok],
+        ]
+        for purpose in PromptPurpose.allCases {
+            for level in IntelligenceLevel.allCases {
+                for connected in combos {
+                    let base = IntelligenceRouter.route(
+                        purpose: purpose, level: level, connected: connected, fallback: fallback)
+                    let irrelevant = IntelligenceRouter.route(
+                        purpose: purpose, level: level, connected: connected,
+                        excluding: IntelligenceRouter.Exclusion(
+                            model: "not-a-routed-model", reason: "reserved for the supervisor"),
+                        fallback: fallback)
+                    #expect(
+                        irrelevant.model == base.model && irrelevant.effort == base.effort
+                            && irrelevant.reason == base.reason,
+                        "\(purpose)/\(level) with \(connected) changed under an exclusion that matches nothing"
+                    )
+
+                    let excludingThePick = IntelligenceRouter.route(
+                        purpose: purpose, level: level, connected: connected,
+                        excluding: IntelligenceRouter.Exclusion(
+                            model: base.model, reason: "reserved for the supervisor"),
+                        fallback: fallback)
+                    #expect(
+                        excludingThePick.isAvailable,
+                        "\(purpose)/\(level) with \(connected) lost its route to an exclusion")
+                    #expect(
+                        excludingThePick.model != fallback.model,
+                        "\(purpose)/\(level) with \(connected) fell to the app default rather than degrading"
+                    )
                 }
             }
         }

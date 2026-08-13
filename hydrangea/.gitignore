@@ -1,0 +1,3 @@
+# TailscaleKit framework staged by scripts/build-tailscalekit.sh — large binary, not
+# tracked; Package.swift enables the Tailnet transport only when it exists.
+third_party/TailscaleKit/TailscaleKit.xcframework

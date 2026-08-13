@@ -4,7 +4,7 @@ import NucleicProtocol
 import FoundationModels
 #endif
 
-/// The phone-side executor for delegated intelligence work (docs/COVALENCE_RUNNER.md §5,
+/// The phone-side executor for delegated intelligence work (docs/HYDRANGEA_RUNNER.md §5,
 /// item 6): a runner host pushes `HostMsg.intelligenceRequest` at this device — the mesh AFM
 /// queue only ever sends it the lower tiers (`completion`/`background`), which don't need
 /// desktop tok/s — and this renders the shared `IntelligenceDelegate` template on the local

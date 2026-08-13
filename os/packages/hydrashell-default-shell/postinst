@@ -1,0 +1,10 @@
+#!/bin/sh
+# HYDRASHELL.md §7.1, verbatim semantics (merged-usr symlink handling verified in hydrashell M0).
+set -e
+if [ "$1" = "configure" ]; then
+    dpkg-divert --package hydrashell-default-shell --divert /usr/bin/bash.real --rename --add /bin/bash
+    dpkg-divert --package hydrashell-default-shell --divert /usr/bin/dash.real --rename --add /bin/dash
+    ln -sf /usr/local/bin/hydrashell /bin/bash
+    ln -sf /usr/local/bin/hydrashell /bin/dash
+    ln -sf /usr/local/bin/hydrashell /bin/sh
+fi

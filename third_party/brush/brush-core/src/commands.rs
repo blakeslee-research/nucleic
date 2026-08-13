@@ -349,7 +349,7 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
     /// executed command. This function's implementation is responsible for
     /// dispatching it appropriately according to the context provided.
     ///
-    /// nash: this is the gate choke point (docs/NASH.md §4.2). Every simple
+    /// hydrashell: this is the gate choke point (docs/HYDRASHELL.md §4.2). Every simple
     /// command passes through the process-global [`crate::gate::Gate`] before
     /// dispatch; completion is reported back with the issued token, however the
     /// command runs (inline, spawned process, or spawned task).
@@ -362,13 +362,13 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
         if argv.is_empty() {
             argv.push(self.command_name.clone());
         }
-        // nash: hand this command's redirects to the observer for post-run read-back.
-        let redirects = std::mem::take(&mut self.params.nash_redirects);
+        // hydrashell: hand this command's redirects to the observer for post-run read-back.
+        let redirects = std::mem::take(&mut self.params.hydrashell_redirects);
         let start_event = crate::gate::ExecStart {
             argv,
             cwd: self.shell.working_dir().to_path_buf(),
             redirects,
-            pipeline: self.params.nash_pipeline,
+            pipeline: self.params.hydrashell_pipeline,
         };
         let token = match gate.on_exec(start_event) {
             crate::gate::Verdict::Allow(token) => token,
@@ -836,11 +836,11 @@ pub(crate) async fn invoke_command_in_subshell_and_get_output(
     // Get our own set of parameters we can customize and use.
     let mut params = params.clone();
     params.process_group_policy = ProcessGroupPolicy::SameProcessGroup;
-    // nash: a command substitution is an *argument* to the stage, not the stage itself, and it
+    // hydrashell: a command substitution is an *argument* to the stage, not the stage itself, and it
     // runs during expansion — i.e. before the stage's own command. Letting it inherit the slot
     // made `grep "$(printf x)" f | wc -l` report `printf x` as the producing stage
-    // (docs/NASH.md §5.1).
-    params.nash_pipeline = None;
+    // (docs/HYDRASHELL.md §5.1).
+    params.hydrashell_pipeline = None;
 
     // Set up pipe so we can read the output.
     let (reader, writer) = std::io::pipe()?;

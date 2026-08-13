@@ -104,11 +104,11 @@ public actor WslcContainerEngine: SandboxEngine {
 
         if state == "absent" {
             try await ensureImage(spec.image)
-            // narOS init (docs/NAROS.md §5) with the control bridge supervised; the bridge's
+            // hydrangeaOS init (docs/HYDRANGEAOS.md §5) with the control bridge supervised; the bridge's
             // TCP dial target (NUCLEIC_CONTROL_HOST/PORT — §5) arrives via `spec.env` from
             // the approval-server plumbing of work item 7.
             var env = spec.env
-            env["NAROS_BRIDGE"] = "1"
+            env["HYDRANGEAOS_BRIDGE"] = "1"
             let volumes: [JSONValue] = spec.mounts.map {
                 .object([
                     "host": .string($0.host), "guest": .string($0.container),
@@ -120,7 +120,7 @@ public actor WslcContainerEngine: SandboxEngine {
                 "image": .string(spec.image),
                 "volumes": .array(volumes),
                 "env": .object(env.mapValues { .string($0) }),
-                "initArgv": .array([.string("/usr/sbin/naros-init")]),
+                "initArgv": .array([.string("/usr/sbin/hydrangeaos-init")]),
             ]))
         }
         try await callMapped("container.start", .object(["name": .string(spec.name)]))

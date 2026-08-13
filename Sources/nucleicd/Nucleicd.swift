@@ -6,7 +6,7 @@ import NucleicCore
 import FoundationNetworking
 #endif
 
-/// `nucleicd` — the headless Covalence runner host (docs/COVALENCE_RUNNER.md §9).
+/// `nucleicd` — the headless Hydrangea runner host (docs/HYDRANGEA_RUNNER.md §9).
 ///
 /// The same host-of-record runtime the macOS cockpit drives — one `AppStore` object graph:
 /// single-writer `SessionController`s, `TranscriptWriter` seq authority, `ApprovalCoordinator`,
@@ -23,7 +23,7 @@ import FoundationNetworking
 ///   NUCLEIC_RUNNER_NAME            mesh display name (default "<hostname> Runner", or "Cloud
 ///                                  Runner" on a headless host with no machine name)
 ///   NUCLEIC_RUNNER_PROJECTS        git URLs (comma/whitespace-separated) to clone + register at
-///                                  boot (COVALENCE_RUNNER §0.2 item 1a) — the interim seeding
+///                                  boot (HYDRANGEA_RUNNER §0.2 item 1a) — the interim seeding
 ///                                  path until devices drive `createProject` over the wire.
 ///                                  Idempotent: a URL whose repo is already registered is skipped
 ///   NUCLEIC_SYNC_TRANSPORTS        listener set, e.g. "relay" or "lan,relay" (default relay-only)
@@ -34,7 +34,7 @@ import FoundationNetworking
 ///   NUCLEIC_RUNNER_POOL_ID         owning pool
 ///   NUCLEIC_RUNNER_EPOCH           fencing epoch stamped at boot (heartbeats carry it; a 409
 ///                                  means this instance is a zombie and must exit)
-///   NUCLEIC_RUNNER_INTELLIGENCE_MODE   how soft-AI runs (COVALENCE_RUNNER §5): "mesh"
+///   NUCLEIC_RUNNER_INTELLIGENCE_MODE   how soft-AI runs (HYDRANGEA_RUNNER §5): "mesh"
 ///                                  (default — delegate to AFM-capable mesh devices), "agent"
 ///                                  (one-shot `claude -p` on a small SKU), or "heuristic".
 ///                                  Overrides the `nucleic.runner.intelligenceMode` default
@@ -79,21 +79,21 @@ struct Nucleicd {
         } else if store.syncHostName == "Mac" {
             // This runner presents as `.cloud` (see below), so its default name must not claim to be
             // a Mac. A headless cloud host has no machine name (`localizedName` is nil on Linux),
-            // which previously fell through to the misleading "Mac Runner" in the Covalence Mesh
+            // which previously fell through to the misleading "Mac Runner" in the Hydrangea Mesh
             // Viewer. Fall back to "Cloud" instead; a runner that *does* carry a real machine name
             // (e.g. nucleicd on an actual Mac) still keeps it as "<name> Runner".
             store.syncHostName = (Host.current().localizedName ?? "Cloud") + " Runner"
         }
         // Present on the mesh as a cloud host, not a Mac — so peers pin it as `.cloud`
-        // (icon/label) and the transfer picker treats it correctly (COVALENCE_RUNNER §3).
+        // (icon/label) and the transfer picker treats it correctly (HYDRANGEA_RUNNER §3).
         store.meshSelfKind = .cloud
         // A headless runner has no operator to answer the "let this Mac join?" confirm, and the
         // one-shot pairing code it hands the provisioning device already authorizes the join —
         // so auto-approve inbound pairings. Without this a provisioned runner declines the very
-        // device that provisioned it (120 s timeout) and never enters the mesh (COVALENCE_RUNNER §3).
+        // device that provisioned it (120 s timeout) and never enters the mesh (HYDRANGEA_RUNNER §3).
         store.meshAutoApprovePairing = true
 
-        // The credential-mesh receiving half (COVALENCE_RUNNER §6, item 5): a sealing keypair
+        // The credential-mesh receiving half (HYDRANGEA_RUNNER §6, item 5): a sealing keypair
         // (minted on first boot, persisted in the secret store) + the landing map. With it set,
         // the host advertises `canReceiveSealedCredentials`, asks connecting devices for the
         // kinds it's missing, and lands sealed records as 0600 files the CLIs read directly.
@@ -111,7 +111,7 @@ struct Nucleicd {
             log("credentials missing: \(missing.map(\.rawValue).joined(separator: ", ")) — will ask connecting devices")
         }
 
-        // Intelligence (COVALENCE_RUNNER §5, item 6): replace the AFMs a headless Linux host
+        // Intelligence (HYDRANGEA_RUNNER §5, item 6): replace the AFMs a headless Linux host
         // doesn't have with the user's choice. `mesh` (the default) delegates onto the
         // mesh-wide AFM queue — connected Apple-Intelligence devices execute, the highest
         // tiers restricted to desktop-class ones and biased toward the strongest chip; `agent`
@@ -135,7 +135,7 @@ struct Nucleicd {
         // The same startup choreography as the cockpit's `.task`, minus UI concerns.
         await NucleicHeadless.loadPersistentState(store)
 
-        // Interim project seeding (COVALENCE_RUNNER §0.2 item 1a): a fresh runner's store is
+        // Interim project seeding (HYDRANGEA_RUNNER §0.2 item 1a): a fresh runner's store is
         // empty, and neither `startChat` nor a session transfer can target a project that isn't
         // registered — so clone + register the configured repos before the listener comes up.
         // Devices with the `createProject` verb can add more over the wire.
@@ -168,7 +168,7 @@ struct Nucleicd {
             }
         }
 
-        // Loopback control endpoint (COVALENCE_RUNNER §0.2 item 3d): GET /pairing mints a fresh
+        // Loopback control endpoint (HYDRANGEA_RUNNER §0.2 item 3d): GET /pairing mints a fresh
         // one-time provisioning payload per call for the pool's `GET /v1/pool/pairing` proxy (the
         // container path's `--print-pairing`); GET /health is local liveness. On automatically
         // in pool/container mode; a self-hosted runner opts in with NUCLEIC_RUNNER_CONTROL_PORT.
@@ -206,7 +206,7 @@ struct Nucleicd {
                     let sessions = summaries.count
                     // Sessions still doing something — the complement of Done-and-quiet. The pool
                     // sleeps a runner once this reaches 0 and stays there past its window
-                    // (COVALENCE_RUNNER §7): all sessions Done, none holding a queued follow-up.
+                    // (HYDRANGEA_RUNNER §7): all sessions Done, none holding a queued follow-up.
                     let activeSessions = summaries.filter { !$0.isQuiescent }.count
                     // The host's relay roomId rides every heartbeat so the pool can register the
                     // room → pool mapping the relay's presence→wake hook resolves (§0.2 item 3e).
@@ -225,7 +225,7 @@ struct Nucleicd {
             }
         }
 
-        // Credential mirror-back sweep (COVALENCE_RUNNER §6, item 5): a session's CLI refreshes
+        // Credential mirror-back sweep (HYDRANGEA_RUNNER §6, item 5): a session's CLI refreshes
         // the OAuth token in place during a turn; this periodically pushes any rotation back to
         // the devices that shared their sealing key, sealed per-device — so the group's Keychain
         // stays coherent (the `syncClaudeLoginBack` analogue). Digest-gated, so an unchanged
@@ -302,7 +302,7 @@ struct Nucleicd {
 /// Signal sources must outlive `main`'s scope while the stream is awaited.
 @MainActor private var signalSources: [DispatchSourceSignal] = []
 
-/// The pool-plumbing client (COVALENCE_RUNNER §8): heartbeats with epoch fencing. Present only
+/// The pool-plumbing client (HYDRANGEA_RUNNER §8): heartbeats with epoch fencing. Present only
 /// in container mode — a bare self-hosted `nucleicd` has no pool and skips it entirely.
 ///
 /// An actor because the token *rotates*: the pool re-mints an instance token in every accepted
@@ -337,7 +337,7 @@ private actor RunnerControlClient {
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         // `activeSessions` (Done-and-quiet sessions excluded) lets the pool sleep an all-done
-        // runner (COVALENCE_RUNNER §7); `sessions` stays the total for the status list.
+        // runner (HYDRANGEA_RUNNER §7); `sessions` stays the total for the status list.
         var body: [String: Any] = ["epoch": epoch, "sessions": sessions, "activeSessions": activeSessions]
         // The relay roomId (= this host's HostID) — the Worker registers room→pool from it so
         // relay presence can wake this pool after the container sleeps (§0.2 item 3e).

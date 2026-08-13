@@ -6,14 +6,14 @@ Documentation=https://github.com/abkslm/nucleic/blob/main/docs/LINUX_VM.md
 # postinst). Regenerate them and load the virtio drivers the guest needs (vsock = the agent's
 # control plane; gpu = the desktop surface) EARLY, before the vsock agent and
 # systemd-modules-load, so the agent can bind AF_VSOCK on the very first boot. Runs every boot;
-# depmod is idempotent and fast. The heavy lifting (naros identity-tagged `uname -r` handling,
+# depmod is idempotent and fast. The heavy lifting (hydrangeaos identity-tagged `uname -r` handling,
 # loud diagnostics) lives in nucleic-modsetup.sh.
 DefaultDependencies=no
 Before=systemd-modules-load.service sysinit.target nucleic-linux-agent.service
-# naros-identity-modules aliases /lib/modules for the identity-tagged `uname -r`. Order after it so
+# hydrangeaos-identity-modules aliases /lib/modules for the identity-tagged `uname -r`. Order after it so
 # the alias normally exists before depmod runs (the script also creates it itself, so a rootfs
 # without that unit — where After= is a no-op — still works).
-After=systemd-remount-fs.service naros-identity-modules.service
+After=systemd-remount-fs.service hydrangeaos-identity-modules.service
 
 [Service]
 Type=oneshot

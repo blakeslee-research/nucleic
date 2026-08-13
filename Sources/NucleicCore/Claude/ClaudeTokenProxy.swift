@@ -67,6 +67,20 @@ public actor ClaudeTokenProxy {
             try await streamingBody?.next()
         }
 
+        /// Materialize a live transport request for an upstream that must rewrite the complete JSON
+        /// body. Buffered unit-test requests return their existing bytes unchanged.
+        public func collectBody(maximumBytes: Int = 32 * 1024 * 1024) async throws -> Data {
+            guard streamingBody != nil else { return body }
+            var collected = Data()
+            while let chunk = try await nextStreamingBodyChunk() {
+                guard chunk.count <= maximumBytes - collected.count else {
+                    throw ProxyError.upstreamBufferOverflow
+                }
+                collected.append(chunk)
+            }
+            return collected
+        }
+
         fileprivate func makeUploadPump() -> BoundPairUploadPump? {
             streamingBody.map(BoundPairUploadPump.init)
         }
@@ -102,6 +116,12 @@ public actor ClaudeTokenProxy {
             self.headers = headers
             self.body = body
             self.cancelBodyProduction = cancelBodyProduction
+        }
+
+        /// Stop an upstream body before consuming it (used when a header-only 401 is retried with
+        /// the next translated-provider credential).
+        public func cancelBody() {
+            cancelBodyProduction?()
         }
     }
 
@@ -675,6 +695,7 @@ fileprivate final class StreamingRequestBody: @unchecked Sendable {
     }
 }
 
+#if !os(Linux)
 /// Bridges the demand-driven NIO body into URLSession through a bound stream pair
 /// (`Stream.getBoundStreams`).
 ///
@@ -807,6 +828,183 @@ fileprivate final class BoundPairUploadPump: @unchecked Sendable {
         writeEnd.close()
     }
 }
+#else
+/// Bridges the demand-driven NIO body into swift-corelibs-foundation's URLSession upload stream.
+/// Each synchronous read pulls at most one NIO chunk, preserving backpressure without relying on
+/// Darwin's unavailable `Stream.getBoundStreams` concrete CFStream pair.
+fileprivate final class BoundPairUploadPump: @unchecked Sendable {
+    let bodyStream: InputStream
+    private let stream: DemandDrivenUploadStream
+
+    init(_ source: StreamingRequestBody) {
+        let stream = DemandDrivenUploadStream(source)
+        self.stream = stream
+        self.bodyStream = stream
+    }
+
+    func start(onSourceFailure: @escaping @Sendable () -> Void) {
+        stream.start(onSourceFailure: onSourceFailure)
+    }
+
+    func cancel() {
+        stream.close()
+    }
+}
+
+/// URLSession's upload API is synchronous at the `InputStream` boundary. This adapter blocks its
+/// worker only while one async NIO body read is outstanding, then exposes just that chunk.
+fileprivate final class DemandDrivenUploadStream: InputStream {
+    private let coordinator: DemandDrivenUploadCoordinator
+
+    init(_ source: StreamingRequestBody) {
+        self.coordinator = DemandDrivenUploadCoordinator(source)
+        super.init(data: Data())
+    }
+
+    func start(onSourceFailure: @escaping @Sendable () -> Void) {
+        coordinator.start(onSourceFailure: onSourceFailure)
+    }
+
+    override func open() { coordinator.open() }
+    override func close() { coordinator.close() }
+    override var streamStatus: Stream.Status { coordinator.status }
+    override var streamError: Error? { coordinator.error }
+    override var hasBytesAvailable: Bool { coordinator.hasBytesAvailable }
+    override func read(_ buffer: UnsafeMutablePointer<UInt8>, maxLength len: Int) -> Int {
+        coordinator.read(buffer, maxLength: len)
+    }
+}
+
+/// `InputStream` inherits an explicitly unavailable Sendable conformance, so the asynchronous fetch
+/// lives in this separately synchronized coordinator rather than capturing the stream subclass.
+private final class DemandDrivenUploadCoordinator: @unchecked Sendable {
+    private let source: StreamingRequestBody
+    private let condition = NSCondition()
+    private var statusValue: Stream.Status = .notOpen
+    private var errorValue: Error?
+    private var buffered: Data?
+    private var bufferedOffset = 0
+    private var fetchInFlight = false
+    private var onSourceFailure: (@Sendable () -> Void)?
+
+    init(_ source: StreamingRequestBody) {
+        self.source = source
+    }
+
+    func start(onSourceFailure: @escaping @Sendable () -> Void) {
+        condition.lock()
+        self.onSourceFailure = onSourceFailure
+        condition.unlock()
+    }
+
+    func open() {
+        condition.lock()
+        if statusValue == .notOpen { statusValue = .open }
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    func close() {
+        condition.lock()
+        statusValue = .closed
+        buffered = nil
+        onSourceFailure = nil
+        condition.broadcast()
+        condition.unlock()
+        source.cancel()
+    }
+
+    var status: Stream.Status {
+        condition.lock()
+        defer { condition.unlock() }
+        return statusValue
+    }
+
+    var error: Error? {
+        condition.lock()
+        defer { condition.unlock() }
+        return errorValue
+    }
+
+    var hasBytesAvailable: Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return buffered != nil || statusValue == .open || statusValue == .reading
+    }
+
+    func read(_ buffer: UnsafeMutablePointer<UInt8>, maxLength len: Int) -> Int {
+        guard len > 0 else { return 0 }
+        condition.lock()
+        if statusValue == .notOpen { statusValue = .open }
+        while buffered == nil && statusValue != .atEnd && statusValue != .closed
+            && statusValue != .error
+        {
+            if !fetchInFlight {
+                fetchInFlight = true
+                statusValue = .reading
+                Task { [source] in
+                    let result: Result<Data?, Error>
+                    do { result = .success(try await source.next()) }
+                    catch { result = .failure(error) }
+                    self.accept(result)
+                }
+            }
+            condition.wait()
+        }
+        guard let data = buffered else {
+            let result = statusValue == .error ? -1 : 0
+            condition.unlock()
+            return result
+        }
+        let count = min(len, data.count - bufferedOffset)
+        data.withUnsafeBytes { bytes in
+            guard let base = bytes.baseAddress else { return }
+            buffer.update(
+                from: base.assumingMemoryBound(to: UInt8.self) + bufferedOffset, count: count)
+        }
+        bufferedOffset += count
+        if bufferedOffset == data.count {
+            buffered = nil
+            bufferedOffset = 0
+            statusValue = .open
+        }
+        condition.unlock()
+        return count
+    }
+
+    private func accept(_ result: Result<Data?, Error>) {
+        condition.lock()
+        fetchInFlight = false
+        guard statusValue != .closed else {
+            condition.broadcast()
+            condition.unlock()
+            return
+        }
+        let failureCallback: (@Sendable () -> Void)?
+        switch result {
+        case .success(.some(let data)) where !data.isEmpty:
+            buffered = data
+            bufferedOffset = 0
+            statusValue = .open
+            failureCallback = nil
+        case .success(.some):
+            statusValue = .open
+            failureCallback = nil
+        case .success(.none):
+            statusValue = .atEnd
+            failureCallback = nil
+        case .failure(let error):
+            errorValue = error
+            statusValue = .error
+            failureCallback = onSourceFailure
+            onSourceFailure = nil
+        }
+        condition.broadcast()
+        condition.unlock()
+        failureCallback?()
+    }
+}
+#endif
 
 /// Demand-driven URLSession delegate bridge for one streamed upstream request. Incoming chunks
 /// queue under watermark flow control: the data task runs freely until

@@ -5,7 +5,7 @@ import NucleicProtocol
 import FoundationNetworking
 #endif
 
-/// Settings → pool: the client side of the runner control plane (docs/COVALENCE_RUNNER.md §7–8,
+/// Settings → pool: the client side of the runner control plane (docs/HYDRANGEA_RUNNER.md §7–8,
 /// §0.2 item 4). Mirrors `RelayAccess` exactly: an X25519 proof-of-possession enrollment binds
 /// this Mac to *its* pool (`poolId = sha256(static public key)` — the same string as its
 /// `hostID`/relay roomId), the minted `poolId.poolSecret` credential lives in Nucleic’s secret store,
@@ -125,7 +125,7 @@ public actor RunnerPoolClient {
     /// Push the Settings knobs. The DO re-clamps server-side (`clampSettings` — same 1…16
     /// bounds as `RunnerSettings.maxRunnersRange`; keep them in lockstep), so a stale client
     /// can't exceed the cap. `intelligenceMode` reaches a container as
-    /// `NUCLEIC_RUNNER_INTELLIGENCE_MODE` on its next boot (COVALENCE_RUNNER §5, item 6).
+    /// `NUCLEIC_RUNNER_INTELLIGENCE_MODE` on its next boot (HYDRANGEA_RUNNER §5, item 6).
     public func pushSettings(
         maxRunners: Int? = nil,
         idleTimeoutSeconds: Int? = nil, intelligenceMode: RunnerIntelligenceMode? = nil
@@ -280,7 +280,7 @@ public struct RunnerPoolStatus: Decodable, Sendable, Equatable {
     public struct Settings: Decodable, Sendable, Equatable {
         public let maxRunners: Int
         public let idleTimeoutSeconds: Int
-        /// "mesh" | "agent" | "heuristic" (COVALENCE_RUNNER §5); nil from a Worker that
+        /// "mesh" | "agent" | "heuristic" (HYDRANGEA_RUNNER §5); nil from a Worker that
         /// predates the knob.
         public let intelligenceMode: String?
     }

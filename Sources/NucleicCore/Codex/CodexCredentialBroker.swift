@@ -7,7 +7,7 @@ import Foundation
 /// ``loginInteractively()`` runs Authorization-Code-with-PKCE through ``CodexOAuth``: it opens
 /// OpenAI's consent page in the browser, catches the redirect on the fixed `localhost:1455`
 /// loopback the Codex client requires, exchanges the code, and writes `~/.codex/auth.json` — the
-/// exact file the host, every containerized `codex`, and the Covalence credential mesh already
+/// exact file the host, every containerized `codex`, and the Hydrangea credential mesh already
 /// reconcile (``CodexAuthFile``). Per-turn refresh stays where it already works: the containerized
 /// `codex` rotates `auth.json` in place and ``SessionController`` mirrors it back host-side, so this
 /// broker only owns the initial sign-in.

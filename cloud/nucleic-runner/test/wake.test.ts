@@ -1,6 +1,6 @@
 // node --experimental-strip-types --test
 //
-// The relay-presence → pool wake hook (docs/COVALENCE_RUNNER.md §3, §0.2 item 3e): each runner's
+// The relay-presence → pool wake hook (docs/HYDRANGEA_RUNNER.md §3, §0.2 item 3e): each runner's
 // heartbeat registers room→{poolId, instanceId}; the relay's authenticated hook resolves a roomId
 // and forwards a pool-auth /wake for that specific runner slot.
 import { test } from "node:test";

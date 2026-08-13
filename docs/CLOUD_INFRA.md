@@ -7,7 +7,7 @@
 > `cloud/nucleic-edge/src/{room,relayEnroll,relayToken}.ts`), and the host-side relay client and
 > transport selection shipped (`RelayTransport` — whose `defaultBaseURL` is that relay host —
 > `RelayAccess`, `SyncHost`). The runner path is written against it end-to-end (see
-> [COVALENCE_RUNNER.md](COVALENCE_RUNNER.md) §0 and
+> [HYDRANGEA_RUNNER.md](HYDRANGEA_RUNNER.md) §0 and
 > [REMOTE_AGENT_LOGIN.md](REMOTE_AGENT_LOGIN.md) §10 — Linux runners enrol, pair and stream
 > turns through the relay). Phase C **push is shipped code-side**: worker
 > `src/{push,apns}.ts`, host `PushRelayClient` (`Sources/NucleicCore/Sync/PushRelayClient.swift`),
@@ -109,6 +109,10 @@ beta/latest                               ← 302 → newest beta DMG (cloud/nuc
 2. Cache policy: short TTL on `appcast-*.xml` (e.g. `Cache-Control: max-age=300`) so new
    releases propagate quickly; long/immutable cache on `*/*.dmg` (content-addressed by version).
    Set via object metadata on upload (`scripts/upload-r2.sh` does this) and/or a Cache Rule.
+3. Retention policy: keep the newest **25 releases per channel**. `generate-appcast.sh` caps each
+   feed at 25 items, and `upload-r2.sh` deletes enclosure objects that leave that feed before it
+   uploads the replacement. The stable root appcast keys are never expired because shipped apps
+   have those URLs baked in.
 
 **Code changes (done)**
 - Default `NUCLEIC_FEED_BASE` → `https://updates.nucleic.blakeslee.xyz` in

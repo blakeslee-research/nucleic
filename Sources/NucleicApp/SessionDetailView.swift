@@ -274,6 +274,12 @@ struct SessionDetailView: View {
     /// can't be reverted, and the send button is replaced by Unarchive (see `composer`).
     private var isArchived: Bool { session?.archived ?? false }
 
+    /// Orchestra workers are owned by their supervising chat. Their transcript is useful to
+    /// inspect, but sending into it or changing its per-chat controls would bypass the supervisor
+    /// that created and coordinates it. Worker detail therefore gets a read-only notice in place
+    /// of the ordinary composer (see `workerReadOnlyBottomCluster`).
+    private var isWorkerChat: Bool { session?.spawnedBySessionID != nil }
+
     /// This chat's shared composer draft as another device left it (mesh composer streaming) —
     /// being edited there right now, or settled and waiting to be picked up here.
     private var sharedComposerDraft: ComposerTypingState? {
@@ -334,10 +340,14 @@ struct SessionDetailView: View {
             GeometryReader { geometry in
                 ZStack(alignment: .bottom) {
                     transcript
-                    floatingBottomCluster(
-                        maxHeight: min(
-                            Self.floatingComposerMaxHeight,
-                            max(0, geometry.size.height - Self.floatingComposerBottomInset)))
+                    if isWorkerChat {
+                        workerReadOnlyBottomCluster
+                    } else {
+                        floatingBottomCluster(
+                            maxHeight: min(
+                                Self.floatingComposerMaxHeight,
+                                max(0, geometry.size.height - Self.floatingComposerBottomInset)))
+                    }
                 }
             }
         }
@@ -1798,13 +1808,15 @@ struct SessionDetailView: View {
                 }
             }
             Spacer()
-            Button {
-                renameDraft = session?.title ?? ""
-                renaming = true
-            } label: {
-                Image(systemName: "pencil")
+            if !isWorkerChat {
+                Button {
+                    renameDraft = session?.title ?? ""
+                    renaming = true
+                } label: {
+                    Image(systemName: "pencil")
+                }
+                .buttonStyle(.plain).help("Rename chat")
             }
-            .buttonStyle(.plain).help("Rename chat")
         }
         .padding(12)
         .background(DetailSurface(layer: .inner))
@@ -2945,18 +2957,26 @@ struct SessionDetailView: View {
         _ items: ArraySlice<TranscriptItem>,
         cardPresentations: TranscriptCardPresentations
     ) -> some View {
-        TranscriptRenderSegmentView(
+        // Spell these optional callbacks out before constructing the large row view. Keeping the
+        // worker gates inside nested closure ternaries pushes the SwiftUI expression past the type
+        // checker's diagnostic limit (and obscures that a worker receives no mutating callbacks).
+        let onRevert: ((UInt64) -> Void)? =
+            (isBusy || isArchived || isWorkerChat) ? nil : { revertSeq = $0 }
+        let onLogin: (() -> Void)? = isWorkerChat ? nil : { startAgentLogin() }
+        let onSkip: ((ToolCall) -> Void)? =
+            (isArchived || isWorkerChat || store.openHostID != nil)
+            ? nil
+            : { call in Task { await store.skipOpenSessionToolCall(call) } }
+        return TranscriptRenderSegmentView(
             items: items,
             cardPresentations: cardPresentations,
             // Revert is a transcript rewrite, so it's only offered while idle — never mid-turn
             // (the controller also refuses then) and never in an archived chat.
-            onRevert: (isBusy || isArchived) ? nil : { revertSeq = $0 },
-            onLogin: startAgentLogin,
+            onRevert: onRevert,
+            onLogin: onLogin,
             onOpenVMMonitor: { panels.revealVMMonitor() },
             // Peer-owned execs run on the owner, where there is no remote Skip command yet.
-            onSkip: (isArchived || store.openHostID != nil)
-                ? nil
-                : { call in Task { await store.skipOpenSessionToolCall(call) } },
+            onSkip: onSkip,
             // A plan can dispatch more workers than its card lists inline.
             onOpenWorkers: { panels.revealWorkers() })
             .equatable()
@@ -3267,6 +3287,33 @@ struct SessionDetailView: View {
     /// animation.
     private static let floatingComposerMaxHeight: CGFloat = 720
     private static let floatingComposerBottomInset: CGFloat = 12
+
+    /// Worker transcripts keep the same floating glass and transcript spacing as the primary
+    /// chat, but the notice is their entire bottom surface: the interactive composer and every
+    /// request/settings pane it owns stay unmounted.
+    private var workerReadOnlyBottomCluster: some View {
+        WorkerChatReadOnlyBar()
+            .padding(8)
+            .fixedSize(horizontal: false, vertical: true)
+            .background(inactiveGlassScrim, in: .rect(cornerRadius: 16))
+            .glassEffect(.regular.tint(composerGlassTint), in: .rect(cornerRadius: 16))
+            .animation(.easeInOut(duration: 0.15), value: controlActiveState)
+            .contentShape(.rect(cornerRadius: 16))
+            .shadow(color: .black.opacity(0.18), radius: 12, x: 0, y: 4)
+            .chatColumn(
+                maxWidth: contentMaxWidth, inset: transcriptInset,
+                resizeWidth: columnWidth, settling: transcriptSettling)
+            .padding(.bottom, 12)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                if transcriptSettling {
+                    floatingComposerHeight = height
+                } else {
+                    withAnimation(ComposerMotion.layout(reduceMotion)) {
+                        floatingComposerHeight = height
+                    }
+                }
+            }
+    }
 
     private func floatingBottomCluster(maxHeight: CGFloat) -> some View {
         VStack(spacing: 0) {
@@ -4046,7 +4093,7 @@ struct SessionDetailView: View {
 
     /// Load a prompt pulled out of the stash back into this composer, media and all — and
     /// nothing else. A stashed prompt's recorded setup (project, branch, worktree, intelligence,
-    /// model/effort, Auto/Ship, Covalence) belongs to the composer it was written in; an
+    /// model/effort, Auto/Ship, Hydrangea) belongs to the composer it was written in; an
     /// existing chat already has its own, and quietly re-pointing a live chat's branch or model
     /// because of where a sentence was typed is not what pulling text back should mean. Those
     /// settings still travel with the entry and are still shown in the viewer — they're restored
@@ -5009,6 +5056,36 @@ struct MonitoringBar: View {
     }
 }
 
+/// The worker-detail replacement for the session composer. Orchestra workers are coordinated by
+/// their primary chat, so their transcript is an observation surface rather than another place to
+/// send messages or tune the run. It deliberately uses the same inset-card treatment as the
+/// primary chat's in-composer status panes, making the missing composer read as an intentional
+/// state instead of a disabled or unfinished control.
+struct WorkerChatReadOnlyBar: View {
+    private let accent = AppTheme.orchestra
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Worker chat is read-only", systemImage: "lock.fill")
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(accent)
+            Text(
+                "This worker is controlled by the primary Orchestra chat. You can follow its "
+                    + "progress here, but you can’t interact with it or change its chat settings.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(accent.opacity(0.16), in: .rect(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(accent.opacity(0.5), lineWidth: 1))
+        .accessibilityElement(children: .combine)
+    }
+}
+
 /// Composer card for an Orchestra worker whose persisted lock lifecycle is still waiting. The
 /// worker is hidden from the sidebar, so its parent composer must carry this otherwise-invisible
 /// blocker; the Workers button leads to the detailed worker row and transcript.
@@ -5329,6 +5406,21 @@ struct ApprovalBar: View {
         RiskClassifier.detail(toolName: request.toolName, input: request.input)
     }
 
+    /// The two paths carried by a `copy_artifact` approval. This gate is much easier to audit as
+    /// an explicit host -> worktree transfer than as the generic JSON object: the source is the
+    /// unrestricted side of the permission, while the relative destination is where it will land.
+    /// Only take the pretty path when both required fields are present; a malformed/future payload
+    /// falls back to the complete generic detail below so the approval never hides an argument.
+    private var copyArtifactPaths: (source: String, destination: String)? {
+        guard SandboxToolDisplay.bareName(request.toolName) == MCPApprovalServer.copyArtifactToolName,
+              let source = request.input["source"]?.stringValue,
+              !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let destination = request.input["destination"]?.stringValue,
+              !destination.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return nil }
+        return (source, destination)
+    }
+
     /// A git commit pipeline, when this request is one — rendered as a structured card
     /// (subject + body + steps) instead of a raw command blob. Nil for any other command.
     private var gitBlock: GitCommandSummary.Block? {
@@ -5439,8 +5531,10 @@ struct ApprovalBar: View {
         return PlanReview.plan(from: request.input)
     }
 
-    /// Whether a structured card carries the request's detail — when one does, the title row
-    /// just states the gate and the card supplies the specifics.
+    /// Whether a structured card replaces the request's own summary — when one does, the title
+    /// row just states the gate and the card supplies the specifics. `copy_artifact` deliberately
+    /// stays out of this set: its generated "Copy artifact: filename" title is still useful above
+    /// the source/destination card.
     private var showsCard: Bool {
         gitBlock != nil || shellBlock != nil || hostExecCommand != nil || hostCommandConflict != nil
             || isOperatorAssist || planToApprove != nil
@@ -5553,6 +5647,11 @@ struct ApprovalBar: View {
                     .controlSize(.small)
                     .help("Keep the rich plan visible beside the chat")
                 }
+            } else if let copyArtifactPaths {
+                CopyArtifactApprovalCard(
+                    source: copyArtifactPaths.source,
+                    destination: copyArtifactPaths.destination,
+                    tint: palette.attention)
             } else if !detail.isEmpty, !request.title.contains(detail) {
                 // Full, untruncated content in a monospaced block — the command wraps and
                 // the box fits its content, only scrolling vertically once the content is
@@ -5672,6 +5771,62 @@ struct ApprovalBar: View {
     private func submitPlanRevision() {
         guard let reason = planRevisionReason(planRevision) else { return }
         respond(.deny(reason: reason))
+    }
+}
+
+/// Pretty approval-time rendering for `copy_artifact`. The raw payload is just two paths, but
+/// dumping it as JSON makes the important trust boundary hard to scan (and JSON escaping adds
+/// visual noise). Keep both values verbatim and selectable while naming which side is the host
+/// and which is confined to the worktree.
+private struct CopyArtifactApprovalCard: View {
+    let source: String
+    let destination: String
+    let tint: Color
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            pathRow(
+                label: "Source on host",
+                systemImage: "desktopcomputer",
+                path: source)
+
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.down")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(tint)
+                    .frame(width: 16)
+                Divider()
+            }
+
+            pathRow(
+                label: "Destination in worktree",
+                systemImage: "folder",
+                path: destination)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(tint.opacity(0.06), in: .rect(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(tint.opacity(0.15), lineWidth: 1))
+    }
+
+    private func pathRow(label: String, systemImage: String, path: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: systemImage)
+                .font(.callout)
+                .foregroundStyle(tint)
+                .frame(width: 16)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(label)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Text(path)
+                    .font(.callout.monospaced())
+                    .textSelection(.enabled)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
     }
 }
 

@@ -4,10 +4,10 @@ Architecture: @ARCH@
 Maintainer: Nucleic <accounts@abkslm.com>
 Section: admin
 Priority: optional
-Description: Nucleic Linux guest vsock control-plane agent (NAROS.md §3.1, §7.4)
+Description: Nucleic Linux guest vsock control-plane agent (HYDRANGEAOS.md §3.1, §7.4)
  The dependency-free static-C agent that answers the host over AF_VSOCK
  (NDJSON, port 2035): ping + the streaming exec sub-protocol linux_vm_exec
- speaks. Pulled in by naros-tier-vm (apt-installed at firstboot) so a booted
+ speaks. Pulled in by hydrangeaos-tier-vm (apt-installed at firstboot) so a booted
  guest is reachable with no hand-install; started by its systemd unit as root in the
  disposable, NAT-isolated guest. Computer-use (screen capture + HID) is entirely
  host-side over virtio-gpu/USB, so this agent is needed only for exec.

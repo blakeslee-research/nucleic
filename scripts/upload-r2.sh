@@ -25,6 +25,9 @@
 #   WRANGLER            wrangler invocation (default: "npx --yes wrangler")
 #
 # Auth: wrangler must be logged in (`wrangler login`) or CLOUDFLARE_API_TOKEN set with R2 write.
+# Retention: each channel feed and its R2 artifacts are capped at the newest 25 releases. Objects
+# that leave the feed are deleted before the new release is uploaded, so the bucket does not grow
+# without bound. Root appcasts are retained permanently because shipped apps depend on their URLs.
 set -euo pipefail
 
 CHANNEL="${1:?usage: upload-r2.sh (canary|beta|rc|stable)}"
@@ -40,6 +43,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BUCKET="${NUCLEIC_R2_BUCKET:-nucleic-updates}"
 FEED_BASE="${NUCLEIC_FEED_BASE:-https://updates.nucleic.blakeslee.xyz}"
 WRANGLER="${WRANGLER:-npx --yes wrangler}"
+RELEASE_LIMIT=25
 
 APPCAST="$ROOT/dist/appcast-$CHANNEL.xml"
 [ -f "$APPCAST" ] || { echo "upload-r2: $APPCAST missing — run generate-appcast.sh $CHANNEL first" >&2; exit 1; }
@@ -54,6 +58,81 @@ put() { # <local-file> <key> <content-type> <cache-control>
   $WRANGLER r2 object put "$BUCKET/$2" --file "$1" \
     --content-type "$3" --cache-control "$4" --remote
 }
+
+delete() { # <key>
+  echo "  ↓ $1 (retention)"
+  $WRANGLER r2 object delete "$BUCKET/$1" --remote
+}
+
+# enclosure_keys <appcast> — emit the channel-owned R2 keys referenced by a Sparkle feed. Limit
+# accepted paths and extensions before passing anything to the destructive delete command: the XML
+# may have originated at the public update host, but only generated release artifacts are in scope.
+enclosure_keys() {
+  sed -n 's/.*<enclosure[[:space:]][^>]*url="\([^"]*\)".*/\1/p' "$1" \
+    | while IFS= read -r url; do
+        case "$url" in
+          "$FEED_BASE/$CHANNEL/"*.dmg|"$FEED_BASE/$CHANNEL/"*.delta)
+            key="${url#"$FEED_BASE/"}"
+            # Sparkle percent-encodes the spaces in delta filenames. These are the only escaped
+            # characters in the generated artifact names; R2 itself stores the literal spaces.
+            printf '%s\n' "${key//%20/ }"
+            ;;
+        esac
+      done \
+    | LC_ALL=C sort -u
+}
+
+# The local feed is the retention manifest. Refuse to publish an accidentally-unbounded appcast:
+# otherwise its extra DMGs would be uploaded and there would be no safe stale set to delete.
+release_count="$(awk '
+  {
+    rest = $0
+    while (match(rest, /<item[ >]/)) {
+      count++
+      rest = substr(rest, RSTART + RLENGTH)
+    }
+  }
+  END { print count + 0 }
+' "$APPCAST")"
+if [ "$release_count" -gt "$RELEASE_LIMIT" ]; then
+  cat >&2 <<EOF
+upload-r2: $(basename "$APPCAST") contains $release_count releases; the R2 limit is $RELEASE_LIMIT.
+Regenerate it with scripts/generate-appcast.sh $CHANNEL before publishing.
+EOF
+  exit 1
+fi
+
+# Fetch the authoritative pre-publish feed directly from R2, then delete every enclosure that fell
+# out of the new 25-release feed. Pruning happens before PUTting the new DMG: a channel with 25
+# releases drops to 24 stored DMGs before the replacement arrives, so it never grows to 26. The old
+# feed can briefly reference the just-removed oldest item during this publish transaction; Sparkle
+# always selects the newest applicable item, and the new feed replaces it moments later.
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+REMOTE_APPCAST="$TMP_DIR/appcast.xml"
+OLD_KEYS="$TMP_DIR/old-keys"
+NEW_KEYS="$TMP_DIR/new-keys"
+STALE_KEYS="$TMP_DIR/stale-keys"
+
+enclosure_keys "$APPCAST" >"$NEW_KEYS"
+if $WRANGLER r2 object get "$BUCKET/appcast-$CHANNEL.xml" \
+    --file "$REMOTE_APPCAST" --remote >/dev/null 2>&1; then
+  enclosure_keys "$REMOTE_APPCAST" >"$OLD_KEYS"
+  comm -23 "$OLD_KEYS" "$NEW_KEYS" >"$STALE_KEYS"
+  while IFS= read -r key; do
+    [ -z "$key" ] || delete "$key"
+  done <"$STALE_KEYS"
+else
+  # A missing feed is valid only for a channel's first publish. If the public feed exists, the R2
+  # read failed for another reason (auth/network/etc.); fail closed instead of bypassing retention.
+  status="$(curl -sS -o /dev/null -w '%{http_code}' "$FEED_BASE/appcast-$CHANNEL.xml")" || {
+    echo "upload-r2: could not verify whether the existing R2 appcast is absent" >&2; exit 1; }
+  if [ "$status" != "404" ]; then
+    echo "upload-r2: could not read the existing R2 appcast (public host returned HTTP $status)" >&2
+    exit 1
+  fi
+  echo "  · no existing $CHANNEL appcast; retention starts with this first publish"
+fi
 
 # published_length <key> — Content-Length served at FEED_BASE, empty if absent (or curl missing /
 # NUCLEIC_R2_FORCE=1, both of which mean "don't skip, just upload"). A cheap HEAD, no body transfer.

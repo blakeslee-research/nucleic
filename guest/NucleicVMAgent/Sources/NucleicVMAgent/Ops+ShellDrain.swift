@@ -2,7 +2,7 @@ import Foundation
 import VMAgentCore
 
 extension ConnectionHandler {
-    /// Handle a **`shell-events`** request (docs/NASH.md §6.2, §7.5): drain nash's spooled shell-event
+    /// Handle a **`shell-events`** request (docs/HYDRASHELL.md §6.2, §7.5): drain hydrashell's spooled shell-event
     /// batches out of the guest and hand them to the host (base64 NDJSON), then delete what was
     /// delivered. Non-streaming — unlike `exec` it does **not** take over the connection; it writes one
     /// reply line and the connection stays open for further ops (so ``ConnectionHandler/run`` `continue`s

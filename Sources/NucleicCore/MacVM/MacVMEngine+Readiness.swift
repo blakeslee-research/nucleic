@@ -23,9 +23,9 @@ extension MacVMEngine {
         /// the `mount_virtiofs` + read that every session boot performs (and that an un-granted
         /// network-volume consent silently blocks).
         var workspaceMounted = false
-        /// nash is installed where the exec surface requires it (docs/NASH.md §7.5 — the guest
-        /// refuses to run commands under anything else, so a nash-less base has a dead exec surface).
-        var nashInstalled = false
+        /// hydrashell is installed where the exec surface requires it (docs/HYDRASHELL.md §7.5 — the guest
+        /// refuses to run commands under anything else, so a hydrashell-less base has a dead exec surface).
+        var hydrashellInstalled = false
         /// A plain command completed over the exec channel — the surface `mac_vm_exec` rides.
         var execWorks = false
         /// Round-trip seconds for the whole probe. A base that only *eventually* answers is a base
@@ -35,7 +35,7 @@ extension MacVMEngine {
 
         var isReady: Bool { failures.isEmpty }
         var summary: String {
-            "workspace=\(workspaceMounted) nash=\(nashInstalled) exec=\(execWorks) "
+            "workspace=\(workspaceMounted) hydrashell=\(hydrashellInstalled) exec=\(execWorks) "
                 + String(format: "rtt=%.1fs", roundTripSeconds)
         }
     }
@@ -44,11 +44,11 @@ extension MacVMEngine {
     /// failure names the leg that broke instead of collapsing to "exit 1".
     enum ReadinessMarker {
         static let mounted = "NUCLEIC_READY_WORKSPACE"
-        static let nash = "NUCLEIC_READY_NASH"
+        static let hydrashell = "NUCLEIC_READY_HYDRASHELL"
         static let exec = "NUCLEIC_READY_EXEC"
     }
 
-    /// Build the probe script: mount the workspace exactly as a session does, read it, confirm nash,
+    /// Build the probe script: mount the workspace exactly as a session does, read it, confirm hydrashell,
     /// and prove the exec surface round-trips. `mountPoint` is where the share lands *in the guest*
     /// (``macOSMountPoint(_:)``) — the path the read must target, since reading anything easier is
     /// what let a broken base pass. Pure, so the contract is unit-testable without a VM.
@@ -57,14 +57,14 @@ extension MacVMEngine {
         return """
         \(mountScript)
         /bin/ls \(quoted) >/dev/null 2>&1 && echo \(ReadinessMarker.mounted)
-        [ -x \(shQuote(guestNashPath)) ] && echo \(ReadinessMarker.nash)
+        [ -x \(shQuote(guestHydrashellPath)) ] && echo \(ReadinessMarker.hydrashell)
         echo \(ReadinessMarker.exec)
         """
     }
 
-    /// Where the guest agent requires nash to live (mirrors `VMAgentCore.ExecSession.defaultNashPath`;
+    /// Where the guest agent requires hydrashell to live (mirrors `VMAgentCore.ExecSession.defaultHydrashellPath`;
     /// the guest package isn't linkable from the host, so the constant is duplicated deliberately).
-    static let guestNashPath = "/usr/local/bin/nash"
+    static let guestHydrashellPath = "/usr/local/bin/hydrashell"
 }
 
 #if arch(arm64)
@@ -99,7 +99,7 @@ extension MacVMEngine {
             return report
         }
         report.workspaceMounted = stdout.contains(ReadinessMarker.mounted)
-        report.nashInstalled = stdout.contains(ReadinessMarker.nash)
+        report.hydrashellInstalled = stdout.contains(ReadinessMarker.hydrashell)
         report.execWorks = stdout.contains(ReadinessMarker.exec)
 
         if !report.execWorks {
@@ -108,10 +108,10 @@ extension MacVMEngine {
                 "the exec surface produced no output"
                     + (detail.isEmpty ? "" : " (stderr: \(detail.suffix(300)))"))
         }
-        if !report.nashInstalled {
+        if !report.hydrashellInstalled {
             report.failures.append(
-                "nash is missing at \(Self.guestNashPath) — the guest exec surface is nash-only "
-                    + "(docs/NASH.md §7.5), so every command in a clone would be refused")
+                "hydrashell is missing at \(Self.guestHydrashellPath) — the guest exec surface is hydrashell-only "
+                    + "(docs/HYDRASHELL.md §7.5), so every command in a clone would be refused")
         }
         if !report.workspaceMounted {
             report.failures.append(

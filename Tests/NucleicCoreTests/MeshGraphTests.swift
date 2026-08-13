@@ -4,7 +4,7 @@ import NucleicProtocol
 
 @testable import NucleicCore
 
-/// The Covalence Mesh Viewer's topology model: which hosts are nodes, which stale identities are
+/// The Hydrangea Mesh Viewer's topology model: which hosts are nodes, which stale identities are
 /// folded away, which links exist (our dials, inbound connections, and the peer-to-peer links our
 /// peers report), and where the ring layout puts them.
 @Suite("Mesh graph")

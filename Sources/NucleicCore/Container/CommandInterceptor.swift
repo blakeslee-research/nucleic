@@ -60,7 +60,7 @@ public enum CommandInterceptor {
     /// whether the tracer script is present in the container's rootfs.
     public static func hookEnv(
         host: String, port: UInt16, token: String, sessionID: SessionID, commandTracing: Bool,
-        shellCapture: String = "tap", environment: NashEnvironment = .agent
+        shellCapture: String = "tap", environment: HydrashellEnvironment = .agent
     ) -> [String: String] {
         var env = [
             "NUCLEIC_GIT_HOOK_URL": "http://\(host):\(port)\(MCPApprovalServer.gitEventPath)",
@@ -72,8 +72,8 @@ public enum CommandInterceptor {
             "NUCLEIC_SHELL_ENVIRONMENT_ID": environment.id,
             "NUCLEIC_SHELL_ENVIRONMENT_LABEL": environment.label,
         ]
-        // nash agent-shell observation (docs/NASH.md §6.2). Always wired: nash reads these to
-        // report its exec gate to `POST /shell-event`. Emitting them is inert until nash is the
+        // hydrashell agent-shell observation (docs/HYDRASHELL.md §6.2). Always wired: hydrashell reads these to
+        // report its exec gate to `POST /shell-event`. Emitting them is inert until hydrashell is the
         // container's shell (seeded/forced in M3) — nothing else reads `NUCLEIC_SHELL_*`. Points at
         // the loopback control bridge, the same transport as the git/gh shims; the direct
         // unix-socket path (`NUCLEIC_SHELL_SOCKET`) is a later container-plumbing optimization.
@@ -87,16 +87,16 @@ public enum CommandInterceptor {
         env[CodexToolGate.urlEnvKey] = "http://\(host):\(port)\(CodexToolGate.eventPath)"
         env["NUCLEIC_SHELL_CAPTURE"] = shellCapture
         env["NUCLEIC_HOOK_TOKEN"] = token
-        // No `NUCLEIC_NASH_DISABLE` here, deliberately (docs/NASH.md §4.3). The rollback lever
+        // No `NUCLEIC_HYDRASHELL_DISABLE` here, deliberately (docs/HYDRASHELL.md §4.3). The rollback lever
         // used to ride in this env and reach every shell the agent spawned — but the agent's
         // environment is the agent's to write, so the same variable was a one-word, silent opt-out
-        // of the layer whose whole job is to observe that agent. nash now reads the lever only
-        // from the trusted, root-owned policy file (``nashPolicyPath``), which
+        // of the layer whose whole job is to observe that agent. hydrashell now reads the lever only
+        // from the trusted, root-owned policy file (``hydrashellPolicyPath``), which
         // ``ContainerEngine/seed(_:in:)`` writes from this same setting; setting the variable is
         // reported as an ignored `policy` event instead of honored. `agentShellArgv` still honors
         // the lever directly for Nucleic's own exec argv.
-        // The `BASH_ENV` bash tracer is superseded by nash (docs/NASH.md §1, §7.2) and retired once
-        // nash is the default shell; until then it remains opt-in behind `commandTracing`.
+        // The `BASH_ENV` bash tracer is superseded by hydrashell (docs/HYDRASHELL.md §1, §7.2) and retired once
+        // hydrashell is the default shell; until then it remains opt-in behind `commandTracing`.
         if commandTracing {
             env["NUCLEIC_CMD_HOOK_URL"] = "http://\(host):\(port)\(eventPath)"
             env["BASH_ENV"] = traceScriptPath
@@ -238,34 +238,34 @@ public enum CommandInterceptor {
             """
     }
 
-    /// The path nash (the Nucleic agent shell, docs/NASH.md) installs at in container images /
+    /// The path hydrashell (the Hydrangea agent shell, docs/HYDRASHELL.md) installs at in container images /
     /// seeded rootfs.
-    public static let nashPath = "/usr/local/bin/nash"
+    public static let hydrashellPath = "/usr/local/bin/hydrashell"
 
-    /// The path the real (pre-divert) bash is preserved at in narOS images
-    /// (`nash-default-shell`'s dpkg-divert — docs/NASH.md §7.1); absent everywhere else.
+    /// The path the real (pre-divert) bash is preserved at in hydrangeaOS images
+    /// (`hydrashell-default-shell`'s dpkg-divert — docs/HYDRASHELL.md §7.1); absent everywhere else.
     public static let realBashPath = "/usr/bin/bash.real"
 
-    /// nash's trusted operator policy (docs/NASH.md §4.3) — the *only* channel nash takes its
+    /// hydrashell's trusted operator policy (docs/HYDRASHELL.md §4.3) — the *only* channel hydrashell takes its
     /// levers from. Root-owned and not group/other-writable, which is the whole point: the agent's
-    /// environment is agent-writable, so levers that lived there (`NUCLEIC_NASH_DISABLE`,
+    /// environment is agent-writable, so levers that lived there (`NUCLEIC_HYDRASHELL_DISABLE`,
     /// `NUCLEIC_REAL_BASH`) let the observed process turn its own observation off in one word.
-    /// nash now refuses them from the environment and reports the attempt.
-    public static let nashPolicyPath = "/etc/nucleic/nash.conf"
+    /// hydrashell now refuses them from the environment and reports the attempt.
+    public static let hydrashellPolicyPath = "/etc/nucleic/hydrashell.conf"
 
     /// The trusted policy's contents for a Nucleic-managed container.
     ///
     /// `require_observation=1` is the half that closes the *quiet* bypass — with it set, a shell
     /// that finds its transport env stripped or `NUCLEIC_SHELL_CAPTURE=off` still observes, spooling
-    /// to `/var/spool/nucleic-nash` for the drain rather than running silently.
+    /// to `/var/spool/nucleic-hydrashell` for the drain rather than running silently.
     /// `disable` carries the ``ContainerServiceSettings/legacyShell`` rollback lever, which is why
     /// the seed recipe (``ContainerEngine/seedRecipe``) includes the lever: flipping it re-seeds
     /// reused containers so the file, not an agent-settable variable, moves the whole session.
-    public static func nashPolicySource(legacyShell: Bool = ContainerServiceSettings.legacyShell)
+    public static func hydrashellPolicySource(legacyShell: Bool = ContainerServiceSettings.legacyShell)
         -> String
     {
         """
-        # nash operator policy — written by Nucleic (docs/NASH.md §4.3). nash reads its
+        # hydrashell operator policy — written by Nucleic (docs/HYDRASHELL.md §4.3). hydrashell reads its
         # levers only from this file: it is root-owned and the agent's environment is not.
         # Editing it by hand is an operator action; nothing an agent's command sets in the
         # environment reaches these.
@@ -275,33 +275,33 @@ public enum CommandInterceptor {
         """
     }
 
-    /// The `sh` snippet that installs ``nashPolicySource(legacyShell:)`` at ``nashPolicyPath``.
-    /// Run as root from the container seed, so the file lands `root:root` — the ownership nash
-    /// checks before honoring a single line of it. `0644`: nash runs as the agent uid and has to
+    /// The `sh` snippet that installs ``hydrashellPolicySource(legacyShell:)`` at ``hydrashellPolicyPath``.
+    /// Run as root from the container seed, so the file lands `root:root` — the ownership hydrashell
+    /// checks before honoring a single line of it. `0644`: hydrashell runs as the agent uid and has to
     /// *read* it, so this is a trust boundary on **writes** only, and the file holds no secret.
-    public static func nashPolicyInstallScript(
+    public static func hydrashellPolicyInstallScript(
         legacyShell: Bool = ContainerServiceSettings.legacyShell
     ) -> String {
-        let policyB64 = base64(nashPolicySource(legacyShell: legacyShell))
+        let policyB64 = base64(hydrashellPolicySource(legacyShell: legacyShell))
         return """
-            mkdir -p \(nashPolicyDir) \
-            && printf %s \(shellQuote(policyB64)) | base64 -d > \(nashPolicyPath) \
-            && chown 0:0 \(nashPolicyPath) && chmod 0644 \(nashPolicyPath)
+            mkdir -p \(hydrashellPolicyDir) \
+            && printf %s \(shellQuote(policyB64)) | base64 -d > \(hydrashellPolicyPath) \
+            && chown 0:0 \(hydrashellPolicyPath) && chmod 0644 \(hydrashellPolicyPath)
             """
     }
 
-    /// Parent of ``nashPolicyPath``.
-    static let nashPolicyDir = "/etc/nucleic"
+    /// Parent of ``hydrashellPolicyPath``.
+    static let hydrashellPolicyDir = "/etc/nucleic"
 
     /// The argv for running a shell `command` inside a container under the agent shell
-    /// (docs/NASH.md §7.2): prefer nash when present (baked into the image or seeded), and
-    /// degrade transparently to `/bin/sh` when it isn't (custom images, pre-nash images —
+    /// (docs/HYDRASHELL.md §7.2): prefer hydrashell when present (baked into the image or seeded), and
+    /// degrade transparently to `/bin/sh` when it isn't (custom images, pre-hydrashell images —
     /// §7.6 "never refuse to run"). The command rides as `$0` of the probe script, so it needs
     /// no quoting and is passed to the chosen shell byte-for-byte.
     ///
     /// Under the ``ContainerServiceSettings/legacyShell`` rollback lever the preference inverts:
-    /// run the preserved real bash where the image has one (narOS divert), else plain `/bin/sh`
-    /// — which the seeded policy's `disable=1` (§4.3) makes safe even where `/bin/sh` IS nash.
+    /// run the preserved real bash where the image has one (hydrangeaOS divert), else plain `/bin/sh`
+    /// — which the seeded policy's `disable=1` (§4.3) makes safe even where `/bin/sh` IS hydrashell.
     public static func agentShellArgv(_ command: String) -> [String] {
         if ContainerServiceSettings.legacyShell {
             return [
@@ -312,39 +312,39 @@ public enum CommandInterceptor {
         }
         return [
             "/bin/sh", "-c",
-            "if [ -x \(nashPath) ]; then exec \(nashPath) -lc \"$0\"; else exec /bin/sh -lc \"$0\"; fi",
+            "if [ -x \(hydrashellPath) ]; then exec \(hydrashellPath) -lc \"$0\"; else exec /bin/sh -lc \"$0\"; fi",
             command,
         ]
     }
 
-    /// The **host** twin of ``agentShellArgv(_:)`` (docs/NASH.md §7.7.6), and simpler — no `/bin/sh`
-    /// shim layer to route through: `[bundled nash, "-c", command]` when the host shell is set to
-    /// nash (``HostShellSettings/nashEnabled``) and the app bundle carries the binary, else the
+    /// The **host** twin of ``agentShellArgv(_:)`` (docs/HYDRASHELL.md §7.7.6), and simpler — no `/bin/sh`
+    /// shim layer to route through: `[bundled hydrashell, "-c", command]` when the host shell is set to
+    /// hydrashell (``HostShellSettings/hydrashellEnabled``) and the app bundle carries the binary, else the
     /// historical `["/bin/zsh", "-lc", command]`. Degradation is silent and total (§7.6 doctrine —
     /// never refuse to run). `-c`, not `-lc`: with the ``LoginShellEnv`` snapshot injected there is
     /// nothing left for login sourcing to contribute, and skipping it is strictly faster than
     /// re-sourcing the user's rc files per command (§7.7.2). A per-call zsh escape hatch
     /// (`shell:"zsh"` on `host_exec`) rides `forceZsh`.
     public static func hostShellArgv(_ command: String, forceZsh: Bool = false) -> [String] {
-        if !forceZsh, HostShellSettings.nashEnabled, let nash = bundledNashPath() {
-            return [nash, "-c", command]
+        if !forceZsh, HostShellSettings.hydrashellEnabled, let hydrashell = bundledHydrashellPath() {
+            return [hydrashell, "-c", command]
         }
         return ["/bin/zsh", "-lc", command]
     }
 
-    /// The in-app-bundle host nash (docs/NASH.md §8: `Nucleic.app/Contents/MacOS/nash`, signed with
+    /// The in-app-bundle host hydrashell (docs/HYDRASHELL.md §8: `Nucleic.app/Contents/MacOS/hydrashell`, signed with
     /// the app; no installer, no `/usr/local/bin` write on the user's Mac). Dev/SwiftPM runs have no
-    /// app bundle, so they fall back to the `scripts/build-nash-macos.sh` output in the source tree —
-    /// same convention as `MacVMEngine.resolveNashBinary`. `nil` (→ zsh) when neither exists.
-    public static func bundledNashPath(bundle: Bundle = .main) -> String? {
-        let bundled = bundle.bundleURL.appendingPathComponent("Contents/MacOS/nash").path
+    /// app bundle, so they fall back to the `scripts/build-hydrashell-macos.sh` output in the source tree —
+    /// same convention as `MacVMEngine.resolveHydrashellBinary`. `nil` (→ zsh) when neither exists.
+    public static func bundledHydrashellPath(bundle: Bundle = .main) -> String? {
+        let bundled = bundle.bundleURL.appendingPathComponent("Contents/MacOS/hydrashell").path
         if FileManager.default.isExecutableFile(atPath: bundled) { return bundled }
         var dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
         for _ in 0..<6 {
             if FileManager.default.fileExists(
-                atPath: dir.appendingPathComponent("scripts/build-nash-macos.sh").path)
+                atPath: dir.appendingPathComponent("scripts/build-hydrashell-macos.sh").path)
             {
-                let dist = dir.appendingPathComponent("shell/dist/macos/nash").path
+                let dist = dir.appendingPathComponent("shell/dist/macos/hydrashell").path
                 return FileManager.default.isExecutableFile(atPath: dist) ? dist : nil
             }
             dir = dir.deletingLastPathComponent()
@@ -352,24 +352,24 @@ public enum CommandInterceptor {
         return nil
     }
 
-    /// Whether THIS process is itself running inside a narOS rootfs — `/etc/os-release` says
-    /// `ID=naros` (docs/NAROS.md §2.3). True for `nucleicd` on the `naros-runner` image
-    /// (NAROS.md N3), where the host-of-record container IS the agent sandbox
-    /// (`RunSpec.container = nil`) and `/bin/sh` is already nash via the base image's divert.
-    /// Host-run backends use this to wire the nash observation env — and register the report
+    /// Whether THIS process is itself running inside a hydrangeaOS rootfs — `/etc/os-release` says
+    /// `ID=hydrangeaos` (docs/HYDRANGEAOS.md §2.3). True for `nucleicd` on the `hydrangeaos-runner` image
+    /// (HYDRANGEAOS.md N3), where the host-of-record container IS the agent sandbox
+    /// (`RunSpec.container = nil`) and `/bin/sh` is already hydrashell via the base image's divert.
+    /// Host-run backends use this to wire the hydrashell observation env — and register the report
     /// routes — for otherwise-unsandboxed spawns: with no `ContainerSpec` there is no shim
     /// seeding on that surface, so the forced shell is its one interception layer
-    /// (docs/NASH.md §7.3). Always false on macOS (the user's real Mac is a non-goal,
-    /// NASH.md §1) and on non-narOS Linux hosts, where the emitted env would be inert anyway.
-    public static let hostIsNarOS: Bool = isNarOSRelease(
+    /// (docs/HYDRASHELL.md §7.3). Always false on macOS (the user's real Mac is a non-goal,
+    /// HYDRASHELL.md §1) and on non-hydrangeaOS Linux hosts, where the emitted env would be inert anyway.
+    public static let hostIsHydrangeaOS: Bool = isHydrangeaOSRelease(
         (try? String(contentsOfFile: "/etc/os-release", encoding: .utf8)) ?? "")
 
-    /// `ID=naros` parse of an os-release document (factored from ``hostIsNarOS`` for tests).
+    /// `ID=hydrangeaos` parse of an os-release document (factored from ``hostIsHydrangeaOS`` for tests).
     /// os-release values may be quoted; `ID_LIKE=debian` must not match.
-    static func isNarOSRelease(_ contents: String) -> Bool {
+    static func isHydrangeaOSRelease(_ contents: String) -> Bool {
         for line in contents.split(separator: "\n") where line.hasPrefix("ID=") {
             return line.dropFirst(3).trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
-                == "naros"
+                == "hydrangeaos"
         }
         return false
     }

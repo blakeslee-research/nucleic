@@ -12,14 +12,14 @@ import Foundation
 /// was a blunt answer: `echo … >> CHANGELOG.md` and `sed -i` are ordinary, legitimate shell, and
 /// refusing them costs the agent a round trip on work it had every right to do.
 ///
-/// Nucleic now has the stack to allow them *safely* instead (docs/NASH.md, docs/LOCKING.md §4):
+/// Nucleic now has the stack to allow them *safely* instead (docs/HYDRASHELL.md, docs/LOCKING.md §4):
 ///
 /// 1. **Before the command runs**, the approval gate asks this type which worktree files the
 ///    command writes and arbitrates exactly those paths — the same `arbitrate` seam Edit/Write use.
 ///    A contended file queues the Bash call just as it would queue an edit; a granted one lets the
 ///    command through holding real locks.
-/// 2. **After the command runs**, nash — the agent's own shell — reports the redirection it
-///    actually performed (NASH §5.2) with a resolved path. The host claims the lock for anything
+/// 2. **After the command runs**, hydrashell — the agent's own shell — reports the redirection it
+///    actually performed (HYDRASHELL §5.2) with a resolved path. The host claims the lock for anything
 ///    this static parse missed and lands the bytes into the trunk, so a shell write ends up tracked
 ///    exactly like a structured edit.
 ///
@@ -35,7 +35,7 @@ import Foundation
 ///
 /// **Every way of writing a file counts, not just redirection (2026-08-04).** This parse *is* the
 /// gate — a `Bash` call it reads as writing nothing is allowed to run with no lock at all, and
-/// nash cannot catch that later: nash observes redirections the *shell* performs, so bytes a child
+/// hydrashell cannot catch that later: hydrashell observes redirections the *shell* performs, so bytes a child
 /// process writes through its own descriptors leave no `redirect` event and never reach
 /// `AppStore.claimShellWrite`. A guard that models only `>` and `sed -i` therefore hands a denied
 /// agent a menu of one-line escapes, which is exactly what Codex sessions were found doing:
@@ -778,7 +778,7 @@ public enum WorktreeMutationGuard {
     // MARK: - Nested shells
 
     /// Shells whose `-c` payload is analyzed as a command line of its own.
-    private static let nestedShells: Set<String> = ["bash", "sh", "zsh", "dash", "ksh", "nash"]
+    private static let nestedShells: Set<String> = ["bash", "sh", "zsh", "dash", "ksh", "hydrashell"]
 
     /// The command string a nested shell invocation runs, from a bash-style `-c` (including the
     /// combined `-lc` / `-euc` forms), or nil when the invocation carries none.

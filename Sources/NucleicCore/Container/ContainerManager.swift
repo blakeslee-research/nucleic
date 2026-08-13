@@ -283,6 +283,13 @@ public actor ContainerManager {
     /// creation re-randomizes, and the whole map resets each app launch.
     private var physicalNames: [String: String] = [:]
 
+    /// Logical names whose container already has `cloudflared` installed this run — so the
+    /// "SSH over cloudflared" install costs one guest exec per container, not one per turn. Dropped
+    /// alongside ``physicalNames`` on teardown/recreate, which is exactly when the guest filesystem
+    /// holding the binary goes away (an idle stop or in-place restart keeps the rootfs clone, and
+    /// with it the install).
+    private var cloudflaredInstalled: Set<String> = []
+
     /// Invoked with a shared control container's **logical** name the moment that container is
     /// *permanently* removed (``teardownShared()`` / ``recreateShared()``), so the owner can release
     /// the container-scoped approval server and its control socket. Idle-stop / restart deliberately do
@@ -517,12 +524,43 @@ public actor ContainerManager {
             // physical name; callers keep using the stable logical name (returned here).
             let phys = materializePhysical(spec.name)
             let (_, gateway) = try await engine.ensureRunning(spec.renamed(phys))
+            if spec.installCloudflared { await ensureCloudflared(logical: spec.name, physical: phys) }
             return (spec.name, gateway)
         } catch {
             // Roll back the activity bump so a failed start doesn't pin the container busy.
             finishBookkeeping(spec.name)
             throw error
         }
+    }
+
+    /// Put `cloudflared` in the container for a project with "SSH over cloudflared" on, before the
+    /// turn's first command runs — the ssh configs written into the session's home name it by
+    /// absolute path, so it has to exist by the time git or the agent opens a connection.
+    ///
+    /// Runs here, on the start path, rather than in the image or the fresh-clone seed: the shared
+    /// control container is long-lived and its rootfs was cloned long before anyone ticked the
+    /// checkbox, so a seed-time install would never reach it. The script is idempotent (it exits
+    /// early when the binary is already there) and memoized per container, so the steady-state cost
+    /// is nothing. Best-effort: a failed download is logged and the turn proceeds — ssh then fails
+    /// with cloudflared's own "no such file" against the ProxyCommand, which is a far more legible
+    /// failure than refusing to start the container.
+    private func ensureCloudflared(logical: String, physical phys: String) async {
+        guard !cloudflaredInstalled.contains(logical) else { return }
+        let result = await engine.runCapturing(
+            name: phys,
+            argv: ["sh", "-c", CloudflaredSSH.installScript()],
+            env: [
+                "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                "HOME": "/root",
+            ],
+            uid: 0, gid: 0)
+        guard let result, result.exitCode == 0 else {
+            containerHealthLog.error(
+                "cloudflared install failed in \(phys, privacy: .public): \(result?.output ?? "container not running", privacy: .public)"
+            )
+            return
+        }
+        cloudflaredInstalled.insert(logical)
     }
 
     /// Run `argv` inside the named container, returning a process handle (forwards to the engine;
@@ -785,6 +823,7 @@ public actor ContainerManager {
         idleTimeouts[name] = nil
         let removed = await engine.remove(name: physical(name))
         physicalNames[name] = nil
+        cloudflaredInstalled.remove(name)
         return removed
     }
 
@@ -809,6 +848,7 @@ public actor ContainerManager {
         idleTimeouts[name] = nil
         let removed = await engine.remove(name: physical(name))
         physicalNames[name] = nil
+        cloudflaredInstalled.remove(name)
         return removed ? nil : name
     }
 
@@ -826,6 +866,7 @@ public actor ContainerManager {
             idleTimeouts[name] = nil
             await engine.remove(name: physical(name))
             physicalNames[name] = nil  // next creation re-randomizes
+            cloudflaredInstalled.remove(name)
             await onSharedContainerRemoved?(name)  // release the container-scoped approval server + socket
         }
     }
@@ -860,6 +901,42 @@ public actor ContainerManager {
                 logicalName: logical, running: running))
         }
         return out
+    }
+
+    /// Every container materialized during this app run, including stopped clones retained for a
+    /// later turn. This is the superset needed by Systems: shared boxes, per-session sandboxes, and
+    /// session-owned `linux_container` scratch boxes all pass through `ensureRunning` and therefore
+    /// have an entry here. Runtime checks fan out because one unresponsive guest must not serialize
+    /// the whole sidebar.
+    func materializedContainers() async -> [MaterializedContainerEntry] {
+        let candidates = physicalNames.map {
+            (logicalName: $0.key, physicalName: $0.value)
+        }
+        let engine = self.engine
+        return await withTaskGroup(of: MaterializedContainerEntry?.self) { group in
+            for candidate in candidates {
+                group.addTask {
+                    let running = await engine.isRunning(candidate.physicalName)
+                    let exists: Bool
+                    if running {
+                        exists = true
+                    } else {
+                        exists = await engine.containerExists(candidate.physicalName)
+                    }
+                    guard exists else { return nil }
+                    return MaterializedContainerEntry(
+                        logicalName: candidate.logicalName,
+                        physicalName: candidate.physicalName,
+                        running: running)
+                }
+            }
+
+            var entries: [MaterializedContainerEntry] = []
+            for await entry in group {
+                if let entry { entries.append(entry) }
+            }
+            return entries.sorted { $0.logicalName < $1.logicalName }
+        }
     }
 
     /// Each container probe gets this independent wall-clock budget. It is slightly larger than the
@@ -1315,6 +1392,7 @@ public actor ContainerManager {
             idleTimeouts[name] = nil
             await engine.remove(name: physical(name))
             physicalNames[name] = nil  // force a fresh random name on the next creation
+            cloudflaredInstalled.remove(name)
             await onSharedContainerRemoved?(name)  // release the container-scoped approval server + socket
         }
         await engine.removeDefaultRootfs()

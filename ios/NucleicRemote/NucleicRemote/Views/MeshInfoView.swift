@@ -1,10 +1,10 @@
 import SwiftUI
 import NucleicProtocol
 
-/// The phone's **Mesh Info** screen — the iOS analogue of the Mac's Covalence Mesh Viewer, reached
+/// The phone's **Mesh Info** screen — the iOS analogue of the Mac's Hydrangea Mesh Viewer, reached
 /// from Settings ▸ Mesh ▸ "Mesh info". A read-only diagnostics surface over the mesh as this phone
 /// sees it: overall connection health, the Macs this phone is directly paired with (live status +
-/// transport), the mesh's runner-presence cards (the Covalence dispatch candidate pool with capacity /
+/// transport), the mesh's runner-presence cards (the Hydrangea dispatch candidate pool with capacity /
 /// projects), and a live tail of fleet activity. Structural metadata only — never prompt/draft
 /// content, matching the Mac viewer's redaction invariant.
 ///
@@ -75,7 +75,7 @@ struct MeshInfoView: View {
             } header: {
                 Text("Runner capacity")
             } footer: {
-                Text("Hosts advertising capacity for Covalence-dispatched chats, and the projects "
+                Text("Hosts advertising capacity for Hydrangea-dispatched chats, and the projects "
                      + "they hold.")
             }
         }

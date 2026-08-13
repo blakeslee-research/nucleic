@@ -1,4 +1,4 @@
-# naros-vm DESKTOP flavor — Debian package list (NAROS.md §7.4, milestone N5).
+# hydrangeaos-vm DESKTOP flavor — Debian package list (HYDRANGEAOS.md §7.4, milestone N5).
 #
 # Built entirely from a pinned Debian FORKY snapshot (build-rootfs.sh maps vm-desktop→forky)
 # because forky ships GNOME 50 / Mutter 50 — the compositor the semantic agent targets —
@@ -7,7 +7,7 @@
 # The GNOME 50 stack is BAKED here at build time (not pulled at firstboot): the whole desktop
 # rootfs is one CI-built pocket, so a base build never drags ~1.5 GB from snapshot.debian.org.
 # These are apt --include'd (dependencies resolved from forky); the Nucleic layer + tier metas
-# configure last (vm-desktop.late-pkgs) so the nash divert stays the final step.
+# configure last (vm-desktop.late-pkgs) so the hydrashell divert stays the final step.
 #
 # No linux-image — external kernel + its modules ride the two-phase payload (LINUX_VM.md).
 
@@ -52,7 +52,7 @@ gir1.2-atspi-2.0
 # only, and this rootfs is arm64-only (the guest runs on Virtualization.framework), so there is no
 # arm64 CfT build to bake. Debian's chromium is the same Blink/V8 engine built natively for arm64,
 # so `open_browser "chrome"` resolves to a real Chromium on both guests. Launched with
-# --force-renderer-accessibility so its AT-SPI tree is populated for ax_* (see naros-desktop-config).
+# --force-renderer-accessibility so its AT-SPI tree is populated for ax_* (see hydrangeaos-desktop-config).
 firefox-esr
 chromium
 fonts-dejavu-core

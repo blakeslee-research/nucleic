@@ -1,0 +1,373 @@
+import Foundation
+import HydrangeaProtocol
+import HydrangeaMesh
+
+/// A serializable view of the currently armed one-time pairing secret.
+public struct HydrangeaPairingWindow: Codable, Sendable, Equatable {
+    public let id: UUID
+    public let qrString: String
+    public let openedAt: Date
+
+    public init(id: UUID, qrString: String, openedAt: Date) {
+        self.id = id
+        self.qrString = qrString
+        self.openedAt = openedAt
+    }
+}
+
+/// A Mac pairing decision presented to the host app. `requestID`, not `deviceID`, is the local
+/// correlation key so a stale answer cannot approve a later request from the same device.
+public struct HydrangeaInboundPairingRequest: Codable, Sendable, Equatable {
+    public let requestID: UUID
+    public let deviceID: String
+    public let label: String
+    public let requestedAt: Date
+    public let deadline: Date
+
+    public init(
+        requestID: UUID,
+        deviceID: String,
+        label: String,
+        requestedAt: Date,
+        deadline: Date
+    ) {
+        self.requestID = requestID
+        self.deviceID = deviceID
+        self.label = label
+        self.requestedAt = requestedAt
+        self.deadline = deadline
+    }
+}
+
+/// The host app's answer to one inbound pairing request.
+public struct HydrangeaInboundPairingResponse: Codable, Sendable, Equatable {
+    public let requestID: UUID
+    public let approved: Bool
+
+    public init(requestID: UUID, approved: Bool) {
+        self.requestID = requestID
+        self.approved = approved
+    }
+}
+
+/// Why an inbound confirmation ceased to be actionable.
+public enum HydrangeaInboundPairingCloseReason: String, Codable, Sendable, Equatable, CaseIterable {
+    case approved
+    case declined
+    case timedOut
+    case pairingWindowClosed
+    case serverRestarted
+    case serverStopped
+    case superseded
+}
+
+/// The public, serializable paired-device projection. It deliberately mirrors the durable fields
+/// of the mesh-internal `PairedDevice` without exposing that store model as SDK vocabulary.
+public struct HydrangeaPairedDevice: Codable, Sendable, Equatable {
+    public let deviceID: String
+    public let label: String
+    public let staticPublicKey: Data
+    public let scope: DeviceScope
+    public let pushToken: String?
+    public let pairedAt: Date
+    public let lastSeenAt: Date?
+    public let kind: PeerKind
+    public let capabilities: PeerCapabilities
+    public let addresses: PeerAddresses?
+    public let relayMembershipToken: String?
+    public let relayURL: String?
+
+    public init(
+        deviceID: String,
+        label: String,
+        staticPublicKey: Data,
+        scope: DeviceScope,
+        pushToken: String? = nil,
+        pairedAt: Date,
+        lastSeenAt: Date? = nil,
+        kind: PeerKind,
+        capabilities: PeerCapabilities,
+        addresses: PeerAddresses? = nil,
+        relayMembershipToken: String? = nil,
+        relayURL: String? = nil
+    ) {
+        self.deviceID = deviceID
+        self.label = label
+        self.staticPublicKey = staticPublicKey
+        self.scope = scope
+        self.pushToken = pushToken
+        self.pairedAt = pairedAt
+        self.lastSeenAt = lastSeenAt
+        self.kind = kind
+        self.capabilities = capabilities
+        self.addresses = addresses
+        self.relayMembershipToken = relayMembershipToken
+        self.relayURL = relayURL
+    }
+}
+
+struct HydrangeaPairingHints: Sendable {
+    let lanHost: String?
+    let lanPort: UInt16?
+    let transport: SyncTransportHint?
+    let tailnetHost: String?
+    let tailnetPort: UInt16?
+    let relay: WireRelayMembership?
+}
+
+final class HydrangeaPendingInboundPairing: @unchecked Sendable {
+    let generationID: UInt64
+    let request: HydrangeaInboundPairingRequest
+    let continuation: CheckedContinuation<Bool, Never>
+    var timeoutTask: Task<Void, Never>?
+
+    init(
+        generationID: UInt64,
+        request: HydrangeaInboundPairingRequest,
+        continuation: CheckedContinuation<Bool, Never>
+    ) {
+        self.generationID = generationID
+        self.request = request
+        self.continuation = continuation
+    }
+}
+
+enum HydrangeaNodeOperationError: Error, Sendable {
+    case serverUnavailable
+    case superseded
+}
+
+extension HydrangeaNode {
+    func openServerPairingWindow(
+        expectedGenerationID: UInt64? = nil
+    ) async throws -> HydrangeaPairingWindow {
+        guard let committed = currentCommittedServer(
+            expectedGenerationID: expectedGenerationID)
+        else {
+            throw HydrangeaNodeOperationError.serverUnavailable
+        }
+        if pairingWindowSnapshot != nil {
+            await closePairingState(reason: .superseded, cancelHostSecret: true)
+        }
+        guard currentCommittedServer(
+            expectedGenerationID: committed.generationID) != nil
+        else {
+            throw HydrangeaNodeOperationError.superseded
+        }
+
+        let hints = await committed.transports.pairingHints(
+            identityHostID: committed.identity.hostID)
+        guard currentCommittedServer(
+            expectedGenerationID: committed.generationID) != nil
+        else {
+            throw HydrangeaNodeOperationError.superseded
+        }
+        let payload = await committed.host.beginPairing(
+            lanHost: hints.lanHost,
+            lanPort: hints.lanPort,
+            transport: hints.transport,
+            tailnetHost: hints.tailnetHost,
+            tailnetPort: hints.tailnetPort,
+            relay: hints.relay)
+        let qrString: String
+        do {
+            qrString = try payload.qrString()
+        } catch {
+            await committed.host.cancelPairing()
+            throw error
+        }
+        guard currentCommittedServer(
+            expectedGenerationID: committed.generationID) != nil
+        else {
+            await committed.host.cancelPairing()
+            throw HydrangeaNodeOperationError.superseded
+        }
+
+        let window = HydrangeaPairingWindow(
+            id: UUID(),
+            qrString: qrString,
+            openedAt: serverDependencies.clock.now())
+        pairingWindowSnapshot = window
+        pairingWindowGenerationID = committed.generationID
+        eventsContinuation.yield(.pairingWindowChanged(window))
+        await publishCurrentServerDiagnostics()
+        return window
+    }
+
+    func requestInboundPairing(
+        generationID: UInt64,
+        deviceID: String,
+        label: String
+    ) async -> Bool {
+        guard currentCommittedServer(expectedGenerationID: generationID) != nil else {
+            return false
+        }
+        if configuration.inboundPairingPolicy == .autoApprove { return true }
+        guard pendingInboundPairing == nil,
+              pairingWindowSnapshot != nil,
+              pairingWindowGenerationID == generationID
+        else { return false }
+
+        let requestedAt = serverDependencies.clock.now()
+        let request = HydrangeaInboundPairingRequest(
+            requestID: UUID(),
+            deviceID: deviceID,
+            label: label,
+            requestedAt: requestedAt,
+            deadline: requestedAt.addingTimeInterval(120))
+        let clock = serverDependencies.clock
+        return await withCheckedContinuation { continuation in
+            let pending = HydrangeaPendingInboundPairing(
+                generationID: generationID,
+                request: request,
+                continuation: continuation)
+            pendingInboundPairing = pending
+            eventsContinuation.yield(.inboundPairingRequested(request))
+            pending.timeoutTask = Task { [weak self, weak pending] in
+                do { try await clock.sleep(.seconds(120)) }
+                catch { return }
+                guard let self, let pending else { return }
+                await self.timeoutInboundPairing(
+                    requestID: pending.request.requestID,
+                    generationID: pending.generationID)
+            }
+            Task { [host = delegates.host] in
+                await host.inboundPairingConfirmationRequested(request)
+            }
+        }
+    }
+
+    func timeoutInboundPairing(requestID: UUID, generationID: UInt64) async {
+        guard pendingInboundPairing?.request.requestID == requestID,
+              pendingInboundPairing?.generationID == generationID
+        else { return }
+        await resolveInboundPairing(approved: false, reason: .timedOut)
+    }
+
+    func respondToInboundPairing(
+        generationID: UInt64,
+        deviceID: String,
+        approved: Bool
+    ) async {
+        guard pendingInboundPairing?.generationID == generationID,
+              pendingInboundPairing?.request.deviceID == deviceID
+        else { return }
+        await resolveInboundPairing(
+            approved: approved,
+            reason: approved ? .approved : .declined)
+    }
+
+    func resolveInboundPairing(
+        approved: Bool,
+        reason: HydrangeaInboundPairingCloseReason
+    ) async {
+        guard let pending = pendingInboundPairing else { return }
+        pendingInboundPairing = nil
+        pending.timeoutTask?.cancel()
+        pending.continuation.resume(returning: approved)
+        eventsContinuation.yield(.inboundPairingClosed(
+            requestID: pending.request.requestID,
+            reason: reason))
+        await delegates.host.inboundPairingConfirmationClosed(
+            requestID: pending.request.requestID,
+            reason: reason)
+    }
+
+    func closePairingState(
+        reason: HydrangeaInboundPairingCloseReason,
+        cancelHostSecret: Bool
+    ) async {
+        let host = committedServer?.host
+        let pending = pendingInboundPairing
+        pendingInboundPairing = nil
+        pending?.timeoutTask?.cancel()
+        let hadWindow = pairingWindowSnapshot != nil
+        pairingWindowSnapshot = nil
+        pairingWindowGenerationID = nil
+
+        if cancelHostSecret { await host?.cancelPairing() }
+        if let pending {
+            pending.continuation.resume(returning: false)
+            eventsContinuation.yield(.inboundPairingClosed(
+                requestID: pending.request.requestID,
+                reason: reason))
+            await delegates.host.inboundPairingConfirmationClosed(
+                requestID: pending.request.requestID,
+                reason: reason)
+        }
+        if hadWindow {
+            eventsContinuation.yield(.pairingWindowChanged(nil))
+            await publishCurrentServerDiagnostics()
+        }
+    }
+
+    func refreshPairedDevices(expectedGenerationID: UInt64? = nil) async {
+        guard let committed = currentCommittedServer(
+            expectedGenerationID: expectedGenerationID)
+        else { return }
+        let devices = (await committed.host.pairedDevices())
+            .map(HydrangeaPairedDevice.init)
+            .sorted { $0.pairedAt < $1.pairedAt }
+        guard currentCommittedServer(
+            expectedGenerationID: committed.generationID) != nil
+        else { return }
+        let changed = devices != pairedDeviceSnapshot
+        pairedDeviceSnapshot = devices
+        await publishCurrentServerDiagnostics()
+        if changed { eventsContinuation.yield(.pairedDevicesChanged(devices)) }
+        await serverDependencies.migrationHook.nodePairedDevicesChanged(devices)
+    }
+
+    func localAddresses(generationID: UInt64) async -> PeerAddresses? {
+        guard let committedServer = currentCommittedServer(
+            expectedGenerationID: generationID)
+        else { return nil }
+        return await committedServer.transports.localAddresses(
+            identityHostID: committedServer.identity.hostID)
+    }
+
+    func peerSummaries(generationID: UInt64) async -> [PeerSummary] {
+        guard let committedServer = currentCommittedServer(
+            expectedGenerationID: generationID)
+        else { return [] }
+        async let inbound = committedServer.host.connectedDeviceIDs()
+        let onlineInbound = await inbound
+        let outboundOnline: Set<String>
+        if clientOwnership == .nodeOwned {
+            outboundOnline = Set(peerSnapshot?.peers.filter(\.connected).map(\.deviceID) ?? [])
+        } else {
+            outboundOnline = Set(await serverDependencies.compatibilityBridge.peerSummaries()
+                .filter(\.online).map(\.deviceID))
+        }
+        return (await committedServer.store.all())
+            .sorted { $0.pairedAt < $1.pairedAt }
+            .map { device in
+                PeerSummary(
+                    deviceID: device.deviceID,
+                    label: device.label,
+                    kind: device.kind,
+                    capabilities: device.capabilities,
+                    online: onlineInbound.contains(device.deviceID)
+                        || outboundOnline.contains(device.deviceID),
+                    lastSeenAt: device.lastSeenAt)
+            }
+    }
+}
+
+private extension HydrangeaPairedDevice {
+    init(_ device: PairedDevice) {
+        self.init(
+            deviceID: device.deviceID,
+            label: device.label,
+            staticPublicKey: device.staticPublicKey,
+            scope: device.scope,
+            pushToken: device.pushToken,
+            pairedAt: device.pairedAt,
+            lastSeenAt: device.lastSeenAt,
+            kind: device.kind,
+            capabilities: device.capabilities,
+            addresses: device.addresses,
+            relayMembershipToken: device.relayMembershipToken,
+            relayURL: device.relayURL)
+    }
+}

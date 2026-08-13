@@ -211,13 +211,13 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
     /// nothing), which is what makes timeout-retry safe. Optional/additive: an older host
     /// ignores it (and simply never acks — such hosts aren't Mesh candidates).
     public let requestID: String?
-    /// Covalence (mesh work queue): the device this chat was dispatched FROM when the user chose
-    /// the "Covalence" run target. Non-nil ⇒ the session is *Covalence-managed*: the owning host keeps
+    /// Hydrangea: the device this chat was dispatched FROM when the user chose
+    /// the "Hydrangea" run target. Non-nil ⇒ the session is *Hydrangea-managed*: the owning host keeps
     /// it on the optimal mesh host between turns (rebalancing via session transfer), and neither
-    /// dispatch nor rebalancing may ever place it on this device — "Covalence" means "anywhere on
+    /// dispatch nor rebalancing may ever place it on this device — "Hydrangea" means "anywhere on
     /// the mesh but here". Optional/additive: an older host ignores it and simply runs the chat
     /// unmanaged.
-    public let covalenceOriginDeviceID: String?
+    public let hydrangeaOriginDeviceID: String?
     /// The Intelligence rail's stop (`IntelligenceLevel.rawValue`) the remote composer was set to.
     /// Current clients also send the concrete `model`/`effort` from the host-projected route they
     /// displayed: the explicit pair is launch authority, while this value preserves the rail's
@@ -231,7 +231,7 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
         projectID: ProjectID, message: String, model: String? = nil, effort: String? = nil,
         baseBranch: String? = nil, useWorktree: Bool = true, auto: Bool? = nil,
         attachments: [WireAttachment] = [], requestID: String? = nil,
-        covalenceOriginDeviceID: String? = nil, intelligence: Int? = nil
+        hydrangeaOriginDeviceID: String? = nil, intelligence: Int? = nil
     ) {
         self.projectID = projectID
         self.message = message
@@ -242,16 +242,18 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
         self.auto = auto
         self.attachments = attachments
         self.requestID = requestID
-        self.covalenceOriginDeviceID = covalenceOriginDeviceID
+        self.hydrangeaOriginDeviceID = hydrangeaOriginDeviceID
         self.intelligence = intelligence
     }
 
     private enum CodingKeys: String, CodingKey {
         case projectID, message, model, effort, baseBranch, useWorktree, auto, attachments
-        case requestID, covalenceOriginDeviceID, intelligence
-        // Legacy wire key from before the Carbon→Covalence network rename. Decoded as a
-        // fallback and dual-emitted during the transition so a mixed-version mesh interops.
-        case legacyCovalenceOriginDeviceID = "carbonOriginDeviceID"
+        case requestID, intelligence
+        // Pinned to its pre-Hydrangea spelling — the wire key predates the rename.
+        case hydrangeaOriginDeviceID = "covalenceOriginDeviceID"
+        // Older wire key still emitted by peers from two renames ago. Decoded as a fallback and
+        // dual-emitted during the transition so a mixed-version mesh interops.
+        case legacyHydrangeaOriginDeviceID = "carbonOriginDeviceID"
     }
 
     public init(from decoder: Decoder) throws {
@@ -266,8 +268,8 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
         // Older senders omit `attachments` — default to none rather than failing to decode.
         attachments = try c.decodeIfPresent([WireAttachment].self, forKey: .attachments) ?? []
         requestID = try c.decodeIfPresent(String.self, forKey: .requestID)
-        covalenceOriginDeviceID = try c.decodeIfPresent(String.self, forKey: .covalenceOriginDeviceID)
-            ?? c.decodeIfPresent(String.self, forKey: .legacyCovalenceOriginDeviceID)
+        hydrangeaOriginDeviceID = try c.decodeIfPresent(String.self, forKey: .hydrangeaOriginDeviceID)
+            ?? c.decodeIfPresent(String.self, forKey: .legacyHydrangeaOriginDeviceID)
         intelligence = try c.decodeIfPresent(Int.self, forKey: .intelligence)
     }
 
@@ -284,10 +286,10 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
         // to the pre-attachment wire form.
         if !attachments.isEmpty { try c.encode(attachments, forKey: .attachments) }
         try c.encodeIfPresent(requestID, forKey: .requestID)
-        try c.encodeIfPresent(covalenceOriginDeviceID, forKey: .covalenceOriginDeviceID)
+        try c.encodeIfPresent(hydrangeaOriginDeviceID, forKey: .hydrangeaOriginDeviceID)
         try c.encodeIfPresent(intelligence, forKey: .intelligence)
         // Dual-emit the legacy key so pre-rename peers still read the origin marker.
-        try c.encodeIfPresent(covalenceOriginDeviceID, forKey: .legacyCovalenceOriginDeviceID)
+        try c.encodeIfPresent(hydrangeaOriginDeviceID, forKey: .legacyHydrangeaOriginDeviceID)
     }
 }
 

@@ -107,7 +107,7 @@ extension MacVMEngine {
             let detail = step.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
             baseProgress = MacVMBaseProgress(
                 phase: .provisioning, fraction: nil,
-                detail: detail.isEmpty ? "Installing the narOS desktop + toolchain" : detail)
+                detail: detail.isEmpty ? "Installing the hydrangeaOS desktop + toolchain" : detail)
             try? await Task.sleep(nanoseconds: 5_000_000_000)
         }
         throw linuxProvisionFailure(
@@ -285,10 +285,10 @@ extension MacVMEngine {
     // MARK: - Provisioning payload + bootstrap initramfs
 
     /// Stage the phase-1 provisioning payload into a temp directory (packed into the payload disk by
-    /// ``makePayloadDiskImage``): the narOS-vm rootfs tarball, the provisioning script + systemd units,
+    /// ``makePayloadDiskImage``): the hydrangeaOS-vm rootfs tarball, the provisioning script + systemd units,
     /// and the **kernel modules** matching the external kernel (baked into the rootfs by the bootstrap —
     /// the minimal rootfs ships none, and modern kernels modularize vsock/gpu). The guest *agents* are
-    /// not here: they come baked into the rootfs from the narOS apt pool.
+    /// not here: they come baked into the rootfs from the hydrangeaOS apt pool.
     func stageProvisioningPayload(rootfsTarball: URL, kernel: URL) async throws -> URL {
         let fm = FileManager.default
         let dir = storageRoot.appendingPathComponent("linux-prov-payload", isDirectory: true)
@@ -325,7 +325,7 @@ extension MacVMEngine {
         }
         // NOTE: no guest-agent binaries ride in this payload. The vsock control agent, the AT-SPI
         // semantic agent (docs/LINUX_VM_SEMANTIC_AGENT.md) and the Mutter geometry helper are all baked
-        // into the rootfs from the narOS apt pool (os/mkimage/profiles/vm*.naros-pkgs). The host used to
+        // into the rootfs from the hydrangeaOS apt pool (os/mkimage/profiles/vm*.hydrangeaos-pkgs). The host used to
         // additionally download them from GHCR and have the bootstrap overlay them, which gave the same
         // agent two independent sources that could silently diverge; apt is now the only one.
         try stageKernelModules(into: dir, kernel: kernel)
@@ -337,9 +337,9 @@ extension MacVMEngine {
     /// base boots an external kernel against a modules-less cloud rootfs; without these the in-guest
     /// agent can't bind AF_VSOCK (module) and the desktop has no virtio_gpu.
     private func stageKernelModules(into dir: URL, kernel: URL) throws {
-        // The modules must match the EXTERNAL kernel (Ubuntu), NOT the narOS rootfs userland — so the
-        // manifest is its own pinned URL (NAROS.md §7.4), decoupled from the rootfs source (which is now
-        // a narOS OCI artifact, not the Ubuntu cloud tarball this used to derive the manifest from).
+        // The modules must match the EXTERNAL kernel (Ubuntu), NOT the hydrangeaOS rootfs userland — so the
+        // manifest is its own pinned URL (HYDRANGEAOS.md §7.4), decoupled from the rootfs source (which is now
+        // a hydrangeaOS OCI artifact, not the Ubuntu cloud tarball this used to derive the manifest from).
         let manifest = MacVMSettings.linuxModulesManifestURL
         let script = linuxAsset("scripts/fetch-kernel-modules.sh")
         guard FileManager.default.fileExists(atPath: script.path) else {

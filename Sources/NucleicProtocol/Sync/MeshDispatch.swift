@@ -121,7 +121,7 @@ public enum MeshDispatchScorer {
         }.map(\.pick)
     }
 
-    // MARK: - Between-turn rebalancing (Covalence)
+    // MARK: - Between-turn rebalancing (Hydrangea)
 
     /// Hysteresis margin for between-turn rebalancing: a candidate must beat the current owner's
     /// load ratio by MORE than this to justify moving the session. At the default denominator
@@ -137,11 +137,11 @@ public enum MeshDispatchScorer {
         Double(presence.activeSessionCount) / max(Double(presence.maxConcurrent ?? 8), 1)
     }
 
-    /// Where an idle Covalence-managed session should move between turns, if anywhere: the best
+    /// Where an idle Hydrangea-managed session should move between turns, if anywhere: the best
     /// eligible peer that beats the current owner's load by more than `rebalanceMargin`, or nil
     /// to stay put. Holders only (`cloneURL == nil` — a rebalance never clones a repo just to
     /// move a chat) and transfer-capable only (the move rides the session-transfer engine).
-    /// The caller pre-excludes itself and the session's Covalence origin device via `excluding`
+    /// The caller pre-excludes itself and the session's Hydrangea origin device via `excluding`
     /// (or by omitting them from `candidates`).
     public static func rebalanceTarget(
         current: RunnerPresence, candidates: [Candidate], project: ProjectDescriptor,

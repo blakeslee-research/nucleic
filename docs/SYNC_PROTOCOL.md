@@ -93,10 +93,10 @@ verification `src/relayToken.ts`, enrollment `src/relayEnroll.ts`.
   Without Relay admission, LAN and tailnet remain the ordinary direct candidates. The host
   registers with the relay whenever reachable.
 
-### 3.3 Direct upgrade (Covalence direct)
+### 3.3 Direct upgrade (Hydrangea direct)
 
 The relay is a metered pipe, so a relay session **upgrades in the background to a direct
-peer-to-peer path** when the network allows — "Covalence" is the whole internet path (direct
+peer-to-peer path** when the network allows — "Hydrangea" is the whole internet path (direct
 preferred, relay fallback), and the relay only brokers the first seconds of a session.
 
 - **Relay-first, then upgrade.** The session connects and completes the Noise handshake over

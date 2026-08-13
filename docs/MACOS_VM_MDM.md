@@ -167,7 +167,7 @@ them for Screen Recording.
 Nucleic already has every transport MDM needs:
 
 - **Host-driven base build over a VirtioFS automount** (`MacVMEngine+Provision.swift`,
-  `+Provision27.swift`): the first boot stages only nash, the native agent, its LaunchAgent, and
+  `+Provision27.swift`): the first boot stages only hydrashell, the native agent, its LaunchAgent, and
   account material at `/Volumes/My Shared Files/nucleic-provision`. Mode A uses a second automounted
   share for the **CA root, enrollment profile, and enroll script**. The complete provisioner runs on
   a third boot only after policy is verified; no pre-policy custom mount is attached.

@@ -11,6 +11,7 @@ import NucleicProtocol
 /// one the detail column shows, and the choice is remembered across launches.
 struct SettingsView: View {
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.dark.rawValue
+    @AppStorage(HighContrast.enabledKey) private var highContrast = false
     @AppStorage(AppTextSize.storageKey) private var textSizeRaw = AppTextSize.medium.rawValue
     /// Persists the last-open pane so reopening Settings returns you where you left off.
     @AppStorage("nucleic.settings.selectedPane") private var storedPane = SettingsPane.general.rawValue
@@ -76,6 +77,10 @@ struct SettingsView: View {
         // flexible.
         .frame(minWidth: 840, idealWidth: 840, maxWidth: 840, minHeight: 560, maxHeight: .infinity)
         .preferredColorScheme(appearance.colorScheme)
+        // Re-key on High Contrast the same way the main window does. This window used to get only
+        // the theme, so flipping the toggle recolored the main window while the pane the toggle
+        // actually lives in kept the old contrast — the toggle appearing not to take effect.
+        .id(HighContrast.sync(highContrast))
         .foregroundStyle(AppTheme.defaultText)
         .dynamicTypeSize(textSize.dynamicTypeSize)
         .background(SettingsWindowConfigurator(reapplyToken: (selection ?? .general).rawValue))
@@ -119,8 +124,7 @@ struct SettingsView: View {
         case .virtualMachines: MacVMSettingsTab()
         case .control: ControlSettingsTab()
         case .git: GitSettingsTab()
-        case .covalence: RemoteSettingsTab()
-        case .carbon: CarbonSettingsTab()
+        case .hydrangea: HydrangeaSettingsTab()
         }
     }
 }
@@ -138,9 +142,11 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
     case virtualMachines = 7
     case control = 8
     case git = 9
-    case covalence = 10
+    case hydrangea = 10
     case usage = 11
-    case carbon = 12
+    // 12 was a second pane back when Hydrangea's storage and its mesh were separate tabs. Retired
+    // rather than reused: an install that last closed Settings on 12 still has 12 persisted, and
+    // handing that number to an unrelated pane would drop those users somewhere arbitrary.
 
     var id: Int { rawValue }
 
@@ -156,9 +162,8 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
         case .virtualMachines: "Virtual Machines"
         case .control: "Control"
         case .git: "Git"
-        case .covalence: "Covalence"
+        case .hydrangea: "Hydrangea"
         case .usage: "Usage"
-        case .carbon: "Carbon"
         }
     }
 
@@ -174,9 +179,8 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
         case .virtualMachines: "desktopcomputer"
         case .control: "lock.shield"
         case .git: "arrow.triangle.branch"
-        case .covalence: "circle.dotted.and.circle"
+        case .hydrangea: "circle.dotted.and.circle"
         case .usage: "gauge.with.dots.needle.67percent"
-        case .carbon: "atom"
         }
     }
 }
@@ -208,10 +212,8 @@ private enum SettingsGroup: Int, Identifiable, CaseIterable {
         case .agents: [.agents, .usage, .intelligence]
         case .environments: [.sandbox, .virtualMachines]
         case .connectivity: [.git]
-        // Carbon (the data layer), Covalence (the transport it rides), and Control (mesh access)
-        // are Nucleic's backbone — grouped together, in dependency order: what's stored, how it
-        // moves, who may reach it.
-        case .core: [.carbon, .covalence, .control]
+        // Hydrangea is what everything else in Nucleic stands on, and Control is who may reach it.
+        case .core: [.hydrangea, .control]
         }
     }
 }
@@ -324,8 +326,10 @@ private struct AppearanceSettingsTab: View {
             }
 
             Section("Vision") {
+                // No `.onChange` hook to keep the rendered contrast in step: both scene roots key
+                // their tree on this same stored flag through `HighContrast.sync`, so writing it
+                // here is the whole update. The switch and the colors move off one value.
                 Toggle("High Contrast", isOn: $highContrast)
-                    .onChange(of: highContrast) { _, _ in HighContrast.refresh() }
                 Text("Widens the separation between text, panels, and borders for low vision: "
                      + "pure white or black window backgrounds, near-full-strength label colors, "
                      + "a stronger sidebar highlight, and heavier dividers. Independent of Color "
@@ -1088,9 +1092,9 @@ private struct MacVMSettingsTab: View {
                 LabeledContent("Base image") {
                     HStack(spacing: 3) {
                         Text(linuxDistroLabel(s))
-                        // The arrow reads as "there's more to this name" — narOS gets its own page.
+                        // The arrow reads as "there's more to this name" — hydrangeaOS gets its own page.
                         Link(destination: URL(
-                            string: "https://nucleic.blakeslee.xyz/features/naros.html")!) {
+                            string: "https://nucleic.blakeslee.xyz/technologies.html")!) {
                             Image(systemName: "arrow.up.right").imageScale(.small)
                         }
                     }
@@ -1106,7 +1110,7 @@ private struct MacVMSettingsTab: View {
                             detail: phase == baseProgress.phase ? baseProgress.detail : nil)
                     }
                 }
-                Text("This can take a while — downloading and assembling the narOS base, then "
+                Text("This can take a while — downloading and assembling the hydrangeaOS base, then "
                     + "installing the desktop and toolchain. It runs in the background; you can keep "
                     + "working.")
                     .settingsCaption()
@@ -1171,7 +1175,7 @@ private struct MacVMSettingsTab: View {
     /// ``baseStatusView`` for macOS.
     @ViewBuilder private func linuxBaseStatusView(_ status: MacVMBaseStatus) -> some View {
         if status.provisioned {
-            Label("Ready — narOS desktop guest (GNOME 50 + computer use).", systemImage: "checkmark.seal.fill")
+            Label("Ready — hydrangeaOS desktop guest (GNOME 50 + computer use).", systemImage: "checkmark.seal.fill")
                 .font(.caption).foregroundStyle(.green)
         } else {
             Label("Installed — firstboot provisioning incomplete; rebuild.",
@@ -1179,11 +1183,11 @@ private struct MacVMSettingsTab: View {
         }
     }
 
-    /// A friendly distro label for the installed Linux base (e.g. "narOS 26.07"), the Linux
+    /// A friendly distro label for the installed Linux base (e.g. "hydrangeaOS 26.07"), the Linux
     /// counterpart to the macOS "Installed guest macOS" version line.
     private func linuxDistroLabel(_ status: MacVMBaseStatus) -> String {
-        if let v = status.osVersion, !v.isEmpty { return "narOS \(v)" }
-        return "narOS"
+        if let v = status.osVersion, !v.isEmpty { return "hydrangeaOS \(v)" }
+        return "hydrangeaOS"
     }
 
     // MARK: - Shared sections (apply across both guests)
@@ -2373,7 +2377,7 @@ private struct ControlSettingsTab: View {
                         .disabled(store.codexLoginInProgress)
                         if store.codexLoginInProgress { ProgressView().controlSize(.small) }
                     }
-                    Text("Nucleic signs you in through your browser and writes `~/.codex/auth.json` \u{2014} no separate `codex login` terminal step. The login is kept in sync after each turn and shared to your other devices over Covalence.")
+                    Text("Nucleic signs you in through your browser and writes `~/.codex/auth.json` \u{2014} no separate `codex login` terminal step. The login is kept in sync after each turn and shared to your other devices over Hydrangea.")
                         .font(.caption).foregroundStyle(.secondary)
                     Button("Sign out of Codex on all devices…", role: .destructive) {
                         pendingMeshDelete = MeshCredentialDelete(
@@ -2419,7 +2423,7 @@ private struct ControlSettingsTab: View {
                         .disabled(store.grokLoginInProgress)
                         if store.grokLoginInProgress { ProgressView().controlSize(.small) }
                     }
-                    Text("Nucleic signs you in through your browser and writes `~/.grok/auth.json` \u{2014} no separate `grok login` terminal step. The login is kept in sync after each turn and shared to your other devices over Covalence.")
+                    Text("Nucleic signs you in through your browser and writes `~/.grok/auth.json` \u{2014} no separate `grok login` terminal step. The login is kept in sync after each turn and shared to your other devices over Hydrangea.")
                         .font(.caption).foregroundStyle(.secondary)
                     Button("Sign out of Grok on all devices…", role: .destructive) {
                         pendingMeshDelete = MeshCredentialDelete(
@@ -2637,7 +2641,7 @@ private struct ChatSettingsTab: View {
     @AppStorage(ArchivedWorktreeCleanupPolicy.storageKey) private var worktreeCleanupRaw = ArchivedWorktreeCleanupPolicy.fallback.rawValue
     @AppStorage(SessionDataRetentionPolicy.storageKey) private var dataRetentionRaw = SessionDataRetentionPolicy.fallback.rawValue
     @AppStorage(EphemeralChatPolicy.savedByDefaultKey) private var scratchSavedByDefault = true
-    @AppStorage(CarbonSettings.storageModeKey) private var carbonStorageModeRaw = CarbonStorageMode.optimize.rawValue
+    @AppStorage(HydrangeaSettings.storageModeKey) private var hydrangeaStorageModeRaw = HydrangeaStorageMode.optimize.rawValue
 
     private var submitMode: SubmitKeyMode { SubmitKeyMode(rawValue: submitKeyRaw) ?? .modifierSends }
     private var autoArchivePolicy: AutoArchivePolicy { AutoArchivePolicy(rawValue: autoArchiveRaw) ?? .fallback }
@@ -2647,8 +2651,8 @@ private struct ChatSettingsTab: View {
     private var dataRetentionPolicy: SessionDataRetentionPolicy {
         SessionDataRetentionPolicy(rawValue: dataRetentionRaw) ?? .fallback
     }
-    private var carbonStorageMode: CarbonStorageMode {
-        CarbonStorageMode(rawValue: carbonStorageModeRaw) ?? .optimize
+    private var hydrangeaStorageMode: HydrangeaStorageMode {
+        HydrangeaStorageMode(rawValue: hydrangeaStorageModeRaw) ?? .optimize
     }
 
     var body: some View {
@@ -2685,13 +2689,13 @@ private struct ChatSettingsTab: View {
                     ForEach(SessionDataRetentionPolicy.allCases) { Text($0.label).tag($0.rawValue) }
                 }
                 if dataRetentionPolicy != .never {
-                    Text(carbonStorageMode == .all
-                        ? "With Carbon keeping All Copies on this Mac, a chat archived this long "
+                    Text(hydrangeaStorageMode == .all
+                        ? "With Hydrangea keeping All Copies on this Mac, a chat archived this long "
                             + "has its data compressed — never deleted — and unpacks instantly "
                             + "the next time you open it."
                         : "A chat archived this long is permanently deleted, along with its "
-                            + "branch and transcript. Set Carbon to \u{201C}All Copies\u{201D} in "
-                            + "Settings \u{2192} Carbon to compress instead of delete.")
+                            + "branch and transcript. Set Hydrangea to \u{201C}All Copies\u{201D} in "
+                            + "Settings \u{2192} Hydrangea to compress instead of delete.")
                         .settingsCaption()
                 }
             }
@@ -2710,14 +2714,14 @@ private struct ChatSettingsTab: View {
         .onChange(of: autoArchiveRaw) { _, _ in pushDefaults() }
         .onChange(of: worktreeCleanupRaw) { _, _ in pushDefaults() }
         .onChange(of: dataRetentionRaw) { _, _ in pushDefaults() }
-        .onChange(of: carbonStorageModeRaw) { _, _ in pushDefaults() }
+        .onChange(of: hydrangeaStorageModeRaw) { _, _ in pushDefaults() }
     }
 
     private func pushDefaults() {
         store.autoArchiveIdleInterval = autoArchivePolicy.interval
         store.archivedWorktreeCleanupInterval = worktreeCleanupPolicy.interval
         store.sessionDataRetentionInterval = dataRetentionPolicy.interval
-        store.carbonFullStorageEnabled = carbonStorageMode == .all
+        store.hydrangeaFullStorageEnabled = hydrangeaStorageMode == .all
     }
 }
 
@@ -2748,6 +2752,8 @@ private struct AgentsSettingsTab: View {
     private var externalPluginModels = ExternalAgentIntegration.plugins.defaultModelSelection
     @AppStorage(ACPAgent.genericExecutableDefaultsKey) private var genericACPExecutable = ""
     @AppStorage(ACPAgent.genericArgumentsDefaultsKey) private var genericACPArguments = ""
+    @AppStorage(ContainerServiceSettings.gptViaClaudeEnabledKey) private var gptViaClaude = false
+    @AppStorage(ContainerServiceSettings.grokViaClaudeEnabledKey) private var grokViaClaude = false
 
     /// Live install + auth state per provider, populated by an async probe on appearance and
     /// re-run whenever this tab comes back into view (so logging in/out elsewhere reflects).
@@ -2894,13 +2900,19 @@ private struct AgentsSettingsTab: View {
                     }
                 }
                 .help("The model that plans the work and drives the workers. Deep runs at xhigh effort; Max runs at max.")
-                Picker("Worker model", selection: $defaultOrchestraWorkerModel) {
+                Picker("Worker model", selection: orchestraWorkerBinding) {
                     // Intelligent first, above the fixed SKUs it chooses among.
                     Text(ModelCatalog.intelligentWorkerDisplayName)
                         .tag(ModelCatalog.intelligentWorkerModel)
                     Divider()
-                    // Providers set apart by a separator, as in the composer's model menu.
-                    ForEach(Array(ModelCatalog.modelGroups.enumerated()), id: \.offset) { index, group in
+                    // Providers set apart by a separator, as in the composer's model menu. The
+                    // supervisor's own SKU is absent: it is reserved for the supervisor, so
+                    // offering it would promise a pin the spawn routes around.
+                    ForEach(
+                        Array(
+                            ModelCatalog.orchestraWorkerGroups(supervisor: defaultSupervisorModel)
+                                .enumerated()), id: \.offset
+                    ) { index, group in
                         if index > 0 { Divider() }
                         ForEach(group, id: \.self) { sku in
                             let badge = ModelCatalog.contextBadge(for: sku).map { Text(" \($0)").foregroundColor(.secondary) } ?? Text("")
@@ -2909,7 +2921,11 @@ private struct AgentsSettingsTab: View {
                         }
                     }
                 }
-                .help(ModelCatalog.intelligentWorkerBlurb)
+                .help(
+                    ModelCatalog.intelligentWorkerBlurb
+                        + " The supervisor's own model isn't offered — it stays reserved for the "
+                        + "supervisor, so a fan-out can't spend the conductor's allowance on its "
+                        + "own workers.")
                 Picker("Max concurrent workers", selection: $defaultOrchestraMaxWorkers) {
                     ForEach(ModelCatalog.orchestraMaxWorkerChoices, id: \.self) { count in
                         Text(count <= 0 ? "Unlimited" : "\(count)").tag(count)
@@ -2938,6 +2954,21 @@ private struct AgentsSettingsTab: View {
                 Text("Configure any command that speaks Agent Client Protocol over stdio. Arguments are split without invoking a shell; quotes and backslash escaping are supported.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+
+            Section("Claude Code harness") {
+                Toggle("Run GPT models in the Claude Code harness", isOn: $gptViaClaude)
+                Text(
+                    "Runs the model via the Claude Code CLI against your OpenAI credentials for "
+                        + "newly created sessions and workers. Anthropic-only features such as "
+                        + "server-side web search and prompt caching don't apply.")
+                    .settingsCaption()
+                Toggle("Run Grok models in the Claude Code harness", isOn: $grokViaClaude)
+                Text(
+                    "Runs the model via the Claude Code CLI against your xAI credentials for "
+                        + "newly created sessions and workers. Anthropic-only features such as "
+                        + "server-side web search and prompt caching don't apply.")
+                    .settingsCaption()
             }
 
             Section("Backend") {
@@ -3067,13 +3098,33 @@ private struct AgentsSettingsTab: View {
             set: { choice in
                 defaultSupervisorModel = choice.model
                 defaultSupervisorEffort = choice.effort
+                // Choosing a supervisor retires that SKU as a worker pin — it is about to
+                // disappear from the worker menu, and the spawn would route around it anyway.
+                // Move the pin to Intelligent here so the two rows never disagree.
+                defaultOrchestraWorkerModel = ModelCatalog.orchestraWorkerModel(
+                    stored: defaultOrchestraWorkerModel, supervisor: choice.model)
             })
+    }
+
+    /// The worker picker's selection. Reads through `orchestraWorkerModel(stored:supervisor:)` so a
+    /// stored SKU that is now the supervisor's shows as Intelligent rather than as a tag with no
+    /// matching row.
+    private var orchestraWorkerBinding: Binding<String> {
+        Binding(
+            get: {
+                ModelCatalog.orchestraWorkerModel(
+                    stored: defaultOrchestraWorkerModel, supervisor: defaultSupervisorModel)
+            },
+            set: { defaultOrchestraWorkerModel = $0 })
     }
 
     private func pushDefaults() {
         store.defaultSupervisorModel = defaultSupervisorModel
         store.defaultSupervisorEffort = defaultSupervisorEffort
-        store.defaultOrchestraWorkerModel = defaultOrchestraWorkerModel
+        // Normalized, so a stored pin that collides with the supervisor reaches the store as
+        // Intelligent rather than as a value the spawn would have to route around.
+        store.defaultOrchestraWorkerModel = ModelCatalog.orchestraWorkerModel(
+            stored: defaultOrchestraWorkerModel, supervisor: defaultSupervisorModel)
         store.defaultOrchestraMaxConcurrentWorkers = defaultOrchestraMaxWorkers
         store.defaultIntelligenceLevel =
             IntelligenceLevel(rawValue: defaultIntelligenceLevel) ?? .fallback
@@ -3166,7 +3217,7 @@ private struct IntelligenceSettingsTab: View {
                 Toggle("Summarize tool calls with AI", isOn: $summarizeToolCalls)
                 if summarizeToolCalls {
                     Picker("AI summarizes", selection: $toolSummaryScopeRaw) {
-                        Text("Nash commands only").tag(ToolSummaryScope.bashOnly.rawValue)
+                        Text("Shell commands only").tag(ToolSummaryScope.bashOnly.rawValue)
                         Text("All tool calls").tag(ToolSummaryScope.all.rawValue)
                     }
                 }
@@ -3201,12 +3252,13 @@ private struct IntelligenceSettingsTab: View {
     }
 }
 
-/// The "Covalence" tab: mesh, transport, relay, and runner settings. Covalence itself is a
-/// mandatory, always-on feature, so there is no enable/disable switch here.
-private struct RemoteSettingsTab: View {
+/// The mesh half of the Hydrangea pane: which work this Mac accepts from the rest of the mesh,
+/// how it's reachable, and the diagnostics for when the mesh misbehaves. Sections rather than a
+/// tab of its own — Hydrangea is one thing, so its storage and its reach are one pane.
+private struct HydrangeaMeshSections: View {
     @Environment(AppStore.self) private var store
     // Mesh participation knobs — moved here from the Agents tab so every cloud/mesh setting
-    // lives on the Covalence tab.
+    // lives on the Hydrangea pane.
     @AppStorage(MeshDispatchSettings.acceptsKey) private var acceptsMeshDispatch = true
     @AppStorage(MeshMessagingSettings.enabledKey) private var meshMessagingEnabled = false
     @AppStorage(MeshDebugLog.enabledKey) private var meshDebugLogging = false
@@ -3214,12 +3266,12 @@ private struct RemoteSettingsTab: View {
     @State private var exportingLogs = false
 
     var body: some View {
-        Form {
-            Section("Covalence dispatch") {
-                Toggle("Accept Covalence-dispatched chats", isOn: $acceptsMeshDispatch)
-                Text("Lets the composer's \"Covalence\" destination on your other devices "
+        Group {
+            Section("Dispatch") {
+                Toggle("Accept Hydrangea-dispatched chats", isOn: $acceptsMeshDispatch)
+                Text("Lets the composer's \"Hydrangea\" destination on your other devices "
                     + "auto-route new chats here when this host is the best fit — and lets "
-                    + "idle Covalence chats move here between turns when this host frees up.")
+                    + "idle Hydrangea chats move here between turns when this host frees up.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Toggle("Agent messaging across the mesh", isOn: $meshMessagingEnabled)
@@ -3236,17 +3288,25 @@ private struct RemoteSettingsTab: View {
 
             RemoteAccessSection()
 
-            // The escape hatch for when the mesh is stuck or Covalence won't come back up on its
-            // own. The viewer sits with it for the same reason: diagnosing a stuck mesh is exactly
-            // when you need it.
+            // The escape hatch for when the mesh is stuck or Hydrangea won't come back up on its
+            // own. The viewers sit with it for the same reason: diagnosing a stuck mesh is exactly
+            // when you need them.
             Section {
                 Button {
-                    CovalenceMeshViewerWindowController.shared.open(store: store)
+                    HydrangeaViewerWindowController.shared.open(store: store)
                 } label: {
-                    Label("Open Covalence Mesh Viewer", systemImage: "waveform.path.ecg")
+                    Label("Open Hydrangea Viewer", systemImage: "square.stack.3d.up")
+                }
+                Text("Shows where your Copies live — which are stored on this Mac and "
+                    + "which on your other devices — with each project's durability at a glance.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Button {
+                    HydrangeaMeshViewerWindowController.shared.open(store: store)
+                } label: {
+                    Label("Open Hydrangea Mesh Viewer", systemImage: "waveform.path.ecg")
                 }
                 Text("Live mesh state, host health, and an event log of dispatch, rebalance, "
-                    + "and transfer decisions — for observing Covalence and diagnosing issues.")
+                    + "and transfer decisions — for observing Hydrangea and diagnosing issues.")
                     .font(.caption).foregroundStyle(.secondary)
                 Toggle("Mesh debug logging", isOn: $meshDebugLogging)
                 Text("Writes every mesh event — relay dials and failures, peer connects, "
@@ -3264,16 +3324,16 @@ private struct RemoteSettingsTab: View {
                 }
                 .disabled(exportingLogs)
                 Text("Saves one report with this Mac's mesh state and event trail plus the "
-                    + "Covalence cloud view: the relay room's connection log and the runner "
+                    + "Hydrangea cloud view: the relay room's connection log and the runner "
                     + "pool's status.")
                     .font(.caption).foregroundStyle(.secondary)
                 Button {
                     exportMeshLogs(detailed: true)
                 } label: {
-                    Label("Export Detailed Covalence Logs…", systemImage: "doc.text.magnifyingglass")
+                    Label("Export Detailed Hydrangea Logs…", systemImage: "doc.text.magnifyingglass")
                 }
                 .disabled(exportingLogs)
-                Text("Everything in the report above plus the Covalence internals: managed "
+                Text("Everything in the report above plus the Hydrangea internals: managed "
                     + "sessions and their rebalance cooldowns, every dispatch candidate with the "
                     + "load the scorer ranked it on, the parked queue, in-flight transfers, and "
                     + "one extra generation of the debug trail. For filing a bug.")
@@ -3281,28 +3341,29 @@ private struct RemoteSettingsTab: View {
                 Button(role: .destructive) {
                     confirmReset = true
                 } label: {
-                    Label("Reset Covalence…", systemImage: "arrow.counterclockwise")
+                    Label("Reset Hydrangea…", systemImage: "arrow.counterclockwise")
                 }
+            } header: {
+                Text("Diagnostics")
             } footer: {
                 Text("Wipes this Mac's local mesh identity, paired devices, and relay credentials, "
-                    + "then restarts Covalence with a fresh identity. For debugging, or when the mesh "
+                    + "then restarts Hydrangea with a fresh identity. For debugging, or when the mesh "
                     + "is stuck and nothing else fixes it. Every paired device will need to re-pair "
                     + "afterward.")
             }
             .confirmationDialog(
-                "Reset Covalence?", isPresented: $confirmReset, titleVisibility: .visible
+                "Reset Hydrangea?", isPresented: $confirmReset, titleVisibility: .visible
             ) {
-                Button("Reset Covalence", role: .destructive) {
-                    Task { await store.resetCovalenceMeshConfig() }
+                Button("Reset Hydrangea", role: .destructive) {
+                    Task { await store.resetHydrangeaMeshConfig() }
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
                 Text("This forgets every paired phone and Mac, deletes this Mac's mesh identity "
-                    + "and relay credentials, and restarts Covalence with a fresh identity. Nothing "
+                    + "and relay credentials, and restarts Hydrangea with a fresh identity. Nothing "
                     + "else on this Mac is affected. You'll need to re-pair devices afterward.")
             }
         }
-        .formStyle(.grouped)
     }
 
     /// Gather the mesh + cloud diagnostics report (async — it fetches the relay room log
@@ -3311,13 +3372,13 @@ private struct RemoteSettingsTab: View {
         exportingLogs = true
         Task {
             let report = detailed
-                ? await store.exportDetailedCovalenceDiagnostics()
+                ? await store.exportDetailedHydrangeaDiagnostics()
                 : await store.exportMeshDiagnostics()
             exportingLogs = false
             let panel = NSSavePanel()
             let stamp = Date().formatted(.iso8601.year().month().day().timeSeparator(.omitted))
             panel.nameFieldStringValue = detailed
-                ? "nucleic-covalence-detailed-\(stamp).txt"
+                ? "nucleic-hydrangea-detailed-\(stamp).txt"
                 : "nucleic-mesh-logs-\(stamp).txt"
             panel.canCreateDirectories = true
             // `begin()`, not `runModal()`: runModal parks the main thread in a nested modal
@@ -3330,24 +3391,27 @@ private struct RemoteSettingsTab: View {
     }
 }
 
-/// The **Carbon** pane. Carbon keeps encrypted, content-addressed **Copies** (the shards' brand
-/// name) of each project's uncommitted work replicated across the Covalence mesh, so a session
-/// survives a device dying — see `docs/CARBON_SHARDING.md`. The data layer itself ships in a later
-/// update; this pane persists the user's intent (storage role, budget, cadence, network policy) to
-/// the spec's `nucleic.carbon.*` keys so it's live the moment the backend lands, and offers the
-/// Carbon Viewer for inspecting where Copies live.
-private struct CarbonSettingsTab: View {
+/// The **Hydrangea** pane — one pane for the one technology Nucleic stands on: what this Mac
+/// keeps, what it accepts from your other machines, and how the two reach each other.
+///
+/// Hydrangea keeps encrypted, content-addressed **Copies** of each project's uncommitted work
+/// replicated across every machine you own, so a session survives a device dying — see
+/// `docs/HYDRANGEA_SHARDING.md`. The storage layer itself ships in a later update; this pane
+/// persists the user's intent (storage role, budget, cadence, network policy) to the spec's
+/// `nucleic.hydrangea.*` keys so it's live the moment the backend lands. Mesh reach and
+/// diagnostics come from `HydrangeaMeshSections`.
+private struct HydrangeaSettingsTab: View {
     @Environment(AppStore.self) private var store
-    @AppStorage(CarbonSettings.storageModeKey) private var storageModeRaw = CarbonStorageMode.optimize.rawValue
-    @AppStorage(CarbonSettings.diskCapGiBKey) private var diskCapGiB = CarbonSettings.diskCapGiBDefault
-    @AppStorage(CarbonSettings.snapshotSecondsKey) private var snapshotSeconds = CarbonSettings.snapshotSecondsDefault
-    @AppStorage(CarbonSettings.relayAllowedKey) private var relayAllowed = CarbonSettings.relayAllowedDefault
-    @AppStorage(CarbonSettings.paranoidModeKey) private var paranoidMode = CarbonSettings.paranoidModeDefault
+    @AppStorage(HydrangeaSettings.storageModeKey) private var storageModeRaw = HydrangeaStorageMode.optimize.rawValue
+    @AppStorage(HydrangeaSettings.diskCapGiBKey) private var diskCapGiB = HydrangeaSettings.diskCapGiBDefault
+    @AppStorage(HydrangeaSettings.snapshotSecondsKey) private var snapshotSeconds = HydrangeaSettings.snapshotSecondsDefault
+    @AppStorage(HydrangeaSettings.relayAllowedKey) private var relayAllowed = HydrangeaSettings.relayAllowedDefault
+    @AppStorage(HydrangeaSettings.paranoidModeKey) private var paranoidMode = HydrangeaSettings.paranoidModeDefault
     @AppStorage(SessionStorageCompressionPolicy.storageKey)
     private var compressionRaw = SessionStorageCompressionPolicy.fallback.rawValue
 
-    private var storageMode: CarbonStorageMode {
-        CarbonStorageMode(rawValue: storageModeRaw) ?? .optimize
+    private var storageMode: HydrangeaStorageMode {
+        HydrangeaStorageMode(rawValue: storageModeRaw) ?? .optimize
     }
 
     private var compressionPolicy: SessionStorageCompressionPolicy {
@@ -3357,15 +3421,15 @@ private struct CarbonSettingsTab: View {
     var body: some View {
         Form {
             Section {
-                // Carbon is mandatory, always-on (CARBON_SHARDING D17): no enable toggle —
+                // Hydrangea is mandatory, always-on (HYDRANGEA_SHARDING D17): no enable toggle —
                 // locking and durability can't sit behind a feature flag. The knobs below tune
                 // storage, cadence, and transport; the only "off" states are honest
                 // inabilities (repo shape, disk cap), surfaced per project.
-                LabeledContent("Carbon Copies", value: "Always on")
-                Text("Keeps encrypted Carbon Copies of each project's uncommitted work — the "
-                    + "live files and staged changes a session hasn't committed yet — replicated "
-                    + "across your Covalence mesh. If a device dies or loses its disk, any of your "
-                    + "other Macs or runners can rebuild the session from its Copies.")
+                LabeledContent("Hydrangea", value: "Always on")
+                Text("Keeps encrypted Copies of each project's uncommitted work — the live files "
+                    + "and staged changes a session hasn't committed yet — on every machine you "
+                    + "own at once. If a device dies or loses its disk, any of your other Macs or "
+                    + "runners can rebuild the session from its Copies.")
                     .settingsCaption()
             }
 
@@ -3375,8 +3439,8 @@ private struct CarbonSettingsTab: View {
                         get: { storageMode },
                         set: { storageModeRaw = $0.rawValue }
                     )) {
-                        Text("All Carbon Copies").tag(CarbonStorageMode.all)
-                        Text("Optimized storage").tag(CarbonStorageMode.optimize)
+                        Text("All Copies").tag(HydrangeaStorageMode.all)
+                        Text("Optimized storage").tag(HydrangeaStorageMode.optimize)
                     }
                     .pickerStyle(.segmented)
                     Text(storageMode.explanation)
@@ -3388,7 +3452,7 @@ private struct CarbonSettingsTab: View {
                             value: $diskCapGiB,
                             in: 1...512,
                             step: 1)
-                        Text("The most disk Carbon Copies may use on this Mac. At the cap, Carbon "
+                        Text("The most disk Copies may use on this Mac. At the cap, Hydrangea "
                             + "stops taking on new Copies for the least-needed projects and marks "
                             + "them \u{201C}not protected\u{201D} rather than dropping data you might "
                             + "still roll back to.")
@@ -3417,7 +3481,7 @@ private struct CarbonSettingsTab: View {
                     Stepper(
                         "Capture every \(snapshotSeconds) seconds",
                         value: $snapshotSeconds,
-                        in: CarbonSettings.snapshotSecondsRange,
+                        in: HydrangeaSettings.snapshotSecondsRange,
                         step: 5)
                     Text("How often a live session's uncommitted state is captured while you work "
                         + "(also always at the end of every turn). More frequent means less can be "
@@ -3425,7 +3489,7 @@ private struct CarbonSettingsTab: View {
                         .settingsCaption()
                 }
 
-                Section("Network") {
+                Section {
                     Toggle("Sync Copies over the relay", isOn: $relayAllowed)
                     Text("When your devices can't reach each other directly, small Copy updates "
                         + "(up to 4 MB) travel through Nucleic's encrypted relay. Turn off to keep "
@@ -3437,26 +3501,18 @@ private struct CarbonSettingsTab: View {
                         + "Git remote to still have the shared history. Maximum resilience, more "
                         + "storage and bandwidth. Applies to newly enrolled projects.")
                         .settingsCaption()
+                } header: {
+                    Text("Network")
+                } footer: {
+                    Text("Hydrangea never copies files your project ignores via .gitignore, and its "
+                        + "~\(snapshotSeconds)s snapshot window means your most recent edits may be "
+                        + "re-derived by the agent rather than byte-restored. Hydrangea storage "
+                        + "ships in a later update; these settings are saved and take effect when "
+                        + "it does.")
                 }
             }
-            // The viewer is a read-only diagnostic — you most want it when figuring out why a
-            // project isn't protected.
-            Section {
-                Button {
-                    CarbonViewerWindowController.shared.open(store: store)
-                } label: {
-                    Label("Open Carbon Viewer", systemImage: "square.stack.3d.up")
-                }
-                Text("Shows the current state of the Carbon data layer: which Carbon Copies are "
-                    + "stored on this Mac and which live on your other devices, with each project's "
-                    + "durability at a glance.")
-                    .settingsCaption()
-            } footer: {
-                Text("Carbon never copies files your project ignores via .gitignore, and its "
-                    + "~\(snapshotSeconds)s snapshot window means your most recent edits may be "
-                    + "re-derived by the agent rather than byte-restored. The Carbon data layer "
-                    + "ships in a later update; these settings are saved and take effect when it does.")
-            }
+
+            HydrangeaMeshSections()
         }
         .formStyle(.grouped)
         .onAppear { pushCompressionPolicy() }
@@ -3466,13 +3522,15 @@ private struct CarbonSettingsTab: View {
 
     /// Resolve the storage role into the store's live knobs — the `pushDefaults()` pattern the
     /// Chats tab uses, so flipping either the role or the age takes effect without a relaunch.
-    /// Unlike the other `nucleic.carbon.*` knobs (parked until the data layer lands), these are
+    /// Unlike the other `nucleic.hydrangea.*` knobs (parked until the data layer lands), these are
     /// live today: the role gates the idle-chat compression sweep and picks the retention
     /// sweep's compress-vs-delete branch (`AppStore.sweepExpiredSessionData`).
     private func pushCompressionPolicy() {
         store.sessionStorageCompressionInterval =
             SessionStorageCompressionPolicy.resolvedInterval(mode: storageMode)
-        store.carbonFullStorageEnabled = storageMode == .all
+        store.sessionRuntimePruneInterval =
+            SessionStorageCompressionPolicy.runtimePruneInterval
+        store.hydrangeaFullStorageEnabled = storageMode == .all
     }
 }
 

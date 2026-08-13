@@ -292,6 +292,21 @@ public enum KnowledgeEditOperation: Sendable, Equatable {
     case renameEntity(name: String, newName: String)
     /// Reclassify an entity.
     case setEntityType(name: String, type: String)
+    /// Fold `source` into `into` and delete it: one thing that got recorded under two names becomes
+    /// one entity again.
+    ///
+    /// The survivor keeps its own name, type and creation date; everything hanging off `source`
+    /// moves to it **with its provenance intact** — an observation keeps its id, its text and the
+    /// session that first wrote it, so a merge launders nothing. Exact-duplicate observations, an
+    /// anchor path the survivor already carries, and a relation it already has are dropped rather
+    /// than duplicated, as are the edges that ran *between* the two entities (they were the "these
+    /// are related" links that the merge just made vacuous). An untyped survivor adopts the
+    /// source's type; a typed one keeps its own.
+    ///
+    /// This is the operation to reach for when `rename_entity` would collide — renaming
+    /// `MergeQueue` onto an existing `Merge queue` is refused precisely because it would silently
+    /// have to discard one of them.
+    case mergeEntities(source: String, into: String)
     /// Delete an entity **and everything hanging off it** — its observations, its anchors, and every
     /// relation with it at either end. The entities on the far end of those relations survive and
     /// count as updated: losing an edge changes what is known about them, so their `updated_at`
@@ -448,6 +463,9 @@ public struct KnowledgeDigest: Sendable, Equatable {
     public static let briefingTypeLimit = 6
     /// How many recently-updated entities the briefing lists.
     public static let briefingRecentLimit = 5
+    /// A session prompt should carry enough of the graph's vocabulary for an agent to reuse names
+    /// and make relations deliberately, without turning a large graph into an unbounded prompt.
+    public static let briefingEntityNameLimit = 80
 
     public init(
         entityCount: Int, relationCount: Int, observationCount: Int,
@@ -468,7 +486,10 @@ public struct KnowledgeDigest: Sendable, Equatable {
 
     /// A compact plain-text block for the session environment briefing. Multi-line, no markdown
     /// headings, no trailing newline — the caller composes it into a larger briefing.
-    public func renderBriefing() -> String {
+    public func renderBriefing(
+        typeIndex: [KnowledgeTypeIndexEntry] = [], unlinkedEntityCount: Int = 0,
+        unlinkedEntities: [String] = []
+    ) -> String {
         guard !isEmpty else {
             return """
                 This project has a knowledge graph (`nucleic_knowledge_search` / `_get` / `_add` / \
@@ -482,8 +503,10 @@ public struct KnowledgeDigest: Sendable, Equatable {
             "Project knowledge graph: \(entityCount) \(Self.plural(entityCount, "entity", "entities")), "
                 + "\(observationCount) \(Self.plural(observationCount, "observation", "observations")), "
                 + "\(relationCount) \(Self.plural(relationCount, "relation", "relations")). "
-                + "Search it with `nucleic_knowledge_search`, and record what you learn with "
-                + "`nucleic_knowledge_add`."
+                + "Before creating or renaming an entity, inspect the known names below and use "
+                + "`nucleic_knowledge_search` / `_get` to find the related existing concepts. "
+                + "Except for the graph's first entity or a genuinely independent concept, add "
+                + "at least one typed relation in the same `nucleic_knowledge_add` call."
         ]
         if !typeCounts.isEmpty {
             let shown = typeCounts.prefix(Self.briefingTypeLimit)
@@ -497,6 +520,30 @@ public struct KnowledgeDigest: Sendable, Equatable {
             for entity in recentlyUpdated.prefix(Self.briefingRecentLimit) {
                 lines.append("    - \(entity.name) [\(entity.type)]")
             }
+        }
+        if !typeIndex.isEmpty {
+            lines.append("  known entities by type (reuse these exact names when linking):")
+            var remaining = Self.briefingEntityNameLimit
+            var shown = 0
+            for entry in typeIndex where remaining > 0 {
+                let names = Array(entry.names.prefix(remaining))
+                guard !names.isEmpty else { continue }
+                let label = entry.type.isEmpty ? "untyped" : entry.type
+                lines.append("    \(label): \(names.joined(separator: ", "))")
+                shown += names.count
+                remaining -= names.count
+            }
+            if shown < entityCount {
+                lines.append(
+                    "    (showing \(shown) of \(entityCount); call "
+                        + "`nucleic_knowledge_search` with no query for the full index)")
+            }
+        }
+        if unlinkedEntityCount > 0 {
+            let names = unlinkedEntities.joined(separator: ", ")
+            var line = "  unlinked entities needing relation review (\(unlinkedEntityCount))"
+            if !names.isEmpty { line += ": \(names)" }
+            lines.append(line)
         }
         return lines.joined(separator: "\n")
     }
@@ -780,12 +827,19 @@ public struct KnowledgeAddResult: Sendable, Equatable {
     public let addedRelations: Int
     public let skippedDuplicateRelations: Int
     public let addedAnchors: Int
+    /// Degree-zero entities after the write, capped by the store. This deliberately includes old
+    /// unlinked nodes as well as new ones: every mutation is a chance for the agent to repair the
+    /// surrounding graph rather than unknowingly adding another disconnected island.
+    public let unlinkedEntities: [String]
+    /// Whole-graph count, so a capped `unlinkedEntities` list is visibly incomplete.
+    public let unlinkedEntityCount: Int
 
     public init(
         createdEntities: [String] = [], existingEntities: [String] = [],
         autoCreatedEntities: [String] = [], addedObservations: Int = 0,
         skippedDuplicateObservations: Int = 0, addedRelations: Int = 0,
-        skippedDuplicateRelations: Int = 0, addedAnchors: Int = 0
+        skippedDuplicateRelations: Int = 0, addedAnchors: Int = 0,
+        unlinkedEntities: [String] = [], unlinkedEntityCount: Int = 0
     ) {
         self.createdEntities = createdEntities
         self.existingEntities = existingEntities
@@ -795,6 +849,8 @@ public struct KnowledgeAddResult: Sendable, Equatable {
         self.addedRelations = addedRelations
         self.skippedDuplicateRelations = skippedDuplicateRelations
         self.addedAnchors = addedAnchors
+        self.unlinkedEntities = unlinkedEntities
+        self.unlinkedEntityCount = unlinkedEntityCount
     }
 }
 
@@ -810,7 +866,9 @@ public struct KnowledgeAddResult: Sendable, Equatable {
 ///  "skipped_duplicate_observations":1,
 ///  "added_relations":1,
 ///  "skipped_duplicate_relations":0,
-///  "added_anchors":1}
+///  "added_anchors":1,
+///  "unlinked_entity_count":0,
+///  "unlinked_entities":[]}
 /// ```
 /// `.denied` ⇒ `{"denied":true,"message":…}`; `.failed` ⇒ `{"failed":true,"message":…}`.
 public enum KnowledgeAddReply: Sendable, Equatable {
@@ -837,6 +895,8 @@ public enum KnowledgeAddReply: Sendable, Equatable {
                 "skipped_duplicate_relations": KnowledgeWire.count(
                     result.skippedDuplicateRelations),
                 "added_anchors": KnowledgeWire.count(result.addedAnchors),
+                "unlinked_entity_count": KnowledgeWire.count(result.unlinkedEntityCount),
+                "unlinked_entities": .array(result.unlinkedEntities.map(JSONValue.string)),
             ]).canonicalString()
         }
     }
@@ -870,9 +930,16 @@ public enum KnowledgeEditOutcome: Sendable, Equatable {
 /// "Successful" means the batch was processed — individual operations may still have failed.
 public struct KnowledgeEditResult: Sendable, Equatable {
     public let outcomes: [KnowledgeEditOutcome]
+    public let unlinkedEntities: [String]
+    public let unlinkedEntityCount: Int
 
-    public init(outcomes: [KnowledgeEditOutcome]) {
+    public init(
+        outcomes: [KnowledgeEditOutcome], unlinkedEntities: [String] = [],
+        unlinkedEntityCount: Int = 0
+    ) {
         self.outcomes = outcomes
+        self.unlinkedEntities = unlinkedEntities
+        self.unlinkedEntityCount = unlinkedEntityCount
     }
 
     public var appliedCount: Int { outcomes.filter(\.isApplied).count }
@@ -887,6 +954,8 @@ public struct KnowledgeEditResult: Sendable, Equatable {
 /// {"ok":true,
 ///  "applied_count":1,
 ///  "failed_count":1,
+///  "unlinked_entity_count":0,
+///  "unlinked_entities":[],
 ///  "operations":[
 ///    {"ok":true,"description":"renamed MergeQueue -> MergeCoordinator"},
 ///    {"ok":false,"reason":"no observation with id 99"}]}
@@ -909,6 +978,8 @@ public enum KnowledgeEditReply: Sendable, Equatable {
                 "applied_count": KnowledgeWire.count(result.appliedCount),
                 "failed_count": KnowledgeWire.count(result.failedCount),
                 "operations": .array(result.outcomes.map { $0.jsonValue() }),
+                "unlinked_entity_count": KnowledgeWire.count(result.unlinkedEntityCount),
+                "unlinked_entities": .array(result.unlinkedEntities.map(JSONValue.string)),
             ]).canonicalString()
         }
     }

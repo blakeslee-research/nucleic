@@ -268,11 +268,11 @@ pub fn run() {
     std::process::exit(i32::from(exit_code));
 }
 
-// nash: a hook invoked right before the process exits, so an embedding shell
-// (nash) can flush its observation event buffer (docs/NASH.md §6.1).
+// hydrashell: a hook invoked right before the process exits, so an embedding shell
+// (hash) can flush its observation event buffer (docs/HYDRASHELL.md §6.1).
 static EXIT_HOOK: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
 
-/// nash: registers a hook run immediately before the shell process exits.
+/// hydrashell: registers a hook run immediately before the shell process exits.
 /// May be called at most once; later calls are ignored.
 pub fn set_exit_hook(hook: Box<dyn Fn() + Send + Sync>) {
     let _ = EXIT_HOOK.set(hook);

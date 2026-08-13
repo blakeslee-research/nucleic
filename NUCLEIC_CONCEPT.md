@@ -10,7 +10,7 @@
 > **Maintainer's note.** This brief was rewritten against the shipping code (June 2026) and
 > fact-checked against it again on **2026-08-07**. The live site has since caught up on the Grok
 > backend, Orchestra, and nvrsion (`website/technologies/` now carries a page each for Orchestra,
-> nvrsion, Carbon, Covalence, Control, agents, and more). What it still under-sells is the **ACP
+> nvrsion, Hydrangea, Control, agents, and more). What it still under-sells is the **ACP
 > agent family** (OpenCode, OpenClaw, Hermes, Cursor Agent, and a user-configured custom ACP
 > agent) — see §5. Treat *this document*, not the current site, as the source of truth, and
 > reconcile the site from here.
@@ -79,40 +79,44 @@ renderers, one source of truth.
 
 ---
 
-## 3b. The three layers — Carbon, Covalence, Control
+## 3b. Hydrangea — the technology underneath
 
-Under the product, Nucleic is organized into three named layers. They're a useful way to reason
-about the system and a consistent vocabulary for docs and UI; most users never need them, but they
-map cleanly onto the codebase.
+Nucleic is the product. **Hydrangea** is the technology it stands on, and the reason the product
+can promise what it promises. Hydrangea does not live on one machine; it lives on all of them, as
+one. There is no home machine to lose: machines join and leave, and Hydrangea heals around the
+gap. Most users never need the name, but it maps cleanly onto the codebase and gives docs and UI
+one consistent vocabulary.
 
-- **Carbon — the data-durability layer ("Carbon Copy").** Everything that *is* your work as durable
-  data: the append-only JSONL transcripts, the queryable SQLite metadata (GRDB — session lists,
-  status, resume pointers, the approval queue, the activity cache), the snapshot/restore history,
-  and the session **replica** that gets copied between hosts (`SessionCarbonCopy`). Carbon is
-  **mandatory** — its producer runs whenever the app runs, and *a mesh of one still snapshots
-  locally* (that alone powers the restore browser); replication activates once peers exist. It also
-  now owns **file locking**: locks are Carbon-native events (`appendLockEvent` → `lockFold` →
-  `makeLockFence`), which is why locking can't sit behind a feature flag. The name evokes a *carbon
-  copy* — the faithful, replicable record of what happened.
-- **Covalence — the always-on mesh/network fabric.** The whole networking layer, and like Carbon
-  it's mandatory (a mesh of one is simply quiet): pairing, presence, the Noise/CBOR sync protocol,
-  the LAN/Tailnet/relay transports, **casts**, the mesh **dispatch/work queue** and session
-  **transfer**, Carbon **replication**, iPhone sync, and the headless **Covalence Cloud Runners**.
-  Covalence is how two renderers stay one source of truth, and how a job can run "anywhere on the
-  mesh but here." ("Here" vs "Covalence" stays a per-chat *run-target* choice — mandatory means the
-  subsystem, not the routing.)
-- **Control — the per-project managed designation.** **Nucleic Control** is a property of a
-  *project*: its repo lives under `~/.nucleic/control/` and it runs on the hardened, Nucleic-managed
-  path — the shared sandbox container, the observed-git interceptors and vsock control plane,
-  **Autoship**/the merge queue, **Orchestra**'s pre-allowed fan-out, and **nvrsion**. That
-  designation is what gates unattended work: Nucleic owns and sandboxes the environment, so the
-  agent may be trusted with it. As of the shipping build Control is **on for every new project**
-  — the create/clone paths hardcode it and the settings pane states it as a fact rather than
-  offering a toggle. Note that the managed **VMs and containers** you drive yourself are *not*
-  gated by Control; they live under **Systems** alongside Carbon and Covalence.
+What that means concretely:
 
-A one-line mnemonic: **Carbon is what you keep, Covalence is how it travels, Control is the managed
-path it runs on.**
+- **One body of data.** Everything that *is* your work, held as durable data rather than as files
+  on a particular disk: the append-only JSONL transcripts, the queryable SQLite metadata (GRDB —
+  session lists, status, resume pointers, the approval queue, the activity cache), the
+  snapshot/restore history, and the session replica that moves between hosts (`SessionCopy`). It
+  is **mandatory** — the producer runs whenever the app runs, and *a machine on its own still
+  snapshots locally* (that alone powers the restore browser); replication begins the moment there
+  is somewhere to replicate to. It also owns **file locking**: locks are Hydrangea-native events
+  (`appendLockEvent` → `lockFold` → `makeLockFence`), which is why locking can't sit behind a
+  feature flag.
+- **A private fabric.** Every machine reaches every other directly, end-to-end encrypted, with no
+  server in the middle holding anything readable: pairing, presence, the Noise/CBOR sync protocol,
+  the LAN/Tailnet/relay transports, **casts**, iPhone sync, and shard replication. This is how two
+  renderers stay one source of truth.
+- **One continuing process.** Work started on one device is the same work when you pick it up on
+  another. The **dispatch/work queue** and session **transfer** let a job run "anywhere but here,"
+  and move between hosts as availability changes — including onto the headless **Hydrangea Cloud
+  Runners**, which are machines you add to your fleet without buying one. ("Here" vs "Hydrangea"
+  stays a per-chat *run-target* choice — mandatory means the subsystem, not the routing.)
+
+Separately from Hydrangea, **Nucleic Control** is a property of a *project*: its repo lives under
+`~/.nucleic/control/` and it runs on the hardened, Nucleic-managed path — the shared sandbox
+container, the observed-git interceptors and vsock control plane, **Autoship**/the merge queue,
+**Orchestra**'s pre-allowed fan-out, and **nvrsion**. That designation is what gates unattended
+work: Nucleic owns and sandboxes the environment, so the agent may be trusted with it. As of the
+shipping build Control is **on for every new project** — the create/clone paths hardcode it and
+the settings pane states it as a fact rather than offering a toggle. Note that the managed **VMs
+and containers** you drive yourself are *not* gated by Control; they live under **Systems**
+alongside Hydrangea.
 
 ---
 
@@ -376,7 +380,7 @@ Primary persona: a productive engineer who already trusts AI agents for real wor
   in-process containerization framework needs Apple Silicon). Native Swift 6.2 / SwiftUI app;
   updates via Sparkle.
 - **Remote:** iPhone app (NucleicRemote), **iOS 18.1+** (TailscaleKit's floor), pairs to the Mac
-  over LAN, Tailnet, or the encrypted Covalence relay.
+  over LAN, Tailnet, or the encrypted Hydrangea relay.
 - **Agents:** bring your own CLIs and accounts — `claude` (Claude Code), `codex`, `grok`, and any of
   the ACP agents (`opencode`, `openclaw`, `hermes`, `cursor-agent`, or your own). Auth is the
   agent's own: Claude via `ANTHROPIC_API_KEY`/OAuth, Grok via `XAI_API_KEY` or a `grok` CLI login,
@@ -406,7 +410,7 @@ aspirational about the vision, but must not misrepresent availability. Current r
 - nvrsion (**Beta**, Control-only, opt-in).
 - The idea inbox (⌘T capture + dispatch), multi-panel workspace, Build & Run panel, quota gauges,
   on-device summaries, activity/streaks, accessibility modes.
-- The iPhone remote over LAN, Tailnet, or the live Covalence relay (monitor, approve, send input;
+- The iPhone remote over LAN, Tailnet, or the live Hydrangea relay (monitor, approve, send input;
   control scope adds start/integrate/interrupt/model-effort changes), end-to-end encrypted.
 - Local-first storage (JSONL transcripts + SQLite metadata).
 

@@ -15,7 +15,7 @@ import NucleicProtocol
 /// title and message. Deliberately in-memory and unpersisted: it describes a few seconds of
 /// in-flight work, never a chat.
 ///
-/// The sibling of `PendingCovalenceDispatch`, which does the same for a chat waiting on a *remote*
+/// The sibling of `PendingHydrangeaDispatch`, which does the same for a chat waiting on a *remote*
 /// runner. This one is purely local and always short-lived.
 public struct PendingNewChat: Identifiable, Sendable, Equatable {
     public let id: UUID

@@ -55,14 +55,6 @@ struct RootView: View {
     /// Shared editing buffer for the Editor pane, so its header controls and body
     /// drive the same state.
     @State private var editor = EditorModel()
-    /// Whether the trailing swipe offers Delete beside Archive — dropped when the column is too
-    /// narrow to fit both buttons without clipping.
-    ///
-    /// A latched boolean rather than the raw width on purpose: on systems where sidebar swipes are
-    /// enabled, changing a row's action set while it sits open is one of the things AppKit throws
-    /// on. Gating directly on live geometry re-evaluated the set on every drag tick, so a column
-    /// parked near the threshold flipped it continuously.
-    @State private var showsDeleteSwipeAction = false
     /// Owns the AppKit sidebar item so the column opens/closes only on our toggle,
     /// never on its own when the window resizes (see `SidebarColumnController`).
     @State private var sidebarColumn = SidebarColumnController()
@@ -79,12 +71,12 @@ struct RootView: View {
     @State private var promotingProjects: Set<Project.ID> = []
     @AppStorage(AppTextSize.storageKey) private var textSizeRaw = AppTextSize.medium.rawValue
     @AppStorage(ColorVisionMode.storageKey) private var colorVisionRaw = ColorVisionMode.standard.rawValue
-    @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.dark.rawValue
     @AppStorage(UltraGlass.enabledKey) private var ultraGlass = false
+    @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.dark.rawValue
     @AppStorage(HighContrast.enabledKey) private var highContrast = false
 
-    private var textSize: AppTextSize { AppTextSize(rawValue: textSizeRaw) ?? .medium }
     private var appearance: AppAppearance { AppAppearance(rawValue: appearanceRaw) ?? .dark }
+    private var textSize: AppTextSize { AppTextSize(rawValue: textSizeRaw) ?? .medium }
     private var palette: AppPalette {
         // Lavender accent only while operating inside a Nucleic Control project; teal otherwise.
         // Resolved through `projectSummary` so a Control project on a peer Mac paints the same
@@ -133,13 +125,15 @@ struct RootView: View {
     /// `-[NSTableRowData(AnimationDelegate) animationDidEnd:]` then runs against a row view that
     /// has already been removed or recycled, `_updateActionButtonPositionsForRowView:edge:` throws.
     ///
-    /// That throw is unsurvivable in a way the popover and window-ordering ones are not: it comes
-    /// out of a display-link callback with none of our frames on the stack, so there is no call
-    /// site to wrap in ``GuardedWindowOrdering``-style protection and nothing between it and
-    /// `_objc_terminate`. Canary build 975 aborted on it (`nucleic-canary-2026-08-04-223755.ips`).
+    /// That throw comes out of a display-link callback with none of our frames on the stack, so it
+    /// cannot be wrapped at a call site the way ``GuardedWindowOrdering`` wraps its own; canary
+    /// build 975 aborted on it (`nucleic-canary-2026-08-04-223755.ips`).
+    /// ``SidebarSwipeAnimationGuard`` is what makes it survivable, by putting a frame of ours
+    /// underneath it — and it has to exist regardless, because a background list update recycles
+    /// rows on its own schedule, not ours.
     ///
-    /// Waiting the animation out keeps the row alive until AppKit is done with it, and reads better
-    /// besides: the swipe closes, *then* the row leaves, rather than vanishing mid-slide.
+    /// This stays because not throwing beats catching, and because it reads better besides: the
+    /// swipe closes, *then* the row leaves, rather than the row vanishing mid-slide.
     private func afterSwipeDismissal(_ mutate: @escaping @MainActor () -> Void) {
         DispatchQueue.main.asyncAfter(deadline: .now() + swipeSettleDelay) {
             MainActor.assumeIsolated(mutate)
@@ -161,15 +155,6 @@ struct RootView: View {
                 // row, so it shares the switcher's exact layout context (the list's
                 // `safeAreaPadding` + the 8pt row inset) and lines up flush to the same width.
                 sidebarList
-            }
-            .background {
-                GeometryReader { proxy in
-                    Color.clear
-                        .onAppear { updateDeleteSwipeAction(forSidebarWidth: proxy.size.width) }
-                        .onChange(of: proxy.size.width) { _, new in
-                            updateDeleteSwipeAction(forSidebarWidth: new)
-                        }
-                }
             }
             // Back the column with Safari's sidebar material (see `WindowGlassBackground`).
             // Extends through the safe area so the title-bar region above the list is
@@ -252,10 +237,10 @@ struct RootView: View {
                         // A chat sent moments ago whose worktree is still being cut: its shell,
                         // put up on the send itself, until the real session lands under it.
                         NewChatPreparingView(pending: pending)
-                    } else if let pending = store.openPendingCovalence {
-                        // A Covalence chat still waiting for a runner (item 5): live provisioning
+                    } else if let pending = store.openPendingHydrangea {
+                        // A Hydrangea chat still waiting for a runner (item 5): live provisioning
                         // progress until the real session lands and replaces this view.
-                        CovalenceProvisioningView(pending: pending)
+                        HydrangeaProvisioningView(pending: pending)
                     } else if let projectID = store.openProjectID, let project = store.project(projectID) {
                         ProjectView(project: project)
                     } else if let projectID = store.openProjectID,
@@ -322,14 +307,6 @@ struct RootView: View {
         // Pin the unified toolbar's background so it never falls through to the clear
         // host window. Full Glass keeps the system toolbar material; with Full Glass off,
         // explicitly paint the opaque app surface to match the detail pane below it.
-        // Keep the "Automatically open VM monitors" watcher live for the whole window: it docks the
-        // VM Monitor in the right column while the open chat has a VM up and retracts it when the open
-        // chat has none. Event-driven (plan item 7, docs/MAIN_THREAD_PERFORMANCE_PLAN.md): VM
-        // boots/shutdowns arrive on the engine's registry change stream; chat switches, settings
-        // flips, and PiP fan picks re-derive via the triggers below; and a slow reconciliation task
-        // remains as a defensive backstop.
-        .task { await watchAutoVMMonitor() }
-        .task { await reconcileAutoVMMonitor() }
         // Settings toggles ("Automatically open VM monitors" / "Float VM monitors in Picture in
         // Picture") are plain UserDefaults, so re-derive from the cached registry when defaults
         // change. Noisy but cheap: the derivation is pure and assigns nothing when unchanged.
@@ -385,10 +362,24 @@ struct RootView: View {
         // title that sits in it — the toolbar buttons handle themselves via `.channelBannerHeader()`.
         .background { WindowTitleTint(title: windowTitle) }
         .preferredColorScheme(appearance.colorScheme)
-        // High Contrast swaps values *inside* the theme's `NSColor` providers, which AppKit only
-        // re-resolves on an appearance change — so re-key the tree on the setting to force every
-        // one of them to run again. Only ever costs a rebuild when the user flips the toggle.
-        .id(highContrast)
+        // High Contrast can't ride the appearance the way the theme does (see ``HighContrast``), so
+        // re-key the tree to make every dynamic-color provider resolve again. Routing the flag
+        // through `HighContrast.sync` rather than reading it separately is what keeps the switch
+        // and the screen in agreement: the value that rebuilds the tree *is* the value the
+        // providers read while it resolves, so there is no ordering left to lose.
+        .id(HighContrast.sync(highContrast))
+        // Keep the "Automatically open VM monitors" watcher live for the whole window: it docks the
+        // VM Monitor in the right column while the open chat has a VM up and retracts it when the open
+        // chat has none. Event-driven (plan item 7, docs/MAIN_THREAD_PERFORMANCE_PLAN.md): VM
+        // boots/shutdowns arrive on the engine's registry change stream; chat switches, settings
+        // flips, and PiP fan picks re-derive via the triggers below; and a slow reconciliation task
+        // remains as a defensive backstop.
+        //
+        // Attached *outside* the `.id` above deliberately: inside it, flipping High Contrast changed
+        // the subtree's identity and so cancelled and restarted both of these, which is neither
+        // free nor wanted — the watcher's lifetime is the window's, not the color scheme's.
+        .task { await watchAutoVMMonitor() }
+        .task { await reconcileAutoVMMonitor() }
         // Soften the default near-black used by unstyled labels and sidebar titles in light mode.
         // Explicit semantic/categorical foreground styles below still take precedence.
         .foregroundStyle(AppTheme.defaultText)
@@ -626,10 +617,10 @@ struct RootView: View {
                             .opacity(isMoving ? 0.45 : 1)
                             .disabled(isMoving)
                     }
-                    // Covalence chats dispatched from this project that are still waiting for a
+                    // Hydrangea chats dispatched from this project that are still waiting for a
                     // runner (item 5) — a provisioning row until the real session lands.
-                    ForEach(store.pendingCovalenceDispatches.filter { $0.projectID == project.id }) { pending in
-                        pendingCovalenceRow(pending, pal: pal)
+                    ForEach(store.pendingHydrangeaDispatches.filter { $0.projectID == project.id }) { pending in
+                        pendingHydrangeaRow(pending, pal: pal)
                             .environment(\.appPalette, pal)
                             .listRowInsets(EdgeInsets())
                             .listRowBackground(Color.clear)
@@ -866,14 +857,6 @@ struct RootView: View {
         guard let sessionID = store.openSessionID else { return false }
         let names = [MacVMManager.vmName(for: sessionID), MacVMManager.linuxVMName(for: sessionID)]
         return runningNames.contains { names.contains($0) }
-    }
-
-    /// Latches ``showsDeleteSwipeAction`` from the live column width, through
-    /// ``SidebarSwipeActionPolicy`` — which holds the hysteresis band keeping a drag at the
-    /// boundary from flipping the swipe action set on every tick.
-    private func updateDeleteSwipeAction(forSidebarWidth width: CGFloat) {
-        showsDeleteSwipeAction = SidebarSwipeActionPolicy.showsDelete(
-            atSidebarWidth: width, current: showsDeleteSwipeAction)
     }
 
     /// A move with no real progress (no phase change / download-shrink / copy-growth) for this
@@ -1403,9 +1386,7 @@ struct RootView: View {
                 }
             }
             .modifier(SidebarSessionSwipeActions(
-                enabled: SidebarSwipeActionPolicy.actionsEnabled,
                 summary: summary,
-                showsDelete: showsDeleteSwipeAction,
                 favoriteAction: {
                     afterSwipeDismissal {
                         Task { await store.setSessionFavorite(summary, !summary.favorite) }
@@ -1421,11 +1402,11 @@ struct RootView: View {
                 }))
     }
 
-    /// A sidebar row for a Covalence chat still waiting for a runner (item 5): a globe, the queued
+    /// A sidebar row for a Hydrangea chat still waiting for a runner (item 5): a globe, the queued
     /// message, and a live provisioning status. Tapping it reopens the provisioning pane.
     @ViewBuilder
-    private func pendingCovalenceRow(_ pending: PendingCovalenceDispatch, pal: AppPalette) -> some View {
-        let isSelected = store.openPendingCovalence?.id == pending.id
+    private func pendingHydrangeaRow(_ pending: PendingHydrangeaDispatch, pal: AppPalette) -> some View {
+        let isSelected = store.openPendingHydrangea?.id == pending.id
         HStack(spacing: 6) {
             if pending.failure != nil {
                 Image(systemName: "exclamationmark.triangle.fill")
@@ -1439,7 +1420,7 @@ struct RootView: View {
                     Image(systemName: "globe")
                         .font(.system(size: 8)).foregroundStyle(AppTheme.softText)
                 }
-                Text(store.pendingCovalenceStatus(pending))
+                Text(store.pendingHydrangeaStatus(pending))
                     .font(.caption2).foregroundStyle(AppTheme.softText).lineLimit(1)
             }
             Spacer()
@@ -1456,10 +1437,10 @@ struct RootView: View {
             )
         }
         .contentShape(Rectangle())
-        .onTapGesture { store.reopenPendingCovalence(pending.id) }
+        .onTapGesture { store.reopenPendingHydrangea(pending.id) }
         .contextMenu {
             Button(role: .destructive) {
-                Task { await store.cancelPendingCovalence(pending.id) }
+                Task { await store.cancelPendingHydrangea(pending.id) }
             } label: {
                 Label("Cancel", systemImage: "xmark.circle")
             }
@@ -1467,52 +1448,60 @@ struct RootView: View {
     }
 }
 
-/// Installs the sidebar's convenience swipe surface only on AppKit versions where its row-action
-/// animation is safe. All three commands remain available from `sessionRow`'s context menu when
-/// this modifier returns `content` unchanged.
+/// The sidebar's swipe surface: Favorite leading, Archive and Delete trailing.
+///
+/// Both edges allow a full swipe, which commits the *first* button of that edge's set — so the
+/// declaration order below is the interaction, not just the layout. SwiftUI lays each set out from
+/// its own edge inward, so the first button is the one nearest that edge: Archive leads the
+/// trailing set to sit right-most and be what a full right-to-left swipe commits, which is what
+/// makes archiving a run of chats a repeated flick rather than a swipe-then-click each time.
+/// Delete sits inboard of it, reachable only as a deliberate short swipe and a press.
+///
+/// Every one of these actions removes or moves the very row it was invoked on, and that is what
+/// AppKit throws on mid-animation — see ``RootView/afterSwipeDismissal`` for the delay that keeps
+/// our own mutations clear of the closing swipe, and ``SidebarSwipeAnimationGuard`` for the
+/// unrelated background updates that no delay of ours can order around.
 private struct SidebarSessionSwipeActions: ViewModifier {
-    let enabled: Bool
     let summary: SessionSummary
-    let showsDelete: Bool
     let favoriteAction: () -> Void
     let archiveAction: () -> Void
     let deleteAction: () -> Void
 
-    @ViewBuilder
+    /// A moved-away tombstone (mesh P5) lives on another Mac now: Favorite and Archive would no-op
+    /// without a controller, so its trailing set is Delete alone and its leading set is empty.
+    /// Both edges therefore drop `allowsFullSwipe` — a full swipe commits the first button, which
+    /// on the empty leading set does not exist and on the trailing set would be a full-swipe
+    /// delete.
+    private var isTombstone: Bool { summary.movedTo != nil }
+
     func body(content: Content) -> some View {
-        if enabled {
-            content
-                // A tombstone has no leading action at all, so it also drops `allowsFullSwipe`: a
-                // full swipe commits the first button in the set, and an empty set has no button.
-                .swipeActions(edge: .leading, allowsFullSwipe: summary.movedTo == nil) {
-                    if summary.movedTo == nil {
-                        Button(action: favoriteAction) {
-                            Label(summary.favorite ? "Unfavorite" : "Favorite",
-                                  systemImage: summary.favorite ? "star.slash" : "star")
-                        }
-                        .tint(.yellow)
+        content
+            .onAppear {
+                SidebarSwipeAnimationGuard.install()
+                SidebarFullSwipeConsumer.install()
+            }
+            .swipeActions(edge: .leading, allowsFullSwipe: !isTombstone) {
+                if !isTombstone {
+                    Button(action: favoriteAction) {
+                        Label(summary.favorite ? "Unfavorite" : "Favorite",
+                              systemImage: summary.favorite ? "star.slash" : "star")
                     }
+                    .tint(.yellow)
                 }
-                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                    // In a narrow sidebar both buttons cannot fit. Delete stays in the context
-                    // menu, and this value is latched with hysteresis while swipes are supported.
-                    if showsDelete {
-                        Button(role: .destructive, action: deleteAction) {
-                            Label("Delete", systemImage: "trash")
-                        }
+            }
+            .swipeActions(edge: .trailing, allowsFullSwipe: !isTombstone) {
+                if !isTombstone {
+                    Button(action: archiveAction) {
+                        Label(summary.archived ? "Unarchive" : "Archive",
+                              systemImage: summary.archived
+                                ? "tray.and.arrow.up" : "archivebox")
                     }
-                    if summary.movedTo == nil {
-                        Button(action: archiveAction) {
-                            Label(summary.archived ? "Unarchive" : "Archive",
-                                  systemImage: summary.archived
-                                    ? "tray.and.arrow.up" : "archivebox")
-                        }
-                        .tint(.gray)
-                    }
+                    .tint(.gray)
                 }
-        } else {
-            content
-        }
+                Button(role: .destructive, action: deleteAction) {
+                    Label("Delete", systemImage: "trash")
+                }
+            }
     }
 }
 
@@ -1655,7 +1644,7 @@ struct SessionRow: View {
                             .font(.caption2).foregroundStyle(AppTheme.softText)
                     }
                     if movedToName == nil, let foldedHost = summary.foldedHostLabel {
-                        // A chat running on another device — a peer Mac or a Covalence Cloud runner
+                        // A chat running on another device — a peer Mac or a Hydrangea Cloud runner
                         // — folded under this Mac's section for the same project (every device holds
                         // the same projects, so the header is shared and the row says where it runs).
                         Image(systemName: "globe").font(.system(size: 8))

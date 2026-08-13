@@ -197,7 +197,7 @@ import NucleicProtocol
             store: dest.store, worktrees: dest.wm, environment: env,
             stagingRoot: dest.stagingRoot, now: { self.now })
 
-        let package = try SessionCarbonCopy.prepare(
+        let package = try SessionHydrangeaCopy.prepare(
             transferID: "xfer-1", session: src.session, project: src.project,
             projectDescriptor: descriptor(for: src.project, rootCommit: rootCommit),
             worktree: src.worktree, transcriptURL: src.transcript, nativeTranscriptURL: nil,
@@ -246,14 +246,14 @@ import NucleicProtocol
         } else { Issue.record("no dest transcript") }
     }
 
-    /// Covalence: the management marker (`covalenceOriginDeviceID`) rides the transfer record and lands
+    /// Hydrangea: the management marker (`hydrangeaOriginDeviceID`) rides the transfer record and lands
     /// on the destination session, so the new owner keeps rebalancing the chat between turns.
-    @Test func covalenceManagementRidesTheTransfer() async throws {
+    @Test func hydrangeaManagementRidesTheTransfer() async throws {
         let src = try await makeSource()
         defer { src.repo.cleanup() }
         let rootCommit = try await src.repo.revParse("HEAD")
         var session = src.session
-        session.covalenceOriginDeviceID = "origin-phone"
+        session.hydrangeaOriginDeviceID = "origin-phone"
         try await src.store.saveSession(session)
 
         let dest = try await makeDest(cloning: src.repo.root)
@@ -265,8 +265,8 @@ import NucleicProtocol
         let importer = SessionTransferImporter(
             store: dest.store, worktrees: dest.wm, environment: env,
             stagingRoot: dest.stagingRoot, now: { self.now })
-        let package = try SessionCarbonCopy.prepare(
-            transferID: "xfer-covalence", session: session, project: src.project,
+        let package = try SessionHydrangeaCopy.prepare(
+            transferID: "xfer-hydrangea", session: session, project: src.project,
             projectDescriptor: descriptor(for: src.project, rootCommit: rootCommit),
             worktree: src.worktree, transcriptURL: src.transcript, nativeTranscriptURL: nil,
             branchTipSHA: src.tip, transcriptHeaderVersion: SessionHeader.currentVersion,
@@ -279,7 +279,7 @@ import NucleicProtocol
         try await coordinator.run(now: now)
 
         let destSession = try await dest.store.loadSession(id: session.id)
-        #expect(destSession?.covalenceOriginDeviceID == "origin-phone")
+        #expect(destSession?.hydrangeaOriginDeviceID == "origin-phone")
     }
 
     /// Mesh-mirror fast path: a destination holding a current transcript mirror adopts it —
@@ -303,7 +303,7 @@ import NucleicProtocol
         let importer = SessionTransferImporter(
             store: dest.store, worktrees: dest.wm, environment: env,
             stagingRoot: dest.stagingRoot, now: { self.now })
-        let package = try SessionCarbonCopy.prepare(
+        let package = try SessionHydrangeaCopy.prepare(
             transferID: "xfer-mirror", session: src.session, project: src.project,
             projectDescriptor: descriptor(for: src.project, rootCommit: rootCommit),
             worktree: src.worktree, transcriptURL: src.transcript, nativeTranscriptURL: nil,
@@ -340,7 +340,7 @@ import NucleicProtocol
             project: nil, transcriptsDir: dest.transcriptsDir, nativeRoot: nil, onActivate: { _ in })
         let importer = SessionTransferImporter(
             store: dest.store, worktrees: dest.wm, environment: env, stagingRoot: dest.stagingRoot, now: { self.now })
-        let package = try SessionCarbonCopy.prepare(
+        let package = try SessionHydrangeaCopy.prepare(
             transferID: "x", session: src.session, project: src.project,
             projectDescriptor: descriptor(for: src.project, rootCommit: rootCommit),
             worktree: src.worktree, transcriptURL: src.transcript, nativeTranscriptURL: nil,
@@ -374,7 +374,7 @@ import NucleicProtocol
         let importer = SessionTransferImporter(
             store: dest.store, worktrees: dest.wm, environment: env, stagingRoot: dest.stagingRoot, now: { self.now })
         // A transcript header version beyond what the destination supports.
-        let package = try SessionCarbonCopy.prepare(
+        let package = try SessionHydrangeaCopy.prepare(
             transferID: "x", session: src.session, project: src.project,
             projectDescriptor: descriptor(for: src.project, rootCommit: rootCommit),
             worktree: src.worktree, transcriptURL: src.transcript, nativeTranscriptURL: nil,
@@ -401,7 +401,7 @@ import NucleicProtocol
             project: dest.project, transcriptsDir: dest.transcriptsDir, nativeRoot: nil, onActivate: { _ in })
         let importer = SessionTransferImporter(
             store: dest.store, worktrees: dest.wm, environment: env, stagingRoot: dest.stagingRoot, now: { self.now })
-        let package = try SessionCarbonCopy.prepare(
+        let package = try SessionHydrangeaCopy.prepare(
             transferID: "x", session: src.session, project: src.project,
             projectDescriptor: descriptor(for: src.project, rootCommit: rootCommit),
             worktree: src.worktree, transcriptURL: src.transcript, nativeTranscriptURL: nil,
@@ -435,7 +435,7 @@ import NucleicProtocol
             project: dest.project, transcriptsDir: dest.transcriptsDir, nativeRoot: nil, onActivate: { _ in })
         let importer = SessionTransferImporter(
             store: dest.store, worktrees: dest.wm, environment: env, stagingRoot: dest.stagingRoot, now: { self.now })
-        let package = try SessionCarbonCopy.prepare(
+        let package = try SessionHydrangeaCopy.prepare(
             transferID: "xfer-2", session: src.session, project: src.project,
             projectDescriptor: descriptor(for: src.project, rootCommit: rootCommit),
             worktree: src.worktree, transcriptURL: src.transcript, nativeTranscriptURL: nil,
@@ -461,7 +461,7 @@ import NucleicProtocol
             project: dest.project, transcriptsDir: dest.transcriptsDir, nativeRoot: nil, onActivate: { _ in })
         let importer = SessionTransferImporter(
             store: dest.store, worktrees: dest.wm, environment: env, stagingRoot: dest.stagingRoot, now: { self.now })
-        let package = try SessionCarbonCopy.prepare(
+        let package = try SessionHydrangeaCopy.prepare(
             transferID: "x", session: src.session, project: src.project,
             projectDescriptor: descriptor(for: src.project, rootCommit: rootCommit),
             worktree: src.worktree, transcriptURL: src.transcript, nativeTranscriptURL: nil,
@@ -501,7 +501,7 @@ import NucleicProtocol
             project: dest.project, transcriptsDir: dest.transcriptsDir, nativeRoot: nil, onActivate: { _ in })
         let importer = SessionTransferImporter(
             store: dest.store, worktrees: dest.wm, environment: env, stagingRoot: dest.stagingRoot, now: { self.now })
-        let package = try SessionCarbonCopy.prepare(
+        let package = try SessionHydrangeaCopy.prepare(
             transferID: "x", session: src.session, project: src.project,
             projectDescriptor: descriptor(for: src.project, rootCommit: rootCommit),
             worktree: src.worktree, transcriptURL: src.transcript, nativeTranscriptURL: nil,
@@ -546,7 +546,7 @@ import NucleicProtocol
             project: dest.project, transcriptsDir: dest.transcriptsDir, nativeRoot: nil, onActivate: { _ in })
         let importer = SessionTransferImporter(
             store: dest.store, worktrees: dest.wm, environment: env, stagingRoot: dest.stagingRoot, now: { self.now })
-        let package = try SessionCarbonCopy.prepare(
+        let package = try SessionHydrangeaCopy.prepare(
             transferID: "x", session: src.session, project: src.project,
             projectDescriptor: descriptor(for: src.project, rootCommit: rootCommit),
             worktree: src.worktree, transcriptURL: src.transcript, nativeTranscriptURL: nil,
@@ -600,7 +600,7 @@ import NucleicProtocol
             project: dest.project, transcriptsDir: dest.transcriptsDir, nativeRoot: nil, onActivate: { _ in })
         let importer = SessionTransferImporter(
             store: dest.store, worktrees: dest.wm, environment: env, stagingRoot: dest.stagingRoot, now: { self.now })
-        let package = try SessionCarbonCopy.prepare(
+        let package = try SessionHydrangeaCopy.prepare(
             transferID: transferID, session: src.session, project: src.project,
             projectDescriptor: descriptor(for: src.project, rootCommit: rootCommit),
             worktree: src.worktree, transcriptURL: src.transcript, nativeTranscriptURL: nil,
@@ -745,7 +745,7 @@ import NucleicProtocol
             onActivate: { _ in })
         let importer = SessionTransferImporter(
             store: dest.store, worktrees: dest.wm, environment: env, stagingRoot: dest.stagingRoot, now: { self.now })
-        let package = try SessionCarbonCopy.prepare(
+        let package = try SessionHydrangeaCopy.prepare(
             transferID: "x", session: src.session, project: src.project,
             projectDescriptor: descriptor(for: src.project, rootCommit: rootCommit),
             worktree: src.worktree, transcriptURL: src.transcript, nativeTranscriptURL: nativeSrc,

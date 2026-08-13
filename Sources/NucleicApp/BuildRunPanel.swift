@@ -87,7 +87,7 @@ struct BuildRunConsoleView: View {
 
     let command: BuildRunCommand
     let cwd: String
-    /// Synthetic origin id for app-scoped shell observation (docs/NASH.md §7.7.3).
+    /// Synthetic origin id for app-scoped shell observation (docs/HYDRASHELL.md §7.7.3).
     let origin: String
 
     @State private var runner = BuildRunRunner()
@@ -236,9 +236,9 @@ final class BuildRunRunner {
         defer { gitCleanup() }
         var env = gitEnv
         env.removeValue(forKey: "GH_CONFIG_DIR")
-        // Same shell pick as `runOnHost` (docs/NASH.md §7.7.1 — this site's comment above already
-        // says it mirrors host_exec): bundled nash when the host shell setting says so, else
-        // `/bin/zsh -lc`. Build/Run is app-scoped (no session approval server), so when nash runs
+        // Same shell pick as `runOnHost` (docs/HYDRASHELL.md §7.7.1 — this site's comment above already
+        // says it mirrors host_exec): bundled hydrashell when the host shell setting says so, else
+        // `/bin/zsh -lc`. Build/Run is app-scoped (no session approval server), so when hydrashell runs
         // its observation reports to the shared `HostShellEventListener` under a per-spawn bearer
         // token and this build's synthetic origin id (§7.7.3). Registration failing (no sink, bind
         // failure) just means the build runs unobserved — never blocked (§5.5).

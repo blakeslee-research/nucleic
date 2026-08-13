@@ -60,32 +60,32 @@ private actor TestGate {
     }
 }
 
-/// Holds Nash's first durable read until the test releases it. This makes the transcript's
+/// Holds Hydrashell's first durable read until the test releases it. This makes the transcript's
 /// readiness edge observable without relying on database size or wall-clock timing.
-private final class GatedNashPersistence: NashEventPersisting, @unchecked Sendable {
+private final class GatedHydrashellPersistence: HydrashellEventPersisting, @unchecked Sendable {
     private let readStarted = TestGate()
     private let releaseRead = TestGate()
 
     func waitUntilReadStarts() async { await readStarted.wait() }
     func release() async { await releaseRead.open() }
 
-    func saveNashEvents(_ records: [NashEventRecord], retention: NashRetention) async throws {}
+    func saveHydrashellEvents(_ records: [HydrashellEventRecord], retention: HydrashellRetention) async throws {}
 
-    func loadNashEvents(
+    func loadHydrashellEvents(
         sessionID: SessionID, excludingLaunch: String, limit: Int
-    ) async throws -> [NashEventRecord] {
+    ) async throws -> [HydrashellEventRecord] {
         []
     }
 
-    func nashEventTotals(
+    func hydrashellEventTotals(
         sessionID: SessionID, excludingLaunch: String
-    ) async throws -> [NashEvent.Kind: Int] {
+    ) async throws -> [HydrashellEvent.Kind: Int] {
         await readStarted.open()
         await releaseRead.wait()
         return [:]
     }
 
-    func deleteNashEvents(sessionID: SessionID) async throws {}
+    func deleteHydrashellEvents(sessionID: SessionID) async throws {}
 }
 
 /// Counts group-gist passes STARTED, per group, and holds each in flight on a gate — so a
@@ -149,7 +149,7 @@ private struct FixedTrunkSummaryIntelligence: IntelligenceProviding {
 struct AppStoreTests {
     private func makeStore(
         repo: GitTestRepo,
-        nashEventLog: NashEventLog? = nil,
+        hydrashellEventLog: HydrashellEventLog? = nil,
         now: @escaping @Sendable () -> Date = { Date(timeIntervalSince1970: 1_700_000_000) }
     ) -> AppStore {
         let database = try! GRDBMetadataStore(path: nil)
@@ -158,7 +158,7 @@ struct AppStoreTests {
             .appendingPathComponent("transcripts"))
         return AppStore(
             database: database, worktrees: worktrees, transcriptsDir: transcriptsDir,
-            nashEventLog: nashEventLog,
+            hydrashellEventLog: hydrashellEventLog,
             now: now
         ) { session in
             // A scripted agent that writes a file into its worktree, then finishes.
@@ -356,7 +356,7 @@ struct AppStoreTests {
 
     /// Answering an approval rides the mesh: the `responded` bookend casts onto the activity
     /// channel (mesh-wide, alongside the `needsApproval` request) and the answer shows in the
-    /// Covalence Mesh Viewer as an `approval` diagnostics row.
+    /// Hydrangea Mesh Viewer as an `approval` diagnostics row.
     @Test func approvalResponseCastsAndLogsToMesh() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
@@ -402,7 +402,7 @@ struct AppStoreTests {
         let responded = try #require(store.activityFeed.first { $0.event.kind == .responded })
         #expect(responded.event.approvalID == approvalID)
         #expect(responded.event.detail == "Approved: Write a.txt")
-        // …and shows in the Covalence Mesh Viewer as an `approval` diagnostics row.
+        // …and shows in the Hydrangea Mesh Viewer as an `approval` diagnostics row.
         #expect(store.meshDiagnostics.events.contains {
             $0.category == .approval && $0.message.contains("approved")
         })
@@ -711,26 +711,26 @@ struct AppStoreTests {
         #expect(note.text.contains("merged into main"))
     }
 
-    @Test func transcriptBecomesReadyBeforeNashHistoryFinishesLoading() async throws {
+    @Test func transcriptBecomesReadyBeforeHydrashellHistoryFinishesLoading() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
-        let nashPersistence = GatedNashPersistence()
-        let nashLog = NashEventLog(store: nashPersistence, launchID: "readiness-test")
-        let store = makeStore(repo: repo, nashEventLog: nashLog)
+        let hydrashellPersistence = GatedHydrashellPersistence()
+        let hydrashellLog = HydrashellEventLog(store: hydrashellPersistence, launchID: "readiness-test")
+        let store = makeStore(repo: repo, hydrashellEventLog: hydrashellLog)
         let project = await store.addProject(
             name: "demo", rootPath: repo.root, defaultBranch: "main")!
         let sessionID = try await store.createSession(
             in: project, title: "long history", prompt: "go")
 
         store.openSessionID = sessionID
-        // Nash hydration is the final phase of reloadOpen and is now blocked inside its first
+        // Hydrashell hydration is the final phase of reloadOpen and is now blocked inside its first
         // database read. Reaching that call proves every preceding post-open operation finished;
         // transcript readiness must already have crossed before this unrelated panel I/O.
-        await nashPersistence.waitUntilReadStarts()
+        await hydrashellPersistence.waitUntilReadStarts()
         #expect(store.openTranscriptReadySessionID == sessionID)
         #expect(!store.openTranscript.isEmpty)
 
-        await nashPersistence.release()
+        await hydrashellPersistence.release()
         await store.awaitOpenSessionSettled()
     }
 
@@ -766,6 +766,65 @@ struct AppStoreTests {
         #expect(FileManager.default.fileExists(atPath: scratchDir))
         #expect(FileManager.default.fileExists(
             atPath: (scratchDir as NSString).appendingPathComponent(".git")))
+    }
+
+    @Test func ephemeralOpeningMessageMaterializesAttachmentsInScratchDir() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let bytes = Data("scratch attachment".utf8)
+
+        let id = try #require(await store.startEphemeralChat(
+            message: "inspect this",
+            attachments: [PendingAttachment(filename: "notes.txt", data: bytes)]))
+        let snapshot = try #require(await store.liveSnapshot(id))
+        let worktreePath = try #require(snapshot.session.worktreePath)
+        let attachmentDir = URL(fileURLWithPath: worktreePath)
+            .appendingPathComponent(AttachmentMaterializer.directory)
+        let files = try FileManager.default.contentsOfDirectory(
+            at: attachmentDir, includingPropertiesForKeys: nil)
+
+        #expect(files.count == 1)
+        #expect(files[0].lastPathComponent.hasSuffix("-notes.txt"))
+        #expect(try Data(contentsOf: files[0]) == bytes)
+
+        let userText = await store.liveTranscript(id).compactMap { event -> String? in
+            guard case .userText(let chunk) = event.kind else { return nil }
+            return chunk.text
+        }.first
+        let split = AttachmentMaterializer.split(augmentedMessage: try #require(userText))
+        #expect(split.text == "inspect this")
+        #expect(split.attachmentPaths.count == 1)
+        #expect(split.attachmentPaths[0].hasSuffix("-notes.txt"))
+    }
+
+    @Test func ephemeralFollowupAllowsAttachmentOnlyMessage() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let bytes = Data([0x00, 0x7f, 0xa5, 0xff])
+        let id = try #require(await store.startEphemeralChat(message: ""))
+
+        await store.sendToSession(
+            id, "", attachments: [PendingAttachment(filename: "bytes.bin", data: bytes)])
+
+        let snapshot = try #require(await store.liveSnapshot(id))
+        let worktreePath = try #require(snapshot.session.worktreePath)
+        let attachmentDir = URL(fileURLWithPath: worktreePath)
+            .appendingPathComponent(AttachmentMaterializer.directory)
+        let files = try FileManager.default.contentsOfDirectory(
+            at: attachmentDir, includingPropertiesForKeys: nil)
+        #expect(files.count == 1)
+        #expect(try Data(contentsOf: files[0]) == bytes)
+
+        let userText = await store.liveTranscript(id).compactMap { event -> String? in
+            guard case .userText(let chunk) = event.kind else { return nil }
+            return chunk.text
+        }.first
+        let split = AttachmentMaterializer.split(augmentedMessage: try #require(userText))
+        #expect(split.text.isEmpty)
+        #expect(split.attachmentPaths.count == 1)
+        #expect(split.attachmentPaths[0].hasSuffix("-bytes.bin"))
     }
 
     @Test func concurrentEphemeralChatsGetDistinctScratchDirs() async throws {
@@ -1613,7 +1672,7 @@ struct AppStoreTests {
         #expect(FileManager.default.fileExists(atPath: wtPath))  // nothing reclaimed
     }
 
-    /// End-to-end idle-chat storage compression (the Carbon "All Copies" role): the sweep packs
+    /// End-to-end idle-chat storage compression (the Hydrangea "All Copies" role): the sweep packs
     /// a long-idle chat's `sessions/<id>/` into `sessions/<id>.tar.gz`, the sidebar row
     /// survives, and opening the chat unpacks everything byte-identically. Both gates hold it
     /// off: a live controller (however idle the chat), and the nil-interval default the
@@ -1715,6 +1774,86 @@ struct AppStoreTests {
         #expect(store2.hasControllerForTesting(sessionID))
     }
 
+    @Test func runtimePruneMigratesHistoricStorageAndSkipsUnsafeSessions() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let db = try GRDBMetadataStore(path: nil)
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let clock = LockedBox(t0)
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"), isDirectory: true)
+        let store = AppStore(
+            database: db, worktrees: GitWorktreeManager(now: { clock.get() }),
+            transcriptsDir: transcriptsDir, now: { clock.get() }
+        ) { _ in ScriptedBackend { _, _ in } }
+        let project = try #require(await store.addProject(
+            name: "demo", rootPath: repo.root, defaultBranch: "main"))
+
+        func seedColdSession(_ title: String) async throws -> SessionID {
+            let id = SessionID.generate()
+            let dir = transcriptsDir.appendingPathComponent(id.rawValue, isDirectory: true)
+            try FileManager.default.createDirectory(
+                at: dir.appendingPathComponent("claude-home/.codex/.tmp", isDirectory: true),
+                withIntermediateDirectories: true)
+            try Data("cache".utf8).write(
+                to: dir.appendingPathComponent("claude-home/.codex/.tmp/bundle"))
+            try Data("canonical".utf8).write(to: dir.appendingPathComponent("transcript.jsonl"))
+            try await db.saveSession(Session(
+                id: id, projectID: project.id, backend: .codex, title: title,
+                status: .finished,
+                transcriptPath: dir.appendingPathComponent("transcript.jsonl").path,
+                createdAt: t0, updatedAt: t0))
+            return id
+        }
+
+        let eligible = try await seedColdSession("eligible")
+        let compressed = try await seedColdSession("compressed")
+        let opened = try await seedColdSession("open")
+        let transferring = try await seedColdSession("transfer")
+        let compressedDir = transcriptsDir.appendingPathComponent(
+            compressed.rawValue, isDirectory: true)
+        try SessionStorageArchiver.compress(sessionDir: compressedDir)
+        #expect(SessionStorageArchiver.isArchived(sessionDir: compressedDir))
+        let live = try await store.createSession(
+            in: project, title: "live", model: "gpt-5.6-sol", useWorktree: false,
+            startRun: false)
+        let liveRuntime = transcriptsDir.appendingPathComponent(
+            "\(live.rawValue)/claude-home/.codex/.tmp", isDirectory: true)
+        try FileManager.default.createDirectory(at: liveRuntime, withIntermediateDirectories: true)
+        try Data("cache".utf8).write(to: liveRuntime.appendingPathComponent("bundle"))
+        #expect(store.hasControllerForTesting(live))
+
+        store.openSessionID = opened
+        try await db.beginTransfer(SessionTransferLock(
+            transferID: "runtime-prune-transfer", sessionID: transferring,
+            direction: .outbound, peerDeviceID: "peer", state: .streaming,
+            createdAt: t0, updatedAt: t0))
+        clock.set(t0.addingTimeInterval(8 * 86_400))
+        store.sessionRuntimePruneInterval = 7 * 86_400
+        await store.sweepPrunableSessionRuntime()
+
+        func runtimeExists(_ id: SessionID) -> Bool {
+            FileManager.default.fileExists(atPath: transcriptsDir.appendingPathComponent(
+                "\(id.rawValue)/claude-home/.codex/.tmp/bundle").path)
+        }
+        await waitFor { !runtimeExists(eligible) }
+        await waitFor {
+            SessionStorageArchiver.isArchived(sessionDir: compressedDir)
+                && !SessionStorageArchiver.containsPrunableCodexRuntime(sessionDir: compressedDir)
+        }
+        #expect(!runtimeExists(eligible))
+        #expect(SessionStorageArchiver.isArchived(sessionDir: compressedDir))
+        #expect(!SessionStorageArchiver.containsPrunableCodexRuntime(sessionDir: compressedDir))
+        #expect(runtimeExists(opened))
+        #expect(runtimeExists(transferring))
+        #expect(runtimeExists(live))
+        #expect(FileManager.default.fileExists(atPath: transcriptsDir.appendingPathComponent(
+            "\(eligible.rawValue)/transcript.jsonl").path))
+        #expect(SessionStorageArchiver.ensureUnpacked(sessionDir: compressedDir))
+        #expect(FileManager.default.fileExists(
+            atPath: compressedDir.appendingPathComponent("transcript.jsonl").path))
+    }
+
     @Test func deleteSessionPurgesTranscriptStorage() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
@@ -1763,7 +1902,7 @@ struct AppStoreTests {
         await store.sweepExpiredSessionData()
         #expect(store.summaries.contains { $0.id == expired })
 
-        // Opted in at one month (Optimized storage — `carbonFullStorageEnabled` false default):
+        // Opted in at one month (Optimized storage — `hydrangeaFullStorageEnabled` false default):
         // the expired chat is deleted outright; the favorite is spared however old it gets.
         store.sessionDataRetentionInterval = 30 * 86_400
         await store.sweepExpiredSessionData()
@@ -1819,7 +1958,7 @@ struct AppStoreTests {
         #expect(!store2.hasControllerForTesting(sessionID))
 
         store2.sessionDataRetentionInterval = 30 * 86_400
-        store2.carbonFullStorageEnabled = true
+        store2.hydrangeaFullStorageEnabled = true
         await store2.sweepExpiredSessionData()
 
         let dir = transcriptsDir.appendingPathComponent(sessionID.rawValue, isDirectory: true)
@@ -4404,6 +4543,108 @@ struct AppStoreTests {
 
         await waitFor { store.openTranscriptReadySessionID == second }
         #expect(store.openTranscriptReadySessionID == second)
+    }
+
+    /// A trailing display refresh is scoped to the chat that armed it. In particular, opening an
+    /// Orchestra worker while its supervisor is streaming must not let the supervisor's pending
+    /// refresh consume the worker's one-shot `nucleic_ask_supervisor` result — otherwise the
+    /// worker's canonical transcript contains the answer while its visible card stays on Waiting.
+    @Test func switchingChatsDoesNotStrandTheNewChatsFirstToolResult() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let database = try GRDBMetadataStore(path: nil)
+        let worktrees = GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        let firstNote = TestGate()
+        let secondNote = TestGate()
+        let answer = TestGate()
+        let finish = TestGate()
+        let ask = ToolCall(
+            toolCallID: "ask-supervisor",
+            name: MCPApprovalServer.qualifiedOrchestraAskSupervisorToolName,
+            input: ["question": .string("Which migration should I use?")])
+        let store = AppStore(
+            database: database, worktrees: worktrees, transcriptsDir: transcriptsDir,
+            now: { Date(timeIntervalSince1970: 1_700_000_000) }
+        ) { session in
+            ScriptedBackend { emitter, _ in
+                emitter.emit(.sessionStarted(SessionStarted(
+                    backendSessionID: "be-\(session.title)", model: "m",
+                    cwd: session.worktreePath ?? "", toolNames: [])))
+                if session.title == "first" {
+                    await firstNote.wait()
+                    emitter.emit(.note(NoteEvent(text: "first refresh")))
+                    await secondNote.wait()
+                    emitter.emit(.note(NoteEvent(text: "trailing refresh")))
+                } else {
+                    emitter.emit(.toolCallStarted(ask))
+                    await answer.wait()
+                    emitter.emit(.toolCallCompleted(ask))
+                    emitter.emit(.toolResult(ToolResult(
+                        toolCallID: ask.toolCallID,
+                        content: .string(#"{"ok":true,"answer":"Use the additive migration."}"#),
+                        isError: false)))
+                }
+                await finish.wait()
+            }
+        }
+        let project = try #require(await store.addProject(
+            name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let first = try await store.createSession(
+            in: project, title: "first", prompt: "go")
+        let worker = try await store.createSession(
+            in: project, title: "worker", prompt: "go")
+
+        // Let the worker reach its unanswered card in the background before opening the first chat.
+        await waitForAsync {
+            await store.transcriptEvents(worker, afterSeq: 0)?.events.contains {
+                if case .toolCallStarted(let call) = $0.kind { return call.toolCallID == ask.toolCallID }
+                return false
+            } == true
+        }
+        store.openSessionID = first
+        await waitFor { store.openTranscriptReadySessionID == first }
+
+        // The first note refreshes immediately. The second arrives inside the throttle window and
+        // arms the trailing task that used to survive the selection change.
+        await firstNote.open()
+        await waitFor {
+            store.openTranscript.contains {
+                if case .note(let note) = $0.kind { return note.text == "first refresh" }
+                return false
+            }
+        }
+        await secondNote.open()
+        await waitForAsync {
+            await store.transcriptEvents(first, afterSeq: 0)?.events.contains {
+                if case .note(let note) = $0.kind { return note.text == "trailing refresh" }
+                return false
+            } == true
+        }
+        try? await Task.sleep(for: .milliseconds(5))
+
+        store.openSessionID = worker
+        await waitFor { store.openTranscriptReadySessionID == worker }
+        #expect(!store.openTranscript.contains {
+            if case .toolResult(let result) = $0.kind { return result.toolCallID == ask.toolCallID }
+            return false
+        })
+
+        // This result is the event that changes the Asked supervisor card from Waiting to answered.
+        // It must publish even though no later worker event arrives to rescue a missed refresh.
+        await answer.open()
+        await waitFor {
+            store.openTranscript.contains {
+                if case .toolResult(let result) = $0.kind { return result.toolCallID == ask.toolCallID }
+                return false
+            }
+        }
+        #expect(store.openTranscript.contains {
+            if case .toolResult(let result) = $0.kind { return result.toolCallID == ask.toolCallID }
+            return false
+        })
+        await finish.open()
     }
 
     @Test func worktreelessSessionRunsInRepoRootAndDeletesCleanly() async throws {

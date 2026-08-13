@@ -3,7 +3,7 @@ import Testing
 
 @testable import NucleicCore
 
-/// Unit tests for the `LoginShellEnv` snapshot (docs/NASH.md §7.7.2, §10.6): the diff/filter is
+/// Unit tests for the `LoginShellEnv` snapshot (docs/HYDRASHELL.md §7.7.2, §10.6): the diff/filter is
 /// pure, and resolution uses an injectable runner — no real shell is ever spawned here.
 @Suite struct LoginShellEnvTests {
 

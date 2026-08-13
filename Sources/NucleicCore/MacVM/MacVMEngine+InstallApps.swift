@@ -152,7 +152,7 @@ extension MacVMEngine {
     ///
     /// A candidate counts only if it carries an `xcodebuild`, which the Command Line Tools do **not**
     /// ship at all. That binary is the whole point: it's the only supported installer for the Metal
-    /// toolchain (`xcodebuild -downloadComponent MetalToolchain`), and the Metal compiler only resolves
+    /// toolchain (`xcodebuild -downloadComponent metalToolchain`), and the Metal compiler only resolves
     /// through `xcrun` when a full Xcode is the selected developer dir — so a CLT-only guest can neither
     /// install nor use `metal`.
     ///

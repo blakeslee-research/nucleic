@@ -75,14 +75,14 @@ extension ContainerEngine {
     /// clones so they get the new shims instead of keeping the old ones. (The image toolchain itself is
     /// versioned separately by the image tag — see `ProjectSandbox.defaultImage`.)
     ///
-    /// `2` adds nash's trusted policy file (docs/NASH.md §4.3).
+    /// `2` adds hydrashell's trusted policy file (docs/HYDRASHELL.md §4.3).
     /// `3` adds the Codex edit gate — its `PreToolUse` hook program plus the root-owned managed
     /// config that declares it (``CodexToolGate``, docs/LOCKING.md §4.6).
     static let seedRecipe = 3
 
     /// The recipe *as recorded*, which is the version plus any seeded content that follows a live
     /// setting rather than the app build. Today that is the ``ContainerServiceSettings/legacyShell``
-    /// rollback lever, which the nash policy file carries: since the lever no longer travels as an
+    /// rollback lever, which the hydrashell policy file carries: since the lever no longer travels as an
     /// (agent-writable) env var, flipping it has to invalidate a reused clone's seed so the next
     /// start rewrites the file. Without this, the emergency lever would only reach containers
     /// created after the flip.
@@ -252,21 +252,21 @@ extension ContainerEngine {
     /// shims and the command interceptor ahead of the real binaries on PATH. Best-effort.
     func seed(_ spec: ContainerSpec, in container: LinuxContainer) async {
         var script = "git config --system --add safe.directory '*' 2>/dev/null || true"
-        // nash's trusted operator policy (docs/NASH.md §4.3), written from the one place in the
+        // hydrashell's trusted operator policy (docs/HYDRASHELL.md §4.3), written from the one place in the
         // container's life that runs as root. Unconditional: every image Nucleic starts may end up
-        // running nash (narOS bakes it; older images get it seeded), and the file is inert where it
-        // doesn't. narOS also bakes a copy, so a container started outside this seed path is still
+        // running hydrashell (hydrangeaOS bakes it; older images get it seeded), and the file is inert where it
+        // doesn't. hydrangeaOS also bakes a copy, so a container started outside this seed path is still
         // covered; this write refreshes it with the current lever state.
-        script += "; " + CommandInterceptor.nashPolicyInstallScript() + " || true"
+        script += "; " + CommandInterceptor.hydrashellPolicyInstallScript() + " || true"
         if let uid = spec.runAsUID {
-            // narOS images bake the `agent` user (uid `ContainerSpec.narosAgentUID` — the default
+            // hydrangeaOS images bake the `agent` user (uid `ContainerSpec.hydrangeaosAgentUID` — the default
             // single-user-Mac host uid), so on the default path getent hits and nothing is
             // appended. A different host uid (second macOS user) or a legacy/custom image still
-            // gets an entry, with nash as the login shell where the image has it (NASH.md §7.2)
+            // gets an entry, with hydrashell as the login shell where the image has it (HYDRASHELL.md §7.2)
             // and bash elsewhere.
             let gid = spec.runAsGID ?? 0
             script += "; getent passwd \(uid) >/dev/null 2>&1"
-                + " || { s=/bin/bash; [ -x \(CommandInterceptor.nashPath) ] && s=\(CommandInterceptor.nashPath);"
+                + " || { s=/bin/bash; [ -x \(CommandInterceptor.hydrashellPath) ] && s=\(CommandInterceptor.hydrashellPath);"
                 + " echo \"nucleic:x:\(uid):\(gid):Nucleic Agent:/tmp:$s\" >> /etc/passwd 2>/dev/null; } || true"
         }
         if spec.installGitInterceptor {
@@ -279,7 +279,7 @@ extension ContainerEngine {
             // a nested `codex` the agent runs itself — acquires its file locks before an
             // `apply_patch` lands, the way Claude's tool bridge does. Installed alongside the
             // interceptor shims and scoped identically (Nucleic Control containers, which is
-            // locking's scope), and root-owned for the same reason nash's policy is: a gate the
+            // locking's scope), and root-owned for the same reason hydrashell's policy is: a gate the
             // gated party can rewrite is not a gate.
             script += "; " + CodexToolGate.installScript() + " || true"
         }
@@ -288,17 +288,17 @@ extension ContainerEngine {
 
     /// Preflight for the mandatory vsock control plane: the guest must be able to run the
     /// in-container control bridge — `node` on PATH plus the bridge script the init already tried
-    /// to launch at start. Both ship in every narOS agent image and in sandbox images ≥ `v4`; a
+    /// to launch at start. Both ship in every hydrangeaOS agent image and in sandbox images ≥ `v4`; a
     /// custom image lacking either would leave the agent with no route to the host control
     /// endpoint, surfacing only as the CLI's opaque "Available MCP tools: none". Run once per
     /// fresh clone; throws an actionable error.
     ///
-    /// narOS fast path (NAROS.md §7.3, NASH.md §7.6): `ID=naros` with an agent/runner `VARIANT_ID`
-    /// in `/etc/os-release` means node, the bridge, and nash are present by construction — probe
-    /// done. Other narOS variants (a bare `naros-base`) and everything else run the per-component
+    /// hydrangeaOS fast path (HYDRANGEAOS.md §7.3, HYDRASHELL.md §7.6): `ID=hydrangeaos` with an agent/runner `VARIANT_ID`
+    /// in `/etc/os-release` means node, the bridge, and hydrashell are present by construction — probe
+    /// done. Other hydrangeaOS variants (a bare `hydrangeaos-base`) and everything else run the per-component
     /// checks and keep the degrade posture.
     func verifyControlBridge(_ spec: ContainerSpec, in container: LinuxContainer) async throws {
-        let probe = "{ grep -qs '^ID=naros$' /etc/os-release"
+        let probe = "{ grep -qs '^ID=hydrangeaos$' /etc/os-release"
             + " && grep -Eqs '^VARIANT_ID=(agent|runner)$' /etc/os-release; }"
             + " || { command -v node >/dev/null 2>&1 && test -f \(Self.controlBridgeGuestPath); }"
         let exitCode = (try? await runToCompletion(container, ["sh", "-c", probe])) ?? -1
@@ -307,7 +307,7 @@ extension ContainerEngine {
             "image \(spec.image) can't run the mandatory vsock control plane: it must provide "
                 + "`node` and \(Self.controlBridgeGuestPath). Base custom images on "
                 + "\(ProjectSandbox.defaultImage) (or convert a Debian-family image with "
-                + "`apt install naros-keyring naros-tier-agent`).")
+                + "`apt install hydrangeaos-keyring hydrangeaos-tier-agent`).")
     }
 
     // MARK: - Disk GC (the daemonless replacement for orphan reaping)

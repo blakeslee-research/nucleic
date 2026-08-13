@@ -1,9 +1,22 @@
 # Nucleic — Three-Layer Branding Rename Plan
 
-> **Status: COMPLETE — all phases landed and verified (see §9). Website is out of scope
-> (handled by a separate agent).**
-> Goal: adopt the new three-layer conceptualization across code, wire/DB formats, UI,
-> and docs.
+> **Status: SUPERSEDED (2026-08-11).** The three layers this plan established — Carbon,
+> Covalence, and the Control layer — no longer exist as separate brands. They are now one
+> technology, **Hydrangea**; see [NUCLEIC_CONCEPT.md §3b](../NUCLEIC_CONCEPT.md) and
+> [HYDRANGEA_SHARDING.md](HYDRANGEA_SHARDING.md). *Nucleic Control* survives, but only in its
+> original sense: the managed designation on a project, not a layer.
+>
+> This file is kept as the record of how the trio came to exist and, more usefully, of which
+> serialized names each rename froze — the `carbon*` wire tags, the `covalence_origin_device_id`
+> column, and the `nucleic.carbon.*` defaults and crypto strings are all still on the wire and on
+> disk under those spellings, and the Hydrangea rename froze them again for the same reason. Its
+> old spellings below are historical and deliberately left unrenamed. Do not use it as a guide to
+> how the product is described today.
+>
+> *Original status: COMPLETE — all phases landed and verified (see §9). Website was out of scope
+> (handled by a separate agent).*
+> *Original goal: adopt the three-layer conceptualization across code, wire/DB formats, UI,
+> and docs.*
 
 ## 9. Outcome (verification)
 

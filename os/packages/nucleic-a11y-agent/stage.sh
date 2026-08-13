@@ -5,7 +5,7 @@
 # dist/bin is the ONLY source. There used to be an arm64-only fallback to a committed
 # guest/nucleic-a11y-agent/build/ binary, which papered over the fact that CI built this
 # crate natively on arm64 and never for amd64 — so the amd64 deb silently skipped staging
-# and never reached the repo. naros.yml now cross-builds both arches (musl via zigbuild).
+# and never reached the repo. hydrangeaos.yml now cross-builds both arches (musl via zigbuild).
 stage() {
   local dest="$1" arch="$2"
   local bin="$OS_DIR/dist/bin/nucleic-a11y-agent-$arch"

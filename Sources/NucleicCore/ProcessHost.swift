@@ -219,7 +219,7 @@ extension ProcessHandle {
 /// `GitRunner.runRedirected`) and they must not each invent their own answer. They did, briefly:
 /// item 9 taught `ChildProcess` to search PATH on Windows and left `GitRunner`'s two copies
 /// pointing at `/usr/bin/env`, so every `git` call on Windows failed with "The file doesn't
-/// exist" — 13 Carbon tests, one missed call site.
+/// exist" — 13 Hydrangea tests, one missed call site.
 ///
 /// - POSIX keeps delegating to `/usr/bin/env`, which does the PATH search itself (and reports its
 ///   own exit 127 when it fails), so this never returns nil there.
@@ -314,7 +314,7 @@ final class ChildProcess: ProcessHandle, @unchecked Sendable {
         // Underlay the user's login-shell env delta (Homebrew/version-manager/toolchain exports)
         // beneath the composed env — the non-PATH half of what `zsh -lc` used to re-source per
         // command. Additive only (explicit spec/app values and the Managed Git pins always win),
-        // gated by `nucleic.host.loginEnvSnapshot`. See ``LoginShellEnv`` (docs/NASH.md §7.7.2).
+        // gated by `nucleic.host.loginEnvSnapshot`. See ``LoginShellEnv`` (docs/HYDRASHELL.md §7.7.2).
         // The spec's removals run AFTER the underlay so the snapshot can never re-introduce a key
         // the spawn site asked to drop (its own credential filter already ran at snapshot time).
         childEnv = LoginShellEnv.inject(into: childEnv)

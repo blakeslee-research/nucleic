@@ -61,7 +61,7 @@ import Testing
         #expect(payload.transportHint == nil)
     }
 
-    /// `.direct` is a runtime upgrade state of a relay session (Covalence direct), never a
+    /// `.direct` is a runtime upgrade state of a relay session (Hydrangea direct), never a
     /// stored method or QR hint — but it must still be a well-formed wire value with a label,
     /// so a peer that *reports* it in presence renders "Connected · Direct" everywhere.
     @Test func directHintIsAdditiveAndLabeled() {

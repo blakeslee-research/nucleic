@@ -370,6 +370,12 @@ Notifications are `{ "method": "...", "params": {...} }`; the per-item lifecycle
   instructions. This is not a reduction in isolation: the outer Control container is the sandbox,
   while Codex's inner bwrap/landlock sandbox cannot nest there. Reasserting it also repairs older
   rollouts that persisted `workspace-write` and would otherwise fail before running a command.
+- **Model on resume:** `thread/resume` re-sends the session's current `model`, and `turn/start`
+  restates it alongside `effort`. Codex persists the model in the rollout, so a resume that omits
+  it runs whatever the thread was *created* with — which silently pinned the model when the user
+  moved the in-session Intelligence rail (every follow-up turn is a resume, §2.6, and the rail
+  writes `Session.model` → `RunSpec.model`). `effort` and `model` are both per-turn overrides
+  ("this turn and subsequent turns"), so both are reasserted every turn.
 - **interrupt:** `turn/interrupt { threadId, turnId }` → empty `{}` result; server then emits
   `turn/completed` with `status:"interrupted"`. Cleaner than a signal.
 - **shutdown:** `SIGTERM` the process after closing the connection.
@@ -400,7 +406,7 @@ The gate is codex's Claude-Code-compatible **`PreToolUse` hook** — the analogu
 `tool_name` normalizes onto Claude's vocabulary, which is what lets the lock logic be shared rather
 than re-implemented: a patch arrives as `apply_patch` with the envelope in `tool_input.command`, and a
 shell call arrives as **`Bash`** with the command line. Nucleic maps the first onto `arbitrate` (the
-`Edit` path) and the second onto `arbitrateShellWrites` (NASH §5.6) — see `CodexToolGate` and
+`Edit` path) and the second onto `arbitrateShellWrites` (HYDRASHELL §5.6) — see `CodexToolGate` and
 LOCKING §4.6 for the semantics, trust model (a **root-owned** `/etc/codex/managed_config.toml`, so the
 hook is `managed`/auto-trusted and the agent can't delete it), and failure posture (unwired → allow;
 wired-but-unanswerable → deny).
@@ -447,7 +453,7 @@ wired-but-unanswerable → deny).
 > auto-approve wiring for Codex (`Configuration.approvalPolicy` defaults to `"on-request"` and
 > nothing constructs it otherwise); and the edit gate for **host** (unsandboxed) Codex runs —
 > `registerPreToolUse` sits inside the `controlServer` branch, so a host run starts no control
-> server and gets no hook, the same boundary the `git`/`gh` interceptors have (NASH §1).
+> server and gets no hook, the same boundary the `git`/`gh` interceptors have (HYDRASHELL §1).
 
 ---
 

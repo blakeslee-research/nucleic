@@ -1,0 +1,161 @@
+name: Build hydrashell (darwin arm64)
+
+# The darwin half of hash's build+publish (docs/HYDRASHELL.md §8). Linux slices ship from
+# hydrangeaos.yml (static musl → debs → hydrangeaos images); nothing there can produce a Mach-O, so
+# this workflow builds the **arm64 macOS binary** — the single artifact both M5 (the
+# macOS-VM guest: provisioning stages it → /usr/local/bin/hydrashell, HYDRASHELL.md §7.5) and M5.5
+# (the in-app-bundle host copy, §7.7) depend on.
+#
+# arm64 only, deliberately: both consumers floor at macOS 27 (Package.swift; the guest pin
+# in MACOS_VM_NATIVE_AGENT.md), and macOS 26 was Apple's last Intel release — so no x86_64
+# host or guest can ever run this binary. The old universal/lipo build burned a second
+# release cargo build per run for a slice with no reachable consumer.
+#
+# Gates before publishing: the hydrashell + hydrashell-observe test suites run natively (arm64), the
+# binary must carry the arm64 slice and no other, and it must execute (`--version`, `-lc`).
+# Signing/notarization is NOT done here — the artifact is a bare Mach-O; it is signed by
+# whatever bundles it (scripts/package-app.sh signs the Resources/macvm copy with the
+# app's identity).
+#
+# Distribution: the Gitea registry receives both an OCI single-blob artifact named
+# `nucleic-hydrashell-darwin` (the same oras pattern as nucleic-linux-vm-kernel) and the raw
+# binary as a generic package. Both use the crate version; OCI also gets `latest` (or the
+# workflow_dispatch tag).
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Extra OCI tag for the published binary (besides the crate version)"
+        required: true
+        default: "latest"
+      publish:
+        description: "Push to Gitea packages (else just build + upload the workflow artifact)"
+        type: boolean
+        default: true
+  push:
+    branches: [main, dev]
+    paths:
+      - shell/**
+      - third_party/brush/**
+      - scripts/build-hydrashell-macos.sh
+      - .gitea/workflows/hydrashell.yml
+
+# Serialize hydrashell releases. Gitea 1.27 does not auto-cancel overlapping runs.
+concurrency:
+  group: nucleic-hydrashell-darwin
+
+jobs:
+  darwin:
+    name: hydrashell arm64 → Gitea packages
+    runs-on: macos-arm64
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v4
+
+      # This is a persistent host-mode Mac, not GitHub's managed macOS image. Install or
+      # refresh rustup directly and idempotently instead of relying on a toolchain action's
+      # assumptions about GitHub-hosted runner tooling.
+      - name: Ensure Rust toolchain (aarch64-apple-darwin)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 --fail --silent --show-error \
+              https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            export PATH="$HOME/.cargo/bin:$PATH"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          rustup toolchain install stable --profile minimal --target aarch64-apple-darwin
+
+      - name: Test (hydrashell + hydrashell-observe, native arm64)
+        working-directory: shell
+        run: cargo test --release -p hydrashell -p hydrashell-observe
+
+      - name: Build binary
+        run: ./scripts/build-hydrashell-macos.sh dist/hydrashell-macos
+
+      - name: Sanity-check slice + execution
+        run: |
+          # Assert the two properties independently rather than string-equalling lipo's
+          # whole output: arm64 present, x86_64 absent (a stray slice means the build
+          # regressed back to a lipo). Substring matching can't false-fail on however
+          # `lipo -archs` chooses to space or order its output for a thin Mach-O.
+          archs="$(lipo -archs dist/hydrashell-macos/hydrashell)"
+          echo "slices: $archs"
+          case "$archs" in *arm64*) ;; *) echo "✗ no arm64 slice: $archs" >&2; exit 1 ;; esac
+          case "$archs" in *x86_64*) echo "✗ stray x86_64 slice: $archs" >&2; exit 1 ;; esac
+          dist/hydrashell-macos/hydrashell --version
+          test "$(dist/hydrashell-macos/hydrashell -lc 'echo ok')" = ok
+
+      # The official upload-artifact@v4 self-blocks on Gitea; this compatible fork uses
+      # Gitea's v4 artifact service.
+      - name: Upload workflow artifact
+        uses: https://github.com/christopherHX/gitea-upload-artifact@v4
+        with:
+          name: nucleic-hydrashell-darwin-arm64
+          path: dist/hydrashell-macos/hydrashell
+          if-no-files-found: error
+
+      - name: Resolve crate version
+        id: ref
+        run: |
+          ver="$(sed -n 's/^version = "\(.*\)"/\1/p' shell/hydrashell/Cargo.toml | head -1)"
+          test -n "$ver"
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+
+      - uses: https://github.com/oras-project/setup-oras@v1
+        if: ${{ gitea.event_name == 'push' || inputs.publish }}
+
+      - name: Publish OCI artifact + generic package
+        if: ${{ gitea.event_name == 'push' || inputs.publish }}
+        working-directory: dist/hydrashell-macos
+        env:
+          BR_PACKAGES_USER: ${{ secrets.BR_PACKAGES_USER }}
+          BR_PACKAGES_TOKEN: ${{ secrets.BR_PACKAGES_TOKEN }}
+          HYDRASHELL_VERSION: ${{ steps.ref.outputs.version }}
+          PUBLISH_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+
+          img="version.blakeslee.xyz/blakeslee-research/nucleic-hydrashell-darwin"
+          ver="$HYDRASHELL_VERSION"
+          tag="${PUBLISH_TAG:-latest}"
+
+          printf '%s' "$BR_PACKAGES_TOKEN" | oras login version.blakeslee.xyz \
+            --username "$BR_PACKAGES_USER" --password-stdin
+          oras push "$img:$ver" \
+            --artifact-type application/vnd.nucleic.shell \
+            hydrashell:application/octet-stream
+          oras tag "$img:$ver" "$tag"
+
+          pkg_url="https://version.blakeslee.xyz/api/packages/blakeslee-research/generic/nucleic-hydrashell-darwin/$ver/hydrashell"
+          response="$(mktemp)"
+          trap 'rm -f "$response"' EXIT
+
+          set +e
+          http_status="$(curl --fail --silent --show-error \
+            --output "$response" --write-out '%{http_code}' \
+            -u "$BR_PACKAGES_USER:$BR_PACKAGES_TOKEN" \
+            -T hydrashell "$pkg_url")"
+          curl_status=$?
+          set -e
+
+          if [[ "$curl_status" -eq 0 && "$http_status" == 201 ]]; then
+            echo "Uploaded generic package nucleic-hydrashell-darwin/$ver/hydrashell"
+          elif [[ "$curl_status" -eq 22 && "$http_status" == 409 ]]; then
+            # Generic packages cannot be overwritten. A same-version rebuild is an
+            # intentional replacement, so delete exactly this file and PUT it again.
+            echo "Replacing existing generic package nucleic-hydrashell-darwin/$ver/hydrashell"
+            curl --fail --silent --show-error \
+              -u "$BR_PACKAGES_USER:$BR_PACKAGES_TOKEN" \
+              -X DELETE "$pkg_url"
+            curl --fail --silent --show-error \
+              -u "$BR_PACKAGES_USER:$BR_PACKAGES_TOKEN" \
+              -T hydrashell "$pkg_url"
+          else
+            cat "$response" >&2
+            echo "Generic package upload failed (curl=$curl_status, HTTP $http_status)" >&2
+            exit 1
+          fi

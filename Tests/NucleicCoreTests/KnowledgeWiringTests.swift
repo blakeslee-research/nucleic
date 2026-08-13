@@ -188,6 +188,23 @@ struct KnowledgeWiringTests {
         #expect(text.contains("empty"))
     }
 
+    @Test func briefingAutomaticallyCarriesNamesAndConnectivityDebt() async throws {
+        let store = try KnowledgeStore.inMemory()
+        _ = try await store.add(KnowledgeAddRequest(entities: [
+            KnowledgeEntityUpsert(name: "MergeQueue", type: "component"),
+            KnowledgeEntityUpsert(name: "PickWAL", type: "decision"),
+        ]))
+
+        let briefing = await KnowledgeWiring.digestProvider(resolveStore: { store })()
+        let text = try #require(briefing)
+        #expect(text.contains("known entities by type"))
+        #expect(text.contains("component: MergeQueue"))
+        #expect(text.contains("decision: PickWAL"))
+        #expect(text.contains("unlinked entities needing relation review (2)"))
+        #expect(text.contains("MergeQueue"))
+        #expect(text.contains("PickWAL"))
+    }
+
     // MARK: - Briefing section
 
     @Test func briefingSectionCarriesTheDigestText() {

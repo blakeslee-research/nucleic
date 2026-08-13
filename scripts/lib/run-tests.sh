@@ -72,7 +72,7 @@ unfinished_tests() {
 }
 
 # The run's exit status goes through a file rather than `wait "$pid"`. `wait` with an explicit
-# PID is not universally implemented (nash, the agent-image shell this repo ships, rejects it),
+# PID is not universally implemented (hash, the agent-image shell this repo ships, rejects it),
 # and the polling loop below already needs the child backgrounded — so the status is recorded
 # where any shell can read it.
 {

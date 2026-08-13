@@ -26,12 +26,12 @@ new Control projects" toggle under a **BETA** header in Settings ▸ Control
 ([`SettingsView.swift:2288-2297`](../Sources/NucleicApp/SettingsView.swift)). Default remains
 off — read the rest of this doc as the spec for what ships.
 
-> **Amended 2026-07-21:** lock state moves into Carbon and is mesh-wide
-> ([CARBON_SHARDING.md](CARBON_SHARDING.md) §17). The nvrsion release path stays host-certain
-> *on the trunk host*; mesh-wide, each release is published to the Carbon lock ledger carrying
+> **Amended 2026-07-21:** lock state moves into Hydrangea and is mesh-wide
+> ([HYDRANGEA_SHARDING.md](HYDRANGEA_SHARDING.md) §17). The nvrsion release path stays host-certain
+> *on the trunk host*; mesh-wide, each release is published to the Hydrangea lock ledger carrying
 > the trunk `history` head as its **release fence** — a remote device does not see a file as
-> released until it holds the landed trunk content via Carbon (§4 note; CARBON_SHARDING
-> §17.4). Carbon and Covalence are now mandatory features, so this interacts with nothing in
+> released until it holds the landed trunk content via Hydrangea (§4 note; HYDRANGEA_SHARDING
+> §17.4). Hydrangea is now a mandatory feature, so this interacts with nothing in
 > nvrsion's own Beta opt-in (§10), which is unchanged.
 
 ---
@@ -57,7 +57,7 @@ The per-session worktree exists to give each agent an isolated copy that can div
 But if the lock already guarantees **no two sessions edit a file at once** (LOCKING §2.2), and a granted
 session is forced to **re-ground on the latest content before it edits** (the existing
 `grantedNeedsReground` handshake,
-[CarbonLockManager.swift:31](../Sources/NucleicCore/Carbon/CarbonLockManager.swift)),
+[HydrangeaLockManager.swift:31](../Sources/NucleicCore/Hydrangea/HydrangeaLockManager.swift)),
 then for the locked file *there is never any divergence to merge*. The isolated copy, the fork point,
 the per-session branch, the nested-worktree cascade (LOCKING §5), and the conflict-resolution flow are
 all machinery for a divergence that, under a per-file lock + re-ground, **cannot occur**.
@@ -228,12 +228,12 @@ releaseGovernor(session S):
 - **Release is host-certain.** Because the host performs the commit and the host performs the release,
   there is no "did it land?" detection lag and no leak surface — the central failure mode LOCKING was
   built to prevent simply doesn't exist on the nvrsion path (nothing to detect; we *did* the merge).
-- **Mesh visibility is Carbon-fenced (2026-07-21).** Host-certainty above is about the *trunk host* —
+- **Mesh visibility is Hydrangea-fenced (2026-07-21).** Host-certainty above is about the *trunk host* —
   commit and release are one host-mediated act, with no detection lag. Mesh-wide, every land also
-  advances the project's trunk `history` chain in Carbon (CARBON_SHARDING §3.2, emitted per land),
+  advances the project's trunk `history` chain in Hydrangea (HYDRANGEA_SHARDING §3.2, emitted per land),
   and each release is published to the domain's lock ledger with that head as `requiredHeads`
-  (CARBON_SHARDING §17.4): a remote device observes the file as released — and a session there could
-  acquire it — only once it holds the landed trunk content via Carbon. On the trunk host the fence is
+  (HYDRANGEA_SHARDING §17.4): a remote device observes the file as released — and a session there could
+  acquire it — only once it holds the landed trunk content via Hydrangea. On the trunk host the fence is
   trivially satisfied (it produced the head), so nothing in this section's timing changes locally.
 
 ---
@@ -338,7 +338,7 @@ models never run for the same project at once (gated whole-project).
 | --- | --- |
 | Per-session worktree / branch / `baseSHA` ([WorktreeManager](../Sources/NucleicCore/Git/WorktreeManager.swift)) | **Not created.** `worktreePath` = shared `.nucleic/trunk`. |
 | `LockManager.acquire` + re-ground (LOCKING §4.2, §4.5) | **Reused as-is.** Domain = trunk (§10). |
-| Lock *release* (LOCKING §4.4: detect landing) | **Replaced** by host-certain release on commit (§4). No `hasLanded` poll on the nvrsion path. Release *publication* + per-device mesh observation ride the Carbon lock ledger with the trunk `history` head as the fence (CARBON_SHARDING §17.4). |
+| Lock *release* (LOCKING §4.4: detect landing) | **Replaced** by host-certain release on commit (§4). No `hasLanded` poll on the nvrsion path. Release *publication* + per-device mesh observation ride the Hydrangea lock ledger with the trunk `history` head as the fence (HYDRANGEA_SHARDING §17.4). |
 | `SessionController.integrate` / `finalize` at ship | **Repurposed** to *trunk→base promotion* only (§6), not per-session merge. |
 | Nested worktrees / cascade / `parentRef` / `rootRef` (LOCKING §5) | **Unused** — flat trunk, no tree. |
 | Git interceptor → `observeGitOp` | **Still on** (reports agent-run git), but not required for release. |
@@ -407,7 +407,7 @@ carry across a crash is the **trunk's working tree** — hence:
 | App/container crash mid-edit | ≤1 edit uncommitted on trunk | re-seeded from `nvr_file_state` at launch |
 | Two sessions, same file | — | impossible (lock); second queues |
 | Two sessions, different files | both commit (path-scoped, serialized) | independent |
-| Remote device hasn't synced the landed trunk content | (its Carbon store lags) | that device still renders F held (`releasing — syncing files`); observes release once it holds the trunk `history` head (CARBON_SHARDING §17.4) |
+| Remote device hasn't synced the landed trunk content | (its Hydrangea store lags) | that device still renders F held (`releasing — syncing files`); observes release once it holds the trunk `history` head (HYDRANGEA_SHARDING §17.4) |
 | Promotion to base conflicts | trunk unchanged | n/a (heavier flow, §6, surfaced like autoship conflict) |
 
 ---
@@ -439,7 +439,7 @@ carry across a crash is the **trunk's working tree** — hence:
 
 | Component | Verdict |
 | --- | --- |
-| `LockManager` acquire + queue + re-ground | **Reuse unchanged** (it's the heart; nvrsion only changes *when release fires*). Now Carbon-resident as `CarbonLockManager` (CARBON_SHARDING §17.7). |
+| `LockManager` acquire + queue + re-ground | **Reuse unchanged** (it's the heart; nvrsion only changes *when release fires*). Now Hydrangea-resident as `HydrangeaLockManager` (HYDRANGEA_SHARDING §17.7). |
 | `arbitrate` / `handleApprovalCall` acquire path | **Reuse**; add the edit-completion subscription. |
 | Per-session `WorktreeManager` worktree/branch/`baseSHA` | **Bypass** on the nvrsion path. |
 | `WorktreeManager.finalize`/`integrate` | **Repurpose** for trunk→base promotion only. |

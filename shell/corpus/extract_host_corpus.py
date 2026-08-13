@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Extract the real `host_exec` command corpus from session transcripts (docs/NASH.md §10.6).
+"""Extract the real `host_exec` command corpus from session transcripts (docs/HYDRASHELL.md §10.6).
 
 Sweeps a directory tree of transcript captures (JSON or JSONL — the Claude stream-json capture
 files and session transcript stores both work) for `host_exec` tool calls, dedupes the command

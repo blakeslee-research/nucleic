@@ -6,7 +6,7 @@ import CryptoKit
 #else
 import Crypto
 #endif
-/// The device half of the credential mesh (docs/COVALENCE_RUNNER.md §6, §0.2 item 5): the seam
+/// The device half of the credential mesh (docs/HYDRANGEA_RUNNER.md §6, §0.2 item 5): the seam
 /// a Mac (or any holding device) uses to answer a runner's `HostMsg.credentialNeeded` from the
 /// credentials it already holds — the Keychain OAuth blob, the managed GitHub token — sealing
 /// each directly to the runner's key so the relay and control plane only ever carry ciphertext.
@@ -179,6 +179,29 @@ public struct CredentialProvider: Sendable {
     /// gossiped inside the manifest so late joiners converge.
     public func recordedTombstones() -> [CredentialTombstone] {
         tombstones.all()
+    }
+
+    /// The deletion half of `applyTombstones` on its own: clear this device's local copy of each
+    /// tombstoned kind, without recording, absorbing, or gossiping anything.
+    ///
+    /// `applyTombstones` fuses "merge into the tombstone store" with "delete the material", which
+    /// is right when this provider owns the merge. Under the HydrangeaNode client checkpoint the
+    /// node owns the merge (it records into its own tombstone store and gossips the fresh stones
+    /// itself) and asks the app for material deletion only — calling `applyTombstones` there would
+    /// return empty on the already-recorded stones and delete nothing. `applyTombstones` itself is
+    /// unchanged, so the legacy/server paths behave exactly as before.
+    public func deleteLocalMaterial(for tombstones: [CredentialTombstone]) {
+        for kind in Set(tombstones.map(\.kind)) {
+            clearLocalStore(for: kind)
+        }
+    }
+
+    /// The freshness stamp of a credential this device actually holds, for the kinds that carry
+    /// one — the same value `applyTombstones` absorbs into an incoming stone. Nil when nothing is
+    /// held locally (nothing to absorb) or the kind is stampless.
+    public func heldFreshness(of kind: CredentialKind) -> Date? {
+        guard plaintext(for: kind) != nil else { return nil }
+        return freshness(of: kind)
     }
 
     /// Clear this device's own copy of a deleted kind. Only the kinds with a deletable local

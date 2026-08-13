@@ -10,7 +10,7 @@ import Testing
 /// frame or a deadline.
 ///
 /// The wedge cases (`backgroundChild…`, `signalKills…`) are the regression suite for the
-/// "mac_vm_exec never returns" hang (docs/NASH.md §7.5): under the old Foundation-`Process` loop each
+/// "mac_vm_exec never returns" hang (docs/HYDRASHELL.md §7.5): under the old Foundation-`Process` loop each
 /// of them held the exit frame off until every pipe-holding descendant died.
 /// `.serialized`: each test spawns real processes, signals process groups, and juggles raw fds —
 /// process-global state that parallel execution can only make flakier, for no coverage gain.
@@ -44,14 +44,14 @@ import Testing
     /// Run one session against `request`, optionally streaming extra host frames after a short delay,
     /// and collect frames until the terminal one (or `deadline` seconds).
     ///
-    /// `nashPath` defaults to `/bin/zsh` as a stand-in nash: the exec surface is nash-only (a missing
-    /// binary is a refusal, not a fallback — see `nashLessGuestRefusesTheExec`), and the session just
-    /// spawns `<nashPath> -lc <command>`, which zsh accepts — so the spawn/pump/signal mechanics under
-    /// test run against a shell every test machine has, independent of a locally installed nash.
+    /// `hydrashellPath` defaults to `/bin/zsh` as a stand-in hydrashell: the exec surface is hydrashell-only (a missing
+    /// binary is a refusal, not a fallback — see `hydrashellLessGuestRefusesTheExec`), and the session just
+    /// spawns `<hydrashellPath> -lc <command>`, which zsh accepts — so the spawn/pump/signal mechanics under
+    /// test run against a shell every test machine has, independent of a locally installed hydrashell.
     private func drive(
         request: [String: Any], laterFrames: [[String: Any]] = [],
         laterDelayMillis: UInt32 = 300, deadline: TimeInterval = 15,
-        nashPath: String = "/bin/zsh", pipeGraceMillis: Int32 = 1500
+        hydrashellPath: String = "/bin/zsh", pipeGraceMillis: Int32 = 1500
     ) throws -> Outcome {
         var pair: [Int32] = [0, 0]
         try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
@@ -62,7 +62,7 @@ import Testing
         // in-flight test (fd-reuse corruption presenting as a flaky crashed test process).
         let sessionDone = DispatchSemaphore(value: 0)
         let thread = Thread {
-            ExecSession(fd: sessionFD, nashPath: nashPath, pipeGraceMillis: pipeGraceMillis)
+            ExecSession(fd: sessionFD, hydrashellPath: hydrashellPath, pipeGraceMillis: pipeGraceMillis)
                 .run(request: request)
             close(sessionFD)
             sessionDone.signal()
@@ -146,7 +146,7 @@ import Testing
         #expect(outcome.output(AgentWire.Exec.stdout).contains("ping-pong"))
     }
 
-    // MARK: - The wedge cases (docs/NASH.md §7.5 — "mac_vm_exec never returns")
+    // MARK: - The wedge cases (docs/HYDRASHELL.md §7.5 — "mac_vm_exec never returns")
 
     /// A backgrounded child inherits the stdout write-end and outlives the shell. The exit frame must
     /// still arrive within the pipe grace — under the old implementation it waited the full 30s.
@@ -221,60 +221,60 @@ import Testing
         #expect(ExecSession.exitCode(fromWaitStatus: SIGKILL) == 128 + SIGKILL)  // signaled
     }
 
-    // MARK: - Shell selection (docs/NASH.md §7.5)
+    // MARK: - Shell selection (docs/HYDRASHELL.md §7.5)
 
-    /// A guest without nash refuses the exec outright — terminal `spawnError` carrying the
+    /// A guest without hydrashell refuses the exec outright — terminal `spawnError` carrying the
     /// actionable rebuild-the-base message, no zsh fallback, no hang.
-    @Test func nashLessGuestRefusesTheExec() throws {
+    @Test func hydrashellLessGuestRefusesTheExec() throws {
         let outcome = try drive(
-            request: execRequest("echo hi"), nashPath: "/nonexistent/nash")
+            request: execRequest("echo hi"), hydrashellPath: "/nonexistent/hydrashell")
         #expect(outcome.sawTerminal)
         #expect(outcome.exitCode == nil)
         let error = outcome.frames.first {
             $0[AgentWire.Exec.tagKey] as? String == AgentWire.Exec.spawnError
         }
-        #expect((error?[AgentWire.Exec.messageKey] as? String) == ExecSession.nashMissingMessage)
+        #expect((error?[AgentWire.Exec.messageKey] as? String) == ExecSession.hydrashellMissingMessage)
     }
 
-    @Test func shellInvocationIsNashOnly() {
-        let nash = "/usr/local/bin/nash"
-        // nash installed → nash -lc with the spool env wired in. No request opt-in exists: nash is
-        // the only shell the exec surface runs (docs/NASH.md §7.5 — locked).
+    @Test func shellInvocationIsHydrashellOnly() {
+        let hydrashell = "/usr/local/bin/hydrashell"
+        // hydrashell installed → hydrashell -lc with the spool env wired in. No request opt-in exists: hydrashell is
+        // the only shell the exec surface runs (docs/HYDRASHELL.md §7.5 — locked).
         let picked = ExecSession.shellInvocation(
-            command: "echo hi", nashPath: nash, environment: ["A": "1"],
-            isExecutable: { $0 == nash }, policyDisablesNash: { false })
-        #expect(picked?.path == nash)
+            command: "echo hi", hydrashellPath: hydrashell, environment: ["A": "1"],
+            isExecutable: { $0 == hydrashell }, policyDisablesHydrashell: { false })
+        #expect(picked?.path == hydrashell)
         #expect(picked?.args == ["-lc", "echo hi"])
         #expect(picked?.environment[ShellSpool.spoolEnvKey] == ShellSpool.defaultDir)
         #expect(picked?.environment[ShellSpool.captureEnvKey] == "tap")
 
-        // No nash → the exec is REFUSED (nil → spawnError), never silently degraded to zsh.
+        // No hydrashell → the exec is REFUSED (nil → spawnError), never silently degraded to zsh.
         let absent = ExecSession.shellInvocation(
-            command: "echo hi", nashPath: nash, environment: ["A": "1"],
-            isExecutable: { _ in false }, policyDisablesNash: { false })
+            command: "echo hi", hydrashellPath: hydrashell, environment: ["A": "1"],
+            isExecutable: { _ in false }, policyDisablesHydrashell: { false })
         #expect(absent == nil)
-        #expect(ExecSession.nashMissingMessage.contains(nash))
+        #expect(ExecSession.hydrashellMissingMessage.contains(hydrashell))
 
         // The in-guest operator break-glass is the sole exception: the trusted policy's kill
         // switch → zsh. It reads the root-owned file, NOT the environment — an agent that exports
-        // `NUCLEIC_NASH_DISABLE=1` gets nash anyway (docs/NASH.md §4.3).
+        // `NUCLEIC_HYDRASHELL_DISABLE=1` gets hydrashell anyway (docs/HYDRASHELL.md §4.3).
         let disabled = ExecSession.shellInvocation(
-            command: "x", nashPath: nash, environment: [:], isExecutable: { _ in true },
-            policyDisablesNash: { true })
+            command: "x", hydrashellPath: hydrashell, environment: [:], isExecutable: { _ in true },
+            policyDisablesHydrashell: { true })
         #expect(disabled?.path == "/bin/zsh")
         #expect(disabled?.args == ["-c", "x"])
 
         let envLever = ExecSession.shellInvocation(
-            command: "x", nashPath: nash,
-            environment: ["NUCLEIC_NASH_DISABLE": "1"], isExecutable: { _ in true },
-            policyDisablesNash: { false })
-        #expect(envLever?.path == nash)
+            command: "x", hydrashellPath: hydrashell,
+            environment: ["NUCLEIC_HYDRASHELL_DISABLE": "1"], isExecutable: { _ in true },
+            policyDisablesHydrashell: { false })
+        #expect(envLever?.path == hydrashell)
 
         // An existing capture preference is preserved, not clobbered to tap.
         let meta = ExecSession.shellInvocation(
-            command: "x", nashPath: nash,
+            command: "x", hydrashellPath: hydrashell,
             environment: [ShellSpool.captureEnvKey: "meta"], isExecutable: { _ in true },
-            policyDisablesNash: { false })
+            policyDisablesHydrashell: { false })
         #expect(meta?.environment[ShellSpool.captureEnvKey] == "meta")
     }
 }

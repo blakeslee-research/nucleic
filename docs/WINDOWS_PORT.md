@@ -6,7 +6,7 @@
 > Linux/macOS-verified, with its native Windows integration gate still pending**,
 > **item 12's first portable presentation-model slice is implemented and Linux-verified,
 > with the actual WinUI project/XAML still pending**,
-> and **M0 + M1 (a) both complete**: the whole Windows manifest builds and NucleicCarbonTests
+> and **M0 + M1 (a) both complete**: the whole Windows manifest builds and NucleicHydrangeaTests
 > passes on Windows 11 amd64, and the wslc API is verified against a live service. See "Execution
 > status" below for per-item state, and §13.1 for the wslc findings. This
 > document is the working spec for the native Windows port. It is written to be
@@ -26,7 +26,7 @@
 Work began in worktree `keen-river-gecko-yexx` and has continued in normal dev worktrees.
 Verification tiers used below:
 **[macOS ✓]** full host build and/or named suites green on a real Mac; **[Linux ✓]**
-`nucleicd` build + `NucleicProtocolTests`/`NucleicCarbonTests` green under Swift 6.2.1
+`nucleicd` build + `NucleicProtocolTests`/`NucleicHydrangeaTests` green under Swift 6.2.1
 Linux; **[Windows ✓]** built and/or tested on a real Windows 11 amd64 box via
 `windows/build.ps1` (the tier that replaced the old **[CI-pending]** marker once hardware
 became available, 2026-07-29). The full macOS suite state:
@@ -63,7 +63,7 @@ until the §4.2 DPAPI `CredentialStore` lands). ~10 call-site files collapsed to
 code. Constraints honored (audit findings): absent `kSecAttrService` is load-bearing (most
 items have none — a default service would orphan them); `ControlAuth`'s Darwin and Linux key
 names deliberately differ and both are preserved; `ClaudeLoginKeychain`'s Linux leg stays
-Claude's own credentials file; `CarbonKeyEscrow` (iCloud-synchronizable) stays OUTSIDE the
+Claude's own credentials file; `HydrangeaKeyEscrow` (iCloud-synchronizable) stays OUTSIDE the
 protocol. No `list` yet — no consumer exists; add with its first caller.
 
 **Item 4 — SandboxEngine seam. Done [macOS ✓][Linux ✓].**
@@ -231,7 +231,7 @@ touched suites green)][Windows leg CI-pending].** Five new files under
   host that suspends mid-turn kills the agent, the container and the sync link at once — but
   it reads the same `nucleic.power.blockSleep` key, so one lever governs both.
 - `WindowsFileIO.swift` — `MoveFileExW(REPLACE_EXISTING|WRITE_THROUGH)` for
-  `CarbonShardStore.atomicWrite`: the CRT's `rename` *fails* on an existing destination, which
+  `HydrangeaShardStore.atomicWrite`: the CRT's `rename` *fails* on an existing destination, which
   for a content-addressed store turns every idempotent re-write into an error.
 - Shared seams: `SecretFile.swift` (owner-only create/write/restrict — the POSIX legs are the
   byte-identical `FileManager` calls they replaced, ~12 credential sites retargeted) and
@@ -243,7 +243,7 @@ touched suites green)][Windows leg CI-pending].** Five new files under
 Also in this item, found by sweeping the Windows-compiled file set for POSIX-only symbols:
 `MCPApprovalServer`'s libc-alias ladder gained an `os(Windows)` arm (its `#else` was the Glibc
 one, so Windows fell into `Glibc.bind`); `SessionController`'s `getuid()/getgid()` use
-`ContainerSpec.narosAgentUID` on Windows (no host uid to mirror, and the guest runs under WSL);
+`ContainerSpec.hydrangeaosAgentUID` on Windows (no host uid to mirror, and the guest runs under WSL);
 `ChildProcess` resolves bare executables over PATH × PATHEXT (no `/usr/bin/env`);
 `LoginShellPATH` splits/joins on `;` (splitting a Windows PATH on `:` shreds every `C:\…`
 entry) and reads the registry instead of probing a shell, while `LoginShellEnv` returns nil
@@ -253,10 +253,10 @@ its control endpoint is a BSD-socket listener with a `DispatchSource` signal han
 `swift test` builds every declared target). `FileWatcher` from the §4.3 table proved
 unnecessary — see the table's note.
 
-**M0 gap closed, 2026-07-29 — the WHOLE Windows manifest builds, and NucleicCarbonTests
+**M0 gap closed, 2026-07-29 — the WHOLE Windows manifest builds, and NucleicHydrangeaTests
 runs.** `build.ps1 -Target core -Test` compiled *every* declared target on Windows 11 amd64
-— `NucleicCore`, `nucleic-hostd`, `NucleicProtocolC`, `nucleic-smoke`, `NucleicCarbonTests`
-— and ran 74 Carbon tests, of which 61 passed on the first attempt. All 13 failures had a
+— `NucleicCore`, `nucleic-hostd`, `NucleicProtocolC`, `nucleic-smoke`, `NucleicHydrangeaTests`
+— and ran 74 Hydrangea tests, of which 61 passed on the first attempt. All 13 failures had a
 single cause, and it was a **port bug, not a gap**: `GitRunner` has its own spawn path, and
 item 9 taught only `ChildProcess` to PATH-search, leaving `GitRunner` pointing at
 `/usr/bin/env`. Windows has no such file, so every `git` invocation failed with corelibs'
@@ -278,7 +278,7 @@ shims in place. That was the M0/M2 risk the whole plan was sequenced around, and
 behind us: the port is no longer speculative on the Swift side. Consequences recorded in the
 tooling — the `core` job's `swift build --target NucleicCore` step is **required** on x64
 (ARM64 stays `continue-on-error`, no ARM64 box has run it), and `build.ps1` no longer bills a
-core failure as an expected gap. `swift test --filter NucleicCarbonTests` stays a per-step
+core failure as an expected gap. `swift test --filter NucleicHydrangeaTests` stays a per-step
 probe on both arches, because it builds EVERY declared target — `nucleic-hostd`,
 `NucleicProtocolC`, `nucleic-smoke` — which are items 10+ work, not NucleicCore.
 
@@ -350,7 +350,7 @@ path, and transcript projection entry points are present.
   header entry points. A live PowerShell-hosted C# P/Invoke smoke loaded that PE, created and
   closed a client, persisted all three identity files, observed `NP_INVALID_STATE` (`-2`) for
   an intent before connect, projected a canonical `pong` to `{"splices":[],"version":1}`, and
-  freed the returned string. `NucleicCarbonTests` passed 83/83. The protocol suite passed
+  freed the returned string. `NucleicHydrangeaTests` passed 83/83. The protocol suite passed
   302/303 on its first run; the only miss was the 16 MiB RUDP loopback reaching the old
   30-second test deadline. It failed identically in isolation, then passed with a larger timing
   probe; Linux measured completion at ~33.7 seconds, so the committed budget is 60 seconds.
@@ -507,9 +507,9 @@ which is how §13.2's findings were obtained).
 | D5 | **Distribution:** MSIX packaging + per-channel `.appinstaller` sideload feeds on Cloudflare R2, mirroring the five-channel Sparkle model (dev/canary/beta/rc/stable). Authenticode via Azure Trusted Signing. Store/winget deferred to post-beta. |
 | D6 | **On-device AI assists:** Windows AI Foundry / Phi Silica (Windows App SDK) where hardware supports it; graceful degradation to the existing heuristic fallbacks elsewhere (the same behavior as a Mac without Apple Intelligence). |
 | D7 | **Renderer protocol client = Swift DLL.** `NucleicProtocol` (+ transcript projections) compiled into `NucleicProtocolC.dll` exposing a thin flat C ABI; C# P/Invokes it. No C# reimplementation of CBOR/Noise/envelope. |
-| D8 | **Repos on NTFS.** Control clones + worktrees live at `%USERPROFILE%\.nucleic\control`, bind-mounted into containers via `ContainerVolume`. Host git ops keep using `GitRunner`/`WorktreeManager` with Windows `git.exe` (bundled MinGit), unchanged. **Measured on naros (§13.3): the mount costs ~15–23x — `git status` 1.5 s vs 65 ms, writes 15x. D8 STANDS; the indicated mitigation is write-hot dirs on a `ContainerNamedVolume`, not relocating the tree. An earlier `find`-based figure of 164x was inflated ~10x.** |
+| D8 | **Repos on NTFS.** Control clones + worktrees live at `%USERPROFILE%\.nucleic\control`, bind-mounted into containers via `ContainerVolume`. Host git ops keep using `GitRunner`/`WorktreeManager` with Windows `git.exe` (bundled MinGit), unchanged. **Measured on hydrangeaos (§13.3): the mount costs ~15–23x — `git status` 1.5 s vs 65 ms, writes 15x. D8 STANDS; the indicated mitigation is write-hot dirs on a `ContainerNamedVolume`, not relocating the tree. An earlier `find`-based figure of 164x was inflated ~10x.** |
 | D9 | **Full remote parity:** DNS-SD advertise + QR pairing for the iPhone remote over LAN, the relay transport, AND tailnet (libtailscale built for Windows as a DLL). |
-| D10 | **x64 + ARM64 from day one.** The naros-agent OCI image gains a multi-arch (amd64+arm64) build. |
+| D10 | **x64 + ARM64 from day one.** The hydrangeaos-agent OCI image gains a multi-arch (amd64+arm64) build. |
 | D11 | **Self-hosted Windows CI runners** (one x64 first, ARM64 later) for the container e2e suite; hosted runners lack nested virtualization. |
 | D13 | **Two wslc surfaces, no CLI.** The broker binds the stable compat SDK (`Microsoft.WSL.Containers`) for everything it covers, and the service-internal COM interface (`wslc.idl` — `IWSLCSessionManager`, IID `82A7ABC8-6B50-43FC-AB96-15FBBE7E8760`) for the five things it does not: container enumeration, per-container stats, session/container reattach, pty + resize, and the VM GUID. Shelling out to `wslc.exe` is rejected — a spawn per call, scraped text, no events, and a second mechanism to maintain. The internal ABI is explicitly unstable, so the broker probes it at startup and degrades (reporting through the `capabilities` hello) instead of failing. Everything stays behind `IWslc`. See §13.1. **Amended 2026-07-29 (§13.2):** the compat arm is written and the degradation reporting is live. The internal arm's entry point is **confirmed on hardware** — `wslc.idl` declares no activatable class, but `WSLCCompatSessionManager` (`a9b7a1b9-0671-405c-95f1-e0612cb4ce8f`, the same class the SDK activates) answers a QI for `IWSLCSessionManager`. One row of D13 is withdrawn, though: `IWSLCVirtualMachine` is unreachable from a client in the shipped IDL — only a factory the SYSTEM service owns produces one — so the control-plane/VM-GUID row has no route today and §5 keeps gateway TCP. |
 | D12 | **The Windows app is also a remote client.** It can pair with and render any Nucleic host (its own hostd, or a Mac) — host-picker UI, reusing the same pairing/connection code. |
@@ -534,7 +534,7 @@ which is how §13.2's findings were obtained).
   `os.Logger` shim, so shared call sites compile unchanged on non-Darwin. **This is the
   template for `WindowsSupport.swift`.**
 - `Sources/nucleicd/` (645 LOC: `Nucleicd.swift`, `ControlEndpoint.swift`) is a proven
-  headless host over `NucleicCore` for Linux (the Covalence Cloud Runner): one `AppStore`
+  headless host over `NucleicCore` for Linux (the Hydrangea Cloud Runner): one `AppStore`
   graph, `startSyncServer()`, pairing mint, signal-driven shutdown. **This is the template
   for `nucleic-hostd`.**
 - `NucleicProtocol` builds for macOS, iOS, and Linux already. On non-Apple platforms it
@@ -581,7 +581,7 @@ and `TailscaleKit.xcframework` are Apple-only binaries.
 ### 1.4 The Control/container subsystem (what wslc replaces)
 
 Authoritative docs: `docs/VSOCK_CONTROL_PLANE.md`, `docs/CONTAINER_ISOLATION.md`,
-`docs/NAROS.md`, `docs/NASH.md`, `docs/RUNTIME_ARCHITECTURE.md`.
+`docs/HYDRANGEAOS.md`, `docs/HYDRASHELL.md`, `docs/RUNTIME_ARCHITECTURE.md`.
 
 **Two orthogonal virtualization stacks — do not conflate:**
 1. **The agent sandbox** (`Container/`): Apple `containerization` framework, headless Linux
@@ -609,7 +609,7 @@ Key mechanics that carry over unchanged (all guest-side / protocol-level, OS-agn
   `NUCLEIC_GIT_HOOK_URL`/`NUCLEIC_GH_HOOK_URL` with a bearer token. Optional bash command
   tracer + batch poster in `Container/CommandInterceptor.swift` (also home of
   `CommandInterceptor.hookEnv(...)`, the single source of interceptor endpoint env, and
-  `agentShellArgv`/`hostShellArgv` for nash selection). The nash shell (`shell/`, Rust)
+  `agentShellArgv`/`hostShellArgv` for hydrashell selection). The hydrashell shell (`shell/`, Rust)
   reports `/shell-event`.
 - **Agent run flow** (`Claude/ClaudeCodeBackend.swift` `runLoop`, `:766-1087`; Codex/Grok
   backends identical shape): resolve approval server via `ApprovalServerRegistry` →
@@ -624,14 +624,14 @@ Key mechanics that carry over unchanged (all guest-side / protocol-level, OS-agn
 - **ContainerSpec** (`Backend.swift:54`): `name`, `image`, `mounts: [Mount]`
   (host/container/readOnly), `workdir`, `env`, `idleTimeout`,
   `claudeHomeStaging`/`claudeHomeWritable`, `installGitInterceptor`, `cpus`, `memoryGiB`,
-  `runAsUID`(=`narosAgentUID` 501)/`runAsGID`, `controlSocketHostPath`,
+  `runAsUID`(=`hydrangeaosAgentUID` 501)/`runAsGID`, `controlSocketHostPath`,
   `proxySocketHostPath`. Constants: `controlSocketGuestPath = "/run/nucleic/control.sock"`,
   `controlBridgePort = 9099`, `proxyBridgePort = 9098`. Built by
   `SessionController.containerSpec()` (`SessionController.swift:643`) from
   `Project.sandbox` (`ProjectSandbox`, `Project.swift:77`).
-- **Images:** agent rootfs `ghcr.io/abkslm/naros-agent:26.07` (narOS, built from `os/` by
-  `.github/workflows/naros.yml`; contract in `docs/NAROS.md`: `naros-init` PID 1,
-  `agent` uid 501, nash as `/bin/sh`, `NAROS_BRIDGE=1` supervises control-bridge); legacy
+- **Images:** agent rootfs `ghcr.io/abkslm/hydrangeaos-agent:26.07` (hydrangeaOS, built from `os/` by
+  `.gitea/workflows/hydrangeaos.yml`; contract in `docs/HYDRANGEAOS.md`: `hydrangeaos-init` PID 1,
+  `agent` uid 501, hydrashell as `/bin/sh`, `HYDRANGEAOS_BRIDGE=1` supervises control-bridge); legacy
   `ghcr.io/abkslm/nucleic-sandbox:v7` (`containers/nucleic-sandbox/Dockerfile`). The
   **kernel OCI artifact and patched vminitd initfs are microVM concepts — NOT needed on
   WSL** (WSL supplies kernel + init). GHCR auth: `ContainerEngine.registryAuth(for:)`
@@ -734,9 +734,9 @@ repo. The object model *of the compat surface*:
                                     ┌──────────────────────▼──────────────────────┐
                                     │ wslc Session "nucleic-<channel>" (WSL VM)   │
                                     │  ┌────────────────────────────────────────┐ │
-                                    │  │ naros-agent containers (shared/split)  │ │
+                                    │  │ hydrangeaos-agent containers (shared/split)  │ │
                                     │  │  control-bridge.js :9099 ──TCP──► host │ │
-                                    │  │  git/gh shims, nash, claude/codex/grok │ │
+                                    │  │  git/gh shims, hydrashell, claude/codex/grok │ │
                                     │  │  /work ◄─ContainerVolume─ NTFS worktree│ │
                                     │  └────────────────────────────────────────┘ │
                                     └─────────────────────────────────────────────┘
@@ -861,9 +861,9 @@ Concept mapping:
 | `spec.cpus/memoryGiB` | Session-level `CpuCount`/`MemorySizeInMB` (wslc resources are per-session). Per-container limits: cgroup exec inside the container if needed later. |
 | Memory balloon (`MemoryBalloon.swift`) | No per-container balloon. `reclaimMemoryNow()` → WSL autoreclaim / drop-caches exec; `SessionSettings.MemorySizeInMB` resize applies **after sandbox restart** — surface in Settings exactly like the existing restart-shared flow. |
 | `sampleResourceUsage` → `ContainerResourceSample` | No `GetStatistics()` on any wslc surface the broker can reach, so `container.stats` **execs a cgroup v2 read in the guest** (`cat /sys/fs/cgroup/{cpu.stat,memory.current,memory.max,memory.events}`) and parses it broker-side — `cat`/`echo` only, since the image is the user's. `memory.max` reads the literal `max` when unlimited, which must become "unknown" and not 0, or a usage percentage reads as "no memory allowed". |
-| `runAsUID: 501` | **Settled by M1 (a): `ProcessSettings` has no uid/gid**, so exec wraps argv in `setpriv --reuid=<uid> --regid=<gid> --init-groups --` (implemented) — the fallback §3.2 always named, with `su agent -c` as the alternative if an image lacks util-linux. Interceptors and nash don't care about the numeric uid. |
+| `runAsUID: 501` | **Settled by M1 (a): `ProcessSettings` has no uid/gid**, so exec wraps argv in `setpriv --reuid=<uid> --regid=<gid> --init-groups --` (implemented) — the fallback §3.2 always named, with `su agent -c` as the alternative if an image lacks util-linux. Interceptors and hydrashell don't care about the numeric uid. |
 | Rootfs pull + ext4 clone (`+Rootfs.swift`) | `session.PullImageAsync(new PullImageOptions(ref))`, progress via the returned operation's `.Progress` handler (`ImageProgress`) → `controlDownloadProgress` plumbing; `RegistryAuth` is a plain **string**, minted by `session.Authenticate(registryUri, user, token)` (§13.2). **No kernel/vminitd artifacts.** |
-| Shim seeding (`seed(_:in:)`, base64 install) | Prefer baking into the multi-arch narOS image (already the case); keep idempotent re-seed via `runCapturing` for legacy-image support. |
+| Shim seeding (`seed(_:in:)`, base64 install) | Prefer baking into the multi-arch hydrangeaOS image (already the case); keep idempotent re-seed via `runCapturing` for legacy-image support. |
 | `ensureRunning` returns `hostGateway` | **No API surfaces one** (§13.1), so the broker derives it from `GetAdaptersAddresses` over `vEthernet (WSL)` — implemented in `WslcFacade` via `NetworkInterface`, the managed wrapper over that call, polled because the vNIC appears as the VM boots. The hvsocket alternative is **not** available: `IWSLCVirtualMachine` is unreachable from a client, so there is no VMID (§13.2). **M1 (b) confirmed it reachable from a container under the default firewall (§13.3).** |
 
 ### 3.3 Broker RPC surface (`windows/NucleicBroker`)
@@ -936,7 +936,7 @@ Everything else — `session.ensure`/`terminate`, `image.*`, `container.create`/
   (excluded on non-Windows), the `NucleicProtocolC` dynamic-library target/product, and
   the `nucleic-hostd` executable target.
 - `nucleicd` is excluded from the Windows manifest (`nonWindowsTargets` /
-  `nonWindowsProducts`, item 9). It is the Covalence *runner* host; Windows has `nucleic-hostd`,
+  `nonWindowsProducts`, item 9). It is the Hydrangea *runner* host; Windows has `nucleic-hostd`,
   and `ControlEndpoint.swift` is a BSD-socket listener whose libc ladder has no Windows arm,
   with a `DispatchSource` signal handler in `Nucleicd.swift`. Since `swift test` builds every
   declared target, leaving it in would mean porting a daemon Windows will never run.
@@ -965,8 +965,8 @@ DACL via `SecretFile`; the DPAPI layer adds encryption at rest on top of the sam
 Retarget the ~24 `Security` call sites (~14 files) onto the protocol; macOS behavior
 unchanged. Files: `KeychainOwnedAccess.swift`, `Claude/ClaudeLoginKeychain.swift`,
 `Claude/ClaudeCredentialBroker.swift`, `Codex/CodexAuthFile.swift`,
-`Codex/CodexCredentialBroker.swift`, `Carbon/CarbonKeyCustody.swift`,
-`Carbon/CarbonCrypto.swift`, `Git/GitHubCredentials.swift`, `HeartbeatReporter.swift`,
+`Codex/CodexCredentialBroker.swift`, `Hydrangea/HydrangeaKeyCustody.swift`,
+`Hydrangea/HydrangeaCrypto.swift`, `Git/GitHubCredentials.swift`, `HeartbeatReporter.swift`,
 `ControlAuth.swift`, `SubscriptionUsage.swift`, `Sync/HostIdentityStore.swift`,
 `Sync/CredentialProvider.swift`, `Sync/RunnerCredentialVault.swift`,
 `Sync/PushRelayClient.swift`, `Sync/RelayAccess.swift`, `Sync/RunnerPoolClient.swift`
@@ -983,11 +983,11 @@ excluded anyway). Land Darwin-first like the SandboxEngine seam.
 | `WindowsDNSSD.swift` | Bonjour advertise/browse | dnsapi.dll `DnsServiceRegister`/`DnsServiceBrowse`/`DnsServiceResolve` (WinSDK module) for `_nucleic._tcp` with the pairing TXT payload. Fallback documented: in-process NIO mDNS responder if dnsapi TXT limits bite. |
 | `WindowsSignals.swift` **[landed]** | `pid_t`, `SIGKILL`/`SIGTERM`/`SIGINT` (ucrt has no SIGKILL and no `kill`) | Module-internal stand-in declarations, so ~30 shared call sites keep their POSIX spelling. In a file that does NOT import WinSDK, so it can't collide with ucrt's own SIGINT/SIGTERM. |
 | `ProcessTree.swift` **[landed]** | POSIX signal semantics in `ChildProcess.sendSignal`; the `hostProcessTable`/CPU/IO samplers | Assign every host child to a **Job Object** at spawn (`CreateJobObjectW` + `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, attached right after `Process.run()` — corelibs exposes no creation flags). SIGKILL → `TerminateJobObject`/`TerminateProcess` **with exit code 137**, so `Backend.isSIGKILL` reads a killed host command the same on every platform; SIGTERM/SIGINT → `GenerateConsoleCtrlEvent`, then job-terminate after grace. Process table via Toolhelp, CPU via `GetProcessTimes`, I/O via `GetProcessIoCounters`. (Container processes get real POSIX signals via wslc — no shim needed there.) |
-| `FilePermissions.swift` **[landed]** | `chmod 0600` / `posixPermissions` hardening (~12 sites: `Carbon/CarbonKeyCustody.swift`, `Claude/ClaudeLoginKeychain.swift`, `SessionController.swift`, `Codex/{CodexCredentialBroker,CodexAuthFile}.swift`, `Sync/{CredentialProvider,RunnerCredentialVault}.swift`, `Git/GitHubCredentials.swift`, `LinuxSupport.swift`'s file secret store) | `SetEntriesInAclW` + `SetNamedSecurityInfoW` protected single-ACE DACL, behind the shared `SecretFile` (`createDirectory` / `write` / `restrictToOwner` / `createEmptyFile`) that both platforms call. The unix-socket `chmod`s in `ClaudeTokenProxy`/`MCPApprovalServer` are NOT retargeted — those paths don't exist on Windows. |
+| `FilePermissions.swift` **[landed]** | `chmod 0600` / `posixPermissions` hardening (~12 sites: `Hydrangea/HydrangeaKeyCustody.swift`, `Claude/ClaudeLoginKeychain.swift`, `SessionController.swift`, `Codex/{CodexCredentialBroker,CodexAuthFile}.swift`, `Sync/{CredentialProvider,RunnerCredentialVault}.swift`, `Git/GitHubCredentials.swift`, `LinuxSupport.swift`'s file secret store) | `SetEntriesInAclW` + `SetNamedSecurityInfoW` protected single-ACE DACL, behind the shared `SecretFile` (`createDirectory` / `write` / `restrictToOwner` / `createEmptyFile`) that both platforms call. The unix-socket `chmod`s in `ClaudeTokenProxy`/`MCPApprovalServer` are NOT retargeted — those paths don't exist on Windows. |
 | ~~`FileWatcher.swift`~~ **[not needed]** | — | The `DispatchSource` uses attributed here to file watching are socket **accept** sources (`MCPApprovalServer`, `ClaudeTokenProxy`), and both already sit behind platform legs — NIO on Windows, Darwin-only respectively. Nothing in NucleicCore watches a file with `DispatchSource`. |
 | `PowerBlocker.swift` **[landed]** | `NucleicPowerHelper` + `SleepBlocker` | `SetThreadExecutionState(ES_CONTINUOUS \| ES_SYSTEM_REQUIRED)` held while a turn is in flight; released on idle and at shutdown. Driven from a 5-second main-actor tick in hostd over `store.localTurnInFlightCount` (headless has no `onChange`); one thread throughout, because the state dies with its thread. Default-**on** (see the item-9 status note), same `nucleic.power.blockSleep` key as the Mac. |
 | `WindowsEnvironment.swift` **[landed]** — the `LoginShellEnv` / `LoginShellPATH` Windows legs | POSIX login-shell probing; `setenv`/`unsetenv` | No shell probe: a Windows process is born with the merged machine+user environment, so `LoginShellEnv.resolve` returns nil. `LoginShellPATH` instead reads `HKLM\…\Session Manager\Environment` + `HKCU\Environment` (an installer's PATH edit is invisible to a running host otherwise) and splits/joins on `;` — splitting a Windows PATH on `:` shreds every `C:\…` entry. Also supplies `setenv`/`unsetenv` over `SetEnvironmentVariableW`. |
-| `WindowsFileIO.swift` **[landed]** | `write temp → fsync → rename(2)` (`CarbonShardStore`) | `MoveFileExW(REPLACE_EXISTING \| WRITE_THROUGH)`. The CRT's `rename` fails when the destination exists, which for a content-addressed store would turn every idempotent re-write into an error; `WRITE_THROUGH` buys back what `fsync` did. |
+| `WindowsFileIO.swift` **[landed]** | `write temp → fsync → rename(2)` (`HydrangeaShardStore`) | `MoveFileExW(REPLACE_EXISTING \| WRITE_THROUGH)`. The CRT's `rename` fails when the destination exists, which for a content-addressed store would turn every idempotent re-write into an error; `WRITE_THROUGH` buys back what `fsync` did. |
 | `WindowsSupport.swift` **[landed]** | `/usr/bin/env` PATH resolution in `ChildProcess` | `windowsResolveExecutable` — PATH × PATHEXT, against the same widened PATH the child will get. `Process` resolves `executableURL` against the cwd, so a bare `git` would otherwise spawn `<cwd>\git`. |
 
 ### 4.4 Storage & paths
@@ -1160,7 +1160,7 @@ Screens (parity targets from `Sources/NucleicApp` and `ios/.../Views`):
 | Session detail + transcript | `SessionDetailView.swift` (2,407), `TranscriptRow.swift` (2,343), `HostExecCard.swift` | `ItemsRepeater` with incremental virtualization driven by `np_projection_apply` diffs; tool rows color-coded by risk; collapsible thinking. |
 | Composer | `NewChatComposer.swift`, `ChatInputField.swift`, `ComposerAttachments.swift`, `IntelligenceSlider.swift` | Model/effort/Orchestra picker (SKU-routed backends), attachments. The Intelligence rail is custom-drawn — its accessibility contract must be ported explicitly (§7.1). |
 | Approvals | approval cards in session view; `ApprovalCardView` (iOS) | Allow / deny / modify-and-allow / always-allow-in-session; first-responder-wins collapse on `approvalResolved`. |
-| Terminal panel | `Panels/TerminalPanel.swift` (SwiftTerm) | **In-container shell** (D2): hostd intent → broker `proc.exec(tty:true)` of `agentShellArgv` (nash) in the session container; bytes ride a per-terminal loopback side-channel vended by hostd; rendered in the Windows Terminal control; `proc.resize` on layout. No host ConPTY needed. |
+| Terminal panel | `Panels/TerminalPanel.swift` (SwiftTerm) | **In-container shell** (D2): hostd intent → broker `proc.exec(tty:true)` of `agentShellArgv` (hydrashell) in the session container; bytes ride a per-terminal loopback side-channel vended by hostd; rendered in the Windows Terminal control; `proc.resize` on layout. No host ConPTY needed. |
 | Editor / diff | `Panels/EditorPanel.swift`, `SyntaxHighlighting.swift`, diff tab | Monaco in WebView2 (read-only diff-first); native later if desired. |
 | Build & Run | `BuildRunPanel.swift` | Host process spawn via hostd intent (ChildProcess + Job Objects). |
 | Settings | `SettingsView.swift` (2,995), `RemoteAccessView.swift`, `ModelCatalog.swift`, `QuotaIndicator.swift` | Sections that apply: agents/accounts (OAuth via loopback listener), sandbox (CPU/memory, restart-shared), remote access (QR pairing display, transports), updates (channel display; App Installer drives updates). |
@@ -1220,7 +1220,7 @@ story before it ships.
    `components.missing()`.
 2. If WSL/wslc components missing → guided install page (elevated `wsl --install` /
    component install via broker), progress streamed, reboot handling.
-3. Broker `session.ensure` → `image.pull` naros-agent (progress → existing
+3. Broker `session.ensure` → `image.pull` hydrangeaos-agent (progress → existing
    `controlDownloadProgress` UI path).
 4. Control-plane connectivity self-test (`probeControlPlane`) with actionable remediation
    (firewall script) on failure.
@@ -1271,7 +1271,7 @@ Two different things get written up the same way and must not be:
 | D13 Tier 2 "adopt" — containers survive a broker restart | internal-COM exec/stdio (`IWSLCContainer::Exec`, `IWSLCProcess::GetStdHandle`), since §13.2 found the compat projection cannot wrap a service-side handle | nothing before M4; Tier 1 covers M2 |
 | service-wide `container.list` (`enumerate`) | `IWSLCSession::ListContainers`, already written and proven for recovery (§13.3) — it just is not wired into the live roster | a fuller `reconcile` than M2 needs |
 | signals outside wslc's six (`SIGUSR1`, `SIGWINCH`) | no route on either surface today; would need Microsoft to widen `WSLCSignal` | nothing known |
-| uid drop on a non-util-linux image | a `su`-based fallback, or documenting util-linux as an image requirement | only custom images; narOS ships it |
+| uid drop on a non-util-linux image | a `su`-based fallback, or documenting util-linux as an image requirement | only custom images; hydrangeaOS ships it |
 
 So `WslcError.Unsupported` means **"this build does not serve that call, and retrying will not
 help"** — a signal about retry semantics, not a claim about the product. When one of these is
@@ -1281,21 +1281,21 @@ implemented, the kind stops being returned and the `capabilities` hello gains a 
 ### 9.4 Explicitly out of scope (D4)
 `MacVM/` computer-use (mac_vm_* and GUI linux_vm_* tools stay unadvertised — they're
 per-token-registered, so simply don't register handlers), `NucleicMDM` server role,
-`NucleicPowerHelper`, Sparkle, SwiftTerm, `shell/` nash host-side use (nash still ships
+`NucleicPowerHelper`, Sparkle, SwiftTerm, `shell/` hydrashell host-side use (hydrashell still ships
 *inside* the containers and is fully used there).
 
-### 9.5 nvrsion pre-land hooks — deferred to the nash port
+### 9.5 nvrsion pre-land hooks — deferred to the hydrashell port
 
 `NvrsionTrunk.runPrelandHook` runs a trunk's pre-land hook as `/bin/sh -c <command>`; hooks are
 written as `sh` one-liners and Windows has no `sh`. `cmd.exe` was rejected as a stand-in — it
 would run those commands with different semantics, silently, at the moment the hook exists to be
 a safety gate — and Git-for-Windows `bash.exe` was rejected as a second shell to depend on when
-nash is the intended answer.
+hydrashell is the intended answer.
 
 So on Windows a configured hook **rejects the land** with a message naming the reason (the same
 outcome the POSIX path gives for a hook that can't start, minus the misleading "could not start"
 text). A trunk with no hook configured is unaffected: `land(...)` only calls the hook when
-`prelandHook` is non-nil. Revisit when nash ports to Windows and can execute these directly.
+`prelandHook` is non-nil. Revisit when hydrashell ports to Windows and can execute these directly.
 
 ---
 
@@ -1408,8 +1408,8 @@ and safe to start immediately on macOS hardware.
 14. **Packaging/release** — MSIX projects, appinstaller templates,
     `cloud/nucleic-updates` `/win/<channel>/latest` routes, `release-windows.ps1`,
     Trusted Signing.
-15. **naros multi-arch** — extend `os/` + `.github/workflows/naros.yml` to push an
-    amd64+arm64 manifest list to GHCR (D10).
+15. **hydrangeaos multi-arch** — extend `os/` + `.gitea/workflows/hydrangeaos.yml` to push an
+    amd64+arm64 manifest list to the Gitea registry with a transitional GHCR dual-push (D10).
 16. **Phi Silica provider** (§9.2), accessibility/theming parity, polish. Accessibility
     parity is not only the palettes and text sizes: every custom-drawn control needs its own
     UI Automation peer, keyboard path, focus visual, and high-contrast treatment (§7.1).
@@ -1432,7 +1432,7 @@ the Trusted Signing cert.
 Swift 6.3-windows (pinned in `windows/props/swift-version.txt`, x64 + arm64 toolchains;
 the pin has a floor — the hosted runners' VS 2026 STL hard-errors STL1000 on a bundled
 clang older than 20, which rules out Swift 6.2.x)
-builds `NucleicProtocol`; `NucleicProtocolTests` + `NucleicCarbonTests` (the designated
+builds `NucleicProtocol`; `NucleicProtocolTests` + `NucleicHydrangeaTests` (the designated
 cross-platform suites, `Package.swift:391-401`) green on hosted `windows-2025` (x64) and
 `windows-11-arm` runners, including GRDB/SQLite linkage.
 *Exit: `windows.yml` green on both arches; corelibs/toolchain gap list filed as issues.*
@@ -1445,7 +1445,7 @@ established (D13), session reattach is settled, and uid semantics are answered (
 (a2) **wslc happy path — RUN AND GREEN, 2026-07-29. See §13.3.** The whole path works on
 hardware; it found three broker bugs (all fixed), a BusyBox `setpriv` gap, and the 9P number that
 puts D8 in question. (`windows/spikes/WslcSpike`): GHCR pull of
-naros-agent → container with an NTFS `ContainerVolume` → exec in the bind-mounted worktree →
+hydrangeaos-agent → container with an NTFS `ContainerVolume` → exec in the bind-mounted worktree →
 stdio round-trip → signal → teardown, plus the 9P measurement (`git status` on the mount vs. a
 copy on container-local ext4, same container and repo) and a live D13 Tier 1 recovery test that
 kills the broker mid-session. It drives **`nucleic-brokerd` over its real NDJSON surface** rather
@@ -1681,7 +1681,7 @@ something to plan around. D13 is the answer instead.
      to a pipe-mode shell (no line editing, no ANSI sizing), or the pty is created *inside* the
      container (run the shell under `script`/`socat`) and resize becomes an in-band message.
    - The uid question §3.2 flagged is settled the way it hoped: there is no uid setting, so exec
-     wraps argv in `setpriv`/`su agent -c`. Interceptors and nash don't care about the numeric
+     wraps argv in `setpriv`/`su agent -c`. Interceptors and hydrashell don't care about the numeric
      uid, so this costs nothing.
 
 #### §5 control plane: the gateway does not come from wslc
@@ -2071,8 +2071,8 @@ the message text. That was a deliberate choice in §13.2; this is the run that s
 
 **One bug, in the spike rather than the port:** the run stopped at the first `exec` with
 `not_running`, because alpine's PID 1 is `/bin/sh`, which exits immediately without a tty — so the
-container was `Exited` before the exec, and `container.state` had already said `stopped`. narOS
-does not have this problem (`naros-init` is PID 1 and stays up, `docs/NAROS.md`). Fixed two ways:
+container was `Exited` before the exec, and `container.state` had already said `stopped`. hydrangeaOS
+does not have this problem (`hydrangeaos-init` is PID 1 and stays up, `docs/HYDRANGEAOS.md`). Fixed two ways:
 a `--sleep-init` flag that supplies a long-running init, and a state check immediately after
 `container.start` that fails with that explanation — because "PID 1 exited" and "the container
 failed to start" look identical and have nothing in common as remedies.
@@ -2128,7 +2128,7 @@ same "roster is process-local" gap in a different costume.
 
 The uid-drop wrapper assumed util-linux. BusyBox ships a `setpriv` that supports only capability
 flags — no `--reuid`/`--regid` at all — so on an alpine-based image the wrapper failed with
-`unrecognized option: reuid=501`. narOS is unaffected (`naros-tier-agent` depends on
+`unrecognized option: reuid=501`. hydrangeaOS is unaffected (`hydrangeaos-tier-agent` depends on
 `util-linux-extra`), but a user-supplied image would have been.
 
 The facade now probes once per container (`setpriv --reuid=0 --regid=0 --init-groups -- true`,
@@ -2137,24 +2137,24 @@ privileges. Probing for the *binary* is not enough — BusyBox has one, it just 
 refusal is deliberate: the alternative is running the agent as **root** in the one place the
 sandbox's user separation is enforced, which is a silent privilege escalation, not a degradation.
 
-#### The real naros-agent image works, and needs no auth
+#### The real hydrangeaos-agent image works, and needs no auth
 
-`ghcr.io/abkslm/naros-agent:26.07` pulls **publicly** (76 s, no credentials) and resolves on
+`ghcr.io/abkslm/hydrangeaos-agent:26.07` pulls **publicly** (76 s, no credentials) and resolves on
 amd64, so the `--registry-token` plumbing is not needed and `Session.Authenticate` stays untested.
 On that image:
 
-- **`naros-init` runs as PID 1** and the container stays up. The image carries no default CMD —
+- **`hydrangeaos-init` runs as PID 1** and the container stays up. The image carries no default CMD —
   wslc answers `no command specified` without one — which is exactly why both engines name init
-  explicitly (`WslcContainerEngine` passes `initArgv: ["/usr/sbin/naros-init"]` and sets
-  `NAROS_BRIDGE=1`).
+  explicitly (`WslcContainerEngine` passes `initArgv: ["/usr/sbin/hydrangeaos-init"]` and sets
+  `HYDRANGEAOS_BRIDGE=1`).
 - **The `setpriv` uid drop WORKS**: `id -u; id -g` inside the container returned **501/501**. The
   §3.2 fallback for wslc's missing `ProcessSettings.UserId` is confirmed on the supported image.
-- **The control plane is reachable from naros** using `node` as the client — which is the real one,
+- **The control plane is reachable from hydrangeaos** using `node` as the client — which is the real one,
   since `control-bridge.js` is node. The host saw `PING` and the guest read the response back.
 
 **One divergence from the macOS engine, not yet closed:** `ContainerEngine` *probes* for
-`/usr/sbin/naros-init` and falls back to `sleep infinity` plus a supervised `node control-bridge.js`
-for non-narOS images (legacy v7, custom). `WslcContainerEngine` hardcodes the naros path, so a
+`/usr/sbin/hydrangeaos-init` and falls back to `sleep infinity` plus a supervised `node control-bridge.js`
+for non-hydrangeaOS images (legacy v7, custom). `WslcContainerEngine` hardcodes the hydrangeaos path, so a
 custom image without it fails to start. Deferred, not excluded (§9.4a): it needs the same
 `/bin/sh -c "if [ -x … ]"` shape, and nothing before custom-image support depends on it.
 
@@ -2174,7 +2174,7 @@ The listener was bound to the WSL-facing address **only**, never `0.0.0.0` — t
 requires — and a container opened a TCP connection to it and got a response back, under the
 machine's **default** firewall policy with no rule added. That is the whole premise of §5's
 primary transport, and every agent session rides it: MCP approvals, the git/gh interceptor
-endpoints, nash's shell reports.
+endpoints, hydrashell's shell reports.
 
 Consequences:
 
@@ -2201,7 +2201,7 @@ re-run, and reported that as the 9P cost. Two things were wrong with it: `find` 
 and it has no index, so it pays a per-file lstat that git avoids. The stated caveat — "the ratio is
 the robust finding" — was itself wrong: the *ratio* was the inflated part.
 
-Re-measured on the real **naros-agent** image with real commands, median of 5:
+Re-measured on the real **hydrangeaos-agent** image with real commands, median of 5:
 
 | Operation | `/work` (NTFS via `ContainerVolume`) | `/tmp/ext4` (container-local) | ratio |
 | --- | --- | --- | --- |
@@ -2257,7 +2257,7 @@ readOnly)` — no cache mode, no metadata option.
 touches the Windows legs:
 
 ```powershell
-./windows/build.ps1 -Target core -Test      # every declared target + NucleicCarbonTests
+./windows/build.ps1 -Target core -Test      # every declared target + NucleicHydrangeaTests
 ./windows/build.ps1 -Target protocol -Test  # the wire layer under the protocol-only manifest
 ./windows/build.ps1 -Target broker          # the C# contract tests
 ```
@@ -2279,7 +2279,7 @@ there first. §14.1 below is kept as the design record for whenever a runner bec
 
 ### 14.1-and-below: the original CI plan (retained, not in force)
 
-- **Every CI run (from M0):** `NucleicProtocolTests` + `NucleicCarbonTests` on Windows
+- **Every CI run (from M0):** `NucleicProtocolTests` + `NucleicHydrangeaTests` on Windows
   x64 + ARM64; the full macOS suite must stay green through the Darwin-first
   SandboxEngine/SecretStore refactors; DLL golden fixtures from Swift and C#.
 - **Broker:** C# unit tests against a fake `IWslc`; Swift `WslcBrokerClient` tests against
@@ -2416,7 +2416,7 @@ machine has none. Note that `%LOCALAPPDATA%\vcpkg` itself is vcpkg's per-user *d
 
 ```powershell
 ./windows/build.ps1 -Target protocol -Test    # the required leg
-./windows/build.ps1 -Target core -Test         # full manifest + NucleicCarbonTests
+./windows/build.ps1 -Target core -Test         # full manifest + NucleicHydrangeaTests
 ./windows/build.ps1 -Target broker            # C# contract tests, no Swift
 ./windows/build.ps1 -Target core -Persist     # + make plain `swift build` work forever
 ```
@@ -2490,7 +2490,7 @@ rather than porting the libtailscale fd plumbing.
 | **wslc preview churn** (API breaks before GA) | All wslc calls isolated in brokerd behind our own RPC; NuGet version-pinned per release; broker `capabilities` hello lets hostd degrade; M1 files gaps early while Microsoft is taking preview feedback. |
 | **Internal COM ABI breaks** (D13 — `wslc.idl` states outright that breaking changes are fine, since Microsoft ships both ends together and we are not both ends) | The blast radius is one class: `WslcFacade`, behind `IWslc`. The broker probes the internal interface at bind time and reports the result in its `capabilities` hello, so a break costs reattach, stats and the Terminal panel — not the sandbox. WSL version pinned per release alongside the NuGet, and `WslcApiDump` hashes the pinned `wslc.idl`/`WSLCCompat.idl` so drift is caught by a spike run rather than a user. |
 | **Swift-Windows toolchain gaps** (corelibs Foundation holes, DLL export quirks, NIO/GRDB linkage, `FileHandle.bytes`-class issues) | M0 front-loads discovery; the Linux build's known-gap map is the checklist; CMake fallback documented for the DLL; a `WindowsFoundationCompat.swift` for point fixes. |
-| **9P NTFS bind-mount performance** (git/npm in mounted worktrees) — **MEASURED on naros: ~15–23x, D8 survives** | §13.3: `git status` **1,510 ms** on the mount vs **65 ms** local (23x); writing 2,000 small files **3,864 ms** vs **253 ms** (15x). An earlier `find`-based proxy said 164–177x and was inflated ~10x — see §13.3 for why. No wslc knob softens it (`ContainerVolume` has no cache or metadata option), so the mitigation is placement: **write-hot dirs (`node_modules`, build output) on a `ContainerNamedVolume`**, working tree stays on NTFS per D8 since `.git` must remain host-visible for `GitRunner`. Still unmeasured: a real `npm install`, and a much larger repo. |
+| **9P NTFS bind-mount performance** (git/npm in mounted worktrees) — **MEASURED on hydrangeaos: ~15–23x, D8 survives** | §13.3: `git status` **1,510 ms** on the mount vs **65 ms** local (23x); writing 2,000 small files **3,864 ms** vs **253 ms** (15x). An earlier `find`-based proxy said 164–177x and was inflated ~10x — see §13.3 for why. No wslc knob softens it (`ContainerVolume` has no cache or metadata option), so the mitigation is placement: **write-hot dirs (`node_modules`, build output) on a `ContainerNamedVolume`**, working tree stays on NTFS per D8 since `.git` must remain host-visible for `GitRunner`. Still unmeasured: a real `npm install`, and a much larger repo. |
 | **hvsocket-in-container reachability unknown** | Gateway-TCP is primary precisely because it's provable in M1; hvsocket is upside, not a dependency. |
 | **Firewall / networking-mode variance** (DNS tunneling, enterprise policy) | **Baseline measured (§13.3): reachable on a default-policy Windows 11 box with no rule added**, via an interface-scoped bind to the WSL gateway. That is one machine, not every machine — enterprise policy remains the variance — so the onboarding connectivity self-test through `probeControlPlane` and its `New-NetFirewallRule` remedy stay, now with a known-good baseline to compare against. Note `ContainerNetworkingMode` is `None \| Bridged`, so the NAT/mirrored matrix this row once assumed does not exist. |
 | **Published docs disagreeing with the shipped package** (Microsoft Learn's C# sample uses `MemoryMB`, `CmdLine`, `DeleteContainerFlags`; none exist in 2.9.3) | Read the metadata, never the docs: `windows/spikes/WslcApiDump` dumps the real surface and checks every member the facade calls. Run it after any package bump — that is now its whole job. §1.5 records the measured model, not the documented one. |
@@ -2528,8 +2528,8 @@ rather than porting the libtailscale fd plumbing.
 | Intelligence seam | `Sources/NucleicCore/Intelligence.swift`, `AFMRequestQueue.swift` |
 | wslc API — measured surface + findings | `docs/WINDOWS_PORT.md` §1.5, §13.1; `windows/spikes/WslcApiDump/FacadeAssumptions.cs` |
 | wslc COM interfaces (open source) | `microsoft/WSL`: `src/windows/service/inc/WSLCCompat.idl` (stable, SDK-facing) and `src/windows/service/inc/wslc.idl` (internal, what the CLI uses) |
-| Contracts docs | `docs/VSOCK_CONTROL_PLANE.md`, `docs/CONTAINER_ISOLATION.md`, `docs/NAROS.md`, `docs/NASH.md`, `docs/RUNTIME_ARCHITECTURE.md`, `docs/COVALENCE_RUNNER.md` |
-| Release pipeline references | `scripts/package-app.sh`, `scripts/release-macos.sh`, `cloud/nucleic-updates`, `.github/workflows/{naros,sandbox-image}.yml` |
+| Contracts docs | `docs/VSOCK_CONTROL_PLANE.md`, `docs/CONTAINER_ISOLATION.md`, `docs/HYDRANGEAOS.md`, `docs/HYDRASHELL.md`, `docs/RUNTIME_ARCHITECTURE.md`, `docs/HYDRANGEA_RUNNER.md` |
+| Release pipeline references | `scripts/package-app.sh`, `scripts/release-macos.sh`, `cloud/nucleic-updates`, `.github/workflows/{hydrangeaos,sandbox-image}.yml` |
 
 External references: [WSL container overview](https://learn.microsoft.com/en-us/windows/wsl/wsl-container) ·
 [wslc API reference](https://wsl.dev/api-reference/) · [wslc samples](https://aka.ms/wslc-samples) ·

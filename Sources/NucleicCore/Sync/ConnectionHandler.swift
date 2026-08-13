@@ -31,16 +31,16 @@ actor ConnectionHandler {
     /// casting). An old client would `.unknown`-drop a cast anyway; the gate saves the metered
     /// relay bytes.
     private var clientCasts = false
-    /// Whether this client mirrors Carbon shards (`WireClientCapabilities.canMirrorCarbon`) —
-    /// gates the `carbonHeadAdvanced` push (CARBON_SHARDING §8.2; phones never set it, D13).
-    private var clientMirrorsCarbon = false
+    /// Whether this client mirrors Hydrangea shards (`WireClientCapabilities.canMirrorHydrangea`) —
+    /// gates the `hydrangeaHeadAdvanced` push (HYDRANGEA_SHARDING §8.2; phones never set it, D13).
+    private var clientMirrorsHydrangea = false
     /// Whether this connection's `Welcome` actually carried an Intelligence ladder — i.e. we
     /// advertised `canRouteIntelligence` when it handshook. Gates the `intelligenceCatalog` push:
     /// a client that never received a ladder has no rail to refresh, and the frame would be
     /// metered relay bytes for nothing. Recorded at hello rather than re-read per broadcast so a
     /// client can't start receiving refreshes for a rail its welcome never gave it.
     private var clientRoutesIntelligence = false
-    /// Whether both ends of this connection can run the direct-path upgrade (Covalence direct,
+    /// Whether both ends of this connection can run the direct-path upgrade (Hydrangea direct,
     /// SYNC §3.3): the peer advertised `canDirectConnect`, we advertise it, and the connection
     /// arrived on the relay wrapped in a `MultipathFrameChannel`. Set (and the mux armed) at
     /// hello; gates the `directOffer`/`directSelect` verbs.
@@ -51,7 +51,7 @@ actor ConnectionHandler {
     /// The channel filter from the subscribe; nil = every channel at the peer's scope.
     private var castChannels: Set<String>?
     /// The intelligence-worker profile the peer advertised (`canProvideIntelligence` +
-    /// `intelligenceProfile`, COVALENCE_RUNNER §5) — non-nil registers it with the host's
+    /// `intelligenceProfile`, HYDRANGEA_RUNNER §5) — non-nil registers it with the host's
     /// mesh AFM queue. A capability bit without a profile (an older or minimal client) is
     /// synthesized from the peer kind: a Mac is desktop-class, anything else mobile.
     private var clientIntelligenceProfile: IntelligenceWorkerProfile?
@@ -271,8 +271,8 @@ actor ConnectionHandler {
         self.peerKind = peerKind
         self.clientSyncsRoster = hello.clientCaps?.canSyncRoster ?? false
         self.clientCasts = hello.clientCaps?.canCast ?? false
-        self.clientMirrorsCarbon = hello.clientCaps?.canMirrorCarbon ?? false
-        // Offered AFM execution (COVALENCE_RUNNER §5): remember the worker profile so
+        self.clientMirrorsHydrangea = hello.clientCaps?.canMirrorHydrangea ?? false
+        // Offered AFM execution (HYDRANGEA_RUNNER §5): remember the worker profile so
         // `SyncHost.register` can enroll this device in the mesh intelligence queue.
         if hello.clientCaps?.canProvideIntelligence == true {
             self.clientIntelligenceProfile = hello.clientCaps?.intelligenceProfile
@@ -375,7 +375,7 @@ actor ConnectionHandler {
             send(.meshRoster(await bridge.meshRoster()))
         }
 
-        // Covalence direct (SYNC §3.3): arm the mux's control layer when both ends advertise
+        // Hydrangea direct (SYNC §3.3): arm the mux's control layer when both ends advertise
         // the upgrade and this connection actually rides one. The binding key is derived from
         // the Noise handshake hash, so the relay can't forge a switch/resync. Explicit
         // both-ways gating (not send-and-see): old hosts *error* on unknown ClientMsg tags.
@@ -512,60 +512,60 @@ actor ConnectionHandler {
             // from a live controller OR any on-disk transcript we hold (owned or mirrored), so a
             // non-host peer can answer too. Streamed as ordered batches then a terminal marker.
             await serveTranscriptFetch(req)
-        case .fetchCarbonHeads(let req):
-            // Carbon replication (CARBON_SHARDING §8.1-8.2). Read-only, scope ≥ view like
+        case .fetchHydrangeaHeads(let req):
+            // Hydrangea replication (HYDRANGEA_SHARDING §8.1-8.2). Read-only, scope ≥ view like
             // `fetchTranscript`: heads are IDs/seqs, blobs below are ciphertext — nothing a
-            // viewer-scope peer couldn't already learn. Gated client-side on `canServeCarbon`.
-            guard req.formatVersion <= CarbonFormat.version else {
-                send(.carbonManifestUnavailable(CarbonBlobUnavailable(
+            // viewer-scope peer couldn't already learn. Gated client-side on `canServeHydrangea`.
+            guard req.formatVersion <= HydrangeaFormat.version else {
+                send(.hydrangeaManifestUnavailable(HydrangeaBlobUnavailable(
                     requestID: req.requestID, id: nil, reason: .unsupportedFormat)))
                 return
             }
-            send(.carbonHeads(CarbonHeadsReply(
+            send(.hydrangeaHeads(HydrangeaHeadsReply(
                 requestID: req.requestID,
-                heads: await bridge.carbonHeads(projectUUID: req.projectUUID))))
-        case .fetchCarbonManifests(let req):
-            await serveCarbonManifestFetch(req)
-        case .fetchCarbonShards(let req):
-            await serveCarbonShardFetch(req)
-        case .carbonShardAck(let ack):
+                heads: await bridge.hydrangeaHeads(projectUUID: req.projectUUID))))
+        case .fetchHydrangeaManifests(let req):
+            await serveHydrangeaManifestFetch(req)
+        case .fetchHydrangeaShards(let req):
+            await serveHydrangeaShardFetch(req)
+        case .hydrangeaShardAck(let ack):
             // §8.3 window: acked frames free window slots; pump the request's queue.
-            if var state = carbonShardQueues[ack.requestID] {
+            if var state = hydrangeaShardQueues[ack.requestID] {
                 state.unacked = max(0, state.unacked - ack.ids.count)
-                carbonShardQueues[ack.requestID] = state
-                await pumpCarbonShards(ack.requestID)
+                hydrangeaShardQueues[ack.requestID] = state
+                await pumpHydrangeaShards(ack.requestID)
             }
-        case .carbonLockAcquire(let req):
-            // Lock arbitration (CARBON_SHARDING §17.5). Mutating — control scope, like the
+        case .hydrangeaLockAcquire(let req):
+            // Lock arbitration (HYDRANGEA_SHARDING §17.5). Mutating — control scope, like the
             // other verbs that drive edits. The acquire legitimately parks for as long as
             // contention lasts (LOCKING §4.2), so it runs off the message loop; an interim
             // `queued` decision tells the requester its waiter is parked.
             guard requireControl() else { return }
-            guard req.formatVersion <= CarbonFormat.version else {
-                send(.carbonLockDecision(CarbonLockDecisionMsg(
+            guard req.formatVersion <= HydrangeaFormat.version else {
+                send(.hydrangeaLockDecision(HydrangeaLockDecisionMsg(
                     requestID: req.requestID, projectUUID: req.projectUUID,
                     domainRef: req.domainRef, sessionID: req.sessionID, outcome: .cancelled)))
                 return
             }
             let requesterID = deviceID
-            if await bridge.carbonLockWouldBlock(req, from: requesterID) {
-                send(.carbonLockDecision(CarbonLockDecisionMsg(
+            if await bridge.hydrangeaLockWouldBlock(req, from: requesterID) {
+                send(.hydrangeaLockDecision(HydrangeaLockDecisionMsg(
                     requestID: req.requestID, projectUUID: req.projectUUID,
                     domainRef: req.domainRef, sessionID: req.sessionID, outcome: .queued)))
             }
             Task { [weak self, bridge] in
-                let outcome = await bridge.carbonLockAcquire(req, from: requesterID)
-                await self?.send(.carbonLockDecision(CarbonLockDecisionMsg(
+                let outcome = await bridge.hydrangeaLockAcquire(req, from: requesterID)
+                await self?.send(.hydrangeaLockDecision(HydrangeaLockDecisionMsg(
                     requestID: req.requestID, projectUUID: req.projectUUID,
                     domainRef: req.domainRef, sessionID: req.sessionID, outcome: outcome)))
             }
-        case .carbonLockRelease(let req):
+        case .hydrangeaLockRelease(let req):
             guard requireControl() else { return }
-            // Same format gate as `carbonLockAcquire`: a frame from a newer peer may carry
+            // Same format gate as `hydrangeaLockAcquire`: a frame from a newer peer may carry
             // semantics this build doesn't implement, and acting on half-understood release
             // instructions frees files. Drop it — the lock stays held (fail closed).
-            guard req.formatVersion <= CarbonFormat.version else { return }
-            await bridge.carbonLockRelease(req, from: deviceID)
+            guard req.formatVersion <= HydrangeaFormat.version else { return }
+            await bridge.hydrangeaLockRelease(req, from: deviceID)
         case .startChat(let request):
             guard requireControl() else { return }
             if let requestID = request.requestID {
@@ -829,59 +829,59 @@ actor ConnectionHandler {
         catch { send(.error(WireError(code: .backpressure, message: "\(error)", sessionID: sessionID))) }
     }
 
-    // MARK: - Carbon shard replication serving (CARBON_SHARDING §8.1, §8.3)
+    // MARK: - Hydrangea shard replication serving (HYDRANGEA_SHARDING §8.1, §8.3)
 
     /// Per-request shard-serve state for the §8.3 ack window: ids not yet sent + frames sent
     /// but not yet acked. The message loop is serial, so pumps and acks never interleave.
-    private var carbonShardQueues: [String: (projectUUID: UUID, pending: [String], unacked: Int)] = [:]
+    private var hydrangeaShardQueues: [String: (projectUUID: UUID, pending: [String], unacked: Int)] = [:]
 
-    /// Answer a `fetchCarbonManifests`: each id answers individually (data or notHeld), so a
+    /// Answer a `fetchHydrangeaManifests`: each id answers individually (data or notHeld), so a
     /// partial holder still serves what it has and the requester can fall through per id.
     /// Manifests are small and capped at 64/request — no window needed (unlike shards).
-    private func serveCarbonManifestFetch(_ req: CarbonBlobsFetch) async {
-        guard req.formatVersion <= CarbonFormat.version else {
-            send(.carbonManifestUnavailable(CarbonBlobUnavailable(
+    private func serveHydrangeaManifestFetch(_ req: HydrangeaBlobsFetch) async {
+        guard req.formatVersion <= HydrangeaFormat.version else {
+            send(.hydrangeaManifestUnavailable(HydrangeaBlobUnavailable(
                 requestID: req.requestID, id: nil, reason: .unsupportedFormat)))
             return
         }
-        for id in req.ids.prefix(CarbonBlobsFetch.maxManifestIDs) {
-            if let blob = await bridge.carbonManifestBlob(id: id, projectUUID: req.projectUUID) {
-                send(.carbonManifestData(CarbonBlobData(
+        for id in req.ids.prefix(HydrangeaBlobsFetch.maxManifestIDs) {
+            if let blob = await bridge.hydrangeaManifestBlob(id: id, projectUUID: req.projectUUID) {
+                send(.hydrangeaManifestData(HydrangeaBlobData(
                     requestID: req.requestID, projectUUID: req.projectUUID, id: id, blob: blob)))
             } else {
-                send(.carbonManifestUnavailable(CarbonBlobUnavailable(
+                send(.hydrangeaManifestUnavailable(HydrangeaBlobUnavailable(
                     requestID: req.requestID, id: id, reason: .notHeld)))
             }
             await Task.yield()  // don't starve other connections on a long batch
         }
     }
 
-    /// Answer a `fetchCarbonShards` under the ack window: enqueue, then pump. NOT the
+    /// Answer a `fetchHydrangeaShards` under the ack window: enqueue, then pump. NOT the
     /// transcript fire-and-stream — shard frames are ~2 MiB each, so the server keeps at most
-    /// `CarbonFormat.shardAckWindow` un-acked frames in flight (the transfer discipline).
-    private func serveCarbonShardFetch(_ req: CarbonBlobsFetch) async {
-        guard req.formatVersion <= CarbonFormat.version else {
-            send(.carbonShardUnavailable(CarbonBlobUnavailable(
+    /// `HydrangeaFormat.shardAckWindow` un-acked frames in flight (the transfer discipline).
+    private func serveHydrangeaShardFetch(_ req: HydrangeaBlobsFetch) async {
+        guard req.formatVersion <= HydrangeaFormat.version else {
+            send(.hydrangeaShardUnavailable(HydrangeaBlobUnavailable(
                 requestID: req.requestID, id: nil, reason: .unsupportedFormat)))
             return
         }
-        carbonShardQueues[req.requestID] = (
-            req.projectUUID, Array(req.ids.prefix(CarbonBlobsFetch.maxShardIDs)), 0)
-        await pumpCarbonShards(req.requestID)
+        hydrangeaShardQueues[req.requestID] = (
+            req.projectUUID, Array(req.ids.prefix(HydrangeaBlobsFetch.maxShardIDs)), 0)
+        await pumpHydrangeaShards(req.requestID)
     }
 
-    private func pumpCarbonShards(_ requestID: String) async {
-        guard var state = carbonShardQueues[requestID] else { return }
-        while state.unacked < CarbonFormat.shardAckWindow, !state.pending.isEmpty {
+    private func pumpHydrangeaShards(_ requestID: String) async {
+        guard var state = hydrangeaShardQueues[requestID] else { return }
+        while state.unacked < HydrangeaFormat.shardAckWindow, !state.pending.isEmpty {
             let id = state.pending.removeFirst()
-            if let blob = await bridge.carbonShardBlob(id: id, projectUUID: state.projectUUID) {
-                send(.carbonShardData(CarbonBlobData(
+            if let blob = await bridge.hydrangeaShardBlob(id: id, projectUUID: state.projectUUID) {
+                send(.hydrangeaShardData(HydrangeaBlobData(
                     requestID: requestID, projectUUID: state.projectUUID, id: id, blob: blob)))
                 state.unacked += 1
             } else {
                 // A miss is a tiny frame — answer it outside the window so a mostly-absent
                 // batch settles fast.
-                send(.carbonShardUnavailable(CarbonBlobUnavailable(
+                send(.hydrangeaShardUnavailable(HydrangeaBlobUnavailable(
                     requestID: requestID, id: id, reason: .notHeld)))
             }
             await Task.yield()
@@ -890,9 +890,9 @@ actor ConnectionHandler {
         // state for the next ack. (A requester that stops acking leaks only this small record,
         // reaped with the connection.)
         if state.pending.isEmpty && state.unacked == 0 {
-            carbonShardQueues[requestID] = nil
+            hydrangeaShardQueues[requestID] = nil
         } else {
-            carbonShardQueues[requestID] = state
+            hydrangeaShardQueues[requestID] = state
         }
     }
 
@@ -1037,17 +1037,17 @@ actor ConnectionHandler {
             // has no rail to refresh, and the frame would be metered relay bytes for nothing.
             guard clientRoutesIntelligence else { return }
             send(.intelligenceCatalog(catalog))
-        case .carbonHeadAdvanced(let head):
-            // Carbon replication push (CARBON_SHARDING §8.2 step 1): only mirror-capable
-            // clients (Macs/runners that advertised `canMirrorCarbon`) — a phone holds no
+        case .hydrangeaHeadAdvanced(let head):
+            // Hydrangea replication push (HYDRANGEA_SHARDING §8.2 step 1): only mirror-capable
+            // clients (Macs/runners that advertised `canMirrorHydrangea`) — a phone holds no
             // store and would drop it anyway; skipping saves the metered relay bytes.
-            guard clientMirrorsCarbon else { return }
-            send(.carbonHeadAdvanced(head))
-        case .carbonLockLedgerAdvanced(let head):
-            // Lock-ledger push (CARBON_SHARDING §17.5): same mirror gate — members chain-sync
+            guard clientMirrorsHydrangea else { return }
+            send(.hydrangeaHeadAdvanced(head))
+        case .hydrangeaLockLedgerAdvanced(let head):
+            // Lock-ledger push (HYDRANGEA_SHARDING §17.5): same mirror gate — members chain-sync
             // the `lock` stream and re-fold; phones hold no store (inert, D13).
-            guard clientMirrorsCarbon else { return }
-            send(.carbonLockLedgerAdvanced(head))
+            guard clientMirrorsHydrangea else { return }
+            send(.hydrangeaLockLedgerAdvanced(head))
         }
     }
 
@@ -1058,7 +1058,7 @@ actor ConnectionHandler {
         send(.relayMembership(membership))
     }
 
-    /// Share the owner's runner-pool credential (COVALENCE_RUNNER item 4). Control scope
+    /// Share the owner's runner-pool credential (HYDRANGEA_RUNNER item 4). Control scope
     /// only — the credential grants pool management (provision/stop/cap), the same trust tier
     /// as the other control verbs. Called by `SyncHost` after registration.
     func deliverRunnerPoolCredential(_ credential: WireRunnerPoolCredential) {
@@ -1066,7 +1066,7 @@ actor ConnectionHandler {
         send(.runnerPoolCredential(credential))
     }
 
-    /// Ask this device for the credentials the runner lacks (COVALENCE_RUNNER §6). Approve
+    /// Ask this device for the credentials the runner lacks (HYDRANGEA_RUNNER §6). Approve
     /// scope — the same trust that lets a device answer approvals lets it be asked for (and
     /// volunteer) credentials; the reply only ever carries boxes sealed to the runner's key.
     /// Called by `SyncHost` after registration.
@@ -1075,7 +1075,7 @@ actor ConnectionHandler {
         send(.credentialNeeded(need))
     }
 
-    /// Enroll this connection in the host's mesh AFM queue (COVALENCE_RUNNER §5) when the
+    /// Enroll this connection in the host's mesh AFM queue (HYDRANGEA_RUNNER §5) when the
     /// peer offered execution at hello. Approve scope — the same trust bar as the other runner
     /// verbs, and a request's inputs are digests of the user's own sessions. Runs between the
     /// hello and the message loop; `withdrawIntelligenceWorker` (from `close()`) awaits the
@@ -1110,14 +1110,14 @@ actor ConnectionHandler {
         }
     }
 
-    /// Push one delegated intelligence job at this device (COVALENCE_RUNNER §5) — the mesh
+    /// Push one delegated intelligence job at this device (HYDRANGEA_RUNNER §5) — the mesh
     /// AFM queue's send leg. The device answers `ClientMsg.intelligenceResult` with the same id.
     func deliverIntelligenceRequest(_ request: WireIntelligenceRequest) {
         guard grantedScope >= .approve, session != nil else { return }
         send(.intelligenceRequest(request))
     }
 
-    /// Mirror a rotated credential back to this device (COVALENCE_RUNNER §6), sealed to that
+    /// Mirror a rotated credential back to this device (HYDRANGEA_RUNNER §6), sealed to that
     /// device's own sealing key — the cloud analogue of `syncClaudeLoginBack`. Approve scope,
     /// same as the need push. Called by `SyncHost` when the runner's credential changed.
     func deliverCredentialUpdate(_ envelope: SealedCredentialEnvelope) {

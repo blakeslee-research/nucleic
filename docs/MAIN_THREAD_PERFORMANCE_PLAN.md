@@ -43,7 +43,7 @@
   appearance is gated by `AppStore.openTranscriptAvailableSessionID`: during cold startup a
   reverse 48-event/128-KiB cursor can publish the newest canonical tail before the controller's
   full decode completes; `openTranscriptReadySessionID` remains the separate authoritative edge
-  raised after the ordered snapshot→history pull reaches the controller's known tail. Unread-marker writes, Nash viewer
+  raised after the ordered snapshot→history pull reaches the controller's known tail. Unread-marker writes, hash viewer
   hydration, and whole-history tool-summary bookkeeping follow that readiness edge instead of
   withholding the canvas. Continuous scroll geometry is quantized into three threshold regions
   before it reaches the main actor. Long-history top-level Markdown warms continuously
@@ -71,7 +71,7 @@
   retain coarse instrumentation without per-chunk logging overhead. Contracts:
   `TranscriptRenderSegmenterTests`, `TranscriptRenderLengthCacheTests`,
   `TranscriptScrollFollowPolicyTests`,
-  `AppStoreTests.transcriptBecomesReadyBeforeNashHistoryFinishesLoading`.
+  `AppStoreTests.transcriptBecomesReadyBeforeHydrashellHistoryFinishesLoading`.
 - **Transcript Markdown cold-open cache — done.** Assistant prose is prewarmed off-main. Both
   layout modes warm only Markdown directly present in their first top-level render set before
   layout; long virtualized histories limit that set to the newest two-row segment. Collapsed nested

@@ -873,7 +873,7 @@ struct AppleIntelligenceProvider: IntelligenceProviding {
         HeuristicTitle.sanitizeModelTitle(raw)
     }
 
-    /// The delegated-intelligence primitive (COVALENCE_RUNNER §5): a mesh host shipped a
+    /// The delegated-intelligence primitive (HYDRANGEA_RUNNER §5): a mesh host shipped a
     /// pre-rendered `IntelligenceDelegate` template — generate it on this Mac's model at the
     /// wire-carried priority, alongside the Mac's own soft-AI work.
     func generateText(

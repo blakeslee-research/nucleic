@@ -523,7 +523,7 @@ public actor SessionController {
 
     /// The build-environment guidance text. Separated from `environmentSystemPrompt` so it can be
     /// unit-tested without standing up a full controller. Describes the container's own toolchain
-    /// (Node/npm, Python/pip, make/gcc, and — since narOS 26.07 — a Linux Swift toolchain at
+    /// (Node/npm, Python/pip, make/gcc, and — since hydrangeaOS 26.07 — a Linux Swift toolchain at
     /// `/opt/swift`; see os/images/agent/Dockerfile) and routes *Apple-SDK* builds (SwiftUI/AppKit,
     /// `xcodebuild`, `codesign`) to the host via `host_exec` when that's permitted. The Swift split
     /// is the point: pure-Swift packages build in-container, anything importing an Apple framework
@@ -865,7 +865,10 @@ public actor SessionController {
     /// credentials refreshed each turn) so both models share one code path. Git worktree links
     /// and the cwd-hash resolve because every host path is mounted at its identical canonical
     /// path (git stores symlink-resolved absolute paths, e.g. `/private/tmp/...`).
-    private func containerSpec() -> ContainerSpec? {
+    ///
+    /// `cloudflaredSSHHost` is the project's `origin` host when "SSH over cloudflared" is on
+    /// (resolved by the async caller, since it takes a `git` invocation), and `nil` otherwise.
+    private func containerSpec(cloudflaredSSHHost: String? = nil) -> ContainerSpec? {
         // The app-wide service switch gates everything (respected even for Nucleic Control):
         // with it off, sessions run on the host regardless of the project's sandbox state.
         guard ContainerServiceSettings.serviceEnabled else { return nil }
@@ -901,15 +904,21 @@ public actor SessionController {
         // token OUT of the container so host and container can't revoke each other's rotation.
         let codexAPIKey: String? = Self.codexControlUsesAPIKey ? CodexControlAPIKeyStore.load() : nil
         let xaiAPIKey: String? = Self.grokControlUsesAPIKey ? XAIControlAPIKeyStore.load() : nil
+        let translationTarget = TranslationTarget.forSKU(session.model)
         let external = ExternalAgentIntegrationSettings.enabledIntegrations(for: session.model)
         switch session.backend {
         case .claudeCode:
             if isNewHome { Self.seedClaudeHomeTemplate(into: writableHost, external: external) }
-            Self.exportLoginCredentials(into: writableHost)
+            if translationTarget == nil {
+                Self.exportLoginCredentials(into: writableHost)
+            }
             Self.ensureClaudeConfigFile(into: writableHost)
         case .codex, .codexExec:
             let containerAuth = (writableHost as NSString).appendingPathComponent(".codex/auth.json")
-            var skipped: Set<String> = ["sessions", "log", "logs"]
+            // Native sessions are per-chat state and the runtime paths below are large,
+            // regenerable caches/binaries. Seeding any of them copies unrelated host threads or
+            // hundreds of MB of plugin runtime into every fresh sandbox home.
+            var skipped = Self.codexSeedExclusions
             if external.contains(.skills) == false { skipped.insert("skills") }
             if external.contains(.plugins) == false { skipped.insert("plugins") }
             if codexAPIKey != nil {
@@ -1080,26 +1089,26 @@ public actor SessionController {
         // The agent process is exec'd with a raw argv (`ContainerEngine.exec` sets
         // `environmentVariables` outright, and ContainerEngine ignores OCI image env), so unlike
         // Nucleic's own container commands — which go through `CommandInterceptor.agentShellArgv`
-        // and pick this up from `/etc/profile.d/naros-env.sh` under `nash -l` — it never sources a
+        // and pick this up from `/etc/profile.d/hydrangeaos-env.sh` under `hydrashell -l` — it never sources a
         // login shell. With no PATH set it fell back to the libc default, leaving the image's baked
         // toolchains (cargo/rustup, Go, the mise shims) invisible to every Bash tool call. Pin the
-        // narOS agent-tier PATH here so all four containerized backends get it; host runs have no
+        // hydrangeaOS agent-tier PATH here so all four containerized backends get it; host runs have no
         // ContainerSpec and keep `LoginShellPATH`'s host-derived value.
         //
-        // `/usr/local/bin` leads — ahead of the mise shims, unlike naros-env.sh — so the
+        // `/usr/local/bin` leads — ahead of the mise shims, unlike hydrangeaos-env.sh — so the
         // root-installed git/gh interceptor shims can never be shadowed by a managed toolchain of
         // the same name; that interception feeds the conflict coordinator and isn't optional.
-        // Keep in sync with os/images/agent/files/etc/profile.d/naros-env.sh.
+        // Keep in sync with os/images/agent/files/etc/profile.d/hydrangeaos-env.sh.
         env["PATH"] =
             "/usr/local/bin:/opt/mise/shims:/opt/cache/cargo/bin:/usr/local/go/bin"
             + ":/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin"
         #if os(Windows)
         // No POSIX identity to mirror: the host has no uid, and the guest runs under WSL rather
-        // than under a mount owned by the host user. Use the uid/gid narOS bakes for its `agent`
+        // than under a mount owned by the host user. Use the uid/gid hydrangeaOS bakes for its `agent`
         // user, so the passwd entry the image already carries matches and no entry has to be
-        // appended (docs/NAROS.md §6.1, docs/WINDOWS_PORT.md §3.2).
-        let hostUID = ContainerSpec.narosAgentUID
-        let hostGID = ContainerSpec.narosAgentUID
+        // appended (docs/HYDRANGEAOS.md §6.1, docs/WINDOWS_PORT.md §3.2).
+        let hostUID = ContainerSpec.hydrangeaosAgentUID
+        let hostGID = ContainerSpec.hydrangeaosAgentUID
         #else
         let hostUID = Int(getuid())
         let hostGID = Int(getgid())
@@ -1110,9 +1119,19 @@ public actor SessionController {
         // `writableHost`, visible inside the container at `writablePath`). No-op when unset. Every
         // sandbox gets it — a Control session's shared container has no other way to reach GitHub,
         // and a per-session sandbox that can't reach GitHub can't do the work either.
+        // "SSH over cloudflared" (Project Settings ▸ Remotes): the same ProxyCommand stanza goes into
+        // BOTH of the sandbox's ssh configs — Managed Git's `-F` file below, so git's push/fetch to
+        // `origin` tunnels, and the agent's own `~/.ssh/config` here, so a plain `ssh <host>` it (or a
+        // build script) runs tunnels too. The second is also the only one that applies in the
+        // Managed Git modes that write no `-F` file (`.none`/`.token`), where git falls back to stock
+        // ssh and reads `~/.ssh/config` like anything else. A nil stanza rewrites the file WITHOUT the
+        // block, so unticking the checkbox takes the route back out on the next turn.
+        let cloudflaredStanza = cloudflaredSSHHost.map(CloudflaredSSH.configStanza(host:))
+        CloudflaredSSH.writeUserSSHConfig(stanza: cloudflaredStanza, homeDir: writableHost)
         env.merge(
             GitHubCredentialProvisioner.provision(
-                .current(), hostHomeDir: writableHost, containerHomeDir: writablePath)
+                .current(), hostHomeDir: writableHost, containerHomeDir: writablePath,
+                extraSSHConfig: cloudflaredStanza)
         ) { _, new in new }
 
         // Control plane: EVERY containerized run rides the vsock-relayed unix socket (no IP
@@ -1130,7 +1149,7 @@ public actor SessionController {
         // a later Claude session may reuse that same box. Per-session sandboxes need it only for
         // Claude. API-key Claude sessions retain the relay but never start/use the proxy.
         let proxySocketHostPath: String? =
-            (ContainerServiceSettings.claudeTokenProxyEnabled
+            ((translationTarget != nil || ContainerServiceSettings.claudeTokenProxyEnabled)
                 && (session.backend == .claudeCode || shared))
             ? ApprovalServerRegistry.proxySocketPath(for: name) : nil
 
@@ -1144,6 +1163,7 @@ public actor SessionController {
             claudeHomeStaging: stagingPath,
             claudeHomeWritable: writablePath,
             installGitInterceptor: installGitInterceptor,
+            installCloudflared: cloudflaredSSHHost != nil,
             cpus: cpus,
             memoryGiB: memoryGiB,
             runAsUID: hostUID,
@@ -1155,7 +1175,14 @@ public actor SessionController {
     /// Build the turn's container spec, then let the shared Claude broker refresh and re-export
     /// subscription OAuth before the backend starts. Host runs and non-Claude backends are unchanged.
     private func preparedContainerSpec() async -> ContainerSpec? {
-        let spec = containerSpec()
+        let spec = containerSpec(cloudflaredSSHHost: await cloudflaredSSHHost())
+        if session.backend == .claudeCode,
+           TranslationTarget.forSKU(session.model) != nil,
+           let spec {
+            // Translation never needs Anthropic OAuth. The dummy satisfies Claude Code's startup
+            // precondition and is replaced by the proxy's provider credential on every request.
+            return spec.mergingEnvironment(["ANTHROPIC_API_KEY": "nucleic-translated"])
+        }
         guard session.backend == .claudeCode, let spec, let claudeCredentialBroker else {
             return spec
         }
@@ -1173,6 +1200,20 @@ public actor SessionController {
             // Nucleic's native Log in row.
             return spec
         }
+    }
+
+    /// The host this project's ssh should reach through a Cloudflare tunnel — its `origin` remote's
+    /// ssh host — or `nil` when the project has "SSH over cloudflared" off or its origin isn't an ssh
+    /// URL (an https origin has no host to tunnel; the checkbox says so).
+    ///
+    /// Read from git each turn rather than cached with the flag, so repointing `origin` (from the
+    /// Remotes card or by hand) moves the tunnel with it instead of leaving a stanza for the old host.
+    private func cloudflaredSSHHost() async -> String? {
+        guard let project, project.effectiveSandbox?.sshOverCloudflared == true else { return nil }
+        guard let url = try? await GitRunner().checked(
+            ["remote", "get-url", "origin"], in: project.rootPath)
+        else { return nil }
+        return CloudflaredSSH.sshHost(fromRemoteURL: url)
     }
 
     /// The per-session writable claude-home (sibling of the transcript), canonicalized to the same
@@ -1241,20 +1282,65 @@ public actor SessionController {
     /// skipped when the source is absent or the dest already exists (so accumulated session state
     /// survives later turns); `skip` drops large/per-session subdirs (e.g. Codex `sessions`). The
     /// host dir is never mutated.
-    private static func seedAgentHome(hostDir dirName: String, skipping skip: Set<String>, into writableHome: String) {
+    static let codexSeedExclusions: Set<String> = {
+        var paths: Set<String> = ["sessions", "log", "logs"]
+        paths.formUnion(SessionStorageArchiver.codexRuntimePrunePaths)
+        return paths
+    }()
+
+    static func seedAgentHome(
+        hostDir dirName: String,
+        skipping skip: Set<String>,
+        into writableHome: String,
+        hostHome: String = NSHomeDirectory()
+    ) {
         let fm = FileManager.default
-        let source = (NSHomeDirectory() as NSString).appendingPathComponent(dirName)
+        let source = (hostHome as NSString).appendingPathComponent(dirName)
         let dest = (writableHome as NSString).appendingPathComponent(dirName)
         guard fm.fileExists(atPath: source), !fm.fileExists(atPath: dest),
             let entries = try? fm.contentsOfDirectory(atPath: source)
         else { return }
         try? fm.createDirectory(atPath: dest, withIntermediateDirectories: true)
-        for entry in entries where !skip.contains(entry) {
-            try? fm.copyItem(
-                atPath: (source as NSString).appendingPathComponent(entry),
-                toPath: (dest as NSString).appendingPathComponent(entry))
+        for entry in entries {
+            copySeedEntry(
+                relativePath: entry, sourceRoot: source, destinationRoot: dest, skipping: skip)
         }
         try? SecretFile.restrictToOwner(path: dest, isDirectory: true)
+    }
+
+    /// Recursive only when a nested exclusion requires it (currently Codex's plugin runtime).
+    /// Otherwise `copyItem` preserves the old whole-entry copy behavior, including symlinks.
+    private static func copySeedEntry(
+        relativePath: String,
+        sourceRoot: String,
+        destinationRoot: String,
+        skipping skip: Set<String>
+    ) {
+        guard !skip.contains(relativePath) else { return }
+        let source = (sourceRoot as NSString).appendingPathComponent(relativePath)
+        let destination = (destinationRoot as NSString).appendingPathComponent(relativePath)
+        let nestedPrefix = relativePath + "/"
+        let hasNestedExclusion = skip.contains { $0.hasPrefix(nestedPrefix) }
+        guard hasNestedExclusion else {
+            try? FileManager.default.copyItem(atPath: source, toPath: destination)
+            return
+        }
+        // A symlink/file cannot be traversed while honoring nested exclusions. Skip that ambiguous
+        // top-level entry instead of copying an alias that may expose the excluded runtime anyway.
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: source),
+              attributes[.type] as? FileAttributeType == .typeDirectory,
+              let entries = try? FileManager.default.contentsOfDirectory(atPath: source)
+        else { return }
+
+        try? FileManager.default.createDirectory(
+            atPath: destination, withIntermediateDirectories: true)
+        for entry in entries {
+            copySeedEntry(
+                relativePath: nestedPrefix + entry,
+                sourceRoot: sourceRoot,
+                destinationRoot: destinationRoot,
+                skipping: skip)
+        }
     }
 
     /// Seed a fresh per-session claude-home by copying the user's `~/.claude` into it as a
@@ -1440,6 +1526,8 @@ public actor SessionController {
             sessionID: session.id,
             backendSessionID: backendSessionID,
             worktree: worktreePath,
+            model: session.model,
+            effort: resolvedEffort,
             container: container,
             allowHostExec: allowsHostExec,
             allowMacVMExec: allowsMacVMExec,

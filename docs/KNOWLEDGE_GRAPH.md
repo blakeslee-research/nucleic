@@ -25,7 +25,7 @@ own SQLite file next to the project's other app-owned data, never in the repo.
 ## 1. Thesis — programmatic shared context
 
 A fleet of parallel agents rediscovers the same things over and over. Every session that needs to
-know where the merge queue lives, why locks moved into Carbon, or which file owns the vsock
+know where the merge queue lives, why locks moved into Hydrangea, or which file owns the vsock
 bridge pays for that answer again with a repo-wide grep and a chain of file reads — and then
 throws the answer away when its transcript ends. `CLAUDE.md` is the usual patch for this, but a
 committed markdown file is a single blob every session reads in full, it merges badly when
@@ -243,9 +243,9 @@ same call. Within that:
 
 ### 5.2 Edit is per-operation
 
-`edit` carries an ordered batch of eight operation kinds: `rename_entity`, `set_entity_type`,
-`delete_entity`, `update_observation`, `delete_observation`, `delete_relation`, `add_anchor`,
-`remove_anchor`.
+`edit` carries an ordered batch of nine operation kinds: `rename_entity`, `set_entity_type`,
+`merge_entities`, `delete_entity`, `update_observation`, `delete_observation`, `delete_relation`,
+`add_anchor`, `remove_anchor`.
 
 - Operations are applied **in order**, each in **its own transaction**, and each is reported
   independently. One stale id must not lose a batch of unrelated corrections, so a failure rolls
@@ -256,6 +256,16 @@ same call. Within that:
 - `delete_entity` **cascades** — observations, anchors, and every relation at either end — so
   renaming or reclassifying is preferred when the thing still exists under another guise.
 - A pure re-casing (`mergequeue` → `MergeQueue`) is the same row, not a name collision.
+- `merge_entities {source, into}` is the answer to the *other* failure of a rename: not "this thing
+  changed name" but "this thing got recorded twice". `rename_entity` onto an existing name is
+  refused precisely because it would have to discard one of the two, so merge folds `source` into
+  `into` and deletes it. The survivor keeps its own name, type and creation date; observations,
+  anchors and relations **move** rather than being copied, so an observation keeps its id and the
+  session that first wrote it and a merge launders no provenance. What the survivor already has is
+  dropped rather than doubled — a verbatim-duplicate observation, an anchor on the same path, an
+  identical relation — as are the edges that ran *between* the two, which the merge has just made
+  vacuous. An untyped survivor adopts the source's type; a typed one keeps its own. Every neighbor
+  of a moved edge is touched, so recency stays honest on both sides of the change.
 
 ---
 
@@ -271,13 +281,21 @@ write it, and a session with no graph sees no knowledge tools in `tools/list` at
 | --- | --- | --- |
 | `nucleic_knowledge_search` | `query?`, `entity_type?`, `path?`, `limit?` (1–100, default 20) | All optional. Blank/absent `query` ⇒ overview. `readOnlyHint`, so the CLI may run it concurrently with sibling calls — "search first" is meant to cost nothing. |
 | `nucleic_knowledge_get` | `names` (array of strings, required) | `readOnlyHint`. Entries return in request order; misses carry `suggestions`. |
-| `nucleic_knowledge_add` | `entities[]` — `{name, type?, observations[]?, anchors[]?}` where an anchor is `{path, detail?}` — and `relations[]` — `{from, to, type}` | An entity with no usable `name`, a blank observation, or a relation missing a field is dropped. |
-| `nucleic_knowledge_edit` | `operations[]`, each discriminated by `op` | `rename_entity {name, new_name}`, `set_entity_type {name, type}`, `delete_entity {name}`, `update_observation {id, text}`, `delete_observation {id}`, `delete_relation {from, to, type}`, `add_anchor {entity, path, detail?}`, `remove_anchor {entity, path}`. |
+| `nucleic_knowledge_add` | `entities[]` — `{name, type?, observations[]?, anchors[]?}` where an anchor is `{path, detail?}` — and `relations[]` — `{from, to, type}` | An entity with no usable `name`, a blank observation, or a relation missing a field is dropped. The reply includes the post-write `unlinked_entities` connectivity review. |
+| `nucleic_knowledge_edit` | `operations[]`, each discriminated by `op` | `rename_entity {name, new_name}`, `set_entity_type {name, type}`, `merge_entities {source, into}`, `delete_entity {name}`, `update_observation {id, text}`, `delete_observation {id}`, `delete_relation {from, to, type}`, `add_anchor {entity, path, detail?}`, `remove_anchor {entity, path}`. The reply identifies degree-zero nodes an edit left behind. |
 
 Replies are one of three shapes, always serialized through `wireJSON()`: the success payload
 (`{"ok":true, …}`), `{"denied":true,"message":…}` when the call was refused, or
 `{"failed":true,"message":…}` when it was allowed but the store could not complete it. None of the
 handler closures throw — an agent always gets a readable tool result rather than a transport error.
+
+**Connectivity is made visible at both mutation seams.** Successful `add` and `edit` replies carry
+`unlinked_entity_count` plus a recently-touched, 50-name-capped `unlinked_entities` list. This is a
+warning rather than a hard constraint: the graph's first node and genuinely independent concepts
+are valid, but a newly-created name appearing in the list demands an explicit relation review. The
+`add` description tells the agent to inspect the briefing/overview, reuse exact existing names, and
+put relations in the same call; the `edit` description calls out the neighbors that a relation or
+entity deletion can disconnect.
 
 **Lenient-drop, then deny if nothing survives.** `edit` drops an operation with an unknown `op` or
 a missing required field, so its siblings still run. A batch in which *nothing* parsed would
@@ -317,14 +335,23 @@ wants to remember something" would train users to click through prompts for no s
 
 A store nobody is told about is a store nobody writes to. So the session's environment briefing —
 the guidance appended to a run's system prompt each turn, assembled in `SessionController`
-alongside the sandbox build guidance and the nvrsion version-control guidance — carries a compact
-plain-text summary of the project's graph, produced by `KnowledgeDigest.renderBriefing()`.
+alongside the sandbox build guidance and the nvrsion version-control guidance — carries a bounded
+plain-text context snapshot of the project's graph, produced by `KnowledgeStore.briefing()` from
+one read transaction.
 
 The digest itself (`KnowledgeStore.digest()`) is entity/observation/relation totals, the type
-histogram (descending by count), and the most-recently-updated entities. The briefing renders the
-totals on one line, up to 6 types as `type (count)` with a `+N more` tail, and up to 5 recently
-updated entities — enough for the agent to know what kind of thing is in there and what the fleet
-touched last, and short enough to re-send every turn.
+histogram (descending by count), and the most-recently-updated entities. The briefing augments that
+with the exact existing entity names grouped by type (80 names globally, while the underlying type
+index remains capped at 25 names per type) and the current degree-zero entity list (50 names, plus
+the uncapped count). This means an agent sees the graph's vocabulary before its first mutation of a
+turn instead of seeing only counts and five recent names. When either bound truncates, the text
+directs the agent to `nucleic_knowledge_search` overview mode for the larger index.
+
+The standing instruction is correspondingly concrete: look up likely neighbors before inventing a
+name, reuse their exact handles, and — except for the first node or a genuinely independent concept
+— include at least one typed relation in the same add call. It is guidance rather than a database
+invariant because a disconnected concept can be honest knowledge; the mutation reply makes that
+choice visible and repairable instead of silently accumulating an island.
 
 **The digest is read on the first turn of every project-backed session, which materializes the
 project's knowledge file even if no tool is ever called.** That is deliberate, not an oversight:
@@ -335,8 +362,8 @@ project, once.
 
 **An empty graph is a first-class case, not an omission.** `renderBriefing()` still emits a line
 saying the graph exists and is empty, and tells the session to seed it as it learns the project.
-The same `KnowledgeDigest` is what `search`'s overview mode embeds as `overview`, so the briefing
-and the tool agree by construction.
+The same digest and type-index producers feed `search`'s overview mode, so the briefing and the tool
+agree by construction.
 
 ---
 
@@ -357,7 +384,7 @@ The graph is **per project**, so a run gets the tools exactly when it has a proj
   is nil and the four tools are not advertised at all — the agent never sees a tool it would only
   be denied.
 
-Nothing about the graph is gated on Control, on Carbon, or on a Settings toggle.
+Nothing about the graph is gated on Control, on Hydrangea, or on a Settings toggle.
 
 ### 9.1 Every backend, not just Claude
 
@@ -387,10 +414,10 @@ it has no knowledge tools either. Containerized Codex, which is the default, is 
 
 ## 10. Limitations & future work
 
-- **Machine-local.** The graph is *not* in Carbon snapshots, *not* carried by session transfer,
-  and *not* replicated across the Covalence mesh. A project worked on from two Macs has two
+- **Machine-local.** The graph is *not* in Hydrangea snapshots, *not* carried by session transfer,
+  and *not* replicated across the Hydrangea mesh. A project worked on from two Macs has two
   independent graphs, and a dead disk takes its graph with it. This is the accepted cost of §3.2's
-  choice; the natural fix is a Carbon stream (the file is small, content-addressable, and already
+  choice; the natural fix is a Hydrangea stream (the file is small, content-addressable, and already
   outside every worktree) or a `KnowledgeDigest`-shaped reconciliation over the existing sync
   protocol. Neither is built.
 - **No embeddings, no semantic search.** Retrieval is FTS5 prefix matching unioned into an
@@ -419,7 +446,8 @@ it has no knowledge tools either. Containerized Codex, which is the default, is 
 
 - `Tests/NucleicCoreTests/KnowledgeStoreTests.swift` — the store: migration and schema, search
   ranking and filters, overview mode, add idempotence and the disjoint name lists, per-operation
-  edit outcomes and cascade, suggestions, the digest and its briefing rendering, and the
+  edit outcomes and cascade, mutation connectivity reports, suggestions, the digest and its
+  briefing rendering, and the
   FTS-disabled path (the LIKE scan must return the same matches either way).
 - `Tests/NucleicCoreTests/MCPApprovalServerTests.swift` — the tool layer: `tools/list` advertises
   the quartet only with a registration, argument parsing including the lenient-drop and
@@ -447,7 +475,7 @@ Everything above is a machine an agent operates. The **Knowledge Graph** window 
 person can look at what accumulated in it — and fix it.
 
 **Getting there.** A `Knowledge` button in the project overview header, or **⌥⌘K** / *Window →
-Knowledge Graph* for the current project. One window *per project* (unlike the single Covalence Mesh
+Knowledge Graph* for the current project. One window *per project* (unlike the single Hydrangea Mesh
 Viewer), keyed by `ProjectID`, so two projects' graphs can sit side by side; reopening a project's
 viewer refocuses the window it already has. No entry point appears for a remote project — the graph
 is machine-local (§10) — or for the ephemeral Scratch project, which has no graph at all.
@@ -487,6 +515,7 @@ case, plus adds:
 | Relation trash | `.deleteRelation` |
 | Anchor trash | `.removeAnchor` |
 | Anchor path field → *Anchor* | `.addAnchor` |
+| Merge arrows in the header → the merge sheet | `.mergeEntities` (§5.2) |
 | Trash in the header, behind a confirmation | `.deleteEntity` (it cascades — §5.2) |
 | *Add* an observation / *Link* a relation / *New Entity* | `KnowledgeAddRequest` |
 
@@ -494,7 +523,27 @@ They go through the same `KnowledgeStore` methods the tools call, so the UI cann
 idea of what "delete" means. Because `edit` is per-operation and never abandons a batch (§5.2), the
 status bar renders the per-operation outcomes rather than a single ok/fail.
 
+**Naming an entity is a search, not a spelling test.** The two fields that name an entity *other*
+than the selected one — the far end of a new relation, and a merge target — are
+`KnowledgeEntitySearchField`: they rank the graph's own names under the cursor (exact, then prefix,
+then substring, then a type match; better-connected first within a tier) and say which entity the
+text currently means, or that it is about to create one. This matters because names fold
+case-insensitively: a typo doesn't collide loudly, it quietly conjures a second entity meaning the
+same thing as the first — the very duplication `merge_entities` then has to undo. The merge sheet
+takes only existing entities, since creating one to merge into would be a rename with extra steps.
+Suggestions are shown on text, deliberately **not** gated on focus: a list that vanishes on the
+mouse-down of the click meant to choose from it is the classic way this control breaks.
+
+**Relation types come from a menu.** `KnowledgeRelationVocabulary` offers the types this graph
+already uses first, then a short starter set, then *Custom…* — the same reasoning one level up, since
+a hand-typed type is how a graph ends up with `depends_on`, `dependsOn` and `depends on` as three
+unrelated kinds of edge. Menu entries are pretty-printed (`depends_on` → "depends on") with casing
+that means something left alone (`HTTP_route` → "HTTP route"), but the **raw** string is what is
+stored — the label is display only. Under the form, the pending edge is spelled out as a sentence
+(`MergeQueue depends on WorktreeStore`), because which way round a relation points is the one thing
+about it that is easy to get backwards and invisible afterwards. The type and direction survive a
+*Link*; only the far end clears, since linking several entities with one verb is the common case.
+
 **Viewer writes carry no session.** They are made with `sessionID: nil`, which §2 already defines as
 "written outside a session" — which is exactly what a person clicking a trash can is. The inspector
 labels such rows *manual edit* next to the ones that name a chat.
-

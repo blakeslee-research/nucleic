@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["nash", "nash-observe", "naros-init"]
+members = ["hydrashell", "hydrashell-observe", "hydrangeaos-init"]
 
 [profile.release]
 strip = true

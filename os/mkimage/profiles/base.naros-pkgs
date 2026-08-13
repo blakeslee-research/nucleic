@@ -1,8 +1,0 @@
-# Nucleic packages for naros-base, resolved from the local pool when --pool is given.
-# The divert package + tier meta are in base.late-pkgs (must configure last); this list
-# is what installs alongside the Debian set.
-nash
-naros-init
-naros
-naros-identity
-naros-keyring

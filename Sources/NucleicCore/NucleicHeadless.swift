@@ -3,8 +3,8 @@ import Foundation
 // (Every other file here gets NucleicProtocol via a type it names; this one otherwise wouldn't.)
 import NucleicProtocol
 
-/// Shared bring-up for the headless hosts — `nucleicd` (the Covalence runner,
-/// docs/COVALENCE_RUNNER.md §9) and `nucleic-hostd` (the Windows host,
+/// Shared bring-up for the headless hosts — `nucleicd` (the Hydrangea runner,
+/// docs/HYDRANGEA_RUNNER.md §9) and `nucleic-hostd` (the Windows host,
 /// docs/WINDOWS_PORT.md §11): the cockpit's object graph with no UI attached. Each host keeps
 /// its own personality (runner: mesh `.cloud` kind, credential vault, pool heartbeats;
 /// hostd: single-instance mutex, rendezvous file, broker supervision) and calls these three

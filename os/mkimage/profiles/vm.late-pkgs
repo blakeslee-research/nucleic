@@ -1,9 +1,9 @@
 # Installed via dpkg -i in a finish hook, after every Debian package is configured
-# (build-rootfs.sh). nash-default-shell MUST be last-stage: its divert flips /bin/sh to
-# nash, and anything configured after the flip runs under nash — so the divert is the
+# (build-rootfs.sh). hydrashell-default-shell MUST be last-stage: its divert flips /bin/sh to
+# hydrashell, and anything configured after the flip runs under hydrashell — so the divert is the
 # image's final configure step (mirrors the base tier).
 #
-# naros-tier-vm is deliberately NOT here: it is apt-installed at firstboot from the hosted
-# repo (NAROS.md §7.4), which is what shrinks the provisioning script to the meta + glue.
-nash-default-shell
-naros-tier-base
+# hydrangeaos-tier-vm is deliberately NOT here: it is apt-installed at firstboot from the hosted
+# repo (HYDRANGEAOS.md §7.4), which is what shrinks the provisioning script to the meta + glue.
+hydrashell-default-shell
+hydrangeaos-tier-base

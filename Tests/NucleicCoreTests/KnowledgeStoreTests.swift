@@ -144,6 +144,35 @@ struct KnowledgeStoreTests {
         #expect(second.existingEntities.isEmpty)
     }
 
+    @Test func addSurfacesConnectivityDebtUntilTheEntityIsLinked() async throws {
+        let store = try makeStore()
+        let standalone = try await store.add(KnowledgeAddRequest(entities: [
+            entity("MergeQueue", type: "component"),
+        ]))
+        #expect(standalone.unlinkedEntityCount == 1)
+        #expect(standalone.unlinkedEntities == ["MergeQueue"])
+
+        let linked = try await store.add(KnowledgeAddRequest(
+            entities: [entity("WorktreeMerge", type: "component")],
+            relations: [KnowledgeRelationUpsert(
+                from: "MergeQueue", to: "WorktreeMerge", type: "serializes")]))
+        #expect(linked.unlinkedEntityCount == 0)
+        #expect(linked.unlinkedEntities.isEmpty)
+    }
+
+    @Test func editSurfacesNeighborsDisconnectedByRelationDeletion() async throws {
+        let store = try makeStore()
+        _ = try await store.add(KnowledgeAddRequest(
+            entities: [entity("A"), entity("B")],
+            relations: [KnowledgeRelationUpsert(from: "A", to: "B", type: "depends_on")]))
+
+        let result = try await store.edit(KnowledgeEditRequest(operations: [
+            .deleteRelation(from: "A", to: "B", type: "depends_on"),
+        ]))
+        #expect(result.unlinkedEntityCount == 2)
+        #expect(Set(result.unlinkedEntities) == ["A", "B"])
+    }
+
     @Test func addStampsProvenance() async throws {
         let store = try makeStore()
         _ = try await store.add(
@@ -470,6 +499,98 @@ struct KnowledgeStoreTests {
         #expect(digest.entityCount == 1)
         #expect(digest.observationCount == 0)
         #expect(digest.relationCount == 0)
+    }
+
+    @Test func editMergesEntitiesKeepingProvenance() async throws {
+        let store = try makeStore()
+        _ = try await store.add(
+            KnowledgeAddRequest(
+                entities: [
+                    entity(
+                        "Merge queue", type: "component", observations: ["Serializes merges."],
+                        anchors: [KnowledgeAnchorUpsert(path: "Sources/A.swift", detail: "the actor")]),
+                    entity("MergeQueue", observations: ["Backed by GRDB."]),
+                    entity("WorktreeStore"),
+                ],
+                relations: [
+                    KnowledgeRelationUpsert(
+                        from: "Merge queue", to: "WorktreeStore", type: "depends_on"),
+                ]),
+            sessionID: "session-1")
+        let source = try #require(
+            detail(try await store.get(KnowledgeGetRequest(names: ["Merge queue"])), "Merge queue"))
+        let movedID = source.observations[0].id
+
+        let result = try await store.edit(KnowledgeEditRequest(operations: [
+            .mergeEntities(source: "merge queue", into: "MergeQueue"),
+        ]))
+        #expect(result.appliedCount == 1)
+
+        let after = try #require(
+            detail(try await store.get(KnowledgeGetRequest(names: ["MergeQueue"])), "MergeQueue"))
+        // The survivor keeps its own name; everything the source held is now hanging off it.
+        #expect(after.observations.map(\.text).sorted() == ["Backed by GRDB.", "Serializes merges."])
+        #expect(after.anchors.map(\.path) == ["Sources/A.swift"])
+        #expect(after.relations.map(\.neighborName) == ["WorktreeStore"])
+        // An untyped survivor adopts the source's type rather than losing it.
+        #expect(after.type == "component")
+        // A move, not a copy: the observation keeps its id and the session that first wrote it.
+        #expect(after.observations.contains { $0.id == movedID })
+        #expect(try await store.observationSession(id: movedID) == "session-1")
+        // And the source is gone, with nothing stranded behind it.
+        let gone = try await store.get(KnowledgeGetRequest(names: ["Merge queue"]))
+        #expect(detail(gone, "Merge queue") == nil)
+        let digest = try await store.digest()
+        #expect(digest.entityCount == 2)
+        #expect(digest.observationCount == 2)
+        #expect(digest.relationCount == 1)
+    }
+
+    @Test func editMergeDropsDuplicatesAndEdgesBetweenTheTwo() async throws {
+        let store = try makeStore()
+        _ = try await store.add(KnowledgeAddRequest(
+            entities: [
+                entity(
+                    "Old", observations: ["Shared fact.", "Only on the source."],
+                    anchors: [KnowledgeAnchorUpsert(path: "Sources/A.swift")]),
+                entity(
+                    "New", observations: ["Shared fact."],
+                    anchors: [KnowledgeAnchorUpsert(path: "Sources/A.swift")]),
+                entity("Cache"),
+            ],
+            relations: [
+                // The "these two are related" link the merge is about to make vacuous.
+                KnowledgeRelationUpsert(from: "Old", to: "New", type: "related_to"),
+                // A link both ends already have: one row survives, not two.
+                KnowledgeRelationUpsert(from: "Old", to: "Cache", type: "depends_on"),
+                KnowledgeRelationUpsert(from: "New", to: "Cache", type: "depends_on"),
+            ]))
+
+        let result = try await store.edit(KnowledgeEditRequest(operations: [
+            .mergeEntities(source: "Old", into: "New"),
+        ]))
+        #expect(result.appliedCount == 1)
+
+        let after = try #require(
+            detail(try await store.get(KnowledgeGetRequest(names: ["New"])), "New"))
+        #expect(after.observations.map(\.text).sorted() == ["Only on the source.", "Shared fact."])
+        #expect(after.anchors.count == 1)
+        #expect(after.relations.map(\.neighborName) == ["Cache"])
+        let digest = try await store.digest()
+        #expect(digest.relationCount == 1)
+    }
+
+    @Test func editMergeRefusesToFoldAnEntityIntoItself() async throws {
+        let store = try makeStore()
+        _ = try await store.add(KnowledgeAddRequest(entities: [entity("MergeQueue")]))
+
+        let result = try await store.edit(KnowledgeEditRequest(operations: [
+            // Same entity, different spelling — the store folds names, so this is a self-merge.
+            .mergeEntities(source: "mergequeue", into: "MergeQueue"),
+            .mergeEntities(source: "Ghost", into: "MergeQueue"),
+        ]))
+        #expect(result.failedCount == 2)
+        #expect(try await store.digest().entityCount == 1)
     }
 
     @Test func editUpdatesAndDeletesObservations() async throws {

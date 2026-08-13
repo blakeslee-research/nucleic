@@ -183,13 +183,13 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// predates this tag and would throw on it, so the phone must gate `setForeground` on *this* bit,
     /// not the older one. Omitted ⇒ `false`.
     public let canReceiveForegroundState: Bool
-    /// Whether this host delegates intelligence work (docs/COVALENCE_RUNNER.md §5) — it may push
+    /// Whether this host delegates intelligence work (docs/HYDRANGEA_RUNNER.md §5) — it may push
     /// `HostMsg.intelligenceRequest` to clients advertising
     /// `WireClientCapabilities.canProvideIntelligence`, and it understands the
     /// `ClientMsg.intelligenceResult` answer. A client must not send `intelligenceResult` unless
     /// this is set — an older host throws on the unknown tag. Omitted ⇒ `false`.
     public let canDelegateIntelligence: Bool
-    /// Whether this host accepts the credential-mesh verbs (docs/COVALENCE_RUNNER.md §6) —
+    /// Whether this host accepts the credential-mesh verbs (docs/HYDRANGEA_RUNNER.md §6) —
     /// `ClientMsg.credentialManifest` (descriptors + refresh leases, no secrets) and
     /// `ClientMsg.credentialProvision` (records sealed to the host's sealing key, answering
     /// `HostMsg.credentialNeeded`). A client must not send either unless this is set; an older
@@ -221,7 +221,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// an older host throws on the unknown tag (same gating contract as `canAcknowledgeDispatch`).
     /// Omitted ⇒ `false`.
     public let canSyncSettings: Bool
-    /// Whether this host upgrades relay sessions to a hole-punched direct path (Covalence
+    /// Whether this host upgrades relay sessions to a hole-punched direct path (Hydrangea
     /// direct, SYNC_PROTOCOL §3.3) — it accepts `ClientMsg.directOffer`/`directSelect` and
     /// answers `HostMsg.directAnswer`/`directGo`/`directDecline`. A client must not send either
     /// verb unless this is set; an older host throws on the unknown tag (same gating contract as
@@ -252,15 +252,15 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// throws on the unknown tag (same gating contract as `canResolveProcessStall`). Omitted ⇒
     /// `false`.
     public let canTransferOnRequest: Bool
-    /// Whether this peer serves Carbon shard replication (docs/CARBON_SHARDING.md §8.1) — it
-    /// answers `fetchCarbonHeads`/`fetchCarbonManifests`/`fetchCarbonShards` (+ the ack-window
+    /// Whether this peer serves Hydrangea shard replication (docs/HYDRANGEA_SHARDING.md §8.1) — it
+    /// answers `fetchHydrangeaHeads`/`fetchHydrangeaManifests`/`fetchHydrangeaShards` (+ the ack-window
     /// verbs). A mirror must not send any of the four unless this is set; an older peer throws
     /// on the unknown tag (same gating contract as `canTransferOnRequest`). Omitted ⇒ `false`.
-    public let canServeCarbon: Bool
+    public let canServeHydrangea: Bool
     /// Whether this host accepts `ClientMsg.markSessionDone` — a remote surface hand-marking a chat
     /// "Done" (its last turn's disposition flips to `.completed`), the wire counterpart of the Mac
     /// sidebar's "Mark Done". A client must not send it unless this is set; an older host throws on
-    /// the unknown tag (same gating contract as `canServeCarbon`). Omitted ⇒ `false`.
+    /// the unknown tag (same gating contract as `canServeHydrangea`). Omitted ⇒ `false`.
     public let canMarkSessionDone: Bool
     /// Whether this host routes Intelligence for a remote surface — it projects
     /// `Welcome.intelligence` / `HostMsg.intelligenceCatalog`, honors `StartChatRequest.intelligence`,
@@ -288,7 +288,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         canRevokeCredentials: Bool = false,
         canResolveProcessStall: Bool = false,
         canTransferOnRequest: Bool = false,
-        canServeCarbon: Bool = false,
+        canServeHydrangea: Bool = false,
         canMarkSessionDone: Bool = false,
         canRouteIntelligence: Bool = false
     ) {
@@ -316,7 +316,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canRevokeCredentials = canRevokeCredentials
         self.canResolveProcessStall = canResolveProcessStall
         self.canTransferOnRequest = canTransferOnRequest
-        self.canServeCarbon = canServeCarbon
+        self.canServeHydrangea = canServeHydrangea
         self.canMarkSessionDone = canMarkSessionDone
         self.canRouteIntelligence = canRouteIntelligence
     }
@@ -334,7 +334,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         case canRevokeCredentials
         case canResolveProcessStall
         case canTransferOnRequest
-        case canServeCarbon
+        // Pinned to its pre-Hydrangea spelling — hosts already advertise this key.
+        case canServeHydrangea = "canServeCarbon"
         case canMarkSessionDone
         case canRouteIntelligence
     }
@@ -384,8 +385,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
             try c.decodeIfPresent(Bool.self, forKey: .canResolveProcessStall) ?? false
         self.canTransferOnRequest =
             try c.decodeIfPresent(Bool.self, forKey: .canTransferOnRequest) ?? false
-        self.canServeCarbon =
-            try c.decodeIfPresent(Bool.self, forKey: .canServeCarbon) ?? false
+        self.canServeHydrangea =
+            try c.decodeIfPresent(Bool.self, forKey: .canServeHydrangea) ?? false
         self.canMarkSessionDone =
             try c.decodeIfPresent(Bool.self, forKey: .canMarkSessionDone) ?? false
         self.canRouteIntelligence =
@@ -430,7 +431,7 @@ public struct Welcome: Sendable, Codable, Equatable {
     /// reconnect hints stay fresh without a new pairing QR. Optional; a pre-mesh host omits it.
     public let addresses: PeerAddresses?
     /// What kind of host this is (`PeerKind` raw value: "mac"/"cloud"/…), so a device pairing
-    /// directly with it pins the right kind rather than assuming a Mac (docs/COVALENCE_RUNNER.md
+    /// directly with it pins the right kind rather than assuming a Mac (docs/HYDRANGEA_RUNNER.md
     /// §3 — a runner is a `.cloud` host). Optional/raw-string: a host that predates the field
     /// decodes as `nil` and the peer keeps its `.mac` default; an unknown future kind round-trips
     /// as its raw value.
@@ -759,7 +760,7 @@ extension SessionSummary {
     /// Whether the session is Done *and* quiet — nothing left for it to do: its turn ended and no
     /// queued follow-up is waiting to dispatch when it next runs. A cloud runner sums the
     /// complement of this across its sessions into the heartbeat's `activeSessions`, so the pool
-    /// can sleep a runner once every session it holds is quiescent (docs/COVALENCE_RUNNER.md §7).
+    /// can sleep a runner once every session it holds is quiescent (docs/HYDRANGEA_RUNNER.md §7).
     /// A moved-away tombstone (`archived`) is inert and counts as quiescent.
     public var isQuiescent: Bool {
         if archived { return true }

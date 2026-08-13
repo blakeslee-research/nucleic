@@ -100,9 +100,9 @@ storageRoot/
   the Xcode command-line tools).
 - The **agent binaries** (static-C `nucleic-linux-agent`, Rust AT-SPI `nucleic-a11y-agent` — see
   docs/LINUX_VM_SEMANTIC_AGENT.md) are **not** host-side artifacts at all: they arrive **inside the
-  rootfs**. `naros.yml` cross-builds both for arm64 + amd64 (zig/musl), packages them as debs, publishes
+  rootfs**. `hydrangeaos.yml` cross-builds both for arm64 + amd64 (zig/musl), packages them as debs, publishes
   them to the hosted apt repo, and bakes them into the rootfs from that same pool
-  (`os/mkimage/profiles/vm.naros-pkgs`, `vm-desktop.naros-pkgs`). Pinning `linuxRootfsImage` therefore
+  (`os/mkimage/profiles/vm.hydrangeaos-pkgs`, `vm-desktop.hydrangeaos-pkgs`). Pinning `linuxRootfsImage` therefore
   pins the agents too, and the phase-1 bootstrap installs no agent of its own.
 
   > Previously the Mac host *also* pulled `ghcr.io/abkslm/nucleic-{linux,a11y}-agent:latest` and had the
@@ -110,10 +110,10 @@ storageRoot/
   > sources — a VM could ship the deb build and boot the GHCR build — so the overlay was collapsed and
   > apt is now the single source of truth.
 
-- **CI:** `.github/workflows/linux-vm-agents.yml` no longer distributes the agents; it builds them on a
-  native arm64 runner purely as a **compile check** against a stock toolchain (naros.yml's build is
+- **CI:** `.gitea/workflows/linux-vm-agents.yml` no longer distributes the agents; it builds them on a
+  native arm64 runner purely as a **compile check** against a stock toolchain (hydrangeaos.yml's build is
   zig/musl cross), and still unwraps + publishes the pinned kernel
-  (`scripts/publish-linux-vm-kernel.sh` → `nucleic-linux-vm-kernel` on GHCR).
+  (`scripts/publish-linux-vm-kernel.sh` → `nucleic-linux-vm-kernel` in the Gitea registry).
 
 ### Debugging a failed base build
 
@@ -124,10 +124,10 @@ that channel:
 
 - **`nucleic-modsetup.sh`** (every boot, sysinit) prepares the external kernel's modules and reports
   loudly: `[nucleic-modsetup]` lines in the journal *and* on the serial console record the depmod
-  release, the naros identity-tag alias, and whether a vsock transport loaded. narOS tags
-  `utsname.release` (`uname -r` → `…-generic-naros26.07`), so the script aliases
+  release, the hydrangeaos identity-tag alias, and whether a vsock transport loaded. hydrangeaOS tags
+  `utsname.release` (`uname -r` → `…-generic-hydrangeaos26.07`), so the script aliases
   `/lib/modules/<tagged>` onto the real module directory itself rather than depending on
-  `naros-identity-modules.service` ordering — losing that race once left depmod with no directory,
+  `hydrangeaos-identity-modules.service` ordering — losing that race once left depmod with no directory,
   no `modules.dep`, an agent that couldn't bind AF_VSOCK, and a 5-minute opaque host timeout.
 - **`nucleic-bootdebug.service`** (every boot, ~15s after multi-user) writes a boot-health snapshot
   to the console: one `OK` line when the agent is active and `/dev/vsock` exists; otherwise the

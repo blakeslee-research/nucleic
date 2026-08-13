@@ -288,7 +288,7 @@ struct MeshUnifiedSidebarTests {
     }
 
     /// A remote row whose owner isn't in the live roster must still open. The sidebar renders
-    /// Covalence rows from the persisted mirror at launch — before any peer presence lands, and
+    /// Hydrangea rows from the persisted mirror at launch — before any peer presence lands, and
     /// forever if that runner never comes back — and clicking one used to return without touching
     /// any state, so the row didn't even highlight (selection is origin-qualified on `openHostID`).
     @Test func openSessionOnOfflineOwnerStillSelectsTheRow() async throws {
@@ -309,7 +309,7 @@ struct MeshUnifiedSidebarTests {
 
         // With a cached wire summary, the owner's own fields open instead of the row's.
         store.openSessionID = nil
-        store.covalenceMirrors[SessionID(rawValue: "s-cached")] = CovalenceSessionMirror(
+        store.hydrangeaMirrors[SessionID(rawValue: "s-cached")] = HydrangeaSessionMirror(
             sessionID: SessionID(rawValue: "s-cached"),
             originProjectID: ProjectID(rawValue: "local-p1"), hostID: "runner-1",
             summary: wireSession("s-cached", title: "cloud chat (cached)"), updatedAt: t0)
@@ -395,7 +395,7 @@ struct MeshUnifiedSidebarTests {
         #expect(store.transferDestinations(for: tombstone).isEmpty)
     }
 
-    // MARK: Transfer to a Covalence Cloud runner
+    // MARK: Transfer to a Hydrangea Cloud runner
 
     /// Moving a chat to a runner ("Transfer…" in the sidebar menu) has to leave the same fold record
     /// a runner *dispatch* does — the backstop for a runner clone whose repo identity doesn't line

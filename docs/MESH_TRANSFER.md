@@ -29,7 +29,7 @@
 
 Any Nucleic device (Mac, iPhone, future cloud `nucleicd`) connects to any other over the
 user-selected set of connection methods, picking the best available path automatically — the user
-chooses methods via multi-select (Local network / Tailnet / Covalence), and the UI
+chooses methods via multi-select (Local network / Tailnet / Hydrangea), and the UI
 strongly recommends at least Tailnet or Relay. Plus **session transfer between Macs** (take the
 laptop to work → hand sessions to a Mac that stays home). A stepping stone toward Nucleic Cloud
 ([CLOUD_RUNTIME.md](CLOUD_RUNTIME.md)), not a fork.
@@ -77,7 +77,7 @@ key `nucleic.pairedHosts`.
   method at once; per-method health in `syncActiveTransports` / `syncTransportHealth`; pairing QR
   carries all live hints; `HostInfo.hostID` fixed to `DeviceIdentity.hostID`.
 - [RemoteAccessView.swift](../Sources/NucleicApp/RemoteAccessView.swift): three method toggles
-  (Local network / Tailnet / Covalence — relay disabled until Phase 2), status dots, a
+  (Local network / Tailnet / Hydrangea — relay disabled until Phase 2), status dots, a
   non-removable last method, and a persistent **LAN-only recommendation banner**.
 - Tests: `SyncTransportSettingTests`, `CompositeSyncListenerTests`.
 
@@ -283,7 +283,7 @@ through one abstraction layer rather than a separate mesh section:
   `ProjectDescriptor.matches` (UUID → root-commit SHA → normalized remote) read from the peer's
   presence card, falling back to the project *name* for the window before any card is published
   (presence is cast-backed, so a LAN-only pair may have none). A runner's clone that matches on
-  none of those is still folded by its `CovalenceSessionMirror` record. Only a project a peer holds
+  none of those is still folded by its `HydrangeaSessionMirror` record. Only a project a peer holds
   and we genuinely don't gets a header of its own, so its chats aren't lost. Tests:
   `MeshUnifiedSidebarTests.peerCopyOfALocalProjectFoldsIntoOneSection`,
   `.peerProjectFoldsByRepoIdentityWhenNamesDiffer`, `.sameProjectOnTwoOriginsSharesOneSection`.
@@ -328,7 +328,7 @@ loopback test (real temp git repos + real GRDB + in-memory channel):
 - **Coordinator/Importer/Package** ([Transfer/](../Sources/NucleicCore/Transfer/)):
   `SessionTransferCoordinator` (source, tombstone-before-commit, windowed chunk acks, typed
   errors), `SessionTransferImporter` (dest, stage-non-runnable → activate-on-commit, best-effort
-  native memory carry with fresh-context fallback), `SessionCarbonCopy` (the Carbon Copy replica —
+  native memory carry with fresh-context fallback), `SessionHydrangeaCopy` (the Copy replica —
   items + per-item sha256, bundle built post-accept vs `haveSHAs`).
 
 **Destination integration (done + tested):** `ConnectionHandler` dispatches the transfer verbs
@@ -445,8 +445,8 @@ this Mac merely brokers possible. `AppStore.transferSession(_:to:)` routes accor
 Tests: `WireMessageTests.transferClientMessagesRoundTrip` + `.transferOnRequestCapabilityToleratesOlderHosts`,
 `MeshUnifiedSidebarTests.remoteSessionOffersThisMacAndTheOwnersOtherPeers`.
 
-**Covalence fold on transfer (done + tested):** moving a chat *to a cloud runner* records the same
-`CovalenceSessionMirror` a runner **dispatch** does (`AppStore.noteTransferLanding`, on both commit
+**Hydrangea fold on transfer (done + tested):** moving a chat *to a cloud runner* records the same
+`HydrangeaSessionMirror` a runner **dispatch** does (`AppStore.noteTransferLanding`, on both commit
 paths and on tombstone recovery) — the backstop for a runner clone whose repo identity doesn't match
 ours, where the general one-project-one-row fold above can't tie the two together and the user would
 see the project twice, once local and once globe-badged. Test:

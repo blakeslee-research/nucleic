@@ -55,7 +55,7 @@ import Testing
     #expect(callRecord.kind == "toolCallCompleted")
     #expect(callRecord.toolCallID == "tool-1")
     #expect(callRecord.toolName == "Bash")
-    #expect(callRecord.displayLabel == "Nash")
+    #expect(callRecord.displayLabel == "hash")
     #expect(
       (callRecord.displayDetail?.utf8.count ?? 0)
         <= TranscriptRenderIndex.maximumDisplayDetailBytes)

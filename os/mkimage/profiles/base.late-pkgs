@@ -1,5 +1,5 @@
 # Installed via dpkg -i in a finish hook, after every Debian package is configured.
-# nash-default-shell MUST be last-stage: its divert flips /bin/sh to nash, and any
-# Debian postinst that runs after the flip runs under nash (see build-rootfs.sh).
-nash-default-shell
-naros-tier-base
+# hydrashell-default-shell MUST be last-stage: its divert flips /bin/sh to hydrashell, and any
+# Debian postinst that runs after the flip runs under hydrashell (see build-rootfs.sh).
+hydrashell-default-shell
+hydrangeaos-tier-base

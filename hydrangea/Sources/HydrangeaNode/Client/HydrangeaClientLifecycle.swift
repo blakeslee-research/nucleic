@@ -1,0 +1,400 @@
+import Foundation
+import HydrangeaProtocol
+import HydrangeaMesh
+
+final class HydrangeaCommittedClient: @unchecked Sendable {
+    let generationID: UInt64
+    let revision: UInt64
+    let runtime: any HydrangeaPeerClientRuntime
+    let discovery: (any HydrangeaLANDiscoveryRuntime)?
+    let pathMonitor: (any HydrangeaPathMonitorRuntime)?
+    var presenceTask: Task<Void, Never>?
+    var lanAddressTask: Task<Void, Never>?
+    var tailnetAddressTask: Task<Void, Never>?
+
+    init(
+        generationID: UInt64,
+        revision: UInt64,
+        runtime: any HydrangeaPeerClientRuntime,
+        discovery: (any HydrangeaLANDiscoveryRuntime)?,
+        pathMonitor: (any HydrangeaPathMonitorRuntime)?
+    ) {
+        self.generationID = generationID
+        self.revision = revision
+        self.runtime = runtime
+        self.discovery = discovery
+        self.pathMonitor = pathMonitor
+    }
+}
+
+extension HydrangeaNode {
+    func startCommittedClient(
+        server: HydrangeaCommittedServer,
+        expectedRevision: UInt64
+    ) async {
+        let generationID = server.generationID
+        guard currentCommittedServer(expectedGenerationID: generationID) != nil,
+              desiredRevision == expectedRevision,
+              committedClient == nil,
+              !Task.isCancelled
+        else { return }
+        startingClientGenerationID = generationID
+        await publishClientDiagnostics(
+            state: .starting,
+            generationID: generationID,
+            peerCount: 0,
+            lastError: nil)
+
+        let discovery: (any HydrangeaLANDiscoveryRuntime)?
+        if server.transports.committedTransportIsActive(.lan) {
+            discovery = await serverDependencies.clientDependencies.discoveryFactory.makeRuntime(
+                generationID)
+            await discovery?.start()
+        } else {
+            discovery = nil
+        }
+
+        let config = PeerClient.Config(
+            deviceID: server.identity.hostID,
+            deviceLabel: server.configuration.hostName,
+            releaseChannel: server.configuration.releaseChannel,
+            selfKind: server.configuration.selfKind,
+            intelligenceProfile: serverDependencies.clientDependencies.intelligenceProfile,
+            directEnabled: server.configuration.transports.directPathEnabled,
+            mirrorsHydrangea: true,
+            alwaysOn: server.configuration.selfKind == .cloud)
+
+        let runtime: any HydrangeaPeerClientRuntime
+        do {
+            runtime = try await serverDependencies.clientDependencies.peerRuntimeFactory.makeRuntime(
+                generationID,
+                server.identity,
+                server.store,
+                discovery,
+                config)
+        } catch {
+            await discovery?.stop()
+            guard clientStartIsCurrent(
+                generationID: generationID,
+                revision: expectedRevision)
+            else { return }
+            startingClientGenerationID = nil
+            await publishClientDiagnostics(
+                state: .off,
+                generationID: nil,
+                peerCount: 0,
+                lastError: HydrangeaNodeFailure(
+                    code: .transportFailed,
+                    message: "Couldn't construct the Hydrangea mesh client: \(error.localizedDescription)"))
+            return
+        }
+
+        await installClientHandlers(runtime, generationID: generationID)
+        guard clientStartIsCurrent(
+            generationID: generationID,
+            revision: expectedRevision)
+        else {
+            await runtime.stop()
+            await discovery?.stop()
+            return
+        }
+
+        await runtime.setLocalAddresses(await server.transports.localAddresses(
+            identityHostID: server.identity.hostID))
+        let presenceStream: AsyncStream<[PeerClient.PeerPresence]>
+        do {
+            presenceStream = try await runtime.start()
+        } catch {
+            await runtime.stop()
+            await discovery?.stop()
+            guard clientStartIsCurrent(
+                generationID: generationID,
+                revision: expectedRevision)
+            else { return }
+            startingClientGenerationID = nil
+            await publishClientDiagnostics(
+                state: .off,
+                generationID: nil,
+                peerCount: 0,
+                lastError: HydrangeaNodeFailure(
+                    code: .transportFailed,
+                    message: "Couldn't start the Hydrangea mesh client: \(error.localizedDescription)"))
+            return
+        }
+
+        let pathMonitor = await serverDependencies.clientDependencies.pathMonitorFactory.makeRuntime(
+            generationID,
+            { [weak self] in
+                Task { await self?.clientNetworkPathChanged(generationID: generationID) }
+            })
+        guard clientStartIsCurrent(
+            generationID: generationID,
+            revision: expectedRevision)
+        else {
+            await pathMonitor?.stop()
+            await runtime.stop()
+            await discovery?.stop()
+            return
+        }
+
+        let committed = HydrangeaCommittedClient(
+            generationID: generationID,
+            revision: expectedRevision,
+            runtime: runtime,
+            discovery: discovery,
+            pathMonitor: pathMonitor)
+        // Commit point: there must be no suspension between the final guard and publication.
+        committedClient = committed
+        startingClientGenerationID = nil
+        nextPeerSequence = 0
+
+        // `PeerClient.start()` may have emitted already. Nobody drains its buffered stream until
+        // after the commit above, so a half-installed client can never reach app state.
+        committed.presenceTask = Task { [weak self] in
+            for await peers in presenceStream {
+                guard !Task.isCancelled else { return }
+                await self?.receivePeerPresence(peers, generationID: generationID)
+            }
+        }
+        if server.transports.committedTransportIsActive(.lan) {
+            committed.lanAddressTask = Task { [weak self] in
+                await self?.repushLANAddressWhenAssigned(generationID: generationID)
+            }
+        }
+        if server.transports.committedTransportIsActive(.tailnet) {
+            committed.tailnetAddressTask = Task { [weak self] in
+                guard let self else { return }
+                let stream = await self.serverDependencies.tailnetFactory.statusStream()
+                for await status in stream {
+                    guard !Task.isCancelled else { return }
+                    if status.state == .active {
+                        await self.republishLocalAddresses(generationID: generationID)
+                    }
+                }
+            }
+        }
+        await pathMonitor?.start()
+        guard currentCommittedClient(expectedGenerationID: generationID) != nil else { return }
+        await publishClientDiagnostics(
+            state: .running,
+            generationID: generationID,
+            peerCount: 0,
+            lastError: nil)
+        await serverDependencies.migrationHook.nodeClientDidCommit(
+            HydrangeaNodeClientCompatibilityLease(
+                generationID: generationID,
+                node: self))
+    }
+
+    private func installClientHandlers(
+        _ runtime: any HydrangeaPeerClientRuntime,
+        generationID: UInt64
+    ) async {
+        await runtime.setMeshRosterHandler { [weak self] push, deviceID in
+            await self?.mergeClientMeshRoster(
+                push,
+                from: deviceID,
+                generationID: generationID)
+        }
+        await runtime.setRunnerPoolCredentialHandler { [weak self] credential in
+            await self?.mergeRunnerPoolCredential(
+                credential,
+                generationID: generationID)
+        }
+        await runtime.setCredentialHandlers(
+            manifest: { [weak self] in
+                await self?.clientCredentialManifest(generationID: generationID)
+            },
+            seal: { [weak self] need in
+                await self?.clientSealCredentials(need, generationID: generationID)
+            },
+            landUpdate: { [weak self] envelope in
+                await self?.clientLandCredentialUpdate(
+                    envelope,
+                    generationID: generationID)
+            },
+            landRevocation: { [weak self] tombstones, deviceID in
+                await self?.clientLandCredentialRevocation(
+                    tombstones,
+                    from: deviceID,
+                    generationID: generationID)
+            })
+        await runtime.setIntelligenceExecutor { [weak self] request in
+            await self?.executeIntelligence(request, generationID: generationID)
+                ?? WireIntelligenceResult(
+                    id: request.id,
+                    error: "Hydrangea client generation is no longer active")
+        }
+        await runtime.setCastHandlers(
+            cursors: { [weak self] in
+                await self?.clientCastCursors(generationID: generationID) ?? []
+            },
+            ingest: { [weak self] event, deviceID in
+                await self?.clientIngestCast(
+                    event,
+                    from: deviceID,
+                    generationID: generationID)
+            })
+        await runtime.setRevertHandler {
+            [weak self] sessionID, throughSeq, revertEpoch, deviceID in
+            await self?.clientApplyRevert(
+                sessionID: sessionID,
+                throughSeq: throughSeq,
+                revertEpoch: revertEpoch,
+                from: deviceID,
+                generationID: generationID)
+        }
+        await runtime.setChatStartedHandler { [weak self] outcome, deviceID in
+            await self?.receiveChatStarted(
+                outcome,
+                from: deviceID,
+                generationID: generationID)
+        }
+        await runtime.setProjectCreatedHandler { [weak self] outcome, deviceID in
+            await self?.receiveProjectCreated(
+                outcome,
+                from: deviceID,
+                generationID: generationID)
+        }
+    }
+
+    func stopCommittedClient(_ committed: HydrangeaCommittedClient) async {
+        committed.presenceTask?.cancel()
+        committed.lanAddressTask?.cancel()
+        committed.tailnetAddressTask?.cancel()
+        await committed.pathMonitor?.stop()
+        await committed.discovery?.stop()
+        await committed.runtime.stop()
+        publishEmptyPeerSnapshot(generationID: committed.generationID)
+        await publishClientDiagnostics(
+            state: .off,
+            generationID: nil,
+            peerCount: 0,
+            lastError: nil)
+    }
+
+    func currentCommittedClient(
+        expectedGenerationID: UInt64? = nil
+    ) -> HydrangeaCommittedClient? {
+        guard clientOwnership == .nodeOwned,
+              let committedClient,
+              committedServer?.generationID == committedClient.generationID,
+              committedClient.revision == desiredRevision,
+              expectedGenerationID == nil
+                || expectedGenerationID == committedClient.generationID
+        else { return nil }
+        return committedClient
+    }
+
+    private func clientStartIsCurrent(generationID: UInt64, revision: UInt64) -> Bool {
+        !Task.isCancelled
+            && startingClientGenerationID == generationID
+            && desiredRevision == revision
+            && currentCommittedServer(expectedGenerationID: generationID) != nil
+            && committedClient == nil
+    }
+
+    private func receivePeerPresence(
+        _ presences: [PeerClient.PeerPresence],
+        generationID: UInt64
+    ) async {
+        guard currentCommittedClient(expectedGenerationID: generationID) != nil else { return }
+        let peers = presences.map(MeshPeer.init)
+        publishPeerSnapshot(peers, generationID: generationID)
+        await publishClientDiagnostics(
+            state: .running,
+            generationID: generationID,
+            peerCount: peers.count,
+            lastError: nil)
+    }
+
+    func publishPeerSnapshot(_ peers: [MeshPeer], generationID: UInt64) {
+        guard currentCommittedClient(expectedGenerationID: generationID) != nil else { return }
+        nextPeerSequence &+= 1
+        let snapshot = HydrangeaPeerSnapshot(
+            generationID: generationID,
+            sequence: nextPeerSequence,
+            peers: peers)
+        peerSnapshot = snapshot
+        eventsContinuation.yield(.peersChanged(snapshot))
+    }
+
+    private func publishEmptyPeerSnapshot(generationID: UInt64) {
+        nextPeerSequence &+= 1
+        let snapshot = HydrangeaPeerSnapshot(
+            generationID: generationID,
+            sequence: nextPeerSequence,
+            peers: [])
+        peerSnapshot = snapshot
+        eventsContinuation.yield(.peersChanged(snapshot))
+    }
+
+    private func publishClientDiagnostics(
+        state: HydrangeaClientState,
+        generationID: UInt64?,
+        peerCount: Int,
+        lastError: HydrangeaNodeFailure?
+    ) async {
+        let snapshot = HydrangeaClientDiagnostics(
+            state: state,
+            generationID: generationID,
+            peerCount: peerCount,
+            lastError: lastError)
+        await diagnostics.replaceClientSnapshot(snapshot)
+        eventsContinuation.yield(.clientDiagnosticsChanged(snapshot))
+    }
+
+    private func repushLANAddressWhenAssigned(generationID: UInt64) async {
+        for _ in 0..<50 {
+            guard currentCommittedClient(expectedGenerationID: generationID) != nil,
+                  let server = currentCommittedServer(expectedGenerationID: generationID),
+                  !Task.isCancelled
+            else { return }
+            if server.transports.committedLANPort != nil {
+                await republishLocalAddresses(generationID: generationID)
+                return
+            }
+            do { try await serverDependencies.clock.sleep(.milliseconds(100)) }
+            catch { return }
+        }
+    }
+
+    func republishLocalAddresses(generationID: UInt64) async {
+        guard let client = currentCommittedClient(expectedGenerationID: generationID),
+              let server = currentCommittedServer(expectedGenerationID: generationID)
+        else { return }
+        let addresses = await server.transports.localAddresses(
+            identityHostID: server.identity.hostID)
+        guard currentCommittedClient(expectedGenerationID: generationID) != nil else { return }
+        await client.runtime.setLocalAddresses(addresses)
+    }
+
+    func clientNetworkPathChanged(generationID: UInt64) async {
+        guard let client = currentCommittedClient(expectedGenerationID: generationID),
+              let server = currentCommittedServer(expectedGenerationID: generationID)
+        else { return }
+        server.transports.networkPathChanged()
+        await client.runtime.networkPathChanged()
+        guard currentCommittedClient(expectedGenerationID: generationID) != nil else { return }
+        await republishLocalAddresses(generationID: generationID)
+    }
+}
+
+extension MeshPeer {
+    init(_ presence: PeerClient.PeerPresence) {
+        self.init(
+            deviceID: presence.deviceID,
+            label: presence.label,
+            kind: presence.kind,
+            connected: presence.connected,
+            transport: presence.transport,
+            grantedScope: presence.grantedScope,
+            remotePeers: presence.remotePeers,
+            sessions: presence.sessions,
+            dashboard: presence.dashboard,
+            canReceiveSessionTransfer: presence.canReceiveSessionTransfer,
+            canAcknowledgeDispatch: presence.canAcknowledgeDispatch,
+            canTransferOnRequest: presence.canTransferOnRequest,
+            lastError: presence.lastError)
+    }
+}

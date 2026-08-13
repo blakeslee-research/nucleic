@@ -96,7 +96,7 @@ public actor CodexAppServerBackend: AgentBackend {
     private var sessionID: SessionID?
     /// The directory the agent's shell runs in (the session container's workdir when sandboxed,
     /// else the host worktree), used to resolve a raw-shell write's relative target into a lockable
-    /// path before the command runs (docs/NASH.md §5.2).
+    /// path before the command runs (docs/HYDRASHELL.md §5.2).
     private var agentShellWorkdir: String?
     private var provisionalSeq: UInt64 = 0
     private var interruptRequested = false
@@ -182,6 +182,13 @@ public actor CodexAppServerBackend: AgentBackend {
     /// it is resumed in a fresh app-server process. In particular, a containerized resume must
     /// override a legacy/persisted workspace sandbox or Codex will try to start bwrap inside the
     /// already-sandboxed Control container before a command can run.
+    ///
+    /// `model` belongs here rather than on `thread/start` alone: Codex persists the model in the
+    /// thread's rollout, so a resume that omits it silently runs whatever the chat was *created*
+    /// with. Moving the Intelligence rail between turns writes `Session.model`, which reaches
+    /// every turn through `RunSpec.model` — reasserting it here is what makes the next turn
+    /// actually start on the newly routed model (and what makes the `sessionStarted` event report
+    /// it). `ThreadStartParams`/`ThreadResumeParams` both accept the override (codex-cli 0.146.0).
     nonisolated static func threadRuntimeParams(
         for run: RunSpec, isHostRun: Bool, approvalPolicy: String
     ) -> [String: JSONValue] {
@@ -192,6 +199,7 @@ public actor CodexAppServerBackend: AgentBackend {
             "sandbox": .string(CodexRuntimeEnvironment.sandboxMode(
                 containerized: containerized, requested: run.sandbox).rawValue),
         ]
+        if let model = run.model { params["model"] = .string(model) }
         if let instructions = CodexRuntimeEnvironment.developerInstructions(
             for: run, containerized: containerized)
         {
@@ -445,7 +453,6 @@ public actor CodexAppServerBackend: AgentBackend {
                     for: run, isHostRun: isHostRun,
                     approvalPolicy: configuration.approvalPolicy)
                 startParams["cwd"] = .string(run.worktree)
-                if let model = run.model { startParams["model"] = .string(model) }
                 threadResult = try await rpc.request("thread/start", params: .object(startParams))
             }
             let thread = threadResult["thread"] ?? threadResult
@@ -496,6 +503,11 @@ public actor CodexAppServerBackend: AgentBackend {
                 codexPro: CodexAuthFile.currentSubscriptionPlanType() == "pro") {
                 turnParams["effort"] = .string(effort)
             }
+            // `model` is a per-turn override too ("this turn and subsequent turns"). The thread
+            // params already carry it, but restating it here is what pins the turn itself to the
+            // session's current model, so moving the Intelligence rail between turns can't be
+            // outlived by whatever model the thread's rollout was recorded with.
+            if let model = run.model { turnParams["model"] = .string(model) }
             #if os(macOS)
             containerTurnActivityPublisher?.publish(.modelStreamOpen, expectsActivity: true)
             #endif
@@ -733,7 +745,7 @@ public actor CodexAppServerBackend: AgentBackend {
         await conflictCoordinator.observeCommand(sessionID: sessionID, call: call)
     }
 
-    /// Forward a nash agent-shell event (`/shell-event`) for the feeds (docs/NASH.md §9).
+    /// Forward a hydrashell agent-shell event (`/shell-event`) for the feeds (docs/HYDRASHELL.md §9).
     private func handleShellReport(_ calls: [MCPApprovalServer.ShellReportCall]) async {
         guard let sessionID, let conflictCoordinator else { return }
         await conflictCoordinator.observeShellEvents(sessionID: sessionID, calls: calls)
@@ -816,7 +828,7 @@ public actor CodexAppServerBackend: AgentBackend {
         }
 
         // Raw-shell writes take real locks instead of being refused (shared with Claude/Grok;
-        // docs/NASH.md §5.2). Every workspace file the command authors is arbitrated exactly like a
+        // docs/HYDRASHELL.md §5.2). Every workspace file the command authors is arbitrated exactly like a
         // fileChange's paths, so the write is conflict-checked before it happens and lands in the
         // trunk after; only a target too dynamic to name is still denied. Best-effort at this layer
         // — Codex only asks when its sandbox/approval policy requires it; the residue-capture

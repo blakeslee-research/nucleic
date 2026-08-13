@@ -1,0 +1,1 @@
+{"authStatus":[{"accountLabel":"user@example.com","authenticated":true,"canBrokerLogin":true,"installed":true,"method":"oauth","name":"Codex","provider":"codex"}],"t":"agentAuthStatus"}

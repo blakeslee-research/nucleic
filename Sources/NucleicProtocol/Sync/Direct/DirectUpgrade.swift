@@ -8,7 +8,7 @@ enum DirectDebug {
     }
 }
 
-/// The Covalence direct-path kill switch (SYNC_PROTOCOL §3.3): on by default; `NUCLEIC_DIRECT
+/// The Hydrangea direct-path kill switch (SYNC_PROTOCOL §3.3): on by default; `NUCLEIC_DIRECT
 /// =off` (env) or `nucleic.sync.direct = "off"` (defaults) forces relay-only — for debugging,
 /// or networks where UDP probing is unwelcome. Mirrors `SyncTransportSetting`'s
 /// env-then-defaults precedence.

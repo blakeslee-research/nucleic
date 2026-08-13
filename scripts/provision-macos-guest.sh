@@ -41,7 +41,7 @@ AGENT_USER="agent"
 AGENT_HOME="$(/usr/bin/dscl . -read "/Users/$AGENT_USER" NFSHomeDirectory 2>/dev/null | awk '{print $2}' || true)"
 AGENT_HOME="${AGENT_HOME:-/Users/$AGENT_USER}"
 
-# Where this script itself is staged. Everything the host stages for us (nash, NucleicVMAgent.app,
+# Where this script itself is staged. Everything the host stages for us (hydrashell, NucleicVMAgent.app,
 # install-packages.sh, user-apps/) sits beside it, so this is the anchor for those lookups.
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
@@ -417,46 +417,46 @@ if [ "${#MISSING_TOOLS[@]}" -ne 0 ]; then
 fi
 echo "  ✓ required Homebrew toolchains resolve in the provisioning shell."
 
-# ── Phase 5⅓: nash — the Nucleic agent shell (docs/NASH.md §7.5) ─────────────────────────────────
-# nash is the ONLY shell agent commands run under in a virtualized guest (locked decision: no zsh
-# fallback on the exec surface — the in-guest agent refuses to exec when nash is missing). On macOS
-# the system shell can't be diverted (SIP), so we install nash to /usr/local/bin and the agent runs
-# every command under `nash -lc`. Because a non-login `nash -l` sources /etc/profile + /etc/profile.d
+# ── Phase 5⅓: hash — the Hydrangea agent shell (docs/HYDRASHELL.md §7.5) ─────────────────────────────────
+# hash is the ONLY shell agent commands run under in a virtualized guest (locked decision: no zsh
+# fallback on the exec surface — the in-guest agent refuses to exec when hash is missing). On macOS
+# the system shell can't be diverted (SIP), so we install hash to /usr/local/bin and the agent runs
+# every command under `hydrashell -lc`. Because a non-login `hydrashell -l` sources /etc/profile + /etc/profile.d
 # (not /etc/zshenv), we MIRROR the same toolchain PATH into a profile.d drop-in so
-# node/npm/python/xcodebuild resolve there too. A base with no staged nash is therefore NOT a usable
+# node/npm/python/xcodebuild resolve there too. A base with no staged hash is therefore NOT a usable
 # base: this phase HARD-FAILS the provision rather than quietly producing a guest whose exec surface
-# is dead. The universal nash binary is a build artifact (NASH.md §8); stage it next to this script
+# is dead. The universal hydrashell binary is a build artifact (HYDRASHELL.md §8); stage it next to this script
 # the way NucleicVMAgent.app is staged.
-echo "▸ [5⅓] Installing nash (the Nucleic agent shell) …"
-NASH_SRC=""
+echo "▸ [5⅓] Installing hydrashell (the Hydrangea agent shell) …"
+HYDRASHELL_SRC=""
 for cand in \
-  "$SCRIPT_DIR/nash" \
-  "$AGENT_HOME/nash" \
-  "${SHARED_WORKSPACE:-}/nash"; do
-  if [ -n "$cand" ] && [ -f "$cand" ]; then NASH_SRC="$cand"; break; fi
+  "$SCRIPT_DIR/hydrashell" \
+  "$AGENT_HOME/hydrashell" \
+  "${SHARED_WORKSPACE:-}/hydrashell"; do
+  if [ -n "$cand" ] && [ -f "$cand" ]; then HYDRASHELL_SRC="$cand"; break; fi
 done
-if [ -n "$NASH_SRC" ]; then
+if [ -n "$HYDRASHELL_SRC" ]; then
   sudo mkdir -p /usr/local/bin
-  sudo cp "$NASH_SRC" /usr/local/bin/nash
-  sudo chmod 0755 /usr/local/bin/nash
-  # Mirror the toolchain PATH into a profile.d drop-in that `nash -l` sources (sh syntax; same value
+  sudo cp "$HYDRASHELL_SRC" /usr/local/bin/hydrashell
+  sudo chmod 0755 /usr/local/bin/hydrashell
+  # Mirror the toolchain PATH into a profile.d drop-in that `hydrashell -l` sources (sh syntax; same value
   # as the /etc/zshenv block above). Idempotent — overwrite the file each run.
   sudo mkdir -p /etc/profile.d
-  sudo tee /etc/profile.d/nucleic-nash-path.sh >/dev/null <<EOF
-# Added by scripts/provision-macos-guest.sh so \`nash -l\` shells find the toolchain (NASH.md §7.5).
+  sudo tee /etc/profile.d/nucleic-hydrashell-path.sh >/dev/null <<EOF
+# Added by scripts/provision-macos-guest.sh so \`hydrashell -l\` shells find the toolchain (HYDRASHELL.md §7.5).
 # Mirrors the /etc/zshenv PATH block used by the guest's zsh shells.
 export PATH="$BREW_PREFIX/bin:$BREW_PREFIX/sbin:\$HOME/.cargo/bin:\$HOME/go/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:\$PATH"
 EOF
-  # Set the agent account's login shell to nash (dscl). The vsock agent spawns nash directly, so this
+  # Set the agent account's login shell to hash (dscl). The vsock agent spawns hash directly, so this
   # is belt-and-suspenders for any interactive/SSH shell; re-provisioning (or pointing it back to
   # /bin/zsh) fully reverts it.
-  sudo /usr/bin/dscl . -create "/Users/$AGENT_USER" UserShell /usr/local/bin/nash || \
-    echo "    ⚠ could not set login shell to nash (non-fatal; exec still uses nash directly)." >&2
-  echo "  ✓ nash installed → /usr/local/bin/nash ($("/usr/local/bin/nash" --version 2>/dev/null || echo 'version unknown')); PATH mirrored to /etc/profile.d."
+  sudo /usr/bin/dscl . -create "/Users/$AGENT_USER" UserShell /usr/local/bin/hydrashell || \
+    echo "    ⚠ could not set login shell to hash (non-fatal; exec still uses hash directly)." >&2
+  echo "  ✓ hash installed → /usr/local/bin/hydrashell ($("/usr/local/bin/hydrashell" --version 2>/dev/null || echo 'version unknown')); PATH mirrored to /etc/profile.d."
 else
-  echo "  ✗ no nash binary staged — ABORTING. nash is the required agent shell in every virtualized" >&2
-  echo "    environment (NASH.md §7.5): without it the guest's exec surface refuses to run. Build the" >&2
-  echo "    darwin binary (scripts/build-nash-macos.sh) or use a packaged app that embeds it, then" >&2
+  echo "  ✗ no hydrashell binary staged — ABORTING. hash is the required agent shell in every virtualized" >&2
+  echo "    environment (HYDRASHELL.md §7.5): without it the guest's exec surface refuses to run. Build the" >&2
+  echo "    darwin binary (scripts/build-hydrashell-macos.sh) or use a packaged app that embeds it, then" >&2
   echo "    rebuild the base." >&2
   exit 1
 fi
@@ -937,7 +937,7 @@ fi
 # Metal toolchain download" churn this phase eliminates.
 #
 # It is also the ONLY way this guest can have a `metal` compiler at all. The Command Line Tools ship no
-# `xcodebuild`, so `-downloadComponent MetalToolchain` — Apple's only supported Metal installer — is
+# `xcodebuild`, so `-downloadComponent metalToolchain` — Apple's only supported Metal installer — is
 # unreachable without a full Xcode; and even with the toolchain asset installed, `xcrun` refuses to
 # resolve `metal` unless a full Xcode is the selected developer dir. Hence the verification at the end:
 # a base that can't compile a shader should say so HERE, not inside some agent's build an hour later.
@@ -1132,18 +1132,18 @@ else
     || echo "    ⚠ DevToolsSecurity -enable reported an error (continuing)." >&2
   sudo /usr/sbin/dseditgroup -o edit -a "$AGENT_USER" -t user _developer >/dev/null 2>&1 || true
   # Pre-download the Metal toolchain. In Xcode 16+ it's a SEPARATE downloadable component
-  # (`-downloadComponent MetalToolchain`); older Xcodes bundle it and lack that verb. Probe first so a
-  # base that already has `metal` skips the (network) download and stays idempotent; then try the
-  # modern verb, falling back to the legacy `-downloadPlatform macOS`. Needs the guest's NAT network,
-  # which is up by this point (the common-packages phase above relies on it too).
+  # (`-downloadComponent metalToolchain`); older Xcodes bundle it. Probe first so a base that already
+  # has `metal` skips the (network) download and stays idempotent. This MUST run as the logged-in agent,
+  # not through sudo: Metal is delivered as a MobileAsset-backed cryptex and `xcodebuild` registers /
+  # mounts it in the invoking developer's context. A root download can report success while the agent's
+  # immediately-following `xcrun` cannot see the toolchain — exactly the unusable base this gate rejects.
+  # The guest NAT network is up by this point (the common-packages phase above relies on it too).
   if "$XCODE_DEVDIR/usr/bin/xcrun" --find metal >/dev/null 2>&1; then
     echo "    ✓ Metal toolchain already present (xcrun found 'metal') — skipping download."
   else
     echo "    downloading the Metal toolchain …"
-    if run_timeout 1800 sudo "$XCODE_DEVDIR/usr/bin/xcodebuild" -downloadComponent MetalToolchain; then
+    if run_timeout 1800 "$XCODE_DEVDIR/usr/bin/xcodebuild" -downloadComponent metalToolchain; then
       echo "    ✓ Metal toolchain downloaded (-downloadComponent)."
-    elif run_timeout 1800 sudo "$XCODE_DEVDIR/usr/bin/xcodebuild" -downloadPlatform macOS; then
-      echo "    ✓ Metal toolchain downloaded (-downloadPlatform macOS fallback)."
     else
       echo "    ✗ Metal toolchain download failed/timed out — refusing to defer this to every clone." >&2
       exit 1
@@ -1153,9 +1153,23 @@ else
   # failure would otherwise surface an hour later inside an agent's build. Resolve the tool the way a
   # build system does (`xcrun`) and actually compile a trivial kernel — that's the only proof the
   # toolchain is really installed and matched to this Xcode.
-  METAL_BIN="$("$XCODE_DEVDIR/usr/bin/xcrun" --find metal 2>/dev/null || true)"
+  # `xcodebuild` can finish the asset download just before cryptexd publishes its mount. Asking Xcode
+  # to show the component nudges registration/remount and gives that bounded handoff a chance to settle;
+  # xcrun remains the authority, because `-showComponent` may say "installed" for an unmounted asset.
+  run_timeout 60 "$XCODE_DEVDIR/usr/bin/xcodebuild" \
+    -showComponent metalToolchain >/dev/null 2>&1 || true
+  METAL_BIN=""
+  METAL_RESOLVE_ATTEMPTS=0
+  while [ "$METAL_RESOLVE_ATTEMPTS" -lt 12 ]; do
+    METAL_BIN="$("$XCODE_DEVDIR/usr/bin/xcrun" --find metal 2>/dev/null || true)"
+    [ -n "$METAL_BIN" ] && break
+    METAL_RESOLVE_ATTEMPTS=$((METAL_RESOLVE_ATTEMPTS + 1))
+    [ "$METAL_RESOLVE_ATTEMPTS" -lt 12 ] && sleep 5
+  done
   if [ -z "$METAL_BIN" ]; then
     echo "    ✗ 'metal' is STILL unresolvable via xcrun — this base cannot compile shaders." >&2
+    echo "      Metal component state:" >&2
+    run_timeout 60 "$XCODE_DEVDIR/usr/bin/xcodebuild" -showComponent metalToolchain >&2 || true
     exit 1
   else
     METAL_PROBE="$(mktemp -d)"

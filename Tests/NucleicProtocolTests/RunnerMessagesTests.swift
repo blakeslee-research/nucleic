@@ -9,7 +9,7 @@ import Crypto
 
 @testable import NucleicProtocol
 
-/// Wire + crypto contracts for the Covalence runner (docs/COVALENCE_RUNNER.md §5–6):
+/// Wire + crypto contracts for the Hydrangea runner (docs/HYDRANGEA_RUNNER.md §5–6):
 /// intelligence delegation, the sealed credential mesh, and the refresh-lease arbitration.
 @Suite struct RunnerMessagesTests {
     private func roundTrip<T: Codable & Equatable>(_ value: T) throws -> T {

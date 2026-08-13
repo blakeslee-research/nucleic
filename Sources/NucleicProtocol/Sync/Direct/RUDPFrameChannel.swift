@@ -1,6 +1,6 @@
 import Foundation
 
-/// A reliable, ordered byte pipe over the *already-punched* UDP socket (Covalence direct,
+/// A reliable, ordered byte pipe over the *already-punched* UDP socket (Hydrangea direct,
 /// SYNC_PROTOCOL §3.3) — the direct leg's transport once a hole is open. It presents the
 /// same `FrameChannel` surface as every other transport: `WireFraming` length-prefixed
 /// frames on top of a reliable stream, with Noise (the security boundary) and the mux above

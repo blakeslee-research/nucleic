@@ -1,0 +1,14 @@
+# Extend the scanner's built-in rules; never replace or disable them.
+[extend]
+useDefault = true
+
+# hydrashell exercises its own credential redactor with these exact inert fixtures.
+# Match only the literal fixture values so every other value, file, and commit
+# remains subject to the default rules.
+[[allowlists]]
+description = "Synthetic hydrashell credential-redaction fixtures"
+regexTarget = "match"
+regexes = [
+  '''ghp_0123456789abcdefghij''',
+  '''ghp_ABCDEFGHIJKLMNOP1234567890abcd''',
+]

@@ -17,7 +17,7 @@ pub struct ChildProcess {
     pid: Option<sys::process::ProcessId>,
     /// If available, the process group ID of the child.
     pgid: Option<sys::process::ProcessId>,
-    // nash: gate token issued by `Gate::on_exec` for this command, reported
+    // hydrashell: gate token issued by `Gate::on_exec` for this command, reported
     // back via `Gate::on_exit` when the process completes.
     pub(crate) gate_token: Option<u64>,
 }
@@ -59,7 +59,7 @@ impl ChildProcess {
             tokio::select! {
                 output = &mut self.exec_future => {
                     let output = output?;
-                    // nash: report process completion to the gate exactly once.
+                    // hydrashell: report process completion to the gate exactly once.
                     if let Some(token) = self.gate_token.take() {
                         crate::gate::gate().on_exit(
                             token,
@@ -90,7 +90,7 @@ impl ChildProcess {
         let result: Option<Result<std::process::Output, error::Error>> = checkable_future
             .now_or_never()
             .map(|result| result.map_err(Into::into));
-        // nash: completion can also be observed via poll (e.g. job checks).
+        // hydrashell: completion can also be observed via poll (e.g. job checks).
         if let Some(Ok(output)) = &result {
             if let Some(token) = self.gate_token.take() {
                 crate::gate::gate().on_exit(
@@ -105,7 +105,7 @@ impl ChildProcess {
     }
 }
 
-// nash: numeric exit code for gate reporting (128+signal for signal deaths).
+// hydrashell: numeric exit code for gate reporting (128+signal for signal deaths).
 fn exit_code_of(status: &std::process::ExitStatus) -> i32 {
     if let Some(code) = status.code() {
         return code;

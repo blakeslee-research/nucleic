@@ -9,7 +9,7 @@ projection of the same authority the Mac UX renders (UX_MACOS §8).
 doc was drafted against. What actually ships: **two scopes** (`approve` and `control` — the host
 gates every control verb through `ConnectionHandler.requireControl`, and the phone reads its
 granted scope off `Welcome` into `RemoteStore.canControl`), **three transports** (LAN Bonjour,
-tailnet, Covalence relay — plus `.direct`, a runtime hole-punch upgrade of a relay session;
+tailnet, Hydrangea relay — plus `.direct`, a runtime hole-punch upgrade of a relay session;
 `SyncTransportHint`), and a **multi-host registry** (`IdentityStore.pairedHosts()`) that the
 phone connects to *all at once*, merging their sessions into one list. Sections below still
 carry their original v1 wording where it hasn't been corrected inline; §2, §6, §10 and §11 have.

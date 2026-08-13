@@ -195,7 +195,7 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
     /// Durable placement in an independent delegation-plan batch.
     public var orchestraBatch: OrchestraBatchPlacement?
     /// Set when this chat runs on another device but is folded under *this* Mac's project section —
-    /// a peer Mac's chat or a Covalence Cloud runner's (docs/COVALENCE_RUNNER.md §3): the owning
+    /// a peer Mac's chat or a Hydrangea Cloud runner's (docs/HYDRANGEA_RUNNER.md §3): the owning
     /// device's display label. Every device holds the same projects, so a project is one sidebar row
     /// and the *rows under it* carry the origin: non-nil ⇒ the row draws an internet globe beside the
     /// auto/orchestra/autoship markers. `nil` for a chat that runs here. See
@@ -442,7 +442,7 @@ enum KnowledgeWiring {
         resolveStore: @escaping StoreResolver
     ) -> KnowledgeDigestProvider {
         {
-            do { return try await resolveStore().digest().renderBriefing() }
+            do { return try await resolveStore().briefing() }
             catch { return nil }
         }
     }
@@ -593,11 +593,11 @@ public final class AppStore: ConflictArbiter {
             // readiness so that stale work for the same raw SessionID cannot raise the new
             // selection's gate early; `reloadOpen` checks cancellation again at its commit edge.
             reloadTask?.cancel()
-            // Opening a real session supersedes any pending-Covalence provisioning view (item 5)
+            // Opening a real session supersedes any pending-Hydrangea provisioning view (item 5)
             // and any "preparing" stand-in the composer put up on send: the session it was standing
             // in for now exists, so the real view takes over under the same title.
             if openSessionID != nil {
-                openPendingCovalence = nil
+                openPendingHydrangea = nil
                 openPendingNewChat = nil
             }
             // Tear down any open *remote* session subscription (mesh session sync): stop consuming
@@ -610,6 +610,18 @@ public final class AppStore: ConflictArbiter {
                 Task { await pc?.closeRemoteSession() }
             }
             openHostID = nil
+            // The display throttle belongs to the chat that was open when it was armed. A
+            // trailing refresh captures that session id; carrying the task across a selection
+            // change can make the first event in the newly-opened chat see "a catch-up is already
+            // scheduled" and decline to schedule its own. When the old task later wakes, its
+            // session guard correctly drops it — but nothing is then left to publish the new
+            // chat's event. A worker's `nucleic_ask_supervisor` result is commonly its only event
+            // in this window, which left the visible card stuck on Waiting after the reply landed.
+            openDisplayCatchUpTask?.cancel()
+            openDisplayCatchUpTask = nil
+            openDisplayCatchUpGeneration &+= 1
+            lastOpenDisplayRefreshAt = nil
+            openDisplayPendingTurnEnd = nil
             // Opening a chat is the user "returning to view it" — silence its escalating alarm.
             if let opened = openSessionID { updateAlarm(clearing: opened) }
             // Retarget projector cadences: the newly-opened chat commits at UI cadence,
@@ -957,6 +969,9 @@ public final class AppStore: ConflictArbiter {
     /// arrive faster than `openDisplayRefreshInterval` (see `refreshOpenDisplayThrottled`).
     /// Drained by the settle helper so tests observe the fully-applied transcript.
     private var openDisplayCatchUpTask: Task<Void, Never>?
+    /// Identity of the task above. Cancellation can race a task whose sleep has already returned;
+    /// the generation stops that stale continuation from clearing a newer chat's replacement task.
+    private var openDisplayCatchUpGeneration: UInt64 = 0
     /// When the most recent display refresh began, driving the throttle window.
     private var lastOpenDisplayRefreshAt: ContinuousClock.Instant?
     /// The session whose `runFinished` is awaiting its display flush — carried across a
@@ -1062,26 +1077,32 @@ public final class AppStore: ConflictArbiter {
     /// Idle window after which a chat's *session storage* (`sessions/<id>/` — transcript, render
     /// sidecars, agent home) is compressed into a `.tar.gz` to reclaim disk, in seconds. `nil`
     /// disables the sweep — the default, because the app layer owns the policy: it pushes an
-    /// interval only on Macs whose Carbon storage role is "All Copies" (the machines carrying the
+    /// interval only on Macs whose Hydrangea storage role is "All Copies" (the machines carrying the
     /// mesh's full storage burden, where thousands of sessions balloon into real gigabytes; see
     /// `SessionStorageCompressionPolicy`). Anything that needs the files back — opening the chat,
     /// a mesh transcript request, a transfer — unpacks them transparently.
     public var sessionStorageCompressionInterval: TimeInterval?
+
+    /// Idle window after which an inactive sandbox's known-regenerable Codex runtime caches are
+    /// pruned. Unlike whole-session compression this applies on Optimized-storage Macs too and
+    /// leaves native resume state and canonical transcript/render files in place. The app wires it
+    /// to the same user-selected idle threshold as compression; nil disables the sweep.
+    public var sessionRuntimePruneInterval: TimeInterval?
 
     /// How long a chat may stay archived before its session data is reclaimed outright, in
     /// seconds (set by the app from Settings — `SessionDataRetentionPolicy`). `nil` — the
     /// "Never" choice — disables the sweep; left `nil` by default (unlike the worktree-cleanup
     /// interval) because reclaiming a chat's data is destructive-by-default and must be an
     /// explicit opt-in, not a silent background default for an unconfigured store. What
-    /// "reclaimed" means depends on `carbonFullStorageEnabled` — see `sweepExpiredSessionData`.
+    /// "reclaimed" means depends on `hydrangeaFullStorageEnabled` — see `sweepExpiredSessionData`.
     public var sessionDataRetentionInterval: TimeInterval?
 
-    /// Whether this Mac's Carbon storage role is "All Copies" (full-storage), set by the app
-    /// from the Carbon settings (`CarbonStorageMode`). Governs how `sweepExpiredSessionData`
+    /// Whether this Mac's Hydrangea storage role is "All Copies" (full-storage), set by the app
+    /// from the Hydrangea settings (`HydrangeaStorageMode`). Governs how `sweepExpiredSessionData`
     /// reclaims an expired chat: compressed in place when true (full-storage means keep
     /// everything, recoverable), deleted outright when false (optimized/default — this Mac
     /// isn't trying to hold everything anyway).
-    public var carbonFullStorageEnabled: Bool = false
+    public var hydrangeaFullStorageEnabled: Bool = false
 
     /// Whether to summarize runs of tool calls (set by the app from Settings). The
     /// calls are coalesced into one block either way; when false the block lists them
@@ -1148,16 +1169,22 @@ public final class AppStore: ConflictArbiter {
     /// are removed immediately after installation so their large event arrays are not retained.
     @ObservationIgnored private var controllerHydrationTasks:
         [SessionID: Task<PreparedSession, Never>] = [:]
-    /// In-flight session-storage compressions (`sweepCompressibleSessionStorage`), keyed on the
-    /// main actor so hydration and compression order themselves without touching the filesystem:
-    /// the sweep never starts one for a session with a hydration entry, and `ensureController`
-    /// chains any entry found here ahead of its transcript decode. Entries clear themselves when
-    /// their tar finishes.
-    @ObservationIgnored private var sessionCompressionTasks: [SessionID: Task<Void, Never>] = [:]
+    /// In-flight session-storage maintenance (compression or runtime pruning), keyed on the main
+    /// actor so hydration and filesystem mutation order themselves without races. A session gets
+    /// at most one maintenance task, and every reader chains an existing entry ahead of its read.
+    @ObservationIgnored private var sessionStorageMaintenanceTasks:
+        [SessionID: Task<Void, Never>] = [:]
+    /// Last persisted update stamp whose historic home/archive was inspected for legacy Codex
+    /// runtime payloads. This prevents expensive tar listings every minute; a resumed session's
+    /// `updatedAt` changes, making it eligible for another check after it becomes idle again.
+    @ObservationIgnored private var runtimePruneCheckedUpdates: [SessionID: Date] = [:]
+    /// Positive archive/home probes waiting for the bounded mutation queue. Keeping these results
+    /// avoids re-listing a large gzip archive every minute while earlier migrations drain.
+    @ObservationIgnored private var runtimePrunePendingUpdates: [SessionID: Date] = [:]
     /// Sessions whose storage is being read *outside* the controller/hydration funnels right now
-    /// (mesh transcript serving, the dashboard's stale-cache repair). The compression sweep skips
-    /// them, closing the one gap where tar could otherwise remove files under an unannounced
-    /// reader mid-read.
+    /// (mesh transcript serving, the dashboard's stale-cache repair). Storage-maintenance sweeps
+    /// skip them, closing the one gap where pruning/tar could otherwise mutate files under an
+    /// unannounced reader mid-read.
     @ObservationIgnored private var storagePinnedSessions: Set<SessionID> = []
     private var projectsByID: [ProjectID: Project] = [:]
     private var observers: [SessionID: Task<Void, Never>] = [:]
@@ -1210,31 +1237,33 @@ public final class AppStore: ConflictArbiter {
     /// Keeps transcript mirrors caught up with the mesh (full-transcript mesh sync). Created when
     /// the peer client starts; nil while the sync server is down. Driven by peer presence updates
     /// and a periodic ticker.
-    private var transcriptSyncCoordinator: TranscriptSyncCoordinator?
-    private var transcriptSyncTicker: Task<Void, Never>?
+    var transcriptSyncCoordinator: TranscriptSyncCoordinator?
+    var transcriptSyncTicker: Task<Void, Never>?
 
-    /// The Carbon data layer (docs/CARBON_SHARDING.md) — mandatory, always-on (D17): shards
+    /// The Hydrangea data layer (docs/HYDRANGEA_SHARDING.md) — mandatory, always-on (D17): shards
     /// every enrolled project's session state into the local store on a cadence, and
     /// replicates to the mesh when peers exist. A sibling of the transcript mirror root.
     /// Keychain escrow is bound on Darwin only (Linux runners receive keys via the credential
-    /// mesh, phase 5); tests construct their own `CarbonService` with nil escrow.
-    @ObservationIgnored lazy var carbonService: CarbonService = {
+    /// mesh, phase 5); tests construct their own `HydrangeaService` with nil escrow.
+    @ObservationIgnored lazy var hydrangeaService: HydrangeaService = {
+        // Frozen: the shard store's directory name. Every shard already written lives under it,
+        // so renaming the folder would look like a fleet that had never kept anything.
         let root = transcriptsDir.deletingLastPathComponent()
             .appendingPathComponent("carbon", isDirectory: true)
         #if canImport(Security)
-        return CarbonService(
+        return HydrangeaService(
             root: root,
-            escrow: { key, uuid in try CarbonKeyEscrow.escrow(key, projectUUID: uuid) },
-            recover: { uuid in try CarbonKeyEscrow.recover(projectUUID: uuid) },
+            escrow: { key, uuid in try HydrangeaKeyEscrow.escrow(key, projectUUID: uuid) },
+            recover: { uuid in try HydrangeaKeyEscrow.recover(projectUUID: uuid) },
             ownerDeviceID: { [weak self] in self?.syncHostID ?? "local" })
         #else
-        return CarbonService(
+        return HydrangeaService(
             root: root, ownerDeviceID: { [weak self] in self?.syncHostID ?? "local" })
         #endif
     }()
-    /// The producer's drive loop (§6.4) — started once on launch (`startCarbonProducer`),
+    /// The producer's drive loop (§6.4) — started once on launch (`startHydrangeaProducer`),
     /// independent of the mesh: a mesh of one still snapshots locally.
-    private var carbonTicker: Task<Void, Never>?
+    private var hydrangeaTicker: Task<Void, Never>?
 
     /// Autoship merge queue: serializes per-target merges of finished autoship sessions.
     /// Created here; its integrator + status observer are wired in `activateConflictArbitration`.
@@ -1318,7 +1347,7 @@ public final class AppStore: ConflictArbiter {
     /// outcome, invalidated by any release (the held set shrinks), and pruned each pass to
     /// sessions actually holding locks so a stale entry can't outlive a full release + re-acquire.
     private var reconcileStillHeld: [SessionID: (fingerprint: String, held: Set<String>)] = [:]
-    /// A wire-arbitrated session's origin (CARBON_SHARDING §17.5): the device running it and
+    /// A wire-arbitrated session's origin (HYDRANGEA_SHARDING §17.5): the device running it and
     /// the project its request named. This is how the authority attributes ledger events for
     /// a session it has no controller for — and why the waiter-reap check must not cull such
     /// sessions as "gone" (their liveness is their own host's concern).
@@ -1452,16 +1481,30 @@ public final class AppStore: ConflictArbiter {
     /// connected iPhone via `SyncHost`, which consumes this stream. Set lazily on the first
     /// `hostBroadcasts()` call; `broadcast(_:)` is a no-op until then.
     private var syncBroadcastContinuation: AsyncStream<HostBroadcast>.Continuation?
+    /// Immutable process-host rollout selection. Every AppStore-backed executable resolves the
+    /// same precedence at construction, before any lifecycle entry point can run.
+    public let hydrangeaNodeRollout: HydrangeaNodeRollout
+    @ObservationIgnored var hydrangeaNode: HydrangeaNode?
+    @ObservationIgnored var hydrangeaNodeEventsTask: Task<Void, Never>?
+    /// The restricted client surface handed to the app by the committed generation. Under
+    /// `.client` the node owns `PeerClient`, so every app-side read/send goes through this lease
+    /// instead of the (permanently nil) `peerClient` property.
+    @ObservationIgnored var hydrangeaNodeClientLease: HydrangeaNodeClientCompatibilityLease?
+    /// Last client state folded from the node's client diagnostics, so a repeated snapshot (the
+    /// node republishes on every presence update) doesn't re-log a transition that didn't happen.
+    @ObservationIgnored var hydrangeaNodeClientState: HydrangeaClientState = .off
+    var hydrangeaNodePairingWindowID: UUID?
+    var hydrangeaInboundPairingRequestID: UUID?
     /// Display name advertised to paired devices (the Mac's name).
     public var syncHostName: String = "Mac"
 
-    /// This host's mesh kind (docs/COVALENCE_RUNNER.md §3): `.mac` for the cockpit app, `.cloud`
-    /// when running headless as an Covalence runner (`nucleicd` sets this before starting the
+    /// This host's mesh kind (docs/HYDRANGEA_RUNNER.md §3): `.mac` for the cockpit app, `.cloud`
+    /// when running headless as an Hydrangea runner (`nucleicd` sets this before starting the
     /// sync server). Advertised in `Welcome.hostKind` (direct pairings) and the outbound
     /// `Hello.deviceKind` the peer dialer sends, so peers pin this device with the right kind.
     public var meshSelfKind: PeerKind = .mac
 
-    /// Auto-approve inbound Mac-pair confirms instead of prompting a human (docs/COVALENCE_RUNNER.md
+    /// Auto-approve inbound Mac-pair confirms instead of prompting a human (docs/HYDRANGEA_RUNNER.md
     /// §3). A headless runner (`nucleicd`) mints its own one-shot pairing code, so possession of
     /// that code — proven by the XXpsk0 handshake — *is* the authorization; the interactive "let
     /// this Mac join?" confirm is a cockpit-only control-scope gate with no operator on a runner.
@@ -1471,12 +1514,12 @@ public final class AppStore: ConflictArbiter {
     public var meshAutoApprovePairing: Bool = false
 
     /// The running sync server (nil when remote access is off).
-    private var syncHost: SyncHost?
+    var syncHost: SyncHost?
     private var syncListener: (any SyncListener)?
     /// The child listeners behind `syncListener` (a composite on tailnet), kept for the
     /// pairing QR's connection hints: the LAN port is OS-assigned, the tailnet port fixed.
     /// (The LAN listener is Network.framework — absent on a Linux runner, which listens
-    /// relay/tailnet-first; docs/COVALENCE_RUNNER.md §9.)
+    /// relay/tailnet-first; docs/HYDRANGEA_RUNNER.md §9.)
     #if canImport(Network)
     private var syncLANListener: LANListener?
     #endif
@@ -1494,20 +1537,20 @@ public final class AppStore: ConflictArbiter {
     private var meshPathMonitor: MeshPathMonitor?
     #endif
     /// The host's relay account (mesh P2): PoP enrollment + membership minting. Built when
-    /// the sync server starts with the Covalence method enabled; nil otherwise —
+    /// the sync server starts with the Hydrangea method enabled; nil otherwise —
     /// the membership provider passed to `SyncHost` reads it, so it mints only while the
     /// method is on.
     private var relayAccess: RelayAccess?
     /// The connection methods whose listeners actually came up (⊆ the Settings selection).
     /// Snapshotted at `startSyncServer`; changing the checkboxes restarts the server.
-    public private(set) var syncActiveTransports: Set<SyncTransportHint> = []
+    public internal(set) var syncActiveTransports: Set<SyncTransportHint> = []
     /// Per-method start failures for the Settings status rows ("Tailnet: login pending…").
     /// A method missing here and present in `syncActiveTransports` is healthy.
-    public private(set) var syncTransportHealth: [SyncTransportHint: String] = [:]
+    public internal(set) var syncTransportHealth: [SyncTransportHint: String] = [:]
     /// The canonical host identifier (full SHA-256 of the host static key) advertised in
     /// `Welcome.host.hostID` — rename-proof, unlike `syncHostName`. Set when the sync
     /// server loads the host identity.
-    public private(set) var syncHostID: String?
+    public internal(set) var syncHostID: String?
     /// The merged fleet feed (mesh casting), oldest-first — every origin's activity casts this
     /// host holds (its own and mirrored peers'). Seeded from the durable cast table at launch
     /// (`seedActivityFeed`), appended live from publish/ingest. The bell renders it reversed.
@@ -1529,21 +1572,21 @@ public final class AppStore: ConflictArbiter {
     /// The latest runner-presence card per host (the `runner.presence` state channel, all
     /// origins merged) — the mesh dispatcher's candidate pool. Includes this host's own card.
     public internal(set) var runnerPresenceByHost: [String: RunnerPresence] = [:]
-    /// Persisted record of the Covalence Cloud runner sessions this device dispatched, so the
+    /// Persisted record of the Hydrangea Cloud runner sessions this device dispatched, so the
     /// sidebar folds them under their origin *local* project (item 1) and renders them the instant
     /// the app launches — before the mesh sync server reconnects and republishes them (item 4).
-    /// Keyed by the session's stable id. Loaded once at startup (`loadCovalenceMirrors`) and kept
-    /// warm from live presence (`refreshCovalenceMirrors`). Cloud-only by construction.
-    let covalenceMirrorStore = CovalenceSessionMirrorStore()
-    var covalenceMirrors: [SessionID: CovalenceSessionMirror] = [:]
-    private var covalenceMirrorsLoaded = false
-    /// Covalence chats the user started that are still waiting for a runner (item 5). Each opens a
+    /// Keyed by the session's stable id. Loaded once at startup (`loadHydrangeaMirrors`) and kept
+    /// warm from live presence (`refreshHydrangeaMirrors`). Cloud-only by construction.
+    let hydrangeaMirrorStore = HydrangeaSessionMirrorStore()
+    var hydrangeaMirrors: [SessionID: HydrangeaSessionMirror] = [:]
+    private var hydrangeaMirrorsLoaded = false
+    /// Hydrangea chats the user started that are still waiting for a runner (item 5). Each opens a
     /// session view immediately with live provisioning progress; the entry is cleared and the real
     /// session opened the moment the chat lands. Keyed by the parked `MeshDispatchRecord.id`.
-    public internal(set) var pendingCovalenceDispatches: [PendingCovalenceDispatch] = []
-    /// The pending Covalence dispatch currently shown in the detail pane (its provisioning view), or
+    public internal(set) var pendingHydrangeaDispatches: [PendingHydrangeaDispatch] = []
+    /// The pending Hydrangea dispatch currently shown in the detail pane (its provisioning view), or
     /// `nil` when an ordinary session (or nothing) is open. Cleared whenever a real session opens.
-    public internal(set) var openPendingCovalence: PendingCovalenceDispatch?
+    public internal(set) var openPendingHydrangea: PendingHydrangeaDispatch?
     /// The local chat the user just sent, shown in the detail pane while its worktree/transcript are
     /// still being cut (`PendingNewChat`). Registered synchronously by the composer on send, so the
     /// pane changes on the keystroke rather than seconds later; cleared by `openSessionID` the
@@ -1584,12 +1627,12 @@ public final class AppStore: ConflictArbiter {
     public internal(set) var queuedMeshDispatchCount = 0
     /// Single-flight guard for `retryQueuedMeshDispatches`.
     var reconcilingDispatches = false
-    /// Covalence rebalancing (mesh work queue) — per-session cooldown stamps (a session that just
-    /// moved, or just declined to, isn't re-evaluated for `covalenceRebalanceCooldown` seconds),
+    /// Hydrangea rebalancing (mesh work queue) — per-session cooldown stamps (a session that just
+    /// moved, or just declined to, isn't re-evaluated for `hydrangeaRebalanceCooldown` seconds),
     /// the in-flight guard, and the debounced sweep task armed by turn ends + presence changes.
-    var covalenceRebalanceLastAttempt: [SessionID: Date] = [:]
-    var covalenceRebalancingSessions: Set<SessionID> = []
-    var covalenceRebalanceSweepTask: Task<Void, Never>?
+    var hydrangeaRebalanceLastAttempt: [SessionID: Date] = [:]
+    var hydrangeaRebalancingSessions: Set<SessionID> = []
+    var hydrangeaRebalanceSweepTask: Task<Void, Never>?
     /// This Mac's `ResponderLabel` — its display name plus the short fingerprint of its
     /// identity key — stamped as `decidedBy` on approvals answered here in the local UI. The
     /// fingerprint is stable across launches and matches the one peers see for this host, so
@@ -1602,23 +1645,23 @@ public final class AppStore: ConflictArbiter {
     @ObservationIgnored
     private lazy var localDeviceFingerprint: String = HostIdentityStore.loadOrCreate().fingerprint
     /// Whether the iPhone remote server is currently listening.
-    public private(set) var syncRunning = false
+    public internal(set) var syncRunning = false
     /// The embedded Tailscale node's state, for Settings ▸ Remote (nil = not running).
-    public private(set) var tailnetStatus: String?
+    public internal(set) var tailnetStatus: String?
     /// The Tailscale interactive-login URL while the node waits for a browser login (a
     /// first tailnet start with no auth key). Settings auto-opens it and shows a button.
-    public private(set) var tailnetLoginURL: URL?
+    public internal(set) var tailnetLoginURL: URL?
     /// Single-flight guard for `startSyncServer`: the tailnet path can await for many
     /// seconds (node login — minutes for a browser login), and the `syncHost == nil` check
     /// alone doesn't cover that window. A stop requested mid-start is honored at the
     /// commit points. Public read-only so the Settings toggle can show the in-flight start
     /// as ON instead of snapping back for the whole login window.
-    public private(set) var syncStartInFlight = false
-    private var syncStopRequested = false
+    public internal(set) var syncStartInFlight = false
+    var syncStopRequested = false
     /// The active pairing QR string to render (nil unless an "Add iPhone" window is open).
-    public private(set) var pairingQR: String?
+    public internal(set) var pairingQR: String?
     /// Labels of currently paired devices (for the Settings list).
-    public private(set) var pairedDevices: [PairedDevice] = []
+    public internal(set) var pairedDevices: [PairedDevice] = []
     /// The Mac-side mesh dialer (mesh P4): keeps outbound connections to paired sibling Macs
     /// while the sync server runs. Its lifecycle rides `startSyncServer`/`stopSyncServer`.
     private var peerClient: PeerClient?
@@ -1630,27 +1673,27 @@ public final class AppStore: ConflictArbiter {
     private var tailnetAddressTask: Task<Void, Never>?
     /// The shared paired-device store the running sync server + peer dialer both use (mesh "join").
     /// Held here so the roster merge / gossip can read and mutate it. Rides the server lifecycle.
-    private var syncPairedStore: (any PairedDeviceStore)?
+    var syncPairedStore: (any PairedDeviceStore)?
     /// The last roster we gossiped, to skip a redundant re-push when nothing actually changed
     /// (breaks a two-node re-gossip ping-pong — the merge already reports no-change, this guards
     /// the membership-changed callers too).
-    private var lastGossipedRoster: MeshRosterPush?
+    var lastGossipedRoster: MeshRosterPush?
     /// Live presence of paired peer Macs, for the Settings peers list (mesh P4).
-    public private(set) var meshPeers: [PeerClient.PeerPresence] = [] {
+    public internal(set) var meshPeers: [PeerClient.PeerPresence] = [] {
         didSet { refreshOpenRemoteSessionStatus() }
     }
-    /// The Covalence mesh diagnostics event log (MeshDiagnostics.swift): a capped in-memory ring
+    /// The Hydrangea mesh diagnostics event log (MeshDiagnostics.swift): a capped in-memory ring
     /// of structural mesh events (peer churn, presence folds, dispatch/rebalance decisions,
-    /// transfer phases) the Covalence Mesh Viewer window renders live. Fed by `meshDiag` at the
+    /// transfer phases) the Hydrangea Mesh Viewer window renders live. Fed by `meshDiag` at the
     /// mesh choke points; every record also lands on the "mesh" unified-logging category.
     public let meshDiagnostics = MeshDiagnosticsLog()
 
-    /// Everything the nash agent shell emitted, per session (NashEventLog.swift) — the Nash Viewer
+    /// Everything the hydrashell agent shell emitted, per session (HydrashellEventLog.swift) — the Hydrashell Viewer
     /// panel's source. Fed at the top of `observeShellEvent`, so it holds *every* kind, including
     /// the data-flow ones (redirect/cmdsub/pipe) that the command feed drops on the floor. Backed
-    /// by the `nash_event` table when the metadata store persists them, so a chat's shell history
-    /// outlives the app run that produced it (`hydrateNashEvents`).
-    public let nashEvents: NashEventLog
+    /// by the durable event table when the metadata store persists them, so a chat's shell history
+    /// outlives the app run that produced it (`hydrateHydrashellEvents`).
+    public let hydrashellEvents: HydrashellEventLog
 
     /// The Home stat counts folded across the mesh (mesh session sync): this Mac's counts plus every
     /// connected peer's, so the Home stat cards show the *union* — and, because summing is symmetric,
@@ -1701,7 +1744,7 @@ public final class AppStore: ConflictArbiter {
                 // A chat this device dispatched to (or moved onto) a runner is folded by its mirror
                 // record even when the repo identity doesn't line up — the runner's clone may carry
                 // neither our root commit nor our remote.
-                if let mirror = covalenceMirrors[s.sessionID],
+                if let mirror = hydrangeaMirrors[s.sessionID],
                     projectsByID[mirror.originProjectID] != nil { continue }
                 let pid = ProjectID(rawValue: s.projectID)
                 guard !seen.contains(pid) else { continue }
@@ -1794,7 +1837,7 @@ public final class AppStore: ConflictArbiter {
 
     /// Devices holding a live *inbound* connection right now (they dialed us) — refreshed on
     /// every mesh change, so the peers list can show presence for a Mac we can't dial back.
-    public private(set) var inboundConnectedDeviceIDs: Set<String> = []
+    public internal(set) var inboundConnectedDeviceIDs: Set<String> = []
     /// Single-flight guard for `reconcileSupersededMacIdentities` — it tombstones + reconciles,
     /// which re-enters the mesh-refresh path; the guard keeps two overlapping calls from racing.
     private var reconcilingSupersededIdentities = false
@@ -1815,7 +1858,7 @@ public final class AppStore: ConflictArbiter {
     /// A Mac is mid-pairing and needs the user's confirm (mesh P4 — pairing a Mac grants it
     /// control of this one, so QR possession alone isn't enough). Drives a dialog on the
     /// pairing sheet; `resolveMacPairing` answers it.
-    public private(set) var pendingMacPairRequest: MacPairRequest?
+    public internal(set) var pendingMacPairRequest: MacPairRequest?
     /// Inbound transfers stranded at `.ready` by a relaunch (mesh P5) — staged + verified here, but
     /// the source vanished before commit. The UI offers each an "Activate anyway" / "Discard".
     /// Populated by `recoverInterruptedTransfers`; cleared as the user resolves each.
@@ -1925,6 +1968,13 @@ public final class AppStore: ConflictArbiter {
     /// single-flight guard, and both are pruned to the currently-running set each snapshot.
     private var macVMUsageSamples: [String: MacVMResourceSample] = [:]
     private var macVMUsageProbes: Set<String> = []
+
+    /// App-lifetime Systems-sidebar caches. The sidebar view is recreated whenever the user changes
+    /// modes, so keeping these on AppStore makes a tab switch instant and lets the first snapshots
+    /// warm in the background before Systems is ever opened.
+    public private(set) var systemsControlSnapshot: ControlSnapshot?
+    public private(set) var systemsHydrangeaSnapshot: HydrangeaStoreSnapshot?
+    @ObservationIgnored private var systemsPollTask: Task<Void, Never>?
 
 
     /// The shared sandbox container's in-flight first-run download (kernel / runtime / image pull +
@@ -2666,7 +2716,7 @@ public final class AppStore: ConflictArbiter {
         grokCredentialBroker: GrokCredentialBroker? = nil,
         macVMManager: MacVMManager? = nil,
         conflictCoordinator: ConflictCoordinator? = nil,
-        nashEventLog: NashEventLog? = nil,
+        hydrashellEventLog: HydrashellEventLog? = nil,
         githubService: GitHubService? = nil,
         codexSubscriptionPlanProvider: @escaping @Sendable () -> String? = {
             CodexAuthFile.currentSubscriptionPlanType()
@@ -2674,11 +2724,13 @@ public final class AppStore: ConflictArbiter {
         now: @escaping @Sendable () -> Date = { Date() },
         backendFactory: @escaping BackendFactory
     ) {
+        self.hydrangeaNodeRollout = HydrangeaNodeRollout.resolve(
+            override: Self.hydrangeaNodeRolloutOverride)
         self.database = database
         // Same `database as? …` shape the cast store uses: a metadata store that doesn't persist
-        // shell events just leaves the Nash Viewer in-memory-only (docs/NASH.md §9.4). The explicit
+        // shell events just leaves the Hydrashell Viewer in-memory-only (docs/HYDRASHELL.md §9.4). The explicit
         // injection keeps the transcript-readiness ordering deterministically testable.
-        self.nashEvents = nashEventLog ?? NashEventLog(store: database as? NashEventPersisting)
+        self.hydrashellEvents = hydrashellEventLog ?? HydrashellEventLog(store: database as? HydrashellEventPersisting)
         self.worktrees = worktrees
         self.transcriptsDir = transcriptsDir
         self.containerManager = containerManager
@@ -2693,8 +2745,8 @@ public final class AppStore: ConflictArbiter {
         self.now = now
         self.nvrsionGovernor = NvrsionReleaseGovernor(now: now)
         self.backendFactory = backendFactory
-        // App-scoped host-shell observation (docs/NASH.md §7.7.3): install the one sink on the
-        // shared listener so Build/Run spawns under nash can report. Everything stays lazy — the
+        // App-scoped host-shell observation (docs/HYDRASHELL.md §7.7.3): install the one sink on the
+        // shared listener so Build/Run spawns under hydrashell can report. Everything stays lazy — the
         // listener binds no port until a spawn actually registers.
         Task {
             await HostShellEventListener.shared.install { [weak self] origin, calls in
@@ -2707,7 +2759,7 @@ public final class AppStore: ConflictArbiter {
 
     /// Sign in to Claude through Nucleic's own OAuth flow (PKCE + loopback redirect capture). The
     /// browser stays Anthropic-owned; Nucleic owns the exchange, persistence, progress, and errors —
-    /// no external terminal or `claude` CLI login. The stored credential feeds the Covalence mesh.
+    /// no external terminal or `claude` CLI login. The stored credential feeds the Hydrangea mesh.
     public func loginClaude() async {
         guard !claudeLoginInProgress else { return }
         guard let claudeCredentialBroker else {
@@ -2731,7 +2783,7 @@ public final class AppStore: ConflictArbiter {
 
     /// Sign in to Codex (ChatGPT subscription) through Nucleic's own OAuth flow (PKCE + the fixed
     /// localhost:1455 redirect capture). No external `codex login` terminal step; the resulting
-    /// `~/.codex/auth.json` is what every container and the Covalence mesh already reconcile.
+    /// `~/.codex/auth.json` is what every container and the Hydrangea mesh already reconcile.
     public func loginCodex() async {
         guard !codexLoginInProgress else { return }
         guard let codexCredentialBroker else {
@@ -2762,7 +2814,7 @@ public final class AppStore: ConflictArbiter {
 
     /// Sign in to Grok (x.ai subscription) through Nucleic's own OAuth flow (PKCE + an ephemeral
     /// loopback redirect capture). No external `grok login` terminal step; the resulting
-    /// `~/.grok/auth.json` is the file every container reads and the Covalence mesh propagates,
+    /// `~/.grok/auth.json` is the file every container reads and the Hydrangea mesh propagates,
     /// and the CLI hot-reloads it, so a signed-out chat recovers on the next message.
     public func loginGrok() async {
         guard !grokLoginInProgress else { return }
@@ -2840,12 +2892,12 @@ public final class AppStore: ConflictArbiter {
     /// tail for every other caller — mid-run rebuilds (revert/undo), nucleicd, and tests all
     /// rely on locks and maintenance being settled when this returns.
     public func loadSessions(deferringStartupMaintenance: Bool = false) async {
-        // Fold the persisted Covalence Cloud runner rows in before the first sidebar render, so
+        // Fold the persisted Hydrangea Cloud runner rows in before the first sidebar render, so
         // dispatched cloud sessions show immediately at launch instead of blinking in once the mesh
         // sync server reconnects seconds later (item 4).
-        loadCovalenceMirrors()
-        // Restore any still-parked Covalence chats as provisioning rows (item 5).
-        await rehydratePendingCovalence()
+        loadHydrangeaMirrors()
+        // Restore any still-parked Hydrangea chats as provisioning rows (item 5).
+        await rehydratePendingHydrangea()
         // Match the original scope: only sessions of *active* (non-archived) projects feed
         // the sidebar and remain locally addressable.
         let activeProjectIDs = Set(projects.map(\.id))
@@ -3383,14 +3435,14 @@ public final class AppStore: ConflictArbiter {
         } else {
             let item = SessionPreparationPool.Item(id: id, path: session.transcriptPath)
             let calendar = Calendar.current
-            // An in-flight storage compression owns this session's files; chain it ahead of
-            // the decode (which then unpacks the fresh archive right back). Read here and
+            // In-flight storage maintenance owns this session's files; chain it ahead of
+            // the decode (which may then unpack a fresh archive). Read here and
             // registered below in the same main-actor slice, so the sweep — which skips any
             // session with a `controllerHydrationTasks` entry — can never start a *new*
-            // compression under this decode.
-            let compression = sessionCompressionTasks[id]
+            // maintenance under this decode.
+            let maintenance = sessionStorageMaintenanceTasks[id]
             task = Task.detached(priority: prioritizing ? .userInitiated : .utility) {
-                await compression?.value
+                await maintenance?.value
                 return AppStore.prepareSession(item, calendar: calendar)
             }
             controllerHydrationTasks[id] = task
@@ -4553,7 +4605,7 @@ public final class AppStore: ConflictArbiter {
             try? await database.deleteSession(id: session.id)
             // Deleting the project is permanent for its chats too — drop each one's transcript
             // files (and compressed archive, if the storage sweep packed it away) plus any
-            // local Carbon-mirror copy, same as a direct `deleteSession`.
+            // local Hydrangea-mirror copy, same as a direct `deleteSession`.
             let sessionDir = transcriptsDir.appendingPathComponent(
                 session.id.rawValue, isDirectory: true)
             try? FileManager.default.removeItem(at: sessionDir)
@@ -5042,7 +5094,7 @@ public final class AppStore: ConflictArbiter {
     ) -> String {
         let title = RandomName.generate()
         openSessionID = nil
-        openPendingCovalence = nil
+        openPendingHydrangea = nil
         openPendingNewChat = PendingNewChat(
             projectID: project.id, title: title,
             message: message.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -5076,7 +5128,7 @@ public final class AppStore: ConflictArbiter {
         routing: RoutingNote? = nil,
         base: GitRef? = nil, useWorktree: Bool = true, auto: Bool? = nil, autoShip: Bool? = nil,
         attachments: [PendingAttachment] = [], reveal: Bool = true, title: String? = nil,
-        covalenceOriginDeviceID: String? = nil
+        hydrangeaOriginDeviceID: String? = nil
     ) async -> SessionID? {
         let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
         var onRegistered: (@MainActor (SessionID) -> Void)?
@@ -5091,7 +5143,7 @@ public final class AppStore: ConflictArbiter {
                 in: project, title: title ?? RandomName.generate(), prompt: text, base: base,
                 model: model, effort: effort, routing: routing,
                 useWorktree: useWorktree, auto: auto, autoShip: autoShip,
-                attachments: attachments, covalenceOriginDeviceID: covalenceOriginDeviceID,
+                attachments: attachments, hydrangeaOriginDeviceID: hydrangeaOriginDeviceID,
                 onRegistered: onRegistered)
             if reveal { openSessionID = id }
             return id
@@ -5112,7 +5164,8 @@ public final class AppStore: ConflictArbiter {
     @discardableResult
     public func startEphemeralChat(
         message: String, model: String? = nil, effort: String? = nil,
-        routing: RoutingNote? = nil, auto: Bool? = nil
+        routing: RoutingNote? = nil, auto: Bool? = nil,
+        attachments: [PendingAttachment] = []
     ) async -> SessionID? {
         let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
@@ -5120,7 +5173,7 @@ public final class AppStore: ConflictArbiter {
                 in: ephemeralProject, title: RandomName.generate(), prompt: text,
                 model: model, effort: effort, routing: routing,
                 useWorktree: false, auto: auto, autoShip: false,
-                ephemeral: true)
+                attachments: attachments, ephemeral: true)
         } catch {
             lastError = "New scratch chat failed: \(error)"
             return nil
@@ -5188,18 +5241,24 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// Send a message to a specific (not-necessarily-open) session — the popup composer's send.
-    public func sendToSession(_ id: SessionID, _ text: String) async {
+    public func sendToSession(
+        _ id: SessionID, _ text: String, attachments: [PendingAttachment] = []
+    ) async {
         guard !sessionsAwaitingModelSelection.contains(id) else { return }
         // Gate on the launch lock/nvrsion reconciliation (plan item 6): a turn must never run
         // against not-yet-rebuilt lock state. Free once the gate completes.
         await awaitStartupLockReconciliation()
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
+        guard !trimmed.isEmpty || !attachments.isEmpty,
               let controller = await ensureController(for: id, prioritizing: true) else { return }
         autoContinuedWaiting.remove(id)  // a fresh user message ends any dead-wait streak
+        let worktree = await controller.snapshot.session.worktreePath
+        let (augmented, queuedAttachments) = await augmentWithAttachments(
+            trimmed, attachments, worktree: worktree)
+        let display = QueuedMessage(text: text, attachments: queuedAttachments)
         do {
-            try await controller.sendInput(AgentInput(text: trimmed), display: QueuedMessage(text: text))
-            maybeNameSession(id, firstMessage: trimmed)
+            try await controller.sendInput(AgentInput(text: augmented), display: display)
+            maybeNameSession(id, firstMessage: augmented)
         } catch {
             lastError = "Send failed: \(error)"
         }
@@ -5676,7 +5735,7 @@ public final class AppStore: ConflictArbiter {
             guard let self else { return true }
             return await self.lockWaiterIsDead(sid)
         }
-        // Carbon locks (CARBON_SHARDING §17): publish every lock-table mutation to the owning
+        // Hydrangea locks (HYDRANGEA_SHARDING §17): publish every lock-table mutation to the owning
         // project's lock ledger, and fence landing-driven releases on this device holding the
         // landed content (trivially satisfied on the landing host — §17.4).
         await lockManager.setLedgerAppend { [weak self] record in
@@ -5684,7 +5743,7 @@ public final class AppStore: ConflictArbiter {
         }
         await lockManager.setFenceCheck { [weak self] heads in
             guard let self else { return true }
-            return await self.carbonLockFenceSatisfied(heads)
+            return await self.hydrangeaLockFenceSatisfied(heads)
         }
         guard mergeQueueObserver == nil else { return }
         let stream = await mergeQueue.updates()
@@ -6109,34 +6168,34 @@ public final class AppStore: ConflictArbiter {
         return wt == project.resolvedTrunkPath
     }
 
-    // MARK: Carbon lock ledger + release fence (CARBON_SHARDING §17)
+    // MARK: Hydrangea lock ledger + release fence (HYDRANGEA_SHARDING §17)
 
-    /// `CarbonLockManager.setLedgerAppend` collaborator: publish one lock-table mutation to
-    /// the owning project's lock ledger (§17.2). No-op until the Carbon producer runs (the
-    /// same `carbonTicker` gate as turn-boundary snapshots), and for domains that don't
+    /// `HydrangeaLockManager.setLedgerAppend` collaborator: publish one lock-table mutation to
+    /// the owning project's lock ledger (§17.2). No-op until the Hydrangea producer runs (the
+    /// same `hydrangeaTicker` gate as turn-boundary snapshots), and for domains that don't
     /// resolve to an enrolled control project.
-    private func appendLockLedgerRecord(_ record: CarbonLockLedgerRecord) async {
-        guard carbonTicker != nil else { return }
+    private func appendLockLedgerRecord(_ record: HydrangeaLockLedgerRecord) async {
+        guard hydrangeaTicker != nil else { return }
         guard let project = await lockLedgerProject(for: record) else { return }
         // A wire-arbitrated session's events carry the device actually running it (§17.2
         // `deviceID`); local sessions default to this host inside `appendLockEvent`.
         let origin = record.session.flatMap { remoteLockSessions[$0]?.deviceID }
-        await carbonService.appendLockEvent(record, project: project, sessionDeviceID: origin)
+        await hydrangeaService.appendLockEvent(record, project: project, sessionDeviceID: origin)
     }
 
     /// The control project owning a lock domain: resolved via the record's session — a local
     /// controller, or a wire-arbitrated session's recorded origin (§17.5) — else by scanning
     /// live sessions for one sharing the domain.
-    private func lockLedgerProject(for record: CarbonLockLedgerRecord) async -> CarbonService.ProjectInput? {
+    private func lockLedgerProject(for record: HydrangeaLockLedgerRecord) async -> HydrangeaService.ProjectInput? {
         if let sid = record.session {
             if let controller = controllers[sid] {
                 let session = await controller.session
                 guard let project = projectsByID[session.projectID], project.isNucleicControlled
                 else { return nil }
-                return carbonProjectInput(for: project)
+                return hydrangeaProjectInput(for: project)
             }
             if let remote = remoteLockSessions[sid] {
-                return projectInput(forCarbonUUID: remote.projectUUID)
+                return projectInput(forHydrangeaUUID: remote.projectUUID)
             }
         }
         for (_, controller) in controllers {
@@ -6144,16 +6203,16 @@ public final class AppStore: ConflictArbiter {
             guard lockDomain(for: session)?.ref == record.domain.ref,
                 let project = projectsByID[session.projectID]
             else { continue }
-            return carbonProjectInput(for: project)
+            return hydrangeaProjectInput(for: project)
         }
         return nil
     }
 
-    /// The local project whose Carbon identity is `uuid` (the reverse of
-    /// `carbonProjectInput`), restricted to control projects — the only ones with a ledger.
-    private func projectInput(forCarbonUUID uuid: UUID) -> CarbonService.ProjectInput? {
+    /// The local project whose Hydrangea identity is `uuid` (the reverse of
+    /// `hydrangeaProjectInput`), restricted to control projects — the only ones with a ledger.
+    private func projectInput(forHydrangeaUUID uuid: UUID) -> HydrangeaService.ProjectInput? {
         for project in projects where project.isNucleicControlled {
-            if let input = carbonProjectInput(for: project), input.uuid == uuid { return input }
+            if let input = hydrangeaProjectInput(for: project), input.uuid == uuid { return input }
         }
         return nil
     }
@@ -6164,9 +6223,9 @@ public final class AppStore: ConflictArbiter {
     /// writer). nil ⇒ this host arbitrates locally: it authored the ledger, or none exists
     /// yet (bootstrap makes the first host to lock the authority, §17.3).
     private func remoteLockAuthority(projectUUID: UUID) async -> String? {
-        let key = CarbonStreamKey(projectUUID: projectUUID, stream: .lock, sessionID: nil)
-        guard let head = await carbonService.store.heads(projectUUID: projectUUID)[key],
-            let manifest = try? await carbonService.store.manifest(
+        let key = HydrangeaStreamKey(projectUUID: projectUUID, stream: .lock, sessionID: nil)
+        guard let head = await hydrangeaService.store.heads(projectUUID: projectUUID)[key],
+            let manifest = try? await hydrangeaService.store.manifest(
                 id: head.manifestID, projectUUID: projectUUID),
             manifest.ownerDeviceID != syncHostID
         else { return nil }
@@ -6182,17 +6241,17 @@ public final class AppStore: ConflictArbiter {
     /// landing-driven publish (turn-end, poll) retries, and the authority's manual
     /// force-release remains the escape hatch.
     private func publishLockRelease(
-        _ sessionID: SessionID, paths: [String]?, requiredHeads: [CarbonHead]
+        _ sessionID: SessionID, paths: [String]?, requiredHeads: [HydrangeaHead]
     ) async {
         if let controller = controllers[sessionID] {
             let session = await controller.session
             if let project = projectsByID[session.projectID],
-                let input = carbonProjectInput(for: project),
+                let input = hydrangeaProjectInput(for: project),
                 let domain = lockDomain(for: session),
                 let authority = await remoteLockAuthority(projectUUID: input.uuid)
             {
                 if let peer = peerClient,
-                    await peer.carbonLockRelease(
+                    await peer.hydrangeaLockRelease(
                         projectUUID: input.uuid, domainRef: domain.ref,
                         sessionID: sessionID.rawValue, paths: paths,
                         requiredHeads: requiredHeads, from: authority)
@@ -6212,22 +6271,22 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
-    /// `CarbonLockManager.setFenceCheck` collaborator (§17.4 stage 2): does this device hold
+    /// `HydrangeaLockManager.setFenceCheck` collaborator (§17.4 stage 2): does this device hold
     /// the landed content — chains persisted, packs applied, refs fast-forwarded? The repo
     /// map is snapshotted here (main actor) so the fence itself runs unisolated.
-    private func carbonLockFenceSatisfied(_ heads: [CarbonHead]) async -> Bool {
+    private func hydrangeaLockFenceSatisfied(_ heads: [HydrangeaHead]) async -> Bool {
         var rootsByUUID: [UUID: String] = [:]
         for project in projects {
-            guard let input = carbonProjectInput(for: project) else { continue }
+            guard let input = hydrangeaProjectInput(for: project) else { continue }
             rootsByUUID[input.uuid] = input.rootPath
         }
         let roots = rootsByUUID
-        let fence = carbonService.makeLockFence(repoPath: { roots[$0] })
+        let fence = hydrangeaService.makeLockFence(repoPath: { roots[$0] })
         return await fence.satisfied(heads)
     }
 
     /// §17.4 stage-1 publication input: produce — synchronously, at the landing site, before
-    /// the release publishes — the Carbon history head(s) carrying the content a
+    /// the release publishes — the Hydrangea history head(s) carrying the content a
     /// landing-driven release fences on. Empty (⇒ unfenced release, today's local behavior)
     /// when the producer isn't running or the project doesn't enroll.
     ///
@@ -6235,11 +6294,11 @@ public final class AppStore: ConflictArbiter {
     /// session, else its `parentRef` (a project branch — the per-project base chain — or
     /// another live session's branch, whose own `history` chain then carries the content:
     /// the nested-child row of the §17.4 table).
-    func landedRequiredHeads(for sessionID: SessionID) async -> [CarbonHead] {
-        guard carbonTicker != nil, let controller = controllers[sessionID] else { return [] }
+    func landedRequiredHeads(for sessionID: SessionID) async -> [HydrangeaHead] {
+        guard hydrangeaTicker != nil, let controller = controllers[sessionID] else { return [] }
         let session = await controller.session
         guard let project = projectsByID[session.projectID], project.isNucleicControlled,
-            let input = carbonProjectInput(for: project)
+            let input = hydrangeaProjectInput(for: project)
         else { return [] }
         let landingRef: String
         if isNvrsionSession(session, in: project) {
@@ -6249,11 +6308,11 @@ public final class AppStore: ConflictArbiter {
         }
         if let parent = await liveWorktreeSessionInput(
             branch: landingRef, project: input, excluding: sessionID),
-            let head = await carbonService.produceSessionHistoryNow(parent)
+            let head = await hydrangeaService.produceSessionHistoryNow(parent)
         {
             return [head]
         }
-        if let head = await carbonService.produceBaseHistoryNow(input, branch: landingRef) {
+        if let head = await hydrangeaService.produceBaseHistoryNow(input, branch: landingRef) {
             return [head]
         }
         return []
@@ -6262,17 +6321,17 @@ public final class AppStore: ConflictArbiter {
     /// A live, worktree-backed session of `project` whose branch is `branch` — the nested-
     /// child parent lookup for `landedRequiredHeads`.
     private func liveWorktreeSessionInput(
-        branch: String, project: CarbonService.ProjectInput, excluding: SessionID
-    ) async -> CarbonService.SessionInput? {
+        branch: String, project: HydrangeaService.ProjectInput, excluding: SessionID
+    ) async -> HydrangeaService.SessionInput? {
         for (id, controller) in controllers
         where id != excluding && !transferringSessions.contains(id) {
             let s = await controller.session
             guard s.branch == branch, !s.status.isTerminal, !s.archived,
                 let worktreePath = s.worktreePath, !worktreePath.isEmpty,
                 let p = projectsByID[s.projectID],
-                carbonProjectInput(for: p)?.uuid == project.uuid
+                hydrangeaProjectInput(for: p)?.uuid == project.uuid
             else { continue }
-            return CarbonService.SessionInput(
+            return HydrangeaService.SessionInput(
                 sessionID: id.rawValue, worktreePath: worktreePath, branch: branch,
                 baseSHA: s.baseSHA, project: project)
         }
@@ -6281,11 +6340,11 @@ public final class AppStore: ConflictArbiter {
 
     /// The replicated lock-ledger fold for a project (§17.2) — the mesh-side lock view a
     /// non-authority member (or a test) reads.
-    public func carbonLockFold(projectID: ProjectID) async -> CarbonLockFold? {
+    public func hydrangeaLockFold(projectID: ProjectID) async -> HydrangeaLockFold? {
         guard let project = projectsByID[projectID],
-            let input = carbonProjectInput(for: project)
+            let input = hydrangeaProjectInput(for: project)
         else { return nil }
-        return await carbonService.lockFold(projectUUID: input.uuid)
+        return await hydrangeaService.lockFold(projectUUID: input.uuid)
     }
 
     /// Update-on-grant hook for the LockManager (LOCKING §4.5): bring a just-granted session's
@@ -6445,7 +6504,7 @@ public final class AppStore: ConflictArbiter {
             // them into the local manager; the session re-acquires through the wire proxy on
             // its next edit (the LOCKING §6.2 restart argument, spanning hosts).
             if let project = projectsByID[session.projectID],
-                let input = carbonProjectInput(for: project),
+                let input = hydrangeaProjectInput(for: project),
                 await remoteLockAuthority(projectUUID: input.uuid) != nil
             { continue }
             let files = (try? await controller.unmergedFiles()) ?? []
@@ -6523,12 +6582,12 @@ public final class AppStore: ConflictArbiter {
             }
         }
 
-        // Carbon Locks (§17.3/§17.5): when another host authored this project's lock ledger,
+        // Hydrangea Locks (§17.3/§17.5): when another host authored this project's lock ledger,
         // it is the domain's authority — arbitration routes there over the wire and the local
         // manager stays out of it. The common case (this host owns the project) falls through
         // to the ordinary local path below.
         if let project = projectsByID[session.projectID],
-            let input = carbonProjectInput(for: project),
+            let input = hydrangeaProjectInput(for: project),
             let authority = await remoteLockAuthority(projectUUID: input.uuid)
         {
             return await proxyArbitrate(
@@ -6652,7 +6711,7 @@ public final class AppStore: ConflictArbiter {
             // A dead session stops asking; the authority's own reap/lifecycle paths clear its
             // remote record (its wire waiter, if parked, resolves when this connection drops).
             if await lockWaiterIsDead(sessionID) { return ArbitrationOutcome(.cancelled) }
-            let outcome = await peerClient?.carbonLockAcquire(
+            let outcome = await peerClient?.hydrangeaLockAcquire(
                 projectUUID: projectUUID, domainRef: domain.ref,
                 sessionID: sessionID.rawValue, paths: files, from: authority,
                 onQueued: { [weak self] in
@@ -7642,7 +7701,7 @@ public final class AppStore: ConflictArbiter {
     /// the name down the queue with the lock, and refreshes holder titles that were renamed
     /// mid-wait for free.
     private func refreshLockWaits(
-        _ raw: (holds: [CarbonLockManager.RawHold], waits: [CarbonLockManager.RawWait])
+        _ raw: (holds: [HydrangeaLockManager.RawHold], waits: [HydrangeaLockManager.RawWait])
     ) {
         guard !lockWaits.isEmpty else { return }
         var domainOfWaiter: [SessionID: LockDomain] = [:]
@@ -7667,7 +7726,7 @@ public final class AppStore: ConflictArbiter {
     /// `domain` — the same contention test as `contendedHolders`, but off an already-taken
     /// snapshot so a reconcile pass needn't hop back into the lock actor per waiter.
     private func holders(
-        in holds: [CarbonLockManager.RawHold], domain: LockDomain, overlapping files: [String],
+        in holds: [HydrangeaLockManager.RawHold], domain: LockDomain, overlapping files: [String],
         excluding: SessionID
     ) -> [LockWaitInfo.Holder] {
         var pathsBySession: [SessionID: [String]] = [:]
@@ -7808,31 +7867,31 @@ public final class AppStore: ConflictArbiter {
             "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=\(call.source.rawValue, privacy: .public) cmd=\(op.command, privacy: .public) exit=\(call.exitCode, privacy: .public) dur=\(call.durationMs ?? -1, privacy: .public)ms label=\(op.label, privacy: .public)")
     }
 
-    /// `ConflictArbiter`: an event the nash agent shell observed for `sessionID` (docs/NASH.md §9).
-    /// nash is the agent's own shell, so its exec gate is the ground truth for every simple command
+    /// `ConflictArbiter`: an event the hydrashell agent shell observed for `sessionID` (docs/HYDRASHELL.md §9).
+    /// hydrashell is the agent's own shell, so its exec gate is the ground truth for every simple command
     /// — the convergence path that supersedes the git/gh shims and the bash tracer. Routing:
     ///
     ///   * `exec` of `git`/`gh` → the existing `observeGitOp`/`observeGhOp` (drives locks + autoship
     ///     + the git/gh feed), so a shell exec of git is recorded exactly once, on the git feed.
     ///   * any other `exec` → the existing `observeCommand` path (classify → command feed + NVRSION
-    ///     residue backstop + `CMDTRACE`), tagged `source: .nash`.
+    ///     residue backstop + `CMDTRACE`), tagged `source: .hydrashell`.
     ///   * `cd` / `export` (names only) / `fallback` / `dropped` → `CMDTRACE`-logged for now; the
-    ///     data-flow feed rows that render them are M2 (docs/NASH.md §9.5).
+    ///     data-flow feed rows that render them are M2 (docs/HYDRASHELL.md §9.5).
     ///
-    /// While the shims and nash coexist, exec events dedupe naturally by feed. Purely observational
+    /// While the shims and hydrashell coexist, exec events dedupe naturally by feed. Purely observational
     /// for the non-git kinds.
     ///
-    /// Delivered one nash batch at a time (docs/NASH_STREAM_PERF_PLAN.md §P1): the viewer's feed
+    /// Delivered one hydrashell batch at a time (docs/HYDRASHELL_STREAM_PERF_PLAN.md §P1): the viewer's feed
     /// takes the whole batch in a single append, and only then is each event routed onward. Order
-    /// within the batch is nash's own, which is what keeps an `exec-start` ahead of the `exec` that
+    /// within the batch is hydrashell's own, which is what keeps an `exec-start` ahead of the `exec` that
     /// retires it.
     public func observeShellEvents(
         sessionID: SessionID, calls: [MCPApprovalServer.ShellReportCall]
     ) async {
-        // The Nash Viewer's feed, recorded first and for *every* kind — the routing below is lossy
+        // The Hydrashell Viewer's feed, recorded first and for *every* kind — the routing below is lossy
         // by design (it forwards exec onto the git/command feeds and reduces the rest to a log
         // line), whereas the viewer's promise is the complete emission stream for this session.
-        nashEvents.record(sessionID: sessionID, calls: calls, at: now())
+        hydrashellEvents.record(sessionID: sessionID, calls: calls, at: now())
         for call in calls {
             await routeShellEvent(sessionID: sessionID, call: call)
         }
@@ -7842,10 +7901,10 @@ public final class AppStore: ConflictArbiter {
     /// viewer's feed, for one event. Split out so the feed can take the batch whole.
     ///
     /// The `CMDTRACE` lines here are at `.debug` rather than `.notice`
-    /// (docs/NASH_STREAM_PERF_PLAN.md §P1.3): nash emits one per pipe link, per redirect and per
+    /// (docs/HYDRASHELL_STREAM_PERF_PLAN.md §P1.3): hydrashell emits one per pipe link, per redirect and per
     /// `cd`, so a build storm writes thousands of them a minute per agent — a volume at which
     /// os_log's public-interpolation formatting is itself measurable, and at which the trail is
-    /// unreadable anyway. The durable feed (`nash_event`) is the record that survives; these are the
+    /// unreadable anyway. The durable feed table is the record that survives; these are the
     /// live tail, and `log stream --level debug` still shows them. `.policy` keeps `.error`: it is
     /// rare and never routine.
     private func routeShellEvent(
@@ -7853,12 +7912,12 @@ public final class AppStore: ConflictArbiter {
     ) async {
         switch call.kind {
         case .execStart(let argv, let cwd, _, _):
-            // Announcement only (docs/NASH.md §5.1) — the command hasn't returned, so there is no
+            // Announcement only (docs/HYDRASHELL.md §5.1) — the command hasn't returned, so there is no
             // outcome to route: no git/gh op to record, nothing to classify for the command feed,
-            // no residue to capture. The Nash Viewer's in-flight row above is the whole point of
+            // no residue to capture. The Hydrashell Viewer's in-flight row above is the whole point of
             // it; here it is a trace line, and the `exec` that follows does the real work.
             commandLog.debug(
-                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=exec-start argv=\(argv.joined(separator: " "), privacy: .public) cwd=\(cwd, privacy: .public)")
+                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=hydrashell kind=exec-start argv=\(argv.joined(separator: " "), privacy: .public) cwd=\(cwd, privacy: .public)")
         case .exec(let argv, let cwd, let exitCode, let durationMs, _):
             guard let head = argv.first else { return }
             if head == "git" {
@@ -7874,64 +7933,64 @@ public final class AppStore: ConflictArbiter {
                 call: MCPApprovalServer.CommandReportCall(
                     command: nil, argv: argv, commandLine: nil, cwd: cwd, exitCode: exitCode,
                     durationMs: durationMs, stdout: "", stderr: "", truncated: false,
-                    source: .nash, sessionID: sessionID.rawValue))
+                    source: .hydrashell, sessionID: sessionID.rawValue))
         case .cd(let from, let to):
             commandLog.debug(
-                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=cd from=\(from, privacy: .public) to=\(to, privacy: .public)")
+                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=hydrashell kind=cd from=\(from, privacy: .public) to=\(to, privacy: .public)")
         case .export(let op, let names):
-            // Names only — values are never reported by nash (docs/NASH.md §5.4).
+            // Names only — values are never reported by hydrashell (docs/HYDRASHELL.md §5.4).
             commandLog.debug(
-                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=\(op, privacy: .public) names=\(names.joined(separator: ","), privacy: .public)")
+                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=hydrashell kind=\(op, privacy: .public) names=\(names.joined(separator: ","), privacy: .public)")
         case .redirect(let op, _, let target, let bytes, _, _, _):
-            // Data-flow observation (docs/NASH.md §5.2). Feed rows that render the preview are a
+            // Data-flow observation (docs/HYDRASHELL.md §5.2). Feed rows that render the preview are a
             // follow-up (§9.5); for now the operator/target/size is logged.
             commandLog.debug(
-                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=redirect op=\(op, privacy: .public) target=\(target ?? "-", privacy: .public) bytes=\(bytes, privacy: .public)")
+                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=hydrashell kind=redirect op=\(op, privacy: .public) target=\(target ?? "-", privacy: .public) bytes=\(bytes, privacy: .public)")
             // A write redirection is a file edit the agent made with raw shell. The approval gate
             // already locked the targets it could name statically; this is the ground-truth half —
-            // nash reports the path the shell actually opened — so it holds the lock for anything
-            // that parse missed and lands the bytes in the trunk (docs/NASH.md §5.2, LOCKING §4).
+            // hydrashell reports the path the shell actually opened — so it holds the lock for anything
+            // that parse missed and lands the bytes in the trunk (docs/HYDRASHELL.md §5.2, LOCKING §4).
             if let target, Self.isWriteRedirect(op) {
                 await claimShellWrite(sessionID: sessionID, path: target)
             }
         case .cmdsub(let bytes, _, _, _):
             commandLog.debug(
-                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=cmdsub bytes=\(bytes, privacy: .public)")
+                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=hydrashell kind=cmdsub bytes=\(bytes, privacy: .public)")
         case .pipe(_, let fromIndex, let toIndex, _, _, let bytes, _, _, _):
             commandLog.debug(
-                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=pipe link=\(fromIndex, privacy: .public)->\(toIndex, privacy: .public) bytes=\(bytes, privacy: .public)")
+                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=hydrashell kind=pipe link=\(fromIndex, privacy: .public)->\(toIndex, privacy: .public) bytes=\(bytes, privacy: .public)")
         case .fallback(let reason, _):
-            // Rare and structural — nash gave up on an input and re-execed bash. Stays at `.notice`
+            // Rare and structural — hydrashell gave up on an input and re-execed bash. Stays at `.notice`
             // for the same reason `.policy` stays at `.error`: it is never part of the flood.
             commandLog.notice(
-                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=fallback reason=\(reason, privacy: .public)")
+                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=hydrashell kind=fallback reason=\(reason, privacy: .public)")
         case .dropped(let count):
             // Back-pressure: the stream lost events. Also rare, and worth seeing without a debug
             // filter, since it bounds how much the rest of this trail can be trusted.
             commandLog.notice(
-                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=dropped count=\(count, privacy: .public)")
+                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=hydrashell kind=dropped count=\(count, privacy: .public)")
         case .policy(let lever, let value, let action, _):
-            // A refused lever is an agent trying to switch off the layer recording it (docs/NASH.md
+            // A refused lever is an agent trying to switch off the layer recording it (docs/HYDRASHELL.md
             // §4.3), so this logs at `error` — it is the one kind here that is never routine.
             commandLog.error(
-                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=nash kind=policy action=\(action, privacy: .public) lever=\(lever, privacy: .public) value=\(value, privacy: .public)")
+                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=hydrashell kind=policy action=\(action, privacy: .public) lever=\(lever, privacy: .public) value=\(value, privacy: .public)")
         }
     }
 
-    /// The app-scoped twin of ``observeShellEvents(sessionID:calls:)`` (docs/NASH.md §7.7.3): shell
+    /// The app-scoped twin of ``observeShellEvents(sessionID:calls:)`` (docs/HYDRASHELL.md §7.7.3): shell
     /// events from host spawns with no session — Build/Run today — delivered through
     /// ``HostShellEventListener`` and attributed by a **synthetic origin id**
-    /// (`buildrun:<projectID>`) rather than a fake session. They join the Nash Viewer's feed under
+    /// (`buildrun:<projectID>`) rather than a fake session. They join the Hydrashell Viewer's feed under
     /// that id; none of the session-only semantics apply (git/gh convergence feeds a session's
     /// locks/autoship, residue capture targets a session's worktree — neither exists here), so the
     /// rest is the CMDTRACE log, same as the session path's non-exec kinds.
     ///
-    /// Batch-shaped for the same reason as the session path (docs/NASH_STREAM_PERF_PLAN.md §P1): a
+    /// Batch-shaped for the same reason as the session path (docs/HYDRASHELL_STREAM_PERF_PLAN.md §P1): a
     /// Build & Run posts one body per 200 events, and the feed takes it in one append.
     public func observeAppScopedShellEvents(
         origin: String, calls: [MCPApprovalServer.ShellReportCall]
     ) async {
-        nashEvents.record(
+        hydrashellEvents.record(
             sessionID: SessionID(rawValue: origin), calls: calls,
             environment: .app(
                 origin: origin, label: origin.hasPrefix("buildrun:") ? "Build & Run" : "App"),
@@ -7939,20 +7998,20 @@ public final class AppStore: ConflictArbiter {
         for call in calls {
             if case .exec(let argv, let cwd, let exitCode, _, _) = call.kind {
                 commandLog.debug(
-                    "CMDTRACE origin=\(origin, privacy: .public) src=nash kind=exec argv=\(argv.joined(separator: " "), privacy: .public) cwd=\(cwd, privacy: .public) exit=\(exitCode, privacy: .public)"
+                    "CMDTRACE origin=\(origin, privacy: .public) src=hydrashell kind=exec argv=\(argv.joined(separator: " "), privacy: .public) cwd=\(cwd, privacy: .public) exit=\(exitCode, privacy: .public)"
                 )
             }
         }
     }
 
-    /// Whether a nash redirection operator wrote to its target. `<` and `<<`/`<<<` only read, and
+    /// Whether a hydrashell redirection operator wrote to its target. `<` and `<<`/`<<<` only read, and
     /// `<>` is a read-write open the shell uses for coprocess-style plumbing rather than authoring.
     static func isWriteRedirect(_ op: String) -> Bool {
         guard !op.hasPrefix("<") else { return false }  // "<", "<<", "<<<", "<>"
         return op.contains(">")  // ">", ">>", ">|", "2>", "&>"
     }
 
-    /// A raw-shell write nash observed, brought into the lock system after the fact (docs/NASH.md
+    /// A raw-shell write hydrashell observed, brought into the lock system after the fact (docs/HYDRASHELL.md
     /// §5.2 → LOCKING §4).
     ///
     /// The approval gate is the *primary* half: it names a command's write targets before the
@@ -8234,7 +8293,7 @@ public final class AppStore: ConflictArbiter {
     /// archived — so the `LockManager` reaps it instead of granting a lock nobody will use
     /// (LOCKING invariant 7). Wired as the manager's `reapCheck`.
     private func lockWaiterIsDead(_ sessionID: SessionID) async -> Bool {
-        // A remote session (CARBON_SHARDING §17.5) has no local controller by design — its
+        // A remote session (HYDRANGEA_SHARDING §17.5) has no local controller by design — its
         // liveness is its own host's concern; never reap it for being unknown here.
         if remoteLockSessions[sessionID] != nil { return false }
         guard let controller = controllers[sessionID] else { return true }
@@ -8246,7 +8305,7 @@ public final class AppStore: ConflictArbiter {
     /// container's health, the autoship/merge-queue state of each Control session, the file-lock
     /// queue, and the git-interceptor activity feed. All four are Nucleic-Control-only, so this is
     /// the one place that aggregates them. The view polls this while the Control pane is open.
-    public func controlSnapshot() async -> ControlSnapshot {
+    public func controlSnapshot(includeSessionContainers: Bool = false) async -> ControlSnapshot {
         // Container health. Resources are config; running/exists is a best-effort runtime probe,
         // only attempted while the service is on and a manager is wired (else all false).
         let serviceEnabled = ContainerServiceSettings.serviceEnabled
@@ -8304,10 +8363,23 @@ public final class AppStore: ConflictArbiter {
         var busyPerContainer: [String: Int] = [:]          // logical name → agent processes live now
         var autoship: [AutoshipEntry] = []
         var sessionByVMName: [String: (id: SessionID, title: String)] = [:]
+        var sessionByContainerName:
+            [String: (id: SessionID, title: String, isWorker: Bool, agentRunning: Bool)] = [:]
+        var scratchContainerOwners:
+            [(prefix: String, owner: (id: SessionID, title: String, isWorker: Bool,
+                                      agentRunning: Bool))] = []
         for (id, controller) in controllers {
             let session = await controller.snapshot.session
             sessionByVMName[MacVMManager.vmName(for: session.id)] = (session.id, session.title)
             sessionByVMName[MacVMManager.linuxVMName(for: session.id)] = (session.id, session.title)
+            let containerOwner: (
+                id: SessionID, title: String, isWorker: Bool, agentRunning: Bool
+            ) = (
+                session.id, session.title, session.spawnedBySessionID != nil,
+                Self.sessionAgentIsRunning(session.status))
+            sessionByContainerName[ContainerManager.containerName(for: session.id)] = containerOwner
+            scratchContainerOwners.append((
+                prefix: "nucleic-scr-\(session.id.short.lowercased())-", owner: containerOwner))
             guard controlProjectIDs.contains(session.projectID), !session.archived else { continue }
             activeSessions += 1
             if sharedBoxProjectIDs.contains(session.projectID) {
@@ -8357,6 +8429,35 @@ public final class AppStore: ConflictArbiter {
             } else {
                 containerEntries[i].usage = nil
             }
+        }
+
+        // The Control pane intentionally inventories only its shared boxes. Systems is broader: add
+        // every per-session sandbox plus every `linux_container` scratch box owned by a loaded chat.
+        // Orchestra workers are hidden from the ordinary sidebar but have controllers here, so the
+        // same exact-name / session-prefix ownership mapping includes their containers too.
+        if includeSessionContainers, let containerManager {
+            let materialized = await containerManager.materializedContainers()
+            containerEntries.append(contentsOf: materialized.compactMap { runtime in
+                // Shared containers are already present above with their family label and tallies.
+                guard !ContainerManager.allSharedControlContainerNames.contains(runtime.logicalName)
+                else { return nil }
+                let sandboxOwner = sessionByContainerName[runtime.logicalName]
+                let scratchOwner = scratchContainerOwners.first {
+                    runtime.logicalName.hasPrefix($0.prefix)
+                }?.owner
+                guard let owner = sandboxOwner ?? scratchOwner else { return nil }
+                let kind: String
+                if sandboxOwner != nil {
+                    kind = owner.isWorker ? "Worker sandbox" : "Session"
+                } else {
+                    kind = owner.isWorker ? "Worker container" : "Container"
+                }
+                return ControlContainerEntry(
+                    typeLabel: "\(kind) · \(owner.title)",
+                    name: runtime.physicalName, logicalName: runtime.logicalName,
+                    running: runtime.running, sessions: 1,
+                    activeSessions: owner.agentRunning ? 1 : 0)
+            })
         }
 
         let container = ControlContainerInfo(
@@ -8454,10 +8555,38 @@ public final class AppStore: ConflictArbiter {
         backend: BackendID, status: SessionStatus, split: Bool
     ) -> (logicalName: String, agentRunning: Bool) {
         let logical = ContainerManager.sharedContainerName(for: backend, split: split)
+        return (logical, sessionAgentIsRunning(status))
+    }
+
+    private static func sessionAgentIsRunning(_ status: SessionStatus) -> Bool {
         switch status {
-        case .running, .provisioning, .awaitingApproval: return (logical, true)
-        case .idle, .awaitingInput, .finished, .interrupted, .error: return (logical, false)
+        case .running, .provisioning, .awaitingApproval: return true
+        case .idle, .awaitingInput, .finished, .interrupted, .error: return false
         }
+    }
+
+    /// Start the eager AppStore-owned Systems cache (idempotent). The first refresh starts
+    /// immediately; later passes keep actor-backed VM/container registries and Hydrangea holdings
+    /// current even while another sidebar mode is selected.
+    public func startSystemsPolling() {
+        guard systemsPollTask == nil else { return }
+        systemsPollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                await self.refreshSystemsSnapshots()
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
+    }
+
+    /// One eager-cache pass, also used after a user stops a VM so the sidebar reflects the action
+    /// immediately instead of waiting for the next cadence tick.
+    public func refreshSystemsSnapshots() async {
+        async let control = controlSnapshot(includeSessionContainers: true)
+        async let hydrangea = hydrangeaStoreSnapshot()
+        let (freshControl, freshHydrangea) = await (control, hydrangea)
+        if systemsControlSnapshot != freshControl { systemsControlSnapshot = freshControl }
+        systemsHydrangeaSnapshot = freshHydrangea
     }
 
     /// Refresh the cached per-container resource samples off the snapshot's critical path. The
@@ -8697,14 +8826,14 @@ public final class AppStore: ConflictArbiter {
         // the grid fills in without ever blocking the UI.
         guard !stale.isEmpty else { return }
         // This repair reads transcripts outside the controller/hydration funnels, so pin the
-        // stale set (the compression sweep skips pinned ids) and wait out any compression
-        // already running. A session that *is* compressed simply unpacks inside
+        // stale set (storage maintenance skips pinned ids) and wait out any maintenance already
+        // running. A session that *is* compressed simply unpacks inside
         // `prepareSession`; once its cache settles here, a later sweep re-packs it.
         let staleIDs = stale.map(\.id)
         storagePinnedSessions.formUnion(staleIDs)
         defer { storagePinnedSessions.subtract(staleIDs) }
         for id in staleIDs {
-            if let compression = sessionCompressionTasks[id] { await compression.value }
+            if let maintenance = sessionStorageMaintenanceTasks[id] { await maintenance.value }
         }
         let prepared = await Self.prepareSessions(stale, calendar: calendar)
         for (id, prep) in prepared {
@@ -8775,7 +8904,7 @@ public final class AppStore: ConflictArbiter {
     private func sessionPool(of project: ProjectSummary) -> [SessionSummary] {
         guard let hostID = project.hostID else {
             // A local project's own records, plus every mesh chat that belongs to this same project
-            // on another device — a peer Mac's or a Covalence Cloud runner's. One project, one
+            // on another device — a peer Mac's or a Hydrangea Cloud runner's. One project, one
             // section: the rows carry the globe instead of the header. Cached runner rows render at
             // launch before the mesh reconnects (item 4) and are superseded by live rows.
             var folded: [SessionID: SessionSummary] = [:]
@@ -8800,14 +8929,14 @@ public final class AppStore: ConflictArbiter {
             .map { SessionSummary(wire: $0, hostID: hostID) }
     }
 
-    /// The Covalence Cloud runner sessions this device dispatched from `originProjectID`, as sidebar
+    /// The Hydrangea Cloud runner sessions this device dispatched from `originProjectID`, as sidebar
     /// rows folded under that local project (item 1). Live rows (from a connected runner) supersede
     /// the cached snapshot the mirror persists for an instant cold-start render (item 4). Each row
     /// carries the runner's label so `SessionRow` draws the globe.
     private func foldedCloudSessions(originProjectID: ProjectID) -> [SessionSummary] {
         var rows: [SessionID: SessionSummary] = [:]
         // Cached snapshots first (present even before the mesh connects).
-        for mirror in covalenceMirrors.values
+        for mirror in hydrangeaMirrors.values
         where mirror.originProjectID == originProjectID {
             guard let summary = mirror.summary, !summary.archived else { continue }
             rows[mirror.sessionID] = foldedCloudRow(from: summary, hostID: mirror.hostID)
@@ -8815,7 +8944,7 @@ public final class AppStore: ConflictArbiter {
         // Live rows from connected runners overwrite the cache with current status.
         for peer in meshPeers where peer.connected && isCloudRunnerHost(peer.deviceID) {
             for wire in peer.sessions where !wire.archived {
-                guard let mirror = covalenceMirrors[wire.sessionID],
+                guard let mirror = hydrangeaMirrors[wire.sessionID],
                     mirror.originProjectID == originProjectID else { continue }
                 rows[wire.sessionID] = foldedCloudRow(from: wire, hostID: peer.deviceID)
             }
@@ -8829,44 +8958,44 @@ public final class AppStore: ConflictArbiter {
         return row
     }
 
-    /// Load the persisted Covalence mirror once, so the first sidebar render at launch already
+    /// Load the persisted Hydrangea mirror once, so the first sidebar render at launch already
     /// carries the cloud rows (item 4). Idempotent.
-    func loadCovalenceMirrors() {
-        guard !covalenceMirrorsLoaded else { return }
-        covalenceMirrorsLoaded = true
+    func loadHydrangeaMirrors() {
+        guard !hydrangeaMirrorsLoaded else { return }
+        hydrangeaMirrorsLoaded = true
         let now = self.now()
-        var live: [SessionID: CovalenceSessionMirror] = [:]
-        for record in covalenceMirrorStore.all()
-        where now.timeIntervalSince(record.updatedAt) < CovalenceSessionMirrorStore.staleTTL {
+        var live: [SessionID: HydrangeaSessionMirror] = [:]
+        for record in hydrangeaMirrorStore.all()
+        where now.timeIntervalSince(record.updatedAt) < HydrangeaSessionMirrorStore.staleTTL {
             live[record.sessionID] = record
         }
-        covalenceMirrors = live
-        if live.count != covalenceMirrorStore.all().count {
-            covalenceMirrorStore.replaceAll(Array(live.values))  // drop TTL-expired ghosts
+        hydrangeaMirrors = live
+        if live.count != hydrangeaMirrorStore.all().count {
+            hydrangeaMirrorStore.replaceAll(Array(live.values))  // drop TTL-expired ghosts
         }
     }
 
-    /// Remember a Covalence Cloud runner session this device just dispatched, so the sidebar folds
+    /// Remember a Hydrangea Cloud runner session this device just dispatched, so the sidebar folds
     /// it under `originProjectID`. Called from the dispatch-landing path once a runner accepts.
-    func recordCovalenceDispatch(sessionID: SessionID, hostID: String, originProjectID: ProjectID) {
-        loadCovalenceMirrors()
+    func recordHydrangeaDispatch(sessionID: SessionID, hostID: String, originProjectID: ProjectID) {
+        loadHydrangeaMirrors()
         let summary = meshPeers.first(where: { $0.deviceID == hostID })?
             .sessions.first(where: { $0.sessionID == sessionID })
-        let record = CovalenceSessionMirror(
+        let record = HydrangeaSessionMirror(
             sessionID: sessionID, originProjectID: originProjectID, hostID: hostID,
             summary: summary, updatedAt: now())
-        covalenceMirrors[sessionID] = record
-        covalenceMirrorStore.upsert(record)
+        hydrangeaMirrors[sessionID] = record
+        hydrangeaMirrorStore.upsert(record)
     }
 
-    /// Keep the Covalence mirror warm from live presence and prune ended sessions. Called whenever
+    /// Keep the Hydrangea mirror warm from live presence and prune ended sessions. Called whenever
     /// the roster changes. Only sessions this device already tracks are touched — the mirror never
     /// adopts a cloud session it didn't dispatch. A tracked session absent from every connected
     /// runner (with at least one runner up to speak for it) has ended and ages out after a short
     /// grace; a longer TTL and a deleted origin project also drop it.
-    func refreshCovalenceMirrors() {
-        loadCovalenceMirrors()
-        guard !covalenceMirrors.isEmpty else { return }
+    func refreshHydrangeaMirrors() {
+        loadHydrangeaMirrors()
+        guard !hydrangeaMirrors.isEmpty else { return }
         let now = self.now()
         let anyRunnerConnected = meshPeers.contains { $0.connected && isCloudRunnerHost($0.deviceID) }
         var live: [SessionID: WireSessionSummary] = [:]
@@ -8877,8 +9006,8 @@ public final class AppStore: ConflictArbiter {
                 liveHost[wire.sessionID] = peer.deviceID
             }
         }
-        var next: [SessionID: CovalenceSessionMirror] = [:]
-        for (sid, original) in covalenceMirrors {
+        var next: [SessionID: HydrangeaSessionMirror] = [:]
+        for (sid, original) in hydrangeaMirrors {
             var record = original
             if let wire = live[sid] {
                 record.summary = wire
@@ -8889,27 +9018,27 @@ public final class AppStore: ConflictArbiter {
             }
             let projectGone = projectsByID[record.originProjectID] == nil
             let ended = anyRunnerConnected
-                && now.timeIntervalSince(record.updatedAt) > Self.covalenceMirrorEndedGrace
-            let expired = now.timeIntervalSince(record.updatedAt) > CovalenceSessionMirrorStore.staleTTL
+                && now.timeIntervalSince(record.updatedAt) > Self.hydrangeaMirrorEndedGrace
+            let expired = now.timeIntervalSince(record.updatedAt) > HydrangeaSessionMirrorStore.staleTTL
             if !(projectGone || ended || expired) { next[sid] = record }
         }
-        guard mirrorProjectionChanged(from: covalenceMirrors, to: next) else {
-            covalenceMirrors = next  // absorb timestamp-only churn without a disk write
+        guard mirrorProjectionChanged(from: hydrangeaMirrors, to: next) else {
+            hydrangeaMirrors = next  // absorb timestamp-only churn without a disk write
             return
         }
-        covalenceMirrors = next
-        covalenceMirrorStore.replaceAll(Array(next.values))
+        hydrangeaMirrors = next
+        hydrangeaMirrorStore.replaceAll(Array(next.values))
     }
 
     /// A tracked cloud session unseen on any connected runner this long is treated as ended (long
     /// enough to ride out a between-turn rebalance / transient runner drop).
-    static let covalenceMirrorEndedGrace: TimeInterval = 120
+    static let hydrangeaMirrorEndedGrace: TimeInterval = 120
 
     /// Whether two mirror tables differ in a way worth persisting — membership or a rendered summary
     /// field. Pure timestamp/lastSeq drift is ignored so frequent presence broadcasts don't thrash
     /// the defaults store.
     private func mirrorProjectionChanged(
-        from a: [SessionID: CovalenceSessionMirror], to b: [SessionID: CovalenceSessionMirror]
+        from a: [SessionID: HydrangeaSessionMirror], to b: [SessionID: HydrangeaSessionMirror]
     ) -> Bool {
         if Set(a.keys) != Set(b.keys) { return true }
         for (sid, ra) in a {
@@ -9125,13 +9254,13 @@ public final class AppStore: ConflictArbiter {
         }
         guard !items.isEmpty else { return }
         // Same storage handshake as the dashboard's stale-cache repair: this reads transcripts
-        // outside the controller/hydration funnels, so pin the ids (the compression sweep skips
-        // pinned sessions) and wait out any compression already running.
+        // outside the controller/hydration funnels, so pin the ids (storage maintenance skips
+        // pinned sessions) and wait out any maintenance already running.
         let ids = items.map(\.id)
         storagePinnedSessions.formUnion(ids)
         defer { storagePinnedSessions.subtract(ids) }
         for id in ids {
-            if let compression = sessionCompressionTasks[id] { await compression.value }
+            if let maintenance = sessionStorageMaintenanceTasks[id] { await maintenance.value }
         }
         let folded = await Task.detached(priority: .utility) {
             items.map { ($0.id, Self.workerTokenTally(transcriptPath: $0.path)) }
@@ -9288,7 +9417,7 @@ public final class AppStore: ConflictArbiter {
         useWorktree: Bool = true, auto: Bool? = nil,
         autoShip: Bool? = nil, shipBranch: String? = nil,
         attachments: [PendingAttachment] = [], ephemeral: Bool = false,
-        spawnedBy: SessionID? = nil, startRun: Bool = true, covalenceOriginDeviceID: String? = nil,
+        spawnedBy: SessionID? = nil, startRun: Bool = true, hydrangeaOriginDeviceID: String? = nil,
         inheritWorktreeFrom: Session? = nil,
         orchestraSequence: OrchestraSequencePlacement? = nil,
         orchestraBatch: OrchestraBatchPlacement? = nil,
@@ -9320,7 +9449,7 @@ public final class AppStore: ConflictArbiter {
         }
         // The chosen model drives the backend (the picker doubles as the backend selector);
         // an unrecognized SKU falls back to the project default, then Claude.
-        let backendID = BackendID.forModel(resolvedModel) ?? project.defaultBackend ?? .claudeCode
+        let backendID = HarnessRouting.resolvedBackend(forModel: resolvedModel) ?? project.defaultBackend ?? .claudeCode
         let resolvedBase = base ?? project.defaultBranch
 
         // nvrsion (NVRSION §2): the whole project shares one `nucleic/trunk` checkout — the session
@@ -9424,7 +9553,7 @@ public final class AppStore: ConflictArbiter {
             // than after the fact so it is already in place before the first turn can edit anything:
             // it also steers update-on-grant, which reconciles against the ship target (§4.5).
             shipBranch: shipBranch,
-            covalenceOriginDeviceID: covalenceOriginDeviceID,
+            hydrangeaOriginDeviceID: hydrangeaOriginDeviceID,
             createdAt: now(), updatedAt: now())
 
         // Supervisor-side Orchestra channel: spawn workers, then drive them with supervise/reply.
@@ -9786,6 +9915,21 @@ public final class AppStore: ConflictArbiter {
          OrchestrationMode.qualifiedEffortSentinel(defaultSupervisorEffort))
     }
 
+    /// The SKU a worker spawned by `parent` may not run: an Orchestra supervisor's own model.
+    ///
+    /// The fan-out's cost story only holds if the expensive model *supervises* — a worker on the
+    /// supervisor's SKU is the supervisor's price paid twice for work that didn't ask for it. It is
+    /// also quota contention: on Claude, `claude-fable-5` is metered in its own weekly window, so a
+    /// long fan-out on Fable can starve the conductor running it.
+    ///
+    /// `parent.model` is the truth of what is conducting; `defaultSupervisorModel` covers a
+    /// supervisor whose model hasn't been applied to the row yet. Nil for any non-Orchestra parent,
+    /// which is what scopes this to Orchestra — a plain chat's blocking worker is untouched.
+    func orchestraReservedWorkerModel(parent: Session) -> String? {
+        guard OrchestrationMode.isOrchestra(parent.effort) else { return nil }
+        return parent.model ?? defaultSupervisorModel
+    }
+
     /// The model + effort one worker should run at, and the routing provenance when the Intelligence
     /// router chose them.
     ///
@@ -9806,7 +9950,9 @@ public final class AppStore: ConflictArbiter {
     ///
     /// What the supervisor cannot state is a model. That stays entirely with the router, the only
     /// place that can weigh the user's connected providers, pin, and live quota — see
-    /// ``OrchestraTaskIntent``.
+    /// ``OrchestraTaskIntent``. One model is off the table before the router even looks: an
+    /// Orchestra supervisor's own SKU is reserved for it (``orchestraReservedWorkerModel``), and a
+    /// pin that lands on it is routed around rather than honored.
     ///
     /// `fallbackEffort` is what a pinned-SKU worker runs at (Orchestra's `xhigh` for a supervised
     /// worker, the parent's effort for a blocking worker); a routed worker uses the router's effort
@@ -9815,8 +9961,17 @@ public final class AppStore: ConflictArbiter {
         task: String, prompt: String, parent: Session, fallbackEffort: String?,
         intent: OrchestraTaskIntent = .unspecified
     ) -> (model: String?, effort: String?, routing: RoutingNote?) {
-        guard OrchestrationMode.isIntelligentWorkerModel(defaultOrchestraWorkerModel) else {
-            return (defaultOrchestraWorkerModel ?? parent.model, fallbackEffort, nil)
+        // The supervisor's own SKU is reserved (``orchestraReservedWorkerModel``). A pin that lands
+        // on it — or the old implicit inheritance of `parent.model` — falls through to routing
+        // rather than being blindly substituted: a per-task route is a better answer than a blunt
+        // second choice, and the router's own bypass still covers an account with nothing else.
+        let reserved = orchestraReservedWorkerModel(parent: parent)
+        let pinned = defaultOrchestraWorkerModel ?? parent.model
+        let pinnedIsReserved = reserved != nil && pinned == reserved
+        if !OrchestrationMode.isIntelligentWorkerModel(defaultOrchestraWorkerModel),
+            !pinnedIsReserved
+        {
+            return (pinned, fallbackEffort, nil)
         }
         // Fallback classification reads the short label plus the full instructions: the label carries
         // the supervisor's own summary of the subtask, often the clearest statement of the work.
@@ -9827,9 +9982,16 @@ public final class AppStore: ConflictArbiter {
             level: intent.level ?? defaultIntelligenceLevel,
             connected: connectedProviders,
             limits: intelligenceRoutingLimits,
+            excluding: reserved.map {
+                IntelligenceRouter.Exclusion(model: $0, reason: "reserved for the supervisor")
+            },
             codexPro: isCodexPro,
             fallback: (
-                parent.model ?? defaultModel ?? OrchestrationMode.intelligentWorkerFallbackModel,
+                // The fallback inherits the parent's model — except when that is the reserved one,
+                // which would smuggle the supervisor's SKU back in by the one door routing can't
+                // close.
+                (reserved == nil ? parent.model : nil) ?? defaultModel
+                    ?? OrchestrationMode.intelligentWorkerFallbackModel,
                 fallbackEffort ?? EffortLadder.fallbackEffort
             ))
         return (resolution.model, resolution.effort, RoutingNote(resolution))
@@ -11385,18 +11547,19 @@ public final class AppStore: ConflictArbiter {
         }
         persistedSessionRecords[id] = nil
         persistedPendingApprovals[id] = nil
+        runtimePruneCheckedUpdates[id] = nil
+        runtimePrunePendingUpdates[id] = nil
         sessionActivities[id] = nil  // nothing left to be doing anything
         workerTokenTallies[id] = nil  // …and nothing left to have cost anything
         controllerHydrationTasks.removeValue(forKey: id)?.cancel()
-        nashEvents.forget(sessionID: id)  // the shell feed is keyed by session; nothing can view it now
+        hydrashellEvents.forget(sessionID: id)  // the shell feed is keyed by session; nothing can view it now
         forgetShipState(id)
         try? await database.deleteSession(id: id)
         // Delete is permanent — drop the transcript files (jsonl + render sidecars + agent home),
-        // the compressed archive if the storage sweep packed them away, and any Carbon-mirror
-        // copy this Mac cached from a peer; none is reachable once the DB row is gone. (An
-        // in-flight compression of this very session is waited out first so tar can't re-create
-        // the archive after the removal below.)
-        if let compression = sessionCompressionTasks[id] { await compression.value }
+        // the compressed archive if the storage sweep packed them away, and any Hydrangea-mirror
+        // copy this Mac cached from a peer; none is reachable once the DB row is gone. In-flight
+        // storage maintenance is waited out first so it cannot mutate/re-create files afterward.
+        if let maintenance = sessionStorageMaintenanceTasks[id] { await maintenance.value }
         let sessionDir = transcriptsDir.appendingPathComponent(id.rawValue, isDirectory: true)
         try? FileManager.default.removeItem(at: sessionDir)
         try? FileManager.default.removeItem(
@@ -11692,8 +11855,9 @@ public final class AppStore: ConflictArbiter {
                 // threshold is far coarser (an hour at the shortest), so a minute's
                 // granularity is plenty and avoids a second timer.
                 await self?.sweepArchivedWorktrees()
-                // As does compressing long-idle chats' session storage (a day at the
-                // shortest, and off entirely unless the app pushed an interval)…
+                // As do pruning regenerable Codex runtime caches and compressing long-idle
+                // session storage (a day at the shortest)…
+                await self?.sweepPrunableSessionRuntime()
                 await self?.sweepCompressibleSessionStorage()
                 // …and retention over archived chats' data (a month at the shortest, opt-in).
                 await self?.sweepExpiredSessionData()
@@ -11796,6 +11960,71 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
+    /// Archive listing itself decompresses the gzip stream, so bound both discovery and mutation.
+    /// Rewriting two legacy archives at a time avoids multiplying their temporary expanded size;
+    /// positive probes beyond that cap stay cached for the next minute's pass.
+    private static let maxRuntimeChecksPerSweep = 8
+    private static let maxRuntimePrunesPerSweep = 2
+
+    /// Migrate historic inactive sandbox storage after the configured idle window. Uncompressed
+    /// homes are pruned in place; legacy whole-session archives are unpacked, pruned, and re-packed
+    /// so existing installations benefit without wiping sessions or permanently expanding packed
+    /// ones. This deliberately runs on Optimized-storage Macs as well as All-Copies Macs.
+    func sweepPrunableSessionRuntime() async {
+        guard let interval = sessionRuntimePruneInterval else { return }
+        let cutoff = now().addingTimeInterval(-interval)
+        let transferring = Set((try? await database.allActiveTransfers())?.map(\.sessionID) ?? [])
+        let allSessions = (try? await database.loadAllSessions()) ?? []
+        let unchecked = allSessions.filter {
+            $0.updatedAt <= cutoff && runtimePruneCheckedUpdates[$0.id] != $0.updatedAt
+                && runtimePrunePendingUpdates[$0.id] != $0.updatedAt
+        }.prefix(Self.maxRuntimeChecksPerSweep)
+        // Hundreds of cold homes can mean thousands of stats, and archived homes require a gzip
+        // listing. Probe off-main once per persisted update stamp; the actor-owned safety gate is
+        // repeated immediately before any mutation starts.
+        let checks = await Task.detached(priority: .background) {
+            unchecked.map { session -> (SessionID, Bool) in
+                let dir = URL(fileURLWithPath: session.transcriptPath).deletingLastPathComponent()
+                return (session.id,
+                    SessionStorageArchiver.containsPrunableCodexRuntime(sessionDir: dir))
+            }
+        }.value
+        let prunable = Set(checks.compactMap { $0.1 ? $0.0 : nil })
+        for session in unchecked {
+            if prunable.contains(session.id) {
+                runtimePrunePendingUpdates[session.id] = session.updatedAt
+            } else {
+                runtimePruneCheckedUpdates[session.id] = session.updatedAt
+            }
+        }
+        var started = 0
+        for session in allSessions
+        where runtimePrunePendingUpdates[session.id] == session.updatedAt
+        {
+            guard started < Self.maxRuntimePrunesPerSweep else { break }
+            guard let dir = eligibleSessionStorageDirectory(
+                    for: session, transferring: transferring, allowingArchive: true)
+            else { continue }
+
+            let id = session.id
+            sessionStorageMaintenanceTasks[id] = Task { [weak self] in
+                let succeeded = await Task.detached(priority: .background) {
+                    do {
+                        return try SessionStorageArchiver.pruneHistoricCodexRuntime(sessionDir: dir)
+                    } catch {
+                        return false
+                    }
+                }.value
+                if succeeded {
+                    self?.runtimePruneCheckedUpdates[id] = session.updatedAt
+                    self?.runtimePrunePendingUpdates[id] = nil
+                }
+                self?.sessionStorageMaintenanceTasks[id] = nil
+            }
+            started += 1
+        }
+    }
+
     /// The most storage compressions one sweep pass may start. Each is a background `tar` of a
     /// whole session directory, so the first pass after enabling the policy — potentially facing
     /// hundreds of eligible sessions — trickles through them a few per minute instead of pinning
@@ -11806,11 +12035,11 @@ public final class AppStore: ConflictArbiter {
     /// `sessions/<id>/` directory of every chat that's been idle past
     /// `sessionStorageCompressionInterval` into `sessions/<id>.tar.gz` — transcripts and seeded
     /// agent homes are the redundant text gzip collapses ~10×, and at thousands of sessions they
-    /// are what balloons this Mac's storage (the app pushes an interval only in Carbon's
+    /// are what balloons this Mac's storage (the app pushes an interval only in Hydrangea's
     /// "All Copies" role, where that burden is heaviest).
     ///
     /// Eligibility is deliberately strict, because tar must never run under a live reader:
-    /// no live controller (so no turn, no Carbon producer, no writer), no hydration in flight
+    /// no live controller (so no turn, no Hydrangea producer, no writer), no hydration in flight
     /// or queued (startup pool), not the open chat, not pinned by an out-of-funnel reader
     /// (mesh serving / dashboard repair), not mid-transfer, not ephemeral (scratch chats have
     /// their own discard lifecycle), and idle since `updatedAt`. Everything that can *start*
@@ -11839,7 +12068,7 @@ public final class AppStore: ConflictArbiter {
 
     /// Start one session's storage compression if every safety guard passes; returns whether a
     /// tar was actually launched. The guard set is what lets tar run unsupervised: never the
-    /// open chat, never one with a live controller (a turn, a writer, the Carbon producer),
+    /// open chat, never one with a live controller (a turn, a writer, the Hydrangea producer),
     /// never one whose hydration is in flight or queued (startup pool), never one an
     /// out-of-funnel reader has pinned (mesh serving / dashboard repair), never mid-transfer,
     /// never a scratch chat (their discard-on-close lifecycle owns those files), and only the
@@ -11853,29 +12082,45 @@ public final class AppStore: ConflictArbiter {
         _ session: Session, transferring: Set<SessionID>
     ) -> Bool {
         let id = session.id
-        guard id != openSessionID,
-              controllers[id] == nil,
-              controllerHydrationTasks[id] == nil,
-              startupHydrationSessions[id] == nil,
-              sessionCompressionTasks[id] == nil,
-              !storagePinnedSessions.contains(id),
-              !transferring.contains(id),
-              session.projectID != Self.ephemeralProjectID
+        guard let dir = eligibleSessionStorageDirectory(
+            for: session, transferring: transferring)
         else { return false }
-        let dir = URL(fileURLWithPath: session.transcriptPath).deletingLastPathComponent()
-        guard dir.lastPathComponent == id.rawValue,
-              FileManager.default.fileExists(atPath: dir.path)
-        else { return false }
-        sessionCompressionTasks[id] = Task { [weak self] in
+        sessionStorageMaintenanceTasks[id] = Task { [weak self] in
             // Best-effort: a failed tar leaves the directory authoritative and the next
             // pass retries. Detached so neither the archive I/O nor gzip runs a single
             // cycle on the main actor.
             await Task.detached(priority: .background) {
                 try? SessionStorageArchiver.compress(sessionDir: dir)
             }.value
-            self?.sessionCompressionTasks[id] = nil
+            self?.sessionStorageMaintenanceTasks[id] = nil
         }
         return true
+    }
+
+    /// Shared safety gate for every inactive-session filesystem mutation. All state checks happen
+    /// on the main actor, where readers register their hydration/pin/open interest; the caller
+    /// installs `sessionStorageMaintenanceTasks[id]` in the same actor slice before yielding.
+    private func eligibleSessionStorageDirectory(
+        for session: Session,
+        transferring: Set<SessionID>,
+        allowingArchive: Bool = false
+    ) -> URL? {
+        let id = session.id
+        guard id != openSessionID,
+              controllers[id] == nil,
+              controllerHydrationTasks[id] == nil,
+              startupHydrationSessions[id] == nil,
+              sessionStorageMaintenanceTasks[id] == nil,
+              !storagePinnedSessions.contains(id),
+              !transferring.contains(id),
+              session.projectID != Self.ephemeralProjectID
+        else { return nil }
+        let dir = URL(fileURLWithPath: session.transcriptPath).deletingLastPathComponent()
+        guard dir.lastPathComponent == id.rawValue,
+              FileManager.default.fileExists(atPath: dir.path)
+                || (allowingArchive && SessionStorageArchiver.isArchived(sessionDir: dir))
+        else { return nil }
+        return dir
     }
 
     /// The most retention deletions one sweep pass performs. Each is a full `deleteSession`
@@ -11888,14 +12133,14 @@ public final class AppStore: ConflictArbiter {
     /// archived chat's data can sit on disk once `sessionDataRetentionInterval` is set — it's
     /// opt-in, "Never" by default (see that property's doc). A favorited or currently-open
     /// chat is always spared, as is anything mid-transfer. What happens to an eligible chat
-    /// depends on the Mac's Carbon storage role (`carbonFullStorageEnabled`):
+    /// depends on the Mac's Hydrangea storage role (`hydrangeaFullStorageEnabled`):
     ///   • full-storage ("All Copies") — the chat's storage is compressed in place through the
     ///     same guarded path the idle-compression sweep uses; nothing is ever deleted, since
     ///     full-storage means the user wants everything kept and recoverable. (On these Macs
     ///     the idle sweep has usually packed the chat long before retention comes due — this
     ///     branch is the backstop for chats that dodged it.)
     ///   • optimized (default) — the chat is deleted outright via `deleteSession`, which also
-    ///     removes its transcript files, compressed archive, and any local Carbon-mirror copy.
+    ///     removes its transcript files, compressed archive, and any local Hydrangea-mirror copy.
     ///     This is the literal "delete archived chats after N" the setting promises.
     /// Candidates come from `database.loadAllSessions()` for the same reason the other storage
     /// sweeps' do: archived projects' chats must stay reachable here.
@@ -11910,7 +12155,7 @@ public final class AppStore: ConflictArbiter {
                   session.archived, !session.favorite,
                   let archivedAt = session.archivedAt, archivedAt <= cutoff
             else { continue }
-            if carbonFullStorageEnabled {
+            if hydrangeaFullStorageEnabled {
                 beginSessionStorageCompression(session, transferring: transferring)
             } else if deleted < Self.maxRetentionDeletionsPerSweep {
                 await deleteSession(session.id)
@@ -12119,10 +12364,10 @@ public final class AppStore: ConflictArbiter {
                 }
                 // Mesh dispatch: the active-session count changed — refresh the presence card.
                 publishRunnerPresence()
-                // Covalence: a turn just ended — the between-turn window where a managed session may
+                // Hydrangea: a turn just ended — the between-turn window where a managed session may
                 // move to a strictly better host. Debounced; no-ops when nothing here is managed.
                 if contextSwitchPreparationTokens[sessionID] == nil {
-                    scheduleCovalenceRebalanceSweep()
+                    scheduleHydrangeaRebalanceSweep()
                 }
                 if !finished.waitingOnBackground,
                    contextSwitchPreparationTokens[sessionID] == nil
@@ -12186,7 +12431,7 @@ public final class AppStore: ConflictArbiter {
             }
             // The closing bookend to `needsApproval`: a user answered an approval — approved/denied it
             // or answered its question. Cast it onto the mesh (fleet feed, mesh-wide) and log a
-            // structural diagnostics row so both halves of the exchange show in the Covalence Mesh
+            // structural diagnostics row so both halves of the exchange show in the Hydrangea Mesh
             // Viewer. Sentinel resolvers (session teardown's "system" deny, an always-rule) aren't user
             // responses — skip them so the feed only reflects deliberate human answers.
             if case .approvalResolved(let res) = event.kind {
@@ -12267,16 +12512,16 @@ public final class AppStore: ConflictArbiter {
             await loadDashboard()
             broadcast(.dashboard(await dashboardSnapshot()))
         }
-        // Carbon (CARBON_SHARDING §6.4, D8): a turn boundary ALWAYS snapshots — capture this
+        // Hydrangea (HYDRANGEA_SHARDING §6.4, D8): a turn boundary ALWAYS snapshots — capture this
         // session's fresh state now rather than waiting out the cadence, so the mesh-durable
         // copy reflects the turn the user just watched finish. Off the ingest hot path.
-        if sawRunFinished, carbonTicker != nil {
+        if sawRunFinished, hydrangeaTicker != nil {
             Task { [weak self] in
                 guard let self else { return }
-                if let input = await self.carbonSessionInputs()
+                if let input = await self.hydrangeaSessionInputs()
                     .first(where: { $0.sessionID == sessionID.rawValue })
                 {
-                    await self.carbonService.tickSession(input)
+                    await self.hydrangeaService.tickSession(input)
                 }
             }
         }
@@ -12324,9 +12569,19 @@ public final class AppStore: ConflictArbiter {
            ContinuousClock.now - last < Self.openDisplayRefreshInterval {
             // Inside the window — one pending flush covers every event that lands here.
             guard openDisplayCatchUpTask == nil else { return }
+            openDisplayCatchUpGeneration &+= 1
+            let generation = openDisplayCatchUpGeneration
             openDisplayCatchUpTask = Task { [weak self] in
-                try? await Task.sleep(for: Self.openDisplayRefreshInterval)
-                guard let self else { return }
+                do {
+                    try await Task.sleep(for: Self.openDisplayRefreshInterval)
+                } catch {
+                    // A chat switch cancels this session-scoped flush. Do not let the cancelled
+                    // task clear or otherwise interfere with a replacement task for the new chat.
+                    return
+                }
+                guard !Task.isCancelled, let self,
+                      self.openDisplayCatchUpGeneration == generation
+                else { return }
                 self.openDisplayCatchUpTask = nil
                 guard let controller = self.controllers[sessionID] else { return }
                 await self.refreshOpenDisplayNow(sessionID, controller)
@@ -12393,7 +12648,7 @@ public final class AppStore: ConflictArbiter {
         // compression still finishing (the sweep never *starts* one for the open chat), then
         // restore off-main. Hydration's own unpack would also get there, but doing it here too
         // lets the fast preview path work instead of silently falling back to an empty pane.
-        if let compression = sessionCompressionTasks[sessionID] { await compression.value }
+        if let maintenance = sessionStorageMaintenanceTasks[sessionID] { await maintenance.value }
         let sessionDir = transcriptURL.deletingLastPathComponent()
         if SessionStorageArchiver.isArchived(sessionDir: sessionDir) {
             await Task.detached(priority: .userInitiated) {
@@ -12604,7 +12859,7 @@ public final class AppStore: ConflictArbiter {
 
         // Readiness is the critical edge: let SwiftUI project, warm the visible Markdown tail,
         // and install the scroll surface before doing whole-history summary bookkeeping or
-        // unrelated sidebar/Nash restoration on the main actor.
+        // unrelated sidebar/Hydrashell restoration on the main actor.
         await Task.yield()
         if let settled = openTranscriptSettledHistory {
             let hydrated = await Task.detached(priority: .utility) {
@@ -12636,7 +12891,7 @@ public final class AppStore: ConflictArbiter {
         if !hasCachedSummary { regenerateSummary() }
 
         // These restore auxiliary UI state but do not affect transcript completeness. Keeping
-        // them after readiness prevents an unread-marker write or a large Nash event-log read from
+        // them after readiness prevents an unread-marker write or a large Hydrashell event-log read from
         // leaving the transcript canvas blank. Each guard also makes a quick session switch cheap.
         guard !Task.isCancelled, sessionID == openSessionID else { return }
         await clearAutoShipFailedSeen(sessionID)
@@ -12644,7 +12899,7 @@ public final class AppStore: ConflictArbiter {
         let seenSnapshot = await controller.snapshot
         await reconcileUnseenCompletion(sessionID, seenSnapshot)
         guard !Task.isCancelled, sessionID == openSessionID else { return }
-        await nashEvents.hydrate(sessionID: sessionID)
+        await hydrashellEvents.hydrate(sessionID: sessionID)
     }
 
     // MARK: - Open a remote (peer Mac) session (mesh session sync)
@@ -12665,14 +12920,14 @@ public final class AppStore: ConflictArbiter {
             return
         }
         // The owning device isn't in the live roster. That's the *normal* state for the seconds
-        // between launch and the mesh reconnecting — Covalence rows render from the persisted
+        // between launch and the mesh reconnecting — Hydrangea rows render from the persisted
         // mirror first (`foldedCloudSessions`), so they're on screen and clickable before any peer
         // presence lands — and the permanent state for a runner that never came back. Opening must
         // never be a silent no-op here: selection is origin-qualified on `openHostID`, so returning
         // without touching state leaves the row un-highlighted and the pane unchanged, which reads
         // as a dead app. Open it anyway from whatever summary we hold; `streamRemoteSession` renders
         // the on-disk transcript mirror read-only and heals live if the owner reconnects.
-        if let cached = covalenceMirrors[summary.id]?.summary {
+        if let cached = hydrangeaMirrors[summary.id]?.summary {
             openRemoteSession(cached, on: hostID)
         } else {
             openRemoteSession(Self.remoteSession(from: summary), on: hostID)
@@ -12695,7 +12950,7 @@ public final class AppStore: ConflictArbiter {
 
     /// The shared wiring behind both remote-open entries: the live-roster one above, and
     /// `openSession`'s cached-row fallback, which has no wire summary to hand (its row was
-    /// restored from the Covalence mirror before the mesh reconnected).
+    /// restored from the Hydrangea mirror before the mesh reconnected).
     private func openRemoteSession(_ session: Session, on deviceID: String) {
         let sameSelection = openSessionID == session.id
         openSessionID = session.id              // didSet resets state + routes if resolvable
@@ -12851,7 +13106,7 @@ public final class AppStore: ConflictArbiter {
     /// `streamRemoteSession`'s `.reverted` branch; this keeps the persistent mirror in step even for
     /// sessions that aren't being viewed. Best-effort — a rewrite failure leaves the stale mirror,
     /// which the next epoch-mismatch heal or full refetch overwrites.
-    private func applyPeerRevert(
+    func applyPeerRevert(
         _ sessionID: SessionID, throughSeq: UInt64, revertEpoch: UInt64?, from deviceID: String
     ) async {
         _ = try? await mirrorStore.truncate(
@@ -14660,16 +14915,21 @@ public final class AppStore: ConflictArbiter {
 
     // MARK: - Sync server lifecycle (iPhone remote access)
 
-    /// Start remote access on launch. Covalence is a mandatory, always-on feature, so this starts
+    var hydrangeaNodePairedStoreURL: URL {
+        transcriptsDir.deletingLastPathComponent()
+            .appendingPathComponent("paired-devices.json")
+    }
+
+    /// Start remote access on launch. Hydrangea is a mandatory, always-on feature, so this starts
     /// the sync server unconditionally — there is no user toggle to gate it. Called once from the
     /// app's startup task; needed on every launch because the sync server's running state is
     /// in-memory only and the process relaunches on each Sparkle auto-update. Safe to await off the
     /// main startup path — the tailnet branch can block on a browser login for minutes, and
     /// `startSyncServer` is single-flight.
     public func resumeRemoteAccess() async {
-        // Carbon (D17, mandatory): the producer runs from launch, mesh or no mesh — local
+        // Hydrangea (D17, mandatory): the producer runs from launch, mesh or no mesh — local
         // snapshots alone bound the crash-loss window and power the restore browser.
-        startCarbonProducer()
+        startHydrangeaProducer()
         await startSyncServer()
     }
 
@@ -14681,6 +14941,18 @@ public final class AppStore: ConflictArbiter {
     /// node login for seconds, and a toggle-off or method change during that window is
     /// honored at the commit point).
     public func startSyncServer(additionalListeners: [any SyncListener] = []) async {
+        switch hydrangeaNodeRollout {
+        case .legacy:
+            await legacyStartSyncServer(additionalListeners: additionalListeners)
+        case .server, .client, .replicationProducer:
+            let node = hydrangeaNodeForStart(additionalListeners: additionalListeners)
+            await node.restartTransports(resolvedHydrangeaTransportSelection())
+            await node.start()
+            await foldHydrangeaNode(snapshot: await node.diagnostics.serverSnapshot())
+        }
+    }
+
+    private func legacyStartSyncServer(additionalListeners: [any SyncListener] = []) async {
         guard syncHost == nil, !syncStartInFlight else {
             // A follow-up start while one is already in flight supersedes any stop that raced
             // in between (restartIfRunning's stop→start pair landing mid-start): the in-flight
@@ -14696,7 +14968,8 @@ public final class AppStore: ConflictArbiter {
             syncStopRequested = false
         }
         if syncHostName == "Mac" { syncHostName = Host.current().localizedName ?? "Mac" }
-        let identity = HostIdentityStore.loadOrCreate()
+        let identity = Self.hydrangeaLegacyIdentityLoaderOverride?()
+            ?? HostIdentityStore.loadOrCreate()
         syncHostID = identity.hostID
         // Persist paired-device pins to disk so they survive a sync-server restart (notably a
         // canary auto-update relaunch); an in-memory store forgot every phone on each launch,
@@ -14719,7 +14992,7 @@ public final class AppStore: ConflictArbiter {
         while true {
             var enabled = SyncTransportSetting.resolveEnabled()
             // Cloud lock-screen approvals (SyncedSettings.resolveApprovalsViaCloud) require this
-            // Mac to be reachable in the relay room, so force the Covalence data-path
+            // Mac to be reachable in the relay room, so force the Hydrangea data-path
             // on whenever the account opted in — the macOS Settings checkbox locks to match, and
             // the phone routes Live-Activity approvals relay-first.
             if UserDefaults.standard.bool(forKey: SyncedSettings.resolveApprovalsViaCloudKey) {
@@ -14865,7 +15138,7 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
-    /// Enroll with the Covalence Relay (X25519 proof-of-possession, mesh P2) and open
+    /// Enroll with the Hydrangea Relay (X25519 proof-of-possession, mesh P2) and open
     /// this Mac's room socket. The first connect is awaited so the healthy case commits
     /// green immediately — but a miss (relay unreachable, launch-time network churn: the
     /// dial deliberately races LAN/tailnet bring-up) comes back as the status-row string
@@ -14927,7 +15200,7 @@ public final class AppStore: ConflictArbiter {
         return try? await relayAccess.mintMembership(deviceID: deviceID)
     }
 
-    /// The Settings→pool client (docs/COVALENCE_RUNNER.md §0.2 item 4): PoP-enrolls this Mac's
+    /// The Settings→pool client (docs/HYDRANGEA_RUNNER.md §0.2 item 4): PoP-enrolls this Mac's
     /// runner pool and drives provision / knob pushes / the status list. Lazily built, and
     /// rebuilt when the dev control-URL override changes so the Settings field takes effect
     /// without a relaunch.
@@ -14965,16 +15238,16 @@ public final class AppStore: ConflictArbiter {
     /// revoked, which stops the dialer's reconnect loop (and with it the relay-presence wake
     /// nudges against a room no boot will ever serve again). `lastSeenAt` can't drive this: it
     /// only updates on connect, so a long-lived connection that drops would look instantly old.
-    private var cloudPeerDisconnectedSince: [String: Date] = [:]
+    var cloudPeerDisconnectedSince: [String: Date] = [:]
     /// Pending delayed prune of aged cloud tombstones; single-flight, re-armed while any
     /// disconnected cloud peer is still inside its grace window.
-    private var cloudTombstonePruneTask: Task<Void, Never>?
+    var cloudTombstonePruneTask: Task<Void, Never>?
     /// How long a disconnected cloud runner identity is kept before its tombstone is revoked —
     /// long enough that a transient relay drop reconnects first (reconnect backoff caps at
     /// 30 s), short enough that dead identities stop being dialed promptly.
     static let cloudRunnerRevokeGrace: TimeInterval = 300
 
-    /// Whether a Covalence Cloud runner is presence-live on the mesh right now (a connected
+    /// Whether a Hydrangea Cloud runner is presence-live on the mesh right now (a connected
     /// `.cloud` peer). Drives "is a runner already up?" decisions in the auto-provision paths.
     public var hasLiveCloudRunnerPeer: Bool {
         runnerPresenceByHost.contains { hostID, presence in
@@ -14983,14 +15256,14 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
-    /// Whether `hostID` is a Covalence Cloud runner (a `.cloud` presence peer, never this device).
-    /// The sidebar folds only cloud-runner sessions under their origin project; a Covalence chat
+    /// Whether `hostID` is a Hydrangea Cloud runner (a `.cloud` presence peer, never this device).
+    /// The sidebar folds only cloud-runner sessions under their origin project; a Hydrangea chat
     /// that lands on a peer Mac keeps that Mac's own project section.
     func isCloudRunnerHost(_ hostID: String) -> Bool {
         hostID != castOriginID && runnerPresenceByHost[hostID]?.kind == .cloud
     }
 
-    /// How many Covalence Cloud runner peers are presence-live right now. Each runner is its own
+    /// How many Hydrangea Cloud runner peers are presence-live right now. Each runner is its own
     /// `.cloud` mesh peer, so this is the current fleet size — the demand-driven scale-up boots one
     /// more (up to `RunnerSettings.maxRunners`) only while this is below the cap.
     public var liveCloudRunnerCount: Int {
@@ -15001,8 +15274,8 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
-    /// Ensure one more Covalence Cloud runner is in the mesh, hands-free
-    /// (docs/COVALENCE_RUNNER.md §3). First choice is **adoption**: a live runner whose mesh
+    /// Ensure one more Hydrangea Cloud runner is in the mesh, hands-free
+    /// (docs/HYDRANGEA_RUNNER.md §3). First choice is **adoption**: a live runner whose mesh
     /// identity nobody has paired (a wake-hook reboot's fresh identity) is joined in place.
     /// Otherwise provision one more runner (demand-driven scale-up, up to
     /// `RunnerSettings.maxRunners`) → wait for that runner's first heartbeat → pull a one-time
@@ -15040,7 +15313,7 @@ public final class AppStore: ConflictArbiter {
             guard let booted = try await client.provision() else {
                 // The pool is already at the `maxRunners` cap — not an error, just no room to grow.
                 runnerProvisionPhase = .failed(
-                    "The Covalence Cloud runner fleet is at its maximum. Raise “Maximum runners” in "
+                    "The Hydrangea Cloud runner fleet is at its maximum. Raise “Maximum runners” in "
                     + "Settings to add another.")
                 return false
             }
@@ -15122,7 +15395,7 @@ public final class AppStore: ConflictArbiter {
         return false
     }
 
-    /// Per-boot identity rotation (docs/COVALENCE_RUNNER.md §3: the runner's Noise private key
+    /// Per-boot identity rotation (docs/HYDRANGEA_RUNNER.md §3: the runner's Noise private key
     /// stays inside its ephemeral container) means a runner that stops or is rebooted leaves its
     /// prior identity an offline tombstone that can never reconnect. Revoke every disconnected
     /// `.cloud` peer that has been observed disconnected past ``cloudRunnerRevokeGrace`` — this
@@ -15153,7 +15426,7 @@ public final class AppStore: ConflictArbiter {
     /// Fold a presence update into the cloud-tombstone bookkeeping: stamp a `.cloud` peer the
     /// first time it's observed disconnected, clear it on reconnect, and arm the delayed prune
     /// while any stamp is outstanding. Called from the peer-presence stream.
-    private func trackCloudRunnerDisconnects(_ peers: [PeerClient.PeerPresence]) {
+    func trackCloudRunnerDisconnects(_ peers: [PeerClient.PeerPresence]) {
         var outstanding = false
         for peer in peers where peer.kind == .cloud {
             if peer.connected {
@@ -15185,7 +15458,7 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// The runner-pool credential this device holds, for the post-hello mesh push
-    /// (`HostMsg.runnerPoolCredential` — COVALENCE_RUNNER item 4).
+    /// (`HostMsg.runnerPoolCredential` — HYDRANGEA_RUNNER item 4).
     public func runnerPoolCredential() async -> WireRunnerPoolCredential? {
         guard let credential = RunnerPoolCredentialStore.load() else { return nil }
         return WireRunnerPoolCredential(
@@ -15193,12 +15466,12 @@ public final class AppStore: ConflictArbiter {
             url: credential.url, updatedAt: credential.updatedAt)
     }
 
-    /// The runner's credential-mesh receiving half (COVALENCE_RUNNER §6, item 5): set by
+    /// The runner's credential-mesh receiving half (HYDRANGEA_RUNNER §6, item 5): set by
     /// nucleicd at boot; nil on a cockpit Mac. Gates `canReceiveSealedCredentials`, the
     /// post-hello `credentialNeeded` push, and the landing of provisioned records.
     public var runnerCredentialVault: RunnerCredentialVault?
 
-    // MARK: Intelligence delegation (COVALENCE_RUNNER §5, item 6)
+    // MARK: Intelligence delegation (HYDRANGEA_RUNNER §5, item 6)
 
     /// The mesh-wide AFM queue: connected devices that advertised `canProvideIntelligence`
     /// register as workers, and the mesh-mode provider (`DelegatedIntelligenceProvider.mesh`)
@@ -15243,7 +15516,7 @@ public final class AppStore: ConflictArbiter {
         return WireCredentialNeed(kinds: [], sealingPublicKey: key)
     }
 
-    /// A connected device offered AFM execution (COVALENCE_RUNNER §5) — enroll it in the mesh
+    /// A connected device offered AFM execution (HYDRANGEA_RUNNER §5) — enroll it in the mesh
     /// intelligence queue. Harmless on a host that never delegates (nothing ever submits).
     public func intelligenceWorkerConnected(
         deviceID: String, connectionID: String, profile: IntelligenceWorkerProfile,
@@ -15267,7 +15540,7 @@ public final class AppStore: ConflictArbiter {
         await meshIntelligence.receiveResult(result, from: deviceID)
     }
 
-    /// Land credential records a device sealed to this runner's key (COVALENCE_RUNNER §6).
+    /// Land credential records a device sealed to this runner's key (HYDRANGEA_RUNNER §6).
     /// A record that fails to open (sealed to a stale key, replayed AAD) or has no landing
     /// path is skipped — the rest still land; the device re-answers a future `credentialNeeded`.
     public func receiveCredentialProvision(
@@ -15306,7 +15579,7 @@ public final class AppStore: ConflictArbiter {
         await rebroadcastAgentAuthStatus()
     }
 
-    /// Devices that shared a `CredentialManifest` (COVALENCE_RUNNER §6): their sealing key (so
+    /// Devices that shared a `CredentialManifest` (HYDRANGEA_RUNNER §6): their sealing key (so
     /// the runner can mirror a rotation back) and the refresh leases they gossiped. Runner side.
     private struct DeviceCredentialRecord {
         var sealingKey: Data?
@@ -15315,7 +15588,7 @@ public final class AppStore: ConflictArbiter {
     private var deviceCredentialManifests: [String: DeviceCredentialRecord] = [:]
     /// Per-kind digest of the credential last mirrored back, so only an actual rotation pushes
     /// a `credentialUpdate` (a device's Keychain isn't re-written every sweep).
-    private var credentialMirrorDigests: [CredentialKind: String] = [:]
+    var credentialMirrorDigests: [CredentialKind: String] = [:]
 
     /// A device told the runner what it holds + its sealing key (`ClientMsg.credentialManifest`).
     /// Record it so the runner can mirror a refreshed credential back, and fold its leases into
@@ -15392,7 +15665,7 @@ public final class AppStore: ConflictArbiter {
         await rebroadcastAgentAuthStatus()
     }
 
-    /// The elected refresher for `kind` across the group (COVALENCE_RUNNER §6): arbitrate every
+    /// The elected refresher for `kind` across the group (HYDRANGEA_RUNNER §6): arbitrate every
     /// device's gossiped leases with `CredentialRefreshLease.merged` (stable — earliest live
     /// claim wins), so at most one device advances a rotating refresh token. Nil ⇒ no live lease
     /// (the runner's own session CLI is then the de-facto refresher, and newest-wins mirror-back
@@ -15408,7 +15681,7 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// Mirror any credential the runner's session CLI *refreshed* this turn back to connected
-    /// devices, sealed to each device's key (COVALENCE_RUNNER §6 — the `syncClaudeLoginBack`
+    /// devices, sealed to each device's key (HYDRANGEA_RUNNER §6 — the `syncClaudeLoginBack`
     /// analogue). Gated on a digest change per kind, so an unchanged credential never re-writes
     /// a device's Keychain. Runner side; driven by a periodic sweep in nucleicd.
     public func mirrorRefreshedCredentials() async {
@@ -15434,7 +15707,7 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// The credential kinds this Mac can currently provide to a runner over the mesh
-    /// (COVALENCE_RUNNER §6, item 5) — what a `credentialNeeded` from a runner would be
+    /// (HYDRANGEA_RUNNER §6, item 5) — what a `credentialNeeded` from a runner would be
     /// answered with. Drives the Settings "shared with runners" list.
     ///
     /// Async because it reads the local Keychain: `SecItemCopyMatching` is a synchronous
@@ -15451,9 +15724,9 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// A runner mirrored a rotated credential back and it was written into this Mac's source of
-    /// truth (`credentialUpdate` — COVALENCE_RUNNER §6). Log for now; a future slice refreshes
+    /// truth (`credentialUpdate` — HYDRANGEA_RUNNER §6). Log for now; a future slice refreshes
     /// any live sandbox seeding. Hop to the actor so callers can be nonisolated closures.
-    private func noteCredentialUpdateLanded(_ kinds: [CredentialKind]) {
+    func noteCredentialUpdateLanded(_ kinds: [CredentialKind]) {
         lastError = nil  // touch the actor; no user-facing surface yet
         print("nucleic: credential update landed from runner: \(kinds.map(\.rawValue).joined(separator: ", "))")
     }
@@ -15515,6 +15788,16 @@ public final class AppStore: ConflictArbiter {
     /// finds the node already registered and just binds its listener. A no-op while a sync
     /// start is already in flight (that path brings the node up itself).
     public func startTailnetNode() async {
+        switch hydrangeaNodeRollout {
+        case .legacy:
+            await legacyStartTailnetNode()
+        case .server, .client, .replicationProducer:
+            await hydrangeaNodeForStart(additionalListeners: [])
+                .restartTransports(resolvedHydrangeaTransportSelection())
+        }
+    }
+
+    private func legacyStartTailnetNode() async {
         guard TailnetSupport.isBuiltIn, !syncStartInFlight else { return }
         syncTransportHealth[.tailnet] = nil
         do {
@@ -15532,6 +15815,16 @@ public final class AppStore: ConflictArbiter {
     /// remote access is off. A no-op once remote access is running — the sync server owns the
     /// node's lifecycle then, and `stopSyncServer` tears it down.
     public func stopTailnetNode() async {
+        switch hydrangeaNodeRollout {
+        case .legacy:
+            await legacyStopTailnetNode()
+        case .server, .client, .replicationProducer:
+            await hydrangeaNodeForStart(additionalListeners: [])
+                .restartTransports(resolvedHydrangeaTransportSelection())
+        }
+    }
+
+    private func legacyStopTailnetNode() async {
         guard !syncRunning, syncTailnetListener == nil else { return }
         await TailnetNode.shared.stop()
         tailnetStatus = nil
@@ -15540,6 +15833,17 @@ public final class AppStore: ConflictArbiter {
     }
 
     public func stopSyncServer() async {
+        switch hydrangeaNodeRollout {
+        case .legacy:
+            await legacyStopSyncServer()
+        case .server, .client, .replicationProducer:
+            guard let hydrangeaNode else { return }
+            await hydrangeaNode.stop()
+            await foldHydrangeaNode(snapshot: await hydrangeaNode.diagnostics.serverSnapshot())
+        }
+    }
+
+    private func legacyStopSyncServer() async {
         // A start may be mid-flight (node login); it checks this at its commit point and
         // abandons what it brought up.
         if syncStartInFlight { syncStopRequested = true }
@@ -15555,9 +15859,9 @@ public final class AppStore: ConflictArbiter {
         transcriptSyncTicker?.cancel()
         transcriptSyncTicker = nil
         transcriptSyncCoordinator = nil
-        // Carbon: replication dies with the mesh; the producer keeps running (mandatory, D17
+        // Hydrangea: replication dies with the mesh; the producer keeps running (mandatory, D17
         // — a mesh of one still snapshots locally).
-        carbonService.deactivateReplication()
+        hydrangeaService.deactivateReplication()
         await peerClient?.stop()
         peerClient = nil
         meshPeers = []
@@ -15589,12 +15893,39 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
+    func stopHydrangeaNodeClientSlice() async {
+        syncStopRequested = true
+        peerPresenceTask?.cancel()
+        peerPresenceTask = nil
+        cloudTombstonePruneTask?.cancel()
+        cloudTombstonePruneTask = nil
+        cloudPeerDisconnectedSince = [:]
+        tailnetAddressTask?.cancel()
+        tailnetAddressTask = nil
+        transcriptSyncTicker?.cancel()
+        transcriptSyncTicker = nil
+        transcriptSyncCoordinator = nil
+        // Hydrangea: replication dies with the mesh; the producer keeps running (mandatory, D17
+        // — a mesh of one still snapshots locally).
+        hydrangeaService.deactivateReplication()
+        await peerClient?.stop()
+        peerClient = nil
+        meshPeers = []
+        #if canImport(Network)
+        syncLANBrowser?.stop()
+        syncLANBrowser = nil
+        meshPathMonitor?.stop()
+        meshPathMonitor = nil
+        #endif
+        lastGossipedRoster = nil
+    }
+
     /// Bring up the mesh dialer alongside the sync server (mesh P4): this Mac is a host to
     /// its phones *and* a client of its paired sibling Macs, sharing one identity and one
     /// paired-device store across both roles. `host` is the just-committed `SyncHost` — the
     /// commit token: if a `stopSyncServer` raced our post-commit awaits (`syncHost` is no longer
     /// this one), the client we built is orphaned, so we stop it instead of publishing it.
-    private func startPeerClient(
+    func startPeerClient(
         identity: DeviceIdentity, store: any PairedDeviceStore, host: SyncHost
     ) async {
         // Bonjour rediscovery for sibling Macs (mesh LAN reconnect), live only while the LAN method
@@ -15615,25 +15946,25 @@ public final class AppStore: ConflictArbiter {
                 deviceID: identity.hostID, deviceLabel: syncHostName,
                 releaseChannel: releaseChannel,
                 // Advertise this device's mesh kind on outbound dials — `.cloud` for a runner
-                // (nucleicd sets `meshSelfKind`), `.mac` otherwise (docs/COVALENCE_RUNNER.md §3).
+                // (nucleicd sets `meshSelfKind`), `.mac` otherwise (docs/HYDRANGEA_RUNNER.md §3).
                 selfKind: meshSelfKind,
-                // Offer this device as an AFM executor to peers it dials (COVALENCE_RUNNER §5)
+                // Offer this device as an AFM executor to peers it dials (HYDRANGEA_RUNNER §5)
                 // — how a Mac serves a runner's mesh intelligence queue. Nil ⇒ never advertised.
                 intelligenceProfile: meshIntelligenceProfile,
-                // Carbon replication (CARBON_SHARDING §5.1): every Mac/runner mirrors
+                // Hydrangea replication (HYDRANGEA_SHARDING §5.1): every Mac/runner mirrors
                 // (mandatory, D17); runners are always-on ⇒ pinned into replica sets (D4).
-                mirrorsCarbon: true,
+                mirrorsHydrangea: true,
                 alwaysOn: meshSelfKind == .cloud),
             discovery: discovery)
         // Route a peer Mac's gossiped roster into the app's single merge path (mesh "join").
         await client.setMeshRosterHandler { [weak self] push, deviceID in
             await self?.mergeMeshRoster(push, from: deviceID)
         }
-        // Adopt a runner-pool credential a peer shares (COVALENCE_RUNNER item 4), newest wins.
+        // Adopt a runner-pool credential a peer shares (HYDRANGEA_RUNNER item 4), newest wins.
         await client.setRunnerPoolCredentialHandler { [weak self] credential in
             await self?.mergeRunnerPoolCredential(credential)
         }
-        // Credential mesh, device side (COVALENCE_RUNNER §6, item 5): answer a runner peer's
+        // Credential mesh, device side (HYDRANGEA_RUNNER §6, item 5): answer a runner peer's
         // requests from this Mac's own Keychain/store credentials, and land a mirrored-back
         // rotation. Reads happen on the credential provider (host id = provenance).
         let credentialDeviceID = identity.hostID
@@ -15655,7 +15986,7 @@ public final class AppStore: ConflictArbiter {
                 // (the apply path no-ops on a replay, so gossip loops terminate).
                 await self?.receiveCredentialRevocation(tombstones, from: deviceID)
             })
-        // Execute delegated intelligence jobs a runner peer pushes (COVALENCE_RUNNER §5):
+        // Execute delegated intelligence jobs a runner peer pushes (HYDRANGEA_RUNNER §5):
         // render the shared template on this Mac's provider (AFM in the app; the heuristic
         // default answers with an error result, so the runner falls back immediately).
         await client.setIntelligenceExecutor { [weak self] request in
@@ -15680,11 +16011,11 @@ public final class AppStore: ConflictArbiter {
                 sessionID, throughSeq: throughSeq, revertEpoch: revertEpoch, from: deviceID)
         }
         // Mesh dispatch: route peers' `chatStarted` acks into the requestID correlation map.
-        await client.setChatStartedHandler { [weak self] outcome in
+        await client.setChatStartedHandler { [weak self] outcome, _ in
             await self?.handleChatStarted(outcome)
         }
         // Dispatch-time cloning: route peers' `projectCreated` outcomes likewise.
-        await client.setProjectCreatedHandler { [weak self] outcome in
+        await client.setProjectCreatedHandler { [weak self] outcome, _ in
             await self?.handleProjectCreated(outcome)
         }
         // Do all the actor hops on the *local* client first, before publishing it, so a stop
@@ -15710,24 +16041,24 @@ public final class AppStore: ConflictArbiter {
             return await client.fetchTranscript(sessionID, afterSeq: afterSeq, from: deviceID)
         }
         transcriptSyncCoordinator = coordinator
-        // Carbon replication (CARBON_SHARDING §8.2): bind the sync coordinator's transport to
+        // Hydrangea replication (HYDRANGEA_SHARDING §8.2): bind the sync coordinator's transport to
         // this peer client, and route peers' head pushes into it. Relay peers are relay-class
         // for the §8.4 payload policy; bulk reconcile candidates stay LAN/tailnet-only.
-        carbonService.activateReplication(transport: CarbonSyncCoordinator.PeerTransport(
+        hydrangeaService.activateReplication(transport: HydrangeaSyncCoordinator.PeerTransport(
             fetchHeads: { [weak client] peer, project in
-                await client?.fetchCarbonHeads(projectUUID: project, from: peer)
+                await client?.fetchHydrangeaHeads(projectUUID: project, from: peer)
             },
             fetchManifests: { [weak client] peer, project, ids in
-                await client?.fetchCarbonManifests(ids: ids, projectUUID: project, from: peer) ?? [:]
+                await client?.fetchHydrangeaManifests(ids: ids, projectUUID: project, from: peer) ?? [:]
             },
             fetchShards: { [weak client] peer, project, ids in
-                await client?.fetchCarbonShards(ids: ids, projectUUID: project, from: peer) ?? [:]
+                await client?.fetchHydrangeaShards(ids: ids, projectUUID: project, from: peer) ?? [:]
             },
             transportClass: { [weak self] peer in
-                await self?.carbonTransportClass(of: peer) ?? .direct
+                await self?.hydrangeaTransportClass(of: peer) ?? .direct
             }))
-        await client.setCarbonHeadObserver { [weak self] head, deviceID in
-            await self?.handleCarbonHeadPush(head, from: deviceID)
+        await client.setHydrangeaHeadObserver { [weak self] head, deviceID in
+            await self?.handleHydrangeaHeadPush(head, from: deviceID)
         }
         peerPresenceTask = Task { [weak self] in
             for await peers in presenceStream {
@@ -15736,13 +16067,13 @@ public final class AppStore: ConflictArbiter {
                 self.meshPeers = peers
                 // Fold the runner's live sessions under their origin project and warm the cache for
                 // the next cold start (items 1 & 4).
-                self.refreshCovalenceMirrors()
+                self.refreshHydrangeaMirrors()
                 // Rotated-identity cleanup: a disconnected `.cloud` peer can never come back
                 // (per-boot identity rotation), so stamp it and revoke after the grace window —
                 // otherwise the dialer's reconnect loop wake-nudges its dead room forever.
                 self.trackCloudRunnerDisconnects(peers)
                 await self.reconcileTranscriptSync()
-                await self.reconcileCarbonSync()
+                await self.reconcileHydrangeaSync()
             }
         }
         // Periodic re-scan catches gaps missed between broadcasts / after a transient failure.
@@ -15751,7 +16082,7 @@ public final class AppStore: ConflictArbiter {
                 try? await Task.sleep(for: .seconds(90))
                 guard let self, !Task.isCancelled else { break }
                 await self.reconcileTranscriptSync()
-                await self.reconcileCarbonSync()
+                await self.reconcileHydrangeaSync()
             }
         }
         // The LAN listener binds its port (`.any` → OS-assigned) asynchronously, so the address
@@ -15799,7 +16130,7 @@ public final class AppStore: ConflictArbiter {
         let monitor = MeshPathMonitor { [weak self] in
             Task { @MainActor in
                 guard let self, self.syncHost === host else { return }
-                // Kick the Covalence room socket to redial now if it's down: a cellular/WAN
+                // Kick the Hydrangea room socket to redial now if it's down: a cellular/WAN
                 // device reaches this Mac only while it's holding the relay room, so coming
                 // back online must not leave the room hostless for the redial backoff (up to
                 // 30s) or the watchdog interval.
@@ -15832,7 +16163,7 @@ public final class AppStore: ConflictArbiter {
 
     /// Drive one transcript-sync reconcile pass from the current mesh presence. Proactive backfill
     /// is restricted to LAN/Tailnet holders — the relay stays on-demand only (bandwidth/cost).
-    private func reconcileTranscriptSync() async {
+    func reconcileTranscriptSync() async {
         guard let coordinator = transcriptSyncCoordinator else { return }
         let candidates = meshPeers
             .filter { $0.connected && $0.transport != nil && $0.transport != .relay }
@@ -15850,35 +16181,35 @@ public final class AppStore: ConflictArbiter {
         await coordinator.sync(sessions: refs, candidates: candidates)
     }
 
-    // MARK: - Carbon (docs/CARBON_SHARDING.md §15 phase 3 — producer drive + replication glue)
+    // MARK: - Hydrangea (docs/HYDRANGEA_SHARDING.md §15 phase 3 — producer drive + replication glue)
 
-    /// Start the Carbon producer loop (idempotent). Carbon is mandatory (D17): this runs from
+    /// Start the Hydrangea producer loop (idempotent). Hydrangea is mandatory (D17): this runs from
     /// launch regardless of mesh state — local snapshots alone power the restore browser and
     /// bound the crash-loss window; replication joins in when the peer client starts.
-    func startCarbonProducer() {
-        guard carbonTicker == nil else { return }
-        carbonService.onHeadAdvanced = { [weak self] head in
+    func startHydrangeaProducer() {
+        guard hydrangeaTicker == nil else { return }
+        hydrangeaService.onHeadAdvanced = { [weak self] head in
             // §8.2 step 1: push every locally produced head to connected mirror-capable
             // clients; mirrors pull-fetch what they lack.
-            self?.broadcast(.carbonHeadAdvanced(head))
+            self?.broadcast(.hydrangeaHeadAdvanced(head))
         }
-        carbonService.onLockLedgerAdvanced = { [weak self] head in
+        hydrangeaService.onLockLedgerAdvanced = { [weak self] head in
             // §17.5: push every lock-ledger append; members chain-sync + re-fold.
-            self?.broadcast(.carbonLockLedgerAdvanced(head))
+            self?.broadcast(.hydrangeaLockLedgerAdvanced(head))
         }
-        carbonTicker = Task { [weak self] in
+        hydrangeaTicker = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(10))
                 guard let self, !Task.isCancelled else { break }
-                await self.carbonService.tick(sessions: await self.carbonSessionInputs())
+                await self.hydrangeaService.tick(sessions: await self.hydrangeaSessionInputs())
             }
         }
     }
 
     /// The live sessions the producer may capture this pass: worktree-backed, non-terminal,
     /// non-archived, and quiesced — never mid-transfer (§6: the transfer owns the worktree).
-    private func carbonSessionInputs() async -> [CarbonService.SessionInput] {
-        var inputs: [CarbonService.SessionInput] = []
+    private func hydrangeaSessionInputs() async -> [HydrangeaService.SessionInput] {
+        var inputs: [HydrangeaService.SessionInput] = []
         for (id, controller) in controllers {
             guard !transferringSessions.contains(id) else { continue }
             let session = await controller.session
@@ -15886,9 +16217,9 @@ public final class AppStore: ConflictArbiter {
                 let worktreePath = session.worktreePath, !worktreePath.isEmpty,
                 let branch = session.branch,
                 let project = projects.first(where: { $0.id == session.projectID }),
-                let input = carbonProjectInput(for: project)
+                let input = hydrangeaProjectInput(for: project)
             else { continue }
-            inputs.append(CarbonService.SessionInput(
+            inputs.append(HydrangeaService.SessionInput(
                 sessionID: id.rawValue, worktreePath: worktreePath, branch: branch,
                 baseSHA: session.baseSHA, project: input,
                 nativeTranscriptURL: await controller.nativeTranscriptURL(),
@@ -15897,54 +16228,54 @@ public final class AppStore: ConflictArbiter {
         return inputs
     }
 
-    /// A project's Carbon identity: `ProjectID.rawValue` is a UUID string for every project
+    /// A project's Hydrangea identity: `ProjectID.rawValue` is a UUID string for every project
     /// this app created; a legacy non-UUID id derives a stable UUID from its SHA-256 so the
     /// project still enrolls under a consistent key.
-    private func carbonProjectInput(for project: Project) -> CarbonService.ProjectInput? {
+    private func hydrangeaProjectInput(for project: Project) -> HydrangeaService.ProjectInput? {
         let uuid = UUID(uuidString: project.id.rawValue)
-            ?? CarbonService.derivedUUID(fromLegacyID: project.id.rawValue)
-        return CarbonService.ProjectInput(
+            ?? HydrangeaService.derivedUUID(fromLegacyID: project.id.rawValue)
+        return HydrangeaService.ProjectInput(
             uuid: uuid, rootPath: project.rootPath, defaultBranch: project.defaultBranch.value)
     }
 
-    /// The Carbon Viewer's data source (spec §12): what this Mac holds plus what gossip says the
+    /// The Hydrangea Viewer's data source (spec §12): what this Mac holds plus what gossip says the
     /// mesh holds, scoped to the members that can actually mirror (Macs + runners, never phones).
     /// Read-only and on demand — the viewer polls it, it never drives production.
-    public func carbonStoreSnapshot() async -> CarbonStoreSnapshot {
-        await carbonService.storeSnapshot(
+    public func hydrangeaStoreSnapshot() async -> HydrangeaStoreSnapshot {
+        await hydrangeaService.storeSnapshot(
             peers: meshPeers.filter { $0.kind.canOwnSessions }.map(\.deviceID))
     }
 
-    /// The display name for a Carbon project UUID — the store keys by UUID, the viewer shows
+    /// The display name for a Hydrangea project UUID — the store keys by UUID, the viewer shows
     /// names. nil for a project this Mac no longer has (evicted, or held purely as a mirror).
-    public func carbonProjectName(for uuid: UUID) -> String? {
-        projects.first { carbonProjectInput(for: $0)?.uuid == uuid }?.name
+    public func hydrangeaProjectName(for uuid: UUID) -> String? {
+        projects.first { hydrangeaProjectInput(for: $0)?.uuid == uuid }?.name
     }
 
-    /// Reconcile Carbon chains against reachable peers (heads are state — §8.2 step 4). Bulk
+    /// Reconcile Hydrangea chains against reachable peers (heads are state — §8.2 step 4). Bulk
     /// backfill stays off the metered relay, exactly like transcript sync.
-    private func reconcileCarbonSync() async {
+    func reconcileHydrangeaSync() async {
         let candidates = meshPeers
             .filter { $0.connected && $0.transport != nil && $0.transport != .relay }
             .map(\.deviceID)
         guard !candidates.isEmpty else { return }
-        await carbonService.reconcile(peers: candidates)
+        await hydrangeaService.reconcile(peers: candidates)
     }
 
-    /// A peer pushed a Carbon head (§8.2 step 1) — chain-sync it, with the other connected
+    /// A peer pushed a Hydrangea head (§8.2 step 1) — chain-sync it, with the other connected
     /// members as fallthrough holders.
-    private func handleCarbonHeadPush(_ head: CarbonHead, from deviceID: String) async {
+    func handleHydrangeaHeadPush(_ head: HydrangeaHead, from deviceID: String) async {
         let candidates = meshPeers
             .filter { $0.connected && $0.deviceID != deviceID }
             .map(\.deviceID)
-        await carbonService.observePeerHead(head, from: deviceID, candidates: candidates)
+        await hydrangeaService.observePeerHead(head, from: deviceID, candidates: candidates)
         // Newly-synced content may satisfy a pending release fence (§17.4): a lock shown
         // `releasing — syncing files` clears the moment its heads land here.
         await lockManager.recheckFences()
     }
 
     /// The §8.4 transport class of a live peer connection (relay = metered, size-limited).
-    private func carbonTransportClass(of peer: String) -> CarbonSyncCoordinator.TransportClass {
+    func hydrangeaTransportClass(of peer: String) -> HydrangeaSyncCoordinator.TransportClass {
         meshPeers.first(where: { $0.deviceID == peer })?.transport == .relay ? .relay : .direct
     }
 
@@ -15990,6 +16321,20 @@ public final class AppStore: ConflictArbiter {
     /// pending request's `deviceID` so a stale answer (the request already resolved/withdrawn, or a
     /// different Mac is now pending) is ignored.
     public func respondToMacPairing(deviceID: String, approve: Bool) async {
+        switch hydrangeaNodeRollout {
+        case .legacy:
+            await legacyRespondToMacPairing(deviceID: deviceID, approve: approve)
+        case .server, .client, .replicationProducer:
+            guard pendingMacPairRequest?.deviceID == deviceID,
+                  let requestID = hydrangeaInboundPairingRequestID,
+                  let hydrangeaNode
+            else { return }
+            await hydrangeaNode.respondToInboundPairing(
+                HydrangeaInboundPairingResponse(requestID: requestID, approved: approve))
+        }
+    }
+
+    private func legacyRespondToMacPairing(deviceID: String, approve: Bool) async {
         guard pendingMacPairRequest?.deviceID == deviceID else { return }
         resolveMacPairing(approve)
     }
@@ -16005,13 +16350,22 @@ public final class AppStore: ConflictArbiter {
     }
 
     public func pairPeerMac(code: String) async throws {
-        guard let peerClient else { throw PeerPairError.meshOffline }
-        // Refresh our own dialable addresses before the pairing hello goes out — the LAN port
-        // isn't bound the instant the server starts, so the snapshot from `startPeerClient` may
-        // be stale; by the time the user pastes a link it's live.
-        await peerClient.setLocalAddresses(await currentLocalAddresses())
-        try await peerClient.pair(with: code)
-        await refreshPairedDevices()
+        switch hydrangeaNodeRollout {
+        case .legacy, .server:
+            guard let peerClient else { throw PeerPairError.meshOffline }
+            // Refresh our own dialable addresses before the pairing hello goes out — the LAN port
+            // isn't bound the instant the server starts, so the snapshot from `startPeerClient` may
+            // be stale; by the time the user pastes a link it's live.
+            await peerClient.setLocalAddresses(await currentLocalAddresses())
+            try await peerClient.pair(with: code)
+            await refreshPairedDevices()
+        case .client, .replicationProducer:
+            // The node owns the outbound client: it republishes local addresses, pairs under its
+            // generation, reconciles, reloads the roster and gossips it — then pushes the new
+            // paired-device list back through `nodePairedDevicesChanged`.
+            guard let hydrangeaNode else { throw PeerPairError.meshOffline }
+            _ = try await hydrangeaNode.joinMesh(with: code)
+        }
     }
 
     /// Begin a pairing window and publish the QR string for the Settings sheet to render.
@@ -16019,6 +16373,22 @@ public final class AppStore: ConflictArbiter {
     /// LAN is up (Bonjour is only a fallback), plus the tailnet IP + fixed port when the
     /// tailnet is on — the phone tries LAN first and falls back to the tailnet.
     public func beginPairing() async {
+        switch hydrangeaNodeRollout {
+        case .legacy:
+            await legacyBeginPairing()
+        case .server, .client, .replicationProducer:
+            guard let hydrangeaNode else { return }
+            do {
+                let window = try await hydrangeaNode.openPairingWindow()
+                hydrangeaNodePairingWindowID = window.id
+                pairingQR = window.qrString
+            } catch {
+                lastError = "Couldn't begin pairing: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func legacyBeginPairing() async {
         guard let syncHost else { return }
         let tailnetActive = syncActiveTransports.contains(.tailnet) && syncTailnetListener != nil
         let addrs = tailnetActive ? await TailnetNode.shared.addresses : nil
@@ -16063,6 +16433,17 @@ public final class AppStore: ConflictArbiter {
     }
 
     public func endPairing() async {
+        switch hydrangeaNodeRollout {
+        case .legacy:
+            await legacyEndPairing()
+        case .server, .client, .replicationProducer:
+            guard let hydrangeaNode, let id = hydrangeaNodePairingWindowID else { return }
+            await hydrangeaNode.closePairingWindow(id: id)
+            await foldHydrangeaNode(snapshot: await hydrangeaNode.diagnostics.serverSnapshot())
+        }
+    }
+
+    private func legacyEndPairing() async {
         await syncHost?.cancelPairing()
         pairingQR = nil
         resolveMacPairing(false)  // closing the window answers a pending confirm with "no"
@@ -16073,7 +16454,12 @@ public final class AppStore: ConflictArbiter {
         // Mesh "join" group-wide revoke: tombstone (not just remove) so the death rides gossip and
         // other members drop the device too — and can't re-introduce it. The pin is gone, so its
         // next handshake to us fails `.unauthorized`; it also stops being dialed.
-        await syncHost?.tombstone(deviceID: deviceID)
+        switch hydrangeaNodeRollout {
+        case .legacy:
+            await syncHost?.tombstone(deviceID: deviceID)
+        case .server, .client, .replicationProducer:
+            await hydrangeaNode?.revokePairedDevice(id: deviceID)
+        }
         await peerClient?.reconcile()
         // Drop every transcript mirror synced from the revoked device (full-transcript mesh sync)
         // — a single directory removal; we no longer trust or serve its history.
@@ -16088,10 +16474,25 @@ public final class AppStore: ConflictArbiter {
     /// this Mac's sessions vanish from the others (their connection to us fails its pin check) and
     /// theirs vanish from us. Paired phones are untouched.
     public func leaveMesh() async {
-        for mac in pairedDevices where mac.kind.canOwnSessions {
-            await syncHost?.tombstone(deviceID: mac.deviceID)
-            await mirrorStore.removeSource(mac.deviceID)  // drop its mirrored transcripts too
-            try? await castStore?.removeCasts(origin: mac.deviceID)  // and its mirrored casts
+        // Same rollout split `revokeDevice` uses: past `.legacy` the node owns the paired-device
+        // store and the tombstone path, so the revocation must go through it rather than reaching
+        // around it to `syncHost`.
+        switch hydrangeaNodeRollout {
+        case .legacy:
+            for mac in pairedDevices where mac.kind.canOwnSessions {
+                await syncHost?.tombstone(deviceID: mac.deviceID)
+                await mirrorStore.removeSource(mac.deviceID)  // drop its mirrored transcripts too
+                try? await castStore?.removeCasts(origin: mac.deviceID)  // and its mirrored casts
+            }
+        case .server, .client, .replicationProducer:
+            let departingDeviceIDs = pairedDevices
+                .filter { $0.kind.canOwnSessions }
+                .map(\.deviceID)
+            _ = await hydrangeaNode?.leaveMesh()
+            for deviceID in departingDeviceIDs {
+                await mirrorStore.removeSource(deviceID)
+                try? await castStore?.removeCasts(origin: deviceID)
+            }
         }
         await peerClient?.reconcile()
         await meshPeersChanged()
@@ -16108,10 +16509,10 @@ public final class AppStore: ConflictArbiter {
     /// peer path misses. `recordMeshPeerChanges` only sees the *outbound* Mac dialer, but a phone
     /// never dials-out and never casts a `runner.presence` card: it only ever connects **inbound**
     /// (it dials us — SYNC_PROTOCOL §3.2). So without this its comings and goings never reach the
-    /// Covalence Mesh Viewer log at all. Scoped to non-session-owning kinds (phones): a Mac peer's
+    /// Hydrangea Mesh Viewer log at all. Scoped to non-session-owning kinds (phones): a Mac peer's
     /// connect/disconnect is already logged from the dialer's presence stream, and double-logging an
     /// inbound+outbound Mac would just be noise. Runs on the main actor alongside `meshDiag`.
-    private func recordInboundDeviceChanges(from old: Set<String>, to new: Set<String>) {
+    func recordInboundDeviceChanges(from old: Set<String>, to new: Set<String>) {
         guard old != new else { return }
         let byID = Dictionary(
             pairedDevices.map { ($0.deviceID, $0) }, uniquingKeysWith: { a, _ in a })
@@ -16129,14 +16530,33 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
-    /// Settings ▸ Covalence ▸ "Reset Covalence…": wipe every trace of this Mac's local mesh config —
+    /// Settings ▸ Hydrangea ▸ "Reset Hydrangea…": wipe every trace of this Mac's local mesh config —
     /// the debugging escape hatch when the mesh is stuck in a state no single revoke/leave fixes.
     /// Broader than `leaveMesh()` (which only forgets sibling Macs): this forgets paired phones
     /// too and mints a fresh host identity, so it's the one action that recovers from a corrupted
-    /// pairing store or a stale identity a peer refuses to talk to. Covalence is mandatory, so it
+    /// pairing store or a stale identity a peer refuses to talk to. Hydrangea is mandatory, so it
     /// restarts on the fresh identity afterward — every existing pairing QR/relay room is invalidated
     /// regardless, so this is a clean re-mint (fresh identity, empty roster), not a silent bounce.
-    public func resetCovalenceMeshConfig() async {
+    public func resetHydrangeaMeshConfig() async {
+        switch hydrangeaNodeRollout {
+        case .legacy:
+            await legacyResetHydrangeaMeshConfig()
+        case .server, .client, .replicationProducer:
+            let node = hydrangeaNodeForStart(additionalListeners: [])
+            for device in pairedDevices {
+                await mirrorStore.removeSource(device.deviceID)
+                try? await castStore?.removeCasts(origin: device.deviceID)
+            }
+            pairedDevices = []
+            RelayRoomCredentialStore.clear()
+            syncHostID = nil
+            await node.resetIdentityAndPairings()
+            await node.start()
+            await foldHydrangeaNode(snapshot: await node.diagnostics.serverSnapshot())
+        }
+    }
+
+    private func legacyResetHydrangeaMeshConfig() async {
         await stopSyncServer()
         for device in pairedDevices {
             await mirrorStore.removeSource(device.deviceID)
@@ -16149,7 +16569,7 @@ public final class AppStore: ConflictArbiter {
         HostIdentityStore.reset()
         RelayRoomCredentialStore.clear()
         syncHostID = nil
-        // Covalence is mandatory, so bring it straight back up on the fresh identity — there's no
+        // Hydrangea is mandatory, so bring it straight back up on the fresh identity — there's no
         // longer a toggle for the user to turn it back on.
         await startSyncServer()
     }
@@ -16176,7 +16596,7 @@ public final class AppStore: ConflictArbiter {
 
     // MARK: - Sync host bridge support
 
-    private func broadcast(_ event: HostBroadcast) {
+    func broadcast(_ event: HostBroadcast) {
         syncBroadcastContinuation?.yield(event)
     }
 
@@ -16213,7 +16633,7 @@ public final class AppStore: ConflictArbiter {
         broadcast(.settings(settings))
     }
 
-    /// Force the Covalence data-path (`SyncTransportHint.relay`) into the enabled
+    /// Force the Hydrangea data-path (`SyncTransportHint.relay`) into the enabled
     /// method set so this Mac joins its relay room, then bounce remote access if it's running so
     /// the relay leg comes up immediately (the listener set is read at start). A no-op when the
     /// relay is already enabled.
@@ -16223,7 +16643,15 @@ public final class AppStore: ConflictArbiter {
         set.insert(.relay)
         SyncTransportSetting.saveEnabled(set)
         guard syncRunning else { return }
-        Task { await self.stopSyncServer(); await self.startSyncServer() }
+        switch hydrangeaNodeRollout {
+        case .legacy:
+            Task { await self.stopSyncServer(); await self.startSyncServer() }
+        case .server, .client, .replicationProducer:
+            Task {
+                await self.hydrangeaNode?.restartTransports(
+                    self.resolvedHydrangeaTransportSelection())
+            }
+        }
     }
 
     /// The model/effort catalog projected to paired phones. Injected by the app layer at
@@ -16341,7 +16769,7 @@ extension AppStore: SyncHostBridge {
     }
 
     /// This host's mesh kind, stamped into `Welcome.hostKind` so a device pairing directly with
-    /// it pins the right kind (docs/COVALENCE_RUNNER.md §3). `.mac` for the cockpit; nucleicd
+    /// it pins the right kind (docs/HYDRANGEA_RUNNER.md §3). `.mac` for the cockpit; nucleicd
     /// sets `meshSelfKind = .cloud`.
     public var hostKind: PeerKind { meshSelfKind }
 
@@ -16362,13 +16790,13 @@ extension AppStore: SyncHostBridge {
             canPushToStartLiveActivity: true,
             canMintPairingCode: true,
             canReceiveForegroundState: true,
-            // Sealed-credential ingestion (COVALENCE_RUNNER §6 + REMOTE_AGENT_LOGIN §8):
+            // Sealed-credential ingestion (HYDRANGEA_RUNNER §6 + REMOTE_AGENT_LOGIN §8):
             // every AppStore host lands sealed credentials now — a runner through its vault,
             // a cockpit Mac through `CredentialProvider.landUpdate` into the Keychain stores
             // (the phone's "use an API key" path). The cockpit still never *asks* for kinds
             // (its `credentialNeed` carries an empty list — the push exists to advertise the
             // sealing key).
-            // Intelligence delegation (COVALENCE_RUNNER §5): a runner in mesh mode solicits
+            // Intelligence delegation (HYDRANGEA_RUNNER §5): a runner in mesh mode solicits
             // `intelligenceResult`s; a client never sends one at a host that didn't advertise
             // this (an older host throws on the unknown tag).
             canDelegateIntelligence: delegatesIntelligence,
@@ -16391,7 +16819,7 @@ extension AppStore: SyncHostBridge {
             // applies `updateSettings`, and broadcasts `HostMsg.settings`. Every AppStore-backed
             // host (cockpit or runner) speaks it.
             canSyncSettings: true,
-            // Covalence direct (SYNC §3.3): relay sessions may upgrade to a hole-punched QUIC
+            // Hydrangea direct (SYNC §3.3): relay sessions may upgrade to a hole-punched QUIC
             // path. Platform-gated (Linux nucleicd has no Network.framework QUIC) and subject
             // to the NUCLEIC_DIRECT kill switch; the policy is re-checked per offer too.
             canDirectConnect: DirectPathSetting.platformSupported && DirectPathSetting.enabled(),
@@ -16411,9 +16839,9 @@ extension AppStore: SyncHostBridge {
             // "Transfer…" from a Mac that doesn't own the chat: every AppStore-backed host can move
             // one of its own sessions on a peer's request — it's the local move, re-triggered.
             canTransferOnRequest: true,
-            // Carbon replication (CARBON_SHARDING §8.1): every AppStore-backed host holds a
+            // Hydrangea replication (HYDRANGEA_SHARDING §8.1): every AppStore-backed host holds a
             // shard store and serves heads/manifests/shards — mandatory (D17).
-            canServeCarbon: true,
+            canServeHydrangea: true,
             // Remote "Mark Done": every AppStore-backed host classifies dispositions, so it can
             // honor a hand-mark from a phone exactly as the sidebar's own does.
             canMarkSessionDone: true,
@@ -16641,7 +17069,7 @@ extension AppStore: SyncHostBridge {
     }
 
     /// Collapse a Mac's **superseded mesh identities** (the "same Mac showing N times" bug). A Mac
-    /// that re-pairs or runs "Reset Covalence…" mints a *fresh* Noise key, so its `deviceID`
+    /// that re-pairs or runs "Reset Hydrangea…" mints a *fresh* Noise key, so its `deviceID`
     /// (`sha256(staticKey)`) changes — but its old identity never goes away on its own: the stale
     /// paired record keeps getting dialed (a perpetually-offline peer row) and its last
     /// `runner.presence` card is re-seeded from the durable cast store on every launch (a
@@ -16949,7 +17377,7 @@ extension AppStore: SyncHostBridge {
     /// Peers this session could be moved to right now: connected session-owning peers (a sibling
     /// Mac or a cloud runner) that advertised the transfer capability. Feeds the "Move to …"
     /// picker. `canOwnSessions` (not `== .mac`) so a runner is a valid destination
-    /// (docs/COVALENCE_RUNNER.md §3).
+    /// (docs/HYDRANGEA_RUNNER.md §3).
     public func transferDestinations() -> [PeerClient.PeerPresence] {
         meshPeers.filter { $0.connected && $0.canReceiveSessionTransfer && $0.kind.canOwnSessions }
     }
@@ -17099,9 +17527,9 @@ extension AppStore: SyncHostBridge {
         let stagingRoot = transcriptsDir.deletingLastPathComponent()
             .appendingPathComponent("transfers", isDirectory: true)
 
-        let package: SessionCarbonCopy
+        let package: SessionHydrangeaCopy
         do {
-            package = try SessionCarbonCopy.prepare(
+            package = try SessionHydrangeaCopy.prepare(
                 transferID: UUID().uuidString, session: session, project: project,
                 projectDescriptor: descriptor, worktree: worktree,
                 transcriptURL: URL(fileURLWithPath: session.transcriptPath),
@@ -17145,7 +17573,7 @@ extension AppStore: SyncHostBridge {
         await finalizeMovedTeardown(id, controller: controller)
     }
 
-    /// Record where a just-moved session landed. A Covalence Cloud runner destination gets a mirror
+    /// Record where a just-moved session landed. A Hydrangea Cloud runner destination gets a mirror
     /// record so the sidebar folds the arrived chat under the local project it left (item 1) — the
     /// same bookkeeping `dispatch` does when it *starts* a chat on a runner. Without it the runner's
     /// copy of the project surfaces as a second, globe-badged section. A peer-Mac destination keeps
@@ -17159,7 +17587,7 @@ extension AppStore: SyncHostBridge {
         if let peerClient {
             _ = await peerClient.sendCommand(.listSessions, to: peerDeviceID)
         }
-        recordCovalenceDispatch(
+        recordHydrangeaDispatch(
             sessionID: id, hostID: peerDeviceID, originProjectID: originProjectID)
     }
 
@@ -17351,33 +17779,33 @@ extension AppStore: SyncHostBridge {
     /// `afterSeq == 0` returns everything plus the header (so the requester can build a mirror
     /// file); a positive cursor returns only `seq > afterSeq` and no header (a top-up). Returns
     /// nil when this device holds no transcript for `id` (⇒ `transcriptUnavailable(notHeld)`).
-    // Carbon replication serving (CARBON_SHARDING §8.1): the shard store, read-only. Blobs
+    // Hydrangea replication serving (HYDRANGEA_SHARDING §8.1): the shard store, read-only. Blobs
     // are ciphertext, verified by the store on every read (§7.2) — a rotted blob answers as
     // absent, never poisons the mesh.
-    public func carbonHeads(projectUUID: UUID?) async -> [CarbonHead] {
-        await carbonService.headsSnapshot(projectUUID: projectUUID)
+    public func hydrangeaHeads(projectUUID: UUID?) async -> [HydrangeaHead] {
+        await hydrangeaService.headsSnapshot(projectUUID: projectUUID)
     }
 
-    public func carbonManifestBlob(id: String, projectUUID: UUID) async -> Data? {
-        await carbonService.store.manifestBlob(id: id, projectUUID: projectUUID)
+    public func hydrangeaManifestBlob(id: String, projectUUID: UUID) async -> Data? {
+        await hydrangeaService.store.manifestBlob(id: id, projectUUID: projectUUID)
     }
 
-    public func carbonShardBlob(id: String, projectUUID: UUID) async -> Data? {
-        await carbonService.store.shard(id: id, projectUUID: projectUUID)
+    public func hydrangeaShardBlob(id: String, projectUUID: UUID) async -> Data? {
+        await hydrangeaService.store.shard(id: id, projectUUID: projectUUID)
     }
 
-    // Carbon lock arbitration (CARBON_SHARDING §17.5): this host is the lock authority for
+    // Hydrangea lock arbitration (HYDRANGEA_SHARDING §17.5): this host is the lock authority for
     // the projects it controls (§17.3); a remote session's acquire/release routes here and
-    // runs through the same `CarbonLockManager` as local sessions — single-actor semantics
+    // runs through the same `HydrangeaLockManager` as local sessions — single-actor semantics
     // preserved, the suspension just spans the wire.
-    public func carbonLockWouldBlock(_ request: CarbonLockRequest, from deviceID: String) async -> Bool {
+    public func hydrangeaLockWouldBlock(_ request: HydrangeaLockRequest, from deviceID: String) async -> Bool {
         await lockManager.wouldBlock(
             SessionID(rawValue: request.sessionID), domain: LockDomain(request.domainRef),
             files: request.paths ?? [])
     }
 
-    public func carbonLockAcquire(_ request: CarbonLockRequest, from deviceID: String) async
-        -> CarbonLockDecisionMsg.Outcome
+    public func hydrangeaLockAcquire(_ request: HydrangeaLockRequest, from deviceID: String) async
+        -> HydrangeaLockDecisionMsg.Outcome
     {
         guard let paths = request.paths, !paths.isEmpty else { return .cancelled }
         let sid = SessionID(rawValue: request.sessionID)
@@ -17386,7 +17814,7 @@ extension AppStore: SyncHostBridge {
         //
         // 1. A session running HERE arbitrates locally through `arbitrate` and never routes over
         //    the wire. Accepting a remote acquire under its id would let a peer record itself as
-        //    that session's origin and then release its locks mid-edit (see `carbonLockRelease`).
+        //    that session's origin and then release its locks mid-edit (see `hydrangeaLockRelease`).
         // 2. A session already claimed by a DIFFERENT device while that device still holds locks
         //    for it. A stale claim holding nothing stays re-claimable, so a transferred session
         //    arbitrating from its new host isn't wedged out.
@@ -17417,7 +17845,7 @@ extension AppStore: SyncHostBridge {
         }
     }
 
-    public func carbonLockRelease(_ request: CarbonLockRequest, from deviceID: String) async {
+    public func hydrangeaLockRelease(_ request: HydrangeaLockRequest, from deviceID: String) async {
         let sid = SessionID(rawValue: request.sessionID)
         // AUTHORIZATION (§17.5). Releasing is the destructive half of arbitration — it hands the
         // session's files to whoever is queued behind them — so it is honored ONLY from the device
@@ -17485,11 +17913,11 @@ extension AppStore: SyncHostBridge {
         if let session = try? await database.loadSession(id: id) {
             let url = URL(fileURLWithPath: session.transcriptPath)
             // Serving a compressed-away chat to the mesh restores it first: pin the id so the
-            // compression sweep can't start a fresh pass under this read, wait out any pass
+            // storage-maintenance sweeps can't start a fresh pass under this read, wait out any pass
             // already running, then unpack off-main. An uncompressed session pays one stat.
             storagePinnedSessions.insert(id)
             defer { storagePinnedSessions.remove(id) }
-            if let compression = sessionCompressionTasks[id] { await compression.value }
+            if let maintenance = sessionStorageMaintenanceTasks[id] { await maintenance.value }
             let sessionDir = url.deletingLastPathComponent()
             if SessionStorageArchiver.isArchived(sessionDir: sessionDir) {
                 await Task.detached(priority: .utility) {
@@ -17620,7 +18048,7 @@ extension AppStore: SyncHostBridge {
             model: selection.model, effort: selection.effort, routing: selection.routing,
             base: request.baseBranch.map { GitRef($0) }, useWorktree: request.useWorktree,
             auto: request.auto, attachments: attachments, reveal: false,
-            covalenceOriginDeviceID: request.covalenceOriginDeviceID)
+            hydrangeaOriginDeviceID: request.hydrangeaOriginDeviceID)
         await pushDashboard()
     }
 
@@ -17691,7 +18119,7 @@ extension AppStore: SyncHostBridge {
             model: selection.model, effort: selection.effort, routing: selection.routing,
             base: request.baseBranch.map { GitRef($0) }, useWorktree: request.useWorktree,
             auto: request.auto, attachments: attachments, reveal: false,
-            covalenceOriginDeviceID: request.covalenceOriginDeviceID)
+            hydrangeaOriginDeviceID: request.hydrangeaOriginDeviceID)
         else {
             return WireChatStarted(
                 requestID: requestID,
@@ -18177,7 +18605,7 @@ extension AppStore: SyncHostBridge {
     }
 
     /// This host's own presence card — what peers rank us by, and the "current owner" side of a
-    /// Covalence rebalance comparison. Never a candidate for our own Covalence dispatch ("Covalence"
+    /// Hydrangea rebalance comparison. Never a candidate for our own Hydrangea dispatch ("Hydrangea"
     /// excludes the issuing device by definition — the local run is the composer's "Here").
     /// `backends` is left empty in v1 (= unknown; the scorer skips the backend filter for an
     /// empty list) until per-provider availability is threaded in.
@@ -18230,11 +18658,11 @@ extension AppStore: SyncHostBridge {
         }
     }
 
-    /// Whether the composer should even *offer* the Covalence destination for `project`: a live
-    /// runner is available now (`meshDispatchAvailable`) **or** the Covalence Cloud runner is
+    /// Whether the composer should even *offer* the Hydrangea destination for `project`: a live
+    /// runner is available now (`meshDispatchAvailable`) **or** the Hydrangea Cloud runner is
     /// enabled and can be auto-provisioned on demand. The composer's "Run on" picker gates on this
-    /// (not `meshDispatchAvailable`) so Covalence is offered before any runner is live — selecting
-    /// it boots one hands-free (COVALENCE_RUNNER §3).
+    /// (not `meshDispatchAvailable`) so Hydrangea is offered before any runner is live — selecting
+    /// it boots one hands-free (HYDRANGEA_RUNNER §3).
     public func meshDispatchPossible(for project: Project) -> Bool {
         meshDispatchAvailable(for: project) || RunnerSettings.serviceEnabled
     }
@@ -18264,10 +18692,10 @@ extension AppStore: SyncHostBridge {
         }
         // Presence just told us which peers are `.cloud`; re-fold the mirror so runner sessions
         // land under their origin project (items 1 & 4).
-        if changed { refreshCovalenceMirrors() }
-        // …and the "a more optimal host opened after a turn" moment for idle Covalence-managed
+        if changed { refreshHydrangeaMirrors() }
+        // …and the "a more optimal host opened after a turn" moment for idle Hydrangea-managed
         // sessions sitting here — re-rank them against the fresh card (debounced).
-        if changed { scheduleCovalenceRebalanceSweep() }
+        if changed { scheduleHydrangeaRebalanceSweep() }
     }
 
     // MARK: Live composer streaming (the "composer.typing" state channel)
@@ -18510,16 +18938,29 @@ extension AppStore: SyncHostBridge {
     private func sendCreateProject(
         to hostID: String, gitURL: String, branch: String?, timeout: Duration
     ) async -> ProjectID? {
-        guard let peerClient else { return nil }
         let requestID = UUID().uuidString
         let request = WireCreateProjectRequest(gitURL: gitURL, branch: branch, requestID: requestID)
-        guard await peerClient.sendCommand(.createProject(request), to: hostID) else { return nil }
-        let outcome: WireProjectCreated? = await withCheckedContinuation { continuation in
-            projectCreatedWaiters[requestID] = continuation
-            Task { [weak self] in
-                try? await Task.sleep(for: timeout)
-                self?.projectCreatedWaiters.removeValue(forKey: requestID)?.resume(returning: nil)
+        let outcome: WireProjectCreated?
+        switch hydrangeaNodeRollout {
+        case .legacy, .server:
+            guard let peerClient else { return nil }
+            guard await peerClient.sendCommand(.createProject(request), to: hostID) else {
+                return nil
             }
+            outcome = await withCheckedContinuation { continuation in
+                projectCreatedWaiters[requestID] = continuation
+                Task { [weak self] in
+                    try? await Task.sleep(for: timeout)
+                    self?.projectCreatedWaiters.removeValue(forKey: requestID)?.resume(returning: nil)
+                }
+            }
+        case .client, .replicationProducer:
+            // The node installs the waiter *before* it sends and times out on the same budget,
+            // so the app keeps no waiter map at all under `.client`.
+            guard let hydrangeaNode else { return nil }
+            outcome = try? await hydrangeaNode.createRemoteProject(
+                request, on: hostID,
+                options: HydrangeaRequestOptions(timeoutSeconds: timeout.hydrangeaSeconds))
         }
         if let error = outcome?.error {
             lastError = "\(meshPeers.first { $0.deviceID == hostID }?.label ?? "Mesh host"): \(error)"
@@ -18532,26 +18973,38 @@ extension AppStore: SyncHostBridge {
     private func sendDispatch(
         _ request: StartChatRequest, to hostID: String, timeout: Duration
     ) async -> WireChatStarted? {
-        guard let peerClient, let requestID = request.requestID else { return nil }
-        guard await peerClient.sendCommand(.startChat(request), to: hostID) else { return nil }
-        return await withCheckedContinuation { continuation in
-            chatStartedWaiters[requestID] = continuation
-            Task { [weak self] in
-                try? await Task.sleep(for: timeout)
-                self?.chatStartedWaiters.removeValue(forKey: requestID)?.resume(returning: nil)
+        guard let requestID = request.requestID else { return nil }
+        switch hydrangeaNodeRollout {
+        case .legacy, .server:
+            guard let peerClient else { return nil }
+            guard await peerClient.sendCommand(.startChat(request), to: hostID) else { return nil }
+            return await withCheckedContinuation { continuation in
+                chatStartedWaiters[requestID] = continuation
+                Task { [weak self] in
+                    try? await Task.sleep(for: timeout)
+                    self?.chatStartedWaiters.removeValue(forKey: requestID)?.resume(returning: nil)
+                }
             }
+        case .client, .replicationProducer:
+            // Same idempotency contract as above: the node rejects a duplicate
+            // (generation, peer, requestID) only while its waiter is live, so the caller's
+            // timeout-then-re-send window stays app-side and unchanged.
+            guard let hydrangeaNode else { return nil }
+            return try? await hydrangeaNode.startDispatchedChat(
+                request, on: hostID,
+                options: HydrangeaRequestOptions(timeoutSeconds: timeout.hydrangeaSeconds))
         }
     }
 
     /// The durable dispatch queue, when the store provides one.
     private var meshDispatchStore: (any MeshDispatchPersisting)? { database as? MeshDispatchPersisting }
 
-    /// Dispatch a new chat to the abstract **Covalence** destination: the best eligible host on the
-    /// mesh **other than this device** ("Covalence" means "anywhere but here" — the local run is the
+    /// Dispatch a new chat to the abstract **Hydrangea** destination: the best eligible host on the
+    /// mesh **other than this device** ("Hydrangea" means "anywhere but here" — the local run is the
     /// composer's separate "Here" target). Routes with a correlated idempotent ack +
     /// timeout-retry + candidate fallback, and **queues the chat durably when no runner is free
     /// right now** — it starts automatically when one comes online
-    /// (`retryQueuedMeshDispatches`). The landed session is stamped Covalence-managed (this device
+    /// (`retryQueuedMeshDispatches`). The landed session is stamped Hydrangea-managed (this device
     /// as its origin), so its owner keeps it on the optimal host between turns. Returns the
     /// landing (host, session), or nil when it was queued / the project couldn't be identified.
     @discardableResult
@@ -18561,12 +19014,12 @@ extension AppStore: SyncHostBridge {
     ) async -> (hostID: String, sessionID: SessionID)? {
         let descriptors = await projectDescriptors()
         guard let descriptor = descriptors.first(where: { $0.projectID == project.id }) else {
-            lastError = "Covalence dispatch: couldn't identify this project's repository."
+            lastError = "Hydrangea dispatch: couldn't identify this project's repository."
             meshDiag(.dispatch, level: .error,
                 "dispatch failed: repository unidentifiable", detail: project.name)
             return nil  // permanent — never queued
         }
-        meshDiag(.dispatch, "Covalence dispatch: new chat in \(project.name)")
+        meshDiag(.dispatch, "Hydrangea dispatch: new chat in \(project.name)")
         if let landed = await attemptMeshDispatch(
             project: project, descriptor: descriptor, message: message,
             model: model, effort: effort, auto: auto, reveal: true) {
@@ -18575,7 +19028,7 @@ extension AppStore: SyncHostBridge {
         // Transient: no runner free now — park it durably and retry when one appears.
         let recordID = await enqueueMeshDispatch(
             project: project, message: message, model: model, effort: effort, auto: auto)
-        // Zero-touch, demand-driven scale-up (COVALENCE_RUNNER §3): if the Covalence Cloud runner
+        // Zero-touch, demand-driven scale-up (HYDRANGEA_RUNNER §3): if the Hydrangea Cloud runner
         // is enabled and the live fleet is below `maxRunners`, boot one more now. It joins the mesh
         // as its own `.cloud` peer, publishes presence, and `retryQueuedMeshDispatches` — fired on
         // that presence change — lands this parked chat with no further user action. Single-flight
@@ -18586,12 +19039,12 @@ extension AppStore: SyncHostBridge {
         // opaque toast-then-wait. `waitingForRunner` distinguishes "at capacity, just waiting" from
         // "a runner is booting for this chat right now".
         if let recordID {
-            openPendingCovalenceDispatch(PendingCovalenceDispatch(
+            openPendingHydrangeaDispatch(PendingHydrangeaDispatch(
                 id: recordID, projectID: project.id, message: message, createdAt: now(),
                 waitingForRunner: !willProvision))
         }
         if willProvision {
-            meshDiag(.dispatch, "Covalence fleet below cap — auto-provisioning another cloud runner",
+            meshDiag(.dispatch, "Hydrangea fleet below cap — auto-provisioning another cloud runner",
                 detail: project.name)
             // Await the choreography and surface its failure in the provisioning view (not a toast):
             // a fire-and-forget provision used to leave an optimistic banner up forever whenever
@@ -18601,7 +19054,7 @@ extension AppStore: SyncHostBridge {
                 guard let self else { return }
                 guard await self.provisionAndJoinRunner() else {
                     if case .failed(let reason) = self.runnerProvisionPhase {
-                        if let recordID { self.failPendingCovalence(recordID: recordID, reason: reason) }
+                        if let recordID { self.failPendingHydrangea(recordID: recordID, reason: reason) }
                         self.meshDiag(.dispatch, level: .error,
                             "cloud runner auto-provision failed", detail: reason)
                     }
@@ -18615,88 +19068,88 @@ extension AppStore: SyncHostBridge {
             }
         } else {
             meshDiag(.dispatch, level: .warning,
-                "no Covalence host free — chat parked durably", detail: project.name)
+                "no Hydrangea host free — chat parked durably", detail: project.name)
         }
         return nil
     }
 
-    // MARK: - Pending Covalence provisioning (item 5)
+    // MARK: - Pending Hydrangea provisioning (item 5)
 
-    /// Show a just-parked Covalence chat in the detail pane with live provisioning progress, and
+    /// Show a just-parked Hydrangea chat in the detail pane with live provisioning progress, and
     /// list it in its project's sidebar section. Opening it clears any real open session so the
     /// provisioning view takes the pane.
-    func openPendingCovalenceDispatch(_ pending: PendingCovalenceDispatch) {
-        pendingCovalenceDispatches.removeAll { $0.id == pending.id }
-        pendingCovalenceDispatches.append(pending)
+    func openPendingHydrangeaDispatch(_ pending: PendingHydrangeaDispatch) {
+        pendingHydrangeaDispatches.removeAll { $0.id == pending.id }
+        pendingHydrangeaDispatches.append(pending)
         openSessionID = nil          // didSet clears remote streaming / open session
-        openPendingCovalence = pending
+        openPendingHydrangea = pending
     }
 
     /// Re-open an existing pending dispatch (a sidebar tap on its provisioning row).
-    public func reopenPendingCovalence(_ id: String) {
-        guard let pending = pendingCovalenceDispatches.first(where: { $0.id == id }) else { return }
+    public func reopenPendingHydrangea(_ id: String) {
+        guard let pending = pendingHydrangeaDispatches.first(where: { $0.id == id }) else { return }
         openSessionID = nil
-        openPendingCovalence = pending
+        openPendingHydrangea = pending
     }
 
     /// The parked chat landed on a runner: drop the pending entry and, if the user was watching its
     /// provisioning view, open the real session in its place.
-    func resolvePendingCovalence(recordID: String, landed: (hostID: String, sessionID: SessionID)) {
-        let wasOpen = openPendingCovalence?.id == recordID
-        pendingCovalenceDispatches.removeAll { $0.id == recordID }
+    func resolvePendingHydrangea(recordID: String, landed: (hostID: String, sessionID: SessionID)) {
+        let wasOpen = openPendingHydrangea?.id == recordID
+        pendingHydrangeaDispatches.removeAll { $0.id == recordID }
         if wasOpen {
-            openPendingCovalence = nil
+            openPendingHydrangea = nil
             openSessionID = landed.sessionID   // remote routing in didSet opens the runner's session
         }
     }
 
     /// Provisioning failed — keep the chat's view up with a reason instead of a vanishing toast.
-    func failPendingCovalence(recordID: String, reason: String) {
-        mutatePendingCovalence(recordID) { $0.failure = reason }
+    func failPendingHydrangea(recordID: String, reason: String) {
+        mutatePendingHydrangea(recordID) { $0.failure = reason }
     }
 
     /// Drop a pending entry entirely (its parked record was removed — project gone, or cancelled).
-    public func removePendingCovalence(recordID: String) {
-        pendingCovalenceDispatches.removeAll { $0.id == recordID }
-        if openPendingCovalence?.id == recordID { openPendingCovalence = nil }
+    public func removePendingHydrangea(recordID: String) {
+        pendingHydrangeaDispatches.removeAll { $0.id == recordID }
+        if openPendingHydrangea?.id == recordID { openPendingHydrangea = nil }
     }
 
-    /// User cancelled a Covalence chat still waiting for a runner: drop the durable parked record so
+    /// User cancelled a Hydrangea chat still waiting for a runner: drop the durable parked record so
     /// it never lands, and clear its provisioning row/view.
-    public func cancelPendingCovalence(_ id: String) async {
+    public func cancelPendingHydrangea(_ id: String) async {
         try? await meshDispatchStore?.removeMeshDispatch(id: id)
         await refreshQueuedDispatchCount()
-        removePendingCovalence(recordID: id)
+        removePendingHydrangea(recordID: id)
     }
 
-    private func mutatePendingCovalence(_ id: String, _ body: (inout PendingCovalenceDispatch) -> Void) {
-        if let idx = pendingCovalenceDispatches.firstIndex(where: { $0.id == id }) {
-            body(&pendingCovalenceDispatches[idx])
+    private func mutatePendingHydrangea(_ id: String, _ body: (inout PendingHydrangeaDispatch) -> Void) {
+        if let idx = pendingHydrangeaDispatches.firstIndex(where: { $0.id == id }) {
+            body(&pendingHydrangeaDispatches[idx])
         }
-        if openPendingCovalence?.id == id, var open = openPendingCovalence {
+        if openPendingHydrangea?.id == id, var open = openPendingHydrangea {
             body(&open)
-            openPendingCovalence = open
+            openPendingHydrangea = open
         }
     }
 
-    /// Rebuild the in-memory pending-Covalence list from the durable dispatch queue at launch, so a
+    /// Rebuild the in-memory pending-Hydrangea list from the durable dispatch queue at launch, so a
     /// chat still waiting for a runner when the app quit shows its provisioning row again (item 5).
-    func rehydratePendingCovalence() async {
+    func rehydratePendingHydrangea() async {
         guard let store = meshDispatchStore else { return }
         let queued = (try? await store.queuedMeshDispatches()) ?? []
-        let existing = Set(pendingCovalenceDispatches.map(\.id))
+        let existing = Set(pendingHydrangeaDispatches.map(\.id))
         for record in queued
         where !existing.contains(record.id) && projectsByID[record.projectID] != nil {
-            pendingCovalenceDispatches.append(PendingCovalenceDispatch(
+            pendingHydrangeaDispatches.append(PendingHydrangeaDispatch(
                 id: record.id, projectID: record.projectID, message: record.message,
                 createdAt: record.createdAt, waitingForRunner: true))
         }
     }
 
-    /// A one-line, user-facing status for a pending Covalence chat's provisioning view — the phase
+    /// A one-line, user-facing status for a pending Hydrangea chat's provisioning view — the phase
     /// wording items 5 asks for ("provisioning", "waiting for a runner", …). Failures win; then a
     /// runner actively booting (the shared `runnerProvisionPhase`); otherwise it's simply queued.
-    public func pendingCovalenceStatus(_ pending: PendingCovalenceDispatch) -> String {
+    public func pendingHydrangeaStatus(_ pending: PendingHydrangeaDispatch) -> String {
         if let failure = pending.failure { return failure }
         if !pending.waitingForRunner {
             switch runnerProvisionPhase {
@@ -18711,7 +19164,7 @@ extension AppStore: SyncHostBridge {
     }
 
     /// Enqueue a mesh dispatch for later retry (durable queue). Returns the record id — the stable
-    /// handle the pending-Covalence provisioning view (item 5) correlates on — or `nil` if there's
+    /// handle the pending-Hydrangea provisioning view (item 5) correlates on — or `nil` if there's
     /// no durable store to hold it.
     @discardableResult
     private func enqueueMeshDispatch(
@@ -18739,7 +19192,7 @@ extension AppStore: SyncHostBridge {
         for record in queued {
             guard let project = projectsByID[record.projectID], !project.isArchived else {
                 try? await store.removeMeshDispatch(id: record.id)  // project gone — drop it
-                removePendingCovalence(recordID: record.id)
+                removePendingHydrangea(recordID: record.id)
                 meshDiag(.dispatch, level: .warning, "parked dispatch dropped — project gone")
                 continue
             }
@@ -18748,12 +19201,12 @@ extension AppStore: SyncHostBridge {
                 continue
             }
             // Reveal only in the interactive path — a background retry must not yank the user's view.
-            // The pending-Covalence view (item 5) is resolved explicitly below regardless of `reveal`.
+            // The pending-Hydrangea view (item 5) is resolved explicitly below regardless of `reveal`.
             if let landed = await attemptMeshDispatch(
                 project: project, descriptor: descriptor, message: record.message,
                 model: record.model, effort: record.effort, auto: record.auto, reveal: false) {
                 try? await store.removeMeshDispatch(id: record.id)
-                resolvePendingCovalence(recordID: record.id, landed: landed)
+                resolvePendingHydrangea(recordID: record.id, landed: landed)
                 meshDiag(.dispatch, "parked dispatch placed", detail: project.name)
             }
         }
@@ -18768,9 +19221,9 @@ extension AppStore: SyncHostBridge {
     /// picked). Returns the landing, or nil when nothing could take it (the caller decides whether
     /// to queue). Never queues; never emits the "no runner" error itself.
     ///
-    /// Covalence's exclusion invariant lives here: this device is never a candidate — the composer's
-    /// "Covalence" target means "the best host on the mesh *other than* the one the job was issued
-    /// from", and the origin rides the request (`covalenceOriginDeviceID`) so the landed session's
+    /// Hydrangea's exclusion invariant lives here: this device is never a candidate — the composer's
+    /// "Hydrangea" target means "the best host on the mesh *other than* the one the job was issued
+    /// from", and the origin rides the request (`hydrangeaOriginDeviceID`) so the landed session's
     /// between-turn rebalancing keeps honoring it.
     private func attemptMeshDispatch(
         project: Project, descriptor: ProjectDescriptor, message: String,
@@ -18820,7 +19273,7 @@ extension AppStore: SyncHostBridge {
             let requestID = UUID().uuidString
             let request = StartChatRequest(
                 projectID: targetProjectID, message: message, model: model, effort: effort,
-                auto: auto, requestID: requestID, covalenceOriginDeviceID: castOriginID)
+                auto: auto, requestID: requestID, hydrangeaOriginDeviceID: castOriginID)
             // One ack window, then one idempotent re-send to the SAME candidate — never a
             // fresh requestID at a new host while the first could still be starting.
             var outcome = await sendDispatch(request, to: pick.hostID, timeout: .seconds(10))
@@ -18830,15 +19283,23 @@ extension AppStore: SyncHostBridge {
             if let outcome, let sessionID = outcome.sessionID {
                 // Surface where it landed: refresh the peer's mirrored list, then open the row
                 // (remote routing in `openSessionID.didSet` handles a peer's session).
-                if let peerClient {
-                    _ = await peerClient.sendCommand(.listSessions, to: pick.hostID)
-                    _ = await peerClient.sendCommand(.listDashboard, to: pick.hostID)
+                switch hydrangeaNodeRollout {
+                case .legacy, .server:
+                    if let peerClient {
+                        _ = await peerClient.sendCommand(.listSessions, to: pick.hostID)
+                        _ = await peerClient.sendCommand(.listDashboard, to: pick.hostID)
+                    }
+                case .client, .replicationProducer:
+                    if let lease = hydrangeaNodeClientLease {
+                        _ = await lease.sendCommand(.listSessions, to: pick.hostID)
+                        _ = await lease.sendCommand(.listDashboard, to: pick.hostID)
+                    }
                 }
-                // Remember a Covalence Cloud runner landing so the sidebar folds it under this local
+                // Remember a Hydrangea Cloud runner landing so the sidebar folds it under this local
                 // project (item 1) and renders it at next launch (item 4). A peer-Mac landing keeps
                 // that Mac's own project section, so it isn't mirrored.
                 if isCloudRunnerHost(pick.hostID) {
-                    recordCovalenceDispatch(
+                    recordHydrangeaDispatch(
                         sessionID: sessionID, hostID: pick.hostID, originProjectID: project.id)
                 }
                 meshDiag(.dispatch, "chat started on \(meshHostLabel(pick.hostID))",
@@ -18859,36 +19320,36 @@ extension AppStore: SyncHostBridge {
         }
     }
 
-    // MARK: Covalence rebalancing — keep managed sessions on the optimal host between turns
+    // MARK: Hydrangea rebalancing — keep managed sessions on the optimal host between turns
 
-    /// How long a Covalence session rests after a rebalance evaluation (moved or declined) before
+    /// How long a Hydrangea session rests after a rebalance evaluation (moved or declined) before
     /// it's considered again. Belt-and-braces on top of the scorer's hysteresis margin.
-    static let covalenceRebalanceCooldown: TimeInterval = 120
+    static let hydrangeaRebalanceCooldown: TimeInterval = 120
 
-    /// Arm (or re-arm) the debounced Covalence rebalance sweep. Fired on turn ends and on
+    /// Arm (or re-arm) the debounced Hydrangea rebalance sweep. Fired on turn ends and on
     /// runner-presence changes ("a more optimal host opened") — the debounce coalesces the
     /// burst both produce and lets the just-finished turn's status/presence settle first.
-    func scheduleCovalenceRebalanceSweep() {
-        covalenceRebalanceSweepTask?.cancel()
-        covalenceRebalanceSweepTask = Task { [weak self] in
+    func scheduleHydrangeaRebalanceSweep() {
+        hydrangeaRebalanceSweepTask?.cancel()
+        hydrangeaRebalanceSweepTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(3))
             guard !Task.isCancelled else { return }
-            await self?.sweepCovalenceRebalance()
+            await self?.sweepHydrangeaRebalance()
         }
     }
 
-    /// One sweep: every idle Covalence-managed session on this host is re-ranked against the mesh,
+    /// One sweep: every idle Hydrangea-managed session on this host is re-ranked against the mesh,
     /// and moves when a strictly better host is open. Never touches a session mid-turn (the
     /// quiescence gates below + the transfer classifier's own re-check).
-    func sweepCovalenceRebalance() async {
+    func sweepHydrangeaRebalance() async {
         for (id, controller) in controllers where !transferringSessions.contains(id) {
             let session = await controller.snapshot.session
-            guard session.covalenceOriginDeviceID != nil else { continue }
-            await rebalanceCovalenceSession(session)
+            guard session.hydrangeaOriginDeviceID != nil else { continue }
+            await rebalanceHydrangeaSession(session)
         }
     }
 
-    /// Evaluate one Covalence-managed session for a between-turn move, and run the move when a
+    /// Evaluate one Hydrangea-managed session for a between-turn move, and run the move when a
     /// strictly better host is open. Gates, in order: not already moving; quiescent
     /// (`awaitingInput` — never mid-turn); nobody on the mesh is typing a follow-up into it
     /// (an *editing* `composer.typing` entry — moving a chat out from under someone mid-keystroke
@@ -18896,24 +19357,24 @@ extension AppStore: SyncHostBridge {
     /// mesh-wide cast and is waiting on every device either way, so it doesn't veto the move
     /// forever); not an autoship chat (its post-turn merge pipeline must not race a
     /// transfer); past the per-session cooldown. Then the shared scorer decides: candidates are
-    /// every presence-known peer except this host and the session's Covalence origin device, and
+    /// every presence-known peer except this host and the session's Hydrangea origin device, and
     /// the pick must beat our load by `MeshDispatchScorer.rebalanceMargin`.
     ///
     /// The move itself is the ordinary session transfer (2-phase commit, git bundle + mesh-
-    /// mirrored transcript), and the Covalence marker rides the transfer record — so the new owner
+    /// mirrored transcript), and the Hydrangea marker rides the transfer record — so the new owner
     /// picks up the management duty and this host keeps only the tombstone.
-    func rebalanceCovalenceSession(_ session: Session) async {
+    func rebalanceHydrangeaSession(_ session: Session) async {
         let id = session.id
-        guard let originDeviceID = session.covalenceOriginDeviceID,
-              !covalenceRebalancingSessions.contains(id),
+        guard let originDeviceID = session.hydrangeaOriginDeviceID,
+              !hydrangeaRebalancingSessions.contains(id),
               !transferringSessions.contains(id),
               !session.archived,
               session.status == .awaitingInput,
               composerTypingBySession[id]?.editing != true,
               !session.autoShip
         else { return }
-        if let last = covalenceRebalanceLastAttempt[id],
-           now().timeIntervalSince(last) < Self.covalenceRebalanceCooldown { return }
+        if let last = hydrangeaRebalanceLastAttempt[id],
+           now().timeIntervalSince(last) < Self.hydrangeaRebalanceCooldown { return }
         guard let project = projectsByID[session.projectID],
               let descriptor = await projectDescriptors()
                   .first(where: { $0.projectID == project.id }),
@@ -18941,9 +19402,9 @@ extension AppStore: SyncHostBridge {
         }
 
         meshDiag(.rebalance, "rebalancing \"\(session.title)\" → \(meshHostLabel(pick.hostID))")
-        covalenceRebalanceLastAttempt[id] = now()
-        covalenceRebalancingSessions.insert(id)
-        defer { covalenceRebalancingSessions.remove(id) }
+        hydrangeaRebalanceLastAttempt[id] = now()
+        hydrangeaRebalancingSessions.insert(id)
+        defer { hydrangeaRebalancingSessions.remove(id) }
         do {
             try await moveSession(id, to: pick.hostID)
             meshDiag(.rebalance, "\"\(session.title)\" moved to \(meshHostLabel(pick.hostID))")
@@ -18959,7 +19420,7 @@ extension AppStore: SyncHostBridge {
         }
     }
 
-    // MARK: Covalence mesh diagnostics (MeshDiagnostics.swift)
+    // MARK: Hydrangea mesh diagnostics (MeshDiagnostics.swift)
 
     /// Record one structural event on the mesh-diagnostics log (and the "mesh" unified-logging
     /// category). Structural metadata only — never prompt/draft/message content.
@@ -18970,7 +19431,7 @@ extension AppStore: SyncHostBridge {
         meshDiagnostics.record(category, level: level, message, detail: detail, at: now())
     }
 
-    /// Assemble the Covalence-mesh diagnostics export (Settings ▸ Covalence ▸ Diagnostics): one
+    /// Assemble the Hydrangea-mesh diagnostics export (Settings ▸ Hydrangea ▸ Diagnostics): one
     /// plain-text report with this host's mesh state, the in-memory diagnostics ring, the
     /// on-disk debug trail, and the *cloud* side — the relay room's lifecycle log
     /// (`/v1/relay/roomlog`) and the runner pool's status. Every section is best-effort:
@@ -18980,8 +19441,8 @@ extension AppStore: SyncHostBridge {
         await meshDiagnosticsReport(detailed: false)
     }
 
-    /// Assemble the **detailed** Covalence diagnostics export: everything
-    /// `exportMeshDiagnostics()` reports, plus the Covalence-specific state a placement or
+    /// Assemble the **detailed** Hydrangea diagnostics export: everything
+    /// `exportMeshDiagnostics()` reports, plus the Hydrangea-specific state a placement or
     /// rebalance bug actually lives in — the managed sessions with their cooldowns, every
     /// dispatch candidate with the load ratio the scorer ranks on, the durable parked queue,
     /// this launch's pending dispatches, the session-mirror table, in-flight transfers, the
@@ -18990,7 +19451,7 @@ extension AppStore: SyncHostBridge {
     /// Same redaction invariant as the diagnostics ring (`MeshDiagnosticsEvent`): structural
     /// metadata only. Queued/pending dispatches carry the user's prompt, so their bodies are
     /// reported as a character count and never quoted.
-    public func exportDetailedCovalenceDiagnostics() async -> String {
+    public func exportDetailedHydrangeaDiagnostics() async -> String {
         await meshDiagnosticsReport(detailed: true)
     }
 
@@ -19002,7 +19463,7 @@ extension AppStore: SyncHostBridge {
         let build = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
         let identity = HostIdentityStore.loadOrCreate()
 
-        out.append("Nucleic Covalence \(detailed ? "detailed " : "")mesh diagnostics "
+        out.append("Nucleic Hydrangea \(detailed ? "detailed " : "")mesh diagnostics "
             + "— exported \(stamp)")
         out.append("App: \(version) (\(build))  Host: \(syncHostName)")
         out.append("Room: \(identity.hostID)")
@@ -19011,7 +19472,7 @@ extension AppStore: SyncHostBridge {
         out.append("")
 
         out.append("== Mesh state ==")
-        out.append("Covalence running: \(syncRunning)")
+        out.append("Hydrangea running: \(syncRunning)")
         out.append("Active transports: "
             + (syncActiveTransports.isEmpty
                 ? "none" : syncActiveTransports.map(\.label).sorted().joined(separator: ", ")))
@@ -19025,7 +19486,7 @@ extension AppStore: SyncHostBridge {
         out.append("")
 
         if detailed {
-            out.append(contentsOf: await covalenceDetailSections())
+            out.append(contentsOf: await hydrangeaDetailSections())
         }
 
         out.append("== Diagnostics events (this launch, newest last) ==")
@@ -19051,7 +19512,7 @@ extension AppStore: SyncHostBridge {
             ?? "(no debug trail on disk — enable “Mesh debug logging” to start one)")
         out.append("")
 
-        out.append("== Covalence cloud: relay room log ==")
+        out.append("== Hydrangea cloud: relay room log ==")
         do {
             let access = relayAccess ?? RelayAccess(identity: identity)
             let data = try await access.fetchRoomLog()
@@ -19061,7 +19522,7 @@ extension AppStore: SyncHostBridge {
         }
         out.append("")
 
-        out.append("== Covalence cloud: runner pool ==")
+        out.append("== Hydrangea cloud: runner pool ==")
         do {
             let status = try await runnerPoolClient().status()
             out.append("Pool \(status.poolId)  epoch \(status.epoch)  "
@@ -19080,11 +19541,11 @@ extension AppStore: SyncHostBridge {
         return out.joined(separator: "\n")
     }
 
-    /// The Covalence-specific sections of the detailed export — the state the summary report
+    /// The Hydrangea-specific sections of the detailed export — the state the summary report
     /// leaves out because it's only interesting when placement or rebalancing is misbehaving.
     /// Best-effort like every other section: a missing store or an unreadable table becomes a
     /// note, never a failure.
-    private func covalenceDetailSections() async -> [String] {
+    private func hydrangeaDetailSections() async -> [String] {
         var out: [String] = []
         let at = now()
         let stamp = DateFormatter()
@@ -19094,12 +19555,12 @@ extension AppStore: SyncHostBridge {
         }
         func seconds(_ interval: TimeInterval) -> String { "\(Int(interval.rounded()))s" }
 
-        out.append("== Covalence sessions managed here ==")
-        out.append("Rebalance cooldown: \(seconds(Self.covalenceRebalanceCooldown))  "
+        out.append("== Hydrangea sessions managed here ==")
+        out.append("Rebalance cooldown: \(seconds(Self.hydrangeaRebalanceCooldown))  "
             + "margin: \(MeshDispatchScorer.rebalanceMargin)  "
-            + "sweep armed: \(covalenceRebalanceSweepTask != nil)")
-        let managed = await covalenceSessionDiagnostics()
-        if managed.isEmpty { out.append("(none — no Covalence-managed session runs on this host)") }
+            + "sweep armed: \(hydrangeaRebalanceSweepTask != nil)")
+        let managed = await hydrangeaSessionDiagnostics()
+        if managed.isEmpty { out.append("(none — no Hydrangea-managed session runs on this host)") }
         for session in managed {
             out.append("Session \(session.sessionID.rawValue) “\(session.title)” "
                 + "[\(session.projectName)] status \(String(describing: session.status))")
@@ -19156,9 +19617,9 @@ extension AppStore: SyncHostBridge {
         }
         out.append("")
 
-        out.append("== Pending Covalence dispatches (this launch) ==")
-        if pendingCovalenceDispatches.isEmpty { out.append("(none)") }
-        for pending in pendingCovalenceDispatches {
+        out.append("== Pending Hydrangea dispatches (this launch) ==")
+        if pendingHydrangeaDispatches.isEmpty { out.append("(none)") }
+        for pending in pendingHydrangeaDispatches {
             out.append("Pending \(pending.id) project \(pending.projectID.rawValue) "
                 + "created \(age(pending.createdAt))")
             out.append("  waitingForRunner \(pending.waitingForRunner)"
@@ -19167,10 +19628,10 @@ extension AppStore: SyncHostBridge {
         }
         out.append("")
 
-        out.append("== Covalence session mirrors ==")
-        out.append("Loaded from defaults: \(covalenceMirrorsLoaded)")
-        if covalenceMirrors.isEmpty { out.append("(none — nothing dispatched from this host)") }
-        for mirror in covalenceMirrors.values.sorted(by: { $0.sessionID.rawValue < $1.sessionID.rawValue }) {
+        out.append("== Hydrangea session mirrors ==")
+        out.append("Loaded from defaults: \(hydrangeaMirrorsLoaded)")
+        if hydrangeaMirrors.isEmpty { out.append("(none — nothing dispatched from this host)") }
+        for mirror in hydrangeaMirrors.values.sorted(by: { $0.sessionID.rawValue < $1.sessionID.rawValue }) {
             out.append("Mirror \(mirror.sessionID.rawValue) → \(meshHostLabel(mirror.hostID)) "
                 + "[\(mirror.hostID.prefix(12))]  origin project \(mirror.originProjectID.rawValue)")
             out.append("  summary \(mirror.summary == nil ? "not yet seen" : "cached")"
@@ -19253,22 +19714,22 @@ extension AppStore: SyncHostBridge {
         (try? await database.allActiveTransfers()) ?? []
     }
 
-    /// Every Covalence-managed session on this host plus its rebalance bookkeeping, for the
-    /// viewer's Covalence sessions section.
-    public func covalenceSessionDiagnostics() async -> [CovalenceSessionDiagnostic] {
-        var out: [CovalenceSessionDiagnostic] = []
+    /// Every Hydrangea-managed session on this host plus its rebalance bookkeeping, for the
+    /// viewer's Hydrangea sessions section.
+    public func hydrangeaSessionDiagnostics() async -> [HydrangeaSessionDiagnostic] {
+        var out: [HydrangeaSessionDiagnostic] = []
         for (id, controller) in controllers {
             let session = await controller.snapshot.session
-            guard let origin = session.covalenceOriginDeviceID, !session.archived else { continue }
-            let last = covalenceRebalanceLastAttempt[id]
+            guard let origin = session.hydrangeaOriginDeviceID, !session.archived else { continue }
+            let last = hydrangeaRebalanceLastAttempt[id]
             let remaining = last.map {
-                max(0, Self.covalenceRebalanceCooldown - now().timeIntervalSince($0))
+                max(0, Self.hydrangeaRebalanceCooldown - now().timeIntervalSince($0))
             } ?? 0
-            out.append(CovalenceSessionDiagnostic(
+            out.append(HydrangeaSessionDiagnostic(
                 sessionID: id, title: session.title,
                 projectName: projectsByID[session.projectID]?.name ?? "",
                 originDeviceID: origin, status: session.status,
-                isRebalancing: covalenceRebalancingSessions.contains(id)
+                isRebalancing: hydrangeaRebalancingSessions.contains(id)
                     || transferringSessions.contains(id),
                 lastRebalanceAttempt: last, cooldownRemaining: remaining))
         }
@@ -19511,7 +19972,7 @@ extension AppStore: SyncHostBridge {
 
     /// A user answered an approval (`approvalResolved`): cast the outcome onto the mesh — the
     /// `responded` bookend to the `needsApproval` feed item — and log a structural diagnostics row
-    /// so the exchange shows in the Covalence Mesh Viewer. Consumes the remembered request meta so
+    /// so the exchange shows in the Hydrangea Mesh Viewer. Consumes the remembered request meta so
     /// the row can name what was answered without the (already-dropped) request. Sentinel resolvers
     /// (session teardown's "system" deny, an always-rule auto-allow) carry no device identity and
     /// aren't deliberate human answers — dropped so the feed and viewer reflect only real responses.
@@ -19599,7 +20060,7 @@ extension AppStore: SyncHostBridge {
     /// Diagnostics: the peer-presence deltas worth a log row — connects (with the transport the
     /// dial landed on), disconnects (with the dialer's last error, when it kept one), and a live
     /// connection re-forming over a different transport (Wi-Fi ⇄ tailnet ⇄ relay).
-    private func recordMeshPeerChanges(
+    func recordMeshPeerChanges(
         from old: [PeerClient.PeerPresence], to new: [PeerClient.PeerPresence]
     ) {
         let oldByID = Dictionary(old.map { ($0.deviceID, $0) }, uniquingKeysWith: { a, _ in a })
@@ -19873,12 +20334,13 @@ extension AppStore {
     /// empty transcript/controller exist so the caller can open the popup before routing finishes.
     @discardableResult
     public func startEphemeralChatAwaitingModelSelection(
-        message: String, auto: Bool? = nil,
+        message: String, auto: Bool? = nil, attachments: [PendingAttachment] = [],
         resolveModel: @escaping @MainActor @Sendable () async -> PendingChatModelSelection
     ) async -> SessionID? {
         await createChatAwaitingModelSelection(
             in: ephemeralProject, message: message, useWorktree: false,
-            auto: auto, autoShip: false, ephemeral: true, reveal: false,
+            auto: auto, autoShip: false, attachments: attachments,
+            ephemeral: true, reveal: false,
             resolveModel: resolveModel)
     }
 
@@ -19936,7 +20398,7 @@ extension AppStore {
             model = supervisor.model
             effort = supervisor.effort
         }
-        let backendID = BackendID.forModel(model) ?? project.defaultBackend ?? .claudeCode
+        let backendID = HarnessRouting.resolvedBackend(forModel: model) ?? project.defaultBackend ?? .claudeCode
         var factorySession = (await controller.snapshot).session
         factorySession.setBackendFromController(backendID)
         factorySession.model = model

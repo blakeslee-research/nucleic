@@ -903,7 +903,7 @@ public actor NvrsionTrunk {
     /// the exact moment the hook is supposed to be a safety gate. So a configured hook rejects the
     /// land with a message that says why, rather than failing as an opaque spawn error (which is
     /// what the POSIX path would have reported, and reads like the hook itself failed). Revisit
-    /// when `nash` ports to Windows and can run these.
+    /// when `hydrashell` ports to Windows and can run these.
     private func runPrelandHook(
         _ command: String, trunkPath: String, paths: [String]
     ) async -> (passed: Bool, output: String) {

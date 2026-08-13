@@ -63,14 +63,17 @@ public enum ProviderAvailability {
         return [
             Probe(backend: .claudeCode, name: "Claude Code", executable: "claude",
               isAuthenticated: {
-                  // ANTHROPIC_API_KEY (Claude Code prefers it over OAuth), else the login
+                  // ANTHROPIC_API_KEY or the key saved in Settings > Control, else the login
                   // keychain item Claude Code writes (read via the existing usage fetcher).
-                  envKeyPresent("ANTHROPIC_API_KEY") || SubscriptionUsageFetcher.oauthToken() != nil
+                  envKeyPresent("ANTHROPIC_API_KEY") || ControlAPIKeyStore.hasKey
+                      || SubscriptionUsageFetcher.oauthToken() != nil
               }),
             Probe(backend: .codex, name: "Codex", executable: "codex",
               isAuthenticated: {
-                  // OPENAI_API_KEY, else the credentials `codex login` writes.
-                  envKeyPresent("OPENAI_API_KEY") || credentialFileExists(".codex/auth.json")
+                  // OPENAI_API_KEY or the key saved in Settings > Control, else the
+                  // credentials `codex login` writes.
+                  envKeyPresent("OPENAI_API_KEY") || CodexControlAPIKeyStore.hasKey
+                      || credentialFileExists(".codex/auth.json")
               }),
             Probe(backend: .grok, name: "Grok", executable: "grok",
               isAuthenticated: {
@@ -79,7 +82,7 @@ public enum ProviderAvailability {
                   // it reported "Connected" for a signed-out CLI. `hasHostLogin` reads the real
                   // credential and applies the CLI's own selection rule (see `GrokAuthFile`).
                   envKeyPresent("XAI_API_KEY") || envKeyPresent("GROK_CODE_XAI_API_KEY")
-                      || GrokAuthFile.hasHostLogin()
+                      || XAIControlAPIKeyStore.hasKey || GrokAuthFile.hasHostLogin()
               }),
     ]
         // The ACP wrapper agents share one probe shape driven by their profile:

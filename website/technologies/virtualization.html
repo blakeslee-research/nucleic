@@ -5,18 +5,26 @@
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Virtualization — Nucleic</title>
 <meta name="description" content="Nucleic summons the right machine for the job on demand — a container for quick work, a real Linux VM for real dev work, a whole Mac when only a Mac will do. Each walled off from yours and gone when done." />
+<meta property="og:type" content="website" />
+<meta property="og:url" content="https://nucleic.blakeslee.xyz/technologies/virtualization" />
+<meta property="og:site_name" content="Nucleic" />
 <meta property="og:title" content="Virtualization — Nucleic" />
 <meta property="og:description" content="Nucleic summons the right machine for the job on demand — a container for quick work, a real Linux VM for real dev work, a whole Mac when only a Mac will do. Each walled off from yours and gone when done." />
+<meta property="og:image" content="https://nucleic.blakeslee.xyz/og.png" />
+<meta property="og:image:width" content="1200" />
+<meta property="og:image:height" content="630" />
+<meta property="og:image:alt" content="Three coloured orbits of agents circling one nucleus, beside the words “Nucleic is where agents live.”" />
+<meta name="twitter:card" content="summary_large_image" />
 <meta name="theme-color" media="(prefers-color-scheme: light)" content="#faf7f3" />
 <meta name="robots" content="index, follow" />
 
 <link rel="icon" href="data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><g fill='none' stroke-width='7'><ellipse cx='50' cy='50' rx='17' ry='40' transform='rotate(80 50 50)' stroke='%237AA7DD'/><ellipse cx='50' cy='50' rx='17' ry='40' transform='rotate(20 50 50)' stroke='%23DF619B'/><ellipse cx='50' cy='50' rx='17' ry='40' transform='rotate(140 50 50)' stroke='%23C5826F'/></g></svg>" />
 
-<link rel="preload" href="../fonts/space-grotesk.woff2" as="font" type="font/woff2" crossorigin />
-<link rel="preload" href="../fonts/jetbrains-mono.woff2" as="font" type="font/woff2" crossorigin />
+<link rel="preload" href="../fonts/hanken-grotesk.woff2" as="font" type="font/woff2" crossorigin />
+<link rel="preload" href="../fonts/spline-sans-mono.woff2" as="font" type="font/woff2" crossorigin />
 <style>
-@font-face{font-family:'Space Grotesk';font-style:normal;font-weight:400 700;font-display:swap;src:url(../fonts/space-grotesk.woff2) format('woff2');unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}
-@font-face{font-family:'JetBrains Mono';font-style:normal;font-weight:400 500;font-display:swap;src:url(../fonts/jetbrains-mono.woff2) format('woff2');unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}
+@font-face{font-family:'Hanken Grotesk';font-style:normal;font-weight:400 700;font-display:swap;src:url(../fonts/hanken-grotesk.woff2) format('woff2');unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}
+@font-face{font-family:'Spline Sans Mono';font-style:normal;font-weight:400 500;font-display:swap;src:url(../fonts/spline-sans-mono.woff2) format('woff2');unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}
 </style>
 
 <style>
@@ -25,12 +33,15 @@
     --paper:#faf7f3;--panel:#fffdfb;--panel-2:#f3ede6;--line:#e6ded4;--line-2:#efe9e1;
     --blue:#5e9bd8;--pink:#db5f97;--magenta:#c264ad;--rust:#c47e69;--green:#5fa775;--amber:#d7a23f;
     --accent:#c264ad;
-    --sans:"Space Grotesk", -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
-    --mono:"JetBrains Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+    --sans:"Hanken Grotesk", -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+    --mono:"Spline Sans Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
     --maxw:1120px;
   }
   *{box-sizing:border-box}
-  html{scroll-behavior:smooth}
+  /* Smooth scrolling is for the in-page anchors only, and only for readers who
+     have not asked for less motion. It applies to programmatic scrolls too, so
+     anything that must land instantly has to opt out explicitly. */
+  @media (prefers-reduced-motion:no-preference){html{scroll-behavior:smooth}}
   body{
     margin:0;overflow-x:clip;font-family:var(--sans);color:var(--ink);background:var(--paper);
     background-image:radial-gradient(var(--line) 1px, transparent 1px);
@@ -132,9 +143,7 @@
   <div class="wrap bar">
     <a class="brand" href="/"><svg class="mk" viewBox="0 0 100 100" aria-hidden="true"><g fill="none" stroke-width="7"><ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(80 50 50)" stroke="#7AA7DD"/><ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(20 50 50)" stroke="#DF619B"/><ellipse cx="50" cy="50" rx="17" ry="40" transform="rotate(140 50 50)" stroke="#C5826F"/></g></svg><span>Nucleic</span><span class="fname">Virtualization</span></a>
     <nav class="nav">
-      <a class="lk" href="/technologies.html">Technologies</a>
-      <a class="lk" href="/support.html">Support</a>
-      <a class="btn" href="https://updates.nucleic.blakeslee.xyz/beta/latest" target="_blank" rel="noopener noreferrer">Download</a>
+      <span class="btn" aria-disabled="true" title="Coming soon" style="cursor:not-allowed;opacity:.55;transform:none">Coming soon</span>
     </nav>
   </div>
 </header>
@@ -148,10 +157,10 @@
       <p class="sub">When an agent needs somewhere safe to work, Nucleic conjures the right machine — a lightweight container, a full Linux box, or a whole Mac. Each walled off from yours, and gone the moment the work is done.</p>
     </div>
     <div class="hero-fig rise"><div class="fig"><svg viewBox="0 0 640 400" role="img" aria-label="Three machine tiers: a container, a Linux VM, and a whole Mac">
-    <g transform="translate(40 180)"><rect x="0" y="0" width="150" height="120" rx="16" fill="#fffdfb" stroke="#e6ded4"/><rect x="0" y="0" width="6" height="120" rx="3" fill="#5fa775"/><rect x="52" y="34" width="56" height="42" rx="6" fill="none" stroke="#5fa775" stroke-width="1.8"/><path d="M80 34v42M52 55h56" stroke="#5fa775" stroke-width="1.4" opacity="0.5"/><text x="75" y="144" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="11" fill="#5b5560">container</text></g>
-    <g transform="translate(232 125)"><rect x="0" y="0" width="164" height="175" rx="16" fill="#fffdfb" stroke="#e6ded4"/><rect x="0" y="0" width="6" height="175" rx="3" fill="#c264ad"/><rect x="46" y="40" width="72" height="48" rx="5" fill="none" stroke="#c264ad" stroke-width="1.8"/><path d="M70 88h24M82 82v6" stroke="#c264ad" stroke-width="1.8"/><path d="M60 55l8 8-8 8" fill="none" stroke="#c264ad" stroke-width="1.6"/><path d="M84 71h16" stroke="#c264ad" stroke-width="1.6"/><text x="82" y="199" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="11" fill="#5b5560">Linux VM</text></g>
-    <g transform="translate(436 75)"><rect x="0" y="0" width="176" height="225" rx="16" fill="#fffdfb" stroke="#e6ded4"/><rect x="0" y="0" width="6" height="225" rx="3" fill="#c47e69"/><rect x="44" y="40" width="86" height="58" rx="6" fill="none" stroke="#c47e69" stroke-width="1.8"/><path d="M44 52h86" stroke="#c47e69" stroke-width="1.4"/><circle cx="52" cy="46" r="2" fill="#c47e69"/><circle cx="60" cy="46" r="2" fill="#c47e69"/><path d="M72 110h30M87 98v12" stroke="#c47e69" stroke-width="1.8"/><text x="88" y="249" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="11" fill="#5b5560">macOS VM</text></g>
-    <text x="320" y="352" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="11" fill="#8b8590">lightest that fits the job → disposable, isolated</text>
+    <g transform="translate(40 180)"><rect x="0" y="0" width="150" height="120" rx="16" fill="#fffdfb" stroke="#e6ded4"/><rect x="0" y="0" width="6" height="120" rx="3" fill="#5fa775"/><rect x="52" y="34" width="56" height="42" rx="6" fill="none" stroke="#5fa775" stroke-width="1.8"/><path d="M80 34v42M52 55h56" stroke="#5fa775" stroke-width="1.4" opacity="0.5"/><text x="75" y="144" text-anchor="middle" font-family="'Spline Sans Mono',monospace" font-size="11" fill="#5b5560">container</text></g>
+    <g transform="translate(232 125)"><rect x="0" y="0" width="164" height="175" rx="16" fill="#fffdfb" stroke="#e6ded4"/><rect x="0" y="0" width="6" height="175" rx="3" fill="#c264ad"/><rect x="46" y="40" width="72" height="48" rx="5" fill="none" stroke="#c264ad" stroke-width="1.8"/><path d="M70 88h24M82 82v6" stroke="#c264ad" stroke-width="1.8"/><path d="M60 55l8 8-8 8" fill="none" stroke="#c264ad" stroke-width="1.6"/><path d="M84 71h16" stroke="#c264ad" stroke-width="1.6"/><text x="82" y="199" text-anchor="middle" font-family="'Spline Sans Mono',monospace" font-size="11" fill="#5b5560">Linux VM</text></g>
+    <g transform="translate(436 75)"><rect x="0" y="0" width="176" height="225" rx="16" fill="#fffdfb" stroke="#e6ded4"/><rect x="0" y="0" width="6" height="225" rx="3" fill="#c47e69"/><rect x="44" y="40" width="86" height="58" rx="6" fill="none" stroke="#c47e69" stroke-width="1.8"/><path d="M44 52h86" stroke="#c47e69" stroke-width="1.4"/><circle cx="52" cy="46" r="2" fill="#c47e69"/><circle cx="60" cy="46" r="2" fill="#c47e69"/><path d="M72 110h30M87 98v12" stroke="#c47e69" stroke-width="1.8"/><text x="88" y="249" text-anchor="middle" font-family="'Spline Sans Mono',monospace" font-size="11" fill="#5b5560">macOS VM</text></g>
+    <text x="320" y="352" text-anchor="middle" font-family="'Spline Sans Mono',monospace" font-size="11" fill="#8b8590">lightest that fits the job → disposable, isolated</text>
   </svg></div></div>
     <div class="scrollcue rise"><span>Scroll</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M6 13l6 6 6-6"/></svg></div>
   </div>
@@ -161,10 +170,10 @@
   <div class="wrap split rise">
     <div class="txt"><div class="eyebrow">What it does</div><h2 class="bh">A disposable machine,<br/>sized to the task.</h2><p class="bl">Agents shouldn’t run loose on your Mac — or all pile into one place. Nucleic gives each piece of work its own machine and reaches for the lightest that can do the job: a <strong>container</strong> for a quick command, a real <strong>Linux VM</strong> when it needs a kernel or a desktop, a whole <strong>Mac</strong> for building an app.</p></div>
     <div class="figwrap"><div class="fig"><svg viewBox="0 0 640 400" role="img" aria-label="Three machine tiers: a container, a Linux VM, and a whole Mac">
-    <g transform="translate(40 180)"><rect x="0" y="0" width="150" height="120" rx="16" fill="#fffdfb" stroke="#e6ded4"/><rect x="0" y="0" width="6" height="120" rx="3" fill="#5fa775"/><rect x="52" y="34" width="56" height="42" rx="6" fill="none" stroke="#5fa775" stroke-width="1.8"/><path d="M80 34v42M52 55h56" stroke="#5fa775" stroke-width="1.4" opacity="0.5"/><text x="75" y="144" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="11" fill="#5b5560">container</text></g>
-    <g transform="translate(232 125)"><rect x="0" y="0" width="164" height="175" rx="16" fill="#fffdfb" stroke="#e6ded4"/><rect x="0" y="0" width="6" height="175" rx="3" fill="#c264ad"/><rect x="46" y="40" width="72" height="48" rx="5" fill="none" stroke="#c264ad" stroke-width="1.8"/><path d="M70 88h24M82 82v6" stroke="#c264ad" stroke-width="1.8"/><path d="M60 55l8 8-8 8" fill="none" stroke="#c264ad" stroke-width="1.6"/><path d="M84 71h16" stroke="#c264ad" stroke-width="1.6"/><text x="82" y="199" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="11" fill="#5b5560">Linux VM</text></g>
-    <g transform="translate(436 75)"><rect x="0" y="0" width="176" height="225" rx="16" fill="#fffdfb" stroke="#e6ded4"/><rect x="0" y="0" width="6" height="225" rx="3" fill="#c47e69"/><rect x="44" y="40" width="86" height="58" rx="6" fill="none" stroke="#c47e69" stroke-width="1.8"/><path d="M44 52h86" stroke="#c47e69" stroke-width="1.4"/><circle cx="52" cy="46" r="2" fill="#c47e69"/><circle cx="60" cy="46" r="2" fill="#c47e69"/><path d="M72 110h30M87 98v12" stroke="#c47e69" stroke-width="1.8"/><text x="88" y="249" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="11" fill="#5b5560">macOS VM</text></g>
-    <text x="320" y="352" text-anchor="middle" font-family="'JetBrains Mono',monospace" font-size="11" fill="#8b8590">lightest that fits the job → disposable, isolated</text>
+    <g transform="translate(40 180)"><rect x="0" y="0" width="150" height="120" rx="16" fill="#fffdfb" stroke="#e6ded4"/><rect x="0" y="0" width="6" height="120" rx="3" fill="#5fa775"/><rect x="52" y="34" width="56" height="42" rx="6" fill="none" stroke="#5fa775" stroke-width="1.8"/><path d="M80 34v42M52 55h56" stroke="#5fa775" stroke-width="1.4" opacity="0.5"/><text x="75" y="144" text-anchor="middle" font-family="'Spline Sans Mono',monospace" font-size="11" fill="#5b5560">container</text></g>
+    <g transform="translate(232 125)"><rect x="0" y="0" width="164" height="175" rx="16" fill="#fffdfb" stroke="#e6ded4"/><rect x="0" y="0" width="6" height="175" rx="3" fill="#c264ad"/><rect x="46" y="40" width="72" height="48" rx="5" fill="none" stroke="#c264ad" stroke-width="1.8"/><path d="M70 88h24M82 82v6" stroke="#c264ad" stroke-width="1.8"/><path d="M60 55l8 8-8 8" fill="none" stroke="#c264ad" stroke-width="1.6"/><path d="M84 71h16" stroke="#c264ad" stroke-width="1.6"/><text x="82" y="199" text-anchor="middle" font-family="'Spline Sans Mono',monospace" font-size="11" fill="#5b5560">Linux VM</text></g>
+    <g transform="translate(436 75)"><rect x="0" y="0" width="176" height="225" rx="16" fill="#fffdfb" stroke="#e6ded4"/><rect x="0" y="0" width="6" height="225" rx="3" fill="#c47e69"/><rect x="44" y="40" width="86" height="58" rx="6" fill="none" stroke="#c47e69" stroke-width="1.8"/><path d="M44 52h86" stroke="#c47e69" stroke-width="1.4"/><circle cx="52" cy="46" r="2" fill="#c47e69"/><circle cx="60" cy="46" r="2" fill="#c47e69"/><path d="M72 110h30M87 98v12" stroke="#c47e69" stroke-width="1.8"/><text x="88" y="249" text-anchor="middle" font-family="'Spline Sans Mono',monospace" font-size="11" fill="#5b5560">macOS VM</text></g>
+    <text x="320" y="352" text-anchor="middle" font-family="'Spline Sans Mono',monospace" font-size="11" fill="#8b8590">lightest that fits the job → disposable, isolated</text>
   </svg></div><div class="fcap">container → Linux VM → macOS</div></div>
   </div>
 </section>
@@ -198,7 +207,7 @@
     <div class="head">Keep exploring</div>
     <div class="morerow">
     <a class="morecard" href="/support/virtual-machines.html">Guide: virtual machines overview<span class="arw" aria-hidden="true">&rarr;</span></a>
-    <a class="morecard" href="/technologies/covalence.html">Covalence — your devices as one machine<span class="arw" aria-hidden="true">&rarr;</span></a>
+    <a class="morecard" href="/technologies/hydrangea.html">Hydrangea — your machines as one<span class="arw" aria-hidden="true">&rarr;</span></a>
     </div>
   </div>
 </section>
@@ -210,7 +219,7 @@
       <h2>Summon a machine for every job.</h2>
       <p>Nucleic is in open beta. All it asks is macOS&nbsp;27 on Apple&nbsp;Silicon.</p>
       <div class="cta-row">
-        <a class="btn" href="https://updates.nucleic.blakeslee.xyz/beta/latest" target="_blank" rel="noopener noreferrer">Download for Apple&nbsp;Silicon</a>
+        <span class="btn" aria-disabled="true" title="Coming soon" style="cursor:not-allowed;opacity:.55;transform:none">Coming soon</span>
         <a class="btn ghost" href="/technologies.html">All technologies</a>
       </div>
       <div class="note">No account required · private by design · runs offline</div>
@@ -220,14 +229,12 @@
 
 <footer>
   <div class="wrap foot">
-    <a class="brand brand-foot" href="https://blakeslee.xyz" target="_blank" rel="noopener noreferrer">
+    <a class="brand brand-foot" href="https://blakeslee.xyz">
       <img class="foot-logo foot-logo-light" src="/blakeslee-icon-wordmark-dgreen.svg" alt="Blakeslee Research" width="112" height="45" />
       <img class="foot-logo foot-logo-dark" src="/blakeslee-icon-wordmark-lgreen.svg" alt="Blakeslee Research" width="112" height="45" />
     </a>
     <div class="foot-links">
       <a href="/">Home</a>
-      <a href="/technologies.html">Technologies</a>
-      <a href="/support.html">Support</a>
       <a href="/privacy.html">Privacy</a>
       <a href="/terms.html">Terms</a>
       <a href="https://version.blakeslee.xyz/blakeslee-research/nucleic" target="_blank" rel="noopener noreferrer">Source code</a>

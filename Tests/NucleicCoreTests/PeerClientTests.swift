@@ -186,7 +186,7 @@ import NucleicProtocol
         await a.host.stop()
     }
 
-    /// Regression (Covalence Cloud runner): pairing over a *relay-only* code — no LAN, no tailnet,
+    /// Regression (Hydrangea Cloud runner): pairing over a *relay-only* code — no LAN, no tailnet,
     /// exactly a headless cloud runner — must leave the manage loop able to reconnect over the relay.
     /// `pin()` seeds the paired record with the code's relay membership token, so the reconnect has an
     /// endpoint to dial; without that seed the loop finds zero endpoints and the runner stays

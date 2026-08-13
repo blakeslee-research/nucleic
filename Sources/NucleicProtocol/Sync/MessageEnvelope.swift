@@ -97,29 +97,29 @@ public enum ClientMsg: Sendable, Equatable {
     /// older peer throws on the unknown tag.
     case fetchTranscript(TranscriptFetch)
 
-    // Carbon shard replication (docs/CARBON_SHARDING.md §8.1) — a mirror acts as a client of a
-    // holder. All four gated on `WireCapabilities.canServeCarbon`; an older peer throws on the
+    // Hydrangea shard replication (docs/HYDRANGEA_SHARDING.md §8.1) — a mirror acts as a client of a
+    // holder. All four gated on `WireCapabilities.canServeHydrangea`; an older peer throws on the
     // unknown tag. Read-only (scope ≥ view): blobs are ciphertext, verifiable without the key.
-    /// Ask a peer for its Carbon head state (`nil` project = all). Answered by `carbonHeads`.
-    case fetchCarbonHeads(CarbonHeadsFetch)
-    /// Fetch manifest ciphertexts by id (≤ 64). Each id answers as `carbonManifestData` or
-    /// `carbonManifestUnavailable`.
-    case fetchCarbonManifests(CarbonBlobsFetch)
+    /// Ask a peer for its Hydrangea head state (`nil` project = all). Answered by `hydrangeaHeads`.
+    case fetchHydrangeaHeads(HydrangeaHeadsFetch)
+    /// Fetch manifest ciphertexts by id (≤ 64). Each id answers as `hydrangeaManifestData` or
+    /// `hydrangeaManifestUnavailable`.
+    case fetchHydrangeaManifests(HydrangeaBlobsFetch)
     /// Fetch shard ciphertexts by id (≤ 256). Served under the §8.3 ack window: at most
-    /// `CarbonFormat.shardAckWindow` un-acked `carbonShardData` frames in flight.
-    case fetchCarbonShards(CarbonBlobsFetch)
-    /// Window ack for received `carbonShardData` frames — the server sends more as these arrive.
-    case carbonShardAck(CarbonShardAck)
+    /// `HydrangeaFormat.shardAckWindow` un-acked `hydrangeaShardData` frames in flight.
+    case fetchHydrangeaShards(HydrangeaBlobsFetch)
+    /// Window ack for received `hydrangeaShardData` frames — the server sends more as these arrive.
+    case hydrangeaShardAck(HydrangeaShardAck)
 
-    // Carbon lock verbs (CARBON_SHARDING §17.5) — a remote session's host acts as a client of
-    // the domain's lock authority. Both gated on `WireCapabilities.canServeCarbon`; an older
+    // Hydrangea lock verbs (HYDRANGEA_SHARDING §17.5) — a remote session's host acts as a client of
+    // the domain's lock authority. Both gated on `WireCapabilities.canServeHydrangea`; an older
     // peer throws on the unknown tag. Mutating (scope ≥ control): they arbitrate edits.
-    /// Acquire `paths` in a lock domain for a remote session. Answered by `carbonLockDecision`
+    /// Acquire `paths` in a lock domain for a remote session. Answered by `hydrangeaLockDecision`
     /// (an interim `queued` may precede the final `granted`/`cancelled`).
-    case carbonLockAcquire(CarbonLockRequest)
+    case hydrangeaLockAcquire(HydrangeaLockRequest)
     /// Release a remote session's locks (`paths == nil` = all). No reply; the ledger carries
     /// the released state to every member.
-    case carbonLockRelease(CarbonLockRequest)
+    case hydrangeaLockRelease(HydrangeaLockRequest)
 
     /// Register (or refresh) this device's Live Activity push token so the host can keep the
     /// lock-screen glance fresh over APNs while the phone is backgrounded and its socket is
@@ -218,7 +218,7 @@ public enum ClientMsg: Sendable, Equatable {
     /// `WireCapabilities.canSyncSettings`; an older host throws on the unknown tag.
     case updateSettings(SyncedSettings)
 
-    /// Start a direct-path upgrade of this relay session (Covalence direct, SYNC_PROTOCOL §3.3):
+    /// Start a direct-path upgrade of this relay session (Hydrangea direct, SYNC_PROTOCOL §3.3):
     /// the client's punch candidates, NAT class, probe token, and QUIC cert pin — exchanged
     /// inside Noise so the relay never sees an address. The host answers `directAnswer` (and
     /// both sides start punching) or `directDecline`. Read-only in effect (it changes the byte
@@ -291,25 +291,25 @@ public enum HostMsg: Sendable, Equatable {
     /// Terminal failure: this holder can't serve the fetch (e.g. `notHeld` while probing peers).
     case transcriptUnavailable(TranscriptUnavailable)
 
-    // Carbon shard replication replies + push (holder→mirror, docs/CARBON_SHARDING.md §8.1).
+    // Hydrangea shard replication replies + push (holder→mirror, docs/HYDRANGEA_SHARDING.md §8.1).
     // Safe as new tags (`.unknown` fallback), but each ALSO needs a `SyncClient.Event` case +
     // `messageLoop` branch, or a mirror — which receives these as a client — silently drops them.
-    /// Full head state answering `fetchCarbonHeads` (idempotent).
-    case carbonHeads(CarbonHeadsReply)
+    /// Full head state answering `fetchHydrangeaHeads` (idempotent).
+    case hydrangeaHeads(HydrangeaHeadsReply)
     /// Owner push on every new manifest (§8.2 step 1) — mirrors pull-fetch what they lack.
-    case carbonHeadAdvanced(CarbonHead)
-    /// One manifest ciphertext answering `fetchCarbonManifests`.
-    case carbonManifestData(CarbonBlobData)
-    case carbonManifestUnavailable(CarbonBlobUnavailable)
-    /// One shard ciphertext answering `fetchCarbonShards` (§8.3 window applies).
-    case carbonShardData(CarbonBlobData)
-    case carbonShardUnavailable(CarbonBlobUnavailable)
-    /// Lock-arbitration outcome for a `carbonLockAcquire` (CARBON_SHARDING §17.5). Safe as a
+    case hydrangeaHeadAdvanced(HydrangeaHead)
+    /// One manifest ciphertext answering `fetchHydrangeaManifests`.
+    case hydrangeaManifestData(HydrangeaBlobData)
+    case hydrangeaManifestUnavailable(HydrangeaBlobUnavailable)
+    /// One shard ciphertext answering `fetchHydrangeaShards` (§8.3 window applies).
+    case hydrangeaShardData(HydrangeaBlobData)
+    case hydrangeaShardUnavailable(HydrangeaBlobUnavailable)
+    /// Lock-arbitration outcome for a `hydrangeaLockAcquire` (HYDRANGEA_SHARDING §17.5). Safe as a
     /// new tag (`.unknown` fallback) but needs its `SyncClient.Event` case + branch.
-    case carbonLockDecision(CarbonLockDecisionMsg)
+    case hydrangeaLockDecision(HydrangeaLockDecisionMsg)
     /// Authority push on every lock-ledger append (§17.5) — members chain-sync the `lock`
-    /// stream exactly like any other Carbon head and re-fold.
-    case carbonLockLedgerAdvanced(CarbonHead)
+    /// stream exactly like any other Hydrangea head and re-fold.
+    case hydrangeaLockLedgerAdvanced(HydrangeaHead)
 
     /// The current collapsed Bash summary lines for a subscribed session (mesh session sync),
     /// pushed to peers viewing it as the owner (re)computes them. Safe as a new tag (`.unknown`
@@ -325,7 +325,7 @@ public enum HostMsg: Sendable, Equatable {
     case transcriptReverted(TranscriptReverted)
 
     /// This device's relay credential (mesh P2), pushed after every hello when the host has
-    /// the Covalence method enabled. Devices persist it and use the relay as a
+    /// the Hydrangea method enabled. Devices persist it and use the relay as a
     /// dial fallback; devices paired before the relay adopt it from this push alone.
     case relayMembership(WireRelayMembership)
 
@@ -376,7 +376,7 @@ public enum HostMsg: Sendable, Equatable {
     /// `SyncClient.Event.projectCreated` case + `messageLoop` branch.
     case projectCreated(WireProjectCreated)
 
-    /// The owner's runner-pool credential riding the mesh (COVALENCE_RUNNER §0.2 item 4),
+    /// The owner's runner-pool credential riding the mesh (HYDRANGEA_RUNNER §0.2 item 4),
     /// pushed post-hello to control-scope peers the way `relayMembership` is — so every trusted
     /// device manages the SAME pool instead of PoP-enrolling its own (which rotates the secret).
     /// Receivers merge on `updatedAt` (newest wins). Safe as a new tag (`.unknown` fallback),
@@ -415,7 +415,7 @@ public enum HostMsg: Sendable, Equatable {
     /// `messageLoop` branch.
     case intelligenceCatalog(WireIntelligenceCatalog)
 
-    /// The host's half of a direct-path upgrade (Covalence direct, SYNC_PROTOCOL §3.3),
+    /// The host's half of a direct-path upgrade (Hydrangea direct, SYNC_PROTOCOL §3.3),
     /// answering `ClientMsg.directOffer` — its own candidates, NAT class, probe token, and
     /// QUIC cert pin. Both sides punch on receipt. Safe as a new tag (`.unknown` fallback),
     /// but an upgrading client ALSO needs the `SyncClient.Event.directAnswer` case +
@@ -460,10 +460,18 @@ private enum EnvelopeKey: String, CodingKey {
     case transferID, offer, chunk, accept, reject, ack
     // Full-transcript mesh sync.
     case fetch, transcriptChunk, transcriptComplete, transcriptUnavailable
-    // Carbon shard replication (docs/CARBON_SHARDING.md §8.1).
-    case carbonFetch, carbonHeads, carbonHead, carbonBlob, carbonUnavailable, carbonAck
-    // Carbon lock verbs (CARBON_SHARDING §17.5).
-    case carbonLock, carbonLockDecision
+    // Hydrangea shard replication (docs/HYDRANGEA_SHARDING.md §8.1). Raw values are pinned to the
+    // pre-Hydrangea spellings: these are payload keys on the wire, and a mixed-version mesh has
+    // peers still emitting and expecting them.
+    case hydrangeaFetch = "carbonFetch"
+    case hydrangeaHeads = "carbonHeads"
+    case hydrangeaHead = "carbonHead"
+    case hydrangeaBlob = "carbonBlob"
+    case hydrangeaUnavailable = "carbonUnavailable"
+    case hydrangeaAck = "carbonAck"
+    // Hydrangea lock verbs (HYDRANGEA_SHARDING §17.5). Pinned for the same reason.
+    case hydrangeaLock = "carbonLock"
+    case hydrangeaLockDecision = "carbonLockDecision"
     // Collapsed tool-call summaries (mesh session sync).
     case toolSummaries
     // Transcript revert/undo fan-out (a truncate-to-tip across the mesh).
@@ -478,7 +486,7 @@ private enum EnvelopeKey: String, CodingKey {
     case qr
     // Forwarded Mac-pair approval (approve a Mac join from the phone).
     case macPairRequest, deviceID, approved
-    // Covalence runner: intelligence delegation + credential mesh (docs/COVALENCE_RUNNER.md).
+    // Hydrangea runner: intelligence delegation + credential mesh (docs/HYDRANGEA_RUNNER.md).
     case intelligence, intelligenceResult, credentialNeed, credentials, manifest
     // The Intelligence rail on a remote surface: the stop a client selects
     // (`setSessionIntelligence`) and the host's projected ladder + routes (`intelligenceCatalog`).
@@ -487,7 +495,7 @@ private enum EnvelopeKey: String, CodingKey {
     case tombstones
     // Remote project creation (CLOUD_RUNTIME §4.3).
     case projectCreated
-    // Runner-pool credential on the mesh (COVALENCE_RUNNER §0.2 item 4).
+    // Runner-pool credential on the mesh (HYDRANGEA_RUNNER §0.2 item 4).
     case poolCredential
     // Mesh casting (CastMessages.swift).
     case castSub, castBatch, castCatchUp
@@ -497,7 +505,7 @@ private enum EnvelopeKey: String, CodingKey {
     case chatStarted
     // Account-level synced settings (SyncedSettings).
     case settings
-    // Direct-path upgrade (Covalence direct, SYNC_PROTOCOL §3.3).
+    // Direct-path upgrade (Hydrangea direct, SYNC_PROTOCOL §3.3).
     case direct, reason
     // Remote agent sign-in (docs/REMOTE_AGENT_LOGIN.md).
     case agentLogin, requestID, authStatus
@@ -608,17 +616,17 @@ extension ClientMsg: Codable {
         case "fetchTranscript":
             self = .fetchTranscript(try c.decode(TranscriptFetch.self, forKey: .fetch))
         case "fetchCarbonHeads":
-            self = .fetchCarbonHeads(try c.decode(CarbonHeadsFetch.self, forKey: .carbonFetch))
+            self = .fetchHydrangeaHeads(try c.decode(HydrangeaHeadsFetch.self, forKey: .hydrangeaFetch))
         case "fetchCarbonManifests":
-            self = .fetchCarbonManifests(try c.decode(CarbonBlobsFetch.self, forKey: .carbonFetch))
+            self = .fetchHydrangeaManifests(try c.decode(HydrangeaBlobsFetch.self, forKey: .hydrangeaFetch))
         case "fetchCarbonShards":
-            self = .fetchCarbonShards(try c.decode(CarbonBlobsFetch.self, forKey: .carbonFetch))
+            self = .fetchHydrangeaShards(try c.decode(HydrangeaBlobsFetch.self, forKey: .hydrangeaFetch))
         case "carbonShardAck":
-            self = .carbonShardAck(try c.decode(CarbonShardAck.self, forKey: .carbonAck))
+            self = .hydrangeaShardAck(try c.decode(HydrangeaShardAck.self, forKey: .hydrangeaAck))
         case "carbonLockAcquire":
-            self = .carbonLockAcquire(try c.decode(CarbonLockRequest.self, forKey: .carbonLock))
+            self = .hydrangeaLockAcquire(try c.decode(HydrangeaLockRequest.self, forKey: .hydrangeaLock))
         case "carbonLockRelease":
-            self = .carbonLockRelease(try c.decode(CarbonLockRequest.self, forKey: .carbonLock))
+            self = .hydrangeaLockRelease(try c.decode(HydrangeaLockRequest.self, forKey: .hydrangeaLock))
         case "registerLiveActivity":
             self = .registerLiveActivity(
                 try c.decode(String.self, forKey: .pushToken),
@@ -786,24 +794,24 @@ extension ClientMsg: Codable {
             try c.encode("requestSessionTransfer", forKey: .t)
             try c.encode(id, forKey: .sessionID)
             try c.encode(deviceID, forKey: .deviceID)
-        case .fetchCarbonHeads(let f):
+        case .fetchHydrangeaHeads(let f):
             try c.encode("fetchCarbonHeads", forKey: .t)
-            try c.encode(f, forKey: .carbonFetch)
-        case .fetchCarbonManifests(let f):
+            try c.encode(f, forKey: .hydrangeaFetch)
+        case .fetchHydrangeaManifests(let f):
             try c.encode("fetchCarbonManifests", forKey: .t)
-            try c.encode(f, forKey: .carbonFetch)
-        case .fetchCarbonShards(let f):
+            try c.encode(f, forKey: .hydrangeaFetch)
+        case .fetchHydrangeaShards(let f):
             try c.encode("fetchCarbonShards", forKey: .t)
-            try c.encode(f, forKey: .carbonFetch)
-        case .carbonShardAck(let ack):
+            try c.encode(f, forKey: .hydrangeaFetch)
+        case .hydrangeaShardAck(let ack):
             try c.encode("carbonShardAck", forKey: .t)
-            try c.encode(ack, forKey: .carbonAck)
-        case .carbonLockAcquire(let req):
+            try c.encode(ack, forKey: .hydrangeaAck)
+        case .hydrangeaLockAcquire(let req):
             try c.encode("carbonLockAcquire", forKey: .t)
-            try c.encode(req, forKey: .carbonLock)
-        case .carbonLockRelease(let req):
+            try c.encode(req, forKey: .hydrangeaLock)
+        case .hydrangeaLockRelease(let req):
             try c.encode("carbonLockRelease", forKey: .t)
-            try c.encode(req, forKey: .carbonLock)
+            try c.encode(req, forKey: .hydrangeaLock)
         case .fetchTranscript(let f):
             try c.encode("fetchTranscript", forKey: .t); try c.encode(f, forKey: .fetch)
         case .registerLiveActivity(let token, let activityID):
@@ -900,24 +908,24 @@ extension HostMsg: Codable {
             self = .transcriptUnavailable(
                 try c.decode(TranscriptUnavailable.self, forKey: .transcriptUnavailable))
         case "carbonHeads":
-            self = .carbonHeads(try c.decode(CarbonHeadsReply.self, forKey: .carbonHeads))
+            self = .hydrangeaHeads(try c.decode(HydrangeaHeadsReply.self, forKey: .hydrangeaHeads))
         case "carbonHeadAdvanced":
-            self = .carbonHeadAdvanced(try c.decode(CarbonHead.self, forKey: .carbonHead))
+            self = .hydrangeaHeadAdvanced(try c.decode(HydrangeaHead.self, forKey: .hydrangeaHead))
         case "carbonManifestData":
-            self = .carbonManifestData(try c.decode(CarbonBlobData.self, forKey: .carbonBlob))
+            self = .hydrangeaManifestData(try c.decode(HydrangeaBlobData.self, forKey: .hydrangeaBlob))
         case "carbonManifestUnavailable":
-            self = .carbonManifestUnavailable(
-                try c.decode(CarbonBlobUnavailable.self, forKey: .carbonUnavailable))
+            self = .hydrangeaManifestUnavailable(
+                try c.decode(HydrangeaBlobUnavailable.self, forKey: .hydrangeaUnavailable))
         case "carbonShardData":
-            self = .carbonShardData(try c.decode(CarbonBlobData.self, forKey: .carbonBlob))
+            self = .hydrangeaShardData(try c.decode(HydrangeaBlobData.self, forKey: .hydrangeaBlob))
         case "carbonShardUnavailable":
-            self = .carbonShardUnavailable(
-                try c.decode(CarbonBlobUnavailable.self, forKey: .carbonUnavailable))
+            self = .hydrangeaShardUnavailable(
+                try c.decode(HydrangeaBlobUnavailable.self, forKey: .hydrangeaUnavailable))
         case "carbonLockDecision":
-            self = .carbonLockDecision(
-                try c.decode(CarbonLockDecisionMsg.self, forKey: .carbonLockDecision))
+            self = .hydrangeaLockDecision(
+                try c.decode(HydrangeaLockDecisionMsg.self, forKey: .hydrangeaLockDecision))
         case "carbonLockLedgerAdvanced":
-            self = .carbonLockLedgerAdvanced(try c.decode(CarbonHead.self, forKey: .carbonHead))
+            self = .hydrangeaLockLedgerAdvanced(try c.decode(HydrangeaHead.self, forKey: .hydrangeaHead))
         case "toolSummaries":
             self = .toolSummaries(try c.decode(ToolSummaryBatch.self, forKey: .toolSummaries))
         case "transcriptReverted":
@@ -1012,30 +1020,30 @@ extension HostMsg: Codable {
             try c.encode("transferCommitted", forKey: .t); try c.encode(id, forKey: .transferID)
         case .transferChunkAck(let ack):
             try c.encode("transferChunkAck", forKey: .t); try c.encode(ack, forKey: .ack)
-        case .carbonHeads(let reply):
+        case .hydrangeaHeads(let reply):
             try c.encode("carbonHeads", forKey: .t)
-            try c.encode(reply, forKey: .carbonHeads)
-        case .carbonHeadAdvanced(let head):
+            try c.encode(reply, forKey: .hydrangeaHeads)
+        case .hydrangeaHeadAdvanced(let head):
             try c.encode("carbonHeadAdvanced", forKey: .t)
-            try c.encode(head, forKey: .carbonHead)
-        case .carbonManifestData(let data):
+            try c.encode(head, forKey: .hydrangeaHead)
+        case .hydrangeaManifestData(let data):
             try c.encode("carbonManifestData", forKey: .t)
-            try c.encode(data, forKey: .carbonBlob)
-        case .carbonManifestUnavailable(let un):
+            try c.encode(data, forKey: .hydrangeaBlob)
+        case .hydrangeaManifestUnavailable(let un):
             try c.encode("carbonManifestUnavailable", forKey: .t)
-            try c.encode(un, forKey: .carbonUnavailable)
-        case .carbonShardData(let data):
+            try c.encode(un, forKey: .hydrangeaUnavailable)
+        case .hydrangeaShardData(let data):
             try c.encode("carbonShardData", forKey: .t)
-            try c.encode(data, forKey: .carbonBlob)
-        case .carbonShardUnavailable(let un):
+            try c.encode(data, forKey: .hydrangeaBlob)
+        case .hydrangeaShardUnavailable(let un):
             try c.encode("carbonShardUnavailable", forKey: .t)
-            try c.encode(un, forKey: .carbonUnavailable)
-        case .carbonLockDecision(let decision):
+            try c.encode(un, forKey: .hydrangeaUnavailable)
+        case .hydrangeaLockDecision(let decision):
             try c.encode("carbonLockDecision", forKey: .t)
-            try c.encode(decision, forKey: .carbonLockDecision)
-        case .carbonLockLedgerAdvanced(let head):
+            try c.encode(decision, forKey: .hydrangeaLockDecision)
+        case .hydrangeaLockLedgerAdvanced(let head):
             try c.encode("carbonLockLedgerAdvanced", forKey: .t)
-            try c.encode(head, forKey: .carbonHead)
+            try c.encode(head, forKey: .hydrangeaHead)
         case .transcriptChunk(let chunk):
             try c.encode("transcriptChunk", forKey: .t)
             try c.encode(chunk, forKey: .transcriptChunk)

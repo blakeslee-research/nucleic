@@ -57,6 +57,29 @@ public enum PeerPairError: Error, LocalizedError, Equatable {
     }
 }
 
+/// Lock-backed handoff from `pair(with:)`'s synchronous cancellation handler to the current
+/// temporary connection.
+private final class PeerPairingClientBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var client: SyncClient?
+
+    func install(_ client: SyncClient) {
+        lock.withLock { self.client = client }
+    }
+
+    func clear(_ client: SyncClient) {
+        lock.withLock {
+            if self.client === client { self.client = nil }
+        }
+    }
+
+    func disconnectCurrent() {
+        let client = lock.withLock { self.client }
+        guard let client else { return }
+        Task { await client.disconnect() }
+    }
+}
+
 /// The Mac-side mesh dialer (mesh P4): keeps an outbound connection to every paired sibling
 /// Mac, using the same platform-neutral `SyncClient` the iPhone uses — this Mac is a host to
 /// its phones *and* a `.control`-scope client of its peer Macs, over the one wire protocol.
@@ -75,10 +98,10 @@ public actor PeerClient {
         public var releaseChannel: ReleaseChannel?
         /// This device's own mesh kind, advertised in the `Hello.deviceKind` it sends when
         /// dialing sibling peers — `.mac` for a Mac, `.cloud` for a runner
-        /// (docs/COVALENCE_RUNNER.md §3). Defaults to `.mac` so every existing caller is
+        /// (docs/HYDRANGEA_RUNNER.md §3). Defaults to `.mac` so every existing caller is
         /// unchanged; a peer pins this device with the kind it claims here.
         public var selfKind: PeerKind
-        /// This device's intelligence-worker profile (COVALENCE_RUNNER §5), advertised as
+        /// This device's intelligence-worker profile (HYDRANGEA_RUNNER §5), advertised as
         /// `canProvideIntelligence` + `intelligenceProfile` on every dial when non-nil — how a
         /// Mac offers its Apple Foundation Models to a runner peer's mesh AFM queue. Nil (the
         /// default) never advertises.
@@ -87,13 +110,13 @@ public actor PeerClient {
         public var maxReconnectDelay: Duration
         /// How long a peer with no known addresses waits before re-checking the store.
         public var idleRecheckDelay: Duration
-        /// Whether relay sessions attempt the direct-path upgrade (Covalence direct, SYNC
+        /// Whether relay sessions attempt the direct-path upgrade (Hydrangea direct, SYNC
         /// §3.3). Defaults to the platform + kill-switch truth; tests can force it off.
         public var directEnabled: Bool
-        /// Whether this device mirrors Carbon shards (CARBON_SHARDING §5.1) — true for Macs
+        /// Whether this device mirrors Hydrangea shards (HYDRANGEA_SHARDING §5.1) — true for Macs
         /// and runners (mandatory, D17); the field exists so a test/minimal client can stand
         /// down.
-        public var mirrorsCarbon: Bool
+        public var mirrorsHydrangea: Bool
         /// D4: pinned always-on member (runners default true; a user may pin a Mac).
         public var alwaysOn: Bool
 
@@ -104,7 +127,7 @@ public actor PeerClient {
             maxReconnectDelay: Duration = .seconds(30),
             idleRecheckDelay: Duration = .seconds(30),
             directEnabled: Bool = DirectPathSetting.platformSupported && DirectPathSetting.enabled(),
-            mirrorsCarbon: Bool = true,
+            mirrorsHydrangea: Bool = true,
             alwaysOn: Bool = false
         ) {
             self.deviceID = deviceID
@@ -115,7 +138,7 @@ public actor PeerClient {
             self.maxReconnectDelay = maxReconnectDelay
             self.idleRecheckDelay = idleRecheckDelay
             self.directEnabled = directEnabled
-            self.mirrorsCarbon = mirrorsCarbon
+            self.mirrorsHydrangea = mirrorsHydrangea
             self.alwaysOn = alwaysOn
         }
 
@@ -127,9 +150,9 @@ public actor PeerClient {
                 intelligenceProfile: intelligenceProfile,
                 canCast: true,
                 canDirectConnect: directEnabled,
-                // Carbon replication (CARBON_SHARDING §5.1): Macs + runners mirror; alwaysOn
+                // Hydrangea replication (HYDRANGEA_SHARDING §5.1): Macs + runners mirror; alwaysOn
                 // marks pinned members (runners default true — D4).
-                canMirrorCarbon: mirrorsCarbon,
+                canMirrorHydrangea: mirrorsHydrangea,
                 alwaysOn: alwaysOn)
         }
     }
@@ -269,43 +292,43 @@ public actor PeerClient {
     /// its open fetches at once.
     private var fetchSinks: [String: (deviceID: String,
                                       continuation: AsyncStream<TranscriptFetchUpdate>.Continuation)] = [:]
-    /// In-flight Carbon head fetches (CARBON_SHARDING §8.1-8.2), keyed by requestID — one
-    /// idempotent `carbonHeads` reply settles each.
-    private var carbonHeadSinks: [String: (deviceID: String,
-                                           continuation: CheckedContinuation<[CarbonHead]?, Never>)] = [:]
-    /// In-flight Carbon blob (manifest/shard) fetches, keyed by requestID. Every id answers
+    /// In-flight Hydrangea head fetches (HYDRANGEA_SHARDING §8.1-8.2), keyed by requestID — one
+    /// idempotent `hydrangeaHeads` reply settles each.
+    private var hydrangeaHeadSinks: [String: (deviceID: String,
+                                           continuation: CheckedContinuation<[HydrangeaHead]?, Never>)] = [:]
+    /// In-flight Hydrangea blob (manifest/shard) fetches, keyed by requestID. Every id answers
     /// individually (data or notHeld), so a collector settles when its last id is accounted
     /// for; shard collectors ack each received frame (the §8.3 window's client half).
-    private struct CarbonBlobCollector {
+    private struct HydrangeaBlobCollector {
         let deviceID: String
         let acksShards: Bool
         var remaining: Set<String>
         var blobs: [String: Data] = [:]
         let continuation: CheckedContinuation<[String: Data], Never>
     }
-    private var carbonBlobSinks: [String: CarbonBlobCollector] = [:]
-    /// In-flight remote lock acquires (CARBON_SHARDING §17.5), keyed by requestID. The
+    private var hydrangeaBlobSinks: [String: HydrangeaBlobCollector] = [:]
+    /// In-flight remote lock acquires (HYDRANGEA_SHARDING §17.5), keyed by requestID. The
     /// authority may answer twice: an interim `queued` (fires `onQueued`, keeps the sink) and
     /// a final `granted`/`cancelled` (resumes). Entries remember their deviceID so a peer's
     /// disconnect fails its acquires (resume nil → the caller retries; never fail-open).
-    private struct CarbonLockSink {
+    private struct HydrangeaLockSink {
         let deviceID: String
         let onQueued: @Sendable () -> Void
-        let continuation: CheckedContinuation<CarbonLockDecisionMsg.Outcome?, Never>
+        let continuation: CheckedContinuation<HydrangeaLockDecisionMsg.Outcome?, Never>
     }
-    private var carbonLockSinks: [String: CarbonLockSink] = [:]
-    /// Where a peer's `carbonHeadAdvanced` push lands (CARBON_SHARDING §8.2 step 1) — set by
-    /// the app to route into its `CarbonSyncCoordinator`. Nil in tests/minimal hosts → dropped.
-    private var carbonHeadObserver: (@Sendable (CarbonHead, String) async -> Void)?
+    private var hydrangeaLockSinks: [String: HydrangeaLockSink] = [:]
+    /// Where a peer's `hydrangeaHeadAdvanced` push lands (HYDRANGEA_SHARDING §8.2 step 1) — set by
+    /// the app to route into its `HydrangeaSyncCoordinator`. Nil in tests/minimal hosts → dropped.
+    private var hydrangeaHeadObserver: (@Sendable (HydrangeaHead, String) async -> Void)?
     /// Where a roster a peer Mac gossips is merged (mesh "join"). Set by the app to route into its
     /// single merge path (`AppStore.mergeMeshRoster`), which mutates the shared store, reconciles,
     /// and re-gossips. Nil in tests/minimal hosts → a received roster is dropped.
     private var mergeRoster: (@Sendable (MeshRosterPush, String) async -> Void)?
-    /// Where a runner-pool credential a peer shares lands (COVALENCE_RUNNER item 4). Set by the
+    /// Where a runner-pool credential a peer shares lands (HYDRANGEA_RUNNER item 4). Set by the
     /// app to route into `AppStore.mergeRunnerPoolCredential` (newest `updatedAt` wins). Nil in
     /// tests/minimal hosts → dropped.
     private var mergePoolCredential: (@Sendable (WireRunnerPoolCredential) async -> Void)?
-    // Credential mesh, device side (COVALENCE_RUNNER §6, item 5). All nil in tests/minimal
+    // Credential mesh, device side (HYDRANGEA_RUNNER §6, item 5). All nil in tests/minimal
     // hosts → no credentials offered.
     /// This device's manifest (what it can provide + its sealing key), pushed to a runner peer.
     private var credentialManifest: (@Sendable () async -> CredentialManifest?)?
@@ -316,7 +339,7 @@ public actor PeerClient {
     /// Land a mesh-wide credential deletion a peer pushes (`credentialRevoked`) — clear the
     /// local copy, record the tombstone, and propagate onward. Nil in tests/minimal hosts.
     private var landCredentialRevocation: (@Sendable ([CredentialTombstone], String) async -> Void)?
-    /// Execute a delegated intelligence job a runner peer pushes (COVALENCE_RUNNER §5) — set
+    /// Execute a delegated intelligence job a runner peer pushes (HYDRANGEA_RUNNER §5) — set
     /// by the app to render the shared template on this device's provider. Nil in tests/minimal
     /// hosts → answered with an error result so the peer falls back to heuristics immediately.
     private var intelligenceExecutor:
@@ -337,10 +360,10 @@ public actor PeerClient {
     private var castCursorProvider: (@Sendable () async -> [CastCursor])?
     /// Where a peer's `chatStarted` dispatch acks land (mesh dispatch) — the app correlates by
     /// requestID. Nil in tests/minimal hosts → dropped.
-    private var chatStartedHandler: (@Sendable (WireChatStarted) async -> Void)?
+    private var chatStartedHandler: (@Sendable (WireChatStarted, String) async -> Void)?
     /// Where a peer's `projectCreated` outcome lands (mesh dispatch dispatch-time cloning) — the
     /// app correlates by requestID. Nil in tests/minimal hosts → dropped.
-    private var projectCreatedHandler: (@Sendable (WireProjectCreated) async -> Void)?
+    private var projectCreatedHandler: (@Sendable (WireProjectCreated, String) async -> Void)?
 
     public init(
         identity: DeviceIdentity, store: any PairedDeviceStore,
@@ -403,14 +426,14 @@ public actor PeerClient {
     }
 
     /// Route runner-pool credentials shared by peer Macs into the app's merge path
-    /// (COVALENCE_RUNNER item 4).
+    /// (HYDRANGEA_RUNNER item 4).
     public func setRunnerPoolCredentialHandler(
         _ handler: @escaping @Sendable (WireRunnerPoolCredential) async -> Void
     ) {
         mergePoolCredential = handler
     }
 
-    /// Wire the credential-mesh device handlers (COVALENCE_RUNNER §6, item 5): the manifest a
+    /// Wire the credential-mesh device handlers (HYDRANGEA_RUNNER §6, item 5): the manifest a
     /// runner is told, the sealing responder for its `credentialNeeded`, and the landing of a
     /// `credentialUpdate` it mirrors back. All route into `AppStore`'s `CredentialProvider`.
     public func setCredentialHandlers(
@@ -436,7 +459,7 @@ public actor PeerClient {
         }
     }
 
-    /// Route a peer's delegated intelligence requests (COVALENCE_RUNNER §5) into this
+    /// Route a peer's delegated intelligence requests (HYDRANGEA_RUNNER §5) into this
     /// device's provider (`IntelligenceDelegateExecutor` over `AppStore.intelligence`).
     public func setIntelligenceExecutor(
         _ handler: @escaping @Sendable (WireIntelligenceRequest) async -> WireIntelligenceResult
@@ -446,14 +469,14 @@ public actor PeerClient {
 
     /// Route peers' `chatStarted` dispatch acks (mesh dispatch) to the app's correlation map.
     public func setChatStartedHandler(
-        _ handler: @escaping @Sendable (WireChatStarted) async -> Void
+        _ handler: @escaping @Sendable (WireChatStarted, String) async -> Void
     ) {
         chatStartedHandler = handler
     }
 
     /// Route peers' `projectCreated` outcomes (dispatch-time cloning) to the app's map.
     public func setProjectCreatedHandler(
-        _ handler: @escaping @Sendable (WireProjectCreated) async -> Void
+        _ handler: @escaping @Sendable (WireProjectCreated, String) async -> Void
     ) {
         projectCreatedHandler = handler
     }
@@ -641,26 +664,26 @@ public actor PeerClient {
         fetchSinks[requestID] = nil
     }
 
-    // MARK: - Carbon replication fetches (CARBON_SHARDING §8.1)
+    // MARK: - Hydrangea replication fetches (HYDRANGEA_SHARDING §8.1)
 
-    /// Route a peer's `carbonHeadAdvanced` pushes into the app's sync coordinator.
-    public func setCarbonHeadObserver(
-        _ observer: @escaping @Sendable (CarbonHead, String) async -> Void
+    /// Route a peer's `hydrangeaHeadAdvanced` pushes into the app's sync coordinator.
+    public func setHydrangeaHeadObserver(
+        _ observer: @escaping @Sendable (HydrangeaHead, String) async -> Void
     ) {
-        carbonHeadObserver = observer
+        hydrangeaHeadObserver = observer
     }
 
-    /// A peer's full Carbon head state (`nil` project = all). nil when the peer is offline or
-    /// predates `canServeCarbon` — the coordinator treats it like any unreachable holder.
-    public func fetchCarbonHeads(projectUUID: UUID?, from deviceID: String) async -> [CarbonHead]? {
+    /// A peer's full Hydrangea head state (`nil` project = all). nil when the peer is offline or
+    /// predates `canServeHydrangea` — the coordinator treats it like any unreachable holder.
+    public func fetchHydrangeaHeads(projectUUID: UUID?, from deviceID: String) async -> [HydrangeaHead]? {
         guard let client = liveClients[deviceID],
-              peerCapabilities[deviceID]?.canServeCarbon == true else { return nil }
+              peerCapabilities[deviceID]?.canServeHydrangea == true else { return nil }
         let requestID = UUID().uuidString
         return await withCheckedContinuation { continuation in
-            carbonHeadSinks[requestID] = (deviceID, continuation)
+            hydrangeaHeadSinks[requestID] = (deviceID, continuation)
             Task {
-                await client.send(.fetchCarbonHeads(
-                    CarbonHeadsFetch(requestID: requestID, projectUUID: projectUUID)))
+                await client.send(.fetchHydrangeaHeads(
+                    HydrangeaHeadsFetch(requestID: requestID, projectUUID: projectUUID)))
             }
         }
     }
@@ -668,29 +691,29 @@ public actor PeerClient {
     /// Fetch manifest ciphertexts by id. Returns what the peer served (verified downstream by
     /// the store's put); missing/refused ids are simply absent, so the coordinator can fall
     /// through per id. Batches beyond the wire cap are requested sequentially.
-    public func fetchCarbonManifests(
+    public func fetchHydrangeaManifests(
         ids: [String], projectUUID: UUID, from deviceID: String
     ) async -> [String: Data] {
-        await fetchCarbonBlobs(
+        await fetchHydrangeaBlobs(
             ids: ids, projectUUID: projectUUID, from: deviceID,
-            batchLimit: CarbonBlobsFetch.maxManifestIDs, asShards: false)
+            batchLimit: HydrangeaBlobsFetch.maxManifestIDs, asShards: false)
     }
 
     /// Fetch shard ciphertexts by id, acking each received frame (the §8.3 window's client
     /// half — the server sends more only as acks arrive).
-    public func fetchCarbonShards(
+    public func fetchHydrangeaShards(
         ids: [String], projectUUID: UUID, from deviceID: String
     ) async -> [String: Data] {
-        await fetchCarbonBlobs(
+        await fetchHydrangeaBlobs(
             ids: ids, projectUUID: projectUUID, from: deviceID,
-            batchLimit: CarbonBlobsFetch.maxShardIDs, asShards: true)
+            batchLimit: HydrangeaBlobsFetch.maxShardIDs, asShards: true)
     }
 
-    private func fetchCarbonBlobs(
+    private func fetchHydrangeaBlobs(
         ids: [String], projectUUID: UUID, from deviceID: String, batchLimit: Int, asShards: Bool
     ) async -> [String: Data] {
         guard !ids.isEmpty, liveClients[deviceID] != nil,
-              peerCapabilities[deviceID]?.canServeCarbon == true else { return [:] }
+              peerCapabilities[deviceID]?.canServeHydrangea == true else { return [:] }
         var out: [String: Data] = [:]
         var start = 0
         while start < ids.count {
@@ -700,14 +723,14 @@ public actor PeerClient {
             let requestID = UUID().uuidString
             let served = await withCheckedContinuation {
                 (continuation: CheckedContinuation<[String: Data], Never>) in
-                carbonBlobSinks[requestID] = CarbonBlobCollector(
+                hydrangeaBlobSinks[requestID] = HydrangeaBlobCollector(
                     deviceID: deviceID, acksShards: asShards, remaining: Set(batch),
                     continuation: continuation)
                 Task {
                     await client.send(asShards
-                        ? .fetchCarbonShards(CarbonBlobsFetch(
+                        ? .fetchHydrangeaShards(HydrangeaBlobsFetch(
                             requestID: requestID, projectUUID: projectUUID, ids: batch))
-                        : .fetchCarbonManifests(CarbonBlobsFetch(
+                        : .fetchHydrangeaManifests(HydrangeaBlobsFetch(
                             requestID: requestID, projectUUID: projectUUID, ids: batch)))
                 }
             }
@@ -716,24 +739,24 @@ public actor PeerClient {
         return out
     }
 
-    /// Acquire `paths` in a lock domain on the authority host `deviceID` (CARBON_SHARDING
+    /// Acquire `paths` in a lock domain on the authority host `deviceID` (HYDRANGEA_SHARDING
     /// §17.5) — the client half of the remote-arbitration proxy. Suspends until the final
     /// decision; `onQueued` fires if the authority parks the waiter first (drives the local
     /// "waiting" surface). Returns nil when the peer is unreachable, predates the verb, or
     /// disconnects mid-wait — the caller retries; it never treats nil as a grant (§17.3:
     /// unreachable ≠ dead, never fail open).
-    public func carbonLockAcquire(
+    public func hydrangeaLockAcquire(
         projectUUID: UUID, domainRef: String, sessionID: String, paths: [String],
         from deviceID: String, onQueued: @escaping @Sendable () -> Void = {}
-    ) async -> CarbonLockDecisionMsg.Outcome? {
+    ) async -> HydrangeaLockDecisionMsg.Outcome? {
         guard let client = liveClients[deviceID],
-              peerCapabilities[deviceID]?.canServeCarbon == true else { return nil }
+              peerCapabilities[deviceID]?.canServeHydrangea == true else { return nil }
         let requestID = UUID().uuidString
         return await withCheckedContinuation { continuation in
-            carbonLockSinks[requestID] = CarbonLockSink(
+            hydrangeaLockSinks[requestID] = HydrangeaLockSink(
                 deviceID: deviceID, onQueued: onQueued, continuation: continuation)
             Task {
-                await client.send(.carbonLockAcquire(CarbonLockRequest(
+                await client.send(.hydrangeaLockAcquire(HydrangeaLockRequest(
                     requestID: requestID, projectUUID: projectUUID, domainRef: domainRef,
                     sessionID: sessionID, paths: paths)))
             }
@@ -742,16 +765,16 @@ public actor PeerClient {
 
     /// Release a remote-arbitrated session's locks on the authority (`paths == nil` = all),
     /// carrying the §17.4 fence heads this landing host produced (already replicated by its
-    /// own Carbon producer before this call). Returns whether the request was sent — a false
+    /// own Hydrangea producer before this call). Returns whether the request was sent — a false
     /// leaves the authority's lock held until a later publish or its manual escape hatch.
     @discardableResult
-    public func carbonLockRelease(
+    public func hydrangeaLockRelease(
         projectUUID: UUID, domainRef: String, sessionID: String, paths: [String]?,
-        requiredHeads: [CarbonHead], from deviceID: String
+        requiredHeads: [HydrangeaHead], from deviceID: String
     ) async -> Bool {
         guard let client = liveClients[deviceID],
-              peerCapabilities[deviceID]?.canServeCarbon == true else { return false }
-        await client.send(.carbonLockRelease(CarbonLockRequest(
+              peerCapabilities[deviceID]?.canServeHydrangea == true else { return false }
+        await client.send(.hydrangeaLockRelease(HydrangeaLockRequest(
             requestID: UUID().uuidString, projectUUID: projectUUID, domainRef: domainRef,
             sessionID: sessionID, paths: paths,
             requiredHeads: requiredHeads.isEmpty ? nil : requiredHeads)))
@@ -760,28 +783,28 @@ public actor PeerClient {
 
     /// A lock decision arrived (§17.5): interim `queued` keeps the sink parked; the final
     /// outcome settles it.
-    private func settleCarbonLockDecision(_ decision: CarbonLockDecisionMsg) {
-        guard let sink = carbonLockSinks[decision.requestID] else { return }
+    private func settleHydrangeaLockDecision(_ decision: HydrangeaLockDecisionMsg) {
+        guard let sink = hydrangeaLockSinks[decision.requestID] else { return }
         if decision.outcome == .queued {
             sink.onQueued()
             return
         }
-        carbonLockSinks[decision.requestID] = nil
+        hydrangeaLockSinks[decision.requestID] = nil
         sink.continuation.resume(returning: decision.outcome)
     }
 
     /// One blob answered (data or unavailable) — settle the collector when its last id lands.
-    private func settleCarbonBlob(
+    private func settleHydrangeaBlob(
         requestID: String, id: String?, blob: Data?, on client: SyncClient?
     ) {
-        guard var collector = carbonBlobSinks[requestID] else { return }
+        guard var collector = hydrangeaBlobSinks[requestID] else { return }
         if let id {
             collector.remaining.remove(id)
             if let blob {
                 collector.blobs[id] = blob
                 if collector.acksShards, let client {
-                    Task { await client.send(.carbonShardAck(
-                        CarbonShardAck(requestID: requestID, ids: [id]))) }
+                    Task { await client.send(.hydrangeaShardAck(
+                        HydrangeaShardAck(requestID: requestID, ids: [id]))) }
                 }
             }
         } else {
@@ -789,10 +812,10 @@ public actor PeerClient {
             collector.remaining = []
         }
         if collector.remaining.isEmpty {
-            carbonBlobSinks[requestID] = nil
+            hydrangeaBlobSinks[requestID] = nil
             collector.continuation.resume(returning: collector.blobs)
         } else {
-            carbonBlobSinks[requestID] = collector
+            hydrangeaBlobSinks[requestID] = collector
         }
     }
 
@@ -877,69 +900,87 @@ public actor PeerClient {
             throw PeerPairError.noEndpoints
         }
 
-        // A `.wireError` before a welcome is terminal for this whole pairing, not a per-endpoint
-        // failure: the host either sealed a rejection (its user declined / channels clash) or the
-        // handshake died pre-session. Redialing the next hint just re-runs the ceremony — and for
-        // a decline, re-prompts the accepting user. So we stop after the first one.
-        var terminalError: WireError?
-        dialLoop: for endpoint in endpoints {
-            guard let channel = try? await dialer.dial(endpoint) else { continue }
-            let client = SyncClient(
-                channel: channel, identity: identity,
-                hostStaticKey: payload.hostStaticKey,
-                mode: .pair(secret: payload.pairingSecret),
-                deviceID: config.deviceID, deviceLabel: config.deviceLabel,
-                scopeClaim: .control,
-                releaseChannel: config.releaseChannel,
-                deviceKind: config.selfKind.rawValue,
-                clientCaps: config.clientCaps,
-                addresses: localAddresses)
-            let events = await client.start()
-            // Bound the handshake+confirm wait (a silent host, or the sheet cancelled while the
-            // `for await` is parked between events) — `disconnect` ends the stream so this loop
-            // observes the cancellation / falls through, instead of hanging headless.
-            let deadline = Task { [weak client] in
-                try? await Task.sleep(for: MeshPairing.pairTimeout)
-                if !Task.isCancelled { await client?.disconnect() }
-            }
-            defer { deadline.cancel() }
-            for await event in events {
+        let temporaryClient = PeerPairingClientBox()
+        return try await withTaskCancellationHandler {
+            // A `.wireError` before a welcome is terminal for this whole pairing, not a
+            // per-endpoint failure: the host either sealed a rejection (its user declined /
+            // channels clash) or the handshake died pre-session. Redialing the next hint just
+            // re-runs the ceremony — and for a decline, re-prompts the accepting user.
+            var terminalError: WireError?
+            dialLoop: for endpoint in endpoints {
+                try Task.checkCancellation()
+                guard let channel = try? await dialer.dial(endpoint) else { continue }
+                if Task.isCancelled {
+                    channel.close()
+                    throw CancellationError()
+                }
+                let client = SyncClient(
+                    channel: channel, identity: identity,
+                    hostStaticKey: payload.hostStaticKey,
+                    mode: .pair(secret: payload.pairingSecret),
+                    deviceID: config.deviceID, deviceLabel: config.deviceLabel,
+                    scopeClaim: .control,
+                    releaseChannel: config.releaseChannel,
+                    deviceKind: config.selfKind.rawValue,
+                    clientCaps: config.clientCaps,
+                    addresses: localAddresses)
+                temporaryClient.install(client)
                 if Task.isCancelled {
                     await client.disconnect()
                     throw CancellationError()
                 }
-                switch event {
-                case .ready(let welcome):
-                    let record = await pin(welcome: welcome, client: client, payload: payload)
-                    // Drop the pairing socket and let the manage loop reconnect over IK —
-                    // one code path for live connections, and the pin is validated end-to-end
-                    // right away.
-                    await client.disconnect()
-                    await reconcile()
-                    return presence[record.deviceID]
-                        ?? PeerPresence(deviceID: record.deviceID, label: record.label)
-                case .wireError(let wire):
-                    terminalError = wire
-                    await client.disconnect()
-                    break dialLoop
-                default:
-                    break
+                let events = await client.start()
+                // Bound the handshake+confirm wait (a silent host, or the sheet cancelled while
+                // `for await` is parked between events). The cancellation handler also disconnects
+                // this temporary client immediately, ending the stream without waiting for a frame.
+                let deadline = Task { [weak client] in
+                    try? await Task.sleep(for: MeshPairing.pairTimeout)
+                    if !Task.isCancelled { await client?.disconnect() }
                 }
+                defer {
+                    deadline.cancel()
+                    temporaryClient.clear(client)
+                }
+                for await event in events {
+                    try Task.checkCancellation()
+                    switch event {
+                    case .ready(let welcome):
+                        let record = try await pin(
+                            welcome: welcome, client: client, payload: payload)
+                        // Once `pin` returns persistence won the cancellation race. Finish the old
+                        // generation's pairing wholly, then let its owner drain us before opening
+                        // another store actor over the same durable path.
+                        await client.disconnect()
+                        await reconcile()
+                        return presence[record.deviceID]
+                            ?? PeerPresence(deviceID: record.deviceID, label: record.label)
+                    case .wireError(let wire):
+                        terminalError = wire
+                        await client.disconnect()
+                        break dialLoop
+                    default:
+                        break
+                    }
+                }
+                try Task.checkCancellation()
+                // Stream ended without a welcome or a wireError — a bare transport drop; try the
+                // next hinted endpoint.
             }
-            // Stream ended without a welcome or a wireError — a bare transport drop; try the
-            // next hinted endpoint.
-        }
-        if let terminalError {
-            // A sealed host decline / channel clash is a definitive "no"; a client-synthesized
-            // pre-session close ("handshake closed") means the window is gone or the peer is
-            // unreachable — surface each as the fitting, actionable error.
-            if terminalError.message == MeshPairing.declinedMessage
-                || terminalError.code == .channelMismatch {
-                throw PeerPairError.declined(terminalError.message)
+            try Task.checkCancellation()
+            if let terminalError {
+                // A sealed host decline / channel clash is a definitive "no"; a client-synthesized
+                // pre-session close ("handshake closed") means the window is gone or the peer is
+                // unreachable — surface each as the fitting, actionable error.
+                if terminalError.message == MeshPairing.declinedMessage
+                    || terminalError.code == .channelMismatch {
+                    throw PeerPairError.declined(terminalError.message)
+                }
+                throw PeerPairError.unreachable
             }
             throw PeerPairError.unreachable
+        } onCancel: {
+            temporaryClient.disconnectCurrent()
         }
-        throw PeerPairError.unreachable
     }
 
     /// Forget a peer Mac: stop dialing it and drop its pin. (Its record of *us* survives on
@@ -952,7 +993,7 @@ public actor PeerClient {
     /// Persist the freshly-authenticated peer from a successful pairing welcome.
     private func pin(
         welcome: Welcome, client: SyncClient, payload: PairingPayload
-    ) async -> PairedDevice {
+    ) async throws -> PairedDevice {
         let pinnedKey = await client.hostKey() ?? payload.hostStaticKey
         let deviceID = DeviceIdentity.hostID(ofStaticKey: pinnedKey)
         let now = Date()
@@ -967,13 +1008,16 @@ public actor PeerClient {
             // `hostKind` decodes as `.mac`, preserving today's behavior.
             kind: welcome.kind, capabilities: .hostAndAgents, addresses: addresses,
             // Seed the relay bootstrap from the pairing code so `manage()` can dial this peer over
-            // the relay on its very first reconnect. Critical for a relay-only peer (a Covalence
+            // the relay on its very first reconnect. Critical for a relay-only peer (a Hydrangea
             // Cloud runner has no LAN/tailnet address): without it the reconnect loop finds zero
             // endpoints and never connects, and the per-device `HostMsg.relayMembership` that would
             // seed the token is only pushed *on* a live connection — a chicken-and-egg that strands
             // the runner paired-but-never-connected, so mesh dispatch never sees it and the chat
             // parks forever. That push refreshes this token (bound to our real id) once we're up.
             relayMembershipToken: payload.relayMembershipToken, relayURL: payload.relayURL)
+        // This is the persistence race boundary used by HydrangeaNode teardown. Cancellation
+        // before it writes no pin; cancellation after it starts lets this old generation finish.
+        try Task.checkCancellation()
         await store.upsert(record)
         peerCapabilities[deviceID] = welcome.capabilities
         var current = presence[deviceID] ?? PeerPresence(deviceID: deviceID, label: record.label)
@@ -1035,7 +1079,7 @@ public actor PeerClient {
             var sawSession = false
             for endpoint in endpoints {
                 guard let dialed = try? await dialer.dial(endpoint) else { continue }
-                // Relay sessions ride the multipath mux (Covalence direct, SYNC §3.3) so a
+                // Relay sessions ride the multipath mux (Hydrangea direct, SYNC §3.3) so a
                 // background hole punch can migrate their frames off the relay. Passthrough
                 // until armed at `.ready`, so a non-upgrading session is byte-identical.
                 var channel: any FrameChannel = dialed
@@ -1088,7 +1132,7 @@ public actor PeerClient {
         mux: MultipathFrameChannel? = nil, lanEndpoints: [PeerEndpoint] = []
     ) async -> Bool {
         var becameReady = false
-        // Direct-path upgrade plumbing (Covalence direct, SYNC §3.3): the driver task runs
+        // Direct-path upgrade plumbing (Hydrangea direct, SYNC §3.3): the driver task runs
         // beside this event loop; host replies route to it through the box.
         var directBox: DirectReplyBox?
         var directTask: Task<Void, Never>?
@@ -1142,7 +1186,7 @@ public actor PeerClient {
                 // connected client, incl. peers).
                 await client.send(.listSessions)
                 await client.send(.listDashboard)
-                // Credential mesh (COVALENCE_RUNNER §6): if the peer ingests sealed credentials
+                // Credential mesh (HYDRANGEA_RUNNER §6): if the peer ingests sealed credentials
                 // (a runner), tell it what we can provide so it knows what to ask for. The peer
                 // answers with `credentialNeeded`, which we seal + provision below.
                 if welcome.capabilities.canReceiveSealedCredentials,
@@ -1156,7 +1200,7 @@ public actor PeerClient {
                 if welcome.capabilities.canCast, let cursors = castCursorProvider {
                     await client.send(.castSubscribe(CastSubscribe(cursors: await cursors())))
                 }
-                // Covalence optimization order: once Relay is live, first see whether this peer is
+                // Hydrangea optimization order: once Relay is live, first see whether this peer is
                 // on the LAN. Only when that fails do we start STUN. Both checks run beside the live
                 // session; a failed punch needs no recovery because Relay never went away.
                 if transport == .relay, optimizationTask == nil {
@@ -1227,7 +1271,7 @@ public actor PeerClient {
                 // gossip loops terminate).
                 await landCredentialRevocation?(tombstones, deviceID)
             case .intelligenceRequest(let request):
-                // A runner peer delegated one AFM job here (COVALENCE_RUNNER §5). Generate off
+                // A runner peer delegated one AFM job here (HYDRANGEA_RUNNER §5). Generate off
                 // the event loop — a model call takes seconds and must not stall this stream —
                 // and answer with the same id. No executor wired (tests/minimal hosts) answers
                 // an error so the peer falls back to heuristics instead of waiting its deadline.
@@ -1242,15 +1286,15 @@ public actor PeerClient {
                 // can dial that stable room when the peer's LAN port has gone stale (mesh healing).
                 await persistRelayMembership(membership, for: deviceID)
             case .runnerPoolCredential(let credential):
-                // The peer shared the owner's runner-pool credential (COVALENCE_RUNNER item 4) —
+                // The peer shared the owner's runner-pool credential (HYDRANGEA_RUNNER item 4) —
                 // merge it (newest updatedAt wins) so this Mac manages the same pool.
                 await mergePoolCredential?(credential)
             case .chatStarted(let outcome):
                 // A dispatch ack (mesh dispatch) — up to the app's requestID correlation map.
-                await chatStartedHandler?(outcome)
+                await chatStartedHandler?(outcome, deviceID)
             case .projectCreated(let outcome):
                 // A dispatch-time clone outcome — up to the app's requestID correlation map.
-                await projectCreatedHandler?(outcome)
+                await projectCreatedHandler?(outcome, deviceID)
             case .casts(let batch):
                 // Live mesh casts from the peer — ingest (dedup) + re-broadcast fresh rows.
                 await castHandler?(.live(batch.casts), deviceID)
@@ -1324,33 +1368,33 @@ public actor PeerClient {
             case .transcriptUnavailable(let un):
                 fetchSinks[un.requestID]?.continuation.yield(.unavailable(un))
                 finishFetch(un.requestID)
-            case .carbonHeads(let reply):
-                if let sink = carbonHeadSinks.removeValue(forKey: reply.requestID) {
+            case .hydrangeaHeads(let reply):
+                if let sink = hydrangeaHeadSinks.removeValue(forKey: reply.requestID) {
                     sink.continuation.resume(returning: reply.heads)
                 }
-            case .carbonHeadAdvanced(let head):
-                if let observer = carbonHeadObserver {
+            case .hydrangeaHeadAdvanced(let head):
+                if let observer = hydrangeaHeadObserver {
                     Task { await observer(head, deviceID) }
                 }
-            case .carbonLockLedgerAdvanced(let head):
-                // Lock-ledger push (CARBON_SHARDING §17.5): a `lock`-stream head is chain-
-                // synced exactly like any other Carbon head; the observer's sync completion
+            case .hydrangeaLockLedgerAdvanced(let head):
+                // Lock-ledger push (HYDRANGEA_SHARDING §17.5): a `lock`-stream head is chain-
+                // synced exactly like any other Hydrangea head; the observer's sync completion
                 // also re-folds lock state and re-checks release fences.
-                if let observer = carbonHeadObserver {
+                if let observer = hydrangeaHeadObserver {
                     Task { await observer(head, deviceID) }
                 }
-            case .carbonLockDecision(let decision):
-                settleCarbonLockDecision(decision)
-            case .carbonManifestData(let data):
-                settleCarbonBlob(requestID: data.requestID, id: data.id, blob: data.blob, on: nil)
-            case .carbonManifestUnavailable(let un):
-                settleCarbonBlob(requestID: un.requestID, id: un.id, blob: nil, on: nil)
-            case .carbonShardData(let data):
-                settleCarbonBlob(
+            case .hydrangeaLockDecision(let decision):
+                settleHydrangeaLockDecision(decision)
+            case .hydrangeaManifestData(let data):
+                settleHydrangeaBlob(requestID: data.requestID, id: data.id, blob: data.blob, on: nil)
+            case .hydrangeaManifestUnavailable(let un):
+                settleHydrangeaBlob(requestID: un.requestID, id: un.id, blob: nil, on: nil)
+            case .hydrangeaShardData(let data):
+                settleHydrangeaBlob(
                     requestID: data.requestID, id: data.id, blob: data.blob,
                     on: liveClients[deviceID])
-            case .carbonShardUnavailable(let un):
-                settleCarbonBlob(requestID: un.requestID, id: un.id, blob: nil, on: nil)
+            case .hydrangeaShardUnavailable(let un):
+                settleHydrangeaBlob(requestID: un.requestID, id: un.id, blob: nil, on: nil)
             case .directAnswer(let hostOffer):
                 directBox?.deliver(.answer(hostOffer))
             case .directGo:
@@ -1396,20 +1440,20 @@ public actor PeerClient {
             sink.continuation.finish()
             fetchSinks[requestID] = nil
         }
-        // In-flight Carbon fetches likewise settle now (with whatever landed) so the sync
+        // In-flight Hydrangea fetches likewise settle now (with whatever landed) so the sync
         // coordinator falls through to the next holder instead of hanging on a dead wire.
-        for (requestID, sink) in carbonHeadSinks where sink.deviceID == deviceID {
-            carbonHeadSinks[requestID] = nil
+        for (requestID, sink) in hydrangeaHeadSinks where sink.deviceID == deviceID {
+            hydrangeaHeadSinks[requestID] = nil
             sink.continuation.resume(returning: nil)
         }
-        for (requestID, collector) in carbonBlobSinks where collector.deviceID == deviceID {
-            carbonBlobSinks[requestID] = nil
+        for (requestID, collector) in hydrangeaBlobSinks where collector.deviceID == deviceID {
+            hydrangeaBlobSinks[requestID] = nil
             collector.continuation.resume(returning: collector.blobs)
         }
         // Parked remote lock acquires die with the wire — resume nil so the proxy retries
         // against the authority once reconnected (never granted locally; §17.3 fail-closed).
-        for (requestID, sink) in carbonLockSinks where sink.deviceID == deviceID {
-            carbonLockSinks[requestID] = nil
+        for (requestID, sink) in hydrangeaLockSinks where sink.deviceID == deviceID {
+            hydrangeaLockSinks[requestID] = nil
             sink.continuation.resume(returning: nil)
         }
         // An open remote session on this peer likewise dies with the connection.

@@ -88,6 +88,12 @@ public struct ContainerSpec: Sendable, Equatable {
     /// are injected into the exec env by `ClaudeCodeBackend` (gateway/port/token aren't known
     /// until the container and approval server are up), so the spec only carries the flag.
     public let installGitInterceptor: Bool
+    /// Install the `cloudflared` client into the container (``CloudflaredSSH/binaryPath``) before the
+    /// turn runs — set when the project has "SSH over cloudflared" on, so the `ProxyCommand` written
+    /// into the session's ssh configs has a binary to run. Installed at start rather than baked into
+    /// the image so flipping the checkbox works on the already-built shared control container;
+    /// idempotent, and a no-op for every project that leaves it off.
+    public let installCloudflared: Bool
     /// CPU count for the container VM (`container run --cpus`).
     public let cpus: Int
     /// Memory for the container VM in GiB (`container run --memory Ng`).
@@ -144,13 +150,13 @@ public struct ContainerSpec: Sendable, Equatable {
     /// Must match the `NUCLEIC_PROXY_BRIDGE_PORT` default in `control-bridge.js`.
     public static let proxyBridgePort: UInt16 = 9098
 
-    /// The uid the narOS agent image bakes for its `agent` user (NAROS.md §6.1) — chosen to equal
+    /// The uid the hydrangeaOS agent image bakes for its `agent` user (HYDRANGEAOS.md §6.1) — chosen to equal
     /// `getuid()` on a default single-user Mac, the value `SessionController` passes as `runAsUID`,
     /// so the baked passwd entry and host-side seeding agree without an appended entry. Keep in
     /// lockstep with `os/images/agent/Dockerfile`'s `useradd --uid` (CI smoke asserts the image
     /// side; `ContainerSpecTests` asserts this side). A host uid that differs (a second macOS
     /// user account) still works — seeding appends a passwd entry for it, as it always has.
-    public static let narosAgentUID = 501
+    public static let hydrangeaosAgentUID = 501
 
     public init(
         name: String,
@@ -162,6 +168,7 @@ public struct ContainerSpec: Sendable, Equatable {
         claudeHomeStaging: String,
         claudeHomeWritable: String,
         installGitInterceptor: Bool = false,
+        installCloudflared: Bool = false,
         cpus: Int = ContainerServiceSettings.defaultContainerCPUs,
         memoryGiB: Int = ContainerServiceSettings.defaultContainerMemoryGiB,
         runAsUID: Int? = nil,
@@ -178,6 +185,7 @@ public struct ContainerSpec: Sendable, Equatable {
         self.claudeHomeStaging = claudeHomeStaging
         self.claudeHomeWritable = claudeHomeWritable
         self.installGitInterceptor = installGitInterceptor
+        self.installCloudflared = installCloudflared
         self.cpus = max(1, cpus)
         self.memoryGiB = max(1, memoryGiB)
         self.runAsUID = runAsUID
@@ -194,6 +202,7 @@ public struct ContainerSpec: Sendable, Equatable {
             env: env.merging(additional) { _, new in new },
             idleTimeout: idleTimeout, claudeHomeStaging: claudeHomeStaging,
             claudeHomeWritable: claudeHomeWritable, installGitInterceptor: installGitInterceptor,
+            installCloudflared: installCloudflared,
             cpus: cpus, memoryGiB: memoryGiB, runAsUID: runAsUID, runAsGID: runAsGID,
             controlSocketHostPath: controlSocketHostPath,
             proxySocketHostPath: proxySocketHostPath)
@@ -208,6 +217,7 @@ public struct ContainerSpec: Sendable, Equatable {
             name: newName, image: image, mounts: mounts, workdir: workdir, env: env,
             idleTimeout: idleTimeout, claudeHomeStaging: claudeHomeStaging,
             claudeHomeWritable: claudeHomeWritable, installGitInterceptor: installGitInterceptor,
+            installCloudflared: installCloudflared,
             cpus: cpus, memoryGiB: memoryGiB, runAsUID: runAsUID, runAsGID: runAsGID,
             controlSocketHostPath: controlSocketHostPath,
             proxySocketHostPath: proxySocketHostPath)
@@ -223,6 +233,7 @@ public struct ContainerSpec: Sendable, Equatable {
             env: env.merging(extra) { _, new in new },
             idleTimeout: idleTimeout, claudeHomeStaging: claudeHomeStaging,
             claudeHomeWritable: claudeHomeWritable, installGitInterceptor: installGitInterceptor,
+            installCloudflared: installCloudflared,
             cpus: cpus, memoryGiB: memoryGiB, runAsUID: runAsUID, runAsGID: runAsGID,
             controlSocketHostPath: controlSocketHostPath,
             proxySocketHostPath: proxySocketHostPath)

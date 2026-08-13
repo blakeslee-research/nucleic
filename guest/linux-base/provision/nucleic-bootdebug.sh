@@ -29,7 +29,7 @@ if [ "$agent_state" = active ] && [ -n "$vsock_ok" ] && [ -z "$DEBUG" ]; then
 fi
 
 say "=== boot health snapshot ==="
-say "uname -r: $(uname -r) (passthrough: $(NAROS_UNAME_PASSTHROUGH=1 uname -r 2>/dev/null))"
+say "uname -r: $(uname -r) (passthrough: $(HYDRANGEAOS_UNAME_PASSTHROUGH=1 uname -r 2>/dev/null))"
 say "/lib/modules: $(ls /lib/modules 2>/dev/null | tr '\n' ' ')"
 say "/dev/vsock: $([ -e /dev/vsock ] && echo present || echo MISSING)"
 say "vsock modules: $(lsmod 2>/dev/null | grep -i vsock | tr '\n' '; ')"

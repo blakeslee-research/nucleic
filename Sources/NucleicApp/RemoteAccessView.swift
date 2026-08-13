@@ -4,7 +4,7 @@ import NucleicCore
 import NucleicProtocol
 import NucleicTailnet
 
-/// SF Symbol for a peer, matching the Covalence Mesh Viewer's per-kind icon
+/// SF Symbol for a peer, matching the Hydrangea Mesh Viewer's per-kind icon
 /// (`MeshHostRow.kindSymbol`) so the Peers section and the viewer stay visually consistent.
 extension PeerKind {
     var meshSymbol: String {
@@ -16,8 +16,8 @@ extension PeerKind {
     }
 }
 
-/// Settings ▸ Covalence ▸ "Peers" section (host side, UX_IOS §7): pairs devices while the
-/// Covalence-wide switch owns the required meshing-service lifecycle. "Add device…" shows the
+/// Settings ▸ Hydrangea ▸ "Peers" section (host side, UX_IOS §7): pairs devices while the
+/// Hydrangea-wide switch owns the required meshing-service lifecycle. "Add device…" shows the
 /// pairing QR a phone scans or a Mac copies; the meshed sibling Macs (join/presence/leave) are
 /// folded in via `MeshMacsView`. This is the one section now — "Remote access" and "Mesh" were
 /// merged.
@@ -82,13 +82,13 @@ struct RemoteAccessSection: View {
 
         ConnectionTransportSection()
 
-        CovalentEdgeSection()
+        NucleicEdgeSection()
 
         RunnerSection()
     }
 }
 
-/// Settings ▸ Covalence ▸ "Covalent Edge": the two features that ride Nucleic's edge software —
+/// Settings ▸ Hydrangea ▸ "Nucleic Edge": the two features that ride Nucleic's edge software —
 /// push notifications (the relay that wakes the phone) and lock-screen approvals (resolving an
 /// iPhone Live Activity's inline Allow/Deny through the relay). Both depend on the edge software
 /// to function, so they share one section.
@@ -103,7 +103,7 @@ struct RemoteAccessSection: View {
 /// Wi-Fi. Off by default because the path rides Nucleic cloud services. Synced across the mesh:
 /// the host is the source of truth (`AppStore.updateSyncedSettings` persists, forces the Relay
 /// method on, and broadcasts `HostMsg.settings`); every device's toggle reflects the same value.
-private struct CovalentEdgeSection: View {
+private struct NucleicEdgeSection: View {
     @Environment(AppStore.self) private var store
     @AppStorage("nucleic.relay.enabled") private var relayEnabled = false
     @AppStorage(SyncedSettings.resolveApprovalsViaCloudKey) private var resolveViaCloud = false
@@ -114,7 +114,7 @@ private struct CovalentEdgeSection: View {
     private var isDevBuild: Bool { BuildInfo.current.channel == .local }
 
     var body: some View {
-        Section("Covalent Edge") {
+        Section("Nucleic Edge") {
             Toggle("Push notifications", isOn: $relayEnabled)
                 .onChange(of: relayEnabled) { restartIfRunning() }
 
@@ -137,9 +137,9 @@ private struct CovalentEdgeSection: View {
                     // this Mac stays reachable in the relay room), and broadcast to every device.
                     Task { await store.updateSyncedSettings(SyncedSettings(resolveApprovalsViaCloud: on)) }
                 }))
-            Text("Let your iPhone's Live Activity Approve/Deny reach this Mac through the Covalence "
+            Text("Let your iPhone's Live Activity Approve/Deny reach this Mac through the Hydrangea "
                  + "Relay, so a decision lands even when the phone is locked or off your Wi-Fi. "
-                 + "Turning this on keeps the Covalence connection method on. When off, "
+                 + "Turning this on keeps the Hydrangea connection method on. When off, "
                  + "the lock-screen buttons open Nucleic to approve locally instead.")
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -157,7 +157,7 @@ private struct CovalentEdgeSection: View {
     }
 }
 
-/// Settings ▸ Covalence ▸ Covalence Cloud (docs/COVALENCE_RUNNER.md §7): a Covalence Cloud runner
+/// Settings ▸ Hydrangea ▸ Hydrangea Cloud (docs/HYDRANGEA_RUNNER.md §7): a Hydrangea Cloud runner
 /// is a headless cloud (or self-hosted) host you dispatch agents onto through the same mesh as a
 /// sibling Mac. This section configures the runner *fleet* — the **max runners** cap — which the
 /// app pushes to the runner control plane (and which the pool re-clamps server-side). The cap
@@ -173,7 +173,7 @@ private struct RunnerSection: View {
     // Dev/self-host override; empty ⇒ the production control plane.
     @AppStorage(RunnerSettings.controlURLKey) private var controlURL = ""
 
-    // Live pool state (COVALENCE_RUNNER §0.2 item 4): fetched on demand from the control
+    // Live pool state (HYDRANGEA_RUNNER §0.2 item 4): fetched on demand from the control
     // plane through `AppStore.runnerPoolClient()`; knob changes push debounced PATCHes.
     @State private var poolStatus: RunnerPoolStatus?
     @State private var poolError: String?
@@ -182,15 +182,15 @@ private struct RunnerSection: View {
     /// mapped from `store.runnerProvisionPhase`.
     @State private var pairingNote: String?
     @State private var settingsPush: Task<Void, Never>?
-    /// Which credential kinds this Mac can hand a runner (COVALENCE_RUNNER §6, item 5) —
+    /// Which credential kinds this Mac can hand a runner (HYDRANGEA_RUNNER §6, item 5) —
     /// computed off `onAppear`/refresh (it touches the Keychain), not per frame.
     @State private var sharedCredentials: [CredentialKind] = []
 
     private var isDevBuild: Bool { BuildInfo.current.channel == .local }
 
     var body: some View {
-        Section("Covalence Cloud") {
-            Toggle("Enable Covalence Cloud", isOn: $runnerEnabled)
+        Section("Hydrangea Cloud") {
+            Toggle("Enable Hydrangea Cloud", isOn: $runnerEnabled)
 
             if runnerEnabled {
                 Stepper(
@@ -206,7 +206,7 @@ private struct RunnerSection: View {
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
 
-                // COVALENCE_RUNNER §5, item 6: how the runner replaces Apple Foundation
+                // HYDRANGEA_RUNNER §5, item 6: how the runner replaces Apple Foundation
                 // Models. Rides the same debounced settings push; the container picks it up on
                 // its next boot as NUCLEIC_RUNNER_INTELLIGENCE_MODE.
                 Picker("Runner intelligence", selection: $intelligenceMode) {
@@ -285,7 +285,7 @@ private struct RunnerSection: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                // Credential mesh (COVALENCE_RUNNER §6): what this Mac hands a runner when it
+                // Credential mesh (HYDRANGEA_RUNNER §6): what this Mac hands a runner when it
                 // asks. Read-only — a runner requests these over the E2EE mesh; the relay and
                 // control plane only ever see ciphertext.
                 Divider()
@@ -351,7 +351,7 @@ private struct RunnerSection: View {
         }
     }
 
-    /// Provision + auto-join, delegated to `AppStore.provisionAndJoinRunner` (COVALENCE_RUNNER §3:
+    /// Provision + auto-join, delegated to `AppStore.provisionAndJoinRunner` (HYDRANGEA_RUNNER §3:
     /// the provisioning device completes the Noise handshake itself; roster gossip then introduces
     /// the runner to every other device). The same choreography backs the composer's
     /// auto-provision, so the logic lives in the store; this button just drives it and mirrors the
@@ -743,11 +743,11 @@ private struct PairMacSheet: View {
 /// over — a multi-select, not a picker; the sync server listens on every enabled method
 /// at once and clients dial whichever they can reach. Local network is the zero-config
 /// default. Tailnet runs an embedded Tailscale node (TailscaleKit) so devices connect
-/// from anywhere on the user's tailnet — no relay in the path, same Noise E2EE. Covalence
+/// from anywhere on the user's tailnet — no relay in the path, same Noise E2EE. Hydrangea
 /// (SYNC_PROTOCOL §3.2) is the zero-config internet path: direct peer-to-peer when the
-/// network allows, otherwise the Covalence Relay — a Cloudflare room both sides dial out
+/// network allows, otherwise the Hydrangea Relay — a Cloudflare room both sides dial out
 /// to that only ever sees ciphertext. When only Local network is on, a banner strongly
-/// recommends adding Tailnet or Covalence — devices lose each other off-network otherwise.
+/// recommends adding Tailnet or Hydrangea — devices lose each other off-network otherwise.
 private struct ConnectionTransportSection: View {
     @Environment(AppStore.self) private var store
     @AppStorage(SyncTransportSetting.setDefaultsKey) private var transportsRaw = ""
@@ -773,9 +773,9 @@ private struct ConnectionTransportSection: View {
             }
 
             methodToggle(
-                .relay, title: "Covalence", lockedOn: resolveApprovalsViaCloud,
+                .relay, title: "Hydrangea", lockedOn: resolveApprovalsViaCloud,
                 description: "Connects your devices over the internet — directly when possible, "
-                    + "or through the end-to-end encrypted Covalence Relay when a direct path "
+                    + "or through the end-to-end encrypted Hydrangea Relay when a direct path "
                     + "isn't available.")
 
             if enabled == [.lan] {
@@ -808,7 +808,7 @@ private struct ConnectionTransportSection: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             if lockedOn {
-                Text("Required by lock-screen approvals over the Nucleic Edge (keeps Covalence on).")
+                Text("Required by lock-screen approvals over the Nucleic Edge (keeps Hydrangea on).")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -874,11 +874,11 @@ private struct ConnectionTransportSection: View {
                 .font(.callout.weight(.semibold))
                 .foregroundStyle(.orange)
             Text("Your devices will lose each other the moment they leave this network. "
-                 + "Add Tailnet or Covalence so they can always reconnect.")
+                 + "Add Tailnet or Hydrangea so they can always reconnect.")
                 .font(.caption)
                 .fixedSize(horizontal: false, vertical: true)
             HStack {
-                Button("Use Covalence") { methodBinding(.relay).wrappedValue = true }
+                Button("Use Hydrangea") { methodBinding(.relay).wrappedValue = true }
                 Button("Use my Tailnet") { methodBinding(.tailnet).wrappedValue = true }
             }
         }

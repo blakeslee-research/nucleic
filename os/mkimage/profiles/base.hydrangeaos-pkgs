@@ -1,0 +1,8 @@
+# Nucleic packages for hydrangeaos-base, resolved from the local pool when --pool is given.
+# The divert package + tier meta are in base.late-pkgs (must configure last); this list
+# is what installs alongside the Debian set.
+hydrashell
+hydrangeaos-init
+hydrangeaos
+hydrangeaos-identity
+hydrangeaos-keyring

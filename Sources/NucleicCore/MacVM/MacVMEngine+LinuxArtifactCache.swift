@@ -2,7 +2,7 @@ import Foundation
 
 // Upstream-pinned caching for the Linux base's downloaded artifacts (docs/LINUX_VM.md §artifact cache).
 //
-// Every artifact the Linux base build consumes — the external Ubuntu kernel + initrd, the narOS-vm
+// Every artifact the Linux base build consumes — the external Ubuntu kernel + initrd, the hydrangeaOS-vm
 // rootfs, the guest agents — is fetched from a **mutable** upstream: a rolling cloud-image directory
 // (`releases/resolute/release/…`, whose filenames never change across respins) or a mutable OCI tag
 // (`:latest`, `:26.07`). The original cache keyed on the *name* — the URL's last path component, or a

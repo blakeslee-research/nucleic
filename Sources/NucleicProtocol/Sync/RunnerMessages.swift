@@ -1,6 +1,6 @@
 import Foundation
 
-// Wire types for the Covalence runner (docs/COVALENCE_RUNNER.md §5–6): intelligence
+// Wire types for the Hydrangea runner (docs/HYDRANGEA_RUNNER.md §5–6): intelligence
 // delegation (a cloud host asking an Apple-Intelligence-capable device to run one
 // `IntelligenceProviding` call) and the credential mesh (devices sealing agent/platform
 // credentials directly to a runner, mirroring the set across the group, and electing one
@@ -107,7 +107,7 @@ public struct WireIntelligenceResult: Sendable, Codable, Equatable {
 
 // MARK: - Remote project creation
 
-/// `ClientMsg.createProject` (CLOUD_RUNTIME §4.3; COVALENCE_RUNNER §0.2 item 1): ask a host to
+/// `ClientMsg.createProject` (CLOUD_RUNTIME §4.3; HYDRANGEA_RUNNER §0.2 item 1): ask a host to
 /// clone a git repository and register it as a project — the verb that lets a device seed work
 /// onto a fresh runner, whose store starts empty (`startChat` needs an existing project and
 /// transfer import rejects unknown ones). Works against any host advertising
@@ -173,7 +173,7 @@ public struct WireProjectCreated: Sendable, Codable, Equatable {
     }
 }
 
-// MARK: - Pool credential on the mesh (docs/COVALENCE_RUNNER.md §8, §0.2 item 4)
+// MARK: - Pool credential on the mesh (docs/HYDRANGEA_RUNNER.md §8, §0.2 item 4)
 
 /// The owner's runner-pool credential riding the mesh: pushed post-hello to control-scope
 /// peers (`HostMsg.runnerPoolCredential`) the way relay memberships are, so every trusted
@@ -208,7 +208,7 @@ public struct WireRunnerPoolCredential: Sendable, Codable, Equatable {
 
 // MARK: - Credential mesh
 
-/// What a mirrored credential record is (docs/COVALENCE_RUNNER.md §6). Raw-string-backed so
+/// What a mirrored credential record is (docs/HYDRANGEA_RUNNER.md §6). Raw-string-backed so
 /// new kinds ride through old devices' manifests untouched. The payload each kind carries is
 /// exactly what the local sandbox seeding uses today (SessionController's per-turn seeding):
 /// the Claude OAuth keychain JSON, `~/.codex/auth.json`, agent home files, API keys, the
@@ -233,7 +233,7 @@ public struct CredentialKind: RawRepresentable, Sendable, Codable, Equatable, Ha
     /// signing/force-SSH/commit-identity flags, JSON-encoded. Unlike the file-native kinds this
     /// lands into the runner's credential store + defaults so `GitHubCredentialConfig.current()`
     /// resolves exactly as on the Mac, and every git op (clone, push, PR, commit signing) behaves
-    /// identically (docs/COVALENCE_RUNNER.md §6).
+    /// identically (docs/HYDRANGEA_RUNNER.md §6).
     public static let gitCredentialBundle = CredentialKind(rawValue: "git-credential-bundle")
 }
 
@@ -414,7 +414,7 @@ public struct CredentialManifest: Sendable, Codable, Equatable {
 /// which kinds, and the X25519 public key to seal them to. The sealing key is generated inside
 /// the runner at provisioning (distinct from its Noise identity, so credentials can be
 /// re-sealed across identity rotation) and every ciphertext binds to it — the relay and the
-/// runner control plane only ever carry sealed boxes (docs/COVALENCE_RUNNER.md §6).
+/// runner control plane only ever carry sealed boxes (docs/HYDRANGEA_RUNNER.md §6).
 public struct WireCredentialNeed: Sendable, Codable, Equatable {
     public let kinds: [CredentialKind]
     /// The host's credential-sealing X25519 public key (32 bytes).

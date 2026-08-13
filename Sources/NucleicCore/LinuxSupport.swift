@@ -1,6 +1,6 @@
 import Foundation
 
-// Linux substitutes for the Apple-only surface NucleicCore leans on (docs/COVALENCE_RUNNER.md
+// Linux substitutes for the Apple-only surface NucleicCore leans on (docs/HYDRANGEA_RUNNER.md
 // §9, CLOUD_RUNTIME §3.1). Everything here is `#if`-gated to compile ONLY where the Apple
 // original is absent, so Darwin builds are untouched. The Windows build (docs/WINDOWS_PORT.md)
 // shares these stand-ins too, with one exception: Windows compiles the REAL
@@ -151,7 +151,7 @@ public enum ContainerError: Error, Sendable, CustomStringConvertible {
 /// service is never enabled and the throwing members are never reached; they exist so the
 /// shared object graph (AppStore, backends, SessionController signatures) compiles unchanged.
 /// Tier-1 session sandboxes on Linux arrive later via the RunnerPool acquire seam
-/// (docs/COVALENCE_RUNNER.md §4), not through this type. The pure naming statics mirror the
+/// (docs/HYDRANGEA_RUNNER.md §4), not through this type. The pure naming statics mirror the
 /// Darwin originals exactly (same channel defines), so names stay identical cross-platform.
 /// Not compiled on Windows, which builds the real `Container/ContainerManager.swift` against
 /// the `SandboxEngine` protocol instead (docs/WINDOWS_PORT.md §3.1).
@@ -243,6 +243,7 @@ public actor ContainerManager {
     public func teardownShared() async {}
     public func controlContainerStatus() async -> (exists: Bool, running: Bool) { (false, false) }
     public func controlContainers() async -> [ControlContainerEntry] { [] }
+    func materializedContainers() async -> [MaterializedContainerEntry] { [] }
     public func controlContainerUsages() async -> [String: ContainerResourceSample] { [:] }
     public func controlDownloadProgress() async -> ContainerDownloadProgress? { nil }
     public func diagnoseContainerKill(name: String) async -> ContainerKillDiagnosis {

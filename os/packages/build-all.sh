@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build every narOS package into dist/pool/ with plain dpkg-deb (NAROS.md §3.1).
+# Build every hydrangeaOS package into dist/pool/ with plain dpkg-deb (HYDRANGEAOS.md §3.1).
 #
 # Deliberately not debhelper: these are binary payloads, scripts, and meta-packages —
 # a uniform stage-and-pack loop keeps the whole layer readable and buildable anywhere
@@ -17,7 +17,7 @@ set -euo pipefail
 
 PKG_DIR="$(cd "$(dirname "$0")" && pwd)"
 OS_DIR="$(cd "$PKG_DIR/.." && pwd)"
-ARCHES="arm64,amd64" CHANNEL="${NAROS_CHANNEL:-edge}" ONLY="" REQUIRE=""
+ARCHES="arm64,amd64" CHANNEL="${HYDRANGEAOS_CHANNEL:-edge}" ONLY="" REQUIRE=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --arch) ARCHES="$2"; shift 2 ;;
@@ -47,11 +47,11 @@ build_one() { # <pkgdir> <arch>
 
   [ -d "$d/files" ] && cp -a "$d/files/." "$stage/"
   # The runtime apt source's suite must mirror the channel it was published under
-  # (dists/<channel>; NAROS.md §3.2 "Suites mirror channels"), so @CHANNEL@ is templated
+  # (dists/<channel>; HYDRANGEAOS.md §3.2 "Suites mirror channels"), so @CHANNEL@ is templated
   # here the same way @VERSION@/@ARCH@ are templated into control. Targeted rather than a
   # blanket sed so binary payloads in files/ (e.g. the keyring .gpg) are never rewritten.
-  [ -f "$stage/etc/apt/sources.list.d/naros.sources" ] && \
-    sed -i "s/@CHANNEL@/$CHANNEL/g" "$stage/etc/apt/sources.list.d/naros.sources"
+  [ -f "$stage/etc/apt/sources.list.d/hydrangeaos.sources" ] && \
+    sed -i "s/@CHANNEL@/$CHANNEL/g" "$stage/etc/apt/sources.list.d/hydrangeaos.sources"
   if [ -f "$d/stage.sh" ]; then
     # shellcheck source=/dev/null
     ( set -euo pipefail; OS_DIR="$OS_DIR" . "$d/stage.sh"; stage "$stage" "$arch" ) || {

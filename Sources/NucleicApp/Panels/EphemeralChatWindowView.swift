@@ -79,6 +79,8 @@ struct EphemeralChatWindowView: View {
 
     @State private var model: EphemeralChatModel
     @State private var draft = ""
+    @State private var attachments: [ComposerAttachment] = []
+    @State private var composerDropTargeted = false
     @State private var composerHeight = ChatInputField.restingHeight
 
     init(sessionID: SessionID) {
@@ -194,15 +196,28 @@ struct EphemeralChatWindowView: View {
 
     private var composer: some View {
         VStack(spacing: 6) {
+            if !attachments.isEmpty {
+                ComposerAttachmentBar(attachments: $attachments)
+                    .padding(.trailing, sendButtonWidth + 8)
+            }
             HStack(alignment: .bottom, spacing: 8) {
                 ChatInputField(
                     text: $draft, placeholder: "Message the scratch agent…",
                     submitMode: submitMode,
                     isEnabled: model.loaded && !awaitingInitialModelSelection,
-                    height: $composerHeight, onSend: { _ in send() })
+                    height: $composerHeight, onSend: { _ in send() },
+                    onAttach: { attachments.append(contentsOf: $0) },
+                    onDropTargetedChanged: { composerDropTargeted = $0 })
                     .frame(height: composerHeight)
                     .padding(8)
                     .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
+                    .overlay {
+                        if composerDropTargeted {
+                            RoundedRectangle(cornerRadius: 8)
+                                .strokeBorder(Color.accentColor, lineWidth: 2)
+                                .allowsHitTesting(false)
+                        }
+                    }
                 // Send, then the ⬇︎ that drops the prompt into the stash box on the row below,
                 // matching the main composers.
                 VStack(spacing: 6) {
@@ -215,12 +230,18 @@ struct EphemeralChatWindowView: View {
                 .frame(width: sendButtonWidth)
             }
             HStack(spacing: 8) {
+                ComposerAttachButton(
+                    isEnabled: model.loaded && !awaitingInitialModelSelection
+                ) { picked in
+                    attachments.append(contentsOf: picked)
+                }
                 Spacer()
-                // A scratch chat has no worktree to stage files into, so the stash hands this
-                // composer text only (`acceptsAttachments: false`).
                 PromptStashBox(
-                    accent: .accentColor, acceptsAttachments: false,
-                    onPull: { appendPulledPrompt($0.text, to: &draft) })
+                    accent: .accentColor, appliesSettings: false,
+                    onPull: {
+                        appendPulledPrompt($0.text, to: &draft)
+                        attachments.append(contentsOf: $0.attachments.map(\.composerAttachment))
+                    })
                     .frame(width: sendButtonWidth)
             }
         }
@@ -233,20 +254,30 @@ struct EphemeralChatWindowView: View {
 
     /// Whether the ⬇︎ button (and send) has anything to work with.
     private var hasStashableDraft: Bool {
-        !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
     }
 
     /// Set the typed prompt aside and clear the field. Tagged "Scratch" so the stash says
     /// where it came from once it holds prompts from several composers.
     private func stashDraft() {
-        if PromptStash.shared.stash(draft, origin: "Scratch") { draft = "" }
+        if PromptStash.shared.stash(draft, attachments: attachments, origin: "Scratch") {
+            draft = ""
+            attachments = []
+        }
     }
 
     private func send() {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+        guard !text.isEmpty || !attachments.isEmpty else { return }
+        let staged = attachments
         draft = ""
-        Task { await store.sendToSession(sessionID, text) }
+        attachments = []
+        Task {
+            let pending = await Task.detached {
+                staged.compactMap { try? $0.pending() }
+            }.value
+            await store.sendToSession(sessionID, text, attachments: pending)
+        }
     }
 
     private static let workingID = "ephemeral.working"

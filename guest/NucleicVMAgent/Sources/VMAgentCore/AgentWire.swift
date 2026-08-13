@@ -55,16 +55,16 @@ public enum AgentWire {
         public static let messageKey = "m"   // human message (spawnError frame)
         public static let signalKey = "n"    // signal number (signal frame)
 
-        // There is deliberately NO shell-selection request field: nash is the only shell the exec
-        // surface runs (docs/NASH.md §7.5 — locked), so the wire offers nothing to override it
+        // There is deliberately NO shell-selection request field: hydrashell is the only shell the exec
+        // surface runs (docs/HYDRASHELL.md §7.5 — locked), so the wire offers nothing to override it
         // with. A legacy host that still sends `"shell"` is ignored. The lone exception is the
-        // in-guest operator break-glass (§4.1) — `disable=1` in the root-owned ``NashPolicy``
+        // in-guest operator break-glass (§4.1) — `disable=1` in the root-owned ``HydrashellPolicy``
         // file, which is an operator's `sudo` inside the guest, not wire and not environment
         // (§4.3: an agent-writable channel is not a channel for an operator lever).
     }
 
-    /// The **`shell-events`** drain op (docs/NASH.md §6.2, §7.5) — the macOS twin of the Linux agent's
-    /// op and mirror of the host's `MacVMAgentWire.ShellEvents`. Inside a VM nash can't POST to the host
+    /// The **`shell-events`** drain op (docs/HYDRASHELL.md §6.2, §7.5) — the macOS twin of the Linux agent's
+    /// op and mirror of the host's `MacVMAgentWire.ShellEvents`. Inside a VM hydrashell can't POST to the host
     /// socket, so it spools each `shell-batch` as a line of JSONL under ``ShellSpool/defaultDir``; the
     /// host polls this op after each `mac_vm_exec` to collect them. One request → one reply (not the
     /// streaming exec sub-protocol); the reply carries the concatenated JSONL base64 in ``eventsKey``.

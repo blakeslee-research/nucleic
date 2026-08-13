@@ -18,7 +18,7 @@ import Crypto
 /// refresh), whose client only permits the fixed redirect `http://localhost:1455/auth/callback`.
 /// Nucleic mints the PKCE pair, opens consent in the browser, catches the redirect on that loopback,
 /// exchanges the code, and writes the exact `~/.codex/auth.json` shape ``CodexAuthFile`` reconciles
-/// — which the credential mesh then seals to runners and paired devices over Covalence. Token
+/// — which the credential mesh then seals to runners and paired devices over Hydrangea. Token
 /// requests are `application/x-www-form-urlencoded` (OpenAI's endpoint), unlike Claude's JSON.
 ///
 /// The parsing/URL-building surface is pure and unit-tested; the two networked calls run through an

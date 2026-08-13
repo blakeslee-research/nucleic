@@ -1,0 +1,236 @@
+name: Reconcile subtree projections
+
+# IMPORTANT: scheduled workflows run from the DEFAULT BRANCH (main) copy of
+# this file. Keep the main and dev copies in lockstep or scheduled behavior will
+# differ from push-triggered behavior.
+#
+# Runner contract: the image has Git's contrib git-subtree command (it is absent
+# from many slim Git images). Child-authored code is NEVER built, tested,
+# dependency-resolved, or executed in this workflow. Ordinary PR CI runs on a
+# separate unprivileged pool.
+
+on:
+  push:
+    branches: [dev, main]
+    paths:
+      # Mostly post-move end-state prefixes. shell/** is hydrashell's live prefix
+      # today (no restructuring). Every other rollout phase adds or swaps its
+      # prefix here in the SAME PR as the corresponding git mv.
+      - third_party/brush/**
+      - third_party/containerization/**
+      - shell/**
+      - ml/purpose-classifier/**
+      - cloud/nucleic-site/**
+      - cloud/nucleic-edge/**
+      - cloud/nucleic-updates/**
+      - cloud/nucleic-runner/**
+      - containers/nucleic-sandbox/**
+      - os/**
+      - guest/NucleicVMAgent/**
+      - packages/NucleicProtocol/**
+      - windows/**
+      - ios/**
+      - tools/subtree-sync/**
+      - .gitea/workflows/subtree-sync.yml
+  schedule:
+    - cron: '17,47 * * * *'
+  workflow_dispatch:
+    inputs:
+      child:
+        description: Optional projection name; blank reconciles all enabled children
+        required: false
+        type: string
+      source_ref:
+        description: Optional dev/main source ref; blank reconciles both branches
+        required: false
+        type: string
+      dry_run:
+        description: Fetch and report decisions without remote mutations
+        required: false
+        default: true
+        type: boolean
+
+# Advisory only. The non-force cache-ref push in reconcile.sh is the actual
+# optimistic-concurrency lock across runners and manually overlapping runs.
+concurrency:
+  group: nucleic-subtree-sync
+  cancel-in-progress: false
+
+jobs:
+  reconcile:
+    runs-on: ubuntu-latest 
+    env:
+      NUCLEIC_SOURCE_URL: ssh://git@gitea:22/blakeslee-research/nucleic.git
+      NUCLEIC_CHILD_REMOTE_BASE: ssh://git@gitea:22/blakeslee-research
+      GITEA_URL: http://gitea:3000
+      GITEA_SSH_HOST: gitea
+      GITEA_SSH_KNOWN_HOSTS_FILE: /etc/ssh/ssh_known_hosts
+      # Public host keys are not secrets. Set this repository/organization
+      # variable to: gitea ssh-ed25519 <base64-public-host-key>
+      GITEA_SSH_KNOWN_HOSTS: ${{ vars.RUNNERS_SSH_KNOWN_HOSTS }}
+      OWNER: blakeslee-research
+      REPO: nucleic
+      # One dedicated bot owns all subtree transport and monorepo PR updates.
+      # Restrict the account itself to this repository and the projected child
+      # repositories; the PAT is needed only for the Gitea pull-request API.
+      NUCLEIC_SUBTREE_SYNC_BOT_SSH_KEY: ${{ secrets.NUCLEIC_SUBTREE_SYNC_BOT_SSH_KEY }}
+      NUCLEIC_SUBTREE_SYNC_BOT_PAT: ${{ secrets.NUCLEIC_SUBTREE_SYNC_BOT_PAT }}
+    steps:
+      - name: Install pinned secret scanners
+        env:
+          GITLEAKS_VERSION: 8.29.1
+          TRUFFLEHOG_VERSION: 3.96.0
+        run: |
+          set -euo pipefail
+
+          case "$RUNNER_ARCH" in
+            X64)
+              gitleaks_arch=x64
+              gitleaks_sha256=e4eb209d04e20339d77122a3bdf9cd41351255cfb27ebcb75e85325e04f88924
+              trufflehog_arch=amd64
+              trufflehog_sha256=7105f1cd6577f058a9e39d0578f1a99c8a1e481e4d3512cd8a09acfe22a0fdc0
+              ;;
+            ARM64)
+              gitleaks_arch=arm64
+              gitleaks_sha256=691f826ce7c1c564c9c02d0f9025e8e70803e3816707a4be6224408a06a81eaa
+              trufflehog_arch=arm64
+              trufflehog_sha256=50acd4c7a3b8ebfe5083d8350956057030c44be3515dedd55b45263495c490b2
+              ;;
+            *)
+              echo "Unsupported runner architecture: $RUNNER_ARCH" >&2
+              exit 1
+              ;;
+          esac
+
+          scanner_bin="$RUNNER_TEMP/subtree-sync-bin"
+          scanner_download=$(mktemp -d "$RUNNER_TEMP/subtree-sync-download.XXXXXXXX")
+          trap 'rm -rf -- "$scanner_download"' EXIT
+          mkdir -p "$scanner_bin"
+
+          gitleaks_archive="gitleaks_${GITLEAKS_VERSION}_linux_${gitleaks_arch}.tar.gz"
+          curl -fsSLo "$scanner_download/$gitleaks_archive" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$gitleaks_archive"
+          printf '%s  %s\n' "$gitleaks_sha256" "$scanner_download/$gitleaks_archive" |
+            sha256sum --check --status
+          tar -xzf "$scanner_download/$gitleaks_archive" -C "$scanner_bin" gitleaks
+
+          trufflehog_archive="trufflehog_${TRUFFLEHOG_VERSION}_linux_${trufflehog_arch}.tar.gz"
+          curl -fsSLo "$scanner_download/$trufflehog_archive" \
+            "https://github.com/trufflesecurity/trufflehog/releases/download/v${TRUFFLEHOG_VERSION}/$trufflehog_archive"
+          printf '%s  %s\n' "$trufflehog_sha256" "$scanner_download/$trufflehog_archive" |
+            sha256sum --check --status
+          tar -xzf "$scanner_download/$trufflehog_archive" -C "$scanner_bin" trufflehog
+
+          chmod 0755 "$scanner_bin/gitleaks" "$scanner_bin/trufflehog"
+          echo "$scanner_bin" >> "$GITHUB_PATH"
+          "$scanner_bin/gitleaks" version
+          "$scanner_bin/trufflehog" --version
+
+      # No actions/checkout: the trusted script is read from the same temporary
+      # mirror reconciliation uses, avoiding a second full repository checkout.
+      - name: Clone temporary mirror and run its trusted sync copy
+        env:
+          EVENT_NAME: ${{ gitea.event_name }}
+          EVENT_REF: ${{ gitea.ref }}
+          INPUT_CHILD: ${{ inputs.child }}
+          INPUT_SOURCE_REF: ${{ inputs.source_ref }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+
+          mirror_root=$(mktemp -d "${RUNNER_TEMP:-/tmp}/nucleic-sync-mirror.XXXXXXXX")
+          export NUCLEIC_SYNC_MIRROR="$mirror_root/nucleic.git"
+          bootstrap_ssh=""
+          sync_copy=""
+          cleanup() {
+            [[ -z "$sync_copy" ]] || rm -rf -- "$sync_copy"
+            [[ -z "$bootstrap_ssh" ]] || rm -rf -- "$bootstrap_ssh"
+            rm -rf -- "$mirror_root"
+          }
+          trap cleanup EXIT
+          bootstrap_ssh=$(mktemp -d "${RUNNER_TEMP:-/tmp}/nucleic-sync-bootstrap.XXXXXXXX")
+          install -m 0600 /dev/null "$bootstrap_ssh/id"
+          printf '%s\n' "$NUCLEIC_SUBTREE_SYNC_BOT_SSH_KEY" > "$bootstrap_ssh/id"
+          bootstrap_known_hosts=$GITEA_SSH_KNOWN_HOSTS_FILE
+          if [[ -n "${GITEA_SSH_KNOWN_HOSTS:-}" ]]; then
+            bootstrap_known_hosts="$bootstrap_ssh/known_hosts"
+            install -m 0600 /dev/null "$bootstrap_known_hosts"
+            printf '%s\n' "$GITEA_SSH_KNOWN_HOSTS" > "$bootstrap_known_hosts"
+          fi
+          if ! ssh-keygen -F gitea -f "$bootstrap_known_hosts" 2>/dev/null |
+            awk '$2 == "ssh-ed25519" { found=1 } END { exit !found }'; then
+            if [[ -z "${GITEA_SSH_KNOWN_HOSTS:-}" ]]; then
+              echo "RUNNERS_SSH_KNOWN_HOSTS is unavailable to this workflow and the runner has no ED25519 entry for gitea" >&2
+            else
+              echo "RUNNERS_SSH_KNOWN_HOSTS has no 'gitea ssh-ed25519 ...' entry" >&2
+            fi
+            exit 1
+          fi
+          export GIT_SSH_COMMAND="ssh -i $bootstrap_ssh/id -o BatchMode=yes -o IdentitiesOnly=yes -o UserKnownHostsFile=$bootstrap_known_hosts -o StrictHostKeyChecking=yes"
+
+          requested_ref=${INPUT_SOURCE_REF:-}
+          if [[ -z "$requested_ref" && "$EVENT_NAME" != schedule && "$EVENT_REF" == refs/heads/* ]]; then
+            requested_ref=$EVENT_REF
+          fi
+          script_ref=${requested_ref:-refs/heads/main}
+          case "$script_ref" in
+            dev|refs/heads/dev) script_ref=refs/heads/dev ;;
+            main|refs/heads/main) script_ref=refs/heads/main ;;
+            *)
+              echo "Trusted sync source must be dev or main, got: $script_ref" >&2
+              exit 1
+              ;;
+          esac
+
+          if [[ ! -e "$NUCLEIC_SYNC_MIRROR/HEAD" ]]; then
+            mkdir -p "$(dirname "$NUCLEIC_SYNC_MIRROR")"
+            git clone --mirror "$NUCLEIC_SOURCE_URL" "$NUCLEIC_SYNC_MIRROR"
+          else
+            git --git-dir="$NUCLEIC_SYNC_MIRROR" remote set-url origin "$NUCLEIC_SOURCE_URL"
+            git --git-dir="$NUCLEIC_SYNC_MIRROR" fetch --prune origin
+          fi
+
+          # Scheduled runs have no event ref and default to main. The monorepo
+          # does not always carry main, so an unrequested default falls back to
+          # the other trusted branch instead of failing the run; reconcile.sh
+          # separately skips any projection branch the remote lacks. A ref the
+          # caller asked for explicitly still fail-stops.
+          if ! git --git-dir="$NUCLEIC_SYNC_MIRROR" show-ref --verify --quiet "$script_ref"; then
+            fallback_ref=""
+            for candidate in refs/heads/main refs/heads/dev; do
+              [[ -z "$requested_ref" && "$candidate" != "$script_ref" ]] || continue
+              if git --git-dir="$NUCLEIC_SYNC_MIRROR" show-ref --verify --quiet "$candidate"; then
+                fallback_ref=$candidate
+                break
+              fi
+            done
+            if [[ -n "$fallback_ref" ]]; then
+              echo "Default trusted sync source $script_ref is absent from the monorepo; using $fallback_ref instead."
+              script_ref=$fallback_ref
+            else
+              echo "The internal Gitea clone succeeded but did not provide $script_ref." >&2
+              echo "Branches visible through $NUCLEIC_SOURCE_URL:" >&2
+              git ls-remote --heads "$NUCLEIC_SOURCE_URL" |
+                awk '{ sub("refs/heads/", "", $2); print "  " $2 }' >&2
+              echo "Heads stored in the mirror:" >&2
+              git --git-dir="$NUCLEIC_SYNC_MIRROR" for-each-ref --format='  %(refname:short)' refs/heads >&2
+              exit 1
+            fi
+          fi
+
+          sync_copy=$(mktemp -d "${RUNNER_TEMP:-/tmp}/nucleic-sync-copy.XXXXXXXX")
+          sync_archive="$bootstrap_ssh/sync.tar"
+          git --git-dir="$NUCLEIC_SYNC_MIRROR" archive \
+            --output="$sync_archive" "$script_ref" tools/subtree-sync
+          tar -x -f "$sync_archive" -C "$sync_copy"
+
+          args=()
+          [[ -z "${INPUT_CHILD:-}" ]] || args+=(--child "$INPUT_CHILD")
+          [[ -z "$requested_ref" ]] || args+=(--source-ref "$requested_ref")
+          [[ "${INPUT_DRY_RUN:-false}" != true ]] || args+=(--dry-run)
+          NUCLEIC_SYNC_MIRROR_REFRESHED=1 \
+            "$sync_copy/tools/subtree-sync/reconcile.sh" "${args[@]}"
+
+      - name: Remove temporary scanner tools
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/subtree-sync-bin"

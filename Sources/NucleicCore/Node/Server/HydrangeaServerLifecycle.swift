@@ -1,0 +1,418 @@
+import Foundation
+import NucleicProtocol
+
+protocol HydrangeaNodeMigrationHook: Sendable {
+    func nodeServerDidCommit(_ lease: HydrangeaNodeServerLease) async
+    func nodeClientDidCommit(_ lease: HydrangeaNodeClientCompatibilityLease) async
+    func nodeGenerationWillStop(_ notice: HydrangeaNodeGenerationStopNotice) async
+    func nodePairedDevicesChanged(_ devices: [HydrangeaPairedDevice]) async
+
+    // Deprecated internal compatibility requirement. Keeping it dynamically dispatched lets the
+    // 2a `.server` app/test conformers retain their exact stop behavior during the 2b wave.
+    func nodeServerWillStop(generationID: UInt64) async
+}
+
+typealias HydrangeaNode2aMigrationHook = HydrangeaNodeMigrationHook
+
+extension HydrangeaNodeMigrationHook {
+    func nodeClientDidCommit(_ lease: HydrangeaNodeClientCompatibilityLease) async {}
+    func nodeGenerationWillStop(_ notice: HydrangeaNodeGenerationStopNotice) async {
+        await nodeServerWillStop(generationID: notice.generationID)
+    }
+    func nodeServerWillStop(generationID: UInt64) async {}
+}
+
+struct HydrangeaNodeGenerationStopNotice: Sendable {
+    let generationID: UInt64
+    let clientOwnership: HydrangeaNodeClientOwnership
+}
+
+actor HydrangeaNodeServerLease {
+    nonisolated let generationID: UInt64
+    nonisolated let identity: DeviceIdentity
+    nonisolated let store: any PairedDeviceStore
+    nonisolated let host: SyncHost
+
+    init(
+        generationID: UInt64,
+        identity: DeviceIdentity,
+        store: any PairedDeviceStore,
+        host: SyncHost
+    ) {
+        self.generationID = generationID
+        self.identity = identity
+        self.store = store
+        self.host = host
+    }
+}
+
+struct HydrangeaNodeIdentityLoader: Sendable {
+    var load: @Sendable () async throws -> DeviceIdentity
+    var reset: @Sendable () async -> Void
+
+    static let live = HydrangeaNodeIdentityLoader(
+        load: { HostIdentityStore.loadOrCreate() },
+        reset: {
+            HostIdentityStore.reset()
+            SecretStores.default.remove(
+                service: nil, account: "com.nucleic.host.relay-room-credential")
+        })
+}
+
+struct HydrangeaPairedStoreFactory: Sendable {
+    var makeStore: @Sendable (URL?) -> any PairedDeviceStore
+    var resetStore: @Sendable (URL?, any PairedDeviceStore) async -> Void
+
+    static let live = HydrangeaPairedStoreFactory(
+        makeStore: { url in
+            if let url { return FilePairedDeviceStore(url: url) }
+            return InMemoryPairedDeviceStore()
+        },
+        resetStore: { url, store in
+            if let url {
+                try? FileManager.default.removeItem(at: url)
+            } else {
+                for device in await store.all() { await store.remove(device.deviceID) }
+                for tombstone in await store.tombstones() {
+                    await store.removeTombstone(tombstone.deviceID)
+                }
+            }
+        })
+}
+
+struct HydrangeaHostFactory: Sendable {
+    var makeHost: @Sendable (
+        _ identity: DeviceIdentity,
+        _ bridge: any SyncHostBridge,
+        _ store: any PairedDeviceStore,
+        _ pushRelay: PushRelayClient?,
+        _ directPathEnabled: Bool,
+        _ relayMembership: @escaping @Sendable (String) async -> WireRelayMembership?
+    ) -> SyncHost
+    var startHost: @Sendable (SyncHost, any SyncListener) async throws -> Void
+    // The stop boundary owns the listener stored by SyncHost.start; SyncHost.stop() must stop it.
+    var stopHost: @Sendable (SyncHost) async -> Void
+
+    static let live = HydrangeaHostFactory(
+        makeHost: { identity, bridge, store, pushRelay, directPathEnabled, relayMembership in
+            SyncHost(
+                identity: identity,
+                bridge: bridge,
+                store: store,
+                pushRelay: pushRelay,
+                relayMembership: relayMembership,
+                directPathEnabled: directPathEnabled)
+        },
+        startHost: { host, listener in try await host.start(listener: listener) },
+        stopHost: { host in await host.stop() })
+}
+
+struct HydrangeaNodeClock: Sendable {
+    var now: @Sendable () -> Date
+    var sleep: @Sendable (Duration) async throws -> Void
+
+    static let continuous = HydrangeaNodeClock(
+        now: Date.init,
+        sleep: { try await Task.sleep(for: $0) })
+}
+
+struct HydrangeaNodeServerDependencies: Sendable {
+    var identityLoader: HydrangeaNodeIdentityLoader
+    var pairedStoreFactory: HydrangeaPairedStoreFactory
+    var pairedStoreURL: URL?
+    var listenerFactory: HydrangeaListenerFactory
+    var tailnetFactory: HydrangeaTailnetFactory
+    var relayFactory: HydrangeaRelayFactory
+    var hostFactory: HydrangeaHostFactory
+    var clock: HydrangeaNodeClock
+    var compatibilityBridge: any SyncHostBridge
+    var migrationHook: any HydrangeaNodeMigrationHook
+    var supplementalListeners: [any SyncListener]
+    var clientOwnership: HydrangeaNodeClientOwnership = .compatibilityHook
+    var clientDependencies: HydrangeaNodeClientDependencies = .live
+
+    static func live(hostDelegate: any HydrangeaHostDelegate) -> Self {
+        HydrangeaNodeServerDependencies(
+            identityLoader: .live,
+            pairedStoreFactory: .live,
+            pairedStoreURL: defaultLegacyPairedStoreURL,
+            listenerFactory: .live,
+            tailnetFactory: .live,
+            relayFactory: .live,
+            hostFactory: .live,
+            clock: .continuous,
+            compatibilityBridge: HydrangeaHostDelegateBridge(delegate: hostDelegate),
+            migrationHook: HydrangeaNoopNodeMigrationHook(),
+            supplementalListeners: [])
+    }
+
+    private static var defaultLegacyPairedStoreURL: URL? {
+        #if canImport(HydrangeaMesh)
+        LegacyNodePaths.pairedDeviceStoreURL
+        #else
+        // The monorepo's app integration injects its transcriptsDir-derived path. Keeping this
+        // fallback nil prevents a second accidental persistence owner before that hook is installed.
+        nil
+        #endif
+    }
+}
+
+private struct HydrangeaNoopNodeMigrationHook: HydrangeaNodeMigrationHook {
+    func nodeServerDidCommit(_ lease: HydrangeaNodeServerLease) async {}
+    func nodeGenerationWillStop(_ notice: HydrangeaNodeGenerationStopNotice) async {}
+    func nodePairedDevicesChanged(_ devices: [HydrangeaPairedDevice]) async {}
+}
+
+struct HydrangeaCommittedServer: Sendable {
+    let generationID: UInt64
+    let revision: UInt64
+    let configuration: HydrangeaNode.Configuration
+    let identity: DeviceIdentity
+    let store: any PairedDeviceStore
+    let bridge: HydrangeaServerBridgeAdapter
+    let host: SyncHost
+    let transports: HydrangeaTransportManager
+}
+
+extension HydrangeaNode {
+    func reconcileServerIfNeeded() async {
+        guard !serverReconcileInFlight,
+              !serverTeardownInFlight,
+              !serverResetInFlight
+        else { return }
+        serverReconcileInFlight = true
+        defer {
+            serverReconcileInFlight = false
+            startingGenerationID = nil
+        }
+
+        while desiredRunning, committedServer == nil, !serverResetInFlight {
+            let revision = desiredRevision
+            let desiredConfiguration = configuration
+            nextGenerationID &+= 1
+            let generationID = nextGenerationID
+            startingGenerationID = generationID
+            await publishStartingDiagnostics(for: desiredConfiguration.transports.enabled)
+
+            let identity: DeviceIdentity
+            do {
+                identity = try await serverDependencies.identityLoader.load()
+            } catch {
+                guard attemptIsCurrent(revision: revision, generationID: generationID) else {
+                    continue
+                }
+                await publishServerDiagnostics(
+                    state: .off,
+                    activeTransports: [],
+                    rows: diagnosticRows,
+                    lastError: HydrangeaNodeFailure(
+                        code: .identityUnavailable,
+                        message: "Couldn't load the Hydrangea node identity: \(error.localizedDescription)"))
+                return
+            }
+            guard attemptIsCurrent(revision: revision, generationID: generationID) else { continue }
+
+            let store = serverDependencies.pairedStoreFactory.makeStore(
+                serverDependencies.pairedStoreURL)
+            let bridge = HydrangeaServerBridgeAdapter(
+                node: self,
+                generationID: generationID,
+                compatibilityBridge: serverDependencies.compatibilityBridge)
+            let pushRelay = desiredConfiguration.transports.pushRelay.map {
+                PushRelayClient(config: PushRelayConfig(
+                    baseURL: $0.baseURL, apnsEnv: $0.apnsEnvironment))
+            }
+            let host = serverDependencies.hostFactory.makeHost(
+                identity,
+                bridge,
+                store,
+                pushRelay,
+                desiredConfiguration.transports.directPathEnabled,
+                { [weak self] deviceID in
+                    await self?.mintRelayMembership(
+                        deviceID: deviceID, generationID: generationID)
+                })
+
+            let transports = await HydrangeaTransportManager.prepare(
+                selection: desiredConfiguration.transports,
+                hostName: desiredConfiguration.hostName,
+                identity: identity,
+                generationID: generationID,
+                dependencies: serverDependencies,
+                statusChanged: { [weak self] transport, state, message, loginURL in
+                    await self?.transportStatusChanged(
+                        generationID: generationID,
+                        revision: revision,
+                        transport: transport,
+                        state: state,
+                        message: message,
+                        loginURL: loginURL)
+                })
+
+            guard attemptIsCurrent(revision: revision, generationID: generationID) else {
+                await transports.abandon()
+                continue
+            }
+            guard transports.hasViableListener else {
+                let rows = transports.healthRows(now: serverDependencies.clock.now())
+                await transports.abandon()
+                guard attemptIsCurrent(revision: revision, generationID: generationID) else {
+                    continue
+                }
+                await publishServerDiagnostics(
+                    state: .off,
+                    activeTransports: [],
+                    rows: rows,
+                    lastError: HydrangeaNodeFailure(
+                        code: .noViableListener,
+                        message: transports.noViableListenerMessage))
+                return
+            }
+
+            do {
+                try await serverDependencies.hostFactory.startHost(host, transports.listener)
+            } catch {
+                let rows = transports.healthRowsAfterStart(
+                    now: serverDependencies.clock.now())
+                let allListenersFailed = transports.allListenersFailed
+                await transports.abandon()
+                guard attemptIsCurrent(revision: revision, generationID: generationID) else {
+                    continue
+                }
+                await publishServerDiagnostics(
+                    state: .off,
+                    activeTransports: [],
+                    rows: rows,
+                    lastError: HydrangeaNodeFailure(
+                        code: allListenersFailed ? .noViableListener : .hostStartFailed,
+                        message: allListenersFailed
+                            ? transports.noViableListenerMessage
+                            : "Couldn't start remote access: \(error.localizedDescription)"))
+                return
+            }
+
+            guard attemptIsCurrent(revision: revision, generationID: generationID) else {
+                await serverDependencies.hostFactory.stopHost(host)
+                await transports.retireCommitted()
+                continue
+            }
+
+            let committed = HydrangeaCommittedServer(
+                generationID: generationID,
+                revision: revision,
+                configuration: desiredConfiguration,
+                identity: identity,
+                store: store,
+                bridge: bridge,
+                host: host,
+                transports: transports)
+            committedServer = committed
+            startingGenerationID = nil
+            let rows = transports.healthRowsAfterStart(now: serverDependencies.clock.now())
+            let activeTransports = transports.activeTransportsAfterStart
+
+            await publishServerDiagnostics(
+                state: .running,
+                activeTransports: activeTransports,
+                rows: rows,
+                lastError: nil)
+            await refreshPairedDevices()
+            guard currentCommittedServer(expectedGenerationID: generationID) != nil else {
+                return
+            }
+            let lease = HydrangeaNodeServerLease(
+                generationID: generationID,
+                identity: identity,
+                store: store,
+                host: host)
+            await serverDependencies.migrationHook.nodeServerDidCommit(lease)
+            guard currentCommittedServer(expectedGenerationID: generationID) != nil else { continue }
+            guard clientOwnership == .nodeOwned else { return }
+            let clientTask = Task { [weak self] in
+                guard let self else { return }
+                await self.startCommittedClient(
+                    server: committed,
+                    expectedRevision: revision)
+            }
+            startingClientTask = clientTask
+            await clientTask.value
+            startingClientTask = nil
+            guard currentCommittedServer(expectedGenerationID: generationID) != nil else { continue }
+            return
+        }
+    }
+
+    func tearDownCommittedServer(publishOff: Bool) async {
+        guard let committed = committedServer else {
+            if publishOff {
+                await publishServerDiagnostics(
+                    state: .off,
+                    activeTransports: [],
+                    rows: [],
+                    lastError: nil)
+            }
+            return
+        }
+        let client = committedClient
+        committedServer = nil
+        committedClient = nil
+        startingClientGenerationID = nil
+        serverTeardownInFlight = true
+        let startingClientTask = self.startingClientTask
+        self.startingClientTask = nil
+        startingClientTask?.cancel()
+        await startingClientTask?.value
+        drainCorrelations(generationID: committed.generationID)
+        await cancelAndDrainOutboundPairingTasks(generationID: committed.generationID)
+        await serverDependencies.migrationHook.nodeGenerationWillStop(
+            HydrangeaNodeGenerationStopNotice(
+                generationID: committed.generationID,
+                clientOwnership: clientOwnership))
+        if let client {
+            await stopCommittedClient(client)
+        }
+        await serverDependencies.hostFactory.stopHost(committed.host)
+        // SyncHost.stop() above is the sole owner of the committed composite listener stop.
+        // retireCommitted() only cancels transport bookkeeping and the tailnet runtime.
+        await committed.transports.retireCommitted()
+        serverTeardownInFlight = false
+        if publishOff || !desiredRunning {
+            await publishServerDiagnostics(
+                state: .off,
+                activeTransports: [],
+                rows: [],
+                lastError: nil)
+        }
+    }
+
+    func attemptIsCurrent(revision: UInt64, generationID: UInt64) -> Bool {
+        desiredRunning
+            && desiredRevision == revision
+            && startingGenerationID == generationID
+            && !serverResetInFlight
+            && committedServer == nil
+    }
+
+    func currentCommittedServer(
+        expectedGenerationID: UInt64? = nil
+    ) -> HydrangeaCommittedServer? {
+        guard desiredRunning,
+              !serverResetInFlight,
+              let committedServer,
+              committedServer.revision == desiredRevision,
+              expectedGenerationID == nil
+                || expectedGenerationID == committedServer.generationID
+        else { return nil }
+        return committedServer
+    }
+
+    func mintRelayMembership(
+        deviceID: String,
+        generationID: UInt64
+    ) async -> WireRelayMembership? {
+        guard let committedServer = currentCommittedServer(
+            expectedGenerationID: generationID)
+        else { return nil }
+        return await committedServer.transports.mintRelayMembership(deviceID: deviceID)
+    }
+}

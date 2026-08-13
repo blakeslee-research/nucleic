@@ -96,22 +96,30 @@ public struct ProjectSandbox: Sendable, Codable, Equatable {
     /// per-session containers is deferred. Only meaningful for Nucleic Control projects.
     public var perSessionContainers: Bool
 
+    /// Route ssh to this project's `origin` host through a Cloudflare tunnel. When on, the session's
+    /// sandbox gets a `ProxyCommand … cloudflared access ssh --hostname %h` stanza for that host in
+    /// both ssh configs it uses (Managed Git's `-F` file and the agent's `~/.ssh/config`), and
+    /// `cloudflared` itself is installed into the container on demand. See ``CloudflaredSSH``.
+    /// Container-only: the Mac host's own git route is untouched. Off for sandboxes persisted
+    /// before this field existed.
+    public var sshOverCloudflared: Bool
+
     /// The default sandbox image, used when `image` is nil — a **registry reference** the app pulls
     /// + unpacks at runtime (`ContainerEngine`), cached by this exact ref.
     ///
-    /// **narOS** (docs/NAROS.md, milestone N2): the default is now `naros-agent` — the Nucleic
-    /// Agent Runtime OS agent tier, built by `.github/workflows/naros.yml` from `os/` (mmdebstrap
+    /// **hydrangeaOS** (docs/HYDRANGEAOS.md, milestone N2): the default is now `hydrangeaos-agent` — the Nucleic
+    /// Agent Runtime OS agent tier, built by `.gitea/workflows/hydrangeaos.yml` from `os/` (mmdebstrap
     /// trixie base + `os/images/agent/Dockerfile`). It supersedes `nucleic-sandbox:v7`
     /// (there is no v8): same control bridge, agent CLIs, and Playwright/Chromium — CI's
-    /// parity sweep (`os/tests/parity-sweep.sh`) guards the tool inventory — plus narOS identity
-    /// (`ID=naros`), **nash forced as `/bin/sh`/`/bin/bash`** (NASH.md §7.1/M3), `naros-init` as
-    /// PID 1, the `agent` user (uid `ContainerSpec.narosAgentUID`), baked Rust/Go/mise toolchains,
+    /// parity sweep (`os/tests/parity-sweep.sh`) guards the tool inventory — plus hydrangeaOS identity
+    /// (`ID=hydrangeaos`), **hydrashell forced as `/bin/sh`/`/bin/bash`** (HYDRASHELL.md §7.1/M3), `hydrangeaos-init` as
+    /// PID 1, the `agent` user (uid `ContainerSpec.hydrangeaosAgentUID`), baked Rust/Go/mise toolchains,
     /// and warm shared caches. The tag tracks `os/VERSION`; bump the pin when cutting a release
-    /// (single-constant lockstep, asserted in CI — NAROS.md §8 — replacing the old four-place bump).
+    /// (single-constant lockstep, asserted in CI — HYDRANGEAOS.md §8 — replacing the old four-place bump).
     ///
     /// **Rollback levers**, strongest first: repoint this pin to ``legacyImage`` (image-level
     /// rollback — the v7 image stays published); or set `ContainerServiceSettings.legacyShell`
-    /// (shell-level only: execs use the preserved real bash and the seeded nash policy carries
+    /// (shell-level only: execs use the preserved real bash and the seeded hydrashell policy carries
     /// `disable=1`, no image change). A per-project override (`ProjectSandbox.image`)
     /// rolls back one project.
     ///
@@ -120,12 +128,12 @@ public struct ProjectSandbox: Sendable, Codable, Equatable {
     /// the local rootfs *and* image-store caches — so a tag re-pushed with a newer Codex is fetched
     /// fresh; **Check for updates** `npm install -g …@latest` upgrades Codex/Claude Code in place
     /// inside the running container with no re-pull. See `ContainerManager.updateAgentCLIs`.
-    public static let defaultImage = "ghcr.io/abkslm/naros-agent:26.07"
+    public static let defaultImage = "ghcr.io/abkslm/hydrangeaos-agent:26.07"
 
-    /// The last pre-narOS sandbox image (`containers/nucleic-sandbox/Dockerfile` history: `v2`
+    /// The last pre-hydrangeaOS sandbox image (`containers/nucleic-sandbox/Dockerfile` history: `v2`
     /// build tools; `v3` gh+curl; `v4` Codex/Grok CLIs + the control bridge; `v5` openssh-client;
     /// `v6` @latest CLI pins + multi-arch; `v7` Playwright+Chromium). Kept published as the
-    /// image-level rollback for the narOS swap — repoint ``defaultImage`` here to roll back.
+    /// image-level rollback for the hydrangeaOS swap — repoint ``defaultImage`` here to roll back.
     public static let legacyImage = "ghcr.io/abkslm/nucleic-sandbox:v7"
 
     /// Where the VM's Linux kernel is fetched from when it isn't already on disk. Published as a GHCR
@@ -147,18 +155,21 @@ public struct ProjectSandbox: Sendable, Codable, Equatable {
         image: String? = nil,
         idleTimeoutSeconds: Int = ProjectSandbox.defaultIdleTimeoutSeconds,
         allowHostExec: Bool = true,
-        perSessionContainers: Bool = false
+        perSessionContainers: Bool = false,
+        sshOverCloudflared: Bool = false
     ) {
         self.enabled = enabled
         self.image = image
         self.idleTimeoutSeconds = idleTimeoutSeconds
         self.allowHostExec = allowHostExec
         self.perSessionContainers = perSessionContainers
+        self.sshOverCloudflared = sshOverCloudflared
     }
 
-    // Tolerant decode: rows persisted before `allowHostExec` / `perSessionContainers` existed
-    // decode with the default rather than failing the whole blob — the store decodes sandbox
-    // config with `try?`, so a strict miss would silently drop the entire sandbox config.
+    // Tolerant decode: rows persisted before `allowHostExec` / `perSessionContainers` /
+    // `sshOverCloudflared` existed decode with the default rather than failing the whole blob —
+    // the store decodes sandbox config with `try?`, so a strict miss would silently drop the
+    // entire sandbox config.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
@@ -169,6 +180,8 @@ public struct ProjectSandbox: Sendable, Codable, Equatable {
         allowHostExec = try c.decodeIfPresent(Bool.self, forKey: .allowHostExec) ?? false
         perSessionContainers =
             try c.decodeIfPresent(Bool.self, forKey: .perSessionContainers) ?? false
+        sshOverCloudflared =
+            try c.decodeIfPresent(Bool.self, forKey: .sshOverCloudflared) ?? false
     }
 
     /// The image actually used to run containers (resolved override or bundled default).
@@ -477,7 +490,7 @@ public enum ContainerServiceSettings {
     /// enabled for every project.
     ///
     /// Always false on Linux: the Apple-containerization service exists only on macOS, and on a
-    /// runner the surrounding container IS the sandbox (docs/COVALENCE_RUNNER.md §4 tier 0) —
+    /// runner the surrounding container IS the sandbox (docs/HYDRANGEA_RUNNER.md §4 tier 0) —
     /// sessions run in place (`RunSpec.container == nil`) and tier-1 isolation arrives through
     /// the RunnerPool acquire seam, not this switch. Without this gate, every dispatch on a
     /// controlled project (the runner's default project shape) would die in the
@@ -580,6 +593,22 @@ public enum ContainerServiceSettings {
             ?? .oauth
     }
 
+    /// Run OpenAI models in the Claude Code harness. Off by default; affects newly created
+    /// sessions and workers only.
+    public static let gptViaClaudeEnabledKey = "nucleic.harness.gptViaClaude"
+
+    public static var gptViaClaudeEnabled: Bool {
+        defaults.bool(forKey: gptViaClaudeEnabledKey)
+    }
+
+    /// Run xAI models in the Claude Code harness. Off by default; affects newly created
+    /// sessions and workers only.
+    public static let grokViaClaudeEnabledKey = "nucleic.harness.grokViaClaude"
+
+    public static var grokViaClaudeEnabled: Bool {
+        defaults.bool(forKey: grokViaClaudeEnabledKey)
+    }
+
     /// When on, each agent family gets its *own* shared Nucleic Control container instead of all
     /// piling into the one `nucleic-control`. The model families can otherwise turn competitive in
     /// a shared sandbox — killing each other's processes ("agenticide") — so this isolates them into
@@ -614,13 +643,13 @@ public enum ContainerServiceSettings {
         defaults.bool(forKey: commandTracingEnabledKey)
     }
 
-    /// The nash **rollback lever** (docs/NASH.md M3 / docs/NAROS.md N2). narOS images force nash as
+    /// The hydrashell **rollback lever** (docs/HYDRASHELL.md M3 / docs/HYDRANGEAOS.md N2). hydrangeaOS images force hydrashell as
     /// the container's default shell (`/bin/sh`/`/bin/bash` diverted at image build); with this ON,
     /// containerized execs run under the preserved real shell instead: `agentShellArgv` stops
-    /// preferring nash, and the container's seeded nash policy carries `disable=1` (docs/NASH.md
+    /// preferring hydrashell, and the container's seeded hydrashell policy carries `disable=1` (docs/HYDRASHELL.md
     /// §4.3 — the lever moved off the agent-writable environment onto a root-owned file, and is
-    /// part of the seed recipe stamp so a flip re-seeds reused containers), which makes any nash
-    /// still reached through the divert immediately re-exec the preserved `bash.real` (nash's
+    /// part of the seed recipe stamp so a flip re-seeds reused containers), which makes any hydrashell
+    /// still reached through the divert immediately re-exec the preserved `bash.real` (hydrashell's
     /// kill switch) — so shell-level regressions are isolatable from image regressions without
     /// re-pulling an image. Default off. Takes effect for agent turns started after the change.
     public static let legacyShellKey = "nucleic.container.legacyShell"
@@ -733,7 +762,7 @@ public enum ComputerUseVMType: String, CaseIterable, Sendable, Codable {
     }
 }
 
-/// Settings for the **macOS host shell surface** (docs/NASH.md §7.7, §9.6): nash for the shells
+/// Settings for the **macOS host shell surface** (docs/HYDRASHELL.md §7.7, §9.6): hydrashell for the shells
 /// *Nucleic itself spawns on the user's Mac* (`host_exec`, host monitors, Build/Run) — never a
 /// divert, never the user's own shells. Deliberately its OWN namespace, not the
 /// `nucleic.container.*` keys: a container rollback and a host rollback are different decisions.
@@ -742,31 +771,32 @@ public enum ComputerUseVMType: String, CaseIterable, Sendable, Codable {
 public enum HostShellSettings {
     private static var defaults: UserDefaults { ContainerServiceSettings.defaults }
 
-    /// `nash | zsh` — the shell for Nucleic's own non-interactive host spawns. **Default `zsh`
+    /// `hydrashell | zsh` — the shell for Nucleic's own non-interactive host spawns. **Default `zsh`
     /// until M5.5's gates pass** (differential replay green + a clean `LoginShellEnv` dogfood
-    /// week, NASH.md §11): flipping is an explicit opt-in even after the code ships.
+    /// week, HYDRASHELL.md §11): flipping is an explicit opt-in even after the code ships.
     public static let shellKey = "nucleic.host.shell"
 
-    /// Whether host spawns should prefer the bundled nash: the shell setting says `nash` AND the
+    /// Whether host spawns should prefer the bundled hydrashell: the shell setting says `hydrashell` AND the
     /// revert-everything lever is off. The binary's presence is a separate, per-call check
     /// (`CommandInterceptor.hostShellArgv`) so a stripped bundle degrades silently to zsh.
-    public static var nashEnabled: Bool {
-        defaults.string(forKey: shellKey) == "nash" && !legacyShell
+    public static var hydrashellEnabled: Bool {
+        // Frozen: `"nash"` is a persisted pre-rename value and must remain readable.
+        ["nash", "hydrashell"].contains(defaults.string(forKey: shellKey) ?? "") && !legacyShell
     }
 
     /// Host capture depth: `off | meta | tap`, default **`meta`** — the host filesystem is the
     /// user's own machine, so data-flow previews (redirect/pipe/cmdsub) are opt-in here, inverting
-    /// the container default of `tap` (NASH.md §7.7.4).
+    /// the container default of `tap` (HYDRASHELL.md §7.7.4).
     public static let shellCaptureKey = "nucleic.host.shellCapture"
     public static var shellCapture: String {
         let raw = defaults.string(forKey: shellCaptureKey) ?? ""
         return ["off", "meta", "tap"].contains(raw) ? raw : "meta"
     }
 
-    /// The single revert-everything lever (NASH.md §9.6), mirroring the container's
+    /// The single revert-everything lever (HYDRASHELL.md §9.6), mirroring the container's
     /// `nucleic.container.legacyShell`: every host site back on `/bin/zsh -lc`. Nothing is injected
-    /// into the spawn env to enforce it — `hostShellArgv` simply picks zsh, since nash's own kill
-    /// switch is a root-owned policy file now, not an env var (docs/NASH.md §4.3).
+    /// into the spawn env to enforce it — `hostShellArgv` simply picks zsh, since hydrashell's own kill
+    /// switch is a root-owned policy file now, not an env var (docs/HYDRASHELL.md §4.3).
     public static let legacyShellKey = "nucleic.host.legacyShell"
     public static var legacyShell: Bool { defaults.bool(forKey: legacyShellKey) }
 }
@@ -922,8 +952,8 @@ public enum MacVMSettings {
         computerUseByDefault && defaults.bool(forKey: axAgentEnabledKey)
     }
 
-    // No exec-shell setting, deliberately: nash is the only shell the guest exec surface runs
-    // (docs/NASH.md §7.5 — locked). The wedge nash was briefly blamed for was an invisible
+    // No exec-shell setting, deliberately: hydrashell is the only shell the guest exec surface runs
+    // (docs/HYDRASHELL.md §7.5 — locked). The wedge hydrashell was briefly blamed for was an invisible
     // kTCCServiceSystemPolicyNetworkVolumes prompt against the agent (pre-answered in the base
     // since recipe v6 — MacVMEngine+ConsentGrant), not the shell.
 
@@ -1142,8 +1172,8 @@ public enum MacVMSettings {
     public static let linuxBasePrebuiltPathKey = "nucleic.linuxvm.basePrebuiltPath"
 
     /// The **kernel + initrd stay the externally-sourced Ubuntu arm64 artifacts** (26.04 LTS
-    /// "resolute"). Changing the kernel/initrd flow is a narOS non-goal (NAROS.md §non-goals: "the VM
-    /// continues to use the externally-sourced kernel/initrd flow… narOS owns the *rootfs*") — so N4
+    /// "resolute"). Changing the kernel/initrd flow is a hydrangeaOS non-goal (HYDRANGEAOS.md §non-goals: "the VM
+    /// continues to use the externally-sourced kernel/initrd flow… hydrangeaOS owns the *rootfs*") — so N4
     /// swaps only the rootfs, below. The rootfs's kernel *modules* still match this Ubuntu kernel
     /// (``defaultLinuxModulesManifestURL``), independent of the rootfs userland.
     ///
@@ -1159,21 +1189,21 @@ public enum MacVMSettings {
         "https://cloud-images.ubuntu.com/releases/resolute/release/unpacked/"
         + "ubuntu-26.04-server-cloudimg-arm64-initrd-generic"
     /// Plain-URL rootfs override (escape hatch). **Empty by default** — the default rootfs is the
-    /// narOS OCI artifact below, not a URL. When set, ``resolveLinuxArtifacts`` downloads this instead.
+    /// hydrangeaOS OCI artifact below, not a URL. When set, ``resolveLinuxArtifacts`` downloads this instead.
     public static let defaultLinuxRootfsURL = ""
 
-    /// The **narOS VM rootfs** the two-phase build boots, published by `naros.yml` as a single-blob OCI
+    /// The **hydrangeaOS VM rootfs** the two-phase build boots, published by `hydrangeaos.yml` as a single-blob OCI
     /// artifact (same channel as the guest agents / the pre-unwrapped kernel). Default: the **desktop
-    /// flavor** (`naros-vm-desktop`, N5) — GNOME 50 / Mutter baked from a pinned Debian forky snapshot,
+    /// flavor** (`hydrangeaos-vm-desktop`, N5) — GNOME 50 / Mutter baked from a pinned Debian forky snapshot,
     /// for computer-use + the AT-SPI semantic agent (it replaces the retired Ubuntu guest). The headless
-    /// flavor (`naros-vm`, N4 — exec-only, trixie) is available by overriding the key. Override the ref
+    /// flavor (`hydrangeaos-vm`, N4 — exec-only, trixie) is available by overriding the key. Override the ref
     /// via the key; empty → the pinned default. Bump the tag with `os/VERSION`.
     public static let linuxRootfsImageKey = "nucleic.linuxvm.rootfsImage"
-    public static let defaultLinuxRootfsImage = "ghcr.io/abkslm/naros-vm-desktop:26.07"
+    public static let defaultLinuxRootfsImage = "ghcr.io/abkslm/hydrangeaos-vm-desktop:26.07"
 
     /// The cloud-image manifest pinning the **external kernel's** `linux-modules-<ver>-generic` version
     /// (`scripts/fetch-kernel-modules.sh`). Tied to the Ubuntu kernel/initrd above — the modules must
-    /// match the kernel we boot — and therefore kept **independent of the (narOS) rootfs source**.
+    /// match the kernel we boot — and therefore kept **independent of the (hydrangeaOS) rootfs source**.
     public static let linuxModulesManifestURLKey = "nucleic.linuxvm.modulesManifestURL"
     public static let defaultLinuxModulesManifestURL =
         "https://cloud-images.ubuntu.com/releases/resolute/release/"
@@ -1185,8 +1215,8 @@ public enum MacVMSettings {
 
     // The **Linux guest agents** (`nucleic-linux-agent`, the static-C vsock control agent; and
     // `nucleic-a11y-agent`, the Rust AT-SPI semantic agent) have no settings here on purpose. They are
-    // versioned with the rootfs and baked into it from the narOS apt pool
-    // (os/mkimage/profiles/vm*.naros-pkgs) — the same debs published to the hosted repo. The host once
+    // versioned with the rootfs and baked into it from the hydrangeaOS apt pool
+    // (os/mkimage/profiles/vm*.hydrangeaos-pkgs) — the same debs published to the hosted repo. The host once
     // also pulled them from `ghcr.io/abkslm/nucleic-{linux,a11y}-agent:latest` and had the phase-1
     // bootstrap overlay them onto the unpacked rootfs, so a VM could ship one build of the agent and
     // run another (`:latest` moved independently of the rootfs tag). Pinning `linuxRootfsImage` now
@@ -1254,8 +1284,8 @@ public enum MacVMSettings {
     }
 }
 
-/// Covalence runner settings (docs/COVALENCE_RUNNER.md §7): the **max runners** cap the user sets
-/// in Settings ▸ Covalence ▸ Covalence Cloud. It configures the runner *pool* (the Mac pushes it
+/// Hydrangea runner settings (docs/HYDRANGEA_RUNNER.md §7): the **max runners** cap the user sets
+/// in Settings ▸ Hydrangea ▸ Hydrangea Cloud. It configures the runner *pool* (the Mac pushes it
 /// to the control plane via `PATCH /v1/pool/settings`, which clamps it server-side too); it
 /// mirrors the macOS VM cap pattern (`MacVMSettings` maxConcurrent + `MacVMManager.ensureRunning`
 /// enforcement) onto the cloud pool — the ceiling on how many independent runner peers the pool
@@ -1298,7 +1328,7 @@ public enum RunnerSettings {
         return v.isEmpty ? nil : v
     }
 
-    /// How a runner replaces Apple Foundation Models (docs/COVALENCE_RUNNER.md §5, item 6).
+    /// How a runner replaces Apple Foundation Models (docs/HYDRANGEA_RUNNER.md §5, item 6).
     /// Persisted under ``intelligenceModeKey``; `NUCLEIC_RUNNER_INTELLIGENCE_MODE` overrides it
     /// per boot (the container path, where env is the config surface).
     public static let intelligenceModeKey = "nucleic.runner.intelligenceMode"
@@ -1312,7 +1342,7 @@ public enum RunnerSettings {
     }
 }
 
-/// The runner's `IntelligenceProviding` choice (COVALENCE_RUNNER §5): `agent` runs a small
+/// The runner's `IntelligenceProviding` choice (HYDRANGEA_RUNNER §5): `agent` runs a small
 /// SKU of the user's authenticated agent behind strict templates, `mesh` delegates to
 /// Apple-Intelligence-capable devices on the mesh, `heuristic` skips models entirely. Modes
 /// 1–2 always terminate in the heuristic fallback when they can't serve. Mirrors the

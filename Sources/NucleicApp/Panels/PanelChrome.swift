@@ -29,8 +29,8 @@ struct PanelHost: View {
             VMMonitorPanel(session: session)
         case .workers:
             WorkersPanel(session: session)
-        case .nashViewer:
-            NashViewerPanel(session: session)
+        case .hydrashellViewer:
+            HydrashellViewerPanel(session: session)
         case .plan:
             PlanPanel(session: session)
         }
