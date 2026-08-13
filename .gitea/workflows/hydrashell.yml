@@ -17,20 +17,22 @@ name: Build hydrashell (darwin arm64)
 # whatever bundles it (scripts/package-app.sh signs the Resources/macvm copy with the
 # app's identity).
 #
-# Distribution: the Gitea registry receives both an OCI single-blob artifact named
-# `nucleic-hydrashell-darwin` (the same oras pattern as nucleic-linux-vm-kernel) and the raw
-# binary as a generic package. Both use the crate version; OCI also gets `latest` (or the
-# workflow_dispatch tag).
+# Distribution: the build runs on Gitea Actions, but the artifact ships to **GHCR** — an OCI
+# single-blob artifact `ghcr.io/blakeslee-research/nucleic-hydrashell-darwin`, tagged with the
+# crate version and `latest` (or the workflow_dispatch tag). Same registry and credentials as
+# the hydrangeaos images pushed from hydrangeaos.yml, which is likewise a Gitea workflow.
+# After the FIRST publish, set the GHCR package to Public so it can be pulled anonymously
+# while the repo stays private, like nucleic-kernel.
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Extra OCI tag for the published binary (besides the crate version)"
+        description: "Extra GHCR tag for the published binary (besides the crate version)"
         required: true
         default: "latest"
       publish:
-        description: "Push to Gitea packages (else just build + upload the workflow artifact)"
+        description: "Push to GHCR (else just build + upload the workflow artifact)"
         type: boolean
         default: true
   push:
@@ -47,7 +49,7 @@ concurrency:
 
 jobs:
   darwin:
-    name: hydrashell arm64 → Gitea packages
+    name: hydrashell arm64 → GHCR
     runs-on: macos-arm64
     env:
       RUSTUP_TOOLCHAIN: stable
@@ -108,54 +110,34 @@ jobs:
       - uses: https://github.com/oras-project/setup-oras@v1
         if: ${{ gitea.event_name == 'push' || inputs.publish }}
 
-      - name: Publish OCI artifact + generic package
+      - name: Publish OCI artifact to GHCR
         if: ${{ gitea.event_name == 'push' || inputs.publish }}
         working-directory: dist/hydrashell-macos
         env:
-          BR_PACKAGES_USER: ${{ secrets.BR_PACKAGES_USER }}
-          BR_PACKAGES_TOKEN: ${{ secrets.BR_PACKAGES_TOKEN }}
+          # Same pair hydrangeaos.yml uses to push its images from Gitea Actions. That workflow
+          # silently skips its push when they are unset (its HAS_GHCR guard); this one is the
+          # release gate, so it fails loudly instead of publishing nothing.
+          GHCR_USER: ${{ secrets.GHCR_USER }}
+          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
           HYDRASHELL_VERSION: ${{ steps.ref.outputs.version }}
           PUBLISH_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
 
-          img="version.blakeslee.xyz/blakeslee-research/nucleic-hydrashell-darwin"
+          for v in GHCR_USER GHCR_TOKEN; do
+            if [ -z "${!v:-}" ]; then
+              echo "✗ $v is not set — cannot authenticate to ghcr.io as blakeslee-research" >&2
+              exit 1
+            fi
+          done
+
+          img="ghcr.io/blakeslee-research/nucleic-hydrashell-darwin"
           ver="$HYDRASHELL_VERSION"
           tag="${PUBLISH_TAG:-latest}"
 
-          printf '%s' "$BR_PACKAGES_TOKEN" | oras login version.blakeslee.xyz \
-            --username "$BR_PACKAGES_USER" --password-stdin
+          printf '%s' "$GHCR_TOKEN" | oras login ghcr.io \
+            --username "$GHCR_USER" --password-stdin
           oras push "$img:$ver" \
             --artifact-type application/vnd.nucleic.shell \
             hydrashell:application/octet-stream
           oras tag "$img:$ver" "$tag"
-
-          pkg_url="https://version.blakeslee.xyz/api/packages/blakeslee-research/generic/nucleic-hydrashell-darwin/$ver/hydrashell"
-          response="$(mktemp)"
-          trap 'rm -f "$response"' EXIT
-
-          set +e
-          http_status="$(curl --fail --silent --show-error \
-            --output "$response" --write-out '%{http_code}' \
-            -u "$BR_PACKAGES_USER:$BR_PACKAGES_TOKEN" \
-            -T hydrashell "$pkg_url")"
-          curl_status=$?
-          set -e
-
-          if [[ "$curl_status" -eq 0 && "$http_status" == 201 ]]; then
-            echo "Uploaded generic package nucleic-hydrashell-darwin/$ver/hydrashell"
-          elif [[ "$curl_status" -eq 22 && "$http_status" == 409 ]]; then
-            # Generic packages cannot be overwritten. A same-version rebuild is an
-            # intentional replacement, so delete exactly this file and PUT it again.
-            echo "Replacing existing generic package nucleic-hydrashell-darwin/$ver/hydrashell"
-            curl --fail --silent --show-error \
-              -u "$BR_PACKAGES_USER:$BR_PACKAGES_TOKEN" \
-              -X DELETE "$pkg_url"
-            curl --fail --silent --show-error \
-              -u "$BR_PACKAGES_USER:$BR_PACKAGES_TOKEN" \
-              -T hydrashell "$pkg_url"
-          else
-            cat "$response" >&2
-            echo "Generic package upload failed (curl=$curl_status, HTTP $http_status)" >&2
-            exit 1
-          fi
