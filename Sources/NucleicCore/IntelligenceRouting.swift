@@ -94,9 +94,18 @@ public struct RoutingNote: Sendable, Equatable {
 /// at the top of the three rows that reward it (`debugging`/`adversarialReview` at Max on its
 /// `max` effort, `review` at Max on `xhigh`); GPT-5.6 Sol owns
 /// the backend lane at high+; Fable 5 is reserved for the two long-horizon Max cells
-/// (`planning`, `refactor`); Grok 4.5 is the tertiary lane everywhere and the *preferred* one
-/// on the two cheapest quick-fix cells; Luna only where a light model can't hurt. Every cell
+/// (`planning`, `refactor`); Grok 4.5 is the tertiary lane everywhere; and Luna at `max`
+/// carries every light stop outside the frontend row. Every cell
 /// carries one candidate per lane, so a single-provider user resolves inside its own row.
+///
+/// **Luna at `max`.** Luna's top rung measures above Sonnet 5 at `high` while staying the
+/// cheapest SKU in the catalog, so on the light stops it replaced Sonnet as the preferred
+/// route everywhere except `frontendImpl` — the one row where Sonnet's UI judgement is still
+/// the thing being bought, and where the research table's Claude preference stands. Sonnet
+/// remains in each of those cells as the Claude-lane candidate, ranked last: it is what a
+/// Claude-only or Claude-pinned account runs, not what a multi-provider account routes to.
+/// `max` here is not a splurge — it is the only rung on which Luna is competitive, and it is
+/// still a cost tier below the mid-tier models it displaced.
 ///
 /// **Competence and the swap decision.** Each candidate carries a `competence` score for its
 /// cell, and the router uses it for one thing: deciding whether moving off the preferred
@@ -486,17 +495,16 @@ public enum IntelligenceRouter {
     /// the `competence` this (model, effort) pair shows on *this* kind of work. Claude lane
     /// uses sonnet-5/opus-5/fable-5/haiku-4-5; GPT lane uses luna/terra/sol; the xAI lane is
     /// grok-4.5, ranked last as the tertiary fallback (SWE-Bench Pro ceiling and hallucination
-    /// risk) except on quick fixes, where it leads. Research notes inline where a cell is
-    /// deliberately *not* the obvious escalation.
+    /// risk). Research notes inline where a cell is deliberately *not* the obvious escalation.
     ///
     /// Rank encodes purpose fit; competence encodes raw capability, and the two deliberately
-    /// disagree in places (Quick-fix Light prefers Grok at 70 over Sonnet at 82 — the cell is
-    /// buying pass-at-one and token efficiency, not headroom). The router never reorders a
-    /// cell by competence; it only uses competence to decide whether a *swap* is free.
+    /// disagree in places (Balanced writing ranks Opus at 88 over Terra at 79 and Grok at 80 —
+    /// the cell is buying prose judgement, not throughput). The router never reorders a cell
+    /// by competence; it only uses competence to decide whether a *swap* is free.
     static let matrix: [PromptPurpose: [IntelligenceLevel: [Candidate]]] = [
         .planning: [
-            .quick:    [.init("gpt-5.6-terra", "medium", competence: 79),    .init("claude-sonnet-5", "medium", competence: 82),   .init("grok-4.5", "medium", competence: 80)],
-            .light:    [.init("claude-sonnet-5", "medium", competence: 82),  .init("gpt-5.6-terra", "high", competence: 83),       .init("grok-4.5", "medium", competence: 80)],
+            .quick:    [.init("gpt-5.6-luna", "max", competence: 86),        .init("grok-4.5", "medium", competence: 80),          .init("claude-sonnet-5", "medium", competence: 82)],
+            .light:    [.init("gpt-5.6-luna", "max", competence: 86),        .init("grok-4.5", "medium", competence: 80),          .init("claude-sonnet-5", "medium", competence: 82)],
             .balanced: [.init("claude-opus-5", "high", competence: 91),      .init("gpt-5.6-sol", "high", competence: 91),         .init("grok-4.5", "high", competence: 83)],
             .deep:     [.init("claude-opus-5", "high", competence: 91),      .init("gpt-5.6-sol", "xhigh", competence: 94),        .init("grok-4.5", "high", competence: 83)],
             // The preferred lane here is the long-horizon specialist; max effort is reserved for it.
@@ -504,8 +512,8 @@ public enum IntelligenceRouter {
             .max:      [.init("claude-fable-5", "max", competence: 98),      .init("gpt-5.6-sol", "xhigh", competence: 94, ultraEligible: true), .init("grok-4.5", "high", competence: 83)],
         ],
         .backendImpl: [
-            .quick:    [.init("gpt-5.6-luna", "low", competence: 62),        .init("claude-sonnet-5", "medium", competence: 82),   .init("grok-4.5", "low", competence: 70)],
-            .light:    [.init("gpt-5.6-terra", "medium", competence: 79),    .init("claude-sonnet-5", "medium", competence: 82),   .init("grok-4.5", "medium", competence: 80)],
+            .quick:    [.init("gpt-5.6-luna", "max", competence: 86),        .init("grok-4.5", "low", competence: 70),             .init("claude-sonnet-5", "medium", competence: 82)],
+            .light:    [.init("gpt-5.6-luna", "max", competence: 86),        .init("grok-4.5", "medium", competence: 80),          .init("claude-sonnet-5", "medium", competence: 82)],
             // Lane preference flips from Balanced up: the preferred model rewards high+ effort on
             // implementation, where the secondary would already be past its medium-effort peak.
             .balanced: [.init("gpt-5.6-sol", "high", competence: 91),        .init("claude-opus-5", "medium", competence: 88),     .init("grok-4.5", "high", competence: 83)],
@@ -521,27 +529,28 @@ public enum IntelligenceRouter {
             .max:      [.init("claude-opus-5", "high", competence: 91),      .init("gpt-5.6-sol", "xhigh", competence: 94),        .init("grok-4.5", "high", competence: 83)],
         ],
         .quickFix: [
-            // Grok 4.5 leads on pass-at-one (SWE Marathon) for quick fixes and brings unbeatable token efficiency and TPS.
-            .quick:    [.init("grok-4.5", "low", competence: 70),            .init("gpt-5.6-luna", "low", competence: 62),         .init("claude-sonnet-5", "low", competence: 72)],
-            .light:    [.init("grok-4.5", "low", competence: 70),            .init("gpt-5.6-terra", "low", competence: 75),        .init("claude-sonnet-5", "medium", competence: 82)],
-            .balanced: [.init("gpt-5.6-terra", "medium", competence: 79),    .init("claude-sonnet-5", "medium", competence: 82),   .init("grok-4.5", "medium", competence: 80)],
-            // Deep tops out at the preferred model's measured peak effort — a "deep" quick fix wants
-            // care, not scope; and it keeps this row within one cost tier of the heavy rows
-            // a borderline classification could have landed on (the drift invariant).
-            .deep:     [.init("claude-sonnet-5", "medium", competence: 82),  .init("gpt-5.6-terra", "high", competence: 83),       .init("grok-4.5", "medium", competence: 80)],
+            // Grok 4.5 leads on pass-at-one (SWE Marathon) for quick fixes and brings unbeatable
+            // token efficiency and TPS — it keeps the second rank, but Luna at `max` now costs
+            // less than either of them and measures well clear of both.
+            .quick:    [.init("gpt-5.6-luna", "max", competence: 86),        .init("grok-4.5", "low", competence: 70),             .init("claude-sonnet-5", "low", competence: 72)],
+            .light:    [.init("gpt-5.6-luna", "max", competence: 86),        .init("grok-4.5", "low", competence: 70),             .init("claude-sonnet-5", "medium", competence: 82)],
+            .balanced: [.init("gpt-5.6-luna", "max", competence: 86),        .init("grok-4.5", "medium", competence: 80),          .init("claude-sonnet-5", "medium", competence: 82)],
+            // Deep tops out at the Claude lane's measured peak effort — a "deep" quick fix wants
+            // care, not scope.
+            .deep:     [.init("gpt-5.6-luna", "max", competence: 86),        .init("grok-4.5", "medium", competence: 80),          .init("claude-sonnet-5", "medium", competence: 82)],
             // Even "Max" on a quick fix stops at that same peak — more model would only invite
             // out-of-scope refactors (the measured past-peak failure mode).
-            .max:      [.init("claude-sonnet-5", "medium", competence: 82),  .init("gpt-5.6-terra", "high", competence: 83),       .init("grok-4.5", "medium", competence: 80)],
+            .max:      [.init("gpt-5.6-luna", "max", competence: 86),        .init("grok-4.5", "medium", competence: 80),          .init("claude-sonnet-5", "medium", competence: 82)],
         ],
         .refactor: [
-            .quick:    [.init("gpt-5.6-terra", "low", competence: 75),       .init("claude-sonnet-5", "medium", competence: 82),   .init("grok-4.5", "low", competence: 70)],
-            .light:    [.init("claude-sonnet-5", "medium", competence: 82),  .init("gpt-5.6-terra", "medium", competence: 79),     .init("grok-4.5", "medium", competence: 80)],
+            .quick:    [.init("gpt-5.6-luna", "max", competence: 86),        .init("grok-4.5", "low", competence: 70),             .init("claude-sonnet-5", "medium", competence: 82)],
+            .light:    [.init("gpt-5.6-luna", "max", competence: 86),        .init("grok-4.5", "medium", competence: 80),          .init("claude-sonnet-5", "medium", competence: 82)],
             .balanced: [.init("claude-opus-5", "high", competence: 91),      .init("gpt-5.6-sol", "high", competence: 91),         .init("grok-4.5", "high", competence: 83)],
             .deep:     [.init("claude-opus-5", "medium", competence: 88),    .init("gpt-5.6-sol", "high", competence: 91),         .init("grok-4.5", "high", competence: 83)],
             .max:      [.init("claude-fable-5", "high", competence: 91),     .init("gpt-5.6-sol", "xhigh", competence: 94),        .init("grok-4.5", "high", competence: 83)],
         ],
         .debugging: [
-            .quick:    [.init("gpt-5.6-terra", "medium", competence: 79),    .init("claude-sonnet-5", "medium", competence: 82),   .init("grok-4.5", "medium", competence: 80)],
+            .quick:    [.init("gpt-5.6-luna", "max", competence: 86),        .init("grok-4.5", "medium", competence: 80),          .init("claude-sonnet-5", "medium", competence: 82)],
             .light:    [.init("claude-opus-5", "high", competence: 91),      .init("gpt-5.6-sol", "high", competence: 91),         .init("grok-4.5", "high", competence: 83)],
             .balanced: [.init("claude-opus-5", "high", competence: 91),      .init("gpt-5.6-sol", "high", competence: 91),         .init("grok-4.5", "high", competence: 83)],
             .deep:     [.init("claude-opus-5", "high", competence: 91),      .init("gpt-5.6-sol", "xhigh", competence: 94),        .init("grok-4.5", "high", competence: 83)],
@@ -549,8 +558,8 @@ public enum IntelligenceRouter {
             .max:      [.init("claude-opus-5", "max", competence: 96),       .init("gpt-5.6-sol", "xhigh", competence: 94, ultraEligible: true), .init("grok-4.5", "high", competence: 83)],
         ],
         .review: [
-            .quick:    [.init("gpt-5.6-luna", "low", competence: 62),        .init("claude-sonnet-5", "low", competence: 72),      .init("grok-4.5", "low", competence: 70)],
-            .light:    [.init("gpt-5.6-terra", "low", competence: 75),       .init("claude-sonnet-5", "medium", competence: 82),   .init("grok-4.5", "low", competence: 70)],
+            .quick:    [.init("gpt-5.6-luna", "max", competence: 86),        .init("grok-4.5", "low", competence: 70),             .init("claude-sonnet-5", "low", competence: 72)],
+            .light:    [.init("gpt-5.6-luna", "max", competence: 86),        .init("grok-4.5", "low", competence: 70),             .init("claude-sonnet-5", "medium", competence: 82)],
             .balanced: [.init("gpt-5.6-sol", "medium", competence: 88),      .init("claude-opus-5", "high", competence: 91),       .init("grok-4.5", "medium", competence: 80)],
             .deep:     [.init("gpt-5.6-sol", "high", competence: 91),        .init("claude-opus-5", "high", competence: 91),       .init("grok-4.5", "high", competence: 83)],
             .max:      [.init("gpt-5.6-sol", "high", competence: 91),        .init("claude-opus-5", "xhigh", competence: 94),      .init("grok-4.5", "high", competence: 83)],
@@ -571,8 +580,8 @@ public enum IntelligenceRouter {
             .max:      [.init("claude-opus-5", "max", competence: 96),       .init("gpt-5.6-sol", "xhigh", competence: 94, ultraEligible: true), .init("grok-4.5", "high", competence: 83)],
         ],
         .writing: [
-            .quick:    [.init("gpt-5.6-luna", "low", competence: 62),        .init("claude-sonnet-5", "low", competence: 72),      .init("grok-4.5", "low", competence: 70)],
-            .light:    [.init("gpt-5.6-terra", "low", competence: 75),       .init("claude-sonnet-5", "medium", competence: 82),   .init("grok-4.5", "low", competence: 70)],
+            .quick:    [.init("gpt-5.6-luna", "max", competence: 86),        .init("grok-4.5", "low", competence: 70),             .init("claude-sonnet-5", "low", competence: 72)],
+            .light:    [.init("gpt-5.6-luna", "max", competence: 86),        .init("grok-4.5", "low", competence: 70),             .init("claude-sonnet-5", "medium", competence: 82)],
             // Mid tier (not the bargain tier) from Balanced up: prose prompts routinely
             // border on backend/docs mixes, so the row stays within one cost tier of the
             // implementation rows a borderline classification could have meant (the drift
@@ -584,9 +593,9 @@ public enum IntelligenceRouter {
         // The conservative row every failed classification lands on: mid-tier at every stop,
         // so "we couldn't tell" can never mean the specialist at max or a light model on a hard task.
         .general: [
-            .quick:    [.init("gpt-5.6-luna", "low", competence: 62),        .init("claude-sonnet-5", "medium", competence: 82),   .init("grok-4.5", "low", competence: 70)],
-            .light:    [.init("gpt-5.6-terra", "medium", competence: 79),    .init("claude-sonnet-5", "medium", competence: 82),   .init("grok-4.5", "medium", competence: 80)],
-            .balanced: [.init("claude-sonnet-5", "medium", competence: 82),  .init("gpt-5.6-terra", "high", competence: 83),       .init("grok-4.5", "medium", competence: 80)],
+            .quick:    [.init("gpt-5.6-luna", "max", competence: 86),        .init("grok-4.5", "low", competence: 70),             .init("claude-sonnet-5", "medium", competence: 82)],
+            .light:    [.init("gpt-5.6-luna", "max", competence: 86),        .init("grok-4.5", "medium", competence: 80),          .init("claude-sonnet-5", "medium", competence: 82)],
+            .balanced: [.init("gpt-5.6-luna", "max", competence: 86),        .init("grok-4.5", "medium", competence: 80),          .init("claude-sonnet-5", "medium", competence: 82)],
             .deep:     [.init("claude-opus-5", "high", competence: 91),      .init("gpt-5.6-sol", "high", competence: 91),         .init("grok-4.5", "high", competence: 83)],
             .max:      [.init("claude-opus-5", "high", competence: 91),      .init("gpt-5.6-sol", "xhigh", competence: 94),        .init("grok-4.5", "high", competence: 83)],
         ],
@@ -650,7 +659,11 @@ public enum IntelligenceRouter {
         }
         if sku == "gpt-5.6-sol" { return "strongest implementation lane at high effort" }
         if sku == "gpt-5.6-terra" { return "balanced mid-tier for scoped work" }
-        if sku == "gpt-5.6-luna" { return "fast lane for clear, contained tasks" }
+        if sku == "gpt-5.6-luna" {
+            return effort == "max"
+                ? "outreasons the mid tier at its top rung, for a fraction of the cost"
+                : "fast lane for clear, contained tasks"
+        }
         if sku.hasPrefix("claude-sonnet") { return "balanced daily driver" }
         if sku.hasPrefix("claude-haiku") { return "light model — plenty for prose and lookups" }
         if sku.hasPrefix("grok-") {
