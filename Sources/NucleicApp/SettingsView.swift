@@ -61,7 +61,13 @@ struct SettingsView: View {
             .toolbar(removing: .sidebarToggle)
             .background { SidebarColumnConfigurator(controller: sidebarColumn) }
         } detail: {
-            detailPane
+            // Keep the window compact even for the large infrastructure panes. `Form` does not
+            // supply a scroll container of its own on macOS, so put every detail pane in this one
+            // shared scroller rather than relying on each tab author to remember to add one.
+            ScrollView(.vertical) {
+                detailPane
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 // Match the main window's detail surface. Each pane is a grouped `Form`, whose
                 // default scroll background is the system window gray (a warmer, lighter tone than
@@ -73,9 +79,9 @@ struct SettingsView: View {
         }
         .navigationSplitViewStyle(.balanced)
         // Fixed overall width so the settings window can't be resized narrow (which is what
-        // drove the sidebar's auto-collapse). The narrower sidebar leaves more room for detail. Height stays
-        // flexible.
-        .frame(minWidth: 840, idealWidth: 840, maxWidth: 840, minHeight: 560, maxHeight: .infinity)
+        // drove the sidebar's auto-collapse). Its height is set from the visible screen in
+        // `SettingsWindowConfigurator`, so it never grows beyond the available workspace.
+        .frame(minWidth: 840, idealWidth: 840, maxWidth: 840)
         .preferredColorScheme(appearance.colorScheme)
         // Re-key on High Contrast the same way the main window does. This window used to get only
         // the theme, so flipping the toggle recolored the main window while the pane the toggle
@@ -278,22 +284,39 @@ private struct SettingsWindowConfigurator: NSViewRepresentable {
     @MainActor final class Coordinator {
         private weak var window: NSWindow?
         private var focusObservers: [NSObjectProtocol] = []
+        private var hasAppliedInitialSize = false
+
+        /// Settings should leave enough of the desktop visible to keep its parent context clear,
+        /// while its shared detail scroller exposes every control below the fold.
+        private static let maximumWindowHeightRatio: CGFloat = 0.8
+        private static let preferredMinimumWindowHeight: CGFloat = 560
+        private static let fixedWindowWidth: CGFloat = 840
 
         func adopt(_ window: NSWindow) {
             window.title = "Nucleic Settings"
             window.styleMask.insert(.resizable)
             // SwiftUI reuses one window across close/reopen, so only wire the observers once.
-            if self.window !== window {
+            let isNewWindow = self.window !== window
+            if isNewWindow {
                 stopTrackingFocus()
                 self.window = window
-                for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
+                for name in [
+                    NSWindow.didBecomeKeyNotification,
+                    NSWindow.didResignKeyNotification,
+                    NSWindow.didChangeScreenNotification,
+                ] {
                     focusObservers.append(NotificationCenter.default.addObserver(
                         forName: name, object: window, queue: .main
                     ) { [weak self] _ in
-                        MainActor.assumeIsolated { self?.applyLevel() }
+                        MainActor.assumeIsolated {
+                            self?.applyLevel()
+                            self?.applySizeConstraints(centerVertically: false)
+                        }
                     })
                 }
             }
+            applySizeConstraints(centerVertically: isNewWindow || !hasAppliedInitialSize)
+            hasAppliedInitialSize = true
             applyLevel()
         }
 
@@ -303,6 +326,29 @@ private struct SettingsWindowConfigurator: NSViewRepresentable {
             guard let window else { return }
             let level: NSWindow.Level = window.isKeyWindow ? .floating : .normal
             if window.level != level { window.level = level }
+        }
+
+        /// Caps the physical window (not just its content) to 80% of the screen's usable height.
+        /// Using `visibleFrame` keeps the panel clear of the menu bar and Dock. When first shown,
+        /// center it vertically; later updates preserve a position the user has chosen.
+        private func applySizeConstraints(centerVertically: Bool) {
+            guard let window, let screen = window.screen ?? NSScreen.main else { return }
+
+            let visibleFrame = screen.visibleFrame
+            let maximumHeight = floor(visibleFrame.height * Self.maximumWindowHeightRatio)
+            let minimumHeight = min(Self.preferredMinimumWindowHeight, maximumHeight)
+            window.minSize = NSSize(width: Self.fixedWindowWidth, height: minimumHeight)
+            window.maxSize = NSSize(width: Self.fixedWindowWidth, height: maximumHeight)
+
+            var frame = window.frame
+            frame.size.width = Self.fixedWindowWidth
+            frame.size.height = min(max(frame.height, minimumHeight), maximumHeight)
+            if centerVertically {
+                frame.origin.y = visibleFrame.midY - frame.height / 2
+            }
+            if frame != window.frame {
+                window.setFrame(frame, display: true)
+            }
         }
 
         func stopTrackingFocus() {
@@ -3187,18 +3233,16 @@ private struct AgentsSettingsTab: View {
 /// Not a `Form`: the pane shows the dashboard cards verbatim so the two views stay identical.
 private struct UsageSettingsTab: View {
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                Text("The same account-wide subscription limits shown on the home dashboard.")
-                    .settingsCaption()
+        VStack(alignment: .leading, spacing: 20) {
+            Text("The same account-wide subscription limits shown on the home dashboard.")
+                .settingsCaption()
 
-                QuotaCard(title: "Claude")
-                CodexUsageCard()
-                GrokUsageCard()
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(20)
+            QuotaCard(title: "Claude")
+            CodexUsageCard()
+            GrokUsageCard()
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(20)
     }
 }
 
