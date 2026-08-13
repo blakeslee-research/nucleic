@@ -10,9 +10,12 @@ enum SpawnAttemptPhase: String, Sendable, CaseIterable {
 
     var backendDeadlineNanos: UInt64? {
         switch self {
-        // bringUp includes the engine's bounded create/start work; let its 10s/15s typed deadlines
-        // settle first, while retaining this independent backstop for a non-cooperative bringUp.
-        case .reserving: return 27_000_000_000
+        // `reserving` covers ContainerControlPlane.bringUp, including first-use artifact downloads,
+        // image unpacking, rootfs cloning, VM boot, and seeding. None of those preparation steps is
+        // an agent-exec stall, and downloads can legitimately take minutes. The engine applies its
+        // own typed deadlines once it reaches create/start; arm this watchdog only when exec advances
+        // to a phase below.
+        case .reserving: return nil
         case .dialing: return 4_000_000_000
         case .creating, .connectingStdio: return 11_000_000_000
         // ContainerEngine currently sees create + stdio + start as one `process.start()` await.
@@ -375,7 +378,14 @@ private final class SpawnAttempt: @unchecked Sendable {
         while !Task.isCancelled {
             let state = snapshot()
             guard !state.released, state.boundaryPending == boundaryOnly else { return nil }
-            guard let deadline = state.phase.backendDeadlineNanos else { return nil }
+            guard let deadline = state.phase.backendDeadlineNanos else {
+                // Preparation is intentionally unbounded, but this same watchdog follows the
+                // attempt into exec. Keep observing until a bounded phase begins; only a completed
+                // run is terminal here.
+                if state.phase == .running { return nil }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                continue
+            }
             let age = DispatchTime.now().uptimeNanoseconds &- state.phaseStartedNanos
             let bucket = age / 5_000_000_000
             if bucket > lastAgeBucket {
