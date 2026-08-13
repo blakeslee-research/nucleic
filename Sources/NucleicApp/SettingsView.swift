@@ -5,7 +5,7 @@ import NucleicCore
 import NucleicProtocol
 
 /// App settings. A source-list sidebar groups the panes into sections — Interface, Agents & AI,
-/// Environments, Connectivity — so the panel stays legible and keeps scaling as areas mature. It
+/// Environments, Connectivity, Hydrangea — so the panel stays legible and keeps scaling as areas mature. It
 /// replaces the original horizontal tab bar, which had run out of room at nine tabs (and dated from
 /// when there were only a few). Each pane is a self-contained `Form`; the sidebar just picks which
 /// one the detail column shows, and the choice is remembered across launches.
@@ -47,7 +47,7 @@ struct SettingsView: View {
                 sidebarSection(.agents)
                 sidebarSection(.environments)
                 sidebarSection(.connectivity)
-                sidebarSection(.core)
+                sidebarSection(.hydrangea)
             }
             // Fixed sidebar width: 30% narrower than the main-app sidebar. Equal min/ideal/max sets the
             // SwiftUI hint; the hard pin (non-draggable divider) is enforced in AppKit via
@@ -124,7 +124,10 @@ struct SettingsView: View {
         case .virtualMachines: MacVMSettingsTab()
         case .control: ControlSettingsTab()
         case .git: GitSettingsTab()
-        case .hydrangea: HydrangeaSettingsTab()
+        case .hydrangeaStorage: HydrangeaStorageSettingsTab()
+        case .hydrangeaNetwork: HydrangeaNetworkSettingsTab()
+        case .hydrangeaDevices: HydrangeaDevicesSettingsTab()
+        case .hydrangeaDiagnostics: HydrangeaDiagnosticsSettingsTab()
         }
     }
 }
@@ -142,11 +145,17 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
     case virtualMachines = 7
     case control = 8
     case git = 9
-    case hydrangea = 10
+    /// 10 was the single "Hydrangea" pane before it was split into the four below. It stays with
+    /// Storage — the successor that carries the old pane's opening summary — so an install that
+    /// last closed Settings there reopens somewhere recognizable.
+    case hydrangeaStorage = 10
     case usage = 11
     // 12 was a second pane back when Hydrangea's storage and its mesh were separate tabs. Retired
     // rather than reused: an install that last closed Settings on 12 still has 12 persisted, and
     // handing that number to an unrelated pane would drop those users somewhere arbitrary.
+    case hydrangeaNetwork = 13
+    case hydrangeaDevices = 14
+    case hydrangeaDiagnostics = 15
 
     var id: Int { rawValue }
 
@@ -162,7 +171,10 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
         case .virtualMachines: "Virtual Machines"
         case .control: "Control"
         case .git: "Git"
-        case .hydrangea: "Hydrangea"
+        case .hydrangeaStorage: "Storage"
+        case .hydrangeaNetwork: "Network"
+        case .hydrangeaDevices: "Devices"
+        case .hydrangeaDiagnostics: "Diagnostics"
         case .usage: "Usage"
         }
     }
@@ -179,7 +191,10 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
         case .virtualMachines: "desktopcomputer"
         case .control: "lock.shield"
         case .git: "arrow.triangle.branch"
-        case .hydrangea: "circle.dotted.and.circle"
+        case .hydrangeaStorage: "circle.dotted.and.circle"
+        case .hydrangeaNetwork: "network"
+        case .hydrangeaDevices: "laptopcomputer.and.iphone"
+        case .hydrangeaDiagnostics: "stethoscope"
         case .usage: "gauge.with.dots.needle.67percent"
         }
     }
@@ -192,7 +207,7 @@ private enum SettingsGroup: Int, Identifiable, CaseIterable {
     case agents
     case environments
     case connectivity
-    case core
+    case hydrangea
 
     var id: Int { rawValue }
 
@@ -202,7 +217,7 @@ private enum SettingsGroup: Int, Identifiable, CaseIterable {
         case .agents: "Agents & AI"
         case .environments: "Environments"
         case .connectivity: "Connectivity"
-        case .core: "Core"
+        case .hydrangea: "Hydrangea"
         }
     }
 
@@ -212,8 +227,12 @@ private enum SettingsGroup: Int, Identifiable, CaseIterable {
         case .agents: [.agents, .usage, .intelligence]
         case .environments: [.sandbox, .virtualMachines]
         case .connectivity: [.git]
-        // Hydrangea is what everything else in Nucleic stands on, and Control is who may reach it.
-        case .core: [.hydrangea, .control]
+        // Hydrangea is what everything else in Nucleic stands on — one pane per facet (what this
+        // Mac keeps, how it reaches your other machines, which machines those are, and how to
+        // diagnose it) — and Control, which is who may reach it, sits with them.
+        case .hydrangea: [
+            .hydrangeaStorage, .hydrangeaNetwork, .hydrangeaDevices, .hydrangeaDiagnostics, .control,
+        ]
         }
     }
 }
@@ -3252,34 +3271,28 @@ private struct IntelligenceSettingsTab: View {
     }
 }
 
-/// The mesh half of the Hydrangea pane: which work this Mac accepts from the rest of the mesh,
-/// how it's reachable, and the diagnostics for when the mesh misbehaves. Sections rather than a
-/// tab of its own — Hydrangea is one thing, so its storage and its reach are one pane.
-private struct HydrangeaMeshSections: View {
+/// The **Hydrangea ▸ Devices** pane — the machines this Mac meshes with and the work it takes
+/// from them: which chats it accepts, the paired phones and sibling Macs, and the runner pool.
+private struct HydrangeaDevicesSettingsTab: View {
     @Environment(AppStore.self) private var store
     // Mesh participation knobs — moved here from the Agents tab so every cloud/mesh setting
-    // lives on the Hydrangea pane.
+    // lives under Hydrangea.
     @AppStorage(MeshDispatchSettings.acceptsKey) private var acceptsMeshDispatch = true
     @AppStorage(MeshMessagingSettings.enabledKey) private var meshMessagingEnabled = false
-    @AppStorage(MeshDebugLog.enabledKey) private var meshDebugLogging = false
-    @State private var confirmReset = false
-    @State private var exportingLogs = false
 
     var body: some View {
-        Group {
+        Form {
             Section("Dispatch") {
                 Toggle("Accept Hydrangea-dispatched chats", isOn: $acceptsMeshDispatch)
                 Text("Lets the composer's \"Hydrangea\" destination on your other devices "
                     + "auto-route new chats here when this host is the best fit — and lets "
                     + "idle Hydrangea chats move here between turns when this host frees up.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .settingsCaption()
                 Toggle("Agent messaging across the mesh", isOn: $meshMessagingEnabled)
                 Text("Lets agents send short messages to sessions on this Mac and your other "
                     + "meshed Macs/runners (`nucleic_send_message`). Deliveries land as visible "
                     + "user turns in the target chat. Applies to chats started after toggling.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .settingsCaption()
             }
             .onChange(of: acceptsMeshDispatch) {
                 // The presence card carries this flag — re-announce it mesh-wide.
@@ -3287,10 +3300,22 @@ private struct HydrangeaMeshSections: View {
             }
 
             RemoteAccessSection()
+        }
+        .formStyle(.grouped)
+    }
+}
 
-            // The escape hatch for when the mesh is stuck or Hydrangea won't come back up on its
-            // own. The viewers sit with it for the same reason: diagnosing a stuck mesh is exactly
-            // when you need them.
+/// The **Hydrangea ▸ Diagnostics** pane — the viewers, logs, and escape hatch for when the mesh
+/// is stuck or Hydrangea won't come back up on its own. The viewers sit with the reset for the
+/// same reason: diagnosing a stuck mesh is exactly when you need them.
+private struct HydrangeaDiagnosticsSettingsTab: View {
+    @Environment(AppStore.self) private var store
+    @AppStorage(MeshDebugLog.enabledKey) private var meshDebugLogging = false
+    @State private var confirmReset = false
+    @State private var exportingLogs = false
+
+    var body: some View {
+        Form {
             Section {
                 Button {
                     HydrangeaViewerWindowController.shared.open(store: store)
@@ -3364,6 +3389,7 @@ private struct HydrangeaMeshSections: View {
                     + "else on this Mac is affected. You'll need to re-pair devices afterward.")
             }
         }
+        .formStyle(.grouped)
     }
 
     /// Gather the mesh + cloud diagnostics report (async — it fetches the relay room log
@@ -3391,22 +3417,20 @@ private struct HydrangeaMeshSections: View {
     }
 }
 
-/// The **Hydrangea** pane — one pane for the one technology Nucleic stands on: what this Mac
-/// keeps, what it accepts from your other machines, and how the two reach each other.
+/// The **Hydrangea ▸ Storage** pane — what this Mac keeps of your Copies, and how often it
+/// captures them.
 ///
 /// Hydrangea keeps encrypted, content-addressed **Copies** of each project's uncommitted work
 /// replicated across every machine you own, so a session survives a device dying — see
 /// `docs/HYDRANGEA_SHARDING.md`. The storage layer itself ships in a later update; this pane
-/// persists the user's intent (storage role, budget, cadence, network policy) to the spec's
-/// `nucleic.hydrangea.*` keys so it's live the moment the backend lands. Mesh reach and
-/// diagnostics come from `HydrangeaMeshSections`.
-private struct HydrangeaSettingsTab: View {
+/// persists the user's intent (storage role, budget, cadence) to the spec's
+/// `nucleic.hydrangea.*` keys so it's live the moment the backend lands. It opens the Hydrangea
+/// section of the sidebar, so it also carries the technology's one-paragraph summary.
+private struct HydrangeaStorageSettingsTab: View {
     @Environment(AppStore.self) private var store
     @AppStorage(HydrangeaSettings.storageModeKey) private var storageModeRaw = HydrangeaStorageMode.optimize.rawValue
     @AppStorage(HydrangeaSettings.diskCapGiBKey) private var diskCapGiB = HydrangeaSettings.diskCapGiBDefault
     @AppStorage(HydrangeaSettings.snapshotSecondsKey) private var snapshotSeconds = HydrangeaSettings.snapshotSecondsDefault
-    @AppStorage(HydrangeaSettings.relayAllowedKey) private var relayAllowed = HydrangeaSettings.relayAllowedDefault
-    @AppStorage(HydrangeaSettings.paranoidModeKey) private var paranoidMode = HydrangeaSettings.paranoidModeDefault
     @AppStorage(SessionStorageCompressionPolicy.storageKey)
     private var compressionRaw = SessionStorageCompressionPolicy.fallback.rawValue
 
@@ -3433,86 +3457,68 @@ private struct HydrangeaSettingsTab: View {
                     .settingsCaption()
             }
 
-            Group {
-                Section("Storage on this Mac") {
-                    Picker("This Mac keeps", selection: Binding(
-                        get: { storageMode },
-                        set: { storageModeRaw = $0.rawValue }
-                    )) {
-                        Text("All Copies").tag(HydrangeaStorageMode.all)
-                        Text("Optimized storage").tag(HydrangeaStorageMode.optimize)
-                    }
-                    .pickerStyle(.segmented)
-                    Text(storageMode.explanation)
-                        .settingsCaption()
-
-                    if storageMode == .optimize {
-                        Stepper(
-                            "Disk budget: \(diskCapGiB) GB",
-                            value: $diskCapGiB,
-                            in: 1...512,
-                            step: 1)
-                        Text("The most disk Copies may use on this Mac. At the cap, Hydrangea "
-                            + "stops taking on new Copies for the least-needed projects and marks "
-                            + "them \u{201C}not protected\u{201D} rather than dropping data you might "
-                            + "still roll back to.")
-                            .settingsCaption()
-                    }
-
-                    if storageMode == .all {
-                        Picker("Compress idle chat storage", selection: $compressionRaw) {
-                            ForEach(SessionStorageCompressionPolicy.allCases) {
-                                Text($0.label).tag($0.rawValue)
-                            }
-                        }
-                        Text(compressionPolicy == .never
-                            ? "Every chat keeps its full session data — transcript and agent "
-                                + "state — uncompressed on disk. With hundreds of chats that can "
-                                + "run to many gigabytes on an All-Copies Mac."
-                            : "A chat idle longer than \(compressionPolicy.durationPhrase) has "
-                                + "its session data — transcript and agent state — compressed on "
-                                + "disk (roughly a tenth the size). Opening the chat, or serving "
-                                + "it to your mesh, unpacks it seamlessly.")
-                            .settingsCaption()
-                    }
+            Section("Storage on this Mac") {
+                Picker("This Mac keeps", selection: Binding(
+                    get: { storageMode },
+                    set: { storageModeRaw = $0.rawValue }
+                )) {
+                    Text("All Copies").tag(HydrangeaStorageMode.all)
+                    Text("Optimized storage").tag(HydrangeaStorageMode.optimize)
                 }
+                .pickerStyle(.segmented)
+                Text(storageMode.explanation)
+                    .settingsCaption()
 
-                Section("Snapshots") {
+                if storageMode == .optimize {
                     Stepper(
-                        "Capture every \(snapshotSeconds) seconds",
-                        value: $snapshotSeconds,
-                        in: HydrangeaSettings.snapshotSecondsRange,
-                        step: 5)
-                    Text("How often a live session's uncommitted state is captured while you work "
-                        + "(also always at the end of every turn). More frequent means less can be "
-                        + "lost if a device dies — at most this interval — but a little more churn.")
+                        "Disk budget: \(diskCapGiB) GB",
+                        value: $diskCapGiB,
+                        in: 1...512,
+                        step: 1)
+                    Text("The most disk Copies may use on this Mac. At the cap, Hydrangea "
+                        + "stops taking on new Copies for the least-needed projects and marks "
+                        + "them \u{201C}not protected\u{201D} rather than dropping data you might "
+                        + "still roll back to.")
                         .settingsCaption()
                 }
 
-                Section {
-                    Toggle("Sync Copies over the relay", isOn: $relayAllowed)
-                    Text("When your devices can't reach each other directly, small Copy updates "
-                        + "(up to 4 MB) travel through Nucleic's encrypted relay. Turn off to keep "
-                        + "Copies on your local network / tailnet only — Copies still sync, just not "
-                        + "while devices are apart.")
+                if storageMode == .all {
+                    Picker("Compress idle chat storage", selection: $compressionRaw) {
+                        ForEach(SessionStorageCompressionPolicy.allCases) {
+                            Text($0.label).tag($0.rawValue)
+                        }
+                    }
+                    Text(compressionPolicy == .never
+                        ? "Every chat keeps its full session data — transcript and agent "
+                            + "state — uncompressed on disk. With hundreds of chats that can "
+                            + "run to many gigabytes on an All-Copies Mac."
+                        : "A chat idle longer than \(compressionPolicy.durationPhrase) has "
+                            + "its session data — transcript and agent state — compressed on "
+                            + "disk (roughly a tenth the size). Opening the chat, or serving "
+                            + "it to your mesh, unpacks it seamlessly.")
                         .settingsCaption()
-                    Toggle("Paranoid mode (shard everything)", isOn: $paranoidMode)
-                    Text("Copies every object needed to rebuild a project rather than trusting its "
-                        + "Git remote to still have the shared history. Maximum resilience, more "
-                        + "storage and bandwidth. Applies to newly enrolled projects.")
-                        .settingsCaption()
-                } header: {
-                    Text("Network")
-                } footer: {
-                    Text("Hydrangea never copies files your project ignores via .gitignore, and its "
-                        + "~\(snapshotSeconds)s snapshot window means your most recent edits may be "
-                        + "re-derived by the agent rather than byte-restored. Hydrangea storage "
-                        + "ships in a later update; these settings are saved and take effect when "
-                        + "it does.")
                 }
             }
 
-            HydrangeaMeshSections()
+            Section {
+                Stepper(
+                    "Capture every \(snapshotSeconds) seconds",
+                    value: $snapshotSeconds,
+                    in: HydrangeaSettings.snapshotSecondsRange,
+                    step: 5)
+                Text("How often a live session's uncommitted state is captured while you work "
+                    + "(also always at the end of every turn). More frequent means less can be "
+                    + "lost if a device dies — at most this interval — but a little more churn.")
+                    .settingsCaption()
+            } header: {
+                Text("Snapshots")
+            } footer: {
+                Text("Hydrangea never copies files your project ignores via .gitignore, and its "
+                    + "~\(snapshotSeconds)s snapshot window means your most recent edits may be "
+                    + "re-derived by the agent rather than byte-restored. Hydrangea storage "
+                    + "ships in a later update; these settings are saved and take effect when "
+                    + "it does.")
+            }
         }
         .formStyle(.grouped)
         .onAppear { pushCompressionPolicy() }
@@ -3531,6 +3537,35 @@ private struct HydrangeaSettingsTab: View {
         store.sessionRuntimePruneInterval =
             SessionStorageCompressionPolicy.runtimePruneInterval
         store.hydrangeaFullStorageEnabled = storageMode == .all
+    }
+}
+
+/// The **Hydrangea ▸ Network** pane — how Copies and mesh traffic travel between your machines:
+/// the relay policy for Copies, the transport this Mac's devices connect over, and the Nucleic
+/// Edge services that ride the relay.
+private struct HydrangeaNetworkSettingsTab: View {
+    @AppStorage(HydrangeaSettings.relayAllowedKey) private var relayAllowed = HydrangeaSettings.relayAllowedDefault
+    @AppStorage(HydrangeaSettings.paranoidModeKey) private var paranoidMode = HydrangeaSettings.paranoidModeDefault
+
+    var body: some View {
+        Form {
+            Section("Copies") {
+                Toggle("Sync Copies over the relay", isOn: $relayAllowed)
+                Text("When your devices can't reach each other directly, small Copy updates "
+                    + "(up to 4 MB) travel through Nucleic's encrypted relay. Turn off to keep "
+                    + "Copies on your local network / tailnet only — Copies still sync, just not "
+                    + "while devices are apart.")
+                    .settingsCaption()
+                Toggle("Paranoid mode (shard everything)", isOn: $paranoidMode)
+                Text("Copies every object needed to rebuild a project rather than trusting its "
+                    + "Git remote to still have the shared history. Maximum resilience, more "
+                    + "storage and bandwidth. Applies to newly enrolled projects.")
+                    .settingsCaption()
+            }
+
+            HydrangeaConnectionSections()
+        }
+        .formStyle(.grouped)
     }
 }
 

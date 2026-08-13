@@ -1,9 +1,11 @@
 import SwiftUI
 import NucleicCore
+import NucleicProtocol
 
-/// The sidebar's compact systems overview: terse Hydrangea health, followed by one row for every
-/// live VM and every materialized shared or per-session container. The heavier Control pane keeps
-/// the operational feeds; this pane answers only "what infrastructure is up right now?".
+/// The sidebar's compact systems overview: terse Hydrangea health — one row each for its network,
+/// its storage, and the devices it reaches — followed by one row for every live VM and every
+/// materialized shared or per-session container. The heavier Control pane keeps the operational
+/// feeds; this pane answers only "what infrastructure is up right now?".
 struct SidebarSystemsPanel: View {
     let bodyHeight: CGFloat
     /// Used only to narrow VMs to chats matching the sidebar omnisearch. Hydrangea and containers
@@ -68,8 +70,10 @@ struct SidebarSystemsPanel: View {
             }
         }()
         return VStack(alignment: .leading, spacing: 16) {
-            section("Core") {
-                hydrangeaRow(hydrangea)
+            section("Hydrangea") {
+                networkRow()
+                storageRow(hydrangea)
+                devicesRow()
             }
             containerSection(control?.container)
             vmSection(
@@ -92,15 +96,14 @@ struct SidebarSystemsPanel: View {
 
     // MARK: - Hydrangea
 
-    /// One row for Hydrangea, reporting both halves of it: how far it currently reaches (peers,
-    /// and whether it's reachable at all) and whether the work it holds is safe.
-    ///
-    /// Reach is checked first — a Mac that can't see the mesh has nothing useful to say about how
-    /// many projects it's protecting — and the healthy line names peers and projects rather than
-    /// the active transports, which the Mesh Viewer covers in full.
-    private func hydrangeaRow(_ snapshot: HydrangeaStoreSnapshot?) -> some View {
-        let connected = connectedPeerCount
-        let peers = "\(connected) peer\(connected == 1 ? "" : "s")"
+    /// Hydrangea reported as its own facets — reach, held work, and the machines it reaches —
+    /// mirroring the Settings ▸ Hydrangea panes. One row per facet rather than one row for all
+    /// three: a Mac that can't see the mesh and a Mac holding an unprotected project are different
+    /// problems, and the merged row could only ever name whichever it checked first.
+
+    /// Reach: whether the mesh service is up and which methods are carrying traffic. The Mesh
+    /// Viewer covers the per-peer detail; this names the live transports only.
+    private func networkRow() -> some View {
         let status: (text: String, detail: String, tint: Color) = {
             if !store.syncRunning {
                 return store.syncStartInFlight
@@ -110,7 +113,24 @@ struct SidebarSystemsPanel: View {
             if store.syncActiveTransports.isEmpty {
                 return ("Degraded", "No connection method reachable", palette.attention)
             }
-            guard let snapshot else { return ("Online", "\(peers) · initializing…", .secondary) }
+            // Sort by the enum's own order so the line is stable across refreshes — the store
+            // holds a Set, whose iteration order is not.
+            let transports = SyncTransportHint.allCases
+                .filter(store.syncActiveTransports.contains)
+                .map(\.label)
+                .joined(separator: " · ")
+            return ("Online", transports, palette.success)
+        }()
+        return SystemStatusRow(
+            symbol: "network", tint: status.tint, title: "Network",
+            detail: status.detail, status: status.text)
+    }
+
+    /// Held work: whether the Copies this Mac keeps are actually safe. Deliberately independent of
+    /// the mesh being reachable — an unprotected project is worth surfacing on an offline Mac too.
+    private func storageRow(_ snapshot: HydrangeaStoreSnapshot?) -> some View {
+        let status: (text: String, detail: String, tint: Color) = {
+            guard let snapshot else { return ("Loading", "Initializing…", Color.secondary) }
             if !snapshot.blocked.isEmpty {
                 let count = snapshot.blocked.count
                 return (
@@ -132,17 +152,38 @@ struct SidebarSystemsPanel: View {
                     palette.attention)
             }
             if snapshot.projects.isEmpty {
-                return ("Active", "\(peers) · no Copies yet", palette.attention)
+                return ("Active", "No Copies yet", palette.attention)
             }
             let projects = snapshot.projects.count
             return (
                 "Active",
-                "\(peers) · \(projects) project\(projects == 1 ? "" : "s")"
-                    + " · \(snapshot.totalShards) shards",
+                "\(projects) project\(projects == 1 ? "" : "s") · \(snapshot.totalShards) shards",
                 palette.success)
         }()
         return SystemStatusRow(
-            symbol: "circle.dotted.and.circle", tint: status.tint, title: "Hydrangea",
+            symbol: "circle.dotted.and.circle", tint: status.tint, title: "Storage",
+            detail: status.detail, status: status.text)
+    }
+
+    /// The machines on the mesh: how many are paired with this Mac, and how many of them are
+    /// reachable right now.
+    private func devicesRow() -> some View {
+        let connected = connectedPeerCount
+        let paired = store.pairedDevices.count
+        let status: (text: String, detail: String, tint: Color) = {
+            if connected > 0 {
+                return (
+                    "\(connected) online", "\(paired) paired device\(paired == 1 ? "" : "s")",
+                    palette.success)
+            }
+            if paired == 0 {
+                return ("None", "Pair a phone or Mac to mesh with", Color.secondary)
+            }
+            return (
+                "All offline", "\(paired) paired device\(paired == 1 ? "" : "s")", Color.secondary)
+        }()
+        return SystemStatusRow(
+            symbol: "laptopcomputer.and.iphone", tint: status.tint, title: "Devices",
             detail: status.detail, status: status.text)
     }
 

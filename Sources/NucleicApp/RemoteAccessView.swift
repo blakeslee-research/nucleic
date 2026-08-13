@@ -16,11 +16,12 @@ extension PeerKind {
     }
 }
 
-/// Settings ▸ Hydrangea ▸ "Peers" section (host side, UX_IOS §7): pairs devices while the
-/// Hydrangea-wide switch owns the required meshing-service lifecycle. "Add device…" shows the
-/// pairing QR a phone scans or a Mac copies; the meshed sibling Macs (join/presence/leave) are
-/// folded in via `MeshMacsView`. This is the one section now — "Remote access" and "Mesh" were
-/// merged.
+/// Settings ▸ Hydrangea ▸ Devices — the "Peers" section (host side, UX_IOS §7) and the machines
+/// that hang off it: pairs devices while the Hydrangea-wide switch owns the required
+/// meshing-service lifecycle. "Add device…" shows the pairing QR a phone scans or a Mac copies;
+/// the meshed sibling Macs (join/presence/leave) are folded in via `MeshMacsView`. This is the one
+/// section now — "Remote access" and "Mesh" were merged. The transport and Nucleic Edge sections
+/// that used to trail it moved to the Network pane (`HydrangeaConnectionSections`).
 struct RemoteAccessSection: View {
     @Environment(AppStore.self) private var store
     @State private var showPairing = false
@@ -80,15 +81,22 @@ struct RemoteAccessSection: View {
             InterruptedArrivalsSection()
         }
 
-        ConnectionTransportSection()
-
-        NucleicEdgeSection()
-
         RunnerSection()
     }
 }
 
-/// Settings ▸ Hydrangea ▸ "Nucleic Edge": the two features that ride Nucleic's edge software —
+/// Settings ▸ Hydrangea ▸ Network — how this Mac's devices reach it (the transport they connect
+/// over) and the features that ride Nucleic's edge relay. Grouped here so the two stay private to
+/// this file while living on a different pane from the peers they serve.
+struct HydrangeaConnectionSections: View {
+    var body: some View {
+        ConnectionTransportSection()
+
+        NucleicEdgeSection()
+    }
+}
+
+/// Settings ▸ Hydrangea ▸ Network ▸ "Nucleic Edge": the two features that ride Nucleic's edge software —
 /// push notifications (the relay that wakes the phone) and lock-screen approvals (resolving an
 /// iPhone Live Activity's inline Allow/Deny through the relay). Both depend on the edge software
 /// to function, so they share one section.
@@ -157,7 +165,7 @@ private struct NucleicEdgeSection: View {
     }
 }
 
-/// Settings ▸ Hydrangea ▸ Hydrangea Cloud (docs/HYDRANGEA_RUNNER.md §7): a Hydrangea Cloud runner
+/// Settings ▸ Hydrangea ▸ Devices ▸ Hydrangea Cloud (docs/HYDRANGEA_RUNNER.md §7): a Hydrangea Cloud runner
 /// is a headless cloud (or self-hosted) host you dispatch agents onto through the same mesh as a
 /// sibling Mac. This section configures the runner *fleet* — the **max runners** cap — which the
 /// app pushes to the runner control plane (and which the pool re-clamps server-side). The cap
@@ -739,7 +747,7 @@ private struct PairMacSheet: View {
     }
 }
 
-/// Settings ▸ Remote ▸ Connection methods: which methods paired devices reach this Mac
+/// Settings ▸ Hydrangea ▸ Network ▸ Connection methods: which methods paired devices reach this Mac
 /// over — a multi-select, not a picker; the sync server listens on every enabled method
 /// at once and clients dial whichever they can reach. Local network is the zero-config
 /// default. Tailnet runs an embedded Tailscale node (TailscaleKit) so devices connect
