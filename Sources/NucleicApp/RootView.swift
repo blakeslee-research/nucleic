@@ -606,11 +606,13 @@ struct RootView: View {
                     if sessions.isEmpty && !searching {
                         Text("No chats yet").font(.caption).foregroundStyle(AppTheme.softText)
                     }
-                    // Collapsed projects show only their top few chats; the footer below toggles
-                    // it. A search overrides the collapse so every match is visible.
+                    // Collapsed projects show only their top few chats — plus any chat whose agent
+                    // is mid-turn, which the fold never hides (see `sidebarCollapsedRows`). The
+                    // footer below toggles it, and a search overrides it so every match is visible.
                     let isCollapsed = !searching && collapsedProjects.contains(project.id)
-                    let visibleSessions = isCollapsed ? Array(sessions.prefix(collapsedSessionLimit))
-                                                      : sessions
+                    let visibleSessions = isCollapsed
+                        ? AppStore.sidebarCollapsedRows(sessions, limit: collapsedSessionLimit)
+                        : sessions
                     ForEach(visibleSessions, id: \.sidebarRowID) { summary in
                         sessionRow(summary)
                             .environment(\.appPalette, pal)
@@ -627,9 +629,13 @@ struct RootView: View {
                             .listRowSeparator(.hidden)
                     }
                     // Only worth offering the collapse once there's something hidden by it (and
-                    // never while searching, when the collapse is overridden).
-                    if !searching && sessions.count > collapsedSessionLimit {
-                        collapseToggle(for: project, total: sessions.count, collapsed: isCollapsed)
+                    // never while searching, when the collapse is overridden). While collapsed
+                    // that means the *actual* hidden count, which working chats can drive to zero
+                    // — then there's nothing left to reveal and the footer goes away with it.
+                    let hiddenSessions = sessions.count - visibleSessions.count
+                    if !searching && sessions.count > collapsedSessionLimit
+                        && (!isCollapsed || hiddenSessions > 0) {
+                        collapseToggle(for: project, hidden: hiddenSessions, collapsed: isCollapsed)
                             .listRowInsets(EdgeInsets())
                             .listRowBackground(Color.clear)
                             .listRowSeparator(.hidden)
@@ -867,7 +873,8 @@ struct RootView: View {
     private let moveStallSeconds: TimeInterval = 45
 
     /// When a project is collapsed, this many of its top chats (favorites + most-recent, the
-    /// order `summaries(for:)` returns) stay visible above the "Show N more" footer.
+    /// order `summaries(for:)` returns) stay visible above the "Show N more" footer — alongside
+    /// any working chat, which `AppStore.sidebarCollapsedRows` keeps visible at any rank.
     private let collapsedSessionLimit = 3
 
     @ViewBuilder
@@ -1111,11 +1118,12 @@ struct RootView: View {
     }
 
     /// Footer disclosure that collapses a busy project down to its top `collapsedSessionLimit`
-    /// chats (and back). Shown only when there are more chats than that. Mirrors `archivedHeader`'s
+    /// chats (and back). Shown only when there are more chats than that, and — while collapsed —
+    /// only while `hidden` chats are actually folded away. Mirrors `archivedHeader`'s
     /// chevron-and-caption styling so it lines up with the session rows above it; the chevron
     /// points down while expanded, right while collapsed.
     @ViewBuilder
-    private func collapseToggle(for project: ProjectSummary, total: Int, collapsed: Bool) -> some View {
+    private func collapseToggle(for project: ProjectSummary, hidden: Int, collapsed: Bool) -> some View {
         Button {
             withAnimation(.easeInOut(duration: 0.22)) {
                 if collapsed { collapsedProjects.remove(project.id) }
@@ -1128,7 +1136,7 @@ struct RootView: View {
                     .foregroundStyle(AppTheme.softText)
                     .rotationEffect(.degrees(collapsed ? 0 : 90))
                     .frame(width: 8, alignment: .leading)
-                Text(collapsed ? "Show \(total - collapsedSessionLimit) more" : "Show less")
+                Text(collapsed ? "Show \(hidden) more" : "Show less")
                     .font(.caption)
                     .foregroundStyle(AppTheme.softText)
                 Spacer(minLength: 0)

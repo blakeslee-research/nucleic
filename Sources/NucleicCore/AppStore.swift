@@ -8901,6 +8901,23 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
+    /// The chats a *collapsed* project still shows: its top `limit` rows in `sidebarOrder`'s
+    /// order, plus every chat whose agent is currently working — wherever that chat ranks.
+    ///
+    /// The fold is a user action, and it must never take a working chat off screen. Ordering
+    /// keys on the last *user* message, so a long run started before the user moved on to other
+    /// chats sinks below them within minutes; folding on rank alone would hide the one row that
+    /// is actually doing something. `hasTurnInFlight` — provisioning, running, or blocked
+    /// mid-turn on an approval — is the exemption; an idle, waiting or finished chat folds
+    /// normally, so a busy project still collapses to something small.
+    public static func sidebarCollapsedRows(
+        _ list: [SessionSummary], limit: Int
+    ) -> [SessionSummary] {
+        list.enumerated()
+            .filter { $0.offset < limit || $0.element.status.hasTurnInFlight }
+            .map(\.element)
+    }
+
     /// Every summary belonging to `project`, drawn from its own origin: this Mac's records
     /// for a local project, the owning peer's mirrored session list for a remote one (empty
     /// when that peer is gone — its rows leave with it).

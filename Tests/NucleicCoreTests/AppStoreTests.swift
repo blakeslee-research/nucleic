@@ -4934,6 +4934,47 @@ struct AppStoreTests {
         #expect(!summary(.provisioning).isCompleted)
     }
 
+    @Test func collapsedProjectsKeepWorkingChatsVisible() {
+        func summary(_ title: String, _ status: SessionStatus,
+                     _ disposition: TurnDisposition? = nil) -> SessionSummary {
+            let session = Session(
+                id: .generate(), projectID: .generate(), backend: .claudeCode,
+                title: title, status: status, transcriptPath: "/tmp/t",
+                lastTurnDisposition: disposition,
+                createdAt: Date(timeIntervalSince1970: 0), updatedAt: Date(timeIntervalSince1970: 0))
+            return SessionSummary(session, pendingApprovalCount: 0)
+        }
+        func titles(_ rows: [SessionSummary]) -> [String] { rows.map(\.title) }
+
+        // Nothing working: a plain top-N fold.
+        let quiet = [
+            summary("a", .awaitingInput, .completed), summary("b", .finished),
+            summary("c", .idle), summary("d", .finished), summary("e", .interrupted),
+        ]
+        #expect(titles(AppStore.sidebarCollapsedRows(quiet, limit: 3)) == ["a", "b", "c"])
+        // Fewer chats than the limit: everything stays.
+        #expect(titles(AppStore.sidebarCollapsedRows(Array(quiet.prefix(2)), limit: 3)) == ["a", "b"])
+
+        // A chat whose agent is mid-turn is never folded away, however far down it sorts —
+        // and it keeps its place in the order rather than jumping to the top.
+        let busy = [
+            summary("a", .awaitingInput, .completed), summary("b", .finished),
+            summary("c", .idle), summary("d", .finished),
+            summary("e", .running), summary("f", .finished),
+            summary("g", .awaitingApproval), summary("h", .provisioning),
+        ]
+        #expect(titles(AppStore.sidebarCollapsedRows(busy, limit: 3))
+                == ["a", "b", "c", "e", "g", "h"])
+
+        // Waiting on the user is not "working": an unanswered question below the fold still
+        // folds (the project header's own attention markers cover it).
+        let asking = [
+            summary("a", .finished), summary("b", .finished), summary("c", .finished),
+            summary("d", .awaitingInput, .awaitingInput), summary("e", .error),
+        ]
+        #expect(titles(AppStore.sidebarCollapsedRows(asking, limit: 3)) == ["a", "b", "c"])
+    }
+
     @Test func workerCuesAreMutedInFavourOfTheParent() {
         func summary(spawnedBySessionID: SessionID?) -> SessionSummary {
             let session = Session(
