@@ -629,10 +629,10 @@ Key mechanics that carry over unchanged (all guest-side / protocol-level, OS-agn
   `controlBridgePort = 9099`, `proxyBridgePort = 9098`. Built by
   `SessionController.containerSpec()` (`SessionController.swift:643`) from
   `Project.sandbox` (`ProjectSandbox`, `Project.swift:77`).
-- **Images:** agent rootfs `ghcr.io/abkslm/hydrangeaos-agent:26.07` (hydrangeaOS, built from `os/` by
+- **Images:** agent rootfs `ghcr.io/blakeslee-research/hydrangeaos-agent:26.07` (hydrangeaOS, built from `os/` by
   `.gitea/workflows/hydrangeaos.yml`; contract in `docs/HYDRANGEAOS.md`: `hydrangeaos-init` PID 1,
   `agent` uid 501, hydrashell as `/bin/sh`, `HYDRANGEAOS_BRIDGE=1` supervises control-bridge); legacy
-  `ghcr.io/abkslm/nucleic-sandbox:v7` (`containers/nucleic-sandbox/Dockerfile`). The
+  `ghcr.io/blakeslee-research/nucleic-sandbox:v7` (`containers/nucleic-sandbox/Dockerfile`). The
   **kernel OCI artifact and patched vminitd initfs are microVM concepts — NOT needed on
   WSL** (WSL supplies kernel + init). GHCR auth: `ContainerEngine.registryAuth(for:)`
   pattern (`NUCLEIC_REGISTRY_TOKEN` or app GitHub token with `read:packages`).
@@ -2139,9 +2139,11 @@ sandbox's user separation is enforced, which is a silent privilege escalation, n
 
 #### The real hydrangeaos-agent image works, and needs no auth
 
-`ghcr.io/abkslm/hydrangeaos-agent:26.07` pulls **publicly** (76 s, no credentials) and resolves on
+`ghcr.io/blakeslee-research/hydrangeaos-agent:26.07` pulls **publicly** (76 s, no credentials) and resolves on
 amd64, so the `--registry-token` plumbing is not needed and `Session.Authenticate` stays untested.
-On that image:
+(Measured before the GHCR org move, when the package was `ghcr.io/abkslm/…`; a re-pushed package
+starts **private**, so anonymous pulls hold only once the org's package visibility is set back to
+public. If it isn't, the `--registry-token` path stops being dead code.) On that image:
 
 - **`hydrangeaos-init` runs as PID 1** and the container stays up. The image carries no default CMD —
   wslc answers `no command specified` without one — which is exactly why both engines name init

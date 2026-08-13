@@ -7,6 +7,9 @@ name: Build hydrangeaOS
 # this residential-IP Gitea instance cannot be grey-clouded, and its Cloudflare
 # ~100 MB request-body cap is confirmed; docker-imported whole-rootfs layers exceed it.
 #
+# GHCR namespace: `ghcr.io/blakeslee-research/…` — the org, matching hydrashell.yml. The
+# GHCR_USER/GHCR_TOKEN pair below must be a PAT with `write:packages` on that org.
+#
 # Channels: pushes to dev build `edge`; the weekly cron refreshes `edge` with a new
 # snapshot date implicitly only when SNAPSHOT is bumped (snapshot stays pinned in-tree —
 # reproducibility over freshness); `stable` is cut via workflow_dispatch. Images push
@@ -392,12 +395,13 @@ jobs:
       # anything on v7's PATH or npm-global set must exist here or be allowlisted.
       - name: Parity sweep vs nucleic-sandbox:v7
         run: |
-          reference="ghcr.io/abkslm/nucleic-sandbox:v7"
+          reference="ghcr.io/blakeslee-research/nucleic-sandbox:v7"
           if ! docker pull --platform "linux/${{ matrix.arch }}" "$reference"; then
             if [ "$HAS_GHCR" = '0' ] || [ "$HAS_GHCR" = 'false' ]; then
               echo "WARNING: PARITY SWEEP SKIPPED — anonymous pull of $reference is unavailable" >&2
               exit 0
             fi
+            echo "::error::$reference could not be pulled. GHCR has no rename, so the org move (abkslm → blakeslee-research) leaves the reference image behind until it is re-pushed: oras copy ghcr.io/abkslm/nucleic-sandbox:v7 $reference" >&2
             exit 1
           fi
           os/tests/parity-sweep.sh hydrangeaos-agent-test "$reference"
@@ -406,8 +410,8 @@ jobs:
         if: ${{ github.event_name != 'pull_request' && env.HAS_GHCR == 'true' }}
         run: |
           VER="$(cat os/VERSION)"
-          base="ghcr.io/abkslm/hydrangeaos-base:${VER}-${{ matrix.arch }}"
-          agent="ghcr.io/abkslm/hydrangeaos-agent:${VER}-${{ matrix.arch }}"
+          base="ghcr.io/blakeslee-research/hydrangeaos-base:${VER}-${{ matrix.arch }}"
+          agent="ghcr.io/blakeslee-research/hydrangeaos-agent:${VER}-${{ matrix.arch }}"
           docker tag hydrangeaos-test "$base"
           docker tag hydrangeaos-agent-test "$agent"
           docker push "$base"
@@ -437,7 +441,7 @@ jobs:
         run: |
           VER="$(cat os/VERSION)"
           for tier in base agent; do
-            img="ghcr.io/abkslm/hydrangeaos-${tier}"
+            img="ghcr.io/blakeslee-research/hydrangeaos-${tier}"
             docker buildx imagetools create -t "$img:$VER" -t "$img:$CHANNEL" \
               "$img:$VER-amd64" "$img:$VER-arm64"
           done

@@ -751,8 +751,8 @@ struct ContainerSandboxTests {
     /// The default sandbox image is the hydrangeaOS agent tier (HYDRANGEAOS.md N2 — supersedes
     /// nucleic-sandbox v7, which stays published as the image-level rollback pin).
     @Test func defaultImagePinsHydrangeaOSAgentWithLegacyRollback() {
-        #expect(ProjectSandbox.defaultImage.hasPrefix("ghcr.io/abkslm/hydrangeaos-agent:"))
-        #expect(ProjectSandbox.legacyImage == "ghcr.io/abkslm/nucleic-sandbox:v7")
+        #expect(ProjectSandbox.defaultImage.hasPrefix("ghcr.io/blakeslee-research/hydrangeaos-agent:"))
+        #expect(ProjectSandbox.legacyImage == "ghcr.io/blakeslee-research/nucleic-sandbox:v7")
     }
 
     /// The hydrangeaOS version lockstep (HYDRANGEAOS.md §8): `os/VERSION` is the one version constant, and
@@ -769,15 +769,15 @@ struct ContainerSandboxTests {
             contentsOf: repoRoot.appendingPathComponent("os/VERSION"), encoding: .utf8
         ).trimmingCharacters(in: .whitespacesAndNewlines)
         #expect(!version.isEmpty)
-        #expect(ProjectSandbox.defaultImage == "ghcr.io/abkslm/hydrangeaos-agent:\(version)")
+        #expect(ProjectSandbox.defaultImage == "ghcr.io/blakeslee-research/hydrangeaos-agent:\(version)")
         let runnerDockerfile = try String(
             contentsOf: repoRoot.appendingPathComponent("containers/nucleic-runner/Dockerfile"),
             encoding: .utf8)
         #expect(runnerDockerfile.contains("ARG HYDRANGEAOS_VERSION=\(version)\n"))
-        #expect(runnerDockerfile.contains("FROM ghcr.io/abkslm/hydrangeaos-agent:${HYDRANGEAOS_VERSION}"))
+        #expect(runnerDockerfile.contains("FROM ghcr.io/blakeslee-research/hydrangeaos-agent:${HYDRANGEAOS_VERSION}"))
         // N4/N5: the default Linux-VM rootfs pin (§7.4 — the desktop flavor is the default) and the
         // OS version the base reports. Both track os/VERSION.
-        #expect(MacVMSettings.defaultLinuxRootfsImage == "ghcr.io/abkslm/hydrangeaos-vm-desktop:\(version)")
+        #expect(MacVMSettings.defaultLinuxRootfsImage == "ghcr.io/blakeslee-research/hydrangeaos-vm-desktop:\(version)")
         #expect(MacVMSettings.defaultLinuxOSVersion == version)
     }
 

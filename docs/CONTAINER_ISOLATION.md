@@ -3,7 +3,7 @@
 > **Status (doc updated 2026-08-07):** host-side fixes are **live** (any `dev` build) — now including the
 > control-plane accept-loop hardening (#10/#11) behind the recurring all-sessions "produced no output
 > within 60s" stall. The custom vminit image currently **built, pushed, and DEPLOYED** is
-> **`ghcr.io/abkslm/vminit:0.34.0-nucleic5`**
+> **`ghcr.io/blakeslee-research/vminit:0.34.0-nucleic5`**
 > ([`ContainerEngine.swift:313`](../Sources/NucleicCore/Container/ContainerEngine.swift)). It carries
 > everything from `-nucleic3` — the offload (#8), per-exec cgroups (#9, with the graceful flat-layout
 > fallback), and the guest halves of the control-plane hardening (#10/#12 — the VsockProxy fd-leak and
@@ -122,7 +122,7 @@ Root-`Makefile` targets:
 make vminit-image-prep     # ONE-TIME per machine: swiftly + the aarch64 musl static SDK (~1 GB)
 make vminit-image          # build cctl (Xcode Swift) + cross-build vminitd/vmexec (musl) → package the image
 make vminit-image-login    # ONE-TIME: cctl login → GHCR token stored in the macOS Keychain (no env vars)
-make vminit-image-push     # push to ghcr.io/abkslm/vminit (auth from the Keychain)
+make vminit-image-push     # push to ghcr.io/blakeslee-research/vminit (auth from the Keychain)
 ```
 
 (The targets force `WARNINGS_AS_ERRORS=false` — Xcode's Swift 6.4 rejects `-warnings-as-errors`

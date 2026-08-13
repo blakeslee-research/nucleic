@@ -255,7 +255,7 @@ Apple's `container` CLI is built on) — in-process, no external CLI or daemon. 
     `ProjectSandbox.kernelImage`, then run the **Publish sandbox kernel** workflow (Actions tab) with
     the matching tag; on the first publish set the package's visibility (Public for anonymous pulls).
     `scripts/fetch-kernel.sh` + bundling remain *optional* (offline/dev fast-path only).
-  - **vminitd initfs**: pulled from `ghcr.io/abkslm/vminit` — our **custom** guest image
+  - **vminitd initfs**: pulled from `ghcr.io/blakeslee-research/vminit` — our **custom** guest image
     (`ContainerEngine.vminitReference`, currently `0.34.0-nucleic5`: `0.34.0` is the upstream vminit
     version it replaces, `-nucleicN` our guest-patch revision), built locally with
     `make vminit-image` and pushed with `make vminit-image-push`. The upstream version prefix MUST

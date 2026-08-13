@@ -781,7 +781,7 @@ Version lockstep: the four-place `v7 → v8` bump originally planned here (Docke
 content, `sandbox-image.yml:36` `IMAGE_TAG`, `Project.swift:119` `defaultImage`,
 `nucleic-runner/Dockerfile:38` base pin) is **superseded by hydrangeaOS** — it collapses to the
 single `os/VERSION` constant plus the `Project.swift` pin flip to
-`ghcr.io/abkslm/hydrangeaos-agent:<stable>`, with a CI assertion that the pin matches a
+`ghcr.io/blakeslee-research/hydrangeaos-agent:<stable>`, with a CI assertion that the pin matches a
 published stable tag (HYDRANGEAOS §8). `containers/nucleic-sandbox/` retires into
 `os/images/agent/`; the runner rebases `FROM hydrangeaos-agent` (HYDRANGEAOS §7.2).
 

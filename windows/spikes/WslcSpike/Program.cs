@@ -30,7 +30,7 @@ internal static class Program
     private static async Task<int> Main(string[] args)
     {
         var repo = Arg(args, "--repo") ?? Directory.GetCurrentDirectory();
-        var image = Arg(args, "--image") ?? "ghcr.io/abkslm/hydrangeaos-agent:26.07";
+        var image = Arg(args, "--image") ?? "ghcr.io/blakeslee-research/hydrangeaos-agent:26.07";
         var container = Arg(args, "--container") ?? "nucleic-spike-c1";
         var sessionName = Arg(args, "--session-name") ?? "nucleic-spike";
         var iterations = int.TryParse(Arg(args, "--iterations"), out var n) ? n : 5;

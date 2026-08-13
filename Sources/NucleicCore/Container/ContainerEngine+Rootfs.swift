@@ -16,8 +16,8 @@ extension ContainerEngine {
     private var rootfsDir: URL { storageRoot.appendingPathComponent("rootfs", isDirectory: true) }
     private var instancesDir: URL { storageRoot.appendingPathComponent("instances", isDirectory: true) }
 
-    /// A filesystem-safe form of an image reference (e.g. `ghcr.io/abkslm/nucleic-sandbox:v3` →
-    /// `ghcr.io_abkslm_nucleic-sandbox_v3`), used as the cache filename stem.
+    /// A filesystem-safe form of an image reference (e.g. `ghcr.io/blakeslee-research/nucleic-sandbox:v3` →
+    /// `ghcr.io_blakeslee-research_nucleic-sandbox_v3`), used as the cache filename stem.
     static func sanitizeRef(_ ref: String) -> String {
         String(ref.map { ($0 == "/" || $0 == ":") ? "_" : $0 })
     }

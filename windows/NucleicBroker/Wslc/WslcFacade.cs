@@ -340,7 +340,7 @@ public sealed class WslcFacade : IWslc
         }
     }
 
-    /// <summary>`ghcr.io/abkslm/hydrangeaos-agent:26.07` → `https://ghcr.io`. A ref whose first segment
+    /// <summary>`ghcr.io/blakeslee-research/hydrangeaos-agent:26.07` → `https://ghcr.io`. A ref whose first segment
     /// carries no dot or port has no registry host at all (`ubuntu:24.04`), which means Docker
     /// Hub.</summary>
     private static Uri RegistryUri(string reference)

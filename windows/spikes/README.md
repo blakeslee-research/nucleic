@@ -190,7 +190,7 @@ dotnet build windows\NucleicBroker\NucleicBroker.csproj -p:UseWslc=true   # the 
 dotnet run --project windows\spikes\WslcSpike -- --repo C:\src\nucleic
 ```
 
-Options: `--image` (default `ghcr.io/abkslm/hydrangeaos-agent:26.07`), `--container`, `--session-name`,
+Options: `--image` (default `ghcr.io/blakeslee-research/hydrangeaos-agent:26.07`), `--container`, `--session-name`,
 `--iterations` (timing runs, default 5), `--broker <path>` if autodiscovery fails,
 `--no-recovery` to skip the crash test.
 

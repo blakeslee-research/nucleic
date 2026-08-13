@@ -136,7 +136,7 @@ Patches #1–#7 are host-side (the `Containerization` library), shipped by a nor
 Patches #8+ live in `vminitd/` (the guest agent), which rides in the initfs OCI image. They are INERT
 until that image is rebuilt from this source and published, and `ContainerEngine.vminitReference`
 points at it. Build it with **`make vminit-image`** (root Makefile) — it builds cctl + the guest
-vminitd/vmexec from this vendored tree and packages `ghcr.io/abkslm/vminit:<tag>` into the local cctl
+vminitd/vmexec from this vendored tree and packages `ghcr.io/blakeslee-research/vminit:<tag>` into the local cctl
 store; `make vminit-image-push` publishes it (authenticate once with `make vminit-image-login`, which
 stores a GHCR token in the macOS Keychain — or set `REGISTRY_HOST`/`USERNAME`/`TOKEN`), and
 `vminitReference` is pinned to that custom image. First time on a machine, run `make vminit-image-prep` once (installs

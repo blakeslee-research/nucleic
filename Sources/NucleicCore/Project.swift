@@ -128,13 +128,13 @@ public struct ProjectSandbox: Sendable, Codable, Equatable {
     /// the local rootfs *and* image-store caches — so a tag re-pushed with a newer Codex is fetched
     /// fresh; **Check for updates** `npm install -g …@latest` upgrades Codex/Claude Code in place
     /// inside the running container with no re-pull. See `ContainerManager.updateAgentCLIs`.
-    public static let defaultImage = "ghcr.io/abkslm/hydrangeaos-agent:26.07"
+    public static let defaultImage = "ghcr.io/blakeslee-research/hydrangeaos-agent:26.07"
 
     /// The last pre-hydrangeaOS sandbox image (`containers/nucleic-sandbox/Dockerfile` history: `v2`
     /// build tools; `v3` gh+curl; `v4` Codex/Grok CLIs + the control bridge; `v5` openssh-client;
     /// `v6` @latest CLI pins + multi-arch; `v7` Playwright+Chromium). Kept published as the
     /// image-level rollback for the hydrangeaOS swap — repoint ``defaultImage`` here to roll back.
-    public static let legacyImage = "ghcr.io/abkslm/nucleic-sandbox:v7"
+    public static let legacyImage = "ghcr.io/blakeslee-research/nucleic-sandbox:v7"
 
     /// Where the VM's Linux kernel is fetched from when it isn't already on disk. Published as a GHCR
     /// **package** — an OCI artifact carrying the single `vmlinux-arm64` blob, pushed by
@@ -146,7 +146,7 @@ public struct ProjectSandbox: Sendable, Codable, Equatable {
     /// `ContainerEngine` first reuses a local/CLI kernel if present, so machines with Apple's
     /// `container` installed download nothing. Bump the tag when the kernel version changes (and
     /// publish the matching package).
-    public static let kernelImage = "ghcr.io/abkslm/nucleic-kernel:6.18.15-186"
+    public static let kernelImage = "ghcr.io/blakeslee-research/nucleic-kernel:6.18.15-186"
 
     public static let defaultIdleTimeoutSeconds = 900
 
@@ -453,7 +453,7 @@ public enum ContainerServiceSettings {
     /// Username for pulling the sandbox image from a private registry. The image is pulled with
     /// HTTP Basic credentials = (this username, a token). On GHCR the username can be the GitHub
     /// account (or any non-empty value with a valid token); when empty, the engine falls back to the
-    /// image-reference owner (e.g. `abkslm` from `ghcr.io/abkslm/…`). The token itself is the
+    /// image-reference owner (e.g. `blakeslee-research` from `ghcr.io/blakeslee-research/…`). The token itself is the
     /// app's GitHub token (`GitHubCredentialStore`, needs `read:packages` for GHCR) unless overridden
     /// by the `NUCLEIC_REGISTRY_USER`/`NUCLEIC_REGISTRY_TOKEN` env. Public images (incl. Apple's
     /// vminitd) are pulled anonymously regardless.
@@ -1199,7 +1199,7 @@ public enum MacVMSettings {
     /// flavor (`hydrangeaos-vm`, N4 — exec-only, trixie) is available by overriding the key. Override the ref
     /// via the key; empty → the pinned default. Bump the tag with `os/VERSION`.
     public static let linuxRootfsImageKey = "nucleic.linuxvm.rootfsImage"
-    public static let defaultLinuxRootfsImage = "ghcr.io/abkslm/hydrangeaos-vm-desktop:26.07"
+    public static let defaultLinuxRootfsImage = "ghcr.io/blakeslee-research/hydrangeaos-vm-desktop:26.07"
 
     /// The cloud-image manifest pinning the **external kernel's** `linux-modules-<ver>-generic` version
     /// (`scripts/fetch-kernel-modules.sh`). Tied to the Ubuntu kernel/initrd above — the modules must
@@ -1217,7 +1217,7 @@ public enum MacVMSettings {
     // `nucleic-a11y-agent`, the Rust AT-SPI semantic agent) have no settings here on purpose. They are
     // versioned with the rootfs and baked into it from the hydrangeaOS apt pool
     // (os/mkimage/profiles/vm*.hydrangeaos-pkgs) — the same debs published to the hosted repo. The host once
-    // also pulled them from `ghcr.io/abkslm/nucleic-{linux,a11y}-agent:latest` and had the phase-1
+    // also pulled them from a `nucleic-{linux,a11y}-agent:latest` GHCR package and had the phase-1
     // bootstrap overlay them onto the unpacked rootfs, so a VM could ship one build of the agent and
     // run another (`:latest` moved independently of the rootfs tag). Pinning `linuxRootfsImage` now
     // pins the agents too.

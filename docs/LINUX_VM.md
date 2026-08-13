@@ -105,7 +105,7 @@ storageRoot/
   (`os/mkimage/profiles/vm.hydrangeaos-pkgs`, `vm-desktop.hydrangeaos-pkgs`). Pinning `linuxRootfsImage` therefore
   pins the agents too, and the phase-1 bootstrap installs no agent of its own.
 
-  > Previously the Mac host *also* pulled `ghcr.io/abkslm/nucleic-{linux,a11y}-agent:latest` and had the
+  > Previously the Mac host *also* pulled a `nucleic-{linux,a11y}-agent:latest` GHCR package and had the
   > bootstrap overlay them onto the unpacked rootfs. That gave one agent two independently-moving
   > sources — a VM could ship the deb build and boot the GHCR build — so the overlay was collapsed and
   > apt is now the single source of truth.

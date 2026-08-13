@@ -5,7 +5,7 @@ This directory builds **hydrangeaOS** (the Hydrangea Agent Runtime OS) per
 with `mmdebstrap` against a pinned `snapshot.debian.org` date, plus a Nucleic apt package
 layer (hydrashell, hydrangeaos-init, tier meta-packages, …). CI (`.gitea/workflows/hydrangeaos.yml`)
 publishes OCI images to the Gitea registry with a transitional GHCR dual-push — `hydrangeaos-base` and `hydrangeaos-agent`, both shipping today
-(`ProjectSandbox.defaultImage` pins `ghcr.io/abkslm/hydrangeaos-agent:26.07`, and
+(`ProjectSandbox.defaultImage` pins `ghcr.io/blakeslee-research/hydrangeaos-agent:26.07`, and
 `containers/nucleic-runner/Dockerfile` builds `FROM` it); `hydrangeaos-runner` is still planned
 (HYDRANGEAOS.md §7.2 — it will fold in `containers/nucleic-runner`) — and the
 signed apt repository to Cloudflare R2.

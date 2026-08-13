@@ -3,7 +3,7 @@
 **Status: N2 implemented (image layer + host-side swap), pending its first CI build +
 the M3 dogfood gates; N3 (runner) implemented in-tree, pending the same CI sequencing.**
 N3 state: `containers/nucleic-runner/Dockerfile` is rebased `FROM
-ghcr.io/abkslm/hydrangeaos-agent:${HYDRANGEAOS_VERSION}` (default = `os/VERSION`, amd64 slice) — it
+ghcr.io/blakeslee-research/hydrangeaos-agent:${HYDRANGEAOS_VERSION}` (default = `os/VERSION`, amd64 slice) — it
 keeps the `nucleicd` COPY/ENTRYPOINT + `WITH_TAILSCALE` arg (tailscale suite bumped
 bookworm→trixie; the not-yet-live `hydrangeaos.sources` hosted-repo entry is parked around its
 `apt-get update`), and stamps the runner tier directly (`VARIANT_ID=runner` + manifest
@@ -31,7 +31,7 @@ CLIs; Playwright+Chromium; manifest/VARIANT stamped) — deliberate dogfood: eve
 executes under the diverted hydrashell. CI (`hydrangeaos.yml`) builds/smokes/pushes it per arch and
 gates on `os/tests/parity-sweep.sh` vs `nucleic-sandbox:v7` (allowlist:
 `os/tests/parity-allowlist.txt`, expected to need iteration on the first runs). Host side
-is swapped: `ProjectSandbox.defaultImage` → `ghcr.io/abkslm/hydrangeaos-agent:26.07`
+is swapped: `ProjectSandbox.defaultImage` → `ghcr.io/blakeslee-research/hydrangeaos-agent:26.07`
 (`legacyImage` = v7 kept as the image rollback), PID 1 prefers `/usr/sbin/hydrangeaos-init`
 (HYDRANGEAOS_BRIDGE=1; sleep-loop fallback for non-hydrangeaOS images), the bridge probe fast-paths
 on `ID=hydrangeaos` + agent/runner VARIANT_ID, seeded passwd entries get hydrashell where present,
@@ -171,7 +171,7 @@ reproducible-friendly):
    profile.d environment, and the capability manifest (§6.3).
 3. The resulting rootfs is emitted two ways:
    - **OCI image** (via `mmdebstrap`'s tar → `skopeo`/`crane` push): per-arch images +
-     multi-arch index to GHCR (`ghcr.io/abkslm/hydrangeaos-{base,agent,vm-desktop}`), exactly where
+     multi-arch index to GHCR (`ghcr.io/blakeslee-research/hydrangeaos-{base,agent,vm-desktop}`), exactly where
      `ContainerEngine` and the Cloudflare push pipeline already pull from.
    - **Rootfs tarball artifact** for the VM two-phase build (§7.4), replacing the Ubuntu
      cloud tarball download.
@@ -403,7 +403,7 @@ absent on trixie, so it could never load.
 
 ### 7.1 Sandbox containers
 
-`ghcr.io/abkslm/hydrangeaos-agent:<stable>` replaces `nucleic-sandbox:v7` as
+`ghcr.io/blakeslee-research/hydrangeaos-agent:<stable>` replaces `nucleic-sandbox:v7` as
 `ProjectSandbox.defaultImage` (`Sources/NucleicCore/Project.swift:119`). Because hydrangeaOS v1
 bakes the hydrashell divert, **this single image swap executes HYDRASHELL.md §7.1** — the v8-lockstep
 step of hydrashell M3 becomes "bump to hydrangeaos-agent". The Swift-side changes are exactly HYDRASHELL.md
@@ -502,6 +502,14 @@ Mutter build) moves from being a *gate on shipping* to being N5's **acceptance t
   legacy apt repo publish to R2 → mmdebstrap per tier × arch → OCI images publish to GHCR
   (primary) + VM rootfs tarballs publish to R2 → test suites (§10). Runner image CI
   continues in `runner-image.yml`, now FROM hydrangeaos-agent.
+- **GHCR namespace**: every Nucleic package lives in the `blakeslee-research` **org**
+  (`ghcr.io/blakeslee-research/…`), matching the Gitea owner and the hydrashell artifact. That org
+  is *not* the GitHub mirror's repo owner, so the `.github/` workflows hardcode the namespace and
+  authenticate with the `GHCR_USER`/`GHCR_TOKEN` PAT rather than the ambient `GITHUB_TOKEN` —
+  `packages: write`/`read` on `GITHUB_TOKEN` only reaches the repo owner's own namespace. GHCR has
+  no rename: moving a package means re-pushing it (`oras copy ghcr.io/<old>/<pkg>:<tag>
+  ghcr.io/blakeslee-research/<pkg>:<tag>`), and each re-pushed package starts **private** until its
+  visibility is set in the org's package settings.
 
 ## Repo layout
 
