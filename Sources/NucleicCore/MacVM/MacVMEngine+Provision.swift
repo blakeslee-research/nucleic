@@ -786,7 +786,7 @@ extension MacVMEngine {
         let userApps = Self.dedupedByLeaf(
             Self.existingAppBundles(Self.orderedUnion(MacVMSettings.bundledAppPaths, carryAppPaths)))
         // Bake the host's FULL Xcode in too, unasked — it is the ONLY way a guest can have a `metal`
-        // compiler. The Command Line Tools ship no `xcodebuild` (so `-downloadComponent MetalToolchain`,
+        // compiler. The Command Line Tools ship no `xcodebuild` (so `-downloadComponent metalToolchain`,
         // the only supported Metal installer, is unreachable) and `xcrun` can't resolve `metal` unless a
         // full Xcode is the selected developer dir, so a CLT-only clone simply cannot build a shader.
         // Not recorded in `installedAppPaths`: this is re-derived from the host on every build rather

@@ -937,7 +937,7 @@ fi
 # Metal toolchain download" churn this phase eliminates.
 #
 # It is also the ONLY way this guest can have a `metal` compiler at all. The Command Line Tools ship no
-# `xcodebuild`, so `-downloadComponent MetalToolchain` — Apple's only supported Metal installer — is
+# `xcodebuild`, so `-downloadComponent metalToolchain` — Apple's only supported Metal installer — is
 # unreachable without a full Xcode; and even with the toolchain asset installed, `xcrun` refuses to
 # resolve `metal` unless a full Xcode is the selected developer dir. Hence the verification at the end:
 # a base that can't compile a shader should say so HERE, not inside some agent's build an hour later.
@@ -1132,18 +1132,18 @@ else
     || echo "    ⚠ DevToolsSecurity -enable reported an error (continuing)." >&2
   sudo /usr/sbin/dseditgroup -o edit -a "$AGENT_USER" -t user _developer >/dev/null 2>&1 || true
   # Pre-download the Metal toolchain. In Xcode 16+ it's a SEPARATE downloadable component
-  # (`-downloadComponent MetalToolchain`); older Xcodes bundle it and lack that verb. Probe first so a
-  # base that already has `metal` skips the (network) download and stays idempotent; then try the
-  # modern verb, falling back to the legacy `-downloadPlatform macOS`. Needs the guest's NAT network,
-  # which is up by this point (the common-packages phase above relies on it too).
+  # (`-downloadComponent metalToolchain`); older Xcodes bundle it. Probe first so a base that already
+  # has `metal` skips the (network) download and stays idempotent. This MUST run as the logged-in agent,
+  # not through sudo: Metal is delivered as a MobileAsset-backed cryptex and `xcodebuild` registers /
+  # mounts it in the invoking developer's context. A root download can report success while the agent's
+  # immediately-following `xcrun` cannot see the toolchain — exactly the unusable base this gate rejects.
+  # The guest NAT network is up by this point (the common-packages phase above relies on it too).
   if "$XCODE_DEVDIR/usr/bin/xcrun" --find metal >/dev/null 2>&1; then
     echo "    ✓ Metal toolchain already present (xcrun found 'metal') — skipping download."
   else
     echo "    downloading the Metal toolchain …"
-    if run_timeout 1800 sudo "$XCODE_DEVDIR/usr/bin/xcodebuild" -downloadComponent MetalToolchain; then
+    if run_timeout 1800 "$XCODE_DEVDIR/usr/bin/xcodebuild" -downloadComponent metalToolchain; then
       echo "    ✓ Metal toolchain downloaded (-downloadComponent)."
-    elif run_timeout 1800 sudo "$XCODE_DEVDIR/usr/bin/xcodebuild" -downloadPlatform macOS; then
-      echo "    ✓ Metal toolchain downloaded (-downloadPlatform macOS fallback)."
     else
       echo "    ✗ Metal toolchain download failed/timed out — refusing to defer this to every clone." >&2
       exit 1
@@ -1153,9 +1153,23 @@ else
   # failure would otherwise surface an hour later inside an agent's build. Resolve the tool the way a
   # build system does (`xcrun`) and actually compile a trivial kernel — that's the only proof the
   # toolchain is really installed and matched to this Xcode.
-  METAL_BIN="$("$XCODE_DEVDIR/usr/bin/xcrun" --find metal 2>/dev/null || true)"
+  # `xcodebuild` can finish the asset download just before cryptexd publishes its mount. Asking Xcode
+  # to show the component nudges registration/remount and gives that bounded handoff a chance to settle;
+  # xcrun remains the authority, because `-showComponent` may say "installed" for an unmounted asset.
+  run_timeout 60 "$XCODE_DEVDIR/usr/bin/xcodebuild" \
+    -showComponent metalToolchain >/dev/null 2>&1 || true
+  METAL_BIN=""
+  METAL_RESOLVE_ATTEMPTS=0
+  while [ "$METAL_RESOLVE_ATTEMPTS" -lt 12 ]; do
+    METAL_BIN="$("$XCODE_DEVDIR/usr/bin/xcrun" --find metal 2>/dev/null || true)"
+    [ -n "$METAL_BIN" ] && break
+    METAL_RESOLVE_ATTEMPTS=$((METAL_RESOLVE_ATTEMPTS + 1))
+    [ "$METAL_RESOLVE_ATTEMPTS" -lt 12 ] && sleep 5
+  done
   if [ -z "$METAL_BIN" ]; then
     echo "    ✗ 'metal' is STILL unresolvable via xcrun — this base cannot compile shaders." >&2
+    echo "      Metal component state:" >&2
+    run_timeout 60 "$XCODE_DEVDIR/usr/bin/xcodebuild" -showComponent metalToolchain >&2 || true
     exit 1
   else
     METAL_PROBE="$(mktemp -d)"

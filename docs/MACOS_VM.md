@@ -538,16 +538,19 @@ next to a previous build's copy selects the new one; the older bundle is left in
 This is what gives a guest a `metal` compiler, and there is no alternative:
 
 - The Command Line Tools ship **no `xcodebuild` at all** (`/Library/Developer/CommandLineTools/usr/bin/`
-  has none), so `xcodebuild -downloadComponent MetalToolchain` — Apple's only supported Metal installer
+  has none), so `xcodebuild -downloadComponent metalToolchain` — Apple's only supported Metal installer
   since Xcode 16 — is unreachable in a CLT-only guest.
 - Even where the toolchain asset *is* installed, `DEVELOPER_DIR=…/CommandLineTools xcrun -f metal`
   answers *"unable to find utility metal"*. The compiler resolves only when a full Xcode is the
   selected developer dir, so removing Xcode after the download would take `metal` with it.
 
 `provision-macos-guest.sh` §7⅞ then finishes the job once per *base* rather than once per clone:
-`xcode-select` onto it, **accept the license**, `-runFirstLaunch`, `-downloadComponent MetalToolchain`
-(falling back to `-downloadPlatform macOS`), and finally a **verification** — resolve `metal` through
-`xcrun` and compile a probe kernel, because `-downloadComponent` can exit 0 with an unusable toolchain.
+`xcode-select` onto it, **accept the license**, `-runFirstLaunch`, and
+`-downloadComponent metalToolchain` as the logged-in `agent` (not through `sudo`). Metal is delivered as
+a MobileAsset-backed cryptex: downloading as root can report success while leaving the agent unable to
+resolve it. The provisioner asks Xcode to register/remount the component, gives cryptexd a bounded resolve
+window, and finally **verifies** it through `xcrun` by compiling a probe kernel; `-showComponent` alone is
+not proof because it can report an installed but unmounted asset.
 
 The license step matters as much as the download: a *copied* Xcode refuses build/first-launch commands
 with *"You have not agreed to the Xcode license agreements"* until root records the agreement, and an

@@ -66,7 +66,7 @@ extension MacVMEngine {
     // v11: every base now bakes in the HOST's full Xcode (`addingHostXcode`, staged with the operator's
     //      "Included apps"), so clones ship a working `metal`. A CLT-only guest cannot have one at all:
     //      the Command Line Tools ship no `xcodebuild`, so Apple's only supported Metal installer
-    //      (`-downloadComponent MetalToolchain`) is unreachable, and `xcrun` won't resolve `metal`
+    //      (`-downloadComponent metalToolchain`) is unreachable, and `xcrun` won't resolve `metal`
     //      unless a full Xcode is the selected developer dir. Provisioner Phase 7⅞ now also VERIFIES
     //      the result by compiling a probe kernel. Every v10 base is Metal-less, so force them all.
     // v12: the baked-in Xcode is now made READY, not just present. Phase 7⅞ accepts its license and

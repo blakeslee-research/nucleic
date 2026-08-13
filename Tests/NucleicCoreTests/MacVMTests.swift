@@ -1601,7 +1601,7 @@ import UniformTypeIdentifiers
         let commonPackagesInstalled = try #require(
             script.range(of: "/bin/bash \"$PKG_INSTALLER\""))
         let metalDownloaded = try #require(
-            script.range(of: "-downloadComponent MetalToolchain", options: .backwards))
+            script.range(of: "-downloadComponent metalToolchain", options: .backwards))
 
         #expect(includedAppsInstalled.upperBound < metalDownloaded.lowerBound)
         #expect(commonPackagesInstalled.upperBound < metalDownloaded.lowerBound)
@@ -1618,10 +1618,22 @@ import UniformTypeIdentifiers
             encoding: .utf8)
 
         let metalDownloaded = try #require(
-            script.range(of: "-downloadComponent MetalToolchain", options: .backwards))
+            script.range(of: "-downloadComponent metalToolchain", options: .backwards))
         let probeCompiled = try #require(script.range(of: "probe.metal", options: .backwards))
         #expect(metalDownloaded.upperBound < probeCompiled.lowerBound)
         #expect(script.contains("--find metal"))
+        // The component is a per-caller MobileAsset/cryptex registration. Downloading it as root can
+        // succeed but leave the agent unable to resolve the tool, so installation and verification
+        // must share the same user context. `-downloadPlatform macOS` is not a Metal installer.
+        #expect(script.contains(
+            #"run_timeout 1800 "$XCODE_DEVDIR/usr/bin/xcodebuild" -downloadComponent metalToolchain"#))
+        #expect(!script.contains(
+            #"sudo "$XCODE_DEVDIR/usr/bin/xcodebuild" -downloadComponent"#))
+        #expect(!script.contains("-downloadPlatform macOS"))
+        // Give cryptexd a bounded window to publish the just-downloaded component, but keep xcrun
+        // (and then a real shader compile) as the publication authority.
+        #expect(script.contains("-showComponent metalToolchain"))
+        #expect(script.contains("METAL_RESOLVE_ATTEMPTS"))
     }
 
     @Test func macOSGuestProvisionerRequiresAUsableXcodeAndSwiftUIFrontend() throws {
@@ -1761,7 +1773,7 @@ import UniformTypeIdentifiers
         #expect(!script.contains(#"xcode_license_ok() { [ "$(xcode_binary_status)" -eq 0 ]; }"#))
         // …and everything happens before the Metal download, which needs a licensed xcodebuild.
         let metal = try #require(
-            script.range(of: "-downloadComponent MetalToolchain", options: .backwards))
+            script.range(of: "-downloadComponent metalToolchain", options: .backwards))
         #expect(interactive.upperBound < metal.lowerBound)
         // Further confirmations: no taskgated auth panel on the first debug/test run.
         #expect(script.contains("DevToolsSecurity -enable"))
