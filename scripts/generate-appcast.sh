@@ -19,6 +19,8 @@
 #   GENERATE_APPCAST    path to the generate_appcast tool (default: auto-detect)
 #   NUCLEIC_APPCAST_MAX_VERSIONS  releases to retain per channel (default and maximum: 25;
 #                       smaller positive values are allowed)
+# Only the newest build's audience is published: items for a superseded minimum OS / hardware
+# requirement are filtered out after generation, so the feed holds at most that many items total.
 # upload-r2.sh uses this bounded feed as the source of truth and removes artifacts that fell out of
 # it from R2 before publishing.
 
@@ -118,6 +120,15 @@ for dmg in "${dist_dmgs[@]}"; do
     fi
     continue   # already in the feed — nothing to (re)process
   fi
+  # Not in the feed and a copy is sitting in old_updates: this build was retired by an earlier run
+  # (aged past the retention window, or its whole audience was dropped below). Re-staging it only
+  # gets it mounted, re-signed and pruned again every release — and the prune itself fails with
+  # EEXIST once old_updates holds the name, which is where the "failed to move … to old_updates"
+  # warnings came from. Leave it retired and drop the stale staged link.
+  if [ -e "$STAGE/old_updates/$base" ]; then
+    rm -f "$STAGE/$base"
+    continue
+  fi
   [ -e "$STAGE/$base" ] || ln "$dmg" "$STAGE/$base" 2>/dev/null || cp "$dmg" "$STAGE/$base"
   staged=$((staged + 1))
 done
@@ -127,7 +138,8 @@ echo "▸ Generating appcast for $CHANNEL ($staged new DMG(s); reusing $STAGE)"
 # (scripts/upload-r2.sh uploads the DMGs to that same key prefix). Trailing slash is required.
 # Keep at most the newest RELEASE_LIMIT versions in each channel feed. generate_appcast moves older
 # local DMGs to old_updates/ (--auto-prune-update-files then deletes those after 2 weeks), while
-# upload-r2.sh immediately removes the corresponding remote DMGs and deltas from R2.
+# upload-r2.sh immediately removes the corresponding remote DMGs and deltas from R2. Note the limit
+# is per requirement group, not per feed — see the filter below, which collapses it back to one.
 #
 # generate_appcast mounts each *new* DMG to read its version/build metadata, and Sparkle's compiled
 # tool still does that through the deprecated `hdiutil attach -mountpoint -nobrowse` path — printing a
@@ -148,6 +160,64 @@ echo "▸ Generating appcast for $CHANNEL ($staged new DMG(s); reusing $STAGE)"
 GENERATED="$STAGE/$APPCAST_NAME"
 [ -f "$GENERATED" ] || {
   echo "generate-appcast: generate_appcast produced no appcast XML at $GENERATED" >&2; exit 1; }
+
+# --maximum-versions is applied PER AUDIENCE, not per feed: items whose sparkle:minimumSystemVersion
+# or sparkle:hardwareRequirements differ form their own group with its own RELEASE_LIMIT slots, so
+# users a requirement bump left behind keep seeing the last build they can install. We ship one
+# audience per channel, so after a minimum-OS bump the feed carries RELEASE_LIMIT current items PLUS
+# a frozen set for the OS we no longer support — double the cap upload-r2.sh enforces, and it never
+# shrinks again, because no new build ever lands in the obsolete group to push its entries out.
+# Keep only the group the newest build belongs to. Dropping items is safe: each carries its own
+# signature, nothing else references it, and upload-r2.sh deletes the artifacts of anything that
+# falls out of the feed from R2.
+awk '
+  { line[NR] = $0 }
+  /<item[ >]/    { n++; s[n] = NR }
+  /<\/item>/     { e[n] = NR }
+  END {
+    best = -1; bestg = ""
+    for (i = 1; i <= n; i++) {
+      v = 0; g = ""
+      for (j = s[i]; j <= e[i]; j++) {
+        l = line[j]
+        if (match(l, /<sparkle:version>[^<]*/))              v = substr(l, RSTART + 17, RLENGTH - 17) + 0
+        if (match(l, /<sparkle:minimumSystemVersion>[^<]*/)) g = g "minimumSystemVersion=" substr(l, RSTART + 30, RLENGTH - 30) " "
+        if (match(l, /<sparkle:hardwareRequirements>[^<]*/)) g = g "hardwareRequirements=" substr(l, RSTART + 30, RLENGTH - 30) " "
+      }
+      grp[i] = g
+      if (v > best) { best = v; bestg = g }   # newest build wins; its group is the one we ship
+    }
+    for (i = 1; i <= n; i++)
+      if (grp[i] != bestg) { dropped++; for (j = s[i]; j <= e[i]; j++) skip[j] = 1 }
+    for (k = 1; k <= NR; k++) if (!(k in skip)) print line[k]
+    if (dropped)
+      printf "  ▸ dropped %d superseded item(s); feed now carries only [%s]\n", \
+             dropped, (bestg == "" ? "no requirements" : bestg) > "/dev/stderr"
+  }
+' "$GENERATED" > "$GENERATED.tmp"
+mv "$GENERATED.tmp" "$GENERATED"
+
+# Retire staged artifacts the (filtered) feed no longer references, so the next run doesn't re-mount
+# and re-sign them and Sparkle's own prune has nothing left to collide with. A name already present
+# in old_updates was retired before — drop the duplicate rather than failing the move.
+mkdir -p "$STAGE/old_updates"
+REFERENCED="$STAGE/.referenced"
+grep -oE 'url="[^"]+"' "$GENERATED" \
+  | sed -e 's/^url="//' -e 's/"$//' -e 's|.*/||' -e 's/%20/ /g' | sort -u > "$REFERENCED"
+retired=0
+shopt -s nullglob
+for f in "$STAGE"/*.dmg "$STAGE"/*.delta; do
+  b="$(basename "$f")"
+  grep -qxF "$b" "$REFERENCED" && continue
+  if [ -e "$STAGE/old_updates/$b" ]; then rm -f "$f"; else mv "$f" "$STAGE/old_updates/$b"; fi
+  retired=$((retired + 1))
+done
+shopt -u nullglob
+rm -f "$REFERENCED"
+if [ "$retired" -gt 0 ]; then
+  echo "  ▸ retired $retired staged file(s) no longer in the feed → $STAGE/old_updates"
+fi
+
 cp "$GENERATED" "$OUT"
 echo "✓ $OUT"
 echo "  Upload to the R2 host '$FEED_BASE' (scripts/upload-r2.sh $CHANNEL):"

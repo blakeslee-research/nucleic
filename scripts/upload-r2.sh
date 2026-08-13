@@ -98,6 +98,9 @@ if [ "$release_count" -gt "$RELEASE_LIMIT" ]; then
   cat >&2 <<EOF
 upload-r2: $(basename "$APPCAST") contains $release_count releases; the R2 limit is $RELEASE_LIMIT.
 Regenerate it with scripts/generate-appcast.sh $CHANNEL before publishing.
+(A feed at an exact multiple of the limit usually means Sparkle split it into audiences — it applies
+--maximum-versions per sparkle:minimumSystemVersion/hardwareRequirements group. generate-appcast.sh
+drops the superseded groups; an appcast built without it will trip this check.)
 EOF
   exit 1
 fi
