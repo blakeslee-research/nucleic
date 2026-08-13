@@ -14,6 +14,11 @@ import NucleicCore
 /// unreadable, so the simulation is on a cooling schedule and this view stops redrawing entirely
 /// once it settles.
 ///
+/// Names are drawn under the badges, but only while there is room for them: past a few dozen
+/// entities ``KnowledgeGraphLabels`` hands captions out to the most connected node in each patch of
+/// canvas, so a large graph reads as a labelled map rather than a pile of overlapping text. Zooming
+/// in spreads the nodes out and more names appear.
+///
 /// Everything is drawn into one `Canvas` rather than as a `ForEach` of node views: at sixty frames a
 /// second with the snapshot's 500-entity cap, laying out that many real SwiftUI views per frame is
 /// the entire budget. The cost of that choice is hit-testing and tooltips, which this does itself.
@@ -25,12 +30,8 @@ struct KnowledgeGraphCanvas: View {
     /// Base node circle diameter, before the observation-count bump.
     private static let nodeDiameter: CGFloat = 34
     /// How wide a caption may get before it wraps onto another line.
-    private static let captionWidth: CGFloat = 104
+    static let captionWidth: CGFloat = 104
     private static let zoomRange: ClosedRange<CGFloat> = 0.25...6
-    /// Past this many nodes, captions are dropped while the layout is moving — resolving a few
-    /// hundred pieces of text per frame is the one part of the draw that isn't cheap. They come back
-    /// the instant it settles, and the selected/hovered node keeps its caption throughout.
-    private static let captionsWhileMovingLimit = 140
 
     @State private var sim = KnowledgeGraphSimulation()
     @State private var zoom: CGFloat = 1
@@ -317,14 +318,34 @@ struct KnowledgeGraphCanvas: View {
             draw(edge, in: context, layout: layout, points: points)
         }
 
-        let captionsForAll = sim.isSettled || points.count <= Self.captionsWhileMovingLimit
+        let captioned = captionedNames(in: layout, points: points)
         // Selection and hover last, so the node you are looking at is never buried under a neighbor.
         for node in model.snapshot.nodes.sorted(by: { emphasis($0.name) < emphasis($1.name) }) {
             guard let position = points[node.name] else { continue }
             draw(
                 node, at: layout.screenPoint(position), in: context,
-                showsCaption: captionsForAll || emphasis(node.name) >= 2)
+                showsCaption: captioned?.contains(node.name) ?? true)
         }
+    }
+
+    /// Which entities get a caption this frame, or nil when the graph is small enough that they all
+    /// do. Recomputed per frame rather than cached, because the answer is about where the nodes are
+    /// *on screen*: it has to change when the layout moves and when the reader zooms or pans.
+    private func captionedNames(
+        in layout: GraphCanvasLayout, points: [String: KnowledgeGraphPoint]
+    ) -> Set<String>? {
+        let nodes = model.snapshot.nodes
+        guard nodes.count > KnowledgeGraphLabels.declutterAbove else { return nil }
+        let candidates = nodes.compactMap { node in
+            points[node.name].map {
+                KnowledgeGraphLabels.Candidate(
+                    name: node.name, center: layout.screenPoint($0),
+                    relationCount: node.relationCount, observationCount: node.observationCount,
+                    isForced: emphasis(node.name) >= 2)
+            }
+        }
+        return KnowledgeGraphLabels.visible(
+            candidates, in: CGRect(origin: .zero, size: layout.size))
     }
 
     /// Draw-order rank: 0 ordinary, 1 pinned, 2 hovered, 3 selected.
