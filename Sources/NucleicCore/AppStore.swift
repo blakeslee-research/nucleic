@@ -1237,8 +1237,8 @@ public final class AppStore: ConflictArbiter {
     /// Keeps transcript mirrors caught up with the mesh (full-transcript mesh sync). Created when
     /// the peer client starts; nil while the sync server is down. Driven by peer presence updates
     /// and a periodic ticker.
-    private var transcriptSyncCoordinator: TranscriptSyncCoordinator?
-    private var transcriptSyncTicker: Task<Void, Never>?
+    var transcriptSyncCoordinator: TranscriptSyncCoordinator?
+    var transcriptSyncTicker: Task<Void, Never>?
 
     /// The Hydrangea data layer (docs/HYDRANGEA_SHARDING.md) — mandatory, always-on (D17): shards
     /// every enrolled project's session state into the local store on a cadence, and
@@ -1486,6 +1486,13 @@ public final class AppStore: ConflictArbiter {
     public let hydrangeaNodeRollout: HydrangeaNodeRollout
     @ObservationIgnored var hydrangeaNode: HydrangeaNode?
     @ObservationIgnored var hydrangeaNodeEventsTask: Task<Void, Never>?
+    /// The restricted client surface handed to the app by the committed generation. Under
+    /// `.client` the node owns `PeerClient`, so every app-side read/send goes through this lease
+    /// instead of the (permanently nil) `peerClient` property.
+    @ObservationIgnored var hydrangeaNodeClientLease: HydrangeaNodeClientCompatibilityLease?
+    /// Last client state folded from the node's client diagnostics, so a repeated snapshot (the
+    /// node republishes on every presence update) doesn't re-log a transition that didn't happen.
+    @ObservationIgnored var hydrangeaNodeClientState: HydrangeaClientState = .off
     var hydrangeaNodePairingWindowID: UUID?
     var hydrangeaInboundPairingRequestID: UUID?
     /// Display name advertised to paired devices (the Mac's name).
@@ -1670,9 +1677,9 @@ public final class AppStore: ConflictArbiter {
     /// The last roster we gossiped, to skip a redundant re-push when nothing actually changed
     /// (breaks a two-node re-gossip ping-pong — the merge already reports no-change, this guards
     /// the membership-changed callers too).
-    private var lastGossipedRoster: MeshRosterPush?
+    var lastGossipedRoster: MeshRosterPush?
     /// Live presence of paired peer Macs, for the Settings peers list (mesh P4).
-    public private(set) var meshPeers: [PeerClient.PeerPresence] = [] {
+    public internal(set) var meshPeers: [PeerClient.PeerPresence] = [] {
         didSet { refreshOpenRemoteSessionStatus() }
     }
     /// The Hydrangea mesh diagnostics event log (MeshDiagnostics.swift): a capped in-memory ring
@@ -2717,8 +2724,8 @@ public final class AppStore: ConflictArbiter {
         now: @escaping @Sendable () -> Date = { Date() },
         backendFactory: @escaping BackendFactory
     ) {
-        self.hydrangeaNodeRollout = Self.hydrangeaNodeRolloutOverride
-            ?? HydrangeaNodeRollout.resolve()
+        self.hydrangeaNodeRollout = HydrangeaNodeRollout.resolve(
+            override: Self.hydrangeaNodeRolloutOverride)
         self.database = database
         // Same `database as? …` shape the cast store uses: a metadata store that doesn't persist
         // shell events just leaves the Hydrashell Viewer in-memory-only (docs/HYDRASHELL.md §9.4). The explicit
@@ -13099,7 +13106,7 @@ public final class AppStore: ConflictArbiter {
     /// `streamRemoteSession`'s `.reverted` branch; this keeps the persistent mirror in step even for
     /// sessions that aren't being viewed. Best-effort — a rewrite failure leaves the stale mirror,
     /// which the next epoch-mismatch heal or full refetch overwrites.
-    private func applyPeerRevert(
+    func applyPeerRevert(
         _ sessionID: SessionID, throughSeq: UInt64, revertEpoch: UInt64?, from deviceID: String
     ) async {
         _ = try? await mirrorStore.truncate(
@@ -15231,10 +15238,10 @@ public final class AppStore: ConflictArbiter {
     /// revoked, which stops the dialer's reconnect loop (and with it the relay-presence wake
     /// nudges against a room no boot will ever serve again). `lastSeenAt` can't drive this: it
     /// only updates on connect, so a long-lived connection that drops would look instantly old.
-    private var cloudPeerDisconnectedSince: [String: Date] = [:]
+    var cloudPeerDisconnectedSince: [String: Date] = [:]
     /// Pending delayed prune of aged cloud tombstones; single-flight, re-armed while any
     /// disconnected cloud peer is still inside its grace window.
-    private var cloudTombstonePruneTask: Task<Void, Never>?
+    var cloudTombstonePruneTask: Task<Void, Never>?
     /// How long a disconnected cloud runner identity is kept before its tombstone is revoked —
     /// long enough that a transient relay drop reconnects first (reconnect backoff caps at
     /// 30 s), short enough that dead identities stop being dialed promptly.
@@ -15419,7 +15426,7 @@ public final class AppStore: ConflictArbiter {
     /// Fold a presence update into the cloud-tombstone bookkeeping: stamp a `.cloud` peer the
     /// first time it's observed disconnected, clear it on reconnect, and arm the delayed prune
     /// while any stamp is outstanding. Called from the peer-presence stream.
-    private func trackCloudRunnerDisconnects(_ peers: [PeerClient.PeerPresence]) {
+    func trackCloudRunnerDisconnects(_ peers: [PeerClient.PeerPresence]) {
         var outstanding = false
         for peer in peers where peer.kind == .cloud {
             if peer.connected {
@@ -15581,7 +15588,7 @@ public final class AppStore: ConflictArbiter {
     private var deviceCredentialManifests: [String: DeviceCredentialRecord] = [:]
     /// Per-kind digest of the credential last mirrored back, so only an actual rotation pushes
     /// a `credentialUpdate` (a device's Keychain isn't re-written every sweep).
-    private var credentialMirrorDigests: [CredentialKind: String] = [:]
+    var credentialMirrorDigests: [CredentialKind: String] = [:]
 
     /// A device told the runner what it holds + its sealing key (`ClientMsg.credentialManifest`).
     /// Record it so the runner can mirror a refreshed credential back, and fold its leases into
@@ -15719,7 +15726,7 @@ public final class AppStore: ConflictArbiter {
     /// A runner mirrored a rotated credential back and it was written into this Mac's source of
     /// truth (`credentialUpdate` — HYDRANGEA_RUNNER §6). Log for now; a future slice refreshes
     /// any live sandbox seeding. Hop to the actor so callers can be nonisolated closures.
-    private func noteCredentialUpdateLanded(_ kinds: [CredentialKind]) {
+    func noteCredentialUpdateLanded(_ kinds: [CredentialKind]) {
         lastError = nil  // touch the actor; no user-facing surface yet
         print("nucleic: credential update landed from runner: \(kinds.map(\.rawValue).joined(separator: ", "))")
     }
@@ -16004,11 +16011,11 @@ public final class AppStore: ConflictArbiter {
                 sessionID, throughSeq: throughSeq, revertEpoch: revertEpoch, from: deviceID)
         }
         // Mesh dispatch: route peers' `chatStarted` acks into the requestID correlation map.
-        await client.setChatStartedHandler { [weak self] outcome in
+        await client.setChatStartedHandler { [weak self] outcome, _ in
             await self?.handleChatStarted(outcome)
         }
         // Dispatch-time cloning: route peers' `projectCreated` outcomes likewise.
-        await client.setProjectCreatedHandler { [weak self] outcome in
+        await client.setProjectCreatedHandler { [weak self] outcome, _ in
             await self?.handleProjectCreated(outcome)
         }
         // Do all the actor hops on the *local* client first, before publishing it, so a stop
@@ -16156,7 +16163,7 @@ public final class AppStore: ConflictArbiter {
 
     /// Drive one transcript-sync reconcile pass from the current mesh presence. Proactive backfill
     /// is restricted to LAN/Tailnet holders — the relay stays on-demand only (bandwidth/cost).
-    private func reconcileTranscriptSync() async {
+    func reconcileTranscriptSync() async {
         guard let coordinator = transcriptSyncCoordinator else { return }
         let candidates = meshPeers
             .filter { $0.connected && $0.transport != nil && $0.transport != .relay }
@@ -16247,7 +16254,7 @@ public final class AppStore: ConflictArbiter {
 
     /// Reconcile Hydrangea chains against reachable peers (heads are state — §8.2 step 4). Bulk
     /// backfill stays off the metered relay, exactly like transcript sync.
-    private func reconcileHydrangeaSync() async {
+    func reconcileHydrangeaSync() async {
         let candidates = meshPeers
             .filter { $0.connected && $0.transport != nil && $0.transport != .relay }
             .map(\.deviceID)
@@ -16257,7 +16264,7 @@ public final class AppStore: ConflictArbiter {
 
     /// A peer pushed a Hydrangea head (§8.2 step 1) — chain-sync it, with the other connected
     /// members as fallthrough holders.
-    private func handleHydrangeaHeadPush(_ head: HydrangeaHead, from deviceID: String) async {
+    func handleHydrangeaHeadPush(_ head: HydrangeaHead, from deviceID: String) async {
         let candidates = meshPeers
             .filter { $0.connected && $0.deviceID != deviceID }
             .map(\.deviceID)
@@ -16268,7 +16275,7 @@ public final class AppStore: ConflictArbiter {
     }
 
     /// The §8.4 transport class of a live peer connection (relay = metered, size-limited).
-    private func hydrangeaTransportClass(of peer: String) -> HydrangeaSyncCoordinator.TransportClass {
+    func hydrangeaTransportClass(of peer: String) -> HydrangeaSyncCoordinator.TransportClass {
         meshPeers.first(where: { $0.deviceID == peer })?.transport == .relay ? .relay : .direct
     }
 
@@ -16343,13 +16350,22 @@ public final class AppStore: ConflictArbiter {
     }
 
     public func pairPeerMac(code: String) async throws {
-        guard let peerClient else { throw PeerPairError.meshOffline }
-        // Refresh our own dialable addresses before the pairing hello goes out — the LAN port
-        // isn't bound the instant the server starts, so the snapshot from `startPeerClient` may
-        // be stale; by the time the user pastes a link it's live.
-        await peerClient.setLocalAddresses(await currentLocalAddresses())
-        try await peerClient.pair(with: code)
-        await refreshPairedDevices()
+        switch hydrangeaNodeRollout {
+        case .legacy, .server:
+            guard let peerClient else { throw PeerPairError.meshOffline }
+            // Refresh our own dialable addresses before the pairing hello goes out — the LAN port
+            // isn't bound the instant the server starts, so the snapshot from `startPeerClient` may
+            // be stale; by the time the user pastes a link it's live.
+            await peerClient.setLocalAddresses(await currentLocalAddresses())
+            try await peerClient.pair(with: code)
+            await refreshPairedDevices()
+        case .client, .replicationProducer:
+            // The node owns the outbound client: it republishes local addresses, pairs under its
+            // generation, reconciles, reloads the roster and gossips it — then pushes the new
+            // paired-device list back through `nodePairedDevicesChanged`.
+            guard let hydrangeaNode else { throw PeerPairError.meshOffline }
+            _ = try await hydrangeaNode.joinMesh(with: code)
+        }
     }
 
     /// Begin a pairing window and publish the QR string for the Settings sheet to render.
@@ -16458,10 +16474,25 @@ public final class AppStore: ConflictArbiter {
     /// this Mac's sessions vanish from the others (their connection to us fails its pin check) and
     /// theirs vanish from us. Paired phones are untouched.
     public func leaveMesh() async {
-        for mac in pairedDevices where mac.kind.canOwnSessions {
-            await syncHost?.tombstone(deviceID: mac.deviceID)
-            await mirrorStore.removeSource(mac.deviceID)  // drop its mirrored transcripts too
-            try? await castStore?.removeCasts(origin: mac.deviceID)  // and its mirrored casts
+        // Same rollout split `revokeDevice` uses: past `.legacy` the node owns the paired-device
+        // store and the tombstone path, so the revocation must go through it rather than reaching
+        // around it to `syncHost`.
+        switch hydrangeaNodeRollout {
+        case .legacy:
+            for mac in pairedDevices where mac.kind.canOwnSessions {
+                await syncHost?.tombstone(deviceID: mac.deviceID)
+                await mirrorStore.removeSource(mac.deviceID)  // drop its mirrored transcripts too
+                try? await castStore?.removeCasts(origin: mac.deviceID)  // and its mirrored casts
+            }
+        case .server, .client, .replicationProducer:
+            let departingDeviceIDs = pairedDevices
+                .filter { $0.kind.canOwnSessions }
+                .map(\.deviceID)
+            _ = await hydrangeaNode?.leaveMesh()
+            for deviceID in departingDeviceIDs {
+                await mirrorStore.removeSource(deviceID)
+                try? await castStore?.removeCasts(origin: deviceID)
+            }
         }
         await peerClient?.reconcile()
         await meshPeersChanged()
@@ -18907,16 +18938,29 @@ extension AppStore: SyncHostBridge {
     private func sendCreateProject(
         to hostID: String, gitURL: String, branch: String?, timeout: Duration
     ) async -> ProjectID? {
-        guard let peerClient else { return nil }
         let requestID = UUID().uuidString
         let request = WireCreateProjectRequest(gitURL: gitURL, branch: branch, requestID: requestID)
-        guard await peerClient.sendCommand(.createProject(request), to: hostID) else { return nil }
-        let outcome: WireProjectCreated? = await withCheckedContinuation { continuation in
-            projectCreatedWaiters[requestID] = continuation
-            Task { [weak self] in
-                try? await Task.sleep(for: timeout)
-                self?.projectCreatedWaiters.removeValue(forKey: requestID)?.resume(returning: nil)
+        let outcome: WireProjectCreated?
+        switch hydrangeaNodeRollout {
+        case .legacy, .server:
+            guard let peerClient else { return nil }
+            guard await peerClient.sendCommand(.createProject(request), to: hostID) else {
+                return nil
             }
+            outcome = await withCheckedContinuation { continuation in
+                projectCreatedWaiters[requestID] = continuation
+                Task { [weak self] in
+                    try? await Task.sleep(for: timeout)
+                    self?.projectCreatedWaiters.removeValue(forKey: requestID)?.resume(returning: nil)
+                }
+            }
+        case .client, .replicationProducer:
+            // The node installs the waiter *before* it sends and times out on the same budget,
+            // so the app keeps no waiter map at all under `.client`.
+            guard let hydrangeaNode else { return nil }
+            outcome = try? await hydrangeaNode.createRemoteProject(
+                request, on: hostID,
+                options: HydrangeaRequestOptions(timeoutSeconds: timeout.hydrangeaSeconds))
         }
         if let error = outcome?.error {
             lastError = "\(meshPeers.first { $0.deviceID == hostID }?.label ?? "Mesh host"): \(error)"
@@ -18929,14 +18973,26 @@ extension AppStore: SyncHostBridge {
     private func sendDispatch(
         _ request: StartChatRequest, to hostID: String, timeout: Duration
     ) async -> WireChatStarted? {
-        guard let peerClient, let requestID = request.requestID else { return nil }
-        guard await peerClient.sendCommand(.startChat(request), to: hostID) else { return nil }
-        return await withCheckedContinuation { continuation in
-            chatStartedWaiters[requestID] = continuation
-            Task { [weak self] in
-                try? await Task.sleep(for: timeout)
-                self?.chatStartedWaiters.removeValue(forKey: requestID)?.resume(returning: nil)
+        guard let requestID = request.requestID else { return nil }
+        switch hydrangeaNodeRollout {
+        case .legacy, .server:
+            guard let peerClient else { return nil }
+            guard await peerClient.sendCommand(.startChat(request), to: hostID) else { return nil }
+            return await withCheckedContinuation { continuation in
+                chatStartedWaiters[requestID] = continuation
+                Task { [weak self] in
+                    try? await Task.sleep(for: timeout)
+                    self?.chatStartedWaiters.removeValue(forKey: requestID)?.resume(returning: nil)
+                }
             }
+        case .client, .replicationProducer:
+            // Same idempotency contract as above: the node rejects a duplicate
+            // (generation, peer, requestID) only while its waiter is live, so the caller's
+            // timeout-then-re-send window stays app-side and unchanged.
+            guard let hydrangeaNode else { return nil }
+            return try? await hydrangeaNode.startDispatchedChat(
+                request, on: hostID,
+                options: HydrangeaRequestOptions(timeoutSeconds: timeout.hydrangeaSeconds))
         }
     }
 
@@ -19227,9 +19283,17 @@ extension AppStore: SyncHostBridge {
             if let outcome, let sessionID = outcome.sessionID {
                 // Surface where it landed: refresh the peer's mirrored list, then open the row
                 // (remote routing in `openSessionID.didSet` handles a peer's session).
-                if let peerClient {
-                    _ = await peerClient.sendCommand(.listSessions, to: pick.hostID)
-                    _ = await peerClient.sendCommand(.listDashboard, to: pick.hostID)
+                switch hydrangeaNodeRollout {
+                case .legacy, .server:
+                    if let peerClient {
+                        _ = await peerClient.sendCommand(.listSessions, to: pick.hostID)
+                        _ = await peerClient.sendCommand(.listDashboard, to: pick.hostID)
+                    }
+                case .client, .replicationProducer:
+                    if let lease = hydrangeaNodeClientLease {
+                        _ = await lease.sendCommand(.listSessions, to: pick.hostID)
+                        _ = await lease.sendCommand(.listDashboard, to: pick.hostID)
+                    }
                 }
                 // Remember a Hydrangea Cloud runner landing so the sidebar folds it under this local
                 // project (item 1) and renders it at next launch (item 4). A peer-Mac landing keeps
@@ -19996,7 +20060,7 @@ extension AppStore: SyncHostBridge {
     /// Diagnostics: the peer-presence deltas worth a log row — connects (with the transport the
     /// dial landed on), disconnects (with the dialer's last error, when it kept one), and a live
     /// connection re-forming over a different transport (Wi-Fi ⇄ tailnet ⇄ relay).
-    private func recordMeshPeerChanges(
+    func recordMeshPeerChanges(
         from old: [PeerClient.PeerPresence], to new: [PeerClient.PeerPresence]
     ) {
         let oldByID = Dictionary(old.map { ($0.deviceID, $0) }, uniquingKeysWith: { a, _ in a })

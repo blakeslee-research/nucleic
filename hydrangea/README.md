@@ -32,7 +32,7 @@ is specified in [`docs/HYDRANGEA_SDK_DESIGN.md`](docs/HYDRANGEA_SDK_DESIGN.md).
 | `HydrangeaProtocolTests` | Wire-layer tests, including the golden ABI corpus under `fixtures/protocol-abi/v1`. That corpus is **byte-frozen**: it exists to catch accidental wire changes, so never regenerate it casually — a regenerated fixture that "fixes" a failing test has usually just erased the evidence of a mesh-splitting change. |
 | `HydrangeaCoreTests` | Durability and locking tests. |
 | `HydrangeaMeshTests` | Portable mesh, host, pairing, transport, intelligence-queue, cast/dispatch, and mesh-to-durability wire-loopback tests duplicated from the monorepo. |
-| `HydrangeaNodeTests` | Codable round-trip and pinned-JSON stability tests for the public node contract. |
+| `HydrangeaNodeTests` | Public-contract coding fixtures plus deterministic server/client lifecycle, pairing, and correlated-request race gates. |
 
 ## Building & testing
 
@@ -41,8 +41,8 @@ is specified in [`docs/HYDRANGEA_SDK_DESIGN.md`](docs/HYDRANGEA_SDK_DESIGN.md).
 - `swift package resolve`, `swift build`, `swift test`
 - Historical extraction baseline: 432 tests in 46 suites (348 tests / 36 suites in
   `HydrangeaProtocolTests`; 84 tests / 10 suites in `HydrangeaCoreTests`).
-- Current verified baseline: 560 tests in 62 suites, including 119 tests / 13 suites in
-  `HydrangeaMeshTests`.
+- Current verified baseline: 575 tests in 65 suites, including 119 tests / 13 suites in
+  `HydrangeaMeshTests` and 24 tests / 6 suites in `HydrangeaNodeTests`.
 - Suggested CI command, per monorepo convention: `swift test --disable-automatic-resolution`
 - `Package.resolved` is deliberately committed so that child-repository CI uses a pinned resolution.
 - The **`git` executable is a runtime requirement**: snapshot and restore shell out to `git`.
@@ -181,14 +181,22 @@ mesh/durability seam without adding `HydrangeaCore` to the `HydrangeaMesh` libra
 
 ### HydrangeaNode provenance
 
-Checkpoint 2a keeps the package authoritative and the live monorepo copies byte-convergent after
+Checkpoint 2b keeps the package authoritative and the live monorepo copies byte-convergent after
 the exact target-collapse import rewrites in this table. `HydrangeaMesh`, `HydrangeaCore`, and
 `HydrangeaContinuity` types are already inside monorepo target `NucleicCore`, so the monorepo
 copies do not import those modules back into themselves.
 
 | Monorepo origin | Hydrangea path | Import-line rewrite |
 | --- | --- | --- |
+| `Sources/NucleicCore/Node/Client/HydrangeaClientCompatibilityLease.swift` | `Sources/HydrangeaNode/Client/HydrangeaClientCompatibilityLease.swift` | `import NucleicProtocol` → `import HydrangeaProtocol` + `import HydrangeaMesh`. |
+| `Sources/NucleicCore/Node/Client/HydrangeaClientCorrelation.swift` | `Sources/HydrangeaNode/Client/HydrangeaClientCorrelation.swift` | `import NucleicProtocol` → `import HydrangeaProtocol`. |
+| `Sources/NucleicCore/Node/Client/HydrangeaClientHandlers.swift` | `Sources/HydrangeaNode/Client/HydrangeaClientHandlers.swift` | `import NucleicProtocol` → `import HydrangeaProtocol` + `import HydrangeaMesh`. |
+| `Sources/NucleicCore/Node/Client/HydrangeaClientLifecycle.swift` | `Sources/HydrangeaNode/Client/HydrangeaClientLifecycle.swift` | `import NucleicProtocol` → `import HydrangeaProtocol` + `import HydrangeaMesh`. |
+| `Sources/NucleicCore/Node/Client/HydrangeaClientMembership.swift` | `Sources/HydrangeaNode/Client/HydrangeaClientMembership.swift` | `import NucleicProtocol` → `import HydrangeaProtocol` + `import HydrangeaMesh`. |
+| `Sources/NucleicCore/Node/Client/HydrangeaClientRuntime.swift` | `Sources/HydrangeaNode/Client/HydrangeaClientRuntime.swift` | `import NucleicProtocol` → `import HydrangeaProtocol` + `import HydrangeaMesh`. |
+| `Sources/NucleicCore/Node/HydrangeaCredentialDelegate.swift` | `Sources/HydrangeaNode/HydrangeaCredentialDelegate.swift` | `import NucleicProtocol` → `import HydrangeaProtocol`. |
 | `Sources/NucleicCore/Node/HydrangeaNode.swift` | `Sources/HydrangeaNode/HydrangeaNode.swift` | None. |
+| `Sources/NucleicCore/Node/HydrangeaNodeClient.swift` | `Sources/HydrangeaNode/HydrangeaNodeClient.swift` | `import NucleicProtocol` → `import HydrangeaProtocol` + `import HydrangeaContinuity`. |
 | `Sources/NucleicCore/Node/HydrangeaNodeConfiguration.swift` | `Sources/HydrangeaNode/HydrangeaNodeConfiguration.swift` | `import NucleicProtocol` → `import HydrangeaProtocol`. |
 | `Sources/NucleicCore/Node/HydrangeaHostDelegate.swift` | `Sources/HydrangeaNode/HydrangeaHostDelegate.swift` | `import NucleicProtocol` → `import HydrangeaProtocol` + `import HydrangeaMesh`. |
 | `Sources/NucleicCore/Node/HydrangeaNodeDiagnostics.swift` | `Sources/HydrangeaNode/HydrangeaNodeDiagnostics.swift` | None. |
@@ -198,6 +206,9 @@ copies do not import those modules back into themselves.
 | `Sources/NucleicCore/Node/Server/HydrangeaServerBridgeAdapter.swift` | `Sources/HydrangeaNode/Server/HydrangeaServerBridgeAdapter.swift` | `import NucleicProtocol` → `import HydrangeaProtocol` + `import HydrangeaMesh`. |
 | App integration injects `transcriptsDir`'s parent directly (no monorepo file) | `Sources/HydrangeaNode/Support/LegacyNodePaths.swift` | Extraction shim: standalone fallback for the legacy paired-device-store path; removed in Phase 7. |
 | `Tests/NucleicHydrangeaTests/Node/HydrangeaNodeDTOCodingTests.swift` | `Tests/HydrangeaNodeTests/HydrangeaNodeDTOCodingTests.swift` | `import NucleicProtocol` → `import HydrangeaProtocol`; `@testable import NucleicCore` → `@testable import HydrangeaNode`. |
+| `Tests/NucleicHydrangeaTests/Node/HydrangeaNodeClientRaceTests.swift` | `Tests/HydrangeaNodeTests/HydrangeaNodeClientRaceTests.swift` | `import NucleicProtocol` → `import HydrangeaProtocol` + `import HydrangeaMesh`; `@testable import NucleicCore` → `@testable import HydrangeaNode`. |
+| `Tests/NucleicHydrangeaTests/Node/HydrangeaNodeCorrelationRaceTests.swift` | `Tests/HydrangeaNodeTests/HydrangeaNodeCorrelationRaceTests.swift` | `import NucleicProtocol` → `import HydrangeaProtocol` + `import HydrangeaMesh`; `@testable import NucleicCore` → `@testable import HydrangeaNode`. |
+| `Tests/NucleicHydrangeaTests/Node/HydrangeaNodeOutboundPairingRaceTests.swift` | `Tests/HydrangeaNodeTests/HydrangeaNodeOutboundPairingRaceTests.swift` | `import NucleicProtocol` → `import HydrangeaProtocol` + `import HydrangeaMesh`; `@testable import NucleicCore` → `@testable import HydrangeaNode`. |
 | `Tests/NucleicHydrangeaTests/Node/HydrangeaNodeTestSupport.swift` | `Tests/HydrangeaNodeTests/HydrangeaNodeTestSupport.swift` | `import NucleicProtocol` → `import HydrangeaProtocol` + `import HydrangeaMesh`; `@testable import NucleicCore` → `@testable import HydrangeaNode`. |
 | `Tests/NucleicHydrangeaTests/Node/HydrangeaNodeServerTests.swift` | `Tests/HydrangeaNodeTests/HydrangeaNodeServerTests.swift` | `import NucleicProtocol` → `import HydrangeaProtocol` + `import HydrangeaMesh`; `@testable import NucleicCore` → `@testable import HydrangeaNode`. |
 | `Tests/NucleicHydrangeaTests/Node/HydrangeaNodePairingTests.swift` | `Tests/HydrangeaNodeTests/HydrangeaNodePairingTests.swift` | `import NucleicProtocol` → `import HydrangeaProtocol` + `import HydrangeaMesh`; `@testable import NucleicCore` → `@testable import HydrangeaNode`. |

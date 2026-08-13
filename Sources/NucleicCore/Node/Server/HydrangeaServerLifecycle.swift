@@ -1,10 +1,30 @@
 import Foundation
 import NucleicProtocol
 
-protocol HydrangeaNode2aMigrationHook: Sendable {
+protocol HydrangeaNodeMigrationHook: Sendable {
     func nodeServerDidCommit(_ lease: HydrangeaNodeServerLease) async
-    func nodeServerWillStop(generationID: UInt64) async
+    func nodeClientDidCommit(_ lease: HydrangeaNodeClientCompatibilityLease) async
+    func nodeGenerationWillStop(_ notice: HydrangeaNodeGenerationStopNotice) async
     func nodePairedDevicesChanged(_ devices: [HydrangeaPairedDevice]) async
+
+    // Deprecated internal compatibility requirement. Keeping it dynamically dispatched lets the
+    // 2a `.server` app/test conformers retain their exact stop behavior during the 2b wave.
+    func nodeServerWillStop(generationID: UInt64) async
+}
+
+typealias HydrangeaNode2aMigrationHook = HydrangeaNodeMigrationHook
+
+extension HydrangeaNodeMigrationHook {
+    func nodeClientDidCommit(_ lease: HydrangeaNodeClientCompatibilityLease) async {}
+    func nodeGenerationWillStop(_ notice: HydrangeaNodeGenerationStopNotice) async {
+        await nodeServerWillStop(generationID: notice.generationID)
+    }
+    func nodeServerWillStop(generationID: UInt64) async {}
+}
+
+struct HydrangeaNodeGenerationStopNotice: Sendable {
+    let generationID: UInt64
+    let clientOwnership: HydrangeaNodeClientOwnership
 }
 
 actor HydrangeaNodeServerLease {
@@ -106,8 +126,10 @@ struct HydrangeaNodeServerDependencies: Sendable {
     var hostFactory: HydrangeaHostFactory
     var clock: HydrangeaNodeClock
     var compatibilityBridge: any SyncHostBridge
-    var migrationHook: any HydrangeaNode2aMigrationHook
+    var migrationHook: any HydrangeaNodeMigrationHook
     var supplementalListeners: [any SyncListener]
+    var clientOwnership: HydrangeaNodeClientOwnership = .compatibilityHook
+    var clientDependencies: HydrangeaNodeClientDependencies = .live
 
     static func live(hostDelegate: any HydrangeaHostDelegate) -> Self {
         HydrangeaNodeServerDependencies(
@@ -120,7 +142,7 @@ struct HydrangeaNodeServerDependencies: Sendable {
             hostFactory: .live,
             clock: .continuous,
             compatibilityBridge: HydrangeaHostDelegateBridge(delegate: hostDelegate),
-            migrationHook: HydrangeaNoopNode2aMigrationHook(),
+            migrationHook: HydrangeaNoopNodeMigrationHook(),
             supplementalListeners: [])
     }
 
@@ -135,9 +157,9 @@ struct HydrangeaNodeServerDependencies: Sendable {
     }
 }
 
-private struct HydrangeaNoopNode2aMigrationHook: HydrangeaNode2aMigrationHook {
+private struct HydrangeaNoopNodeMigrationHook: HydrangeaNodeMigrationHook {
     func nodeServerDidCommit(_ lease: HydrangeaNodeServerLease) async {}
-    func nodeServerWillStop(generationID: UInt64) async {}
+    func nodeGenerationWillStop(_ notice: HydrangeaNodeGenerationStopNotice) async {}
     func nodePairedDevicesChanged(_ devices: [HydrangeaPairedDevice]) async {}
 }
 
@@ -304,6 +326,18 @@ extension HydrangeaNode {
                 store: store,
                 host: host)
             await serverDependencies.migrationHook.nodeServerDidCommit(lease)
+            guard currentCommittedServer(expectedGenerationID: generationID) != nil else { continue }
+            guard clientOwnership == .nodeOwned else { return }
+            let clientTask = Task { [weak self] in
+                guard let self else { return }
+                await self.startCommittedClient(
+                    server: committed,
+                    expectedRevision: revision)
+            }
+            startingClientTask = clientTask
+            await clientTask.value
+            startingClientTask = nil
+            guard currentCommittedServer(expectedGenerationID: generationID) != nil else { continue }
             return
         }
     }
@@ -319,11 +353,27 @@ extension HydrangeaNode {
             }
             return
         }
+        let client = committedClient
         committedServer = nil
+        committedClient = nil
+        startingClientGenerationID = nil
         serverTeardownInFlight = true
-        await serverDependencies.migrationHook.nodeServerWillStop(
-            generationID: committed.generationID)
+        let startingClientTask = self.startingClientTask
+        self.startingClientTask = nil
+        startingClientTask?.cancel()
+        await startingClientTask?.value
+        drainCorrelations(generationID: committed.generationID)
+        await cancelAndDrainOutboundPairingTasks(generationID: committed.generationID)
+        await serverDependencies.migrationHook.nodeGenerationWillStop(
+            HydrangeaNodeGenerationStopNotice(
+                generationID: committed.generationID,
+                clientOwnership: clientOwnership))
+        if let client {
+            await stopCommittedClient(client)
+        }
         await serverDependencies.hostFactory.stopHost(committed.host)
+        // SyncHost.stop() above is the sole owner of the committed composite listener stop.
+        // retireCommitted() only cancels transport bookkeeping and the tailnet runtime.
         await committed.transports.retireCommitted()
         serverTeardownInFlight = false
         if publishOff || !desiredRunning {

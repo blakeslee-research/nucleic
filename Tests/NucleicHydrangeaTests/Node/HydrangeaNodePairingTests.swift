@@ -5,6 +5,24 @@ import NucleicProtocol
 
 @Suite("HydrangeaNode pairing lifecycle")
 struct HydrangeaNodePairingTests {
+    @Test("leaveMesh returns only tombstones completed before generation supersession")
+    func leaveMeshReturnsCompletedTombstoneSubset() async {
+        let runtime = NodeTestRuntime(suspension: .leaveMeshTombstone)
+        let node = runtime.makeNode(enabled: [.lan])
+        await node.start()
+        await runtime.store(generation: 1).upsert(nodeTestDevice(id: "mac-a"))
+        await runtime.store(generation: 1).upsert(nodeTestDevice(id: "mac-b"))
+
+        let leave = Task { await node.leaveMesh() }
+        await runtime.gate.waitUntilReached()
+        await node.restartTransports(NodeTestRuntime.selection([.tailnet]))
+        await runtime.gate.release()
+
+        #expect(await leave.value == ["mac-a"])
+        #expect(await runtime.store(generation: 1).tombstones().map(\.deviceID) == ["mac-a"])
+        await node.stop()
+    }
+
     @Test("C: pairing responses and stores are generation-scoped across restart")
     func pairingAcrossRestart() async throws {
         let directory = FileManager.default.temporaryDirectory

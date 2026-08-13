@@ -6,6 +6,12 @@ public enum HydrangeaServerState: String, Codable, Sendable, Equatable, CaseIter
     case running
 }
 
+public enum HydrangeaClientState: String, Codable, Sendable {
+    case off
+    case starting
+    case running
+}
+
 public enum HydrangeaTransportState: String, Codable, Sendable, Equatable, CaseIterable {
     case starting
     case active
@@ -51,6 +57,25 @@ public struct HydrangeaNodeFailure: Error, Codable, Sendable, Equatable {
     public init(code: Code, message: String) {
         self.code = code
         self.message = message
+    }
+}
+
+public struct HydrangeaClientDiagnostics: Codable, Sendable, Equatable {
+    public let state: HydrangeaClientState
+    public let generationID: UInt64?
+    public let peerCount: Int
+    public let lastError: HydrangeaNodeFailure?
+
+    public init(
+        state: HydrangeaClientState,
+        generationID: UInt64? = nil,
+        peerCount: Int,
+        lastError: HydrangeaNodeFailure? = nil
+    ) {
+        self.state = state
+        self.generationID = generationID
+        self.peerCount = peerCount
+        self.lastError = lastError
     }
 }
 
@@ -119,21 +144,34 @@ public struct HydrangeaServerDiagnostics: Codable, Sendable, Equatable {
     }
 }
 
-/// Actor-backed read-only diagnostics facade. Checkpoint 2a exposes the complete server snapshot;
-/// later checkpoints add peer, replication, and store snapshots without changing this method.
+/// Actor-backed read-only diagnostics facade for independently observable server and client
+/// lifecycles. Later checkpoints add replication and store snapshots without changing these APIs.
 public actor HydrangeaDiagnostics {
     private var server: HydrangeaServerDiagnostics
+    private var client: HydrangeaClientDiagnostics
 
-    init(initialSnapshot: HydrangeaServerDiagnostics) {
+    init(
+        initialSnapshot: HydrangeaServerDiagnostics,
+        initialClientSnapshot: HydrangeaClientDiagnostics
+    ) {
         self.server = initialSnapshot
+        self.client = initialClientSnapshot
     }
 
     public func serverSnapshot() -> HydrangeaServerDiagnostics {
         server
     }
 
+    public func clientSnapshot() -> HydrangeaClientDiagnostics {
+        client
+    }
+
     func replaceServerSnapshot(_ snapshot: HydrangeaServerDiagnostics) {
         server = snapshot
+    }
+
+    func replaceClientSnapshot(_ snapshot: HydrangeaClientDiagnostics) {
+        client = snapshot
     }
 }
 

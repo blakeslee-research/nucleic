@@ -5,6 +5,14 @@ import NucleicProtocol
 enum NodeTestSuspension: CaseIterable, Sendable {
     case tailnetLogin
     case hostStart
+    case clientHandlerInstallation
+    case clientStart
+    case outboundPairing
+    case leaveMeshTombstone
+
+    // The pre-2b server gate intentionally ranges only over its original suspension points.
+    // Client and pairing gates enumerate their own relevant cases explicitly.
+    static let allCases: [NodeTestSuspension] = [.tailnetLogin, .hostStart]
 }
 
 actor NodeTestSuspensionGate {
@@ -32,6 +40,98 @@ actor NodeTestSuspensionGate {
         let pending = waiters
         waiters.removeAll()
         for continuation in pending { continuation.resume() }
+    }
+}
+
+actor NodeTestCounterSignal {
+    private var count = 0
+    private var waiters: [(Int, CheckedContinuation<Void, Never>)] = []
+
+    func record() {
+        count += 1
+        let ready = waiters.filter { count >= $0.0 }
+        waiters.removeAll { count >= $0.0 }
+        for (_, continuation) in ready { continuation.resume() }
+    }
+
+    func waitUntilCount(_ expected: Int = 1) async {
+        guard count < expected else { return }
+        await withCheckedContinuation { waiters.append((expected, $0)) }
+    }
+
+    func value() -> Int { count }
+}
+
+actor NodeTestClockProbe {
+    struct Snapshot: Sendable, Equatable {
+        let started: Int
+        let cancelled: Int
+        let completed: Int
+        let outstanding: Int
+    }
+
+    private var started = 0
+    private var cancelled = 0
+    private var completed = 0
+    private var sleepers: [UUID: CheckedContinuation<Void, Error>] = [:]
+    private var arrivalWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
+    private var cancellationWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
+
+    func sleep(_ duration: Duration) async throws {
+        _ = duration
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                started += 1
+                sleepers[id] = continuation
+                let ready = arrivalWaiters.filter { started >= $0.0 }
+                arrivalWaiters.removeAll { started >= $0.0 }
+                for (_, waiter) in ready { waiter.resume() }
+            }
+        } onCancel: {
+            Task { await self.cancel(id) }
+        }
+    }
+
+    func waitUntilSleeping(_ count: Int = 1) async {
+        guard started < count else { return }
+        await withCheckedContinuation { arrivalWaiters.append((count, $0)) }
+    }
+
+    func waitUntilCancelled(_ count: Int = 1) async {
+        guard cancelled < count else { return }
+        await withCheckedContinuation { cancellationWaiters.append((count, $0)) }
+    }
+
+    func releaseOne() {
+        guard let (id, continuation) = sleepers.first else { return }
+        sleepers[id] = nil
+        completed += 1
+        continuation.resume()
+    }
+
+    func releaseAll() {
+        let pending = sleepers
+        sleepers.removeAll()
+        completed += pending.count
+        for continuation in pending.values { continuation.resume() }
+    }
+
+    func snapshot() -> Snapshot {
+        Snapshot(
+            started: started,
+            cancelled: cancelled,
+            completed: completed,
+            outstanding: sleepers.count)
+    }
+
+    private func cancel(_ id: UUID) {
+        guard let continuation = sleepers.removeValue(forKey: id) else { return }
+        cancelled += 1
+        continuation.resume(throwing: CancellationError())
+        let ready = cancellationWaiters.filter { cancelled >= $0.0 }
+        cancellationWaiters.removeAll { cancelled >= $0.0 }
+        for (_, waiter) in ready { waiter.resume() }
     }
 }
 
@@ -153,9 +253,14 @@ final class NodeTestRelayRoomSocket: RelayRoomSocket, @unchecked Sendable {
 
 actor NodeTestCountingPairedStore: PairedDeviceStore {
     private let base: any PairedDeviceStore
+    private let tombstoneGate: NodeTestSuspensionGate?
     private var upsertCalls = 0
+    private var tombstoneCalls = 0
 
-    init(base: any PairedDeviceStore) { self.base = base }
+    init(base: any PairedDeviceStore, tombstoneGate: NodeTestSuspensionGate? = nil) {
+        self.base = base
+        self.tombstoneGate = tombstoneGate
+    }
 
     func device(_ id: String) async -> PairedDevice? { await base.device(id) }
     func all() async -> [PairedDevice] { await base.all() }
@@ -165,10 +270,542 @@ actor NodeTestCountingPairedStore: PairedDeviceStore {
     }
     func remove(_ id: String) async { await base.remove(id) }
     func tombstones() async -> [MeshTombstone] { await base.tombstones() }
-    func tombstone(_ tombstone: MeshTombstone) async { await base.tombstone(tombstone) }
+    func tombstone(_ tombstone: MeshTombstone) async {
+        await base.tombstone(tombstone)
+        tombstoneCalls += 1
+        if tombstoneCalls == 1, let tombstoneGate { await tombstoneGate.wait() }
+    }
     func removeTombstone(_ id: String) async { await base.removeTombstone(id) }
     func isTombstoned(_ id: String) async -> Bool { await base.isTombstoned(id) }
     func recordedUpserts() -> Int { upsertCalls }
+}
+
+enum NodeTestClientHandler: String, CaseIterable, Hashable, Sendable {
+    case meshRoster
+    case runnerPoolCredential
+    case credentials
+    case intelligence
+    case cast
+    case revert
+    case chatStarted
+    case projectCreated
+}
+
+enum NodeTestPairingRace: Sendable {
+    case cancellationWins
+    case commitWins
+}
+
+struct NodeTestSentCommand: Sendable, Equatable {
+    enum Kind: Sendable, Equatable {
+        case chat(requestID: String?)
+        case project(requestID: String?)
+        case other
+    }
+
+    let kind: Kind
+    let deviceID: String
+    let chatWaitersAtSend: Int
+    let projectWaitersAtSend: Int
+}
+
+final class NodeTestPeerClientRuntime: HydrangeaPeerClientRuntime, @unchecked Sendable {
+    struct Snapshot: Sendable {
+        let generationID: UInt64
+        let storeIdentity: ObjectIdentifier
+        let storeLoadCalls: Int
+        let loadedDeviceIDs: [String]
+        let handlerInstallationEntries: Int
+        let handlerInstallationCompletions: Int
+        let installedHandlers: Set<NodeTestClientHandler>
+        let handlersAtStart: Set<NodeTestClientHandler>
+        let startEntries: Int
+        let startCalls: Int
+        let stopCalls: Int
+        let published: Bool
+        let isLive: Bool
+        let presenceEmissions: Int
+        let pairAttempts: Int
+        let committedPins: [String]
+        let reconcileCalls: Int
+        let sentCommands: [NodeTestSentCommand]
+        let localAddressUpdates: [PeerAddresses?]
+        let pathChanges: Int
+    }
+
+    let generationID: UInt64
+    let storeIdentity: ObjectIdentifier
+
+    private let store: any PairedDeviceStore
+    private let suspension: NodeTestSuspension?
+    private let gate: NodeTestSuspensionGate
+    private let pairingRace: NodeTestPairingRace
+    private let pairingDevice: PairedDevice
+    private let waiterCounts: @Sendable () async -> (Int, Int)
+    private let sendShouldSucceed: @Sendable () -> Bool
+    private let recordLifecycle: @Sendable (String) -> Void
+    private let sendSignal: NodeTestCounterSignal
+    private let lock = NSLock()
+    private let presenceStream: AsyncStream<[PeerClient.PeerPresence]>
+    private let presenceContinuation: AsyncStream<[PeerClient.PeerPresence]>.Continuation
+
+    private var storeLoadCalls = 1
+    private var loadedDevices: [PairedDevice]
+    private var handlerInstallationEntries = 0
+    private var handlerInstallationCompletions = 0
+    private var installedHandlers: Set<NodeTestClientHandler> = []
+    private var handlersAtStart: Set<NodeTestClientHandler> = []
+    private var startEntries = 0
+    private var startCalls = 0
+    private var stopCalls = 0
+    private var published = false
+    private var presenceEmissions = 0
+    private var pairAttempts = 0
+    private var committedPins: [String] = []
+    private var reconcileCalls = 0
+    private var sentCommands: [NodeTestSentCommand] = []
+    private var localAddressUpdates: [PeerAddresses?] = []
+    private var pathChanges = 0
+    private var meshRosterHandler: (@Sendable (MeshRosterPush, String) async -> Void)?
+    private var chatStartedHandler: (@Sendable (WireChatStarted, String) async -> Void)?
+    private var projectCreatedHandler: (@Sendable (WireProjectCreated, String) async -> Void)?
+
+    init(
+        generationID: UInt64,
+        store: any PairedDeviceStore,
+        loadedDevices: [PairedDevice],
+        suspension: NodeTestSuspension?,
+        gate: NodeTestSuspensionGate,
+        pairingRace: NodeTestPairingRace,
+        pairingDevice: PairedDevice,
+        waiterCounts: @escaping @Sendable () async -> (Int, Int),
+        sendShouldSucceed: @escaping @Sendable () -> Bool,
+        recordLifecycle: @escaping @Sendable (String) -> Void,
+        sendSignal: NodeTestCounterSignal
+    ) {
+        let channel = AsyncStream<[PeerClient.PeerPresence]>.makeStream()
+        self.generationID = generationID
+        self.storeIdentity = ObjectIdentifier(store as AnyObject)
+        self.store = store
+        self.loadedDevices = loadedDevices
+        self.suspension = suspension
+        self.gate = gate
+        self.pairingRace = pairingRace
+        self.pairingDevice = pairingDevice
+        self.waiterCounts = waiterCounts
+        self.sendShouldSucceed = sendShouldSucceed
+        self.recordLifecycle = recordLifecycle
+        self.sendSignal = sendSignal
+        self.presenceStream = channel.stream
+        self.presenceContinuation = channel.continuation
+    }
+
+    func setMeshRosterHandler(
+        _ handler: @escaping @Sendable (MeshRosterPush, String) async -> Void
+    ) async {
+        lock.nodeTestWithLock {
+            handlerInstallationEntries += 1
+            meshRosterHandler = handler
+        }
+        if suspension == .clientHandlerInstallation, generationID == 1 { await gate.wait() }
+        completeHandler(.meshRoster)
+    }
+
+    func setRunnerPoolCredentialHandler(
+        _ handler: @escaping @Sendable (WireRunnerPoolCredential) async -> Void
+    ) async {
+        _ = handler
+        enterAndCompleteHandler(.runnerPoolCredential)
+    }
+
+    func setCredentialHandlers(
+        manifest: @escaping @Sendable () async -> CredentialManifest?,
+        seal: @escaping @Sendable (WireCredentialNeed) async -> SealedCredentialEnvelope?,
+        landUpdate: @escaping @Sendable (SealedCredentialEnvelope) async -> Void,
+        landRevocation: @escaping @Sendable ([CredentialTombstone], String) async -> Void
+    ) async {
+        _ = manifest
+        _ = seal
+        _ = landUpdate
+        _ = landRevocation
+        enterAndCompleteHandler(.credentials)
+    }
+
+    func setIntelligenceExecutor(
+        _ handler: @escaping @Sendable (WireIntelligenceRequest) async -> WireIntelligenceResult
+    ) async {
+        _ = handler
+        enterAndCompleteHandler(.intelligence)
+    }
+
+    func setCastHandlers(
+        cursors: @escaping @Sendable () async -> [CastCursor],
+        ingest: @escaping @Sendable (PeerClient.PeerCastEvent, String) async -> Void
+    ) async {
+        _ = cursors
+        _ = ingest
+        enterAndCompleteHandler(.cast)
+    }
+
+    func setRevertHandler(
+        _ handler: @escaping @Sendable (SessionID, UInt64, UInt64?, String) async -> Void
+    ) async {
+        _ = handler
+        enterAndCompleteHandler(.revert)
+    }
+
+    func setChatStartedHandler(
+        _ handler: @escaping @Sendable (WireChatStarted, String) async -> Void
+    ) async {
+        lock.nodeTestWithLock { chatStartedHandler = handler }
+        enterAndCompleteHandler(.chatStarted)
+    }
+
+    func setProjectCreatedHandler(
+        _ handler: @escaping @Sendable (WireProjectCreated, String) async -> Void
+    ) async {
+        lock.nodeTestWithLock { projectCreatedHandler = handler }
+        enterAndCompleteHandler(.projectCreated)
+    }
+
+    func setLocalAddresses(_ addresses: PeerAddresses?) async {
+        lock.nodeTestWithLock { localAddressUpdates.append(addresses) }
+    }
+
+    func start() async throws -> AsyncStream<[PeerClient.PeerPresence]> {
+        lock.nodeTestWithLock {
+            startEntries += 1
+            handlersAtStart = installedHandlers
+        }
+        if suspension == .clientStart, generationID == 1 { await gate.wait() }
+        let initial = lock.nodeTestWithLock { () -> [PeerClient.PeerPresence] in
+            startCalls += 1
+            if !loadedDevices.isEmpty { reconcileCalls += 1 }
+            return loadedDevices.map(Self.presence)
+        }
+        recordLifecycle("client-start:\(generationID)")
+        presenceContinuation.yield(initial)
+        return presenceStream
+    }
+
+    func stop() async {
+        lock.nodeTestWithLock { stopCalls += 1 }
+        recordLifecycle("client-stop:\(generationID)")
+        presenceContinuation.finish()
+    }
+
+    func presences() async -> [PeerClient.PeerPresence] {
+        lock.nodeTestWithLock { loadedDevices.map(Self.presence) }
+    }
+
+    func reconcile() async { lock.nodeTestWithLock { reconcileCalls += 1 } }
+
+    func pair(with code: String) async throws -> PeerClient.PeerPresence {
+        _ = code
+        lock.nodeTestWithLock { pairAttempts += 1 }
+        switch pairingRace {
+        case .cancellationWins:
+            if suspension == .outboundPairing { await gate.wait() }
+            try Task.checkCancellation()
+            await commitPairingPin()
+        case .commitWins:
+            await commitPairingPin()
+            if suspension == .outboundPairing { await gate.wait() }
+        }
+        recordLifecycle("pair-complete:\(generationID)")
+        return Self.presence(pairingDevice)
+    }
+
+    func pushRoster(_ push: MeshRosterPush) async { _ = push }
+    func pushCredentialRevocation(_ tombstones: [CredentialTombstone]) async { _ = tombstones }
+    func networkPathChanged() async { lock.nodeTestWithLock { pathChanges += 1 } }
+
+    func openRemoteSession(
+        _ sessionID: SessionID,
+        on deviceID: String,
+        sinceSeq: UInt64?
+    ) async -> AsyncStream<PeerClient.RemoteSessionUpdate> {
+        _ = sessionID
+        _ = deviceID
+        _ = sinceSeq
+        return AsyncStream { $0.finish() }
+    }
+
+    func closeRemoteSession() async {}
+    func sendRemoteInput(
+        _ input: AgentInput,
+        to sessionID: SessionID,
+        on deviceID: String
+    ) async {
+        _ = input
+        _ = sessionID
+        _ = deviceID
+    }
+    func respondRemoteApproval(
+        _ id: ApprovalID,
+        _ decision: Decision,
+        on deviceID: String
+    ) async {
+        _ = id
+        _ = decision
+        _ = deviceID
+    }
+
+    func sendCommand(_ message: ClientMsg, to deviceID: String) async -> Bool {
+        let counts = await waiterCounts()
+        let kind: NodeTestSentCommand.Kind
+        switch message {
+        case .startChat(let request): kind = .chat(requestID: request.requestID)
+        case .createProject(let request): kind = .project(requestID: request.requestID)
+        default: kind = .other
+        }
+        lock.nodeTestWithLock {
+            sentCommands.append(NodeTestSentCommand(
+                kind: kind,
+                deviceID: deviceID,
+                chatWaitersAtSend: counts.0,
+                projectWaitersAtSend: counts.1))
+        }
+        await sendSignal.record()
+        return sendShouldSucceed()
+    }
+
+    func fetchTranscript(
+        _ sessionID: SessionID,
+        afterSeq: UInt64,
+        from deviceID: String
+    ) async -> AsyncStream<PeerClient.TranscriptFetchUpdate> {
+        _ = sessionID
+        _ = afterSeq
+        _ = deviceID
+        return AsyncStream { continuation in
+            continuation.yield(.disconnected)
+            continuation.finish()
+        }
+    }
+
+    func openCompatibilityTransferChannel(to deviceID: String) async -> (any TransferChannel)? {
+        _ = deviceID
+        return nil
+    }
+    func closeTransferChannel(to deviceID: String) async { _ = deviceID }
+    func setHydrangeaHeadObserver(
+        _ observer: @escaping @Sendable (HydrangeaHead, String) async -> Void
+    ) async { _ = observer }
+    func fetchHydrangeaHeads(
+        projectUUID: UUID?,
+        from deviceID: String
+    ) async -> [HydrangeaHead]? {
+        _ = projectUUID
+        _ = deviceID
+        return nil
+    }
+    func fetchHydrangeaManifests(
+        ids: [String],
+        projectUUID: UUID,
+        from deviceID: String
+    ) async -> [String: Data] {
+        _ = ids
+        _ = projectUUID
+        _ = deviceID
+        return [:]
+    }
+    func fetchHydrangeaShards(
+        ids: [String],
+        projectUUID: UUID,
+        from deviceID: String
+    ) async -> [String: Data] {
+        _ = ids
+        _ = projectUUID
+        _ = deviceID
+        return [:]
+    }
+    func hydrangeaLockAcquire(
+        projectUUID: UUID,
+        domainRef: String,
+        sessionID: String,
+        paths: [String],
+        from deviceID: String,
+        onQueued: @escaping @Sendable () -> Void
+    ) async -> HydrangeaLockDecisionMsg.Outcome? {
+        _ = projectUUID
+        _ = domainRef
+        _ = sessionID
+        _ = paths
+        _ = deviceID
+        _ = onQueued
+        return nil
+    }
+    func hydrangeaLockRelease(
+        projectUUID: UUID,
+        domainRef: String,
+        sessionID: String,
+        paths: [String]?,
+        requiredHeads: [HydrangeaHead],
+        from deviceID: String
+    ) async -> Bool {
+        _ = projectUUID
+        _ = domainRef
+        _ = sessionID
+        _ = paths
+        _ = requiredHeads
+        _ = deviceID
+        return false
+    }
+    func refreshAfterWake(reconnectStaleTransports: Bool) async {
+        _ = reconnectStaleTransports
+    }
+
+    func emitPresence(_ presences: [PeerClient.PeerPresence]) {
+        lock.nodeTestWithLock { presenceEmissions += 1 }
+        presenceContinuation.yield(presences)
+    }
+
+    func emitChatStarted(_ outcome: WireChatStarted, from deviceID: String) async {
+        let handler = lock.nodeTestWithLock { chatStartedHandler }
+        await handler?(outcome, deviceID)
+    }
+
+    func emitProjectCreated(_ outcome: WireProjectCreated, from deviceID: String) async {
+        let handler = lock.nodeTestWithLock { projectCreatedHandler }
+        await handler?(outcome, deviceID)
+    }
+
+    func markPublished() { lock.nodeTestWithLock { published = true } }
+
+    func snapshot() -> Snapshot {
+        lock.nodeTestWithLock {
+            Snapshot(
+                generationID: generationID,
+                storeIdentity: storeIdentity,
+                storeLoadCalls: storeLoadCalls,
+                loadedDeviceIDs: loadedDevices.map(\.deviceID).sorted(),
+                handlerInstallationEntries: handlerInstallationEntries,
+                handlerInstallationCompletions: handlerInstallationCompletions,
+                installedHandlers: installedHandlers,
+                handlersAtStart: handlersAtStart,
+                startEntries: startEntries,
+                startCalls: startCalls,
+                stopCalls: stopCalls,
+                published: published,
+                isLive: published && stopCalls == 0,
+                presenceEmissions: presenceEmissions,
+                pairAttempts: pairAttempts,
+                committedPins: committedPins,
+                reconcileCalls: reconcileCalls,
+                sentCommands: sentCommands,
+                localAddressUpdates: localAddressUpdates,
+                pathChanges: pathChanges)
+        }
+    }
+
+    private func enterAndCompleteHandler(_ handler: NodeTestClientHandler) {
+        lock.nodeTestWithLock { handlerInstallationEntries += 1 }
+        completeHandler(handler)
+    }
+
+    private func completeHandler(_ handler: NodeTestClientHandler) {
+        lock.nodeTestWithLock {
+            installedHandlers.insert(handler)
+            handlerInstallationCompletions += 1
+        }
+    }
+
+    private func commitPairingPin() async {
+        await store.upsert(pairingDevice)
+        lock.nodeTestWithLock {
+            committedPins.append(pairingDevice.deviceID)
+            loadedDevices.removeAll { $0.deviceID == pairingDevice.deviceID }
+            loadedDevices.append(pairingDevice)
+        }
+        recordLifecycle("pair-pin:\(generationID)")
+    }
+
+    private static func presence(_ device: PairedDevice) -> PeerClient.PeerPresence {
+        PeerClient.PeerPresence(
+            deviceID: device.deviceID,
+            label: device.label,
+            kind: device.kind,
+            connected: true,
+            grantedScope: device.scope)
+    }
+}
+
+final class NodeTestLANDiscoveryRuntime: HydrangeaLANDiscoveryRuntime, @unchecked Sendable {
+    struct Snapshot: Sendable, Equatable {
+        let generationID: UInt64
+        let startCalls: Int
+        let stopCalls: Int
+    }
+
+    let generationID: UInt64
+    private let recordLifecycle: @Sendable (String) -> Void
+    private let lock = NSLock()
+    private var startCalls = 0
+    private var stopCalls = 0
+
+    init(generationID: UInt64, recordLifecycle: @escaping @Sendable (String) -> Void) {
+        self.generationID = generationID
+        self.recordLifecycle = recordLifecycle
+    }
+
+    func start() async {
+        lock.nodeTestWithLock { startCalls += 1 }
+        recordLifecycle("browser-start:\(generationID)")
+    }
+    func stop() async {
+        lock.nodeTestWithLock { stopCalls += 1 }
+        recordLifecycle("browser-stop:\(generationID)")
+    }
+    func endpoint(forFingerprint fingerprint: String) async -> PeerEndpoint? {
+        _ = fingerprint
+        return nil
+    }
+    func snapshot() -> Snapshot {
+        lock.nodeTestWithLock {
+            Snapshot(generationID: generationID, startCalls: startCalls, stopCalls: stopCalls)
+        }
+    }
+}
+
+final class NodeTestPathMonitorRuntime: HydrangeaPathMonitorRuntime, @unchecked Sendable {
+    struct Snapshot: Sendable, Equatable {
+        let generationID: UInt64
+        let startCalls: Int
+        let stopCalls: Int
+    }
+
+    let generationID: UInt64
+    private let onChange: @Sendable () -> Void
+    private let recordLifecycle: @Sendable (String) -> Void
+    private let lock = NSLock()
+    private var startCalls = 0
+    private var stopCalls = 0
+
+    init(
+        generationID: UInt64,
+        onChange: @escaping @Sendable () -> Void,
+        recordLifecycle: @escaping @Sendable (String) -> Void
+    ) {
+        self.generationID = generationID
+        self.onChange = onChange
+        self.recordLifecycle = recordLifecycle
+    }
+
+    func start() async {
+        lock.nodeTestWithLock { startCalls += 1 }
+        recordLifecycle("path-start:\(generationID)")
+    }
+    func stop() async {
+        lock.nodeTestWithLock { stopCalls += 1 }
+        recordLifecycle("path-stop:\(generationID)")
+    }
+    func emitChange() { onChange() }
+    func snapshot() -> Snapshot {
+        lock.nodeTestWithLock {
+            Snapshot(generationID: generationID, startCalls: startCalls, stopCalls: stopCalls)
+        }
+    }
 }
 
 actor NodeTestHostDelegate: HydrangeaHostDelegate {
@@ -265,6 +902,13 @@ final class NodeTestRuntime: HydrangeaNode2aMigrationHook, @unchecked Sendable {
         let hosts: [HostSnapshot]
         let listeners: [NodeTestListener.Snapshot]
         let committedGenerationIDs: [UInt64]
+        let committedClientGenerationIDs: [UInt64]
+        let clients: [NodeTestPeerClientRuntime.Snapshot]
+        let discoveries: [NodeTestLANDiscoveryRuntime.Snapshot]
+        let pathMonitors: [NodeTestPathMonitorRuntime.Snapshot]
+        let outstandingChatWaiters: Int
+        let outstandingProjectWaiters: Int
+        let lifecycle: [String]
         let tailnetStopCalls: Int
         let storeInstanceCount: Int
     }
@@ -282,29 +926,50 @@ final class NodeTestRuntime: HydrangeaNode2aMigrationHook, @unchecked Sendable {
 
     let delegate = NodeTestHostDelegate()
     let gate = NodeTestSuspensionGate()
+    let sendSignal = NodeTestCounterSignal()
+    let clientCommitSignal = NodeTestCounterSignal()
+    let timeoutClock: NodeTestClockProbe?
     private let suspension: NodeTestSuspension?
     private let listenerModes: [ListenerTransport: NodeTestListener.Mode]
     private let pairedStoreURL: URL?
     private let relayInitialFailure: String?
+    private let clientOwnership: HydrangeaNodeClientOwnership
+    private let pairingRace: NodeTestPairingRace
+    private let pairingDevice: PairedDevice
     private let lock = NSLock()
     private let identity = DeviceIdentity()
+    private weak var node: HydrangeaNode?
     private var hosts: [HostRecord] = []
     private var listeners: [NodeTestListener] = []
     private var committedGenerationIDs: [UInt64] = []
+    private var committedClientGenerationIDs: [UInt64] = []
+    private var clients: [NodeTestPeerClientRuntime] = []
+    private var discoveries: [NodeTestLANDiscoveryRuntime] = []
+    private var pathMonitors: [NodeTestPathMonitorRuntime] = []
+    private var lifecycle: [String] = []
     private var pairedDevicePublications: [[HydrangeaPairedDevice]] = []
     private var tailnetStopCalls = 0
     private var storeInstanceCount = 0
+    private var sendSucceeds = true
 
     init(
         suspension: NodeTestSuspension? = nil,
         listenerModes: [ListenerTransport: NodeTestListener.Mode] = [:],
         pairedStoreURL: URL? = nil,
-        relayInitialFailure: String? = nil
+        relayInitialFailure: String? = nil,
+        clientOwnership: HydrangeaNodeClientOwnership = .compatibilityHook,
+        pairingRace: NodeTestPairingRace = .cancellationWins,
+        pairingDevice: PairedDevice = nodeTestDevice(id: "node-test-paired-device"),
+        timeoutClock: NodeTestClockProbe? = nil
     ) {
         self.suspension = suspension
         self.listenerModes = listenerModes
         self.pairedStoreURL = pairedStoreURL
         self.relayInitialFailure = relayInitialFailure
+        self.clientOwnership = clientOwnership
+        self.pairingRace = pairingRace
+        self.pairingDevice = pairingDevice
+        self.timeoutClock = timeoutClock
     }
 
     func makeNode(enabled: Set<ListenerTransport>) -> HydrangeaNode {
@@ -350,14 +1015,30 @@ final class NodeTestRuntime: HydrangeaNode2aMigrationHook, @unchecked Sendable {
                 stopHost: { [self] host in recordHostStop(host) }),
             clock: HydrangeaNodeClock(
                 now: { Date(timeIntervalSince1970: 1_704_164_645) },
-                sleep: { duration in try await Task.sleep(for: duration) }),
+                sleep: { [timeoutClock] duration in
+                    if let timeoutClock { try await timeoutClock.sleep(duration) }
+                    else { try await Task.sleep(for: duration) }
+                }),
             compatibilityBridge: HydrangeaHostDelegateBridge(delegate: delegate),
             migrationHook: self,
-            supplementalListeners: [])
-        return HydrangeaNode(
+            supplementalListeners: [],
+            clientOwnership: clientOwnership,
+            clientDependencies: HydrangeaNodeClientDependencies(
+                peerRuntimeFactory: HydrangeaPeerRuntimeFactory { [self] generationID, _, store, _, _ in
+                    try await makePeerRuntime(generationID: generationID, store: store)
+                },
+                discoveryFactory: HydrangeaLANDiscoveryFactory { [self] generationID in
+                    makeDiscovery(generationID: generationID)
+                },
+                pathMonitorFactory: HydrangeaPathMonitorFactory { [self] generationID, onChange in
+                    makePathMonitor(generationID: generationID, onChange: onChange)
+                }))
+        let node = HydrangeaNode(
             configuration: Self.configuration(enabled: enabled),
             delegates: HydrangeaNode.Delegates(host: delegate),
             serverDependencies: dependencies)
+        lock.nodeTestWithLock { self.node = node }
+        return node
     }
 
     static func selection(_ enabled: Set<ListenerTransport>) -> TransportSelection {
@@ -383,6 +1064,11 @@ final class NodeTestRuntime: HydrangeaNode2aMigrationHook, @unchecked Sendable {
                 },
                 listeners,
                 committedGenerationIDs,
+                committedClientGenerationIDs,
+                clients,
+                discoveries,
+                pathMonitors,
+                lifecycle,
                 tailnetStopCalls,
                 storeInstanceCount)
         }
@@ -390,8 +1076,41 @@ final class NodeTestRuntime: HydrangeaNode2aMigrationHook, @unchecked Sendable {
             hosts: values.0,
             listeners: values.1.map { $0.snapshot() },
             committedGenerationIDs: values.2,
-            tailnetStopCalls: values.3,
-            storeInstanceCount: values.4)
+            committedClientGenerationIDs: values.3,
+            clients: values.4.map { $0.snapshot() },
+            discoveries: values.5.map { $0.snapshot() },
+            pathMonitors: values.6.map { $0.snapshot() },
+            outstandingChatWaiters: 0,
+            outstandingProjectWaiters: 0,
+            lifecycle: values.7,
+            tailnetStopCalls: values.8,
+            storeInstanceCount: values.9)
+    }
+
+    func snapshotWithNodeState() async -> Snapshot {
+        let counts = await correlationCounts()
+        let base = snapshot()
+        return Snapshot(
+            hosts: base.hosts,
+            listeners: base.listeners,
+            committedGenerationIDs: base.committedGenerationIDs,
+            committedClientGenerationIDs: base.committedClientGenerationIDs,
+            clients: base.clients,
+            discoveries: base.discoveries,
+            pathMonitors: base.pathMonitors,
+            outstandingChatWaiters: counts.0,
+            outstandingProjectWaiters: counts.1,
+            lifecycle: base.lifecycle,
+            tailnetStopCalls: base.tailnetStopCalls,
+            storeInstanceCount: base.storeInstanceCount)
+    }
+
+    func client(generation: Int) -> NodeTestPeerClientRuntime {
+        lock.nodeTestWithLock { clients[generation - 1] }
+    }
+
+    func setSendSucceeds(_ value: Bool) {
+        lock.nodeTestWithLock { sendSucceeds = value }
     }
 
     func bridge(generation: Int) -> HydrangeaServerBridgeAdapter {
@@ -418,6 +1137,16 @@ final class NodeTestRuntime: HydrangeaNode2aMigrationHook, @unchecked Sendable {
         lock.nodeTestWithLock { committedGenerationIDs.append(lease.generationID) }
     }
 
+    func nodeClientDidCommit(_ lease: HydrangeaNodeClientCompatibilityLease) async {
+        let client = lock.nodeTestWithLock { () -> NodeTestPeerClientRuntime? in
+            committedClientGenerationIDs.append(lease.generationID)
+            lifecycle.append("client-published:\(lease.generationID)")
+            return clients.first { $0.generationID == lease.generationID }
+        }
+        client?.markPublished()
+        await clientCommitSignal.record()
+    }
+
     func nodeServerWillStop(generationID: UInt64) async {}
 
     func nodePairedDevicesChanged(_ devices: [HydrangeaPairedDevice]) async {
@@ -427,8 +1156,13 @@ final class NodeTestRuntime: HydrangeaNode2aMigrationHook, @unchecked Sendable {
     private func makeStore(url: URL?) -> any PairedDeviceStore {
         let base: any PairedDeviceStore = url.map(FilePairedDeviceStore.init(url:))
             ?? InMemoryPairedDeviceStore()
-        let store = NodeTestCountingPairedStore(base: base)
-        lock.nodeTestWithLock { storeInstanceCount += 1 }
+        let store = NodeTestCountingPairedStore(
+            base: base,
+            tombstoneGate: suspension == .leaveMeshTombstone ? gate : nil)
+        lock.nodeTestWithLock {
+            storeInstanceCount += 1
+            lifecycle.append("store-constructed:\(storeInstanceCount)")
+        }
         return store
     }
 
@@ -476,6 +1210,7 @@ final class NodeTestRuntime: HydrangeaNode2aMigrationHook, @unchecked Sendable {
         let listener = lock.nodeTestWithLock { () -> (any SyncListener)? in
             let index = hosts.firstIndex { $0.host === host }!
             hosts[index].stopCalls += 1
+            lifecycle.append("host-stop:\(hosts[index].generation)")
             hosts[index].connections = nil
             defer { hosts[index].listener = nil }
             return hosts[index].listener
@@ -526,6 +1261,60 @@ final class NodeTestRuntime: HydrangeaNode2aMigrationHook, @unchecked Sendable {
 
     private func recordTailnetStop() {
         lock.nodeTestWithLock { tailnetStopCalls += 1 }
+    }
+
+    private func makePeerRuntime(
+        generationID: UInt64,
+        store: any PairedDeviceStore
+    ) async throws -> any HydrangeaPeerClientRuntime {
+        let loadedDevices = await store.all()
+        let runtime = NodeTestPeerClientRuntime(
+            generationID: generationID,
+            store: store,
+            loadedDevices: loadedDevices,
+            suspension: suspension,
+            gate: gate,
+            pairingRace: pairingRace,
+            pairingDevice: pairingDevice,
+            waiterCounts: { [weak self] in await self?.correlationCounts() ?? (0, 0) },
+            sendShouldSucceed: { [weak self] in
+                self?.lock.nodeTestWithLock { self?.sendSucceeds ?? false } ?? false
+            },
+            recordLifecycle: { [weak self] value in
+                self?.lock.nodeTestWithLock { self?.lifecycle.append(value) }
+            },
+            sendSignal: sendSignal)
+        lock.nodeTestWithLock { clients.append(runtime) }
+        return runtime
+    }
+
+    private func makeDiscovery(generationID: UInt64) -> any HydrangeaLANDiscoveryRuntime {
+        let discovery = NodeTestLANDiscoveryRuntime(
+            generationID: generationID,
+            recordLifecycle: { [weak self] value in
+                self?.lock.nodeTestWithLock { self?.lifecycle.append(value) }
+            })
+        lock.nodeTestWithLock { discoveries.append(discovery) }
+        return discovery
+    }
+
+    private func makePathMonitor(
+        generationID: UInt64,
+        onChange: @escaping @Sendable () -> Void
+    ) -> any HydrangeaPathMonitorRuntime {
+        let monitor = NodeTestPathMonitorRuntime(
+            generationID: generationID,
+            onChange: onChange,
+            recordLifecycle: { [weak self] value in
+                self?.lock.nodeTestWithLock { self?.lifecycle.append(value) }
+            })
+        lock.nodeTestWithLock { pathMonitors.append(monitor) }
+        return monitor
+    }
+
+    private func correlationCounts() async -> (Int, Int) {
+        guard let node = lock.nodeTestWithLock({ node }) else { return (0, 0) }
+        return await (node.chatStartedWaiters.count, node.projectCreatedWaiters.count)
     }
 }
 
@@ -633,6 +1422,92 @@ final class NodeTestRealSyncHostRuntime: HydrangeaNode2aMigrationHook, @unchecke
 
     func nodeServerWillStop(generationID: UInt64) async {}
     func nodePairedDevicesChanged(_ devices: [HydrangeaPairedDevice]) async {}
+}
+
+actor NodeTestEventLog {
+    private var events: [HydrangeaNode.Event] = []
+    private var peerSnapshotCount = 0
+    private var dispatchOutcomeCount = 0
+    private var peerWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
+    private var outcomeWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
+    private var deviceWaiters: [(String, CheckedContinuation<Void, Never>)] = []
+
+    func record(_ event: HydrangeaNode.Event) {
+        events.append(event)
+        switch event {
+        case .peersChanged:
+            peerSnapshotCount += 1
+            let ready = peerWaiters.filter { peerSnapshotCount >= $0.0 }
+            peerWaiters.removeAll { peerSnapshotCount >= $0.0 }
+            for (_, continuation) in ready { continuation.resume() }
+            let devices = Set(events.compactMap { event -> HydrangeaPeerSnapshot? in
+                guard case .peersChanged(let snapshot) = event else { return nil }
+                return snapshot
+            }.flatMap(\.peers).map(\.deviceID))
+            let readyDevices = deviceWaiters.filter { devices.contains($0.0) }
+            deviceWaiters.removeAll { devices.contains($0.0) }
+            for (_, continuation) in readyDevices { continuation.resume() }
+        case .dispatchOutcome:
+            dispatchOutcomeCount += 1
+            let ready = outcomeWaiters.filter { dispatchOutcomeCount >= $0.0 }
+            outcomeWaiters.removeAll { dispatchOutcomeCount >= $0.0 }
+            for (_, continuation) in ready { continuation.resume() }
+        default:
+            break
+        }
+    }
+
+    func waitForPeerSnapshots(_ count: Int) async {
+        guard peerSnapshotCount < count else { return }
+        await withCheckedContinuation { peerWaiters.append((count, $0)) }
+    }
+
+    func waitForDispatchOutcomes(_ count: Int) async {
+        guard dispatchOutcomeCount < count else { return }
+        await withCheckedContinuation { outcomeWaiters.append((count, $0)) }
+    }
+
+    func waitForPeer(deviceID: String) async {
+        let exists = events.contains { event in
+            guard case .peersChanged(let snapshot) = event else { return false }
+            return snapshot.peers.contains { $0.deviceID == deviceID }
+        }
+        guard !exists else { return }
+        await withCheckedContinuation { deviceWaiters.append((deviceID, $0)) }
+    }
+
+    func snapshot() -> [HydrangeaNode.Event] { events }
+    func peerSnapshots() -> [HydrangeaPeerSnapshot] {
+        events.compactMap {
+            guard case .peersChanged(let snapshot) = $0 else { return nil }
+            return snapshot
+        }
+    }
+    func dispatchOutcomes() -> [HydrangeaDispatchOutcome] {
+        events.compactMap {
+            guard case .dispatchOutcome(let outcome) = $0 else { return nil }
+            return outcome
+        }
+    }
+}
+
+actor NodeTestCompletionProbe {
+    private var completions = 0
+    private var waiters: [(Int, CheckedContinuation<Void, Never>)] = []
+
+    func record() {
+        completions += 1
+        let ready = waiters.filter { completions >= $0.0 }
+        waiters.removeAll { completions >= $0.0 }
+        for (_, continuation) in ready { continuation.resume() }
+    }
+
+    func waitUntilCompleted(_ count: Int = 1) async {
+        guard completions < count else { return }
+        await withCheckedContinuation { waiters.append((count, $0)) }
+    }
+
+    func count() -> Int { completions }
 }
 
 func nodeTestEventually(

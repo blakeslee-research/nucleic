@@ -57,6 +57,29 @@ public enum PeerPairError: Error, LocalizedError, Equatable {
     }
 }
 
+/// Lock-backed handoff from `pair(with:)`'s synchronous cancellation handler to the current
+/// temporary connection.
+private final class PeerPairingClientBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var client: SyncClient?
+
+    func install(_ client: SyncClient) {
+        lock.withLock { self.client = client }
+    }
+
+    func clear(_ client: SyncClient) {
+        lock.withLock {
+            if self.client === client { self.client = nil }
+        }
+    }
+
+    func disconnectCurrent() {
+        let client = lock.withLock { self.client }
+        guard let client else { return }
+        Task { await client.disconnect() }
+    }
+}
+
 /// The Mac-side mesh dialer (mesh P4): keeps an outbound connection to every paired sibling
 /// Mac, using the same platform-neutral `SyncClient` the iPhone uses — this Mac is a host to
 /// its phones *and* a `.control`-scope client of its peer Macs, over the one wire protocol.
@@ -337,10 +360,10 @@ public actor PeerClient {
     private var castCursorProvider: (@Sendable () async -> [CastCursor])?
     /// Where a peer's `chatStarted` dispatch acks land (mesh dispatch) — the app correlates by
     /// requestID. Nil in tests/minimal hosts → dropped.
-    private var chatStartedHandler: (@Sendable (WireChatStarted) async -> Void)?
+    private var chatStartedHandler: (@Sendable (WireChatStarted, String) async -> Void)?
     /// Where a peer's `projectCreated` outcome lands (mesh dispatch dispatch-time cloning) — the
     /// app correlates by requestID. Nil in tests/minimal hosts → dropped.
-    private var projectCreatedHandler: (@Sendable (WireProjectCreated) async -> Void)?
+    private var projectCreatedHandler: (@Sendable (WireProjectCreated, String) async -> Void)?
 
     public init(
         identity: DeviceIdentity, store: any PairedDeviceStore,
@@ -446,14 +469,14 @@ public actor PeerClient {
 
     /// Route peers' `chatStarted` dispatch acks (mesh dispatch) to the app's correlation map.
     public func setChatStartedHandler(
-        _ handler: @escaping @Sendable (WireChatStarted) async -> Void
+        _ handler: @escaping @Sendable (WireChatStarted, String) async -> Void
     ) {
         chatStartedHandler = handler
     }
 
     /// Route peers' `projectCreated` outcomes (dispatch-time cloning) to the app's map.
     public func setProjectCreatedHandler(
-        _ handler: @escaping @Sendable (WireProjectCreated) async -> Void
+        _ handler: @escaping @Sendable (WireProjectCreated, String) async -> Void
     ) {
         projectCreatedHandler = handler
     }
@@ -877,69 +900,87 @@ public actor PeerClient {
             throw PeerPairError.noEndpoints
         }
 
-        // A `.wireError` before a welcome is terminal for this whole pairing, not a per-endpoint
-        // failure: the host either sealed a rejection (its user declined / channels clash) or the
-        // handshake died pre-session. Redialing the next hint just re-runs the ceremony — and for
-        // a decline, re-prompts the accepting user. So we stop after the first one.
-        var terminalError: WireError?
-        dialLoop: for endpoint in endpoints {
-            guard let channel = try? await dialer.dial(endpoint) else { continue }
-            let client = SyncClient(
-                channel: channel, identity: identity,
-                hostStaticKey: payload.hostStaticKey,
-                mode: .pair(secret: payload.pairingSecret),
-                deviceID: config.deviceID, deviceLabel: config.deviceLabel,
-                scopeClaim: .control,
-                releaseChannel: config.releaseChannel,
-                deviceKind: config.selfKind.rawValue,
-                clientCaps: config.clientCaps,
-                addresses: localAddresses)
-            let events = await client.start()
-            // Bound the handshake+confirm wait (a silent host, or the sheet cancelled while the
-            // `for await` is parked between events) — `disconnect` ends the stream so this loop
-            // observes the cancellation / falls through, instead of hanging headless.
-            let deadline = Task { [weak client] in
-                try? await Task.sleep(for: MeshPairing.pairTimeout)
-                if !Task.isCancelled { await client?.disconnect() }
-            }
-            defer { deadline.cancel() }
-            for await event in events {
+        let temporaryClient = PeerPairingClientBox()
+        return try await withTaskCancellationHandler {
+            // A `.wireError` before a welcome is terminal for this whole pairing, not a
+            // per-endpoint failure: the host either sealed a rejection (its user declined /
+            // channels clash) or the handshake died pre-session. Redialing the next hint just
+            // re-runs the ceremony — and for a decline, re-prompts the accepting user.
+            var terminalError: WireError?
+            dialLoop: for endpoint in endpoints {
+                try Task.checkCancellation()
+                guard let channel = try? await dialer.dial(endpoint) else { continue }
+                if Task.isCancelled {
+                    channel.close()
+                    throw CancellationError()
+                }
+                let client = SyncClient(
+                    channel: channel, identity: identity,
+                    hostStaticKey: payload.hostStaticKey,
+                    mode: .pair(secret: payload.pairingSecret),
+                    deviceID: config.deviceID, deviceLabel: config.deviceLabel,
+                    scopeClaim: .control,
+                    releaseChannel: config.releaseChannel,
+                    deviceKind: config.selfKind.rawValue,
+                    clientCaps: config.clientCaps,
+                    addresses: localAddresses)
+                temporaryClient.install(client)
                 if Task.isCancelled {
                     await client.disconnect()
                     throw CancellationError()
                 }
-                switch event {
-                case .ready(let welcome):
-                    let record = await pin(welcome: welcome, client: client, payload: payload)
-                    // Drop the pairing socket and let the manage loop reconnect over IK —
-                    // one code path for live connections, and the pin is validated end-to-end
-                    // right away.
-                    await client.disconnect()
-                    await reconcile()
-                    return presence[record.deviceID]
-                        ?? PeerPresence(deviceID: record.deviceID, label: record.label)
-                case .wireError(let wire):
-                    terminalError = wire
-                    await client.disconnect()
-                    break dialLoop
-                default:
-                    break
+                let events = await client.start()
+                // Bound the handshake+confirm wait (a silent host, or the sheet cancelled while
+                // `for await` is parked between events). The cancellation handler also disconnects
+                // this temporary client immediately, ending the stream without waiting for a frame.
+                let deadline = Task { [weak client] in
+                    try? await Task.sleep(for: MeshPairing.pairTimeout)
+                    if !Task.isCancelled { await client?.disconnect() }
                 }
+                defer {
+                    deadline.cancel()
+                    temporaryClient.clear(client)
+                }
+                for await event in events {
+                    try Task.checkCancellation()
+                    switch event {
+                    case .ready(let welcome):
+                        let record = try await pin(
+                            welcome: welcome, client: client, payload: payload)
+                        // Once `pin` returns persistence won the cancellation race. Finish the old
+                        // generation's pairing wholly, then let its owner drain us before opening
+                        // another store actor over the same durable path.
+                        await client.disconnect()
+                        await reconcile()
+                        return presence[record.deviceID]
+                            ?? PeerPresence(deviceID: record.deviceID, label: record.label)
+                    case .wireError(let wire):
+                        terminalError = wire
+                        await client.disconnect()
+                        break dialLoop
+                    default:
+                        break
+                    }
+                }
+                try Task.checkCancellation()
+                // Stream ended without a welcome or a wireError — a bare transport drop; try the
+                // next hinted endpoint.
             }
-            // Stream ended without a welcome or a wireError — a bare transport drop; try the
-            // next hinted endpoint.
-        }
-        if let terminalError {
-            // A sealed host decline / channel clash is a definitive "no"; a client-synthesized
-            // pre-session close ("handshake closed") means the window is gone or the peer is
-            // unreachable — surface each as the fitting, actionable error.
-            if terminalError.message == MeshPairing.declinedMessage
-                || terminalError.code == .channelMismatch {
-                throw PeerPairError.declined(terminalError.message)
+            try Task.checkCancellation()
+            if let terminalError {
+                // A sealed host decline / channel clash is a definitive "no"; a client-synthesized
+                // pre-session close ("handshake closed") means the window is gone or the peer is
+                // unreachable — surface each as the fitting, actionable error.
+                if terminalError.message == MeshPairing.declinedMessage
+                    || terminalError.code == .channelMismatch {
+                    throw PeerPairError.declined(terminalError.message)
+                }
+                throw PeerPairError.unreachable
             }
             throw PeerPairError.unreachable
+        } onCancel: {
+            temporaryClient.disconnectCurrent()
         }
-        throw PeerPairError.unreachable
     }
 
     /// Forget a peer Mac: stop dialing it and drop its pin. (Its record of *us* survives on
@@ -952,7 +993,7 @@ public actor PeerClient {
     /// Persist the freshly-authenticated peer from a successful pairing welcome.
     private func pin(
         welcome: Welcome, client: SyncClient, payload: PairingPayload
-    ) async -> PairedDevice {
+    ) async throws -> PairedDevice {
         let pinnedKey = await client.hostKey() ?? payload.hostStaticKey
         let deviceID = DeviceIdentity.hostID(ofStaticKey: pinnedKey)
         let now = Date()
@@ -974,6 +1015,9 @@ public actor PeerClient {
             // the runner paired-but-never-connected, so mesh dispatch never sees it and the chat
             // parks forever. That push refreshes this token (bound to our real id) once we're up.
             relayMembershipToken: payload.relayMembershipToken, relayURL: payload.relayURL)
+        // This is the persistence race boundary used by HydrangeaNode teardown. Cancellation
+        // before it writes no pin; cancellation after it starts lets this old generation finish.
+        try Task.checkCancellation()
         await store.upsert(record)
         peerCapabilities[deviceID] = welcome.capabilities
         var current = presence[deviceID] ?? PeerPresence(deviceID: deviceID, label: record.label)
@@ -1247,10 +1291,10 @@ public actor PeerClient {
                 await mergePoolCredential?(credential)
             case .chatStarted(let outcome):
                 // A dispatch ack (mesh dispatch) — up to the app's requestID correlation map.
-                await chatStartedHandler?(outcome)
+                await chatStartedHandler?(outcome, deviceID)
             case .projectCreated(let outcome):
                 // A dispatch-time clone outcome — up to the app's requestID correlation map.
-                await projectCreatedHandler?(outcome)
+                await projectCreatedHandler?(outcome, deviceID)
             case .casts(let batch):
                 // Live mesh casts from the peer — ingest (dedup) + re-broadcast fresh rows.
                 await castHandler?(.live(batch.casts), deviceID)

@@ -181,6 +181,29 @@ public struct CredentialProvider: Sendable {
         tombstones.all()
     }
 
+    /// The deletion half of `applyTombstones` on its own: clear this device's local copy of each
+    /// tombstoned kind, without recording, absorbing, or gossiping anything.
+    ///
+    /// `applyTombstones` fuses "merge into the tombstone store" with "delete the material", which
+    /// is right when this provider owns the merge. Under the HydrangeaNode client checkpoint the
+    /// node owns the merge (it records into its own tombstone store and gossips the fresh stones
+    /// itself) and asks the app for material deletion only — calling `applyTombstones` there would
+    /// return empty on the already-recorded stones and delete nothing. `applyTombstones` itself is
+    /// unchanged, so the legacy/server paths behave exactly as before.
+    public func deleteLocalMaterial(for tombstones: [CredentialTombstone]) {
+        for kind in Set(tombstones.map(\.kind)) {
+            clearLocalStore(for: kind)
+        }
+    }
+
+    /// The freshness stamp of a credential this device actually holds, for the kinds that carry
+    /// one — the same value `applyTombstones` absorbs into an incoming stone. Nil when nothing is
+    /// held locally (nothing to absorb) or the kind is stampless.
+    public func heldFreshness(of kind: CredentialKind) -> Date? {
+        guard plaintext(for: kind) != nil else { return nil }
+        return freshness(of: kind)
+    }
+
     /// Clear this device's own copy of a deleted kind. Only the kinds with a deletable local
     /// hub; the store-owned Git identity has no hub here. A key held only in the process
     /// environment can't be deleted either — the tombstone still records the deletion, so the

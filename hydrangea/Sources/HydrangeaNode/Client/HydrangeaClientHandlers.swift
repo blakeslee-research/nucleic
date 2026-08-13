@@ -1,0 +1,254 @@
+import Foundation
+import HydrangeaProtocol
+import HydrangeaMesh
+
+extension HydrangeaNode {
+    func mergeRunnerPoolCredential(
+        _ credential: WireRunnerPoolCredential,
+        generationID: UInt64
+    ) async {
+        guard currentCommittedClient(expectedGenerationID: generationID) != nil else { return }
+        await delegates.credentials?.mergeRunnerPoolCredential(credential)
+    }
+
+    func clientCredentialManifest(generationID: UInt64) async -> CredentialManifest? {
+        guard currentCommittedClient(expectedGenerationID: generationID) != nil,
+              let delegate = delegates.credentials
+        else { return nil }
+        let tombstones = credentialTombstones()
+        guard let manifest = await delegate.credentialManifest(tombstones: tombstones),
+              currentCommittedClient(expectedGenerationID: generationID) != nil
+        else { return nil }
+        return CredentialManifest(
+            records: manifest.records.filter { record in
+                !tombstones.suppresses(kind: record.kind, updatedAt: record.updatedAt)
+            },
+            leases: manifest.leases,
+            sealingPublicKey: manifest.sealingPublicKey,
+            tombstones: tombstones)
+    }
+
+    func clientSealCredentials(
+        _ need: WireCredentialNeed,
+        generationID: UInt64
+    ) async -> SealedCredentialEnvelope? {
+        guard currentCommittedClient(expectedGenerationID: generationID) != nil,
+              let delegate = delegates.credentials
+        else { return nil }
+        let tombstones = credentialTombstones()
+        guard let envelope = await delegate.sealCredentials(
+            for: need,
+            tombstones: tombstones),
+              currentCommittedClient(expectedGenerationID: generationID) != nil
+        else { return nil }
+        let records = envelope.records.filter { record in
+            !tombstones.suppresses(kind: record.kind, updatedAt: record.updatedAt)
+        }
+        return records.isEmpty ? nil : SealedCredentialEnvelope(records: records)
+    }
+
+    func clientLandCredentialUpdate(
+        _ envelope: SealedCredentialEnvelope,
+        generationID: UInt64
+    ) async {
+        guard currentCommittedClient(expectedGenerationID: generationID) != nil,
+              let delegate = delegates.credentials
+        else { return }
+        let tombstones = credentialTombstones()
+        let filtered = SealedCredentialEnvelope(records: envelope.records.filter { record in
+            !tombstones.suppresses(kind: record.kind, updatedAt: record.updatedAt)
+        })
+        guard !filtered.records.isEmpty else { return }
+        _ = await delegate.landCredentialUpdate(filtered, tombstones: tombstones)
+    }
+
+    func clientLandCredentialRevocation(
+        _ tombstones: [CredentialTombstone],
+        from deviceID: String,
+        generationID: UInt64
+    ) async {
+        await landCredentialRevocation(
+            tombstones,
+            excluding: deviceID,
+            generationID: generationID)
+    }
+
+    func hostCredentialNeed(generationID: UInt64) async -> WireCredentialNeed? {
+        guard currentCommittedServer(expectedGenerationID: generationID) != nil,
+              let delegate = delegates.credentials
+        else { return nil }
+        let tombstones = credentialTombstones()
+        let need = await delegate.credentialNeed(tombstones: tombstones)
+        guard currentCommittedServer(expectedGenerationID: generationID) != nil else {
+            return nil
+        }
+        return need
+    }
+
+    func hostRunnerPoolCredential(generationID: UInt64) async -> WireRunnerPoolCredential? {
+        guard currentCommittedServer(expectedGenerationID: generationID) != nil else {
+            return nil
+        }
+        return await delegates.credentials?.runnerPoolCredential()
+    }
+
+    func hostCredentialTombstones(generationID: UInt64) -> [CredentialTombstone] {
+        guard currentCommittedServer(expectedGenerationID: generationID) != nil else {
+            return []
+        }
+        return credentialTombstones()
+    }
+
+    func hostBeginAgentLogin(
+        _ request: WireAgentLoginBegin,
+        from deviceID: String,
+        generationID: UInt64
+    ) async -> AsyncStream<HydrangeaAgentLoginEvent>? {
+        guard currentCommittedServer(expectedGenerationID: generationID) != nil,
+              let credentials = delegates.credentials
+        else { return nil }
+        return await credentials.beginAgentLogin(request, from: deviceID)
+    }
+
+    func hostDeliverAgentLoginCallback(
+        _ callback: WireAgentLoginCallback,
+        generationID: UInt64
+    ) async {
+        guard currentCommittedServer(expectedGenerationID: generationID) != nil else { return }
+        await delegates.credentials?.deliverAgentLoginCallback(callback)
+    }
+
+    func hostCancelAgentLogin(requestID: String, generationID: UInt64) async {
+        guard currentCommittedServer(expectedGenerationID: generationID) != nil else { return }
+        await delegates.credentials?.cancelAgentLogin(requestID: requestID)
+    }
+
+    func hostProviderAuthStatuses(generationID: UInt64) async -> [WireProviderAuthStatus] {
+        guard currentCommittedServer(expectedGenerationID: generationID) != nil else {
+            return []
+        }
+        return await delegates.credentials?.providerAuthStatuses() ?? []
+    }
+
+    func hostLandCredentialProvision(
+        _ envelope: SealedCredentialEnvelope,
+        from deviceID: String,
+        generationID: UInt64
+    ) async {
+        guard currentCommittedServer(expectedGenerationID: generationID) != nil,
+              let delegate = delegates.credentials
+        else { return }
+        let tombstones = credentialTombstones()
+        let filtered = SealedCredentialEnvelope(records: envelope.records.filter { record in
+            !tombstones.suppresses(kind: record.kind, updatedAt: record.updatedAt)
+        })
+        guard !filtered.records.isEmpty else { return }
+        _ = await delegate.landCredentialProvision(
+            filtered,
+            from: deviceID,
+            tombstones: tombstones)
+    }
+
+    func landCredentialRevocation(
+        _ incoming: [CredentialTombstone],
+        excluding deviceID: String?,
+        generationID: UInt64
+    ) async {
+        guard !incoming.isEmpty,
+              let server = currentCommittedServer(expectedGenerationID: generationID)
+        else { return }
+        let kinds = Array(Set(incoming.map(\.kind))).sorted { $0.rawValue < $1.rawValue }
+        let stamps = await delegates.credentials?.credentialRevisionStamps(for: kinds) ?? []
+        guard currentCommittedServer(expectedGenerationID: generationID) != nil else { return }
+        let freshness = Dictionary(
+            stamps.map { ($0.kind, $0.updatedAt) },
+            uniquingKeysWith: max)
+        let absorbed = incoming.map { stone in
+            freshness[stone.kind].map(stone.absorbing(freshness:)) ?? stone
+        }
+        let fresh = serverDependencies.clientDependencies.credentialTombstones.record(absorbed)
+        guard !fresh.isEmpty else { return }
+        await delegates.credentials?.deleteCredentialMaterial(
+            HydrangeaCredentialDeletionBatch(tombstones: fresh))
+        guard currentCommittedServer(expectedGenerationID: generationID) != nil else { return }
+        await server.host.broadcastCredentialRevocation(fresh, excluding: deviceID)
+        if let client = currentCommittedClient(expectedGenerationID: generationID) {
+            await client.runtime.pushCredentialRevocation(fresh)
+        }
+    }
+
+    func credentialTombstones() -> [CredentialTombstone] {
+        serverDependencies.clientDependencies.credentialTombstones.all()
+            .sorted {
+                if $0.kind.rawValue != $1.kind.rawValue {
+                    return $0.kind.rawValue < $1.kind.rawValue
+                }
+                if $0.originDeviceID != $1.originDeviceID {
+                    return $0.originDeviceID < $1.originDeviceID
+                }
+                return $0.deletedAt < $1.deletedAt
+            }
+    }
+
+    func executeIntelligence(
+        _ request: WireIntelligenceRequest,
+        generationID: UInt64
+    ) async -> WireIntelligenceResult {
+        guard currentCommittedClient(expectedGenerationID: generationID) != nil,
+              let executor = delegates.intelligence
+        else {
+            return WireIntelligenceResult(
+                id: request.id,
+                error: "no local model available")
+        }
+        let result = await executor.execute(request)
+        guard currentCommittedClient(expectedGenerationID: generationID) != nil else {
+            return WireIntelligenceResult(
+                id: request.id,
+                error: "Hydrangea client generation is no longer active")
+        }
+        guard result.id == request.id else {
+            return WireIntelligenceResult(
+                id: request.id,
+                error: "intelligence executor returned a mismatched request ID")
+        }
+        return result
+    }
+
+    func clientCastCursors(generationID: UInt64) async -> [CastCursor] {
+        guard currentCommittedClient(expectedGenerationID: generationID) != nil else { return [] }
+        return await serverDependencies.clientDependencies.castMigrationPort.subscriptionCursors()
+    }
+
+    func clientIngestCast(
+        _ event: PeerClient.PeerCastEvent,
+        from deviceID: String,
+        generationID: UInt64
+    ) async {
+        guard currentCommittedClient(expectedGenerationID: generationID) != nil else { return }
+        await serverDependencies.clientDependencies.castMigrationPort.ingest(
+            event,
+            from: deviceID)
+    }
+
+    func clientApplyRevert(
+        sessionID: SessionID,
+        throughSeq: UInt64,
+        revertEpoch: UInt64?,
+        from deviceID: String,
+        generationID: UInt64
+    ) async {
+        guard currentCommittedClient(expectedGenerationID: generationID) != nil else { return }
+        await serverDependencies.clientDependencies.revertMigrationPort.apply(
+            sessionID: sessionID,
+            throughSeq: throughSeq,
+            revertEpoch: revertEpoch,
+            from: deviceID)
+    }
+}
+
+private extension Array where Element == CredentialTombstone {
+    func suppresses(kind: CredentialKind, updatedAt: Date) -> Bool {
+        first { $0.kind == kind }?.suppresses(recordUpdatedAt: updatedAt) ?? false
+    }
+}

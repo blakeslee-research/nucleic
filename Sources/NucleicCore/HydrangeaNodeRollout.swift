@@ -47,7 +47,21 @@ public enum HydrangeaNodeRollout: String, Codable, Sendable {
             return clampToCompiledCheckpoint(resolved, source: defaultsKey)
         }
 
-        return .legacy
+        return .server
+    }
+
+    /// Resolve with an in-process override (the test task-local) taking precedence over the
+    /// environment/defaults precedence chain. The override is clamped by the same compiled
+    /// ceiling, so a test cannot select a checkpoint the binary does not implement.
+    public static func resolve(
+        override: HydrangeaNodeRollout?,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        defaults: UserDefaults = .standard
+    ) -> HydrangeaNodeRollout {
+        if let override {
+            return clampToCompiledCheckpoint(override, source: "task-local override")
+        }
+        return resolve(environment: environment, defaults: defaults)
     }
 
     private static func clampToCompiledCheckpoint(
@@ -55,14 +69,14 @@ public enum HydrangeaNodeRollout: String, Codable, Sendable {
         source: String
     ) -> HydrangeaNodeRollout {
         switch resolved {
-        case .legacy, .server:
+        case .legacy, .server, .client:
             return resolved
-        case .client, .replicationProducer:
+        case .replicationProducer:
             #if canImport(os)
             hydrangeaNodeRolloutLog.warning(
-                "\(source, privacy: .public)=\(resolved.rawValue, privacy: .public) is not compiled yet; clamping to server")
+                "\(source, privacy: .public)=\(resolved.rawValue, privacy: .public) is not compiled yet; clamping to client")
             #endif
-            return .server
+            return .client
         }
     }
 }

@@ -114,13 +114,50 @@ public protocol HydrangeaHostDelegate: Sendable {
     func sessionDiff(_ id: SessionID) async -> WireSessionDiff?
     func transcriptBatch(_ id: SessionID, afterSeq: UInt64) async -> HydrangeaTranscriptBatch?
 
+    /// Deprecated 2a compatibility requirement. New integrations provide this through
+    /// `HydrangeaCredentialDelegate`.
+    @available(*, deprecated, message: "Implement HydrangeaCredentialDelegate instead")
     func beginAgentLogin(
         _ request: WireAgentLoginBegin,
         from deviceID: String
     ) async -> AsyncStream<HydrangeaAgentLoginEvent>
+    @available(*, deprecated, message: "Implement HydrangeaCredentialDelegate instead")
     func deliverAgentLoginCallback(_ callback: WireAgentLoginCallback) async
+    @available(*, deprecated, message: "Implement HydrangeaCredentialDelegate instead")
     func cancelAgentLogin(requestID: String) async
+    @available(*, deprecated, message: "Implement HydrangeaCredentialDelegate instead")
     func providerAuthStatuses() async -> [WireProviderAuthStatus]
 
     func hostEvents() async -> AsyncStream<HydrangeaHostEvent>
+}
+
+public extension HydrangeaHostDelegate {
+    @available(*, deprecated, message: "Implement HydrangeaCredentialDelegate instead")
+    func beginAgentLogin(
+        _ request: WireAgentLoginBegin,
+        from deviceID: String
+    ) async -> AsyncStream<HydrangeaAgentLoginEvent> {
+        guard let credentials = self as? any HydrangeaCredentialDelegate else {
+            return AsyncStream { continuation in continuation.finish() }
+        }
+        return await credentials.beginAgentLogin(request, from: deviceID)
+    }
+
+    @available(*, deprecated, message: "Implement HydrangeaCredentialDelegate instead")
+    func deliverAgentLoginCallback(_ callback: WireAgentLoginCallback) async {
+        guard let credentials = self as? any HydrangeaCredentialDelegate else { return }
+        await credentials.deliverAgentLoginCallback(callback)
+    }
+
+    @available(*, deprecated, message: "Implement HydrangeaCredentialDelegate instead")
+    func cancelAgentLogin(requestID: String) async {
+        guard let credentials = self as? any HydrangeaCredentialDelegate else { return }
+        await credentials.cancelAgentLogin(requestID: requestID)
+    }
+
+    @available(*, deprecated, message: "Implement HydrangeaCredentialDelegate instead")
+    func providerAuthStatuses() async -> [WireProviderAuthStatus] {
+        guard let credentials = self as? any HydrangeaCredentialDelegate else { return [] }
+        return await credentials.providerAuthStatuses()
+    }
 }

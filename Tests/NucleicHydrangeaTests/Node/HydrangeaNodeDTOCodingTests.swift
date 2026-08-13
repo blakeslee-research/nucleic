@@ -113,6 +113,98 @@ struct HydrangeaNodeDTOCodingTests {
             pinned: #"{"inboundPairingClosed":{"reason":"timedOut","requestID":"11111111-2222-3333-4444-555555555555"}}"#)
     }
 
+    @Test func clientDTOsHavePinnedStableJSON() throws {
+        try expectCoding(
+            clientPeer,
+            pinned: #"{"canAcknowledgeDispatch":false,"canReceiveSessionTransfer":true,"canTransferOnRequest":true,"connected":true,"deviceID":"peer-1","grantedScope":"control","kind":"cloud","label":"Studio Peer","lastError":"degraded","remotePeers":[],"sessions":[],"transport":"direct"}"#)
+
+        let peerSnapshot = HydrangeaPeerSnapshot(
+            generationID: 7,
+            sequence: 3,
+            peers: [clientPeer])
+        #expect(HydrangeaPeerSnapshot(
+            generationID: 7,
+            sequence: 4,
+            peers: [clientPeer, minimalPeer]
+        ).peers.map(\.deviceID) == ["peer-0", "peer-1"])
+        try expectCoding(
+            peerSnapshot,
+            pinned: #"{"generationID":7,"peers":[{"canAcknowledgeDispatch":false,"canReceiveSessionTransfer":true,"canTransferOnRequest":true,"connected":true,"deviceID":"peer-1","grantedScope":"control","kind":"cloud","label":"Studio Peer","lastError":"degraded","remotePeers":[],"sessions":[],"transport":"direct"}],"sequence":3}"#)
+
+        try expectCoding(HydrangeaClientState.running, pinned: #""running""#)
+        let clientDiagnostics = HydrangeaClientDiagnostics(
+            state: .running,
+            generationID: 7,
+            peerCount: 1,
+            lastError: clientFailure)
+        try expectCoding(
+            clientDiagnostics,
+            pinned: #"{"generationID":7,"lastError":{"code":"transportFailed","message":"relay unavailable"},"peerCount":1,"state":"running"}"#)
+
+        try expectCoding(
+            HydrangeaRequestOptions(timeoutSeconds: 10),
+            pinned: #"{"timeoutSeconds":10}"#)
+        try expectCoding(HydrangeaRemoteRequestError.timedOut, pinned: #""timedOut""#)
+
+        try expectCoding(
+            HydrangeaNode.Event.clientDiagnosticsChanged(clientDiagnostics),
+            pinned: #"{"clientDiagnosticsChanged":{"_0":{"generationID":7,"lastError":{"code":"transportFailed","message":"relay unavailable"},"peerCount":1,"state":"running"}}}"#)
+        try expectCoding(
+            HydrangeaNode.Event.peersChanged(peerSnapshot),
+            pinned: #"{"peersChanged":{"_0":{"generationID":7,"peers":[{"canAcknowledgeDispatch":false,"canReceiveSessionTransfer":true,"canTransferOnRequest":true,"connected":true,"deviceID":"peer-1","grantedScope":"control","kind":"cloud","label":"Studio Peer","lastError":"degraded","remotePeers":[],"sessions":[],"transport":"direct"}],"sequence":3}}}"#)
+    }
+
+    @Test func dispatchOutcomeDTOHasPinnedStableJSON() throws {
+        let chat = HydrangeaDispatchOutcome.chatStarted(
+            generationID: 7,
+            peerDeviceID: "peer-1",
+            outcome: WireChatStarted(
+                requestID: "dispatch-1",
+                sessionID: SessionID(rawValue: "session-1")))
+        try expectCoding(
+            chat,
+            pinned: #"{"chatStarted":{"generationID":7,"outcome":{"requestID":"dispatch-1","sessionID":"session-1"},"peerDeviceID":"peer-1"}}"#)
+
+        try expectCoding(
+            HydrangeaDispatchOutcome.projectCreated(
+                generationID: 7,
+                peerDeviceID: "peer-1",
+                outcome: WireProjectCreated(
+                    requestID: "project-1",
+                    projectID: ProjectID(rawValue: "project-1"),
+                    name: "Hydrangea")),
+            pinned: #"{"projectCreated":{"generationID":7,"outcome":{"name":"Hydrangea","projectID":"project-1","requestID":"project-1"},"peerDeviceID":"peer-1"}}"#)
+        try expectCoding(
+            HydrangeaNode.Event.dispatchOutcome(chat),
+            pinned: #"{"dispatchOutcome":{"_0":{"chatStarted":{"generationID":7,"outcome":{"requestID":"dispatch-1","sessionID":"session-1"},"peerDeviceID":"peer-1"}}}}"#)
+    }
+
+    @Test func credentialBoundaryDTOsHavePinnedStableJSON() throws {
+        try expectCoding(
+            HydrangeaCredentialLandingResult(
+                landedKinds: [.githubToken, .claudeOAuth, .githubToken]),
+            pinned: #"{"landedKinds":["claude-oauth","github-token"]}"#)
+
+        try expectCoding(
+            HydrangeaCredentialRevisionStamp(
+                kind: .codexAuth,
+                updatedAt: instant),
+            pinned: #"{"kind":"codex-auth","updatedAt":"2024-01-02T03:04:05Z"}"#)
+
+        try expectCoding(
+            HydrangeaCredentialDeletionBatch(tombstones: [
+                CredentialTombstone(
+                    kind: .githubToken,
+                    deletedAt: instant.addingTimeInterval(60),
+                    originDeviceID: "device-z"),
+                CredentialTombstone(
+                    kind: .claudeOAuth,
+                    deletedAt: instant,
+                    originDeviceID: "device-a"),
+            ]),
+            pinned: #"{"tombstones":[{"deletedAt":"2024-01-02T03:04:05Z","kind":"claude-oauth","originDeviceID":"device-a"},{"deletedAt":"2024-01-02T03:05:05Z","kind":"github-token","originDeviceID":"device-z"}]}"#)
+    }
+
     @Test func hostBoundaryDTOsHavePinnedStableJSON() throws {
         let snapshot = HydrangeaHostSnapshot(
             hostInfo: HostInfo(hostID: "host-1", hostName: "Studio"),
@@ -158,6 +250,34 @@ struct HydrangeaNodeDTOCodingTests {
                 updatedAt: instant),
             relayMembershipToken: "relay-token",
             relayURL: "https://relay.example.test")
+    }
+
+    private var clientPeer: MeshPeer {
+        MeshPeer(
+            deviceID: "peer-1",
+            label: "Studio Peer",
+            kind: .cloud,
+            connected: true,
+            transport: .direct,
+            grantedScope: .control,
+            canReceiveSessionTransfer: true,
+            canAcknowledgeDispatch: false,
+            canTransferOnRequest: true,
+            lastError: "degraded")
+    }
+
+    private var clientFailure: HydrangeaNodeFailure {
+        HydrangeaNodeFailure(
+            code: .transportFailed,
+            message: "relay unavailable")
+    }
+
+    private var minimalPeer: MeshPeer {
+        MeshPeer(
+            deviceID: "peer-0",
+            label: "Archive Peer",
+            kind: .mac,
+            connected: false)
     }
 
     private func expectCoding<Value: Codable & Equatable>(

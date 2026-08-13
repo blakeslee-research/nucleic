@@ -425,6 +425,16 @@ final class HydrangeaTransportManager: @unchecked Sendable {
         return Set(selectedTransports.filter { values[$0]?.state == .active })
     }
 
+    func committedTransportIsActive(_ transport: ListenerTransport) -> Bool {
+        activeTransportsAfterStart.contains(transport)
+    }
+
+    var committedLANPort: UInt16? { lanCandidate?.assignedPort() }
+
+    func networkPathChanged() {
+        relayListener?.networkPathChanged()
+    }
+
     func healthRows(now: Date) -> [HydrangeaTransportHealthRow] {
         rows(now: now, includeStartFailures: false)
     }

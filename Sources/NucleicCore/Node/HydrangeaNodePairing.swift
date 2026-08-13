@@ -330,12 +330,14 @@ extension HydrangeaNode {
             expectedGenerationID: generationID)
         else { return [] }
         async let inbound = committedServer.host.connectedDeviceIDs()
-        async let compatibility = serverDependencies.compatibilityBridge.peerSummaries()
         let onlineInbound = await inbound
-        let compatibilityRows = await compatibility
-        let compatibilityByID = Dictionary(
-            compatibilityRows.map { ($0.deviceID, $0) },
-            uniquingKeysWith: { _, newest in newest })
+        let outboundOnline: Set<String>
+        if clientOwnership == .nodeOwned {
+            outboundOnline = Set(peerSnapshot?.peers.filter(\.connected).map(\.deviceID) ?? [])
+        } else {
+            outboundOnline = Set(await serverDependencies.compatibilityBridge.peerSummaries()
+                .filter(\.online).map(\.deviceID))
+        }
         return (await committedServer.store.all())
             .sorted { $0.pairedAt < $1.pairedAt }
             .map { device in
@@ -345,7 +347,7 @@ extension HydrangeaNode {
                     kind: device.kind,
                     capabilities: device.capabilities,
                     online: onlineInbound.contains(device.deviceID)
-                        || compatibilityByID[device.deviceID]?.online == true,
+                        || outboundOnline.contains(device.deviceID),
                     lastSeenAt: device.lastSeenAt)
             }
     }

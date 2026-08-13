@@ -1,7 +1,8 @@
 import Foundation
+import NucleicProtocol
 
-/// The checkpoint-2a node facade. One actor owns the desired-state revision, committed server
-/// generation, pairing lifetime, and the snapshots emitted to observers.
+/// The node facade. One actor owns each server/client generation, pairing lifetime, correlation
+/// state, and the replacement snapshots emitted to observers.
 public actor HydrangeaNode {
     public enum Event: Codable, Sendable, Equatable {
         case serverDiagnosticsChanged(HydrangeaServerDiagnostics)
@@ -12,6 +13,9 @@ public actor HydrangeaNode {
             reason: HydrangeaInboundPairingCloseReason
         )
         case pairedDevicesChanged([HydrangeaPairedDevice])
+        case clientDiagnosticsChanged(HydrangeaClientDiagnostics)
+        case peersChanged(HydrangeaPeerSnapshot)
+        case dispatchOutcome(HydrangeaDispatchOutcome)
     }
 
     public nonisolated let diagnostics: HydrangeaDiagnostics
@@ -20,6 +24,7 @@ public actor HydrangeaNode {
     var configuration: Configuration
     let delegates: Delegates
     let serverDependencies: HydrangeaNodeServerDependencies
+    let clientOwnership: HydrangeaNodeClientOwnership
     let eventsContinuation: AsyncStream<Event>.Continuation
 
     var desiredRunning = false
@@ -30,6 +35,16 @@ public actor HydrangeaNode {
     var serverTeardownInFlight = false
     var serverResetInFlight = false
     var committedServer: HydrangeaCommittedServer?
+
+    var startingClientGenerationID: UInt64?
+    var startingClientTask: Task<Void, Never>?
+    var committedClient: HydrangeaCommittedClient?
+    var outboundPairingTasks: [UUID: Task<MeshPeer, Error>] = [:]
+    var peerSnapshot: HydrangeaPeerSnapshot?
+    var nextPeerSequence: UInt64 = 0
+    var lastGossipedRoster: MeshRosterPush?
+    var chatStartedWaiters: [CorrelationIdentity: PendingCorrelation<WireChatStarted>] = [:]
+    var projectCreatedWaiters: [CorrelationIdentity: PendingCorrelation<WireProjectCreated>] = [:]
 
     var diagnosticState: HydrangeaServerState = .off
     var diagnosticActiveTransports: Set<ListenerTransport> = []
@@ -59,10 +74,16 @@ public actor HydrangeaNode {
             activeTransports: [],
             transportRows: [],
             pairedDevices: [])
+        let initialClientDiagnostics = HydrangeaClientDiagnostics(
+            state: .off,
+            peerCount: 0)
         self.configuration = configuration
         self.delegates = delegates
         self.serverDependencies = serverDependencies
-        self.diagnostics = HydrangeaDiagnostics(initialSnapshot: initialDiagnostics)
+        self.clientOwnership = serverDependencies.clientOwnership
+        self.diagnostics = HydrangeaDiagnostics(
+            initialSnapshot: initialDiagnostics,
+            initialClientSnapshot: initialClientDiagnostics)
         self.events = eventChannel.stream
         self.eventsContinuation = eventChannel.continuation
     }
@@ -123,10 +144,9 @@ public actor HydrangeaNode {
         return pairedDeviceSnapshot
     }
 
-    public func revokePairedDevice(id: String) async {
-        guard let committedServer = currentCommittedServer() else { return }
-        await committedServer.host.tombstone(deviceID: id)
-        await refreshPairedDevices()
+    @discardableResult
+    public func revokePairedDevice(id: String) async -> Bool {
+        await revokeNodePairedDevice(id: id)
     }
 
     public func resetIdentityAndPairings() async {
@@ -151,6 +171,9 @@ public actor HydrangeaNode {
             lastError: nil)
         eventsContinuation.yield(.pairedDevicesChanged([]))
         await serverDependencies.migrationHook.nodePairedDevicesChanged([])
+        peerSnapshot = nil
+        nextPeerSequence = 0
+        lastGossipedRoster = nil
 
         serverResetInFlight = false
         if desiredRunning { await reconcileServerIfNeeded() }

@@ -97,9 +97,20 @@ public extension HydrangeaNode {
     /// while every argument and result crossing them is a Codable DTO.
     struct Delegates: Sendable {
         public var host: any HydrangeaHostDelegate
+        /// Nil offers and lands no credential material. Node-owned tombstones are still retained
+        /// and gossiped so a later delegate cannot resurrect a deleted revision.
+        public var credentials: (any HydrangeaCredentialDelegate)?
+        /// Nil answers delegated intelligence immediately with an ID-preserving error result.
+        public var intelligence: (any HydrangeaIntelligenceExecutor)?
 
-        public init(host: any HydrangeaHostDelegate) {
+        public init(
+            host: any HydrangeaHostDelegate,
+            credentials: (any HydrangeaCredentialDelegate)? = nil,
+            intelligence: (any HydrangeaIntelligenceExecutor)? = nil
+        ) {
             self.host = host
+            self.credentials = credentials
+            self.intelligence = intelligence
         }
     }
 }

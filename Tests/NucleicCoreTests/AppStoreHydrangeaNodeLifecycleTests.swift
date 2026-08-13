@@ -170,4 +170,405 @@ struct AppStoreHydrangeaNodeLifecycleTests {
 
         await fixture.store.stopSyncServer()
     }
+
+    // MARK: - Checkpoint 2b selector matrix
+    //
+    // `.legacy` and `.server` are pinned above (and by the first case in this section): the node
+    // client must not exist and the *compatibility hook* must keep starting the app-owned
+    // `PeerClient`. Everything below asserts that `.client` moves exactly that ownership — and
+    // nothing else — to the node.
+
+    /// `.server` regression pin: the app still owns the client, the node builds none of the
+    /// node-owned client machinery, and teardown still runs the deprecated compatibility slice.
+    @Test func serverKeepsTheLegacyAppOwnedClientAndBuildsNoNodeClient() async throws {
+        let runtime = AppHydrangeaNodeRuntime()
+        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
+            runtime.replaceDependencies(appStore: store, live: live)
+        }
+        defer {
+            AppStore.hydrangeaNodeServerDependenciesOverride = nil
+        }
+
+        let fixture = try await AppStoreHydrangeaFixture(rollout: .server)
+        defer { fixture.cleanup() }
+        await fixture.store.startSyncServer(additionalListeners: [AppLifecycleListener()])
+
+        #expect(fixture.store.hydrangeaNodeClientOwnership == .compatibilityHook)
+        // The app-owned `PeerClient` is private, so the pin goes through a Mirror lookup that
+        // reports `found` separately — a rename or storage change fails loudly instead of
+        // silently reading as "nil, so the node must own it".
+        let legacyClient = hydrangeaStoredProperty(fixture.store, "peerClient")
+        #expect(legacyClient.found)
+        #expect(!legacyClient.isNil)
+        #expect(runtime.sampleAtServerCommit()?.legacyPeerClient == true)
+        #expect(runtime.snapshot().events.contains("app.legacyClientStarted"))
+
+        // …and none of the node-owned client slice was built.
+        #expect(runtime.clientRuntimeCount() == 0)
+        #expect(runtime.discoveryCount() == 0)
+        #expect(runtime.pathMonitorCount() == 0)
+        #expect(runtime.clientCommitGenerations().isEmpty)
+        #expect(runtime.sampleAtClientCommit() == nil)
+        #expect(fixture.store.hydrangeaNodeClientLease == nil)
+
+        await fixture.store.stopSyncServer()
+
+        #expect(runtime.recordedStopOwnerships() == [.compatibilityHook])
+        #expect(runtime.recordedStopCalls() == [1])
+        let events = runtime.snapshot().events
+        #expect(events.contains("migration.clientSliceStopped"))
+        #expect(!events.contains("migration.appDependentSliceStopped"))
+    }
+
+    @Test func serverLeaveMeshPurgesRemoteArtifactsWhileMeshIsStopped() async throws {
+        let fixture = try await AppStoreHydrangeaFixture(rollout: .server)
+        defer { fixture.cleanup() }
+        let deviceID = "mesh-off-mac"
+        let sessionID = try await fixture.seedRemoteArtifacts(deviceID: deviceID)
+        fixture.store.pairedDevices = [macDevice(deviceID, label: "Offline Mac", pairedAt: 1)]
+
+        #expect(await fixture.hasMirror(sessionID: sessionID))
+        #expect(try await fixture.hasCasts(deviceID: deviceID))
+        await fixture.store.leaveMesh()
+        #expect(await !fixture.hasMirror(sessionID: sessionID))
+        #expect(try await !fixture.hasCasts(deviceID: deviceID))
+    }
+
+    @Test func serverLeaveMeshTombstonesAndPurgesWhileMeshIsRunning() async throws {
+        let runtime = AppHydrangeaNodeRuntime()
+        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
+            runtime.replaceDependencies(appStore: store, live: live)
+        }
+        defer {
+            AppStore.hydrangeaNodeServerDependenciesOverride = nil
+        }
+
+        let fixture = try await AppStoreHydrangeaFixture(rollout: .server)
+        defer { fixture.cleanup() }
+        await fixture.store.startSyncServer(additionalListeners: [AppLifecycleListener()])
+        let deviceID = "mesh-on-mac"
+        let device = macDevice(deviceID, label: "Online Mac", pairedAt: 1)
+        await runtime.pairedStore.upsert(device)
+        fixture.store.pairedDevices = [device]
+        let sessionID = try await fixture.seedRemoteArtifacts(deviceID: deviceID)
+
+        await fixture.store.leaveMesh()
+
+        #expect(await runtime.pairedStore.isTombstoned(deviceID))
+        #expect(await !fixture.hasMirror(sessionID: sessionID))
+        #expect(try await !fixture.hasCasts(deviceID: deviceID))
+        #expect(await hydrangeaEventually {
+            await MainActor.run { fixture.store.pairedDevices.isEmpty }
+        })
+        await fixture.store.stopSyncServer()
+    }
+
+    /// `.client`: the server commit folds without starting an app-owned client, and the node's own
+    /// client commit is what installs the app bindings. Stop then unwinds app-dependent slice →
+    /// node client → host, in that order.
+    @Test func clientCommitsTheNodeOwnedSliceWithoutAnAppOwnedPeerClient() async throws {
+        let runtime = AppHydrangeaNodeRuntime()
+        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
+            runtime.replaceDependencies(appStore: store, live: live)
+        }
+        defer {
+            AppStore.hydrangeaNodeServerDependenciesOverride = nil
+        }
+
+        let fixture = try await AppStoreHydrangeaFixture(rollout: .client)
+        defer { fixture.cleanup() }
+        await fixture.store.startSyncServer(additionalListeners: [AppLifecycleListener()])
+
+        #expect(fixture.store.hydrangeaNodeClientOwnership == .nodeOwned)
+        #expect(runtime.commitSnapshots().map(\.generationID) == [1])
+        // Gate: `nodeServerDidCommit` still folds the server, but starts no app client.
+        #expect(runtime.sampleAtServerCommit()?.legacyPeerClient == false)
+        let legacyClient = hydrangeaStoredProperty(fixture.store, "peerClient")
+        #expect(legacyClient.found)
+        #expect(legacyClient.isNil)
+        #expect(!runtime.snapshot().events.contains("app.legacyClientStarted"))
+
+        // The node committed its own client, and *that* is what installed the app bindings.
+        #expect(runtime.clientCommitGenerations() == [1])
+        #expect(runtime.sampleAtClientCommit()?.sliceLive == true)
+        #expect(runtime.snapshot().events.contains("app.nodeClientBindingsInstalled"))
+        #expect(fixture.store.hydrangeaNodeClientLease != nil)
+        #expect(fixture.store.transcriptSyncCoordinator != nil)
+        #expect(fixture.store.transcriptSyncTicker != nil)
+        #expect(fixture.store.hydrangeaService.coordinator != nil)
+
+        let client = try #require(runtime.clientRuntime())
+        let started = client.snapshot()
+        #expect(runtime.clientRuntimeCount() == 1)
+        #expect(started.startCalls == 1)
+        // Every handler is installed *before* the runtime starts, so no inbound frame can race
+        // an unhandled channel.
+        #expect(started.handlersAtStart == Set(AppNodeClientHandler.allCases))
+        #expect(started.headObserverInstalls == 1)
+        // LAN never bound in this fixture, so the node skipped discovery but still built the
+        // unconditional path monitor.
+        #expect(runtime.discoveryCount() == 0)
+        #expect(started.discoveryWasProvided == false)
+        #expect(runtime.pathMonitorCount() == 1)
+        #expect(runtime.pathMonitor()?.counts().starts == 1)
+
+        let startEvents = runtime.snapshot().events
+        let serverForwarded = startEvents.firstIndex(of: "migration.didCommit.forwarded")
+        let clientStarted = startEvents.firstIndex(of: "client.start")
+        let clientCommitted = startEvents.firstIndex(of: "migration.clientDidCommit")
+        #expect(serverForwarded != nil && clientStarted != nil && clientCommitted != nil)
+        if let serverForwarded, let clientStarted, let clientCommitted {
+            #expect(serverForwarded < clientStarted)
+            #expect(clientStarted < clientCommitted)
+        }
+
+        await fixture.store.stopSyncServer()
+
+        // The node-owned generation stop drives the *app-dependent* slice, never the deprecated
+        // compatibility one.
+        #expect(runtime.recordedStopOwnerships() == [.nodeOwned])
+        #expect(runtime.recordedStopCalls() == [1])
+        let stopEvents = runtime.snapshot().events
+        #expect(!stopEvents.contains("migration.clientSliceStopped"))
+        let willStop = stopEvents.firstIndex(of: "migration.generationWillStop")
+        let appDependent = stopEvents.firstIndex(of: "migration.appDependentSliceStopped")
+        let clientStopped = stopEvents.lastIndex(of: "client.stop")
+        let hostStopped = stopEvents.firstIndex(of: "host.stop")
+        #expect(willStop != nil && appDependent != nil && clientStopped != nil && hostStopped != nil)
+        if let willStop, let appDependent, let clientStopped, let hostStopped {
+            #expect(willStop < appDependent)
+            #expect(appDependent < clientStopped)  // app-dependent < node client
+            #expect(clientStopped < hostStopped)  // node client < host
+        }
+        #expect(runtime.snapshot().clientSliceWasStoppedBeforeHost == true)
+        #expect(client.snapshot().stopCalls == 1)
+        #expect(runtime.pathMonitor()?.counts().stops == 1)
+        #expect(fixture.store.hydrangeaNodeClientLease == nil)
+        #expect(fixture.store.transcriptSyncCoordinator == nil)
+        #expect(fixture.store.hydrangeaService.coordinator == nil)
+        #expect(!fixture.store.syncRunning)
+        #expect(fixture.store.syncHost == nil)
+    }
+
+    /// Gate A, app-level variant: `meshPeers` is fed by the node's peer snapshots, and a late
+    /// emission from a *retired* generation can never repopulate it.
+    @Test func clientFoldsNodePeerSnapshotsAndIgnoresRetiredGenerations() async throws {
+        let runtime = AppHydrangeaNodeRuntime()
+        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
+            runtime.replaceDependencies(appStore: store, live: live)
+        }
+        defer {
+            AppStore.hydrangeaNodeServerDependenciesOverride = nil
+        }
+
+        let fixture = try await AppStoreHydrangeaFixture(rollout: .client)
+        defer { fixture.cleanup() }
+        await fixture.store.startSyncServer(additionalListeners: [AppLifecycleListener()])
+
+        let first = try #require(runtime.clientRuntime(generation: 1))
+        // Keep the stream open past `stop()` so the ghost emission below is actually *delivered*
+        // and has to be rejected on generation, rather than swallowed by a finished stream.
+        first.keepPresenceStreamOpenOnStop()
+        first.emitPresence([peerPresence("peer-a", label: "Peer A")])
+        #expect(await hydrangeaEventually {
+            await MainActor.run { fixture.store.meshPeers.map(\.deviceID) == ["peer-a"] }
+        })
+
+        await fixture.store.stopSyncServer()
+        // The node publishes an empty closing snapshot; the app-dependent stop deliberately
+        // leaves `meshPeers` to that snapshot rather than clearing it itself.
+        #expect(await hydrangeaEventually {
+            await MainActor.run { fixture.store.meshPeers.isEmpty }
+        })
+
+        first.emitPresence([peerPresence("ghost", label: "Ghost")])
+        try? await Task.sleep(for: .milliseconds(200))
+        #expect(fixture.store.meshPeers.isEmpty)
+
+        // A restart is a new generation: its snapshots fold, and the retired generation's still
+        // don't.
+        await fixture.store.startSyncServer(additionalListeners: [AppLifecycleListener()])
+        #expect(runtime.clientRuntimeCount() == 2)
+        let second = try #require(runtime.clientRuntime(generation: 2))
+        second.emitPresence([peerPresence("peer-b", label: "Peer B")])
+        #expect(await hydrangeaEventually {
+            await MainActor.run { fixture.store.meshPeers.map(\.deviceID) == ["peer-b"] }
+        })
+
+        first.emitPresence([peerPresence("ghost", label: "Ghost")])
+        try? await Task.sleep(for: .milliseconds(200))
+        #expect(fixture.store.meshPeers.map(\.deviceID) == ["peer-b"])
+
+        await fixture.store.stopSyncServer()
+    }
+
+    /// `.client`: `joinMesh` / `revokeDevice` / `leaveMesh` all route through the node's client —
+    /// including `leaveMesh`, which checkpoint 2b switched off the app's direct `syncHost` path.
+    @Test func clientRoutesMembershipWrappersThroughTheNode() async throws {
+        let runtime = AppHydrangeaNodeRuntime()
+        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
+            runtime.replaceDependencies(appStore: store, live: live)
+        }
+        defer {
+            AppStore.hydrangeaNodeServerDependenciesOverride = nil
+        }
+
+        let fixture = try await AppStoreHydrangeaFixture(rollout: .client)
+        defer { fixture.cleanup() }
+        await fixture.store.startSyncServer(additionalListeners: [AppLifecycleListener()])
+        let client = try #require(runtime.clientRuntime())
+
+        client.stagePairing(macDevice("mac-a", label: "Mac A", pairedAt: 1))
+        try await fixture.store.joinMesh(with: "nucleic://pair/a")
+        client.stagePairing(macDevice("mac-b", label: "Mac B", pairedAt: 2))
+        try await fixture.store.joinMesh(with: "nucleic://pair/b")
+
+        var snapshot = client.snapshot()
+        #expect(snapshot.pairAttempts == 2)
+        // The node republishes its own dialable addresses before each pairing hello — the app no
+        // longer reaches around it to do that.
+        #expect(snapshot.localAddressUpdates >= 2)
+        #expect(snapshot.reconcileCalls == 2)
+        #expect(snapshot.rosterPushes >= 2)
+        #expect(hydrangeaStoredProperty(fixture.store, "peerClient").isNil)
+        #expect(await hydrangeaEventually {
+            await MainActor.run {
+                fixture.store.pairedDevices.map(\.deviceID).sorted() == ["mac-a", "mac-b"]
+            }
+        })
+        // Pairing republished the node's presence view, so the app's peer table came from the
+        // node rather than from an app-owned client.
+        #expect(await hydrangeaEventually {
+            await MainActor.run {
+                fixture.store.meshPeers.map(\.deviceID).sorted() == ["mac-a", "mac-b"]
+            }
+        })
+
+        await fixture.store.revokeDevice("mac-a")
+        snapshot = client.snapshot()
+        #expect(snapshot.reconcileCalls == 3)
+        #expect(await hydrangeaEventually {
+            await MainActor.run { fixture.store.pairedDevices.map(\.deviceID) == ["mac-b"] }
+        })
+
+        let sessionID = try await fixture.seedRemoteArtifacts(deviceID: "mac-b")
+        #expect(await fixture.hasMirror(sessionID: sessionID))
+        #expect(try await fixture.hasCasts(deviceID: "mac-b"))
+        await fixture.store.leaveMesh()
+        #expect(client.snapshot().reconcileCalls == 4)
+        #expect(await runtime.pairedStore.isTombstoned("mac-b"))
+        #expect(await !fixture.hasMirror(sessionID: sessionID))
+        #expect(try await !fixture.hasCasts(deviceID: "mac-b"))
+        #expect(await hydrangeaEventually {
+            await MainActor.run { fixture.store.pairedDevices.isEmpty }
+        })
+
+        await fixture.store.stopSyncServer()
+    }
+
+    /// `.client`: a mesh dispatch is sent by the *node's* client runtime, and the app installs no
+    /// correlation waiter of its own at any point along the way.
+    @Test func clientRoutesDispatchThroughTheNodeAndKeepsNoAppWaiters() async throws {
+        let runtime = AppHydrangeaNodeRuntime()
+        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
+            runtime.replaceDependencies(appStore: store, live: live)
+        }
+        defer {
+            AppStore.hydrangeaNodeServerDependenciesOverride = nil
+        }
+
+        let fixture = try await AppStoreHydrangeaFixture(rollout: .client)
+        defer { fixture.cleanup() }
+        // A cloneable origin makes the peer an eligible *cloner*, so one dispatch exercises both
+        // node-routed request kinds: `createProject`, then `startChat` into the cloned project.
+        try await fixture.repo.addBareRemote()
+        let project = try #require(await fixture.store.addProject(
+            name: "demo", rootPath: fixture.repo.root, defaultBranch: "main"))
+        // Pin the descriptor so the scorer runs off a cached repo identity rather than a git probe.
+        fixture.store.projectDescriptorCache[project.id] = ProjectDescriptor(
+            projectID: project.id, name: project.name, rootCommitSHA: "root-commit",
+            normalizedRemote: nil, defaultBranch: "main")
+
+        await fixture.store.startSyncServer(additionalListeners: [AppLifecycleListener()])
+        let client = try #require(runtime.clientRuntime())
+
+        let peerID = "peer-runner"
+        fixture.store.runnerPresenceByHost[peerID] = RunnerPresence(
+            hostName: "Runner", kind: .mac, canRunAgents: true, acceptsMeshDispatch: true,
+            activeSessionCount: 0, backends: [], projects: [], canCreateProjects: true,
+            updatedAt: Date(timeIntervalSince1970: 1_700_000_000))
+        // Liveness reaches the app only through the node's presence fold — the same path the
+        // gate-A case pins.
+        client.emitPresence([peerPresence(peerID, label: "Runner")])
+        #expect(await hydrangeaEventually {
+            await MainActor.run { fixture.store.meshPeers.contains { $0.deviceID == peerID } }
+        })
+
+        let clonedProject = ProjectID.generate()
+        let landedSession = SessionID(rawValue: "session-dispatched")
+        client.autoAnswerProjectCreated { requestID in
+            WireProjectCreated(requestID: requestID, projectID: clonedProject, name: "demo")
+        }
+        client.autoAnswerChat { requestID in
+            WireChatStarted(requestID: requestID, sessionID: landedSession)
+        }
+
+        let landing = await fixture.store.dispatchChatToMesh(project: project, message: "hello")
+        #expect(landing?.hostID == peerID)
+        #expect(landing?.sessionID == landedSession)
+
+        let sent = client.snapshot().sentCommands
+        #expect(sent.map(sentCommandLabel) == ["project", "chat", "listSessions", "listDashboard"])
+        #expect(sent.allSatisfy { $0.deviceID == peerID })
+        // The correlation waiter lives in the node: the app's maps were empty at every send, and
+        // stay empty after the round trip.
+        #expect(sent.allSatisfy { $0.chatWaitersAtSend == 0 && $0.projectWaitersAtSend == 0 })
+        #expect(fixture.store.chatStartedWaiters.isEmpty)
+        #expect(fixture.store.projectCreatedWaiters.isEmpty)
+        // Each correlated request carried its own id — the chat is not a replay of the clone.
+        let correlated = sent.compactMap(requestID(of:))
+        #expect(correlated.count == 2)
+        #expect(Set(correlated).count == 2)
+
+        await fixture.store.stopSyncServer()
+    }
+
+    // MARK: Matrix helpers
+
+    private func macDevice(
+        _ deviceID: String, label: String, pairedAt: TimeInterval
+    ) -> PairedDevice {
+        PairedDevice(
+            deviceID: deviceID,
+            label: label,
+            staticPublicKey: Data(deviceID.utf8),
+            pairedAt: Date(timeIntervalSince1970: 1_700_000_000 + pairedAt),
+            kind: .mac)
+    }
+
+    private func peerPresence(_ deviceID: String, label: String) -> PeerClient.PeerPresence {
+        PeerClient.PeerPresence(
+            deviceID: deviceID,
+            label: label,
+            kind: .mac,
+            connected: true,
+            canAcknowledgeDispatch: true)
+    }
+
+    private func sentCommandLabel(_ command: AppNodeSentCommand) -> String {
+        switch command.kind {
+        case .chat: "chat"
+        case .project: "project"
+        case .listSessions: "listSessions"
+        case .listDashboard: "listDashboard"
+        case .other: "other"
+        }
+    }
+
+    private func requestID(of command: AppNodeSentCommand) -> String? {
+        switch command.kind {
+        case .chat(let requestID), .project(let requestID): requestID
+        default: nil
+        }
+    }
 }
