@@ -138,9 +138,10 @@ jobs:
     name: debs → Gitea Debian registry + signed apt repo → R2
     needs: binaries
     # Arch-agnostic work (dpkg-deb/apt-ftparchive package both arches from prebuilt binaries),
-    # but the label still has to name one: pinned to amd64 because the rclone download below is
-    # the linux-amd64 archive and its SHA256.
-    runs-on: linux-amd64
+    # but the label still has to name one: arm64, which is the faster runner. The only
+    # arch-specific thing in here is the rclone download below, pinned to the linux-arm64
+    # archive and its SHA256 to match.
+    runs-on: linux-arm64
     env:
       # The secrets context is not usable in step `if:` expressions — lower presence
       # checks into env flags here (allowed) and test the flags below.
@@ -148,7 +149,7 @@ jobs:
       HAS_R2: ${{ secrets.R2_ACCOUNT_ID != '' && secrets.R2_ACCESS_KEY_ID != '' && secrets.R2_SECRET_ACCESS_KEY != '' }}
       HAS_GITEA: ${{ secrets.BR_PACKAGES_USER != '' && secrets.BR_PACKAGES_TOKEN != '' }}
       HYDRANGEAOS_RCLONE_VERSION: 1.74.2
-      HYDRANGEAOS_RCLONE_LINUX_AMD64_SHA256: 72a806370072015ccbe4d81bcd348cc5eaf3beca6c65ba693fd43fb31fcca5b1
+      HYDRANGEAOS_RCLONE_LINUX_ARM64_SHA256: bc2b2eb8269b743ed7bcea869f3782cfb4931e41efa53fc8befc6dc8308b7a50
     steps:
       - uses: actions/checkout@v4
       # Two explicit downloads avoid relying on the fork's unproven pattern/merge behavior.
@@ -252,15 +253,15 @@ jobs:
         if: ${{ github.event_name != 'pull_request' && env.HAS_R2 == 'true' }}
         run: |
           set -euo pipefail
-          archive="rclone-v${HYDRANGEAOS_RCLONE_VERSION}-linux-amd64.zip"
+          archive="rclone-v${HYDRANGEAOS_RCLONE_VERSION}-linux-arm64.zip"
           curl --fail --location --retry 5 --retry-all-errors \
             --output "$RUNNER_TEMP/$archive" \
             "https://downloads.rclone.org/v${HYDRANGEAOS_RCLONE_VERSION}/$archive"
-          echo "$HYDRANGEAOS_RCLONE_LINUX_AMD64_SHA256  $RUNNER_TEMP/$archive" | sha256sum --check --strict
+          echo "$HYDRANGEAOS_RCLONE_LINUX_ARM64_SHA256  $RUNNER_TEMP/$archive" | sha256sum --check --strict
           unzip -q "$RUNNER_TEMP/$archive" -d "$RUNNER_TEMP"
           mkdir -p "$RUNNER_TEMP/bin"
           install -m 0755 \
-            "$RUNNER_TEMP/rclone-v${HYDRANGEAOS_RCLONE_VERSION}-linux-amd64/rclone" \
+            "$RUNNER_TEMP/rclone-v${HYDRANGEAOS_RCLONE_VERSION}-linux-arm64/rclone" \
             "$RUNNER_TEMP/bin/rclone"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/bin/rclone" version
@@ -416,9 +417,10 @@ jobs:
     name: publish multi-arch index (base + agent)
     needs: rootfs
     if: ${{ github.event_name != 'pull_request' }}
-    # Manifest-list assembly only — no arch-specific work, so either runner would do; amd64
-    # is named because it is the larger pool.
-    runs-on: linux-amd64
+    # Manifest-list assembly only — no arch-specific work, so either runner would do; arm64
+    # is named because it is the faster pool. Both per-arch tags already exist in GHCR, so
+    # imagetools just reads and writes descriptors.
+    runs-on: linux-arm64
     env:
       HAS_GHCR: ${{ secrets.GHCR_USER != '' && secrets.GHCR_TOKEN != '' }}
     steps:
