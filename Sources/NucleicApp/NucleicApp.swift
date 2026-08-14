@@ -14,6 +14,11 @@ struct NucleicApp: App {
     // In-app auto-update for direct (non-App-Store) distribution. Dormant unless the build
     // embeds an appcast feed (packaged canary/beta/rc/stable); see AppUpdater.
     @StateObject private var updater = AppUpdater()
+    /// Panel layout (the left/right/bottom columns around the chat), shared by every open chat
+    /// and read all the way down in `PaneledChatView`. Owned by the scene rather than by
+    /// `RootView` because which side columns are docked sets the window's own minimum width,
+    /// and only a modifier applied out here reaches the window (see `PanelWidthPolicy`).
+    @State private var panels = PanelLayoutStore()
 
     init() {
         // Startup instrumentation (docs/MAIN_THREAD_PERFORMANCE_PLAN.md item 6/9): open the
@@ -278,10 +283,19 @@ struct NucleicApp: App {
         UserDefaults.standard.set(resolved.effort, forKey: ModelCatalog.defaultEffortKey)
     }
 
+    /// The narrowest the main window may be, for the panels currently docked around the chat.
+    private var windowMinimumWidth: CGFloat {
+        PanelWidthPolicy.windowMinimumWidth(
+            sidebarWidth: SidebarColumnController.defaultFixedWidth,
+            hasLeftColumn: !panels.working.left.isEmpty,
+            hasRightColumn: !panels.working.right.isEmpty)
+    }
+
     var body: some Scene {
         WindowGroup {
             RootView()
                 .environment(store)
+                .environment(panels)
                 .environmentObject(updater)
                 .onChange(of: store.codexSubscriptionPlan) { _, _ in
                     // Login or a Codex token rotation can change the plan while the app is open.
@@ -289,15 +303,23 @@ struct NucleicApp: App {
                     store.setSyncModelCatalog(
                         ModelCatalog.wireCatalog(codexPro: store.isCodexPro))
                 }
-                // Keep this floor low enough that the window can always satisfy its layout on a
-                // narrow or transiently low-res display (e.g. a macOS VM that presents a ~1024×768
-                // fallback framebuffer before negotiating its full mode). Above ~900 the split
-                // view can't fit sidebar + detail at their minimums, so it overlaps them and the
-                // composer's text wraps a character per line — the garbled render seen in VMs.
-                // Below this floor the existing responsive machinery (the sidebar collapses; the
-                // home dashboard stacks its cards past its 600pt threshold) reflows cleanly, so a
-                // squeezed window degrades gracefully instead of breaking.
-                .frame(minWidth: 720, minHeight: 480)
+                // The window is never narrower than what it is actually showing: the fixed
+                // sidebar, the chat's own floor, and one floor-width column for each side that
+                // currently has panels docked in it (`PanelWidthPolicy` derives all three, and
+                // explains why the columns count at their minimum rather than their live width).
+                // This is what makes the panels' bound reachable — with the row guaranteed to
+                // hold chat + columns, a divider can never be dragged over the transcript, and
+                // in the narrowest window it can't be dragged at all.
+                //
+                // With no panels docked that comes to 806pt, so the common case still fits the
+                // ~1024×768 fallback framebuffer a macOS VM can present before it negotiates its
+                // real mode — the case the old flat 720 floor was chosen for. A window squeezed
+                // to the floor still reflows cleanly: the home dashboard stacks its cards past
+                // its 600pt threshold, and the chat degrades rather than breaking.
+                .frame(minWidth: windowMinimumWidth, minHeight: 480)
+                // `minWidth` bounds a resize but doesn't move a window that was already narrower
+                // when the minimum rose — docking a panel into an empty column. This grows it.
+                .background { WindowMinimumWidthConfigurator(minimumWidth: windowMinimumWidth) }
                 .task {
                     // This task fires when the root view first appears — the first frame at
                     // which the window's content is live — so it closes the launch span opened

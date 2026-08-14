@@ -38,8 +38,10 @@ struct RootView: View {
     /// The project whose "Convert to Nucleic Control…" sheet is open (nil = none).
     @State private var convertingProject: Project?
     /// Global panel-layout state (left/right/bottom panels around the chat), shared
-    /// by every open chat. Created here so it outlives navigation between sessions.
-    @State private var panels = PanelLayoutStore()
+    /// by every open chat. Owned one level up, by the scene, because the window's own
+    /// minimum width depends on which side columns are docked (see `PanelWidthPolicy`)
+    /// and `.frame(minWidth:)` has to be applied outside this view to reach the window.
+    @Environment(PanelLayoutStore.self) private var panels
     /// Shared "open file" selection, written by Files panels and read by Editor
     /// panels so clicking a file opens it in the editor.
     @State private var fileSelection = FileSelectionStore()
@@ -409,7 +411,6 @@ struct RootView: View {
         .foregroundStyle(AppTheme.defaultText)
         .dynamicTypeSize(textSize.dynamicTypeSize)
         .tint(palette.accent)
-        .environment(panels)
         .environment(fileSelection)
         .environment(terminalCommands)
         .environment(editor)
@@ -1877,6 +1878,50 @@ private struct WindowTranslucencyConfigurator: NSViewRepresentable {
             guard let window = nsView.window else { return }
             window.isOpaque = false
             window.backgroundColor = .clear
+        }
+    }
+}
+
+/// Widens the host window when the layout's minimum width grows past what the window currently
+/// has — docking a side panel into an empty column, most often (see `PanelWidthPolicy`).
+///
+/// The scene's `.frame(minWidth:)` is what publishes that minimum to AppKit as the window's
+/// `contentMinSize`, and it stops the *user* dragging the window under it. What it does not do is
+/// move a window that was already narrower when the minimum rose: `contentMinSize` bounds the
+/// resize, it isn't retroactive. Without this the freshly docked panel would have to come out of
+/// the chat's own width, which is the overlap this whole policy exists to prevent — so the window
+/// makes room for it instead.
+struct WindowMinimumWidthConfigurator: NSViewRepresentable {
+    let minimumWidth: CGFloat
+
+    func makeNSView(context: Context) -> NSView { NSView() }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        let minimumWidth = minimumWidth
+        // Deferred for the same reason as the configurators above: `nsView.window` isn't
+        // resolved until the view is in the hierarchy.
+        DispatchQueue.main.async {
+            guard let window = nsView.window, let content = window.contentView else { return }
+            // Never during a live resize — the user's own drag is already bounded by
+            // `contentMinSize`, and pushing back mid-gesture fights the cursor.
+            guard !window.inLiveResize else { return }
+            let deficit = minimumWidth - content.frame.width
+            guard deficit > 0.5 else { return }
+
+            var frame = window.frame
+            frame.size.width += deficit
+            // Growing rightwards can run off the display, so cap at the visible frame and slide
+            // the window back left to keep the added width on screen. A screen narrower than the
+            // minimum simply gets the full width it has; the layout degrades from there, which is
+            // better than a window whose right edge is somewhere off the side of the display.
+            if let visible = window.screen?.visibleFrame {
+                frame.size.width = min(frame.size.width, visible.width)
+                if frame.maxX > visible.maxX {
+                    frame.origin.x = max(visible.minX, visible.maxX - frame.width)
+                }
+            }
+            guard frame != window.frame else { return }
+            window.setFrame(frame, display: true, animate: false)
         }
     }
 }
