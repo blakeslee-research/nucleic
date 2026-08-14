@@ -111,9 +111,9 @@ private struct IntelligenceOrchestraArc: Shape {
 ///   and never animated while dragging, so it can't lag the cursor;
 /// - the intensity ramp from `StreakBadge` — the animation accelerates and brightens with
 ///   the level and "only ever adds light";
-/// - the glow layering from `OrchestraGlow` — a color crest plus two stacked shadows, with
-///   the same deferred-`settled` guard so restore-time layout can't sweep the effect into
-///   place; Reduce Motion and the settled state leave only the level's base fill.
+/// - the glow layering from `OrchestraGlow` — a color crest plus two stacked shadows, and the
+///   same rule that ambient motion is driven off a clock rather than a repeating animation, so
+///   layout can't be swept into it; Reduce Motion and the settled state leave only the base fill.
 ///
 /// The level is never conveyed by hue alone (`ColorVisionMode` palettes vary): fill length,
 /// detent dots, and the accessibility value all carry it too.
@@ -169,9 +169,9 @@ struct IntelligenceSlider: View {
     /// The stretch rumble is spaced by actual elastic progress, not pointer-update cadence,
     /// so holding still is silent and fast hardware cannot turn it into a buzz.
     @State private var orchestraRumbleAnchor: Double?
-    /// One-runloop-deferred animation gate (the `OrchestraGlow` idiom): without it, the
-    /// shimmer's first phase and any level animation can sweep up the control's initial
-    /// layout and visibly slide it into place on window restore.
+    /// One-runloop-deferred animation gate: without it, the shimmer's first phase and any
+    /// level animation can sweep up the control's initial layout and visibly slide it into
+    /// place on window restore.
     @State private var settled = false
     /// Set when the user themselves moves the rail, so the route that lands a moment later is
     /// announced. Route changes the user didn't cause — the classifier re-running as they type —
