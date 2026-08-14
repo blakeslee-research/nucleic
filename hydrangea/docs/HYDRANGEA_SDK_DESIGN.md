@@ -441,6 +441,8 @@ per-subsystem protocol witnesses (host, credential, intelligence, durability) an
 control scopes ahead of the phone profile, scheduled as near-term work rather than waiting for
 phase 12. The error taxonomy is decided together with the daemon control protocol.
 
+The host-delegate scope split landed 2026-08-14.
+
 ## 4. Daemon-readiness
 
 The SDK ships in-process (decision 5), but `hydrangead` — the eventual standalone daemon that
@@ -1073,9 +1075,10 @@ plus restart, and both displaced adapters stay until that acceptance.
 Accepted by owner 2026-08-14: the checkpoint-2c gate is accepted and its cleanup is authorized and
 scheduled as the next work item — promoting the default `.client` → `.replicationProducer`, deleting
 both displaced adapters, and retiring the rollout selector so that `node.start()` / `node.stop()`
-become unconditional. That code change has **not** landed yet: until it does, the shipped default
-remains `.client`, `.replicationProducer` remains selectable but dark, and both displaced adapters
-stay in the tree.
+become unconditional. Step 1 of that cleanup landed 2026-08-14: the un-overridden default is now
+`.replicationProducer`, so it is the shipped path rather than a dark one; deleting both displaced
+adapters and retiring the selector remain the scheduled later step, and an explicitly persisted
+`.client` / `.server` (environment or defaults) remains the rollback.
 
 - **Takes over.** The node constructs the durability service and its escrow/recovery/owner-device
   dependencies (`AppStore.swift:1336–1353`); activates the peer transport and head observer

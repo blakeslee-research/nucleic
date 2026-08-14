@@ -669,8 +669,25 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         #expect(await hydrangeaEventually { runtime.clientRuntimeCount() == 3 })
         #expect(runtime.durabilityFactoryCount() == 1)
         #expect(durability.snapshot().activations == 3)
+
+        // Exercise the real reset path rather than replacing the provider through a test seam:
+        // production must drain the old owner, retain the one process-lifetime service, and stamp
+        // the first post-reset pass with the freshly loaded identity.
+        let sleepsBeforeReset = await runtime.clock.snapshot().started
+        await fixture.store.resetHydrangeaMeshConfig()
+        #expect(fixture.store.hydrangeaOwnerDeviceIDProvider.value()
+            == runtime.replacementIdentity.hostID)
+        #expect(runtime.durabilityFactoryCount() == 1)
+        let ticksBeforeReplacement = durability.snapshot().ticks
+        await runtime.clock.waitUntilSleeping(sleepsBeforeReset + 1)
+        await runtime.clock.releaseOne(duration: .seconds(10))
+        await durability.tickEntered.waitUntilCount(ticksBeforeReplacement + 1)
+        #expect(durability.snapshot().tickOwnerDeviceIDs.last
+            == runtime.replacementIdentity.hostID)
+        #expect(runtime.durabilityFactoryCount() == 1)
+
         await fixture.store.stopSyncServer()
-        #expect(durability.snapshot().deactivations == 3)
+        #expect(durability.snapshot().deactivations == 4)
     }
 
     @Test func replicationProducerReconnectRoutesSuspendedTickToNewGeneration() async throws {

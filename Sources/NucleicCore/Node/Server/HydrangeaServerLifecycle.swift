@@ -135,7 +135,10 @@ struct HydrangeaNodeServerDependencies: Sendable {
     var durabilityEscrow: HydrangeaDurabilityEscrowSeam
     var ownerDeviceIDProvider: HydrangeaOwnerDeviceIDProvider
 
-    static func live(hostDelegate: any HydrangeaHostDelegate) -> Self {
+    static func live(
+        hostObservation: any HydrangeaHostObservationDelegate,
+        hostControl: (any HydrangeaHostControlDelegate)?
+    ) -> Self {
         HydrangeaNodeServerDependencies(
             identityLoader: .live,
             pairedStoreFactory: .live,
@@ -145,7 +148,8 @@ struct HydrangeaNodeServerDependencies: Sendable {
             relayFactory: .live,
             hostFactory: .live,
             clock: .continuous,
-            compatibilityBridge: HydrangeaHostDelegateBridge(delegate: hostDelegate),
+            compatibilityBridge: HydrangeaHostDelegateBridge(
+                observation: hostObservation, control: hostControl),
             migrationHook: HydrangeaNoopNodeMigrationHook(),
             supplementalListeners: [],
             clientOwnership: .nodeOwned,

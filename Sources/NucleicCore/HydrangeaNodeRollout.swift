@@ -47,7 +47,7 @@ public enum HydrangeaNodeRollout: String, Codable, Sendable {
             return clampToCompiledCheckpoint(resolved, source: defaultsKey)
         }
 
-        return .client
+        return .replicationProducer
     }
 
     /// Resolve with an in-process override (the test task-local) taking precedence over the

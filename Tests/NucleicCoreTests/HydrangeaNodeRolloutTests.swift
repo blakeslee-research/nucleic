@@ -6,9 +6,12 @@ import Testing
 @MainActor
 @Suite("HydrangeaNode rollout", .serialized, .isolatedContainerSettings)
 struct HydrangeaNodeRolloutTests {
-    @Test func resolverPrecedenceIsEnvironmentThenDefaultsThenClient() {
+    @Test func resolverPrecedenceIsEnvironmentThenDefaultsThenReplicationProducer() {
         let defaults = EphemeralDefaults()
-        #expect(HydrangeaNodeRollout.resolve(environment: [:], defaults: defaults) == .client)
+        // Checkpoint 2c cleanup step 1 (2026-08-14): with nothing persisted the app ships the
+        // node-owned replication producer. `.client`/`.server` remain selectable as the rollback.
+        #expect(HydrangeaNodeRollout.resolve(
+            environment: [:], defaults: defaults) == .replicationProducer)
 
         for checkpoint in [HydrangeaNodeRollout.legacy, .server, .client, .replicationProducer] {
             defaults.set(checkpoint.rawValue, forKey: HydrangeaNodeRollout.defaultsKey)

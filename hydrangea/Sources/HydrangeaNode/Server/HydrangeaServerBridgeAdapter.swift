@@ -487,98 +487,140 @@ private extension WireCapabilities {
     }
 }
 
+/// Raised when a remote peer asks for a control requirement on a host configured with the
+/// observation scope only (§5.11 phone profile). Control fails closed rather than silently
+/// succeeding: nothing acts on the app's behalf that the adopter did not supply a witness for.
+///
+/// `CustomStringConvertible` is load-bearing, not decoration: the connection handler's generic
+/// error path reports a thrown error as `WireError(message: "\(error)")`, and interpolating an
+/// error that only conforms to `LocalizedError` reflects the type instead of reading
+/// `errorDescription` — which would put this private type's *name* on the wire and leave the
+/// message below unreachable. The type stays private and is never encoded as a DTO.
+private struct HydrangeaHostControlUnavailable: LocalizedError, CustomStringConvertible {
+    var description: String { "This host does not offer remote control." }
+    var errorDescription: String? { description }
+}
+
 /// The public delegate can run a node without a migration bridge. During checkpoint 2a the app
 /// injects its existing `SyncHostBridge` instead; this adapter remains the daemon-ready fallback.
+///
+/// The two host scopes are held separately so an observation-only host still answers every read.
 final class HydrangeaHostDelegateBridge: SyncHostBridge, @unchecked Sendable {
-    private let delegate: any HydrangeaHostDelegate
+    private let observation: any HydrangeaHostObservationDelegate
+    private let controlDelegate: (any HydrangeaHostControlDelegate)?
 
-    init(delegate: any HydrangeaHostDelegate) { self.delegate = delegate }
+    init(
+        observation: any HydrangeaHostObservationDelegate,
+        control: (any HydrangeaHostControlDelegate)?
+    ) {
+        self.observation = observation
+        self.controlDelegate = control
+    }
 
-    var hostInfo: HostInfo { get async { await delegate.hostSnapshot().hostInfo } }
-    var capabilities: WireCapabilities { get async { await delegate.hostSnapshot().capabilities } }
-    var hostKind: PeerKind { get async { await delegate.hostSnapshot().hostKind } }
-    var modelCatalog: WireModelCatalog { get async { await delegate.hostSnapshot().modelCatalog } }
+    /// A full-scope witness populates both halves — identical behavior to the pre-split bridge.
+    convenience init(delegate: any HydrangeaHostDelegate) {
+        self.init(observation: delegate, control: delegate)
+    }
+
+    private func control() throws -> any HydrangeaHostControlDelegate {
+        guard let controlDelegate else { throw HydrangeaHostControlUnavailable() }
+        return controlDelegate
+    }
+
+    var hostInfo: HostInfo { get async { await observation.hostSnapshot().hostInfo } }
+    var capabilities: WireCapabilities {
+        get async { await observation.hostSnapshot().capabilities }
+    }
+    var hostKind: PeerKind { get async { await observation.hostSnapshot().hostKind } }
+    var modelCatalog: WireModelCatalog {
+        get async { await observation.hostSnapshot().modelCatalog }
+    }
     var intelligenceCatalog: WireIntelligenceCatalog {
-        get async { await delegate.hostSnapshot().intelligenceCatalog }
+        get async { await observation.hostSnapshot().intelligenceCatalog }
     }
     var releaseChannel: ReleaseChannel? {
-        get async { await delegate.hostSnapshot().releaseChannel }
+        get async { await observation.hostSnapshot().releaseChannel }
     }
-    func sessionSummaries() async -> [WireSessionSummary] { await delegate.sessionSummaries() }
+    func sessionSummaries() async -> [WireSessionSummary] { await observation.sessionSummaries() }
     func snapshot(_ id: SessionID, sinceSeq: UInt64?) async -> SessionSnapshot? {
-        await delegate.sessionSnapshot(id, sinceSeq: sinceSeq)
+        await observation.sessionSnapshot(id, sinceSeq: sinceSeq)
     }
     func respondToApproval(
         _ id: ApprovalID, _ decision: Decision, by responder: String
-    ) async throws { try await delegate.respondToApproval(id, decision, by: responder) }
+    ) async throws { try await control().respondToApproval(id, decision, by: responder) }
     func sendInput(_ id: SessionID, _ input: AgentInput) async throws {
-        try await delegate.sendInput(id, input)
+        try await control().sendInput(id, input)
     }
-    func interrupt(_ id: SessionID) async throws { try await delegate.interrupt(id) }
+    func interrupt(_ id: SessionID) async throws { try await control().interrupt(id) }
     func cancelQueuedMessage(_ id: SessionID, _ messageID: UUID) async throws {
-        try await delegate.cancelQueuedMessage(id, messageID)
+        try await control().cancelQueuedMessage(id, messageID)
     }
     func resolveProcessStall(_ id: SessionID, stallID: String, kill: Bool) async throws {
-        try await delegate.resolveProcessStall(id, stallID: stallID, kill: kill)
+        try await control().resolveProcessStall(id, stallID: stallID, kill: kill)
     }
-    func dashboardSnapshot() async -> DashboardSnapshot { await delegate.dashboardSnapshot() }
-    func startChat(_ request: StartChatRequest) async throws { try await delegate.startChat(request) }
+    func dashboardSnapshot() async -> DashboardSnapshot { await observation.dashboardSnapshot() }
+    func startChat(_ request: StartChatRequest) async throws {
+        try await control().startChat(request)
+    }
     func captureTodo(_ request: CaptureTodoRequest) async throws {
-        try await delegate.captureTodo(request)
+        try await control().captureTodo(request)
     }
     func dispatchTodo(_ id: TodoID, in projectID: ProjectID) async throws {
-        try await delegate.dispatchTodo(id, in: projectID)
+        try await control().dispatchTodo(id, in: projectID)
     }
     func remoteSetTodoStatus(_ id: TodoID, _ status: TodoStatus) async throws {
-        try await delegate.remoteSetTodoStatus(id, status)
+        try await control().remoteSetTodoStatus(id, status)
     }
-    func remoteDeleteTodo(_ id: TodoID) async throws { try await delegate.remoteDeleteTodo(id) }
+    func remoteDeleteTodo(_ id: TodoID) async throws { try await control().remoteDeleteTodo(id) }
     func renameSession(_ id: SessionID, to title: String) async throws {
-        try await delegate.renameSession(id, to: title)
+        try await control().renameSession(id, to: title)
     }
     func setFavorite(_ id: SessionID, _ favorite: Bool) async throws {
-        try await delegate.setFavorite(id, favorite)
+        try await control().setFavorite(id, favorite)
     }
     func setArchived(_ id: SessionID, _ archived: Bool) async throws {
-        try await delegate.setArchived(id, archived)
+        try await control().setArchived(id, archived)
     }
     func markSessionDoneRemote(_ id: SessionID) async throws {
-        try await delegate.markSessionDoneRemote(id)
+        try await control().markSessionDoneRemote(id)
     }
     func deleteSessionRemote(_ id: SessionID) async throws {
-        try await delegate.deleteSessionRemote(id)
+        try await control().deleteSessionRemote(id)
     }
     func integrate(_ id: SessionID, _ mode: IntegrationMode) async throws {
-        try await delegate.integrate(id, mode)
+        try await control().integrate(id, mode)
     }
-    func discard(_ id: SessionID) async throws { try await delegate.discard(id) }
+    func discard(_ id: SessionID) async throws { try await control().discard(id) }
     func setSessionModel(_ id: SessionID, _ model: String?) async throws {
-        try await delegate.setSessionModel(id, model)
+        try await control().setSessionModel(id, model)
     }
     func setSessionEffort(_ id: SessionID, _ effort: String?) async throws {
-        try await delegate.setSessionEffort(id, effort)
+        try await control().setSessionEffort(id, effort)
     }
     func setSessionIntelligence(_ id: SessionID, level: Int) async throws {
-        try await delegate.setSessionIntelligence(id, level: level)
+        try await control().setSessionIntelligence(id, level: level)
     }
     func setSessionAuto(_ id: SessionID, _ auto: Bool) async throws {
-        try await delegate.setSessionAuto(id, auto)
+        try await control().setSessionAuto(id, auto)
     }
     func setSessionAutoShip(_ id: SessionID, _ autoShip: Bool) async throws {
-        try await delegate.setSessionAutoShip(id, autoShip)
+        try await control().setSessionAutoShip(id, autoShip)
     }
     func setSessionShipBranch(_ id: SessionID, _ branch: String?) async throws {
-        try await delegate.setSessionShipBranch(id, branch)
+        try await control().setSessionShipBranch(id, branch)
     }
-    func sessionDiff(_ id: SessionID) async -> WireSessionDiff? { await delegate.sessionDiff(id) }
+    func sessionDiff(_ id: SessionID) async -> WireSessionDiff? {
+        await observation.sessionDiff(id)
+    }
     func transcriptEvents(
         _ id: SessionID, afterSeq: UInt64
     ) async -> (header: SessionHeader?, revertEpoch: UInt64?, events: [AgentEvent])? {
-        guard let batch = await delegate.transcriptBatch(id, afterSeq: afterSeq) else { return nil }
+        guard let batch = await observation.transcriptBatch(id, afterSeq: afterSeq)
+        else { return nil }
         return (batch.header, batch.revertEpoch, batch.events)
     }
     func broadcasts() async -> AsyncStream<HostBroadcast> {
-        let source = await delegate.hostEvents()
+        let source = await observation.hostEvents()
         return AsyncStream { continuation in
             let task = Task {
                 for await event in source { continuation.yield(event.hostBroadcast) }
@@ -588,14 +630,15 @@ final class HydrangeaHostDelegateBridge: SyncHostBridge, @unchecked Sendable {
         }
     }
     func createProject(_ request: WireCreateProjectRequest) async throws -> WireProjectCreated {
-        try await delegate.createProject(request)
+        try await control().createProject(request)
     }
     func beginAgentLogin(
         _ request: WireAgentLoginBegin,
         from deviceID: String,
         send: @escaping @Sendable (HostMsg) async -> Void
     ) async {
-        let events = await delegate.beginAgentLogin(request, from: deviceID)
+        guard let control = controlDelegate else { return }
+        let events = await control.beginAgentLogin(request, from: deviceID)
         Task {
             for await event in events {
                 switch event {
@@ -606,13 +649,13 @@ final class HydrangeaHostDelegateBridge: SyncHostBridge, @unchecked Sendable {
         }
     }
     func deliverAgentLoginCallback(_ callback: WireAgentLoginCallback) async {
-        await delegate.deliverAgentLoginCallback(callback)
+        await controlDelegate?.deliverAgentLoginCallback(callback)
     }
     func cancelAgentLogin(requestID: String) async {
-        await delegate.cancelAgentLogin(requestID: requestID)
+        await controlDelegate?.cancelAgentLogin(requestID: requestID)
     }
     func providerAuthStatuses() async -> [WireProviderAuthStatus] {
-        await delegate.providerAuthStatuses()
+        await controlDelegate?.providerAuthStatuses() ?? []
     }
 }
 

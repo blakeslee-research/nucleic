@@ -230,6 +230,7 @@ NODE_TEST_FILES = (
     "HydrangeaNodeCorrelationRaceTests.swift",
     "HydrangeaNodeDTOCodingTests.swift",
     "HydrangeaNodeOutboundPairingRaceTests.swift",
+    "HydrangeaNodeHostScopeTests.swift",
     "HydrangeaNodePairingTests.swift",
     "HydrangeaNodeReplicationProducerRaceTests.swift",
     "HydrangeaNodeServerTests.swift",
@@ -693,6 +694,16 @@ PINNED_FILE_DIFFERENCES = {
         ),
     ),
     (
+        "hydrangea/Tests/HydrangeaNodeTests/HydrangeaNodeHostScopeTests.swift",
+        "Tests/NucleicHydrangeaTests/Node/HydrangeaNodeHostScopeTests.swift",
+    ): (
+        (
+            "import HydrangeaProtocol\nimport HydrangeaMesh\n@testable import HydrangeaNode\n",
+            "import NucleicProtocol\n@testable import NucleicCore\n",
+            "package protocol, mesh, and node test imports collapse inside NucleicCore",
+        ),
+    ),
+    (
         "hydrangea/Tests/HydrangeaNodeTests/HydrangeaNodePairingTests.swift",
         "Tests/NucleicHydrangeaTests/Node/HydrangeaNodePairingTests.swift",
     ): (
@@ -744,7 +755,7 @@ EXPECTED_GROUP_COUNTS = {
     "mesh sources": 20,
     "mesh tests": 14,
     "node sources": 19,
-    "node tests": 8,
+    "node tests": 9,
 }
 
 

@@ -230,8 +230,11 @@ extension HydrangeaNode {
                     requestID: pending.request.requestID,
                     generationID: pending.generationID)
             }
-            Task { [host = delegates.host] in
-                await host.inboundPairingConfirmationRequested(request)
+            // Control scope: an observation-only host is never handed the trust decision.
+            if let control = delegates.hostControl {
+                Task { [control] in
+                    await control.inboundPairingConfirmationRequested(request)
+                }
             }
         }
     }
@@ -267,7 +270,7 @@ extension HydrangeaNode {
         eventsContinuation.yield(.inboundPairingClosed(
             requestID: pending.request.requestID,
             reason: reason))
-        await delegates.host.inboundPairingConfirmationClosed(
+        await delegates.hostControl?.inboundPairingConfirmationClosed(
             requestID: pending.request.requestID,
             reason: reason)
     }
@@ -290,7 +293,7 @@ extension HydrangeaNode {
             eventsContinuation.yield(.inboundPairingClosed(
                 requestID: pending.request.requestID,
                 reason: reason))
-            await delegates.host.inboundPairingConfirmationClosed(
+            await delegates.hostControl?.inboundPairingConfirmationClosed(
                 requestID: pending.request.requestID,
                 reason: reason)
         }

@@ -98,8 +98,17 @@ public extension HydrangeaNode {
 
     /// Public delegate bundle. Protocol existentials are intentionally live `Sendable` services,
     /// while every argument and result crossing them is a Codable DTO.
+    ///
+    /// The two host scopes (§3.6 owner decision, 2026-08-14) are carried independently: a full
+    /// `HydrangeaHostDelegate` witness populates both through `init(host:…)`, while an adopter that
+    /// can render but not drive — the §5.11 phone profile — supplies observation alone through
+    /// `init(hostObservation:hostControl:…)` and leaves `hostControl` nil.
     struct Delegates: Sendable {
-        public var host: any HydrangeaHostDelegate
+        /// Always required: without it the node cannot describe the host to a peer at all.
+        public var hostObservation: any HydrangeaHostObservationDelegate
+        /// Nil declines every control requirement. Reads still answer; acts and decisions fail
+        /// closed rather than being satisfied by a silent default.
+        public var hostControl: (any HydrangeaHostControlDelegate)?
         public var durability: any HydrangeaDurabilityDataSource
         /// Nil offers and lands no credential material. Node-owned tombstones are still retained
         /// and gossiped so a later delegate cannot resurrect a deleted revision.
@@ -107,13 +116,32 @@ public extension HydrangeaNode {
         /// Nil answers delegated intelligence immediately with an ID-preserving error result.
         public var intelligence: (any HydrangeaIntelligenceExecutor)?
 
+        /// Full-scope construction: one witness of the composed `HydrangeaHostDelegate` populates
+        /// observation and control alike. This is the pre-split signature, unchanged.
         public init(
             host: any HydrangeaHostDelegate,
             durability: any HydrangeaDurabilityDataSource,
             credentials: (any HydrangeaCredentialDelegate)? = nil,
             intelligence: (any HydrangeaIntelligenceExecutor)? = nil
         ) {
-            self.host = host
+            self.hostObservation = host
+            self.hostControl = host
+            self.durability = durability
+            self.credentials = credentials
+            self.intelligence = intelligence
+        }
+
+        /// Scope-separated construction. Passing one object as both arguments is exactly
+        /// equivalent to `init(host:…)`; passing nil control yields an observation-only host.
+        public init(
+            hostObservation: any HydrangeaHostObservationDelegate,
+            hostControl: (any HydrangeaHostControlDelegate)? = nil,
+            durability: any HydrangeaDurabilityDataSource,
+            credentials: (any HydrangeaCredentialDelegate)? = nil,
+            intelligence: (any HydrangeaIntelligenceExecutor)? = nil
+        ) {
+            self.hostObservation = hostObservation
+            self.hostControl = hostControl
             self.durability = durability
             self.credentials = credentials
             self.intelligence = intelligence

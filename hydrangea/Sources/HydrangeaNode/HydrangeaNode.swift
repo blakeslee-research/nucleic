@@ -77,7 +77,9 @@ public actor HydrangeaNode {
         self.init(
             configuration: configuration,
             delegates: delegates,
-            serverDependencies: .live(hostDelegate: delegates.host))
+            serverDependencies: .live(
+                hostObservation: delegates.hostObservation,
+                hostControl: delegates.hostControl))
     }
 
     init(
