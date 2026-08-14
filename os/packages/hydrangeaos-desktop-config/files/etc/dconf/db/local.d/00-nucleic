@@ -10,6 +10,16 @@ toolkit-accessibility=true
 # frames are directly clickable.
 scaling-factor=uint32 1
 
+[org/gnome/desktop/background]
+# Keep the desktop visually quiet for both human reading and screenshot OCR. The artwork is
+# confined to the lower-right corner; the rest of the 16:9 canvas is a single dark ink color.
+picture-uri='file:///usr/share/backgrounds/hydrangeaos/hydrangeaos-default.png'
+picture-uri-dark='file:///usr/share/backgrounds/hydrangeaos/hydrangeaos-default.png'
+picture-options='zoom'
+color-shading-type='solid'
+primary-color='#181520'
+secondary-color='#181520'
+
 [org/gnome/mutter]
 # Do NOT enable fractional scaling — keep logical == physical pixels.
 experimental-features=@as []

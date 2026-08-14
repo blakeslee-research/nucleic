@@ -10,5 +10,6 @@ Description: hydrangeaOS VM desktop configuration (HYDRANGEAOS.md §7.4 N5; LINU
  the `agent` auto-login account (uid 501, hydrashell shell, passwordless sudo), GDM
  Wayland auto-login, system dconf defaults (AT-SPI on, integer scale = 1, no
  idle/lock/blank, GNOME welcome suppressed, the Mutter geometry-helper extension
- enabled), the geometry-helper GNOME Shell extension itself, QT_ACCESSIBILITY, and
- boot-to-graphical. Installing it turns the hydrangeaos base into the computer-use guest.
+ enabled), the hydrangeaOS desktop wallpaper, the geometry-helper GNOME Shell
+ extension itself, QT_ACCESSIBILITY, and boot-to-graphical. Installing it turns the
+ hydrangeaos base into the computer-use guest.
