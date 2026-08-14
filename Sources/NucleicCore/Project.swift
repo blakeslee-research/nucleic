@@ -1373,6 +1373,9 @@ public struct Project: Identifiable, Sendable, Codable, Equatable {
     /// per-session override (`Session.shipBranch`) takes precedence over this. See
     /// `resolvedAutoShipDestination`.
     public var autoShipBranch: GitRef?
+    /// Durable project-wide opt-out for the composer suggestion offered after Autoship pushes a
+    /// session branch. False by default; it does not affect pushing or manual PR creation.
+    public var suppressPushPRPrompt: Bool
     public var defaultBackend: BackendID?
     /// Override for where session worktrees are created. `nil` → the default
     /// sibling dir on the same volume (WORKTREE_MANAGER §2).
@@ -1396,6 +1399,7 @@ public struct Project: Identifiable, Sendable, Codable, Equatable {
         rootPath: String,
         defaultBranch: GitRef,
         autoShipBranch: GitRef? = nil,
+        suppressPushPRPrompt: Bool = false,
         defaultBackend: BackendID? = .claudeCode,
         worktreeBase: String? = nil,
         setupScript: String? = nil,
@@ -1410,6 +1414,7 @@ public struct Project: Identifiable, Sendable, Codable, Equatable {
         self.rootPath = rootPath
         self.defaultBranch = defaultBranch
         self.autoShipBranch = autoShipBranch
+        self.suppressPushPRPrompt = suppressPushPRPrompt
         self.defaultBackend = defaultBackend
         self.worktreeBase = worktreeBase
         self.setupScript = setupScript

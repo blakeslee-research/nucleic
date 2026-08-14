@@ -54,6 +54,19 @@ public actor GitHubAPIClient {
 
     public static let baseURL = URL(string: "https://api.github.com")!
 
+    /// Resolve the REST/GraphQL origin for a recognized forge identity. This is the single seam a
+    /// future forge implementation extends (for example Gitea's `/api/v1` or GHES's `/api/v3`).
+    /// Until then, refusing unsupported kinds here guarantees no repo-scoped call can silently hit
+    /// api.github.com with an identity parsed from another host.
+    public static func apiBaseURL(for id: GitHubRepoID) throws -> URL {
+        switch id.kind {
+        case .github:
+            return baseURL
+        case .unknown:
+            throw GitHubAPIError.invalidRepoRemote("\(id.host)/\(id.fullName)")
+        }
+    }
+
     /// The media type that pins responses to GitHub's current REST shape.
     public static let acceptHeader = "application/vnd.github+json"
     /// GitHub's dated API version. Pinned rather than tracking "latest" so a server-side rollout
@@ -75,7 +88,7 @@ public actor GitHubAPIClient {
 
     // MARK: - Dependencies
 
-    private let tokenProvider: @Sendable () -> String?
+    private let tokenProvider: @Sendable () async -> String?
     private let transport: Transport
     private let rawTransport: RawTransport
     private let now: @Sendable () -> Date
@@ -84,7 +97,9 @@ public actor GitHubAPIClient {
     private let sleep: @Sendable (TimeInterval) async throws -> Void
 
     public init(
-        tokenProvider: @escaping @Sendable () -> String? = { GitHubCredentialStore.loadToken() },
+        tokenProvider: @escaping @Sendable () async -> String? = {
+            await GitHubCredentialStore.resolveToken().token
+        },
         transport: @escaping Transport = GitHubAPIClient.liveTransport,
         rawTransport: @escaping RawTransport = GitHubAPIClient.liveRawTransport,
         now: @escaping @Sendable () -> Date = { Date() },
@@ -138,7 +153,9 @@ public actor GitHubAPIClient {
     // MARK: - Repositories
 
     public func repository(_ id: GitHubRepoID) async throws -> GitHubRepository {
-        try await get(GitHubRepository.self, path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))")
+        try await get(
+            GitHubRepository.self, path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))",
+            repoID: id)
     }
 
     public func listBranches(
@@ -149,7 +166,7 @@ public actor GitHubAPIClient {
         try await getPaged(
             GitHubBranch.self,
             path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/branches",
-            perPage: perPage, pageCap: pageCap)
+            perPage: perPage, pageCap: pageCap, repoID: id)
     }
 
     /// The repos this token can see, for a repo picker.
@@ -187,14 +204,15 @@ public actor GitHubAPIClient {
     public func deleteBranch(_ id: GitHubRepoID, name: String) async throws {
         try await sendVoid(
             "DELETE",
-            path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/git/refs/heads/\(Self.escapeRef(name))")
+            path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/git/refs/heads/\(Self.escapeRef(name))",
+            repoID: id)
     }
 
     public func createBranch(_ id: GitHubRepoID, name: String, fromSHA: String) async throws {
         try await sendVoid(
             "POST",
             path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/git/refs",
-            body: ["ref": "refs/heads/\(name)", "sha": fromSHA])
+            body: ["ref": "refs/heads/\(name)", "sha": fromSHA], repoID: id)
     }
 
     public func listReleases(
@@ -205,7 +223,7 @@ public actor GitHubAPIClient {
         try await getPaged(
             GitHubRelease.self,
             path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/releases",
-            perPage: perPage, pageCap: pageCap)
+            perPage: perPage, pageCap: pageCap, repoID: id)
     }
 
     public func createRelease(
@@ -230,7 +248,7 @@ public actor GitHubAPIClient {
         return try await send(
             GitHubRelease.self, "POST",
             path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/releases",
-            body: payload)
+            body: payload, repoID: id)
     }
 
     public func listTags(
@@ -241,7 +259,7 @@ public actor GitHubAPIClient {
         try await getPaged(
             GitHubTag.self,
             path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/tags",
-            perPage: perPage, pageCap: pageCap)
+            perPage: perPage, pageCap: pageCap, repoID: id)
     }
 
     /// Packages are owner-scoped in GitHub's API. Query each package ecosystem and retain only
@@ -255,7 +273,7 @@ public actor GitHubAPIClient {
             do {
                 packages += try await getPaged(
                     GitHubPackage.self, path: "/orgs/\(Self.escape(id.owner))/packages",
-                    query: query)
+                    query: query, repoID: id)
             } catch let error as GitHubAPIError {
                 guard case .notFound = error else {
                     if Self.isToleratedPackageAccessError(error) { continue }
@@ -264,7 +282,7 @@ public actor GitHubAPIClient {
                 do {
                     packages += try await getPaged(
                         GitHubPackage.self, path: "/users/\(Self.escape(id.owner))/packages",
-                        query: query)
+                        query: query, repoID: id)
                 } catch let fallback as GitHubAPIError {
                     if Self.isToleratedPackageAccessError(fallback) { continue }
                     throw fallback
@@ -287,8 +305,12 @@ public actor GitHubAPIClient {
         try await getPaged(
             GitHubPullRequest.self,
             path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/pulls",
-            query: [URLQueryItem(name: "state", value: state.rawValue)],
-            perPage: perPage, pageCap: pageCap)
+            query: [
+                URLQueryItem(name: "state", value: state.rawValue),
+                URLQueryItem(name: "sort", value: "updated"),
+                URLQueryItem(name: "direction", value: "desc"),
+            ],
+            perPage: perPage, pageCap: pageCap, repoID: id)
     }
 
     /// One PR in full. Unlike the list endpoint this carries `mergeable`/`mergeable_state` and the
@@ -297,7 +319,8 @@ public actor GitHubAPIClient {
     public func pullRequest(_ id: GitHubRepoID, number: Int) async throws -> GitHubPullRequest {
         try await get(
             GitHubPullRequest.self,
-            path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/pulls/\(number)")
+            path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/pulls/\(number)",
+            repoID: id)
     }
 
     /// Open a PR — **idempotently**.
@@ -326,7 +349,7 @@ public actor GitHubAPIClient {
             return try await send(
                 GitHubPullRequest.self, "POST",
                 path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/pulls",
-                body: payload)
+                body: payload, repoID: id)
         } catch let error as GitHubAPIError {
             guard case .http(let status, let message) = error,
                   status == 422, Self.indicatesPullRequestExists(message)
@@ -353,7 +376,7 @@ public actor GitHubAPIClient {
                 URLQueryItem(name: "head", value: qualified),
                 URLQueryItem(name: "base", value: base),
             ],
-            perPage: 10, pageCap: 1)
+            perPage: 10, pageCap: 1, repoID: id)
         // Belt and braces: GitHub's `head` filter has been known to ignore a malformed value, so
         // confirm the branch actually matches rather than returning someone else's PR.
         let branch = qualified.split(separator: ":").last.map(String.init) ?? qualified
@@ -378,7 +401,7 @@ public actor GitHubAPIClient {
         return try await send(
             GitHubPullRequest.self, "PATCH",
             path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/pulls/\(number)",
-            body: payload)
+            body: payload, repoID: id)
     }
 
     /// Merge a PR.
@@ -402,7 +425,7 @@ public actor GitHubAPIClient {
             return try await send(
                 GitHubMergeResult.self, "PUT",
                 path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/pulls/\(number)/merge",
-                body: payload)
+                body: payload, repoID: id)
         } catch let error as GitHubAPIError {
             guard case .http(let status, let message) = error, status == 405 || status == 409
             else { throw error }
@@ -419,7 +442,7 @@ public actor GitHubAPIClient {
         try await getPaged(
             GitHubReview.self,
             path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/pulls/\(number)/reviews",
-            perPage: perPage, pageCap: pageCap)
+            perPage: perPage, pageCap: pageCap, repoID: id)
     }
 
     public func listPullRequestFiles(
@@ -431,7 +454,7 @@ public actor GitHubAPIClient {
         try await getPaged(
             GitHubPullRequestFile.self,
             path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/pulls/\(number)/files",
-            perPage: perPage, pageCap: pageCap)
+            perPage: perPage, pageCap: pageCap, repoID: id)
     }
 
     public func listPullRequestCommits(
@@ -443,7 +466,7 @@ public actor GitHubAPIClient {
         try await getPaged(
             GitHubPullRequestCommit.self,
             path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/pulls/\(number)/commits",
-            perPage: perPage, pageCap: pageCap)
+            perPage: perPage, pageCap: pageCap, repoID: id)
     }
 
     public func listIssueComments(
@@ -455,7 +478,7 @@ public actor GitHubAPIClient {
         try await getPaged(
             GitHubIssueComment.self,
             path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/issues/\(number)/comments",
-            perPage: perPage, pageCap: pageCap)
+            perPage: perPage, pageCap: pageCap, repoID: id)
     }
 
     public func createIssueComment(
@@ -464,7 +487,7 @@ public actor GitHubAPIClient {
         try await send(
             GitHubIssueComment.self, "POST",
             path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/issues/\(number)/comments",
-            body: ["body": body])
+            body: ["body": body], repoID: id)
     }
 
     public func listReviewComments(
@@ -476,14 +499,143 @@ public actor GitHubAPIClient {
         try await getPaged(
             GitHubReviewComment.self,
             path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/pulls/\(number)/comments",
-            perPage: perPage, pageCap: pageCap)
+            perPage: perPage, pageCap: pageCap, repoID: id)
+    }
+
+    /// Review conversations, including resolution state, are only exposed by GraphQL. Pages are
+    /// cursor-capped just like REST lists so opening an unusually large PR cannot consume an
+    /// unbounded rate-limit budget.
+    public func listReviewThreads(
+        _ id: GitHubRepoID,
+        number: Int,
+        perPage: Int = GitHubAPIClient.defaultPerPage,
+        pageCap: Int = GitHubAPIClient.defaultPageCap
+    ) async throws -> [GitHubReviewThread] {
+        let query = """
+            query PullRequestReviewThreads(
+              $owner: String!, $name: String!, $number: Int!, $first: Int!, $after: String
+            ) {
+              repository(owner: $owner, name: $name) {
+                pullRequest(number: $number) {
+                  reviewThreads(first: $first, after: $after) {
+                    nodes {
+                      id
+                      isResolved
+                      isOutdated
+                      path
+                      line
+                      comments(first: 100) { nodes { id databaseId } }
+                    }
+                    pageInfo { hasNextPage endCursor }
+                  }
+                }
+              }
+            }
+            """
+        let url = try Self.url(path: "/graphql", query: [], repoID: id)
+        var threads: [GitHubReviewThread] = []
+        var cursor: String?
+        var pages = 0
+        while pages < max(1, pageCap) {
+            var variables: [String: Any] = [
+                "owner": id.owner,
+                "name": id.name,
+                "number": number,
+                "first": min(100, max(1, perPage)),
+            ]
+            if let cursor { variables["after"] = cursor }
+            let (data, response) = try await perform(
+                "POST", url: url,
+                body: try Self.encode(["query": query, "variables": variables]))
+            let result = try Self.decode(ReviewThreadsGraphQLResponse.self, from: data)
+            if let errors = result.errors, !errors.isEmpty {
+                throw GitHubAPIError.http(
+                    status: response.statusCode,
+                    message: errors.map(\.message).joined(separator: " "))
+            }
+            guard let connection = result.data?.repository?.pullRequest?.reviewThreads else {
+                throw GitHubAPIError.decoding(
+                    "GraphQL reviewThreads response did not contain pull request \(number)")
+            }
+            threads += connection.nodes.compactMap { $0 }
+            pages += 1
+            guard connection.pageInfo.hasNextPage else { break }
+            guard let endCursor = connection.pageInfo.endCursor, !endCursor.isEmpty else {
+                throw GitHubAPIError.decoding(
+                    "GraphQL reviewThreads page had no end cursor")
+            }
+            cursor = endCursor
+        }
+        return threads
+    }
+
+    public func createReviewComment(
+        _ id: GitHubRepoID,
+        number: Int,
+        comment: GitHubReviewCommentCreation
+    ) async throws -> GitHubReviewComment {
+        guard !comment.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !comment.commitID.isEmpty, !comment.path.isEmpty, comment.line > 0
+        else {
+            throw GitHubAPIError.http(
+                status: 422, message: "A review comment requires a body, commit, path, and line.")
+        }
+        guard (comment.startLine == nil) == (comment.startSide == nil) else {
+            throw GitHubAPIError.http(
+                status: 422, message: "A multi-line review comment requires start line and side.")
+        }
+        var payload: [String: Any] = [
+            "body": comment.body,
+            "commit_id": comment.commitID,
+            "path": comment.path,
+            "line": comment.line,
+            "side": comment.side.rawValue,
+        ]
+        if let startLine = comment.startLine { payload["start_line"] = startLine }
+        if let startSide = comment.startSide { payload["start_side"] = startSide.rawValue }
+        return try await send(
+            GitHubReviewComment.self, "POST",
+            path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/pulls/\(number)/comments",
+            body: payload, repoID: id)
+    }
+
+    public func createReviewComment(
+        _ id: GitHubRepoID,
+        number: Int,
+        body: String,
+        commitID: String,
+        path: String,
+        line: Int,
+        side: GitHubReviewCommentSide,
+        startLine: Int? = nil,
+        startSide: GitHubReviewCommentSide? = nil
+    ) async throws -> GitHubReviewComment {
+        try await createReviewComment(
+            id, number: number,
+            comment: GitHubReviewCommentCreation(
+                body: body, commitID: commitID, path: path, line: line, side: side,
+                startLine: startLine, startSide: startSide))
+    }
+
+    public func replyToReviewComment(
+        _ id: GitHubRepoID,
+        number: Int,
+        commentID: Int64,
+        body: String
+    ) async throws -> GitHubReviewComment {
+        try await send(
+            GitHubReviewComment.self, "POST",
+            path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/pulls/\(number)"
+                + "/comments/\(commentID)/replies",
+            body: ["body": body], repoID: id)
     }
 
     public func submitReview(
         _ id: GitHubRepoID,
         number: Int,
         event: GitHubReviewEvent,
-        body: String?
+        body: String?,
+        comments: [GitHubReviewCommentInput] = []
     ) async throws -> GitHubReview {
         if event == .comment || event == .requestChanges,
            body?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
@@ -492,10 +644,13 @@ public actor GitHubAPIClient {
         }
         var payload: [String: Any] = ["event": event.rawValue]
         if let body { payload["body"] = body }
+        if !comments.isEmpty {
+            payload["comments"] = try comments.map(Self.reviewCommentPayload)
+        }
         return try await send(
             GitHubReview.self, "POST",
             path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/pulls/\(number)/reviews",
-            body: payload)
+            body: payload, repoID: id)
     }
 
     public func listRequestedReviewers(
@@ -503,7 +658,8 @@ public actor GitHubAPIClient {
     ) async throws -> GitHubRequestedReviewers {
         try await get(
             GitHubRequestedReviewers.self,
-            path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/pulls/\(number)/requested_reviewers")
+            path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/pulls/\(number)/requested_reviewers",
+            repoID: id)
     }
 
     public func requestReviewers(
@@ -512,7 +668,60 @@ public actor GitHubAPIClient {
         try await send(
             GitHubPullRequest.self, "POST",
             path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/pulls/\(number)/requested_reviewers",
-            body: ["reviewers": reviewers])
+            body: ["reviewers": reviewers], repoID: id)
+    }
+
+    /// GitHub uses the ordinary review-request endpoint for re-requests too; keeping this semantic
+    /// spelling prevents callers from needing to know that transport detail.
+    public func rerequestReview(
+        _ id: GitHubRepoID, number: Int, reviewer: String
+    ) async throws -> GitHubPullRequest {
+        try await requestReviewers(id, number: number, reviewers: [reviewer])
+    }
+
+    public func setReviewThreadResolved(
+        _ id: GitHubRepoID, threadNodeID: String, resolved: Bool
+    ) async throws -> GitHubReviewThreadResolution {
+        let mutationName = resolved ? "resolveReviewThread" : "unresolveReviewThread"
+        let mutation = """
+            mutation SetReviewThreadResolved($threadId: ID!) {
+              \(mutationName)(input: {threadId: $threadId}) {
+                thread { id isResolved }
+              }
+            }
+            """
+        let url = try Self.url(path: "/graphql", query: [], repoID: id)
+        let (data, response) = try await perform(
+            "POST", url: url,
+            body: try Self.encode([
+                "query": mutation,
+                "variables": ["threadId": threadNodeID],
+            ]))
+        let result = try Self.decode(ReviewThreadMutationGraphQLResponse.self, from: data)
+        if let errors = result.errors, !errors.isEmpty {
+            throw GitHubAPIError.http(
+                status: response.statusCode,
+                message: errors.map(\.message).joined(separator: " "))
+        }
+        let mutationResult = resolved
+            ? result.data?.resolveReviewThread : result.data?.unresolveReviewThread
+        guard let thread = mutationResult?.thread else {
+            throw GitHubAPIError.decoding(
+                "GraphQL \(mutationName) response did not contain a thread")
+        }
+        return thread
+    }
+
+    public func resolveReviewThread(
+        _ id: GitHubRepoID, threadNodeID: String
+    ) async throws -> GitHubReviewThreadResolution {
+        try await setReviewThreadResolved(id, threadNodeID: threadNodeID, resolved: true)
+    }
+
+    public func unresolveReviewThread(
+        _ id: GitHubRepoID, threadNodeID: String
+    ) async throws -> GitHubReviewThreadResolution {
+        try await setReviewThreadResolved(id, threadNodeID: threadNodeID, resolved: false)
     }
 
     /// REST cannot change a PR's draft state, so this uses the corresponding GraphQL mutation and
@@ -528,7 +737,7 @@ public actor GitHubAPIClient {
               }
             }
             """
-        let url = try Self.url(path: "/graphql", query: [])
+        let url = try Self.url(path: "/graphql", query: [], repoID: id)
         let (data, response) = try await perform(
             "POST", url: url,
             body: try Self.encode([
@@ -557,12 +766,24 @@ public actor GitHubAPIClient {
         let repo = "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))"
         let escapedRef = Self.escapeRef(ref)
         let status = try await get(
-            GitHubCombinedStatus.self, path: "\(repo)/commits/\(escapedRef)/status")
+            GitHubCombinedStatus.self, path: "\(repo)/commits/\(escapedRef)/status", repoID: id)
         let runs = try await get(
             GitHubCheckRunList.self,
             path: "\(repo)/commits/\(escapedRef)/check-runs",
-            query: [URLQueryItem(name: "per_page", value: String(Self.defaultPerPage))])
+            query: [URLQueryItem(name: "per_page", value: String(Self.defaultPerPage))],
+            repoID: id)
         return GitHubCheckSummary.from(status: status, checkRuns: runs.checkRuns)
+    }
+
+    public func rerunCheckRun(_ id: GitHubRepoID, checkRunID: Int) async throws {
+        try await sendVoid(
+            "POST",
+            path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/check-runs/\(checkRunID)/rerequest",
+            repoID: id)
+    }
+
+    public func rerequestCheckRun(_ id: GitHubRepoID, checkRunID: Int) async throws {
+        try await rerunCheckRun(id, checkRunID: checkRunID)
     }
 
     // MARK: - Actions
@@ -571,7 +792,8 @@ public actor GitHubAPIClient {
         let list = try await get(
             GitHubWorkflowList.self,
             path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/actions/workflows",
-            query: [URLQueryItem(name: "per_page", value: String(Self.defaultPerPage))])
+            query: [URLQueryItem(name: "per_page", value: String(Self.defaultPerPage))],
+            repoID: id)
         return list.workflows
     }
 
@@ -589,14 +811,15 @@ public actor GitHubAPIClient {
         let list = try await get(
             GitHubWorkflowRunList.self,
             path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/actions/runs",
-            query: query)
+            query: query, repoID: id)
         return list.workflowRuns
     }
 
     public func workflowRun(_ id: GitHubRepoID, runID: Int) async throws -> GitHubWorkflowRun {
         try await get(
             GitHubWorkflowRun.self,
-            path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/actions/runs/\(runID)")
+            path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/actions/runs/\(runID)",
+            repoID: id)
     }
 
     public func listWorkflowRunJobs(
@@ -606,7 +829,7 @@ public actor GitHubAPIClient {
         try await getWrappedPaged(
             GitHubWorkflowJobList.self,
             path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/actions/runs/\(runID)/jobs",
-            perPage: perPage, pageCap: pageCap, elements: { $0.jobs })
+            perPage: perPage, pageCap: pageCap, repoID: id, elements: { $0.jobs })
     }
 
     /// Download a job log from GitHub's signed storage URL and keep the tail, where failures and
@@ -616,7 +839,7 @@ public actor GitHubAPIClient {
     ) async throws -> String {
         let data = try await rawDownload(
             path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/actions/jobs/\(jobID)/logs",
-            rangeSuffixBytes: maxBytes)
+            rangeSuffixBytes: maxBytes, repoID: id)
         var tail = Data(data.suffix(max(0, maxBytes)))
         while let first = tail.first, first & 0b1100_0000 == 0b1000_0000 {
             tail.removeFirst()
@@ -627,7 +850,8 @@ public actor GitHubAPIClient {
     public func rerunFailedJobs(_ id: GitHubRepoID, runID: Int) async throws {
         try await sendVoid(
             "POST",
-            path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/actions/runs/\(runID)/rerun-failed-jobs")
+            path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/actions/runs/\(runID)/rerun-failed-jobs",
+            repoID: id)
     }
 
     public func listRunArtifacts(
@@ -637,12 +861,13 @@ public actor GitHubAPIClient {
         try await getWrappedPaged(
             GitHubArtifactList.self,
             path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/actions/runs/\(runID)/artifacts",
-            perPage: perPage, pageCap: pageCap, elements: { $0.artifacts })
+            perPage: perPage, pageCap: pageCap, repoID: id, elements: { $0.artifacts })
     }
 
     public func downloadArtifact(_ id: GitHubRepoID, artifactID: Int) async throws -> Data {
         try await rawDownload(
-            path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/actions/artifacts/\(artifactID)/zip")
+            path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/actions/artifacts/\(artifactID)/zip",
+            repoID: id)
     }
 
     /// Trigger a `workflow_dispatch` workflow. `workflowID` is either the numeric id or the file
@@ -659,21 +884,23 @@ public actor GitHubAPIClient {
             "POST",
             path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))"
                 + "/actions/workflows/\(Self.escape(workflowID))/dispatches",
-            body: payload)
+            body: payload, repoID: id)
     }
 
     /// Re-run every job in a finished run. 201 with no useful body.
     public func rerunWorkflowRun(_ id: GitHubRepoID, runID: Int) async throws {
         try await sendVoid(
             "POST",
-            path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/actions/runs/\(runID)/rerun")
+            path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/actions/runs/\(runID)/rerun",
+            repoID: id)
     }
 
     /// Cancel an in-flight run. 202 — cancellation is asynchronous, so poll the run for the result.
     public func cancelWorkflowRun(_ id: GitHubRepoID, runID: Int) async throws {
         try await sendVoid(
             "POST",
-            path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/actions/runs/\(runID)/cancel")
+            path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))/actions/runs/\(runID)/cancel",
+            repoID: id)
     }
 
     // MARK: - Request plumbing
@@ -682,44 +909,117 @@ public actor GitHubAPIClient {
         let errors: [GraphQLError]?
     }
 
+    private struct ReviewThreadsGraphQLResponse: Decodable, Sendable {
+        let data: Payload?
+        let errors: [GraphQLError]?
+
+        struct Payload: Decodable, Sendable {
+            let repository: Repository?
+        }
+
+        struct Repository: Decodable, Sendable {
+            let pullRequest: PullRequest?
+        }
+
+        struct PullRequest: Decodable, Sendable {
+            let reviewThreads: Connection
+        }
+
+        struct Connection: Decodable, Sendable {
+            let nodes: [GitHubReviewThread?]
+            let pageInfo: PageInfo
+        }
+
+        struct PageInfo: Decodable, Sendable {
+            let hasNextPage: Bool
+            let endCursor: String?
+        }
+    }
+
+    private struct ReviewThreadMutationGraphQLResponse: Decodable, Sendable {
+        let data: Payload?
+        let errors: [GraphQLError]?
+
+        struct Payload: Decodable, Sendable {
+            let resolveReviewThread: Result?
+            let unresolveReviewThread: Result?
+        }
+
+        struct Result: Decodable, Sendable {
+            let thread: GitHubReviewThreadResolution?
+        }
+    }
+
     private struct GraphQLError: Decodable, Sendable {
         let message: String
     }
 
+    private static func reviewCommentPayload(
+        _ comment: GitHubReviewCommentInput
+    ) throws -> [String: Any] {
+        guard !comment.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !comment.path.isEmpty
+        else {
+            throw GitHubAPIError.http(
+                status: 422, message: "Each review comment requires a body and path.")
+        }
+        let usesPosition = comment.position.map { $0 > 0 } == true
+        let usesLine = comment.line.map { $0 > 0 } == true && comment.side != nil
+        guard usesPosition != usesLine else {
+            throw GitHubAPIError.http(
+                status: 422, message: "Each review comment requires either position or line and side.")
+        }
+        guard (comment.startLine == nil) == (comment.startSide == nil) else {
+            throw GitHubAPIError.http(
+                status: 422, message: "A multi-line review comment requires start line and side.")
+        }
+        var payload: [String: Any] = ["body": comment.body, "path": comment.path]
+        if let position = comment.position { payload["position"] = position }
+        if let line = comment.line { payload["line"] = line }
+        if let side = comment.side { payload["side"] = side.rawValue }
+        if let startLine = comment.startLine { payload["start_line"] = startLine }
+        if let startSide = comment.startSide { payload["start_side"] = startSide.rawValue }
+        return payload
+    }
+
     private func get<T: Decodable & Sendable>(
-        _ type: T.Type, path: String, query: [URLQueryItem] = []
+        _ type: T.Type, path: String, query: [URLQueryItem] = [],
+        repoID: GitHubRepoID? = nil
     ) async throws -> T {
-        let url = try Self.url(path: path, query: query)
+        let url = try Self.url(path: path, query: query, repoID: repoID)
         let (data, _) = try await perform("GET", url: url, body: nil)
         return try Self.decode(type, from: data)
     }
 
     private func send<T: Decodable & Sendable>(
         _ type: T.Type, _ method: String, path: String, query: [URLQueryItem] = [],
-        body: [String: Any]? = nil
+        body: [String: Any]? = nil, repoID: GitHubRepoID? = nil
     ) async throws -> T {
-        let url = try Self.url(path: path, query: query)
+        let url = try Self.url(path: path, query: query, repoID: repoID)
         let (data, _) = try await perform(method, url: url, body: try Self.encode(body))
         return try Self.decode(type, from: data)
     }
 
     /// A mutating call whose success carries no body worth decoding (204/202/201-empty).
     private func sendVoid(
-        _ method: String, path: String, body: [String: Any]? = nil
+        _ method: String, path: String, body: [String: Any]? = nil,
+        repoID: GitHubRepoID? = nil
     ) async throws {
-        let url = try Self.url(path: path, query: [])
+        let url = try Self.url(path: path, query: [], repoID: repoID)
         _ = try await perform(method, url: url, body: try Self.encode(body))
     }
 
     /// Download through GitHub's redirect without ever forwarding API authentication to storage.
     /// `rawTransport` deliberately stops redirects, making both hops observable in tests and
     /// allowing each redirected request to be rebuilt from an empty `URLRequest`.
-    private func rawDownload(path: String, rangeSuffixBytes: Int? = nil) async throws -> Data {
-        guard let token = tokenProvider()?.trimmingCharacters(in: .whitespacesAndNewlines),
+    private func rawDownload(
+        path: String, rangeSuffixBytes: Int? = nil, repoID: GitHubRepoID? = nil
+    ) async throws -> Data {
+        let apiURL = try Self.url(path: path, query: [], repoID: repoID)
+        guard let token = (await tokenProvider())?.trimmingCharacters(in: .whitespacesAndNewlines),
               !token.isEmpty
         else { throw GitHubAPIError.notAuthenticated }
 
-        let apiURL = try Self.url(path: path, query: [])
         var request = URLRequest(url: apiURL)
         request.httpMethod = "GET"
         request.setValue(Self.acceptHeader, forHTTPHeaderField: "Accept")
@@ -761,11 +1061,13 @@ public actor GitHubAPIClient {
     private func getPaged<T: Decodable & Sendable>(
         _ type: T.Type, path: String, query: [URLQueryItem] = [],
         perPage: Int = GitHubAPIClient.defaultPerPage,
-        pageCap: Int = GitHubAPIClient.defaultPageCap
+        pageCap: Int = GitHubAPIClient.defaultPageCap,
+        repoID: GitHubRepoID? = nil
     ) async throws -> [T] {
         var url = try Self.url(
             path: path,
-            query: query + [URLQueryItem(name: "per_page", value: String(max(1, perPage)))])
+            query: query + [URLQueryItem(name: "per_page", value: String(max(1, perPage)))],
+            repoID: repoID)
         var results: [T] = []
         var pages = 0
         while pages < max(1, pageCap) {
@@ -783,12 +1085,14 @@ public actor GitHubAPIClient {
         _ type: Page.Type, path: String, query: [URLQueryItem] = [],
         perPage: Int = GitHubAPIClient.defaultPerPage,
         pageCap: Int = GitHubAPIClient.defaultPageCap,
+        repoID: GitHubRepoID? = nil,
         elements: (Page) -> [Element]
     ) async throws -> [Element] {
         var url = try Self.url(
             path: path,
             query: query + [URLQueryItem(
-                name: "per_page", value: String(min(100, max(1, perPage))))])
+                name: "per_page", value: String(min(100, max(1, perPage))))],
+            repoID: repoID)
         var results: [Element] = []
         var pages = 0
         while pages < max(1, pageCap) {
@@ -809,7 +1113,7 @@ public actor GitHubAPIClient {
     private func perform(
         _ method: String, url: URL, body: Data?
     ) async throws -> (Data, HTTPURLResponse) {
-        guard let token = tokenProvider()?.trimmingCharacters(in: .whitespacesAndNewlines),
+        guard let token = (await tokenProvider())?.trimmingCharacters(in: .whitespacesAndNewlines),
               !token.isEmpty
         else { throw GitHubAPIError.notAuthenticated }
 
@@ -916,12 +1220,20 @@ public actor GitHubAPIClient {
     // Everything below is `static` and side-effect free, so the parsing that decides how a response
     // is read is unit-testable without a transport, a token, or an actor hop.
 
-    /// Build an api.github.com URL. `path` is already-escaped (see ``escape(_:)``).
-    static func url(path: String, query: [URLQueryItem]) throws -> URL {
+    /// Build an API URL. Repo-scoped requests derive their base from the parsed forge kind; account
+    /// requests have no repo identity and continue to use public GitHub's base URL.
+    /// `path` is already-escaped (see ``escape(_:)``).
+    static func url(
+        path: String, query: [URLQueryItem], repoID: GitHubRepoID? = nil
+    ) throws -> URL {
+        let resolvedBaseURL = try repoID.map(Self.apiBaseURL(for:)) ?? baseURL
         var components = URLComponents()
-        components.scheme = baseURL.scheme
-        components.host = baseURL.host
+        components.scheme = resolvedBaseURL.scheme
+        components.host = resolvedBaseURL.host
+        components.port = resolvedBaseURL.port
+        let basePath = resolvedBaseURL.path == "/" ? "" : resolvedBaseURL.path
         components.percentEncodedPath = path.hasPrefix("/") ? path : "/" + path
+        components.percentEncodedPath = basePath + components.percentEncodedPath
         if !query.isEmpty { components.queryItems = query }
         guard let url = components.url else {
             throw GitHubAPIError.invalidRepoRemote(path)

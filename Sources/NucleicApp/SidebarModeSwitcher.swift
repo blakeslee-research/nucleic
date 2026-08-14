@@ -2,43 +2,63 @@ import SwiftUI
 import AppKit
 import NucleicCore
 
-/// The three things the top region of the sidebar can show. "Recents" is the default
-/// (recent chats across every project, with the project list beneath it); "Systems" gives a
-/// compact health overview of Hydrangea, VMs, and containers; and "Control" gathers
-/// autoship, file locks, and intercepted command activity alongside its resource detail.
+/// The three things the sidebar column can show. Each mode owns the *entire* column below the
+/// switcher, not just a block at the top: "Sessions" is the default (recent chats across every
+/// project, then the per-project chat tree); "Version" is the branch / pull-request view; and
+/// "Control" is the machine — Hydrangea, VMs, and containers — plus the Control subsystem's
+/// autoship, file locks, and intercepted command activity.
+///
+/// Raw values are persisted (`nucleic.sidebar.mode`), so renaming a case renames its stored
+/// value; the key itself is new, and an unrecognized stored value falls back to `.sessions`.
 enum SidebarMode: String, CaseIterable, Identifiable {
-    case recents
-    case systems
+    case sessions
+    case version
     case control
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
-        case .recents: "Recents"
-        case .systems: "Systems"
+        case .sessions: "Sessions"
+        case .version: "Version"
         case .control: "Control"
         }
     }
 
     var icon: String {
         switch self {
-        case .recents: "clock"
-        case .systems: "squareshape.controlhandles.on.squareshape.controlhandles"
+        // A narrow glyph on purpose: three icon+label segments share the column's width, and a
+        // wide chat-bubble pair crowds the labels at the larger text sizes.
+        case .sessions: "clock"
+        case .version: "arrow.triangle.branch"
         case .control: "lock.shield"
+        }
+    }
+
+    /// The omnisearch field's prompt while this tab owns the column. The search filters only
+    /// what the visible tab shows, so the placeholder names that tab's own content.
+    var searchPlaceholder: String {
+        switch self {
+        case .sessions: "Search chats & to-dos"
+        case .version: "Search branches & PRs"
+        case .control: "Search containers & locks"
         }
     }
 }
 
-/// A compact bordered segmented control that drives `SidebarMode`. Every segment shows its
-/// icon *and* label at all times; the selected one gets a neutral rounded-rect fill that
-/// slides between segments (`matchedGeometryEffect`). The two non-Recents segments keep the
-/// glanceable signal its old toolbar button had: the Control icon takes on an amber alarm glow
-/// and tint on a genuine file-lock deadlock.
+/// A compact bordered segmented control that drives `SidebarMode` — and, with it, the whole
+/// sidebar column. Every segment shows its icon *and* label at all times; the selected one gets a
+/// neutral rounded-rect fill that slides between segments (`matchedGeometryEffect`). The Control
+/// segment keeps the glanceable signal its old toolbar button had: its icon takes on an amber
+/// alarm glow and tint on a genuine file-lock deadlock.
 struct SidebarModeSwitcher: View {
     let mode: SidebarMode
     /// A wait-for cycle the lock queue can't clear itself — lights the Control segment amber.
     var deadlocked: Bool
+    /// Pull requests waiting on the signed-in user across every project — the count the Version
+    /// segment carries as a badge. `0` (the default, and what an unresolved GitHub identity always
+    /// yields) shows nothing at all: the segment never wears an empty circle.
+    var needsReview: Int = 0
     var onSelect: (SidebarMode) -> Void
 
     @Namespace private var pill
@@ -68,6 +88,7 @@ struct SidebarModeSwitcher: View {
                     .font(.subheadline.weight(.semibold))
                     .lineLimit(1)
                     .fixedSize()
+                badge(m)
             }
             .padding(.vertical, 5)
             .padding(.horizontal, 10)
@@ -105,6 +126,24 @@ struct SidebarModeSwitcher: View {
             .animation(.easeInOut(duration: 0.35), value: alarm)
     }
 
+    /// The Version segment's review count. Sized like the pills in the tab below it (caption2 in a
+    /// tinted capsule) and capped at "9+", because the segment shares the column's width with two
+    /// others and a three-digit count would push the labels into truncation.
+    @ViewBuilder
+    private func badge(_ m: SidebarMode) -> some View {
+        if m == .version, needsReview > 0 {
+            Text(needsReview > 9 ? "9+" : "\(needsReview)")
+                .font(.caption2.weight(.semibold))
+                .monospacedDigit()
+                .lineLimit(1).fixedSize()
+                .padding(.horizontal, 5).padding(.vertical, 1)
+                .background(palette.attention.opacity(0.16), in: .capsule)
+                // Set inside the segment's own `foregroundStyle`, so the count keeps its amber
+                // whether or not the segment is selected.
+                .foregroundStyle(palette.attention)
+        }
+    }
+
     /// Idle-segment tint: amber on a lock deadlock, otherwise the sidebar's soft label gray.
     private func tint(_ m: SidebarMode) -> Color {
         if m == .control, deadlocked { return palette.attention }
@@ -113,14 +152,16 @@ struct SidebarModeSwitcher: View {
 
     private func helpText(_ m: SidebarMode) -> String {
         switch m {
-        case .recents:
-            return "Recent chats across every project"
-        case .systems:
-            return "Hydrangea, virtual machines, and containers"
+        case .sessions:
+            return "Recent chats and every project's chats"
+        case .version:
+            return needsReview > 0
+                ? "Branches and pull requests — \(needsReview) waiting on your review"
+                : "Branches, pull requests, and promotion"
         case .control:
             return deadlocked
                 ? "Nucleic Control — file-lock deadlock detected; release one holder to break it"
-                : "Nucleic Control — container, autoship, file locks, and git activity"
+                : "Nucleic Control — Hydrangea, VMs, containers, autoship, file locks, and git activity"
         }
     }
 }

@@ -3018,6 +3018,16 @@ struct SessionDetailView: View {
         return offer
     }
 
+    /// Like Context Switch, this is an informational follow-up that yields the reveal slot to
+    /// approvals and other active blockers while the store retains it for the current chat.
+    private var visibleAutoshipPRSuggestion: AppStore.AutoshipPRSuggestion? {
+        guard !isArchived, store.openHostID == nil,
+              store.openApprovals.first == nil, openLockWait == nil,
+              visibleWorkerLockWait == nil, openStall == nil
+        else { return nil }
+        return store.openAutoshipPRSuggestion
+    }
+
     /// The wrong-project card for this chat (docs/PROJECT_MISROUTE.md). Unlike the Context Switch
     /// offer this isn't yielded to a permission request: the run is already halted, so there is no
     /// competing blocker to defer to — the only thing that hides it is the host pane.
@@ -3029,11 +3039,13 @@ struct SessionDetailView: View {
     }
 
     /// Whether the composer's reveal slot has anything to show — a permission/question request,
-    /// a hang alert, a lock-contention card, a context-switch offer, a wrong-project alert, a
-    /// worker fan-out in flight, a background watch being kept, or any combination.
+    /// a hang alert, a lock-contention card, an Autoship PR suggestion, a context-switch offer,
+    /// a wrong-project alert, a worker fan-out in flight, a background watch being kept, or any
+    /// combination.
     private var hasComposerRevealContent: Bool {
         store.openApprovals.first != nil || openStall != nil || openLockWait != nil
-            || visibleWorkerLockWait != nil || visibleContextSwitchOffer != nil
+            || visibleWorkerLockWait != nil || visibleAutoshipPRSuggestion != nil
+            || visibleContextSwitchOffer != nil
             || visibleProjectMisroute != nil
             || visibleWorkerProgress != nil || isMonitoring
     }
@@ -3338,6 +3350,27 @@ struct SessionDetailView: View {
                             onView: { panels.revealWorkers() })
                             .transition(ComposerMotion.inputTransition(reduceMotion))
                     }
+                    if let suggestion = visibleAutoshipPRSuggestion {
+                        AutoshipPRSuggestionBar(
+                            suggestion: suggestion,
+                            onCreate: {
+                                // Deliberately *not* accepted here: retiring the suggestion at
+                                // click time loses it for this push if the sheet is cancelled.
+                                // `openAutoshipPRSuggestion` already stops projecting the card
+                                // once the session carries a PR url/number or GitHub reports one
+                                // for the branch, so a successful open retires it by itself.
+                                openingPullRequest = true
+                            },
+                            onDismiss: { store.dismissAutoshipPRSuggestion(suggestion) },
+                            onMute: {
+                                Task {
+                                    await store.muteAutoshipPRSuggestions(
+                                        projectID: suggestion.projectID)
+                                }
+                            })
+                            .id(suggestion.identity)
+                            .transition(ComposerMotion.inputTransition(reduceMotion))
+                    }
                     if let offer = visibleContextSwitchOffer {
                         ContextSwitchBar(
                             offer: offer,
@@ -3472,6 +3505,11 @@ struct SessionDetailView: View {
         .animation(
             transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
             value: openStall?.id)
+        // The Autoship follow-up is retained by the store, but its identity changes for a later
+        // push so the same glass expands and collapses with the normal composer spring.
+        .animation(
+            transcriptSettling ? nil : ComposerMotion.layout(reduceMotion),
+            value: store.openAutoshipPRSuggestion?.identity)
         // Context Switch is another app-originated reveal card; its identity changes when the
         // detected situation changes, while its phase morphs in place during preparation.
         .animation(
@@ -3786,6 +3824,14 @@ struct SessionDetailView: View {
                     await store.setOpenSessionAuto(true)
                 }
             }
+            // Words handed to this chat from outside it (today: "Address in chat…" on a pull-request
+            // review thread). They join whatever is already typed exactly as a stash pull does, and
+            // are never sent — the user reads the prompt and sends it themselves.
+            .task(id: pendingComposerDraftToken) {
+                guard let id = session?.id, let text = store.takePendingComposerDraft(for: id)
+                else { return }
+                appendPulledPrompt(text, to: &draft)
+            }
             .font(.callout)
             // The mode/model controls go inert (and dim) alongside the field in an
             // archived chat — only Unarchive stays live.
@@ -3958,6 +4004,17 @@ struct SessionDetailView: View {
         guard draft != text else { return }
         meshDraftEcho = text
         draft = text
+    }
+
+    /// Identity for the parked-draft pickup (`AppStore.pendingComposerDrafts`). Carries the parked
+    /// text as well as the chat, so a draft that arrives for the chat *already* on screen re-fires
+    /// the task rather than waiting for the next session switch; `nil` — the resting value — when
+    /// there is nothing waiting.
+    private var pendingComposerDraftToken: String? {
+        guard let id = session?.id, let parked = store.pendingComposerDraft(for: id) else {
+            return nil
+        }
+        return "\(id.rawValue)|\(parked)"
     }
 
     /// The live view of another device's in-progress draft for this chat, shown where the

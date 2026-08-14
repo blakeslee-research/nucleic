@@ -149,6 +149,24 @@ public enum GitHubCredentialStore {
     public static func saveToken(_ value: String) { write(tokenAccount, value) }
     public static func deleteToken() { delete(tokenAccount) }
 
+    /// The effective API token and where it came from. The stored token always wins; `gh` is an
+    /// ephemeral fallback and is never written into Nucleic's secret store or credential bundles.
+    public static func resolveToken() async -> GitHubResolvedToken {
+        await resolveToken(storedToken: { loadToken() }, ghCLI: ghCLITokenBridge)
+    }
+
+    static func resolveToken(
+        storedToken: @Sendable () -> String?, ghCLI: GhCLITokenBridge
+    ) async -> GitHubResolvedToken {
+        if let token = nonBlank(storedToken()) {
+            return GitHubResolvedToken(token: token, source: .stored)
+        }
+        if let token = await ghCLI.token() {
+            return GitHubResolvedToken(token: token, source: .ghCLI)
+        }
+        return GitHubResolvedToken(token: nil, source: .none)
+    }
+
     public static func loadSSHPrivateKey() -> String? { readString(sshKeyAccount) }
     public static func saveSSHPrivateKey(_ value: String) { write(sshKeyAccount, value) }
     public static func deleteSSHPrivateKey() { delete(sshKeyAccount) }
@@ -180,6 +198,32 @@ public enum GitHubCredentialStore {
 
     private static func delete(_ account: String) {
         SecretStores.default.remove(service: nil, account: account)
+    }
+
+    private static let ghCLITokenBridge = GhCLITokenBridge()
+
+    private static func nonBlank(_ value: String?) -> String? {
+        guard let value else { return nil }
+        return value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : value
+    }
+}
+
+/// The owner of the token selected by ``GitHubCredentialStore/resolveToken()``.
+public enum GitHubTokenSource: Sendable, Equatable {
+    case stored
+    case ghCLI
+    case none
+}
+
+/// A token-resolution snapshot. Callers may use `source` for status UI without inspecting or
+/// persisting the token itself.
+public struct GitHubResolvedToken: Sendable, Equatable {
+    public let token: String?
+    public let source: GitHubTokenSource
+
+    init(token: String?, source: GitHubTokenSource) {
+        self.token = token
+        self.source = source
     }
 }
 

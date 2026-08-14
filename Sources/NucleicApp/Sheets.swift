@@ -207,6 +207,7 @@ struct ProjectSettingsSheet: View {
     /// `autoShipBranch` field as a reserved token, so it's a toggle here rather than a
     /// magic string the user would have to type into the branch box.
     @State private var autoShipPush: Bool
+    @State private var suggestPullRequestAfterAutoshipPush: Bool
     @State private var sandboxEnabled: Bool
     @State private var image: String
     @State private var idleMinutes: Int
@@ -240,6 +241,8 @@ struct ProjectSettingsSheet: View {
         let shipDestination = project.autoShipBranch.map { ShipDestination(stored: $0.value) }
         _autoShipBranch = State(initialValue: shipDestination?.branch?.value ?? "")
         _autoShipPush = State(initialValue: shipDestination?.isPush ?? false)
+        _suggestPullRequestAfterAutoshipPush = State(
+            initialValue: !project.suppressPushPRPrompt)
         let sandbox = project.sandbox ?? ProjectSandbox()
         // A control project is always sandboxed (project-wide), regardless of any stored flag.
         _sandboxEnabled = State(initialValue: project.isNucleicControlled || sandbox.enabled)
@@ -285,6 +288,17 @@ struct ProjectSettingsSheet: View {
                     }
                     .fixedSize(horizontal: false, vertical: true)
                 }
+
+                Toggle(isOn: $suggestPullRequestAfterAutoshipPush) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Suggest a pull request after Autoship pushes")
+                        Text("Shows a non-blocking prompt to open a pull request after Autoship "
+                            + "successfully publishes a chat branch.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                .disabled(!autoShipPush)
 
                 HStack {
                     Text("Autoship branch")
@@ -581,6 +595,7 @@ struct ProjectSettingsSheet: View {
         } else {
             GitRef(ship)
         }
+        updated.suppressPushPRPrompt = !suggestPullRequestAfterAutoshipPush
         let trimmed = image.trimmingCharacters(in: .whitespacesAndNewlines)
         updated.sandbox = ProjectSandbox(
             // A control project is sandboxed project-wide regardless, but persist `enabled` so

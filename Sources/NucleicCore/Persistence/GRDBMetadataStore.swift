@@ -425,6 +425,12 @@ public final class GRDBMetadataStore: SessionMetadataStore {
             // which the same label produced.
             try db.execute(sql: "ALTER TABLE session ADD COLUMN orchestra_task TEXT;")
         }
+        migrator.registerMigration("v42-suppress-push-pr-prompt") { db in
+            // Durable per-project opt-out for the composer suggestion shown after an Autoship push.
+            // Existing projects remain eligible.
+            try db.execute(
+                sql: "ALTER TABLE project ADD COLUMN suppress_push_pr_prompt INTEGER NOT NULL DEFAULT 0;")
+        }
         return migrator
     }
 
@@ -710,6 +716,7 @@ private struct ProjectRow: Codable, FetchableRecord, PersistableRecord {
     var root_path: String
     var default_branch: String
     var auto_ship_branch: String?
+    var suppress_push_pr_prompt: Bool
     var default_backend: String?
     var worktree_base: String?
     var setup_script: String?
@@ -725,6 +732,7 @@ private struct ProjectRow: Codable, FetchableRecord, PersistableRecord {
         root_path = p.rootPath
         default_branch = p.defaultBranch.value
         auto_ship_branch = p.autoShipBranch?.value
+        suppress_push_pr_prompt = p.suppressPushPRPrompt
         default_backend = p.defaultBackend?.rawValue
         worktree_base = p.worktreeBase
         setup_script = p.setupScript
@@ -746,6 +754,7 @@ private struct ProjectRow: Codable, FetchableRecord, PersistableRecord {
             rootPath: root_path,
             defaultBranch: GitRef(default_branch),
             autoShipBranch: auto_ship_branch.map { GitRef($0) },
+            suppressPushPRPrompt: suppress_push_pr_prompt,
             defaultBackend: default_backend.flatMap(BackendID.init(rawValue:)),
             worktreeBase: worktree_base,
             setupScript: setup_script,

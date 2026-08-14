@@ -17,9 +17,9 @@ import AppKit
 ///
 /// Reaches the list's `NSScrollView` the way `SidebarColumnConfigurator` reaches the split view:
 /// an invisible host in the sidebar walks up to the enclosing `NSSplitView`, then down into its
-/// sidebar column (`arrangedSubviews[0]`) to the outermost scroll view — the main list's. The
-/// nested `SidebarPane` scroll views sit deeper, inside the list's rows, so they're left with
-/// their own bounce.
+/// sidebar column (`arrangedSubviews[0]`) to the outermost scroll view — the single sidebar
+/// `List`'s. Every tab (Sessions, Version, Control) emits its rows straight into that one List
+/// (see `RootView.sidebarList`), so there's exactly one scroll view in the column to find.
 struct SidebarScrollElasticityConfigurator: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView {
         let view = NSView(frame: .zero)
@@ -60,9 +60,8 @@ struct SidebarScrollElasticityConfigurator: NSViewRepresentable {
     /// Breadth-first search for the sidebar list's own scroll view: the shallowest `NSScrollView`
     /// in the sidebar column. On macOS 26 a `.sidebar`-style `List` is backed by a SwiftUI view
     /// (its `documentView` is a plain `NSView`, not an `NSTableView`), so identity comes from
-    /// position in the tree, not the document type. The nested `SidebarPane` scroll views live
-    /// deeper — inside this list's rows — so BFS reaches the outer list first and leaves the
-    /// pane scroll views (and their own bounce) untouched.
+    /// position in the tree, not the document type. It's also the only scroll view anywhere in
+    /// the column — no tab wraps its rows in a nested `ScrollView` — so BFS simply finds it.
     private func listScrollView(in root: NSView) -> NSScrollView? {
         var queue = [root]
         while !queue.isEmpty {

@@ -71,12 +71,13 @@ public actor GitHubService {
     /// The most recent snapshot per checkout root — the value a UI renders between polls, and the
     /// fallback a partially-failed refresh keeps.
     private var snapshots: [String: GitHubProjectSnapshot] = [:]
-    /// Resolved identities, so the poll doesn't shell out to git for every project every minute.
+    /// Resolved forge identities, including unsupported hosts, so the poll and forge-label UI don't
+    /// shell out to git for every project every minute.
     private var repoIDs: [String: GitHubRepoID] = [:]
     /// The newest refresh started for each root. An older, slower pass must not overwrite it.
     private var refreshGenerations: [String: UInt64] = [:]
-    /// Roots whose origin isn't a github.com repo. Remembered so they're skipped for free rather
-    /// than re-probed on each pass.
+    /// Roots whose origin is absent or cannot be parsed. A valid non-GitHub forge is cached in
+    /// `repoIDs` instead, preserving the distinction for callers that need to label the remote.
     private var nonGitHubRoots: Set<String> = []
 
     /// The last snapshot fetched for `root`, if any.
@@ -111,9 +112,9 @@ public actor GitHubService {
 
     // MARK: - Identity
 
-    /// The GitHub identity of the repo checked out at `root`, or `nil` when its origin isn't a
-    /// github.com repo (no remote, a GitLab remote, an Enterprise host). Memoized both ways.
-    public func repoID(root: String) async -> GitHubRepoID? {
+    /// The recognized forge identity checked out at `root`, including non-GitHub remotes. `nil`
+    /// means there is no parseable origin at all. Memoized both ways.
+    public func forgeRepoID(root: String) async -> ForgeRepoID? {
         if let cached = repoIDs[root] { return cached }
         if nonGitHubRoots.contains(root) { return nil }
         guard let remote = await remoteResolver(root),
@@ -123,6 +124,20 @@ public actor GitHubService {
             return nil
         }
         repoIDs[root] = id
+        return id
+    }
+
+    /// Classify a root without attempting any forge API request. This is the UI-facing distinction
+    /// between no origin, the rich GitHub integration, and a recognized-but-unsupported forge.
+    public func forgeAvailability(root: String) async -> ForgeRemoteAvailability {
+        guard let id = await forgeRepoID(root: root) else { return .noOrigin }
+        return id.kind.supportsGitHubAPI ? .github(id) : .unsupported(id)
+    }
+
+    /// The GitHub API-capable identity of `root`. Existing callers intentionally retain the old
+    /// GitHub-only semantics even though ``forgeRepoID(root:)`` recognizes other forge hosts.
+    public func repoID(root: String) async -> GitHubRepoID? {
+        guard let id = await forgeRepoID(root: root), id.kind.supportsGitHubAPI else { return nil }
         return id
     }
 
@@ -293,6 +308,9 @@ public actor GitHubService {
         async let reviewComments = Self.partialList {
             try await client.listReviewComments(id, number: number)
         }
+        async let reviewThreads = Self.partialList {
+            try await client.listReviewThreads(id, number: number)
+        }
         async let reviews = Self.partialList {
             try await client.listReviews(id, number: number)
         }
@@ -307,6 +325,7 @@ public actor GitHubService {
         let commitResult = try await commits
         let issueCommentResult = try await issueComments
         let reviewCommentResult = try await reviewComments
+        let reviewThreadResult = try await reviewThreads
         let reviewResult = try await reviews
         let requestedReviewerResult = try await requestedReviewers
         let checkResult = try await checks
@@ -316,18 +335,42 @@ public actor GitHubService {
             commits: commitResult.value,
             issueComments: issueCommentResult.value,
             reviewComments: reviewCommentResult.value,
+            reviewThreads: reviewThreadResult.value,
             reviews: reviewResult.value,
             requestedReviewers: requestedReviewerResult.value,
             checks: checkResult.value,
             incomplete: fileResult.failed || commitResult.failed || issueCommentResult.failed
-                || reviewCommentResult.failed || reviewResult.failed || requestedReviewerResult.failed
-                || checkResult.failed)
+                || reviewCommentResult.failed || reviewThreadResult.failed || reviewResult.failed
+                || requestedReviewerResult.failed || checkResult.failed)
     }
 
     /// One PR without the inspector fan-out — used when a session chip only needs current merged
     /// or closed state.
     public func pullRequestSummary(root: String, number: Int) async throws -> GitHubPullRequest {
         try await client.pullRequest(try await requireRepoID(root: root), number: number)
+    }
+
+    /// A user-requested PR list across any GitHub state. Deliberately not retained in the polling
+    /// snapshot: closed/all history is potentially large and only useful while its picker is open.
+    public func listPullRequests(
+        root: String,
+        state: GitHubPullRequestListState,
+        pageCap: Int = GitHubAPIClient.defaultPageCap
+    ) async throws -> [GitHubPullRequest] {
+        let pulls = try await client.listPullRequests(
+            try await requireRepoID(root: root), state: state, pageCap: pageCap)
+        return Self.sortedByRecency(pulls)
+    }
+
+    /// Fetch thread topology independently when a detail view needs to refresh resolution state
+    /// without repeating the rest of the inspector fan-out.
+    public func reviewThreads(
+        root: String,
+        number: Int,
+        pageCap: Int = GitHubAPIClient.defaultPageCap
+    ) async throws -> [GitHubReviewThread] {
+        try await client.listReviewThreads(
+            try await requireRepoID(root: root), number: number, pageCap: pageCap)
     }
 
     public func addIssueComment(
@@ -339,13 +382,57 @@ public actor GitHubService {
         return comment
     }
 
+    public func createReviewComment(
+        root: String, number: Int, comment: GitHubReviewCommentCreation
+    ) async throws -> GitHubReviewComment {
+        let created = try await client.createReviewComment(
+            try await requireRepoID(root: root), number: number, comment: comment)
+        return created
+    }
+
+    public func createReviewComment(
+        root: String,
+        number: Int,
+        body: String,
+        commitID: String,
+        path: String,
+        line: Int,
+        side: GitHubReviewCommentSide,
+        startLine: Int? = nil,
+        startSide: GitHubReviewCommentSide? = nil
+    ) async throws -> GitHubReviewComment {
+        try await createReviewComment(
+            root: root, number: number,
+            comment: GitHubReviewCommentCreation(
+                body: body, commitID: commitID, path: path, line: line, side: side,
+                startLine: startLine, startSide: startSide))
+    }
+
+    public func replyToReviewComment(
+        root: String, number: Int, commentID: Int64, body: String
+    ) async throws -> GitHubReviewComment {
+        let reply = try await client.replyToReviewComment(
+            try await requireRepoID(root: root), number: number, commentID: commentID, body: body)
+        return reply
+    }
+
     public func submitReview(
-        root: String, number: Int, event: GitHubReviewEvent, body: String
+        root: String, number: Int, event: GitHubReviewEvent, body: String? = nil,
+        comments: [GitHubReviewCommentInput] = []
     ) async throws -> GitHubReview {
         let review = try await client.submitReview(
-            try await requireRepoID(root: root), number: number, event: event, body: body)
+            try await requireRepoID(root: root), number: number, event: event, body: body,
+            comments: comments)
         await refreshSnapshot(root: root)
         return review
+    }
+
+    public func setReviewThreadResolved(
+        root: String, threadNodeID: String, resolved: Bool
+    ) async throws -> GitHubReviewThreadResolution {
+        let thread = try await client.setReviewThreadResolved(
+            try await requireRepoID(root: root), threadNodeID: threadNodeID, resolved: resolved)
+        return thread
     }
 
     public func setPullRequestDraft(
@@ -371,6 +458,14 @@ public actor GitHubService {
         let pull = try await client.requestReviewers(
             try await requireRepoID(root: root), number: number, reviewers: reviewers)
         await refreshSnapshot(root: root)
+        return pull
+    }
+
+    public func rerequestReview(
+        root: String, number: Int, reviewer: String
+    ) async throws -> GitHubPullRequest {
+        let pull = try await client.rerequestReview(
+            try await requireRepoID(root: root), number: number, reviewer: reviewer)
         return pull
     }
 
@@ -453,6 +548,11 @@ public actor GitHubService {
     public func rerunFailedJobs(root: String, runID: Int) async throws {
         try await client.rerunFailedJobs(try await requireRepoID(root: root), runID: runID)
         await refreshSnapshot(root: root)
+    }
+
+    public func rerunCheckRun(root: String, checkRunID: Int) async throws {
+        try await client.rerunCheckRun(
+            try await requireRepoID(root: root), checkRunID: checkRunID)
     }
 
     public func runArtifacts(root: String, runID: Int) async throws -> [GitHubArtifact] {
@@ -614,6 +714,7 @@ public struct GitHubPullRequestDetailBundle: Sendable {
     public let commits: [GitHubPullRequestCommit]
     public let issueComments: [GitHubIssueComment]
     public let reviewComments: [GitHubReviewComment]
+    public let reviewThreads: [GitHubReviewThread]
     public let reviews: [GitHubReview]
     public let requestedReviewers: GitHubRequestedReviewers?
     public let checks: GitHubCheckSummary?
@@ -625,6 +726,7 @@ public struct GitHubPullRequestDetailBundle: Sendable {
         commits: [GitHubPullRequestCommit],
         issueComments: [GitHubIssueComment],
         reviewComments: [GitHubReviewComment],
+        reviewThreads: [GitHubReviewThread] = [],
         reviews: [GitHubReview],
         requestedReviewers: GitHubRequestedReviewers?,
         checks: GitHubCheckSummary?,
@@ -635,10 +737,32 @@ public struct GitHubPullRequestDetailBundle: Sendable {
         self.commits = commits
         self.issueComments = issueComments
         self.reviewComments = reviewComments
+        self.reviewThreads = reviewThreads
         self.reviews = reviews
         self.requestedReviewers = requestedReviewers
         self.checks = checks
         self.incomplete = incomplete
+    }
+}
+
+/// What kind of forge, if any, a checkout's origin resolves to. Unsupported forges still carry the
+/// complete parsed identity so a caller can render their host and `owner/name` without enabling the
+/// GitHub-only API surface.
+public enum ForgeRemoteAvailability: Sendable, Equatable {
+    case noOrigin
+    case github(ForgeRepoID)
+    case unsupported(ForgeRepoID)
+
+    public var repoID: ForgeRepoID? {
+        switch self {
+        case .noOrigin: nil
+        case .github(let id), .unsupported(let id): id
+        }
+    }
+
+    public var hasGitHubOrigin: Bool {
+        if case .github = self { return true }
+        return false
     }
 }
 

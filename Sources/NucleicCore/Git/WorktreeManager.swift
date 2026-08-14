@@ -937,9 +937,11 @@ public actor GitWorktreeManager: WorktreeManaging {
         defer { cleanup() }
         let remoteURL = (try? await git.checked(["remote", "get-url", "origin"], in: worktree.path, env: pushEnv))?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard let repoID = GitHubRepoID.from(remoteURL: remoteURL) else {
+        guard let repoID = GitHubRepoID.from(remoteURL: remoteURL),
+              repoID.kind.supportsGitHubAPI
+        else {
             // Neither the structured API (needs an owner/name) nor `gh pr create` (GitHub-only) can
-            // do anything useful with a non-GitHub or unresolvable remote — fail fast and typed
+            // do anything useful with an unsupported or unresolvable remote — fail fast and typed
             // rather than letting `gh` produce an opaque shell error. Checked *before* the push so a
             // non-GitHub remote is never pushed to by a flow that cannot finish.
             throw GitHubAPIError.invalidRepoRemote(remoteURL)

@@ -699,6 +699,42 @@ public final class AppStore: ConflictArbiter {
     /// When set (and no session is open), the detail pane shows the project
     /// overview page instead of the home dashboard. Cleared by `goHome()`.
     public var openProjectID: ProjectID?
+    /// One pull request, picked from the Version tab, shown as a full page in the detail pane
+    /// instead of the sheet the in-chat PR chip puts up. Identity only — the root that owns the
+    /// PR, its number, and the list snapshot (when the caller already had one) to paint while the
+    /// real bundle loads.
+    public struct PullRequestSelection: Identifiable, Sendable, Equatable {
+        /// Absolute path of the repository checkout the PR belongs to — the same `root` every
+        /// `github…` intent takes.
+        public let root: String
+        public let number: Int
+        /// A snapshot from the list, if the opener had one: lets the pane show the real title and
+        /// state on the first frame rather than a bare spinner. Never authoritative — the detail
+        /// fetch replaces it.
+        public let summary: GitHubPullRequest?
+        /// The project PR list this detail page was opened from, when there was one. Kept out of
+        /// `id`: origin changes navigation on close, not the identity of the PR being displayed.
+        public let originProjectPullRequests: ProjectID?
+
+        /// Stable across summary refreshes: two selections of the same PR are the same page, so
+        /// re-opening with a fresher snapshot must not restart the pane's load.
+        public var id: String { "\(root)#\(number)" }
+
+        public init(
+            root: String, number: Int, summary: GitHubPullRequest? = nil,
+            originProjectPullRequests: ProjectID? = nil
+        ) {
+            self.root = root
+            self.number = number
+            self.summary = summary
+            self.originProjectPullRequests = originProjectPullRequests
+        }
+    }
+    /// The pull request the detail pane is showing, or `nil`. Deliberately plain state: unlike
+    /// `openSessionID` this has no `didSet` — the pane owns its own fetch (and its cancellation),
+    /// so selecting a PR costs nothing until the view asks. Written by
+    /// `openPullRequestDetail(root:number:)`, cleared by `closePullRequestDetail()` and `goHome()`.
+    public var openPullRequestDetail: PullRequestSelection?
     public private(set) var openTranscript: [AgentEvent] = []
     /// Optional P5 display seed for the selected local transcript. Its event-shaped rows are a
     /// lossy, bounded derived cache through `watermarkSequence`; `openTranscript` remains the
@@ -1974,6 +2010,7 @@ public final class AppStore: ConflictArbiter {
     /// warm in the background before Systems is ever opened.
     public private(set) var systemsControlSnapshot: ControlSnapshot?
     public private(set) var systemsHydrangeaSnapshot: HydrangeaStoreSnapshot?
+    @ObservationIgnored private var systemsObserved = false
     @ObservationIgnored private var systemsPollTask: Task<Void, Never>?
 
 
@@ -2038,9 +2075,16 @@ public final class AppStore: ConflictArbiter {
     /// Published on change only: ``GitHubProjectSnapshot`` is `Equatable`, and most poll passes find
     /// nothing new (a repo doesn't change every minute), so an unconditional assignment would
     /// invalidate every observing view once a minute for nothing.
-    public private(set) var githubSnapshots: [String: GitHubProjectSnapshot] = [:]
+    public private(set) var githubSnapshots: [String: GitHubProjectSnapshot] = [:] {
+        didSet { githubRecomputeNeedsYourReviewBadgeCount() }
+    }
+
+    /// Cached count for the Version-tab badge. Updated only when its GitHub inputs publish, rather
+    /// than scanning every project and pull request from `RootView.body`.
+    public private(set) var needsYourReviewBadgeCount: Int = 0
 
     @ObservationIgnored private var githubPollTask: Task<Void, Never>?
+    @ObservationIgnored private var hasAnyGitHubToken = false
     /// In-flight on-demand refreshes, keyed by root — a second `refreshGitHub(root:)` for a root
     /// already being fetched joins the first rather than doubling the request cost.
     @ObservationIgnored private var githubRefreshTasks: [String: Task<Void, Never>] = [:]
@@ -2078,12 +2122,13 @@ public final class AppStore: ConflictArbiter {
     /// sign-in on them, but nothing is fetched.
     public func refreshGitHubSnapshots() async {
         guard let service = githubService else { return }
+        await githubRefreshTokenAvailability()
         let roots = githubPollRoots()
         guard !roots.isEmpty else {
             if !githubSnapshots.isEmpty { githubSnapshots = [:] }
             return
         }
-        guard githubHasToken else {
+        guard hasAnyGitHubToken else {
             await githubMarkNotAuthenticated(roots: roots)
             return
         }
@@ -2109,7 +2154,8 @@ public final class AppStore: ConflictArbiter {
         }
         let task = Task { [weak self] in
             guard let self else { return }
-            guard self.githubHasToken else {
+            await self.githubRefreshTokenAvailability()
+            guard self.hasAnyGitHubToken else {
                 await self.githubMarkNotAuthenticated(roots: [root])
                 return
             }
@@ -2136,6 +2182,14 @@ public final class AppStore: ConflictArbiter {
     /// Whether `root`'s repo resolved to a GitHub remote at all — false for a project with no
     /// origin, a GitLab origin, or a GitHub Enterprise one.
     public func githubIsAvailable(root: String) -> Bool { githubSnapshots[root] != nil }
+
+    /// The parsed origin identity for any recognized forge kind. Unlike the GitHub snapshot
+    /// surface, unsupported forge hosts remain visible so the UI can label them accurately.
+    public func forgeRepoID(root: String) async -> GitHubRepoID? {
+        guard let service = githubService else { return nil }
+        let availability = await service.forgeAvailability(root: root)
+        return availability.repoID
+    }
 
     // MARK: GitHub intents
 
@@ -2209,6 +2263,26 @@ public final class AppStore: ConflictArbiter {
         return try await service.pullRequestSummary(root: root, number: number)
     }
 
+    /// On-demand history for the PR browser. Closed/all results are never copied into the polling
+    /// snapshot; callers own this one fetched value while their surface is visible.
+    public func githubListPullRequests(
+        root: String, state: GitHubPullRequestListState
+    ) async throws -> [GitHubPullRequest] {
+        guard let service = githubService else {
+            throw GitHubAPIError.transport("GitHub isn't configured in this build.")
+        }
+        return try await service.listPullRequests(root: root, state: state)
+    }
+
+    public func githubReviewThreads(
+        root: String, number: Int
+    ) async throws -> [GitHubReviewThread] {
+        guard let service = githubService else {
+            throw GitHubAPIError.transport("GitHub isn't configured in this build.")
+        }
+        return try await service.reviewThreads(root: root, number: number)
+    }
+
     @discardableResult
     public func githubAddPRComment(root: String, number: Int, body: String) async -> Bool {
         return await githubMutate(root: root, argv: ["pr", "comment", String(number)]) { service in
@@ -2217,11 +2291,80 @@ public final class AppStore: ConflictArbiter {
     }
 
     @discardableResult
-    public func githubSubmitReview(
-        root: String, number: Int, event: GitHubReviewEvent, body: String
+    public func githubCreateReviewComment(
+        root: String, number: Int, comment: GitHubReviewCommentCreation
     ) async -> Bool {
-        return await githubMutate(root: root, argv: ["pr", "review", String(number)]) { service in
-            _ = try await service.submitReview(root: root, number: number, event: event, body: body)
+        return await githubMutate(
+            root: root,
+            argv: [
+                "api", "-X", "POST",
+                "repos/{owner}/{repo}/pulls/\(number)/comments",
+            ]
+        ) { service in
+            _ = try await service.createReviewComment(
+                root: root, number: number, comment: comment)
+        }
+    }
+
+    @discardableResult
+    public func githubCreateReviewComment(
+        root: String,
+        number: Int,
+        body: String,
+        commitID: String,
+        path: String,
+        line: Int,
+        side: GitHubReviewCommentSide,
+        startLine: Int? = nil,
+        startSide: GitHubReviewCommentSide? = nil
+    ) async -> Bool {
+        await githubCreateReviewComment(
+            root: root, number: number,
+            comment: GitHubReviewCommentCreation(
+                body: body, commitID: commitID, path: path, line: line, side: side,
+                startLine: startLine, startSide: startSide))
+    }
+
+    @discardableResult
+    public func githubReplyToReviewComment(
+        root: String, number: Int, commentID: Int64, body: String
+    ) async -> Bool {
+        return await githubMutate(
+            root: root,
+            argv: [
+                "api", "-X", "POST",
+                "repos/{owner}/{repo}/pulls/\(number)/comments/\(commentID)/replies",
+            ]
+        ) { service in
+            _ = try await service.replyToReviewComment(
+                root: root, number: number, commentID: commentID, body: body)
+        }
+    }
+
+    @discardableResult
+    public func githubSubmitReview(
+        root: String, number: Int, event: GitHubReviewEvent, body: String? = nil,
+        comments: [GitHubReviewCommentInput] = []
+    ) async -> Bool {
+        return await githubMutate(
+            root: root,
+            argv: [
+                "api", "-X", "POST",
+                "repos/{owner}/{repo}/pulls/\(number)/reviews",
+            ]
+        ) { service in
+            _ = try await service.submitReview(
+                root: root, number: number, event: event, body: body, comments: comments)
+        }
+    }
+
+    @discardableResult
+    public func githubSetReviewThreadResolved(
+        root: String, threadNodeID: String, resolved: Bool
+    ) async -> Bool {
+        return await githubMutate(root: root, argv: ["api", "-X", "POST", "/graphql"]) { service in
+            _ = try await service.setReviewThreadResolved(
+                root: root, threadNodeID: threadNodeID, resolved: resolved)
         }
     }
 
@@ -2238,6 +2381,19 @@ public final class AppStore: ConflictArbiter {
     public func githubRequestReviewers(root: String, number: Int, reviewers: [String]) async -> Bool {
         return await githubMutate(root: root, argv: ["pr", "edit", String(number)]) { service in
             _ = try await service.requestReviewers(root: root, number: number, reviewers: reviewers)
+        }
+    }
+
+    @discardableResult
+    public func githubRerequestReview(
+        root: String, number: Int, reviewer: String
+    ) async -> Bool {
+        return await githubMutate(
+            root: root,
+            argv: ["pr", "edit", String(number), "--add-reviewer", reviewer]
+        ) { service in
+            _ = try await service.rerequestReview(
+                root: root, number: number, reviewer: reviewer)
         }
     }
 
@@ -2328,6 +2484,19 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
+    @discardableResult
+    public func githubRerunCheckRun(root: String, checkRunID: Int) async -> Bool {
+        return await githubMutate(
+            root: root,
+            argv: [
+                "api", "-X", "POST",
+                "repos/{owner}/{repo}/check-runs/\(checkRunID)/rerequest",
+            ]
+        ) { service in
+            try await service.rerunCheckRun(root: root, checkRunID: checkRunID)
+        }
+    }
+
     public func githubRunArtifacts(root: String, runID: Int) async throws -> [GitHubArtifact] {
         guard let service = githubService else {
             throw GitHubAPIError.transport("GitHub isn't configured in this build.")
@@ -2403,14 +2572,17 @@ public final class AppStore: ConflictArbiter {
     /// The signed-in GitHub login for the stored credential, if any — `nil` until
     /// `refreshGitHubViewer()` succeeds, and cleared again by a failed lookup or a missing token.
     /// Lets Settings show "Signed in as <login>" without owning a `GitHubAPIClient` itself.
-    public private(set) var githubViewerLogin: String?
+    public private(set) var githubViewerLogin: String? {
+        didSet { githubRecomputeNeedsYourReviewBadgeCount() }
+    }
 
     /// Re-resolve `githubViewerLogin` from the stored token. Call from Settings' `.task` and after
     /// `githubCredentialsDidChange()` — a token swap must not go on showing the previous account's
     /// login. Failure (no token, revoked token, offline) clears the login silently; this is a
     /// display nicety, not a gate on anything functional.
     public func refreshGitHubViewer() async {
-        guard githubHasToken else {
+        await githubRefreshTokenAvailability()
+        guard hasAnyGitHubToken else {
             githubViewerLogin = nil
             return
         }
@@ -2423,11 +2595,37 @@ public final class AppStore: ConflictArbiter {
 
     // MARK: GitHub internals
 
-    /// True when a GitHub token is stored. Read per pass rather than cached: Settings can add or
-    /// revoke one at any moment, and the read is a keychain hit, not a network one.
-    private var githubHasToken: Bool {
-        guard let token = GitHubCredentialStore.loadToken() else { return false }
-        return !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    /// Refresh the cheap auth gate from the same stored-token → gh-CLI chain the API client uses.
+    /// The bridge memoizes CLI discovery, so doing this at every poll/on-demand gate avoids a
+    /// split-brain signed-out state without spawning `gh` on every pass.
+    private func githubRefreshTokenAvailability() async {
+        hasAnyGitHubToken = await GitHubCredentialStore.resolveToken().token != nil
+    }
+
+    /// Port of the Version panel's `needsYourReview` grouping branch. `matchesLocalSession` is
+    /// deliberately false there and never participates in this first-precedence predicate.
+    private func githubRecomputeNeedsYourReviewBadgeCount() {
+        guard let viewer = githubViewerLogin, !viewer.isEmpty else {
+            needsYourReviewBadgeCount = 0
+            return
+        }
+        var total = 0
+        for summary in sidebarProjects where !summary.isRemote {
+            guard let project = project(summary.id),
+                  let snapshot = githubSnapshots[project.rootPath]
+            else { continue }
+            for pull in snapshot.openPullRequests {
+                let reviews = snapshot.reviews(forPR: pull.number)
+                let hasVerdict = (reviews?.approved ?? 0) > 0
+                    || (reviews?.changesRequested ?? 0) > 0
+                if let author = pull.user?.login,
+                   author.caseInsensitiveCompare(viewer) != .orderedSame,
+                   !(pull.draft ?? false), !(pull.merged ?? false), !hasVerdict {
+                    total += 1
+                }
+            }
+        }
+        needsYourReviewBadgeCount = total
     }
 
     /// The checkout roots worth polling: every active project, de-duplicated (two projects can
@@ -4559,13 +4757,23 @@ public final class AppStore: ConflictArbiter {
             // their containers, then collapse the open chat/project if it belonged to this one.
             let sessions = (try? await database.loadSessions(projectID: id)) ?? []
             await stopSessions(sessions)
-            for session in sessions where openSessionID == session.id { openSessionID = nil }
-            if openProjectID == id { openProjectID = nil }
+            let closesOpenSession = sessions.contains { openSessionID == $0.id }
+            let closesOpenProject = openProjectID == id
+            if closesOpenSession { openSessionID = nil }
+            if closesOpenProject { openProjectID = nil }
+            if closesOpenSession || closesOpenProject || openProjectPullRequests == id
+                || openPullRequestDetail?.root == project.rootPath
+            {
+                openPullRequestDetail = nil
+                openProjectPullRequests = nil
+            }
         }
         project.archivedAt = archived ? now() : nil
         do {
             try await database.saveProject(project)
             await loadProjects()
+            if archived { autoshipPRSuggestions.removeAll(projectID: id) }
+            githubRecomputeNeedsYourReviewBadgeCount()
             // The active-project set changed, and the session list only covers active
             // projects — push the refreshed list so viewers drop (or regain) this
             // project's sessions without waiting for a reconnect.
@@ -4586,6 +4794,17 @@ public final class AppStore: ConflictArbiter {
     public func deleteProject(_ id: ProjectID) async {
         guard let project = projectsByID[id] else { return }
         let sessions = (try? await database.loadSessions(projectID: id)) ?? []
+        let closesOpenSession = sessions.contains { openSessionID == $0.id }
+        let closesOpenProject = openProjectID == id
+        if closesOpenSession { openSessionID = nil }
+        if closesOpenProject { openProjectID = nil }
+        if closesOpenSession || closesOpenProject || openProjectPullRequests == id
+            || openPullRequestDetail?.root == project.rootPath
+        {
+            openPullRequestDetail = nil
+            openProjectPullRequests = nil
+        }
+        autoshipPRSuggestions.removeAll(projectID: id)
         var failedContainers: [String] = []
         for session in sessions {
             if let controller = controllers[session.id] {
@@ -4651,6 +4870,7 @@ public final class AppStore: ConflictArbiter {
                 }
             }
             await loadProjects()
+            githubRecomputeNeedsYourReviewBadgeCount()
         } catch {
             lastError = "Delete project failed: \(error)"
         }
@@ -5081,6 +5301,60 @@ public final class AppStore: ConflictArbiter {
         return await newSession(in: project)
     }
 
+    /// Composer text parked for a chat, keyed by session and delivered exactly once — the single
+    /// mechanism for putting words into a chat's composer *from outside that chat*. The session
+    /// view takes it when the chat opens and appends it to whatever is already in the field (the
+    /// same join the prompt stash uses). Deliberately a handoff and never a send: the agent does
+    /// not run until the user reads the prompt and hits send.
+    ///
+    /// In-memory only. A draft nobody collects is a prompt the user never saw and dies with the
+    /// app; the stash (⬇︎) is where a prompt goes to be kept.
+    public private(set) var pendingComposerDrafts: [SessionID: String] = [:]
+
+    /// The draft waiting for `sessionID` without consuming it — how the session view knows there
+    /// is something to take.
+    public func pendingComposerDraft(for sessionID: SessionID) -> String? {
+        pendingComposerDrafts[sessionID]
+    }
+
+    /// Take the parked draft for `sessionID`. Delivered once: a second caller gets `nil`.
+    public func takePendingComposerDraft(for sessionID: SessionID) -> String? {
+        pendingComposerDrafts.removeValue(forKey: sessionID)
+    }
+
+    /// Show a chat with `prefillDraft` waiting in its composer: `existing` when one is already on
+    /// the branch, otherwise a fresh idle chat in `project` cut from `base`.
+    ///
+    /// The one verb behind "Address in chat…" on a pull-request review thread — the existing chat
+    /// on the PR's head branch, or a new one branched from that head. The draft is parked *before*
+    /// the selection moves so the composer already has it on its first frame. A creation failure
+    /// leaves the pane where it was and reports through `lastError`.
+    ///
+    /// Named `openChat` rather than `openSession` so it can't be read as a call form of the
+    /// `openSession` *property* two hundred lines up.
+    @discardableResult
+    public func openChat(
+        _ existing: SessionID?, orNewIn project: Project? = nil, base: GitRef? = nil,
+        prefillDraft: String
+    ) async -> SessionID? {
+        if let existing {
+            pendingComposerDrafts[existing] = prefillDraft
+            openSessionID = existing
+            return existing
+        }
+        guard let project else { return nil }
+        do {
+            let id = try await createSession(
+                in: project, title: RandomName.generate(), base: base)
+            pendingComposerDrafts[id] = prefillDraft
+            openSessionID = id
+            return id
+        } catch {
+            lastError = "New session failed: \(error)"
+            return nil
+        }
+    }
+
     /// Put up the "preparing" stand-in for a chat that is about to be created, and return the title
     /// it reserved — hand that title to `startChat`/`startChatAwaitingModelSelection` so the real
     /// session is born with it and the pane never retitles on the swap.
@@ -5322,10 +5596,22 @@ public final class AppStore: ConflictArbiter {
         return names.isEmpty ? [project.defaultBranch.value] : names
     }
 
+    /// The project whose full pull-request browser the detail pane is showing, or `nil`. Identity
+    /// only — like `openPullRequestDetail` this is plain state with no `didSet`: the page owns its
+    /// own (on-demand, per-filter) fetch, so selecting a project costs nothing until the view asks.
+    /// Written by `openProjectPullRequests(_:)`, cleared by `closeProjectPullRequests()`,
+    /// `goHome()`, `openProject(_:)`, and by opening a single PR.
+    ///
+    /// Stored beside its verbs rather than up with the other `open…` selections so the whole
+    /// navigation rule for this page reads in one place.
+    public var openProjectPullRequests: ProjectID?
+
     /// Return to the home dashboard.
     public func goHome() {
         openSessionID = nil
         openProjectID = nil
+        openPullRequestDetail = nil
+        openProjectPullRequests = nil
         // Navigating away dismisses the new-chat stand-in — it's a view of work in flight, not a
         // destination, and the chat itself goes on being created either way.
         openPendingNewChat = nil
@@ -5335,7 +5621,64 @@ public final class AppStore: ConflictArbiter {
     public func openProject(_ id: ProjectID) {
         openSessionID = nil
         openProjectID = id
+        openPullRequestDetail = nil
+        openProjectPullRequests = nil
         openPendingNewChat = nil
+    }
+
+    /// Show every pull request for one project — open, closed, and merged — as a full page in the
+    /// detail pane. The counterpart to `openProject(_:)` for the forge half of a project: the
+    /// Version tab and the project page's PR card both land here.
+    ///
+    /// Same exclusivity as the other detail-pane verbs, and it also drops any single-PR selection:
+    /// the list branch outranks the PR-detail branch in `RootView`, so a stale detail selection
+    /// left standing would simply never be consulted again.
+    public func openProjectPullRequests(_ id: ProjectID) {
+        openSessionID = nil
+        openProjectID = nil
+        openPullRequestDetail = nil
+        openPendingNewChat = nil
+        openProjectPullRequests = id
+    }
+
+    /// Leave the project pull-request page. The detail pane falls back to whatever else is
+    /// selected — nothing, in practice, since opening the page clears the other selections, so
+    /// this lands on the home dashboard.
+    public func closeProjectPullRequests() {
+        openProjectPullRequests = nil
+    }
+
+    /// Show one pull request as a full page in the detail pane (closing any open chat or project
+    /// page), the Version tab's counterpart to `openProject(_:)`. `summary` is optional and purely
+    /// cosmetic: pass the list snapshot when you have one so the page opens on the real title
+    /// instead of a spinner.
+    ///
+    /// Selecting the *same* PR again with a fresher snapshot deliberately leaves the stored
+    /// selection alone — `PullRequestSelection.id` is root+number, and re-assigning would restart
+    /// the pane's load (its `task(id:)`) for no new information.
+    public func openPullRequestDetail(
+        root: String, number: Int, summary: GitHubPullRequest? = nil, from: ProjectID? = nil
+    ) {
+        openSessionID = nil
+        openProjectID = nil
+        openPendingNewChat = nil
+        // The project's full PR list ranks *above* this page in `RootView`, so drilling into a row
+        // has to retire the list selection or the detail would never be reached.
+        openProjectPullRequests = nil
+        let selection = PullRequestSelection(
+            root: root, number: number, summary: summary,
+            originProjectPullRequests: from)
+        guard openPullRequestDetail?.id != selection.id else { return }
+        openPullRequestDetail = selection
+    }
+
+    /// Leave the pull-request page. The detail pane falls back to whatever else is selected —
+    /// nothing, in practice, since opening a PR clears the other two selections, so this lands on
+    /// the home dashboard.
+    public func closePullRequestDetail() {
+        let origin = openPullRequestDetail?.originProjectPullRequests
+        openPullRequestDetail = nil
+        if let origin, projectsByID[origin] != nil { openProjectPullRequests = origin }
     }
 
     /// Full session records for a project, most-recent first, for the overview
@@ -6015,6 +6358,168 @@ public final class AppStore: ConflictArbiter {
         materializedLockWork[id] = nil
     }
 
+    /// A non-blocking composer suggestion produced by a successful Autoship push. Its identity is
+    /// the pushed commit within the session, so replaying one queue update does not churn the card
+    /// while a later push of a different commit produces a fresh suggestion.
+    public struct AutoshipPRSuggestion: Identifiable, Sendable, Equatable {
+        public struct ID: Hashable, Sendable {
+            public let sessionID: SessionID
+            public let commit: String
+
+            public init(sessionID: SessionID, commit: String) {
+                self.sessionID = sessionID
+                self.commit = commit
+            }
+        }
+
+        public let sessionID: SessionID
+        public let projectID: ProjectID
+        public let branch: String
+        public let remote: String
+        public let commit: String
+        public let proposedBase: String
+        public let createdAt: Date
+
+        public var id: ID { ID(sessionID: sessionID, commit: commit) }
+        public var identity: ID { id }
+
+        public init(
+            sessionID: SessionID, projectID: ProjectID, branch: String, remote: String,
+            commit: String, proposedBase: String, createdAt: Date
+        ) {
+            self.sessionID = sessionID
+            self.projectID = projectID
+            self.branch = branch
+            self.remote = remote
+            self.commit = commit
+            self.proposedBase = proposedBase
+            self.createdAt = createdAt
+        }
+
+        /// Pure construction gate used by the queue hook and its focused tests. Optionals model
+        /// missing session/project/checkout state without requiring a live SessionController.
+        static func makeIfEligible(
+            _ eligibility: AutoshipPRSuggestionEligibility, remote: String, commit: String,
+            createdAt: Date
+        ) -> AutoshipPRSuggestion? {
+            guard let sessionID = eligibility.sessionID,
+                  let projectID = eligibility.projectID,
+                  eligibility.isLocal,
+                  !eligibility.isArchived,
+                  !eligibility.projectIsMuted,
+                  let worktreePath = eligibility.worktreePath, !worktreePath.isEmpty,
+                  let branch = eligibility.branch, !branch.isEmpty,
+                  !eligibility.hasPullRequestURL,
+                  !eligibility.hasPullRequestNumber,
+                  !eligibility.hasOpenPullRequest,
+                  eligibility.githubIsAvailable,
+                  let proposedBase = eligibility.proposedBase, !proposedBase.isEmpty
+            else { return nil }
+            return AutoshipPRSuggestion(
+                sessionID: sessionID, projectID: projectID, branch: branch, remote: remote,
+                commit: commit, proposedBase: proposedBase, createdAt: createdAt)
+        }
+    }
+
+    /// Scalar inputs to the pure Autoship-push suggestion gate.
+    struct AutoshipPRSuggestionEligibility: Sendable {
+        var sessionID: SessionID?
+        var projectID: ProjectID?
+        var isLocal: Bool
+        var isArchived: Bool
+        var projectIsMuted: Bool
+        var worktreePath: String?
+        var branch: String?
+        var proposedBase: String?
+        var hasPullRequestURL: Bool
+        var hasPullRequestNumber: Bool
+        var hasOpenPullRequest: Bool
+        var githubIsAvailable: Bool
+    }
+
+    /// Per-session retention. Publishing the same identity is a no-op; identity-sensitive removal
+    /// prevents a delayed tap on an old card from clearing a newer push for the same chat.
+    struct AutoshipPRSuggestionRegistry: Sendable {
+        private var bySession: [SessionID: AutoshipPRSuggestion] = [:]
+
+        mutating func publish(_ suggestion: AutoshipPRSuggestion) {
+            guard bySession[suggestion.sessionID]?.identity != suggestion.identity else { return }
+            bySession[suggestion.sessionID] = suggestion
+        }
+
+        func suggestion(for sessionID: SessionID) -> AutoshipPRSuggestion? {
+            bySession[sessionID]
+        }
+
+        func projected(
+            for openSessionID: SessionID?, isLocalOpenSession: Bool, isRetired: Bool
+        ) -> AutoshipPRSuggestion? {
+            guard isLocalOpenSession, !isRetired, let openSessionID else { return nil }
+            return bySession[openSessionID]
+        }
+
+        mutating func dismiss(_ suggestion: AutoshipPRSuggestion) {
+            guard bySession[suggestion.sessionID]?.identity == suggestion.identity else { return }
+            bySession[suggestion.sessionID] = nil
+        }
+
+        mutating func removeAll(sessionID: SessionID) {
+            bySession[sessionID] = nil
+        }
+
+        mutating func removeAll(projectID: ProjectID) {
+            bySession = bySession.filter { $0.value.projectID != projectID }
+        }
+    }
+
+    private var autoshipPRSuggestions = AutoshipPRSuggestionRegistry()
+
+    /// The selected local chat's retained suggestion. This is a lazy projection instead of a
+    /// second stored mirror: changes to the selected chat or GitHub snapshot immediately hide a
+    /// stale card, while switching chats leaves every background entry in the registry intact.
+    /// Once either the durable session linkage or the live GitHub snapshot sees a PR for this
+    /// branch, the suggestion is considered retired and is no longer projected.
+    public var openAutoshipPRSuggestion: AutoshipPRSuggestion? {
+        guard let openSessionID,
+              let suggestion = autoshipPRSuggestions.suggestion(for: openSessionID),
+              let session = persistedSessionRecords[openSessionID],
+              let project = projectsByID[suggestion.projectID]
+        else { return nil }
+        let retired = session.archived
+            || session.movedToDeviceID != nil
+            || project.suppressPushPRPrompt
+            || session.pullRequestURL != nil
+            || session.pullRequestNumber != nil
+            || githubPullRequest(forBranch: suggestion.branch, root: project.rootPath) != nil
+        return autoshipPRSuggestions.projected(
+            for: openSessionID, isLocalOpenSession: openHostID == nil, isRetired: retired)
+    }
+
+    /// The retained raw entry for a session, including one currently in the background.
+    public func autoshipPRSuggestion(for sessionID: SessionID) -> AutoshipPRSuggestion? {
+        autoshipPRSuggestions.suggestion(for: sessionID)
+    }
+
+    /// Internal publication seam shared by the queue hook and controller-free registry tests.
+    func publishAutoshipPRSuggestion(_ suggestion: AutoshipPRSuggestion) {
+        autoshipPRSuggestions.publish(suggestion)
+    }
+
+    /// Dismiss only the card identity the caller actually rendered. A newer push is preserved.
+    public func dismissAutoshipPRSuggestion(_ suggestion: AutoshipPRSuggestion) {
+        autoshipPRSuggestions.dismiss(suggestion)
+    }
+
+    /// Persist the project-wide opt-out through the ordinary project update path, then clear every
+    /// retained suggestion belonging to that project.
+    public func muteAutoshipPRSuggestions(projectID: ProjectID) async {
+        guard var project = projectsByID[projectID] else { return }
+        project.suppressPushPRPrompt = true
+        await updateProject(project)
+        guard projectsByID[projectID]?.suppressPushPRPrompt == true else { return }
+        autoshipPRSuggestions.removeAll(projectID: projectID)
+    }
+
     /// React to a merge-queue status change: mirror it for the UI, log a transcript note
     /// so the chat shows what autoship did, and on a terminal outcome update the session
     /// (disable ship + surface error on conflict/failure).
@@ -6065,6 +6570,28 @@ public final class AppStore: ConflictArbiter {
                 "\(NoteEvent.autoshipPrefix) pushed to \(remote) · \(commit.prefix(7))",
                 icon: "arrow.up.circle.fill", autoshipShipped: true)
             await mutateSession(update.sessionID) { await $0.clearAutoShipConflict() }
+            guard let controller else { break }
+            let session = await controller.snapshot.session
+            let project = projectsByID[session.projectID]
+            let suggestion = AutoshipPRSuggestion.makeIfEligible(
+                AutoshipPRSuggestionEligibility(
+                    sessionID: session.id,
+                    projectID: project?.id,
+                    isLocal: session.movedToDeviceID == nil,
+                    isArchived: session.archived,
+                    projectIsMuted: project?.suppressPushPRPrompt ?? true,
+                    worktreePath: session.worktreePath,
+                    branch: session.branch,
+                    proposedBase: project.map { session.shipBaseBranch(in: $0).value },
+                    hasPullRequestURL: session.pullRequestURL != nil,
+                    hasPullRequestNumber: session.pullRequestNumber != nil,
+                    hasOpenPullRequest: project.map {
+                        guard let branch = session.branch else { return false }
+                        return githubPullRequest(forBranch: branch, root: $0.rootPath) != nil
+                    } ?? false,
+                    githubIsAvailable: project.map { githubIsAvailable(root: $0.rootPath) } ?? false),
+                remote: remote, commit: commit, createdAt: now())
+            if let suggestion { publishAutoshipPRSuggestion(suggestion) }
         case .conflicted(let paths):
             // A conflict does NOT turn autoship off — leave it armed so the work re-ships on the
             // next clean merge — but flag it prominently: a sticky marker (sidebar icon), an
@@ -8304,10 +8831,15 @@ public final class AppStore: ConflictArbiter {
         return session.status.isTerminal || session.archived
     }
 
-    /// Everything the sidebar "Control" panel renders, gathered in one MainActor call: the shared
-    /// container's health, the autoship/merge-queue state of each Control session, the file-lock
-    /// queue, and the git-interceptor activity feed. All four are Nucleic-Control-only, so this is
-    /// the one place that aggregates them. The view polls this while the Control pane is open.
+    /// Everything the sidebar's **Control** tab renders, gathered in one MainActor call: the shared
+    /// container's health, the live VMs, the autoship/merge-queue state of each Control session, the
+    /// file-lock queue, and the git/command interceptor activity feeds. All of it is
+    /// Nucleic-Control-only, so this is the one place that aggregates them.
+    ///
+    /// The sidebar does **not** call this directly any more: `startSystemsPolling` owns the single
+    /// poll (with `includeSessionContainers: true`) and publishes `systemsControlSnapshot`, which
+    /// the tab reads. Kept public and parameterized for the other callers that ask for their own
+    /// one-shot snapshot.
     public func controlSnapshot(includeSessionContainers: Bool = false) async -> ControlSnapshot {
         // Container health. Resources are config; running/exists is a best-effort runtime probe,
         // only attempted while the service is on and a manager is wired (else all false).
@@ -8568,22 +9100,42 @@ public final class AppStore: ConflictArbiter {
         }
     }
 
-    /// Start the eager AppStore-owned Systems cache (idempotent). The first refresh starts
-    /// immediately; later passes keep actor-backed VM/container registries and Hydrangea holdings
-    /// current even while another sidebar mode is selected.
+    /// Start the eager AppStore-owned cache behind the sidebar's **Control** tab (idempotent). The
+    /// first refresh starts immediately; later passes keep the actor-backed VM/container registries
+    /// and Hydrangea holdings current even while another tab is selected — so switching to Control
+    /// paints populated instead of spinning.
+    ///
+    /// This is the *only* poll for that data. The tab reads the published snapshots and never runs
+    /// a timer of its own (`SidebarControlPanel` used to, which meant two overlapping polls with
+    /// different `includeSessionContainers` values racing each other's container list).
     public func startSystemsPolling() {
         guard systemsPollTask == nil else { return }
         systemsPollTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
                 await self.refreshSystemsSnapshots()
-                try? await Task.sleep(for: .seconds(2))
+                try? await Task.sleep(for: .seconds(self.systemsObserved ? 2 : 20))
             }
         }
     }
 
-    /// One eager-cache pass, also used after a user stops a VM so the sidebar reflects the action
-    /// immediately instead of waiting for the next cadence tick.
+    /// Tell the single Systems poll whether its Control-tab consumer is visible. The first observed
+    /// transition refreshes immediately; the existing loop then runs at 2s while visible and backs
+    /// off to 20s while hidden.
+    public func setSystemsObserved(_ observed: Bool) {
+        guard systemsObserved != observed else { return }
+        systemsObserved = observed
+        if observed {
+            Task { [weak self] in await self?.refreshSystemsSnapshots() }
+        }
+    }
+
+    /// One eager-cache pass, also used after a user acts from the Control tab (stopping a VM,
+    /// releasing a lock) so the sidebar reflects it immediately instead of waiting for the next
+    /// cadence tick.
+    ///
+    /// `includeSessionContainers: true` because the tab lists per-session containers alongside the
+    /// shared one; it is the single poll for every Control consumer, so it fetches the superset.
     public func refreshSystemsSnapshots() async {
         async let control = controlSnapshot(includeSessionContainers: true)
         async let hydrangea = hydrangeaStoreSnapshot()
@@ -11438,6 +11990,7 @@ public final class AppStore: ConflictArbiter {
     public func setSessionArchived(_ id: SessionID, _ archived: Bool) async {
         await mutateSession(id) { await $0.setArchived(archived) }
         if archived {
+            autoshipPRSuggestions.removeAll(sessionID: id)
             if openSessionID == id { openSessionID = nil }
             // Archiving puts the chat away — free its sandbox container immediately.
             if let name = await containerManager?.teardown(id, waitForActive: false) {
@@ -11574,6 +12127,7 @@ public final class AppStore: ConflictArbiter {
         controllerHydrationTasks.removeValue(forKey: id)?.cancel()
         hydrashellEvents.forget(sessionID: id)  // the shell feed is keyed by session; nothing can view it now
         forgetShipState(id)
+        autoshipPRSuggestions.removeAll(sessionID: id)
         try? await database.deleteSession(id: id)
         // Delete is permanent — drop the transcript files (jsonl + render sidecars + agent home),
         // the compressed archive if the storage sweep packed them away, and any Hydrangea-mirror
@@ -20235,6 +20789,16 @@ extension AppStore {
             lastError = "Chat not found."
             return nil
         }
+        guard let remoteURL = await projectCloneURL(project),
+              let repoID = GitHubRepoID.from(remoteURL: remoteURL)
+        else {
+            lastError = "Could not resolve a repository from this project's origin remote."
+            return nil
+        }
+        guard repoID.kind.supportsGitHubAPI else {
+            lastError = "This project's remote isn't a GitHub host."
+            return nil
+        }
 
         let base = project.defaultBranch.value
         let branchName = "nucleic/promote-\(sessionID.rawValue.lowercased())"
@@ -20269,13 +20833,6 @@ extension AppStore {
                 in: project.rootPath, env: pushEnv, timeout: 600)
         } catch {
             lastError = "Push failed: \(error)"
-            return nil
-        }
-
-        guard let remoteURL = await projectCloneURL(project),
-              let repoID = GitHubRepoID.from(remoteURL: remoteURL)
-        else {
-            lastError = "Could not resolve a GitHub repository from this project's origin remote."
             return nil
         }
 

@@ -2,15 +2,34 @@ import SwiftUI
 import NucleicCore
 
 /// The complete, on-demand GitHub view for one pull request. List snapshots stay deliberately
-/// light; this sheet asks for comments, files, commits, reviews, and the authoritative merge
+/// light; this view asks for comments, files, commits, reviews, and the authoritative merge
 /// state only when someone opens it.
+///
+/// One view, two hostings (``Chrome``). The in-chat PR chip and the project card still put it up
+/// as a fixed-size sheet with the segmented Overview/Conversation/Commits/Files layout; the
+/// Version tab shows it as a page in the detail pane, where the tabs are gone (they hid review
+/// state behind a click) in favour of one continuous scroll beside a status rail. The loads,
+/// the state, and the store intents are shared — only the chrome differs.
 struct PullRequestDetailView: View {
+    /// Where this view is hosted.
+    enum Chrome {
+        /// A modal over a chat or a project page: fixed size, segmented sections, action footer.
+        case sheet
+        /// A page in the window's detail pane: fills the pane, actions pinned in a header strip,
+        /// everything in one scroll with a trailing status rail.
+        case pane
+    }
+
     @Environment(AppStore.self) private var store
     @Environment(\.appPalette) private var palette
+    /// Only meaningful in `.sheet` chrome: handing a review thread to a chat navigates the window
+    /// behind this view, so the sheet has to get out of the way (see `addressInChat`).
+    @Environment(\.dismiss) private var dismiss
 
     let root: String
     let number: Int
     let summary: GitHubPullRequest?
+    let chrome: Chrome
 
     @State private var bundle: GitHubPullRequestDetailBundle?
     @State private var loading = false
@@ -22,7 +41,8 @@ struct PullRequestDetailView: View {
     @State private var commentDraft = ""
     @State private var reviewAction: GitHubReviewEvent?
     @State private var showingReviewComposer = false
-    @State private var reviewBody = ""
+    @State private var pendingReviews = PendingReviewStore.shared
+    @State private var threadFilter = PRThreadFilter.all
     @State private var selectedMergeMethod = GitHubMergeMethod.squash
     @State private var mergeTitle = ""
     @State private var mergeMessage = ""
@@ -33,6 +53,20 @@ struct PullRequestDetailView: View {
     @State private var working = false
     @State private var loadTask: Task<Void, Never>?
     @State private var loadGeneration = 0
+    /// A thread handoff in flight ("Address in chat…") — creating the chat cuts a worktree, so the
+    /// action is held down until it lands rather than inviting a second click.
+    @State private var addressingThread = false
+    // Pane-only disclosure state. Commits stay closed (a long list nobody scrolled for), checks
+    // open (the rail's whole job is telling you whether this can ship), and the collapsed rail
+    // opens on the narrow layout because otherwise its contents have nowhere else to be.
+    @State private var commitsExpanded = false
+    @State private var checksExpanded = true
+    @State private var statusExpanded = true
+
+    /// Below this pane width the status rail stops being a column and folds into the main scroll
+    /// as a collapsible section — a rail plus a diff in less than this reads as two cramped strips.
+    private static let railBreakpoint: CGFloat = 700
+    private static let railWidth: CGFloat = 300
 
     enum Section: String, CaseIterable, Identifiable {
         case overview = "Overview"
@@ -43,13 +77,83 @@ struct PullRequestDetailView: View {
         var id: String { rawValue }
     }
 
-    init(root: String, number: Int, summary: GitHubPullRequest? = nil) {
+    init(root: String, number: Int, summary: GitHubPullRequest? = nil, chrome: Chrome = .sheet) {
         self.root = root
         self.number = number
         self.summary = summary
+        self.chrome = chrome
+    }
+
+    /// The detail pane's entry point: the selection `AppStore.openPullRequestDetail(root:number:)`
+    /// recorded, carrying the list snapshot the opener already had (if any).
+    init(selection: AppStore.PullRequestSelection, chrome: Chrome = .pane) {
+        self.init(
+            root: selection.root, number: selection.number, summary: selection.summary,
+            chrome: chrome)
     }
 
     var body: some View {
+        hosted
+            .task(id: "\(root)#\(number)") { load() }
+            .onDisappear {
+                loadGeneration += 1
+                loadTask?.cancel()
+                loadTask = nil
+            }
+            .sheet(isPresented: $showingReviewComposer) {
+                if let pull = bundle?.pullRequest ?? summary {
+                    PendingReviewSubmitSheet(
+                        pendingReviews: pendingReviews,
+                        root: root,
+                        number: number,
+                        currentHeadSHA: pull.head.sha,
+                        initialEvent: reviewAction ?? .comment,
+                        submit: submitPendingReview)
+                }
+            }
+            .confirmationDialog(
+                "\(selectedMergeMethod.actionTitle) #\(number)?",
+                isPresented: $showMergeConfirmation,
+                titleVisibility: .visible
+            ) {
+                Button(selectedMergeMethod.actionTitle) {
+                    let title = mergeTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let message = mergeMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+                    mutate {
+                        await store.githubMergePullRequest(
+                            root: root, number: number, method: selectedMergeMethod,
+                            commitTitle: title.isEmpty ? nil : title,
+                            commitMessage: message.isEmpty ? nil : message)
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("This merges the pull request on GitHub.")
+            }
+            .confirmationDialog(
+                "Close #\(number)?",
+                isPresented: $showCloseConfirmation,
+                titleVisibility: .visible
+            ) {
+                Button("Close pull request", role: .destructive) {
+                    mutate { await store.githubClosePullRequest(root: root, number: number) }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("This closes the pull request without merging it. You can reopen it later.")
+            }
+    }
+
+    @ViewBuilder private var hosted: some View {
+        switch chrome {
+        case .sheet: sheetChrome
+        case .pane: paneChrome
+        }
+    }
+
+    // MARK: Sheet chrome
+
+    private var sheetChrome: some View {
         VStack(spacing: 0) {
             if loading && bundle == nil {
                 ProgressView("Loading pull request…")
@@ -91,67 +195,515 @@ struct PullRequestDetailView: View {
             }
         }
         .frame(minWidth: 520, idealWidth: 640, minHeight: 480, idealHeight: 650)
-        .task(id: "\(root)#\(number)") { load() }
-        .onDisappear {
-            loadGeneration += 1
-            loadTask?.cancel()
-            loadTask = nil
+    }
+
+    // MARK: Pane chrome
+
+    private var paneChrome: some View {
+        VStack(spacing: 0) {
+            // The one PR we know about, even before the bundle lands: the list snapshot. Keeps the
+            // page from opening on a bare spinner when the opener had a row to hand.
+            if let pull = bundle?.pullRequest ?? summary {
+                paneHeader(pull)
+                Divider()
+            }
+            if let bundle {
+                paneContent(bundle)
+            } else if let errorMessage {
+                ContentUnavailableView {
+                    Label("Couldn’t Load Pull Request", systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text(errorMessage)
+                } actions: {
+                    Button("Retry") { load() }.buttonStyle(.borderedProminent)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ProgressView("Loading pull request…")
+                    .controlSize(.small)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
         }
-        .sheet(isPresented: $showingReviewComposer) {
-            if let action = reviewAction {
-                ReviewComposer(action: action, reviewBody: $reviewBody) {
-                    mutate({
-                        await store.githubSubmitReview(
-                            root: root, number: number, event: action, body: reviewBody)
-                    }) { succeeded in
-                        guard succeeded else { return }
-                        reviewAction = nil
-                        reviewBody = ""
-                        showingReviewComposer = false
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .navigationTitle(paneNavigationTitle)
+    }
+
+    private var paneNavigationTitle: String {
+        guard let title = (bundle?.pullRequest ?? summary)?.title else {
+            return "Pull Request #\(number)"
+        }
+        return "Pull Request #\(number) — \(title)"
+    }
+
+    /// The scrolling body: description → discussion → commits → files, with the status rail
+    /// alongside it when there's room and folded into the top of the scroll when there isn't.
+    private func paneContent(_ bundle: GitHubPullRequestDetailBundle) -> some View {
+        GeometryReader { proxy in
+            let wide = proxy.size.width >= Self.railBreakpoint
+            HStack(alignment: .top, spacing: 0) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 24) {
+                        // Same semantics as the project page's banner: when GitHub itself is
+                        // degraded (signed out, token rejected, rate-limited) say so once, above
+                        // everything, rather than letting each section render an empty state that
+                        // looks like "nothing to show".
+                        if let notice = availabilityNotice {
+                            GitHubAvailabilityBanner(notice: notice)
+                        }
+                        if !wide { collapsedStatus(bundle) }
+                        descriptionSection(bundle)
+                        discussionSection(bundle)
+                        commitsSection(bundle)
+                        filesSection(bundle: bundle)
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(20)
+                }
+                if wide {
+                    Divider()
+                    ScrollView {
+                        statusRail(bundle).padding(16)
+                    }
+                    .frame(width: Self.railWidth)
                 }
             }
-        }
-        .confirmationDialog(
-            "\(selectedMergeMethod.actionTitle) #\(number)?",
-            isPresented: $showMergeConfirmation,
-            titleVisibility: .visible
-        ) {
-            Button(selectedMergeMethod.actionTitle) {
-                let title = mergeTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-                let message = mergeMessage.trimmingCharacters(in: .whitespacesAndNewlines)
-                mutate {
-                    await store.githubMergePullRequest(
-                        root: root, number: number, method: selectedMergeMethod,
-                        commitTitle: title.isEmpty ? nil : title,
-                        commitMessage: message.isEmpty ? nil : message)
-                }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("This merges the pull request on GitHub.")
-        }
-        .confirmationDialog(
-            "Close #\(number)?",
-            isPresented: $showCloseConfirmation,
-            titleVisibility: .visible
-        ) {
-            Button("Close Pull Request", role: .destructive) {
-                mutate { await store.githubClosePullRequest(root: root, number: number) }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("This closes the pull request without merging it. You can reopen it later.")
         }
     }
 
-    // MARK: Header
+    /// GitHub-wide degradation for this repo, if the poller has recorded any.
+    private var availabilityNotice: GitHubAvailabilityNotice? {
+        guard let snapshot = store.githubSnapshot(root: root) else { return nil }
+        return GitHubAvailabilityNotice(snapshot.availability)
+    }
+
+    // MARK: Pane header
+
+    private func paneHeader(_ pull: GitHubPullRequest) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(pull.title)
+                    .font(.title2.weight(.semibold))
+                    .lineLimit(2)
+                Text("#\(pull.number)")
+                    .font(.title3.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                statePill(pull)
+                GitHubChecksPill(summary: bundle?.checks)
+                Spacer(minLength: 12)
+                paneActions(pull)
+            }
+            HStack(spacing: 7) {
+                Text(pull.user?.login ?? "Unknown author")
+                Text("·")
+                Image(systemName: "arrow.triangle.branch")
+                Text("\(pull.head.ref) → \(pull.base.ref)")
+                    .lineLimit(1).truncationMode(.middle)
+                if let updatedAt = pull.updatedAt {
+                    Text("·")
+                    Text("updated \(githubRelativeTime(updatedAt))")
+                }
+                Text("·")
+                HStack(spacing: 8) {
+                    stat("+\(pull.additions ?? 0)", tint: palette.success)
+                    stat("−\(pull.deletions ?? 0)", tint: palette.danger)
+                    stat("\(pull.changedFiles ?? 0) files", tint: .secondary)
+                }
+                if bundle?.incomplete == true {
+                    Label("Some data unavailable", systemImage: "exclamationmark.circle")
+                        .help("GitHub didn’t return every part of this pull request — refresh to try again.")
+                }
+                Spacer(minLength: 0)
+            }
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(AppTheme.surface)
+    }
+
+    /// The pinned actions. Deliberately *not* hoisted into the window toolbar: the detail pane's
+    /// toolbar is the window's (sidebar, home, add-project, activity), and pushing per-page items
+    /// into it reflows that cluster every time the page changes.
+    @ViewBuilder private func paneActions(_ pull: GitHubPullRequest) -> some View {
+        HStack(spacing: 8) {
+            if pull.isOpen {
+                // Nothing pending is not a review in progress, so there is nothing to finish —
+                // the button disappears rather than offering "Finish Review · 0", and the
+                // Review… menu takes over the one prominent slot in this cluster.
+                let pendingCount = pendingReviews.count(root: root, number: number)
+                if pendingCount > 0 {
+                    Button {
+                        presentReview(.comment)
+                    } label: {
+                        Label(
+                            "Finish Review · \(pendingCount)",
+                            systemImage: "checkmark.seal")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .fixedSize()
+                    .disabled(working)
+                }
+
+                Menu {
+                    ForEach(GitHubMergeMethod.allCases, id: \.self) { method in
+                        Button(method.actionTitle) { selectedMergeMethod = method }
+                    }
+                } label: {
+                    Label(mergeButtonTitle, systemImage: "arrow.triangle.merge")
+                } primaryAction: {
+                    showMergeConfirmation = true
+                }
+                .menuStyle(.borderedButton)
+                .fixedSize()
+                .disabled(mergeBlocked || working)
+                .help(mergeBlockReason ?? "Merge this pull request")
+
+                if pendingCount > 0 {
+                    reviewEntryMenu
+                        .menuStyle(.borderedButton)
+                        .fixedSize()
+                        .disabled(working)
+                } else {
+                    reviewEntryMenu
+                        .menuStyle(.button)
+                        .buttonStyle(.borderedProminent)
+                        .fixedSize()
+                        .disabled(working)
+                }
+            }
+
+            // A refresh of an already-loaded page keeps the content on screen, so this is the
+            // only sign anything is happening.
+            if loading && bundle != nil {
+                ProgressView().controlSize(.mini)
+            }
+
+            Button { load() } label: { Image(systemName: "arrow.clockwise") }
+                .buttonStyle(.borderless)
+                .disabled(loading || working)
+                .help("Refresh")
+
+            if let url = pull.htmlURL.flatMap(URL.init(string:)) {
+                Link(destination: url) { Image(systemName: "arrow.up.forward.app") }
+                    .help("Open on GitHub")
+            }
+
+            Menu {
+                if pull.isOpen {
+                    Button("Close pull request", role: .destructive) { showCloseConfirmation = true }
+                } else if pull.merged != true {
+                    Button("Reopen") {
+                        mutate { await store.githubReopenPullRequest(root: root, number: number) }
+                    }
+                }
+                if let url = pull.htmlURL.flatMap(URL.init(string:)) {
+                    Link("Open on GitHub", destination: url)
+                }
+                Button("Refresh", systemImage: "arrow.clockwise") { load() }
+                // Leaves the page without picking anything else — the detail pane falls back to
+                // the home dashboard, which is where the other selections already are.
+                Button("Close page", systemImage: "xmark") { store.closePullRequestDetail() }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help("More pull request actions")
+        }
+        .controlSize(.small)
+    }
+
+    /// The entry point into a review, shared by the pane header and the sheet's comment box.
+    /// `checkmark.seal` belongs to *finishing* a review (the Finish Review button and the submit
+    /// sheet); starting one is composing, which is what `text.bubble` means everywhere else on
+    /// this surface (the inline composer's own header, the per-file thread count).
+    private var reviewEntryMenu: some View {
+        Menu {
+            Button("Approve") { presentReview(.approve) }
+            Button("Request changes") { presentReview(.requestChanges) }
+            Button("Comment") { presentReview(.comment) }
+        } label: {
+            Label("Review…", systemImage: "text.bubble")
+        }
+    }
+
+    private var mergeButtonTitle: String { selectedMergeMethod.actionTitle }
+
+    /// The block reason for whatever we currently know about the PR — `nil` both when nothing
+    /// blocks the merge and when the bundle hasn't landed yet (the button is disabled anyway).
+    private var mergeBlockReason: String? {
+        guard let bundle else { return nil }
+        return PullRequestPresentation.mergeBlockReason(
+            pull: bundle.pullRequest, checks: bundle.checks)
+    }
+
+    private var mergeBlocked: Bool { bundle == nil || mergeBlockReason != nil }
+
+    // MARK: Status rail
+
+    /// Review state, checks, and mergeability — everything the segmented layout used to hide
+    /// behind the Overview tab, kept in view while you read the diff.
+    private func statusRail(_ bundle: GitHubPullRequestDetailBundle) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            mergeCard(bundle)
+            reviewCard(bundle)
+            checksCard(bundle)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// The narrow-window form of the rail: the same cards, folded into the top of the scroll.
+    private func collapsedStatus(_ bundle: GitHubPullRequestDetailBundle) -> some View {
+        DisclosureGroup(isExpanded: $statusExpanded) {
+            statusRail(bundle).padding(.top, 10)
+        } label: {
+            HStack(spacing: 8) {
+                Text("Status").font(.headline)
+                GitHubChecksPill(summary: bundle.checks)
+            }
+        }
+    }
+
+    private func mergeCard(_ bundle: GitHubPullRequestDetailBundle) -> some View {
+        let pull = bundle.pullRequest
+        let reason = PullRequestPresentation.mergeBlockReason(pull: pull, checks: bundle.checks)
+        return railCard("Mergeability") {
+            HStack(alignment: .firstTextBaseline, spacing: 7) {
+                Image(systemName: reason == nil ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                    .foregroundStyle(reason == nil ? palette.success : palette.attention)
+                Text(PullRequestPresentation.mergeabilityHeadline(pull: pull, checks: bundle.checks))
+                    .font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let detail = PullRequestPresentation.mergeableStateDescription(pull) {
+                Text(detail).font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if pull.isOpen {
+                // The merge commit's title/message live here rather than in the header: they're
+                // optional, rarely touched, and the confirmation dialog can't host text fields.
+                if selectedMergeMethod != .rebase {
+                    VStack(spacing: 6) {
+                        TextField("Commit title (optional)", text: $mergeTitle)
+                        TextField("Message (optional)", text: $mergeMessage)
+                    }
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption)
+                    .controlSize(.small)
+                }
+                Button(pull.draft == true ? "Ready for review" : "Convert to draft") {
+                    mutate {
+                        await store.githubSetPRDraft(
+                            root: root, number: number, nodeID: pull.nodeID, draft: pull.draft != true)
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(working)
+            }
+        }
+    }
+
+    private func reviewCard(_ bundle: GitHubPullRequestDetailBundle) -> some View {
+        let latest = PullRequestPresentation.latestReviews(bundle.reviews)
+        let requested = PullRequestPresentation.requestedReviewerNames(bundle.requestedReviewers)
+        return railCard("Reviews") {
+            if latest.isEmpty {
+                Text("No reviews yet.").font(.callout).foregroundStyle(.secondary)
+            } else {
+                ForEach(latest, id: \.id) { review in
+                    HStack(spacing: 8) {
+                        Image(systemName: PullRequestPresentation.reviewGlyph(review.state))
+                            .foregroundStyle(
+                                PullRequestPresentation.reviewTint(review.state, palette: palette))
+                            .frame(width: 14)
+                        Text(review.user?.login ?? "Deleted user").font(.callout).lineLimit(1)
+                        Spacer(minLength: 6)
+                        Text(PullRequestPresentation.reviewLabel(review.state))
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            Divider()
+            Text(requested.isEmpty ? "No reviewers requested." : requested.joined(separator: " · "))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if bundle.pullRequest.isOpen {
+                Button("Request reviewers…") { showReviewerPopover = true }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(working)
+                    .popover(isPresented: $showReviewerPopover) { reviewerPopover }
+            }
+        }
+    }
+
+    private func checksCard(_ bundle: GitHubPullRequestDetailBundle) -> some View {
+        railCard("Checks") {
+            if let checks = bundle.checks, !checks.entries.isEmpty {
+                DisclosureGroup(isExpanded: $checksExpanded) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(checks.entries.enumerated()), id: \.offset) { _, entry in
+                            checkRow(entry)
+                        }
+                    }
+                    .padding(.top, 6)
+                } label: {
+                    GitHubChecksPill(summary: checks)
+                }
+            } else if bundle.checks != nil {
+                Text("No checks reported.").font(.callout).foregroundStyle(.secondary)
+            } else {
+                // A missing summary means "not fetched", never "green" — say so rather than
+                // rendering a reassuring blank.
+                Text("Checks not fetched for this pull request.")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func checkRow(_ entry: GitHubCheckEntry) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: GitHubRunPresentation.glyph(status: entry.status, conclusion: entry.conclusion))
+                .foregroundStyle(
+                    GitHubRunPresentation.tint(
+                        status: entry.status, conclusion: entry.conclusion, palette: palette))
+                .frame(width: 14)
+            Text(entry.name).font(.caption).lineLimit(1).truncationMode(.middle)
+            Spacer(minLength: 6)
+            Text(GitHubRunPresentation.label(status: entry.status, conclusion: entry.conclusion))
+                .font(.caption2).foregroundStyle(.secondary)
+            if let url = entry.detailsURL.flatMap(URL.init(string:)) {
+                Link("Details", destination: url).font(.caption2)
+            }
+        }
+    }
+
+    private func railCard<Content: View>(
+        _ title: String, @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title).font(.subheadline.weight(.semibold))
+            content()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(AppTheme.surface, in: .rect(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(AppTheme.hairline, lineWidth: 1))
+    }
+
+    // MARK: Pane sections
+
+    private func paneSection<Content: View>(
+        _ title: String, subtitle: String? = nil, @ViewBuilder content: () -> Content
+    ) -> some View {
+        paneSection(title, subtitle: subtitle, accessory: { EmptyView() }, content: content)
+    }
+
+    private func paneSection<Accessory: View, Content: View>(
+        _ title: String,
+        subtitle: String? = nil,
+        @ViewBuilder accessory: () -> Accessory,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(title).font(.headline)
+                if let subtitle {
+                    Text(subtitle).font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 8)
+                accessory()
+            }
+            content()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func descriptionSection(_ bundle: GitHubPullRequestDetailBundle) -> some View {
+        paneSection("Description") {
+            editToggle(bundle)
+        } content: {
+            descriptionBody(bundle)
+        }
+    }
+
+    /// PR-level discussion: issue comments followed by server-side review threads rendered in
+    /// place. A thread stays useful here even when its line is outdated or absent from the patch.
+    private func discussionSection(_ bundle: GitHubPullRequestDetailBundle) -> some View {
+        let comments = bundle.issueComments.sorted { $0.createdAt < $1.createdAt }
+        return paneSection("Discussion", subtitle: discussionCountLabel(bundle)) {
+            VStack(alignment: .leading, spacing: 14) {
+                if comments.isEmpty && bundle.reviewThreads.isEmpty {
+                    Text("No conversation yet.").font(.callout).foregroundStyle(.secondary)
+                }
+                ForEach(comments, id: \.id) { comment in
+                    commentCard(author: comment.user?.login, date: comment.createdAt, body: comment.body)
+                }
+                if !bundle.reviewThreads.isEmpty { threadDiscussion(bundle) }
+                commentComposer
+            }
+        }
+    }
+
+    private func commitsSection(_ bundle: GitHubPullRequestDetailBundle) -> some View {
+        DisclosureGroup(isExpanded: $commitsExpanded) {
+            commits(bundle.commits).padding(.top, 6)
+        } label: {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text("Commits").font(.headline)
+                Text("\(bundle.commits.count)")
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    /// **Seam** — the changed-files section in both hostings. The renderer owns its heading,
+    /// viewed count, layout control, parsing cache, and file cards; this builder only selects the
+    /// hosting-appropriate initial layout.
+    private func filesSection(bundle: GitHubPullRequestDetailBundle) -> some View {
+        let initialLayout: PRDiffLayout = switch chrome {
+        case .pane: .sideBySide
+        case .sheet: .unified
+        }
+        return VStack(alignment: .leading, spacing: 10) {
+            if pendingReviews.isStale(
+                root: root, number: number, currentHeadSHA: bundle.pullRequest.head.sha)
+            {
+                PRReviewStaleHeadBanner()
+            }
+            PullRequestDiffView(
+                files: bundle.files,
+                initialLayout: initialLayout,
+                threads: bundle.reviewThreads,
+                reviewComments: bundle.reviewComments,
+                pendingReviews: pendingReviews,
+                root: root,
+                number: number,
+                headSHA: bundle.pullRequest.head.sha,
+                postNow: postReviewComment,
+                reply: replyToReviewComment,
+                setResolved: setReviewThreadResolved,
+                additionalThreadActions: addressInChatAction(bundle))
+        }
+    }
+
+    private func discussionCountLabel(_ bundle: GitHubPullRequestDetailBundle) -> String? {
+        let total = bundle.issueComments.count + bundle.reviewThreads.count
+        return total == 0 ? nil : "\(total) conversation\(total == 1 ? "" : "s")"
+    }
+
+    // MARK: Sheet header
 
     private func header(_ pull: GitHubPullRequest) -> some View {
         VStack(alignment: .leading, spacing: 7) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text("#\(pull.number) \(pull.title)")
-                    .font(.title3.weight(.semibold))
+                    .font(.title2.weight(.semibold))
                     .lineLimit(2)
                 statePill(pull)
                 Spacer(minLength: 8)
@@ -200,45 +752,55 @@ struct PullRequestDetailView: View {
     }
 
     private func statePill(_ pull: GitHubPullRequest) -> some View {
-        let state: String
-        let tint: Color
-        if pull.draft == true { state = "Draft"; tint = .secondary }
-        else if pull.merged == true { state = "Merged"; tint = palette.accent }
-        else if pull.isOpen { state = "Open"; tint = palette.success }
-        else { state = "Closed"; tint = palette.danger }
-        return Text(state)
+        let state = PullRequestPresentation.lifecycle(pull)
+        let tint = PullRequestPresentation.tint(state, palette: palette)
+        return Text(state.rawValue)
             .font(.caption2.weight(.semibold))
             .foregroundStyle(tint)
             .padding(.horizontal, 7).padding(.vertical, 3)
             .background(tint.opacity(0.12), in: Capsule())
     }
 
-    // MARK: Sections
+    // MARK: Sheet sections
 
     @ViewBuilder private func sectionContent(_ bundle: GitHubPullRequestDetailBundle) -> some View {
         switch section {
         case .overview: overview(bundle)
         case .conversation: conversation(bundle)
         case .commits: commits(bundle.commits)
-        case .files: files(bundle.files)
+        case .files: filesSection(bundle: bundle)
         }
     }
 
     private func overview(_ bundle: GitHubPullRequestDetailBundle) -> some View {
         VStack(alignment: .leading, spacing: 18) {
-            sectionHeading("Description") {
-                Button(editing ? "Cancel" : "Edit", systemImage: editing ? "xmark" : "pencil") {
-                    if editing { editing = false }
-                    else {
-                        titleDraft = bundle.pullRequest.title
-                        bodyDraft = bundle.pullRequest.body ?? ""
-                        editing = true
-                    }
-                }
-                .buttonStyle(.borderless)
-                .controlSize(.small)
+            sectionHeading("Description") { editToggle(bundle) }
+            descriptionBody(bundle)
+
+            if let checks = bundle.checks { checksList(checks) }
+            reviewList(bundle.reviews)
+            requestedReviewers(bundle.requestedReviewers)
+        }
+    }
+
+    /// The Edit/Cancel affordance over the description, shared by both hostings.
+    private func editToggle(_ bundle: GitHubPullRequestDetailBundle) -> some View {
+        Button(editing ? "Cancel" : "Edit", systemImage: editing ? "xmark" : "pencil") {
+            if editing { editing = false }
+            else {
+                titleDraft = bundle.pullRequest.title
+                bodyDraft = bundle.pullRequest.body ?? ""
+                editing = true
             }
-            if editing {
+        }
+        .buttonStyle(.borderless)
+        .controlSize(.small)
+    }
+
+    /// The description itself — the editor when editing, the rendered body otherwise.
+    @ViewBuilder private func descriptionBody(_ bundle: GitHubPullRequestDetailBundle) -> some View {
+        if editing {
+            VStack(alignment: .leading, spacing: 10) {
                 TextField("Title", text: $titleDraft)
                     .textFieldStyle(.roundedBorder)
                 TextEditor(text: $bodyDraft)
@@ -260,17 +822,13 @@ struct PullRequestDetailView: View {
                     .buttonStyle(.borderedProminent)
                     .disabled(titleDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || working)
                 }
-            } else if let body = bundle.pullRequest.body?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      !body.isEmpty {
-                MarkdownText(markdown: body, bodySize: 13)
-                    .textSelection(.enabled)
-            } else {
-                Text("No description.").font(.callout).foregroundStyle(.secondary)
             }
-
-            if let checks = bundle.checks { checksList(checks) }
-            reviewList(bundle.reviews)
-            requestedReviewers(bundle.requestedReviewers)
+        } else if let body = bundle.pullRequest.body?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !body.isEmpty {
+            MarkdownText(markdown: body, bodySize: 13)
+                .textSelection(.enabled)
+        } else {
+            Text("No description.").font(.callout).foregroundStyle(.secondary)
         }
     }
 
@@ -309,17 +867,19 @@ struct PullRequestDetailView: View {
     private func reviewList(_ reviews: [GitHubReview]) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Reviews").font(.headline)
-            let latest = latestReviews(reviews)
+            let latest = PullRequestPresentation.latestReviews(reviews)
             if latest.isEmpty {
                 Text("No reviews yet.").font(.callout).foregroundStyle(.secondary)
             } else {
                 ForEach(latest, id: \.id) { review in
                     HStack(spacing: 8) {
-                        Image(systemName: reviewGlyph(review.state))
-                            .foregroundStyle(reviewTint(review.state))
+                        Image(systemName: PullRequestPresentation.reviewGlyph(review.state))
+                            .foregroundStyle(
+                                PullRequestPresentation.reviewTint(review.state, palette: palette))
                             .frame(width: 14)
                         Text(review.user?.login ?? "Deleted user").font(.callout)
-                        Text(reviewLabel(review.state)).font(.caption2).foregroundStyle(.secondary)
+                        Text(PullRequestPresentation.reviewLabel(review.state))
+                            .font(.caption2).foregroundStyle(.secondary)
                         Spacer()
                         if let date = review.submittedAt { Text(githubRelativeTime(date)).font(.caption2).foregroundStyle(.secondary) }
                     }
@@ -331,7 +891,7 @@ struct PullRequestDetailView: View {
     private func requestedReviewers(_ reviewers: GitHubRequestedReviewers?) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Requested reviewers").font(.headline)
-            let names = (reviewers?.users.map(\.login) ?? []) + (reviewers?.teams.map { "@\($0.slug)" } ?? [])
+            let names = PullRequestPresentation.requestedReviewerNames(reviewers)
             if names.isEmpty {
                 Text("No reviewers requested.").font(.callout).foregroundStyle(.secondary)
             } else {
@@ -344,46 +904,42 @@ struct PullRequestDetailView: View {
         VStack(alignment: .leading, spacing: 18) {
             Text("Conversation").font(.headline)
             let comments = bundle.issueComments.sorted { $0.createdAt < $1.createdAt }
-            if comments.isEmpty && bundle.reviewComments.isEmpty {
+            if comments.isEmpty && bundle.reviewThreads.isEmpty {
                 Text("No conversation yet.").font(.callout).foregroundStyle(.secondary)
             }
             ForEach(comments, id: \.id) { comment in
                 commentCard(author: comment.user?.login, date: comment.createdAt, body: comment.body)
             }
-            if !bundle.reviewComments.isEmpty {
-                Text("Review comments").font(.headline)
-                ForEach(bundle.reviewComments.groupedByPath, id: \.path) { group in
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(group.path).font(.caption.monospaced()).foregroundStyle(.secondary)
-                        ForEach(group.comments, id: \.id) { comment in
-                            if let hunk = comment.diffHunk, !hunk.isEmpty {
-                                Text(hunk)
-                                    .font(.system(.caption, design: .monospaced))
-                                    .textSelection(.enabled)
-                                    .padding(8)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(AppTheme.surface, in: RoundedRectangle(cornerRadius: 6))
-                            }
-                            commentCard(author: comment.user?.login, date: comment.createdAt, body: comment.body)
-                        }
-                    }
-                }
-            }
+            if !bundle.reviewThreads.isEmpty { threadDiscussion(bundle) }
             Divider()
+            commentComposer
+        }
+    }
+
+    private func threadDiscussion(_ bundle: GitHubPullRequestDetailBundle) -> some View {
+        PRDiscussionThreadsView(
+            threads: bundle.reviewThreads,
+            reviewComments: reviewCommentLookup(bundle),
+            filter: $threadFilter,
+            reply: replyToReviewComment,
+            setResolved: setReviewThreadResolved,
+            additionalActions: addressInChatAction(bundle))
+    }
+
+    /// The comment box. In the sheet it carries the Review… menu too; in the pane those actions
+    /// are pinned in the header, so the box is just a box.
+    private var commentComposer: some View {
+        VStack(alignment: .leading, spacing: 8) {
             TextEditor(text: $commentDraft)
                 .font(.system(size: 13))
                 .frame(minHeight: 74)
                 .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(AppTheme.hairline))
             HStack {
-                Menu {
-                    Button("Approve") { presentReview(.approve) }
-                    Button("Request changes") { presentReview(.requestChanges) }
-                    Button("Comment") { presentReview(.comment) }
-                } label: {
-                    Label("Review…", systemImage: "checkmark.seal")
+                if chrome == .sheet {
+                    reviewEntryMenu.menuStyle(.borderedButton)
                 }
-                .menuStyle(.borderedButton)
                 Spacer()
+                Text("⌘↵ comment").font(.caption2).foregroundStyle(.tertiary)
                 Button("Comment") {
                     let text = commentDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                     mutate({
@@ -392,6 +948,7 @@ struct PullRequestDetailView: View {
                         if succeeded { commentDraft = "" }
                     }
                 }
+                .keyboardShortcut(.return, modifiers: .command)
                 .buttonStyle(.borderedProminent)
                 .disabled(commentDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || working)
             }
@@ -407,6 +964,7 @@ struct PullRequestDetailView: View {
             MarkdownText(markdown: body, bodySize: 13).textSelection(.enabled)
         }
         .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(AppTheme.surface, in: RoundedRectangle(cornerRadius: 8))
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(AppTheme.hairline))
     }
@@ -431,20 +989,11 @@ struct PullRequestDetailView: View {
         }
     }
 
-    private func files(_ files: [GitHubPullRequestFile]) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if files.isEmpty { Text("No changed files available.").foregroundStyle(.secondary) }
-            ForEach(Array(files.enumerated()), id: \.element.filename) { index, file in
-                if index > 0 { Divider() }
-                PullRequestFileRow(file: file)
-            }
-        }
-    }
-
     // MARK: Footer actions
 
     private func footer(_ bundle: GitHubPullRequestDetailBundle) -> some View {
         let pull = bundle.pullRequest
+        let blockReason = PullRequestPresentation.mergeBlockReason(pull: pull, checks: bundle.checks)
         return VStack(alignment: .leading, spacing: 8) {
             if selectedMergeMethod != .rebase && pull.isOpen {
                 HStack(spacing: 8) {
@@ -460,15 +1009,15 @@ struct PullRequestDetailView: View {
                         Button(method.actionTitle) { selectedMergeMethod = method }
                     }
                 } label: {
-                    Label(selectedMergeMethod == .squash ? "Squash and Merge" : selectedMergeMethod.actionTitle, systemImage: "arrow.triangle.merge")
+                    Label(mergeButtonTitle, systemImage: "arrow.triangle.merge")
                 }
                 .menuStyle(.borderedButton)
-                .disabled(mergeBlockReason(bundle) != nil || working || !pull.isOpen)
-                .help(mergeBlockReason(bundle) ?? "Merge this pull request")
+                .disabled(blockReason != nil || working || !pull.isOpen)
+                .help(blockReason ?? "Merge this pull request")
                 Button("Merge") { showMergeConfirmation = true }
                     .buttonStyle(.borderedProminent)
-                    .disabled(mergeBlockReason(bundle) != nil || working || !pull.isOpen)
-                    .help(mergeBlockReason(bundle) ?? "Merge this pull request")
+                    .disabled(blockReason != nil || working || !pull.isOpen)
+                    .help(blockReason ?? "Merge this pull request")
 
                 if pull.isOpen {
                     Button("Close", role: .destructive) { showCloseConfirmation = true }
@@ -527,11 +1076,165 @@ struct PullRequestDetailView: View {
         .padding(20)
     }
 
-    private func mergeBlockReason(_ bundle: GitHubPullRequestDetailBundle) -> String? {
+    private func reviewCommentLookup(
+        _ bundle: GitHubPullRequestDetailBundle
+    ) -> [Int64: GitHubReviewComment] {
+        Dictionary(
+            bundle.reviewComments.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first })
+    }
+
+    // MARK: Address in chat
+
+    /// **Seam** — the per-thread action both thread hostings render through
+    /// `PRReviewThreadView.additionalActions` (the Discussion list and the inline threads in the
+    /// diff). Nucleic's answer to leaving for github.com: the conversation becomes a prompt in a
+    /// chat that is already standing on the branch under review.
+    ///
+    /// Built once per bundle — the REST/GraphQL comment join is per-bundle work, not per-thread.
+    private func addressInChatAction(
+        _ bundle: GitHubPullRequestDetailBundle
+    ) -> @MainActor (GitHubReviewThread) -> AnyView {
+        let comments = reviewCommentLookup(bundle)
         let pull = bundle.pullRequest
-        if pull.draft == true { return "This pull request is still a draft." }
-        if pull.mergeable == false { return "GitHub reports this branch can’t be merged cleanly." }
-        if bundle.checks?.state == .failing { return "Checks are failing on this branch." }
+        return { thread in
+            AnyView(
+                Button("Address in chat…", systemImage: "bubble.left.and.bubble.right") {
+                    self.addressInChat(thread: thread, pull: pull, comments: comments)
+                }
+                .buttonStyle(.bordered)
+                .disabled(self.addressingThread)
+                .help("Quote this thread into the chat on \(pull.head.ref)")
+            )
+        }
+    }
+
+    /// Hand `thread` to a chat: the local, non-archived chat already checked out on the pull
+    /// request's head branch, else a new chat in the project cut from that head. The quote lands
+    /// in that chat's composer unsent — the user reads and edits it before the agent ever runs.
+    ///
+    /// The head-ref join is the Version tab's rule (`VersionPanelView`'s branch → chat link):
+    /// exact match on `Session.branch`, archived chats excluded, and — because `sessions(for:)` is
+    /// newest-first — the most recently updated chat wins a branch two of them share.
+    private func addressInChat(
+        thread: GitHubReviewThread,
+        pull: GitHubPullRequest,
+        comments: [Int64: GitHubReviewComment]
+    ) {
+        // `errorMessage` is the *load* failure surface (it renders only while there is no bundle,
+        // behind a Retry), so a handoff failure goes to the store's transient bubble — the same
+        // place `openChat` reports a chat it couldn't create.
+        guard let project = store.projects.first(where: { $0.rootPath == root }) else {
+            store.lastError = "This pull request's repository isn't one of Nucleic's projects."
+            return
+        }
+        let quote = Self.chatHandoffQuote(thread: thread, pull: pull, comments: comments)
+        addressingThread = true
+        Task {
+            let existing = await store.sessions(for: project.id)
+                .first { !$0.archived && $0.branch == pull.head.ref }
+            let opened = await store.openChat(
+                existing?.id, orNewIn: project, base: GitRef(pull.head.ref), prefillDraft: quote)
+            addressingThread = false
+            // The pane hostings navigate under this page; the sheet is over a chat that just
+            // changed behind it, so it has to close for the handoff to be visible at all.
+            if opened != nil, chrome == .sheet { dismiss() }
+        }
+    }
+
+    /// The handoff prompt: where the comment sits, the diff it sits on, who said what, and the one
+    /// instruction naming the branch. Plain Markdown — it goes into a composer the user edits.
+    ///
+    /// The anchor is a single line: GitHub's REST review comment carries no multi-line start, so a
+    /// range comment is quoted at its last line (the line GitHub itself anchors it to) with the
+    /// hunk supplying the surrounding span.
+    static func chatHandoffQuote(
+        thread: GitHubReviewThread,
+        pull: GitHubPullRequest,
+        comments: [Int64: GitHubReviewComment]
+    ) -> String {
+        let bodies = thread.comments.compactMap { identity in
+            identity.databaseID.flatMap { comments[$0] }
+        }
+        let anchor = thread.line ?? bodies.first?.line ?? bodies.first?.originalLine
+        let location = anchor.map { "\(thread.path):\($0)" } ?? thread.path
+        var lines = ["Review feedback on `\(location)` in #\(pull.number) \(pull.title)"]
+        if let hunk = bodies.first?.diffHunk, !hunk.isEmpty {
+            lines.append(contentsOf: ["", "```diff", hunk, "```"])
+        }
+        for comment in bodies {
+            lines.append("")
+            lines.append("@\(comment.user?.login ?? "unknown"): \(comment.body)")
+        }
+        lines.append(contentsOf: [
+            "", "Address this review feedback on branch `\(pull.head.ref)`.",
+        ])
+        return lines.joined(separator: "\n")
+    }
+
+    private func postReviewComment(
+        anchor: PendingReviewAnchor,
+        body: String
+    ) async -> String? {
+        guard let headSHA = bundle?.pullRequest.head.sha else {
+            return "The pull request head is not available yet."
+        }
+        let succeeded = await store.githubCreateReviewComment(
+            root: root,
+            number: number,
+            body: body,
+            commitID: headSHA,
+            path: anchor.path,
+            line: anchor.line,
+            side: anchor.side.githubSide,
+            startLine: anchor.startLine,
+            startSide: anchor.startSide?.githubSide)
+        guard succeeded else {
+            return store.lastError ?? "GitHub couldn’t post this review comment."
+        }
+        load()
+        return nil
+    }
+
+    private func replyToReviewComment(commentID: Int64, body: String) async -> String? {
+        let succeeded = await store.githubReplyToReviewComment(
+            root: root, number: number, commentID: commentID, body: body)
+        guard succeeded else {
+            return store.lastError ?? "GitHub couldn’t post this reply."
+        }
+        load()
+        return nil
+    }
+
+    private func setReviewThreadResolved(threadNodeID: String, resolved: Bool) async -> String? {
+        let succeeded = await store.githubSetReviewThreadResolved(
+            root: root, threadNodeID: threadNodeID, resolved: resolved)
+        guard succeeded else {
+            return store.lastError ?? "GitHub couldn’t update this thread."
+        }
+        load()
+        return nil
+    }
+
+    private func submitPendingReview(
+        event: GitHubReviewEvent,
+        body: String?,
+        drafts: [PendingReviewDraft]
+    ) async -> String? {
+        let succeeded = await store.githubSubmitReview(
+            root: root,
+            number: number,
+            event: event,
+            body: body,
+            comments: drafts.map(\.githubInput))
+        pendingReviews.completeSubmission(
+            root: root, number: number, succeeded: succeeded)
+        guard succeeded else {
+            return store.lastError ?? "GitHub couldn’t submit this review. Your drafts are still saved."
+        }
+        reviewAction = nil
+        showingReviewComposer = false
+        load()
         return nil
     }
 
@@ -556,7 +1259,7 @@ struct PullRequestDetailView: View {
             }
         } catch {
             guard !Task.isCancelled, generation == loadGeneration else { return }
-            errorMessage = String(describing: error)
+            errorMessage = error.localizedDescription
         }
         guard generation == loadGeneration else { return }
         loading = false
@@ -580,8 +1283,75 @@ struct PullRequestDetailView: View {
         reviewAction = action
         showingReviewComposer = true
     }
+}
 
-    private func latestReviews(_ reviews: [GitHubReview]) -> [GitHubReview] {
+/// The pure derivations behind the PR views' chips and merge affordances — no view state, no
+/// environment (a palette is passed in, never read), so each is a plain function that can be
+/// checked without a window.
+enum PullRequestPresentation {
+    /// The one composite state a PR is in, in the order the UI resolves it: a draft reads as a
+    /// draft even though GitHub also calls it open, and a merged PR reads as merged even though
+    /// GitHub also calls it closed.
+    enum Lifecycle: String {
+        case draft = "Draft"
+        case merged = "Merged"
+        case open = "Open"
+        case closed = "Closed"
+    }
+
+    static func lifecycle(_ pull: GitHubPullRequest) -> Lifecycle {
+        if pull.draft == true { return .draft }
+        if pull.merged == true { return .merged }
+        return pull.isOpen ? .open : .closed
+    }
+
+    static func tint(_ state: Lifecycle, palette: AppPalette) -> Color {
+        switch state {
+        case .draft: .secondary
+        case .merged: palette.accent
+        case .open: palette.success
+        case .closed: palette.danger
+        }
+    }
+
+    /// Why merging is refused right now, or `nil` when nothing we can see blocks it. This is what
+    /// disables the merge control and what its tooltip says.
+    static func mergeBlockReason(pull: GitHubPullRequest, checks: GitHubCheckSummary?) -> String? {
+        if pull.draft == true { return "This pull request is still a draft." }
+        if pull.mergeable == false { return "GitHub reports this branch can’t be merged cleanly." }
+        if checks?.state == .failing { return "Checks are failing on this branch." }
+        return nil
+    }
+
+    /// The rail's one-line verdict.
+    static func mergeabilityHeadline(pull: GitHubPullRequest, checks: GitHubCheckSummary?) -> String {
+        if pull.merged == true { return "Merged." }
+        if !pull.isOpen { return "Closed without merging." }
+        return mergeBlockReason(pull: pull, checks: checks) ?? "Ready to merge."
+    }
+
+    /// GitHub's own `mergeable_state` word, spelled out; `nil` when GitHub didn't send one (it
+    /// only computes this for the single-PR endpoint, and asynchronously at that).
+    static func mergeableStateDescription(_ pull: GitHubPullRequest) -> String? {
+        guard let state = pull.mergeableState?.lowercased(), !state.isEmpty else { return nil }
+        switch state {
+        case "clean": return "GitHub: clean — no conflicts, requirements met."
+        case "dirty": return "GitHub: conflicts with the base branch."
+        case "blocked": return "GitHub: blocked by a branch requirement."
+        case "behind": return "GitHub: behind the base branch."
+        case "unstable": return "GitHub: mergeable, but a check failed or is still running."
+        case "draft": return "GitHub: still a draft."
+        case "unknown": return "GitHub is still working out whether this can merge."
+        default: return "GitHub: \(state)."
+        }
+    }
+
+    /// Each reviewer's *latest* verdict, name-sorted.
+    ///
+    /// GitHub returns every review event, so a reviewer who requested changes and then approved
+    /// appears twice; showing both would read as one person blocking and approving at once.
+    /// `PENDING` and `DISMISSED` are dropped — neither is a live verdict.
+    static func latestReviews(_ reviews: [GitHubReview]) -> [GitHubReview] {
         var latest: [String: GitHubReview] = [:]
         for review in reviews where ["APPROVED", "CHANGES_REQUESTED", "COMMENTED"].contains(review.state.uppercased()) {
             let key = review.user?.login ?? "anonymous-\(review.id)"
@@ -594,7 +1364,12 @@ struct PullRequestDetailView: View {
         return latest.values.sorted { ($0.user?.login ?? "") < ($1.user?.login ?? "") }
     }
 
-    private func reviewGlyph(_ state: String) -> String {
+    /// Requested reviewers as display names — users by login, teams prefixed `@`.
+    static func requestedReviewerNames(_ reviewers: GitHubRequestedReviewers?) -> [String] {
+        (reviewers?.users.map(\.login) ?? []) + (reviewers?.teams.map { "@\($0.slug)" } ?? [])
+    }
+
+    static func reviewGlyph(_ state: String) -> String {
         switch state.uppercased() {
         case "APPROVED": "checkmark.circle.fill"
         case "CHANGES_REQUESTED": "xmark.circle.fill"
@@ -603,7 +1378,7 @@ struct PullRequestDetailView: View {
         }
     }
 
-    private func reviewTint(_ state: String) -> Color {
+    static func reviewTint(_ state: String, palette: AppPalette) -> Color {
         switch state.uppercased() {
         case "APPROVED": palette.success
         case "CHANGES_REQUESTED": palette.danger
@@ -611,130 +1386,12 @@ struct PullRequestDetailView: View {
         }
     }
 
-    private func reviewLabel(_ state: String) -> String {
+    static func reviewLabel(_ state: String) -> String {
         switch state.uppercased() {
         case "APPROVED": "approved"
         case "CHANGES_REQUESTED": "requested changes"
         case "COMMENTED": "commented"
         default: state.lowercased()
-        }
-    }
-}
-
-private struct PullRequestFileRow: View {
-    @Environment(\.appPalette) private var palette
-    let file: GitHubPullRequestFile
-    @State private var expanded = false
-    @State private var showAll = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            Button { withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() } } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: expanded ? "chevron.down" : "chevron.right").font(.caption2)
-                    Text(file.filename).font(.callout.monospaced()).lineLimit(1).truncationMode(.middle)
-                    statusBadge
-                    Spacer()
-                    Text("+\(file.additions)").font(.caption.monospacedDigit()).foregroundStyle(palette.success)
-                    Text("−\(file.deletions)").font(.caption.monospacedDigit()).foregroundStyle(palette.danger)
-                }
-            }
-            .buttonStyle(.plain)
-            if expanded {
-                if let patch = file.patch, !patch.isEmpty {
-                    let lines = patch.components(separatedBy: .newlines)
-                    let visible = showAll ? lines : Array(lines.prefix(220))
-                    VStack(alignment: .leading, spacing: 0) {
-                        ForEach(Array(visible.enumerated()), id: \.offset) { _, line in
-                            Text(line.isEmpty ? " " : line)
-                                .font(.system(.caption2, design: .monospaced))
-                                .foregroundStyle(patchTint(line))
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                    }
-                    .textSelection(.enabled)
-                    .padding(8)
-                    .background(AppTheme.surface, in: RoundedRectangle(cornerRadius: 6))
-                    if !showAll && lines.count > visible.count {
-                        Button("Show \(lines.count - visible.count) more lines") { showAll = true }
-                            .buttonStyle(.borderless).font(.caption)
-                    }
-                } else {
-                    Text("GitHub did not provide a patch for this file.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
-        }
-        .padding(.vertical, 9)
-    }
-
-    private var statusBadge: some View {
-        Text(file.status)
-            .font(.caption2.weight(.medium))
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 5).padding(.vertical, 2)
-            .background(Color.secondary.opacity(0.12), in: Capsule())
-    }
-
-    private func patchTint(_ line: String) -> Color {
-        if line.hasPrefix("+++") || line.hasPrefix("---") { return .secondary }
-        if line.hasPrefix("+") { return palette.success }
-        if line.hasPrefix("-") { return palette.danger }
-        return AppTheme.primaryText
-    }
-}
-
-private struct ReviewCommentPathGroup {
-    let path: String
-    let comments: [GitHubReviewComment]
-}
-
-private extension Array where Element == GitHubReviewComment {
-    var groupedByPath: [ReviewCommentPathGroup] {
-        Dictionary(grouping: self, by: \.path)
-            .map { ReviewCommentPathGroup(path: $0.key, comments: $0.value.sorted { $0.createdAt < $1.createdAt }) }
-            .sorted { $0.path < $1.path }
-    }
-}
-
-private struct ReviewComposer: View {
-    let action: GitHubReviewEvent
-    @Binding var reviewBody: String
-    let submit: () -> Void
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(title).font(.headline)
-            TextEditor(text: $reviewBody)
-                .font(.system(size: 13))
-                .frame(minHeight: 140)
-                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(AppTheme.hairline))
-            HStack {
-                Button("Cancel") { dismiss() }
-                Spacer()
-                Button(title) { submit() }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(requiresBody
-                        && reviewBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-        }
-        .padding(20)
-        .frame(width: 440)
-    }
-
-    private var title: String {
-        switch action {
-        case .approve: "Approve"
-        case .requestChanges: "Request changes"
-        case .comment: "Submit review comment"
-        }
-    }
-
-    private var requiresBody: Bool {
-        switch action {
-        case .approve: false
-        case .requestChanges, .comment: true
         }
     }
 }

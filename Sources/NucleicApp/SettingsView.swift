@@ -1777,6 +1777,9 @@ private struct GitHubSignInSection: View {
     /// defaults rather than local state so `GitHubAccessSection` above — which renders the same
     /// Keychain slot — stays in step the instant this changes.
     @AppStorage(GitHubOAuth.signedInKey) private var signedIn = false
+    /// The effective token owner. Unlike `signedIn`, this also represents the ephemeral `gh` CLI
+    /// fallback and never implies that Nucleic owns or stores that token.
+    @State private var tokenSource = GitHubTokenSource.none
 
     private enum Phase: Equatable {
         case idle
@@ -1797,6 +1800,7 @@ private struct GitHubSignInSection: View {
 
     var body: some View {
         Section("GitHub") {
+            tokenSourceRow
             if signedIn {
                 signedInRow
             } else {
@@ -1813,7 +1817,24 @@ private struct GitHubSignInSection: View {
         // Reconcile the flag against the store: a token cleared from under it (an applied credential
         // bundle, a Keychain reset) must not leave this claiming an account that isn't there.
         .onAppear { signedIn = GitHubOAuth.isSignedIn }
-        .task { if signedIn { await store.refreshGitHubViewer() } }
+        .task {
+            tokenSource = await GitHubCredentialStore.resolveToken().source
+            if signedIn { await store.refreshGitHubViewer() }
+        }
+    }
+
+    @ViewBuilder private var tokenSourceRow: some View {
+        switch tokenSource {
+        case .stored:
+            Label("Signed in via GitHub", systemImage: "checkmark.seal.fill")
+                .foregroundStyle(.green)
+        case .ghCLI:
+            Label("Using GitHub token from gh CLI", systemImage: "terminal.fill")
+                .foregroundStyle(.green)
+        case .none:
+            Label("Not signed in", systemImage: "person.crop.circle.badge.exclamationmark")
+                .foregroundStyle(.secondary)
+        }
     }
 
     @ViewBuilder private var signedInRow: some View {
@@ -1916,12 +1937,13 @@ private struct GitHubSignInSection: View {
     private func finishSignIn(token: String) {
         GitHubCredentialStore.saveToken(token)
         store.githubCredentialsDidChange()
-        if GitHubAuthMode(rawValue: modeRaw) ?? .none == .none {
+        if (GitHubAuthMode(rawValue: modeRaw) ?? GitHubAuthMode.none) == GitHubAuthMode.none {
             modeRaw = GitHubAuthMode.token.rawValue
         }
         phase = .idle
         error = nil
         signedIn = true
+        tokenSource = .stored
     }
 
     private func signOut() {
@@ -1930,6 +1952,8 @@ private struct GitHubSignInSection: View {
         store.githubCredentialsDidChange()
         signedIn = false
         error = nil
+        tokenSource = .none
+        Task { tokenSource = await GitHubCredentialStore.resolveToken().source }
     }
 
     private func cancelSignIn() {
