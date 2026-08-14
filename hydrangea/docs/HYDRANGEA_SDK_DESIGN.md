@@ -1,6 +1,6 @@
 # Hydrangea SDK — Architecture & Migration Design
 
-Status: DRAFT for owner review — decisions 1–23 approved 2026-08-12; API surfaces in §3 are sketches, not frozen signatures.
+Status: APPROVED working design — decisions 1–23 approved 2026-08-12; amendments and open-question resolutions through 2026-08-14 approved by owner. API surfaces in §3 are sketches, not frozen signatures.
 
 This document specifies how the `hydrangea/` package grows from today's extracted foundation (protocol + durability + continuity, 432 tests green on Linux) into the complete Hydrangea SDK: the single in-process library that owns the mesh runtime, durability, continuity, transfer, mirroring, dispatch, identity, and — eventually — the cloud services and a standalone daemon. Nucleic (the app) keeps the GUI and agent-backend integration and consumes the SDK like any other client.
 
@@ -263,7 +263,11 @@ public protocol HydrangeaDurabilityDataSource: Sendable {
     func capturableSessions() async -> [HydrangeaService.SessionInput]
     /// Full project identity batch (UUID, root path, default branch) — AppStore.swift:16083–16090.
     func projectInputs() async -> [HydrangeaService.ProjectInput]
-    /// App-owned lock-domain and local-session ownership facts needed by §5.7.
+    /// App-owned lock-domain and local-session ownership facts needed by §5.7. The batch also
+    /// carries Orchestra supervisor-held lock ownership (the session→supervising-session mapping
+    /// behind `AppStore.orchestraLockOwner(of:)`, LOCKING.md §11), so node-internal arbitration
+    /// resolves supervisor ownership from this data rather than calling back into the app
+    /// (owner decision 2026-08-14).
     func lockContexts() async -> [HydrangeaLockContext]
     /// Update/re-ground every affected app-owned worktree before node-granted locks are used.
     func prepareWorktreesForLockGrant(_ batch: HydrangeaLockPreparationBatch) async
@@ -315,6 +319,9 @@ are SDK-internal (§5.4).
 > coupled to app `Session`, `Project`, `WorktreeManaging`, `SessionMetadataStore`, and controller
 > lifecycle. Before phase 4, introduce a versioned opaque backend-payload item (or a raw-string
 > extensible kind plus manifest), and specify the source lease + destination activation DTOs.
+> Resolved in direction by owner decision 2026-08-14: the extensible format is a versioned opaque
+> backend-payload item (not a raw-string kind); the source-lease and destination-activation DTO
+> design remains phase-4 work.
 
 **Deliberately not delegates.** Lock authority answering (`AppStore.swift:17554–17601`) becomes
 SDK-internal end-to-end (decision 16) — the app only observes fold state for UI
@@ -332,6 +339,9 @@ material remains the credential delegate's job.
 > worktree before grant (`AppStore.swift:6122–6129`, `6194–6202`, `6246–6254`, `6319–6332`,
 > `6554–6565`, `17574–17589`). Without typed ownership/domain snapshots and the worktree hook,
 > “no lock delegate” is not implementable and a remote peer could be mistaken for a local owner.
+> Resolved by owner decision 2026-08-14: `lockContexts()` and `prepareWorktreesForLockGrant(_:)`
+> are approved as sketched; supervisor-held lock ownership rides the lock-context snapshots
+> per §5.7.
 
 ### 3.4 DTO vocabulary
 
@@ -425,6 +435,12 @@ observation (summaries/snapshots) vs. control (approvals/input) halves to match 
 scope ladder; (c) whether events should be one stream or per-topic streams (per-topic is kinder
 to the daemon boundary, §4); (d) error taxonomy — today's `WireError` vs. a new `HydrangeaError`.
 
+Owner decision 2026-08-14: the as-built shape is ratified — one `Delegates` aggregate of
+per-subsystem protocol witnesses (host, credential, intelligence, durability) and a single typed
+`HydrangeaNode.Event` stream. `HydrangeaHostDelegate` additionally splits into observation and
+control scopes ahead of the phone profile, scheduled as near-term work rather than waiting for
+phase 12. The error taxonomy is decided together with the daemon control protocol.
+
 ## 4. Daemon-readiness
 
 The SDK ships in-process (decision 5), but `hydrangead` — the eventual standalone daemon that
@@ -475,8 +491,8 @@ refactor, never rewrite — decision 9's rule generalized), what ships at the en
 and what Nucleic looks like afterwards. Ordering and dependency edges are summarized in §9.
 Unless stated otherwise a "move" lands the files in the named SDK target with tests, while the
 monorepo copy is deleted and the app repointed in the same change. **The `Sync/`, `Transfer/`
-and `Mirror/` subsystems (§5.1–5.5) are the standing exception** (amended 2026-08-12, pending
-owner approval): their "move" *copies* into the SDK target for the parallel period — the
+and `Mirror/` subsystems (§5.1–5.5) are the standing exception** (amended 2026-08-12, approved
+2026-08-14): their "move" *copies* into the SDK target for the parallel period — the
 monorepo copy stays live under §8.2's drift policy and is deleted only at the §8.3 flip, which
 is where §8.3 step 1 already lists those files. A phase's "Nucleic after" clause therefore
 describes the post-flip end state, not that phase's own exit criterion; the phase exits when
@@ -580,7 +596,11 @@ block (`AppStore.swift:17554–17601`), remote-authority resolution
 (`AppStore.swift:16046`).
 **Refactor.** All of it becomes node-internal message handling; the app's remaining surface is
 read-only fold state for UI (`hydrangeaLockFold`) plus lifecycle hints (a session released its
-worktree). **Ships:** decision 16 done; **Nucleic after:** no lock protocol code.
+worktree). Orchestra supervisor-held lock ownership (`AppStore.orchestraLockOwner(of:)`,
+LOCKING.md §11) rides the typed `lockContexts()` snapshots of §3.3: the lock-context batch includes
+the session→supervising-session ownership mapping, so node-internal arbitration resolves supervisor
+ownership from data without calling back into the app (owner decision 2026-08-14).
+**Ships:** decision 16 done; **Nucleic after:** no lock protocol code.
 
 ### 5.8 Persistence import (§6 in full)
 
@@ -604,6 +624,10 @@ relay protocol and runner lifecycle co-evolve with the wire layer — one repo, 
 > is therefore a history/projection transition, not an ordinary file move. Phase 10 needs an
 > explicit freeze/import/verification point, disabling or narrowing the old projection entries,
 > and a decision for the mixed-purpose sandbox tree before either child becomes writable again.
+> Resolved in direction by owner decision 2026-08-14: ownership transfers via an explicit
+> freeze → import → verification transition that disables or narrows the three existing projection
+> entries, preserving child history; the mixed-purpose sandbox split is specified at phase-10
+> execution.
 
 ### 5.10 `hydrangead` (daemon)
 
@@ -620,6 +644,9 @@ comes along. **Ships:** `hydrangead` binary replacing `nucleicd` in the runner c
 > a Nucleic non-goal. Before phase 11, choose a concrete boundary: ship a Nucleic runtime adapter
 > with the daemon, define reverse RPC to a companion executor, or narrow `hydrangead`'s runner
 > promise. Merely moving `Nucleicd.swift` cannot produce the stated binary.
+> Resolved in direction by owner decision 2026-08-14: `hydrangead` pairs with a companion Nucleic
+> executor over reverse RPC for dispatched-chat execution; agent backends stay app-side, and
+> `nucleic-hostd` remains a monorepo executable linking the SDK. The RPC contract is phase-11 work.
 
 ### 5.11 iOS (phone profile)
 
@@ -641,6 +668,9 @@ app (its own child repo, `nucleic-windows`) repoints its build at this package.
 > required `NucleicRemoteProjection` surface into Hydrangea before phase 13, or reduce the C shim
 > to protocol-only functions and leave the projection exports elsewhere; it cannot currently be
 > represented as `HydrangeaProtocolC` → `HydrangeaProtocol` alone.
+> Resolved in direction by owner decision 2026-08-14: the required `NucleicRemoteProjection` surface
+> moves into hydrangea before phase 13, rather than slimming `HydrangeaProtocolC` to protocol-only
+> exports.
 
 ## 6. Persistence design
 
@@ -754,6 +784,10 @@ form the cutover checklist. The `carbon*` family means every current value: `fet
 > peers must remain fully readable, the HKDF literals cannot change; otherwise v2 sealing needs
 > a separately negotiated crypto capability/fleet floor and an explicit statement that v1 peers
 > cannot consume new v2 state. Wire-discriminator negotiation alone does not solve this.
+> Resolved in direction by owner decision 2026-08-14: old peers are not guaranteed permanent
+> readability — v2 sealing ships behind a separately negotiated crypto capability/fleet floor, with
+> the cleartext outer version marker as a prerequisite; once the floor rises, v1-only peers cannot
+> consume new v2 state. The marker/floor design itself remains phase-9 work.
 
 > REVIEW: The `carbon/` directory rename is also unresolved. An atomic rename removes the path an
 > old build opens, while a compatibility symlink is not a Windows design and one-release support
@@ -769,7 +803,10 @@ form the cutover checklist. The `carbon*` family means every current value: `fet
 equality checks in `Sources/NucleicCore/Sync/ConnectionHandler.swift:209–210,256–257` must become
 supported-version negotiation: a v2 host accepts 1 and 2, while a v2 client that receives the
 old host's v2 rejection reconnects with v1. The selected version is fixed before application
-messages flow. Per connection, after hello exchange:
+messages flow. This supersedes the version-stays-1 claims recorded elsewhere, each of which now
+carries a pointer back here: `docs/MESH_TRANSFER.md`'s locked invariant 2,
+`docs/HYDRANGEA_QUEUE.md`'s status blockquote, `docs/BRANDING_LAYERS_PLAN.md`'s wire-Codable-key
+step, and `docs/SYNC_PROTOCOL.md` §9's strict-mismatch rule. Per connection, after hello exchange:
 
 - **Encode:** to a v1 peer, emit `carbon*` spellings; to a v2 peer, emit `hydrangea*`. (The
   envelope encoder takes the negotiated dialect — one table, two spellings.)
@@ -876,7 +913,7 @@ two copies of moved code exist. Policy — recommended and assumed by the rest o
   and requires the shared source/test trees to match. The ABI corpus independently catches wire
   drift only for its covered fixtures; it cannot prove source convergence or adapter parity.
 
-The `Sync/` copy is partial by design (amended 2026-08-12, pending owner approval): four files
+The `Sync/` copy is partial by design (amended 2026-08-12, approved 2026-08-14): four files
 deliberately did **not** move and remain app-side singletons, outside the drift policy above —
 `RemoteIntelligence.swift` (§5.1), `CredentialProvider.swift`, `RunnerCredentialVault.swift`
 and `RunnerPoolClient.swift` (the latter three claimed by §5.10 at Phase 11). The convergence
@@ -940,7 +977,7 @@ independent of each other.
 > node-owned client/correlation; replication/producer) with the old adapter path retained until
 > each checkpoint passes app-level start/stop/race tests. The public end state remains one
 > `HydrangeaNode`; this is implementation staging, not a second facade.
-> Resolved by §9.1 (2026-08-12, pending owner approval).
+> Resolved by §9.1 (2026-08-12, approved 2026-08-14).
 
 ### 9.1 Phase 2 checkpoints
 
@@ -1028,11 +1065,17 @@ correlation, with replication, durability production and subsystem delegates sti
 
 **2c — node-owned replication and producer.**
 
-**Status (amended 2026-08-14, pending owner approval).** Executed 2026-08-14: the checkpoint landed
+**Status (amended 2026-08-14, approved 2026-08-14).** Executed 2026-08-14: the checkpoint landed
 with its gate below green, the compiled ceiling rose to `.replicationProducer`, and the default was
 promoted `.server` → `.client` — the post-gate promotion checkpoint 2b earned. `.replicationProducer`
 ships dark beside `.client` pending acceptance of its own gate; rollback remains a selector change
 plus restart, and both displaced adapters stay until that acceptance.
+Accepted by owner 2026-08-14: the checkpoint-2c gate is accepted and its cleanup is authorized and
+scheduled as the next work item — promoting the default `.client` → `.replicationProducer`, deleting
+both displaced adapters, and retiring the rollout selector so that `node.start()` / `node.stop()`
+become unconditional. That code change has **not** landed yet: until it does, the shipped default
+remains `.client`, `.replicationProducer` remains selectable but dark, and both displaced adapters
+stay in the tree.
 
 - **Takes over.** The node constructs the durability service and its escrow/recovery/owner-device
   dependencies (`AppStore.swift:1336–1353`); activates the peer transport and head observer
@@ -1059,7 +1102,7 @@ plus restart, and both displaced adapters stay until that acceptance.
   promoting the default to `.client` made every one of those paths default-reachable: `proxyArbitrate`
   is the exemplar — its wire lock acquire (`AppStore.swift:7383`) must reach the node's client
   through the routed helper (`AppStore.swift:17163`) or it dials a client the app no longer owns.
-- **Reconcile-edge split** (amended 2026-08-14, pending owner approval). The two edges the app
+- **Reconcile-edge split** (amended 2026-08-14, approved 2026-08-14). The two edges the app
   installs with the peer client — the presence loop and the 90-second ticker — each drive *two*
   reconciles: `reconcileTranscriptSync` (transcript mirroring, a phase-5 property that stays
   app-side) and `reconcileHydrangeaSync` (durability, node-owned at this checkpoint)
@@ -1067,7 +1110,7 @@ plus restart, and both displaced adapters stay until that acceptance.
   wholesale: under `.replicationProducer` the app still installs its transcript coordinator and
   90-second transcript ticker, and only the Hydrangea half becomes the node's own reconcile. 2b's
   "both reconciliation triggers" names that same pair before the split.
-- **Displaced adapters** (amended 2026-08-14, pending owner approval). 2c displaces *two* adapters,
+- **Displaced adapters** (amended 2026-08-14, approved 2026-08-14). 2c displaces *two* adapters,
   not one: the legacy replication block inside `startPeerClient` (`AppStore.swift:16783–16801`) and
   the checkpoint-2b compatibility-lease slice through which app-owned callers still reach the
   node's client (`Sources/NucleicCore/Node/Client/HydrangeaClientCompatibilityLease.swift:7–203`,
@@ -1128,15 +1171,27 @@ the facade critical path; the public end state and phase numbers do not change.
 
 1. §3.6's API-shape choices: delegate struct vs. per-subsystem injection; split host delegate
    by scope; one event stream vs. per-topic; error taxonomy.
+   Resolved 2026-08-14: recorded in §3.6 (as-built shape ratified; host-delegate scope split
+   scheduled near-term; error taxonomy decided with the daemon control protocol).
 2. Crypto migration (§7.1): does “old peers remain readable” prohibit producing v2-sealed blobs?
    If not, define the separate crypto capability/fleet floor and cleartext blob envelope before
    choosing new HKDF spellings.
+   Resolved 2026-08-14: recorded in §7.1's crypto REVIEW (negotiated crypto capability/fleet floor
+   with the cleartext version marker as prerequisite; design itself is phase-9 work).
 3. Daemon execution (§5.10): does `hydrangead` carry a Nucleic runtime adapter, reverse-RPC to a
    companion executor, or stop promising runner execution? Likewise, does `nucleic-hostd` move
    or remain a monorepo executable linking the SDK?
+   Resolved 2026-08-14: recorded in §5.10's REVIEW (reverse RPC to a companion Nucleic executor;
+   `nucleic-hostd` stays a monorepo executable linking the SDK).
 4. Windows (§5.12): move the `NucleicRemoteProjection` dependency, or split its exports from
    `HydrangeaProtocolC`? Cloud (§5.9): how is ownership transferred from the three existing
    subtree children without losing their independent history?
+   Resolved 2026-08-14: recorded in §5.12's REVIEW (move the projection surface before phase 13)
+   and §5.9's REVIEW (explicit freeze → import → verification transition).
 5. Transfer/locks (§3.3): approve the extensible backend-payload format and the proposed
    lock-context/worktree-preparation calls before their phases. Licensing (README) separately
    gates any future visibility change of the child repo (§8.1).
+   Resolved 2026-08-14: the transfer/lock halves are recorded in §3.3's two REVIEWs (versioned
+   opaque backend-payload item; `lockContexts()`/`prepareWorktreesForLockGrant(_:)` approved as
+   sketched). The licensing sentence **stays OPEN** — the child repo's visibility remains gated on
+   a separate licensing decision, and it is the only remaining open item in this list.

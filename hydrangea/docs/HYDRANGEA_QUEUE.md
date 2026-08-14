@@ -6,6 +6,8 @@
 > (`MeshDispatchScorer` / `RunnerPresence` casts / the durable `mesh_dispatch` queue) and the
 > session-transfer engine (mesh P5). All wire changes are **field-additive** — no new
 > `ClientMsg`/`HostMsg` tags, no new capability flags, `SyncProtocol.version` stays 1.
+> (Superseded by HYDRANGEA_SDK_DESIGN.md §7.2: version bumps to 2 with supported-version
+> negotiation at the `hydrangea*` wire cutover.)
 > Builds green: macOS (`NucleicApp`, `nucleicd`), iOS (xcodebuild), Linux (`nucleicd` +
 > `NucleicProtocolTests` in a `swift:6.3-bookworm` container). Suites: `MeshDispatchScorerTests`
 > (rebalance contracts), `WireMessageTests` (Hydrangea wire + legacy tolerance),

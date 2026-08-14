@@ -43,6 +43,8 @@ laptop to work → hand sessions to a Mac that stays home). A stepping stone tow
    throws on unknown tags → a client must not send a new verb unless the host advertised the
    matching `WireCapabilities` flag. New `HostMsg` tags are safe (`.unknown` fallback). New struct
    fields use `decodeIfPresent` defaults (the `canFetchDiff` pattern).
+   (Superseded by HYDRANGEA_SDK_DESIGN.md §7.2: version bumps to 2 with supported-version
+   negotiation at the `hydrangea*` wire cutover.)
 3. **`HostID` = full SHA-256 hex of the host static key** (`DeviceIdentity.hostID`), never the
    display name. Multi-host clients key all state by `(hostID, sessionID)`; the wire stays
    unqualified (one connection = one host). The relay `roomId` is the same string.

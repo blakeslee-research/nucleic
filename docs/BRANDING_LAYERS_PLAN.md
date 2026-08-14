@@ -129,6 +129,8 @@ unbranded) **data** layer.
    rename property + `CodingKeys` to `covalenceOriginDeviceID`, but **decode-fallback**
    from the legacy key so a mixed-version mesh (older Mac/phone/runner) still interops.
    `SyncProtocol.version` stays 1 (field-additive/tolerant, matching how it was added).
+   (Superseded by HYDRANGEA_SDK_DESIGN.md §7.2: version bumps to 2 with supported-version
+   negotiation at the `hydrangea*` wire cutover.)
 3. **`@AppStorage` key** behind `carbonEnabled` (`AppStore.remoteEnabledDefaultsKey`):
    ~~**DECISION: migrate the key too.** Rename the stored key to the Covalence-branded
    string and add a **one-time defaults migration** that copies the old key's value (if

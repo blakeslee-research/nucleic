@@ -527,6 +527,9 @@ actor HydrangeaShardStore {
 to peers advertising the capability (unknown `ClientMsg` tags disconnect old peers — hard
 rule). Roster addition: `alwaysOn: Bool` (decode-default false).
 
+Naming note: the `hydrangea*` names in this section's prose are Swift case names only — the
+serialized wire discriminators remain `carbon*` until the §7 cutover of HYDRANGEA_SDK_DESIGN.md.
+
 ```
 struct HydrangeaStreamKey { projectUUID, stream, sessionID? }
 struct HydrangeaHead      { key: HydrangeaStreamKey, manifestID, ownerGeneration, snapshotSeq,
