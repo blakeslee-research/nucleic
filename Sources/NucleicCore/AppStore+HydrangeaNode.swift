@@ -39,6 +39,13 @@ extension AppStore {
         }
     }
 
+    var hydrangeaNodeDurabilityOwnership: HydrangeaNodeDurabilityOwnership {
+        switch hydrangeaNodeRollout {
+        case .legacy, .server, .client: .compatibilityHook
+        case .replicationProducer: .nodeOwned
+        }
+    }
+
     /// App-supplied client wiring. The peer-runtime, LAN-discovery and path-monitor factories
     /// stay on their live defaults (they already wrap `PeerClient`, `LANBrowser` and
     /// `MeshPathMonitor`); what only the app can provide is this device's intelligence profile
@@ -62,15 +69,26 @@ extension AppStore {
             selfKind: meshSelfKind,
             releaseChannel: releaseChannel,
             transports: resolvedHydrangeaTransportSelection(),
-            inboundPairingPolicy: meshAutoApprovePairing ? .autoApprove : .requireApproval)
+            inboundPairingPolicy: meshAutoApprovePairing ? .autoApprove : .requireApproval,
+            durabilityStoreRoot: hydrangeaDurabilityStoreRoot)
         // The credential/intelligence delegates are installed for every checkpoint: the server
         // bridge routes to them only once the generation is node-owned (`.client`), so under
         // `.legacy`/`.server` they are inert and every credential call still lands on the
         // compatibility bridge exactly as it does in 2a.
         let delegates = HydrangeaNode.Delegates(
             host: self,
+            durability: self,
             credentials: self,
             intelligence: HydrangeaAppStoreIntelligenceExecutor(store: self))
+        let selectedDurabilityRoute = hydrangeaDurabilityRoute
+        let liveDurabilityFactory = HydrangeaDurabilityRuntimeFactory.live
+        let durabilityRuntimeFactory = HydrangeaDurabilityRuntimeFactory {
+            root, escrow, ownerDeviceID in
+            precondition(
+                selectedDurabilityRoute == .node,
+                "The node Hydrangea service is unavailable under compatibility durability")
+            return try liveDurabilityFactory.makeRuntime(root, escrow, ownerDeviceID)
+        }
         let liveDependencies = HydrangeaNodeServerDependencies(
             identityLoader: .live,
             pairedStoreFactory: .live,
@@ -84,7 +102,11 @@ extension AppStore {
             migrationHook: self,
             supplementalListeners: additionalListeners,
             clientOwnership: hydrangeaNodeClientOwnership,
-            clientDependencies: hydrangeaNodeClientDependencies())
+            clientDependencies: hydrangeaNodeClientDependencies(),
+            durabilityOwnership: hydrangeaNodeDurabilityOwnership,
+            durabilityRuntimeFactory: durabilityRuntimeFactory,
+            durabilityEscrow: .live,
+            ownerDeviceIDProvider: hydrangeaOwnerDeviceIDProvider)
         let dependencies = Self.hydrangeaNodeServerDependenciesOverride?(
             self, liveDependencies) ?? liveDependencies
         let node = HydrangeaNode(
@@ -92,6 +114,7 @@ extension AppStore {
             delegates: delegates,
             serverDependencies: dependencies)
         hydrangeaNode = node
+        hydrangeaNodeDurabilityCompatibilityPort = node.durabilityCompatibilityPort
         hydrangeaNodeEventsTask = Task { [weak self, events = node.events] in
             for await event in events {
                 guard let self, !Task.isCancelled else { return }
@@ -156,6 +179,12 @@ extension AppStore {
                 // waiter that `startDispatchedChat`/`createRemoteProject` is suspended on, so
                 // the app must not re-deliver it (that would double-settle the request).
                 foldHydrangeaDispatchOutcome(outcome)
+            case .durabilityDiagnosticsChanged(let diagnostics):
+                foldHydrangeaDurabilityDiagnostics(diagnostics)
+            case .headAdvanced, .lockLedgerAdvanced:
+                // Both local production and a completed generation-scoped peer observe can
+                // satisfy a release fence. Wire fan-out remains wholly inside the node.
+                await recheckHydrangeaLockFences()
             }
         }
 
@@ -234,6 +263,22 @@ extension AppStore {
         }
     }
 
+    func foldHydrangeaDurabilityDiagnostics(_ diagnostics: HydrangeaDurabilityDiagnostics) {
+        if let failure = diagnostics.lastError { lastError = failure.message }
+        guard diagnostics != hydrangeaDurabilityDiagnostics else { return }
+        let previousState = hydrangeaDurabilityDiagnostics.state
+        hydrangeaDurabilityDiagnostics = diagnostics
+        if previousState != diagnostics.state {
+            switch diagnostics.state {
+            case .running:
+                meshDiag(.peer, "Hydrangea durability started",
+                    detail: diagnostics.producerGenerationID.map(String.init))
+            case .off:
+                meshDiag(.peer, "Hydrangea durability stopped")
+            }
+        }
+    }
+
     /// Replace the app's peer table from a node snapshot. `meshPeers` remains the one surface
     /// every existing reader (sidebar, dispatcher, transfer pickers, Settings) looks at, so this
     /// runs exactly the consumer body `startPeerClient`'s presence task runs under `.server` —
@@ -245,7 +290,9 @@ extension AppStore {
         refreshHydrangeaMirrors()
         trackCloudRunnerDisconnects(peers)
         await reconcileTranscriptSync()
-        await reconcileHydrangeaSync()
+        if hydrangeaDurabilityRoute == .compatibilityService {
+            await reconcileHydrangeaSync()
+        }
     }
 
     /// Diagnostics only. The node emits this *after* resuming the waiter the corresponding
@@ -255,7 +302,7 @@ extension AppStore {
         switch outcome {
         case .chatStarted(_, let peerDeviceID, let started):
             meshDiag(.dispatch, "node correlated chatStarted",
-                detail: "peer \(peerDeviceID.prefix(8)) request \(started.requestID ?? "-")")
+                detail: "peer \(peerDeviceID.prefix(8)) request \(started.requestID)")
         case .projectCreated(_, let peerDeviceID, let created):
             meshDiag(.dispatch, "node correlated projectCreated",
                 detail: "peer \(peerDeviceID.prefix(8)) request \(created.requestID ?? "-")")
@@ -271,7 +318,9 @@ extension AppStore {
         transcriptSyncTicker?.cancel()
         transcriptSyncTicker = nil
         transcriptSyncCoordinator = nil
-        hydrangeaService.deactivateReplication()
+        if hydrangeaDurabilityRoute == .compatibilityService {
+            compatibilityHydrangeaService.deactivateReplication()
+        }
         cloudTombstonePruneTask?.cancel()
         cloudTombstonePruneTask = nil
         cloudPeerDisconnectedSince = [:]
@@ -290,9 +339,9 @@ extension AppStore: HydrangeaNode2aMigrationHook {
         await startPeerClient(identity: lease.identity, store: lease.store, host: lease.host)
     }
 
-    /// `.client` only. Installs the app-owned slices that outlive the client migration: the
-    /// transcript coordinator + its fetch binding, the Hydrangea replication transport and head
-    /// observer, the 90-second reconcile ticker, and the dispatch presence card.
+    /// Installs the app-owned transcript slice that outlives the client migration. `.client`
+    /// additionally retains compatibility Hydrangea replication; `.replicationProducer` leaves
+    /// replication, its observer, and its reconcile task exclusively inside the node.
     func nodeClientDidCommit(_ lease: HydrangeaNodeClientCompatibilityLease) async {
         guard hydrangeaNodeClientOwnership == .nodeOwned else { return }
         hydrangeaNodeClientLease = lease
@@ -310,25 +359,28 @@ extension AppStore: HydrangeaNode2aMigrationHook {
             return await lease.fetchTranscript(sessionID, afterSeq: afterSeq, from: deviceID)
         }
         transcriptSyncCoordinator = coordinator
-        // Hydrangea replication (HYDRANGEA_SHARDING §8.2): same binding as the compatibility
-        // slice, with every hop revalidated against this generation by the lease.
-        hydrangeaService.activateReplication(transport: HydrangeaSyncCoordinator.PeerTransport(
-            fetchHeads: { [weak lease] peer, project in
-                await lease?.fetchHydrangeaHeads(projectUUID: project, from: peer)
-            },
-            fetchManifests: { [weak lease] peer, project, ids in
-                await lease?.fetchHydrangeaManifests(
-                    ids: ids, projectUUID: project, from: peer) ?? [:]
-            },
-            fetchShards: { [weak lease] peer, project, ids in
-                await lease?.fetchHydrangeaShards(
-                    ids: ids, projectUUID: project, from: peer) ?? [:]
-            },
-            transportClass: { [weak self] peer in
-                await self?.hydrangeaTransportClass(of: peer) ?? .direct
-            }))
-        await lease.setHydrangeaHeadObserver { [weak self] head, deviceID in
-            await self?.handleHydrangeaHeadPush(head, from: deviceID)
+        if hydrangeaDurabilityRoute == .compatibilityService {
+            // Hydrangea replication (HYDRANGEA_SHARDING §8.2): same binding as the
+            // compatibility slice, with every hop revalidated against this generation.
+            compatibilityHydrangeaService.activateReplication(
+                transport: HydrangeaSyncCoordinator.PeerTransport(
+                    fetchHeads: { [weak lease] peer, project in
+                        await lease?.fetchHydrangeaHeads(projectUUID: project, from: peer)
+                    },
+                    fetchManifests: { [weak lease] peer, project, ids in
+                        await lease?.fetchHydrangeaManifests(
+                            ids: ids, projectUUID: project, from: peer) ?? [:]
+                    },
+                    fetchShards: { [weak lease] peer, project, ids in
+                        await lease?.fetchHydrangeaShards(
+                            ids: ids, projectUUID: project, from: peer) ?? [:]
+                    },
+                    transportClass: { [weak self] peer in
+                        await self?.hydrangeaTransportClass(of: peer) ?? .direct
+                    }))
+            await lease.setHydrangeaHeadObserver { [weak self] head, deviceID in
+                await self?.handleHydrangeaHeadPush(head, from: deviceID)
+            }
         }
         // Periodic re-scan catches gaps missed between broadcasts / after a transient failure.
         transcriptSyncTicker?.cancel()
@@ -337,7 +389,9 @@ extension AppStore: HydrangeaNode2aMigrationHook {
                 try? await Task.sleep(for: .seconds(90))
                 guard let self, !Task.isCancelled else { break }
                 await self.reconcileTranscriptSync()
-                await self.reconcileHydrangeaSync()
+                if self.hydrangeaDurabilityRoute == .compatibilityService {
+                    await self.reconcileHydrangeaSync()
+                }
             }
         }
     }
@@ -357,6 +411,16 @@ extension AppStore: HydrangeaNode2aMigrationHook {
 
     func nodePairedDevicesChanged(_ devices: [HydrangeaPairedDevice]) async {
         await foldHydrangeaNode(event: .pairedDevicesChanged(devices))
+    }
+}
+
+extension AppStore: HydrangeaDurabilityDataSource {
+    public func capturableSessions() async -> [HydrangeaService.SessionInput] {
+        await hydrangeaCapturableSessionInputs()
+    }
+
+    public func projectInputs() async -> [HydrangeaService.ProjectInput] {
+        hydrangeaDurabilityProjectInputs()
     }
 }
 

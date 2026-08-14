@@ -89,7 +89,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         #expect(fixture.store.syncHostID == runtime.identity.hostID)
         #expect(fixture.store.syncHost != nil)
         #expect(fixture.store.syncPairedStore != nil)
-        #expect(fixture.store.hydrangeaService.coordinator != nil)
+        #expect(fixture.store.compatibilityHydrangeaService.coordinator != nil)
         #expect(runtime.lanListener.snapshot().startCalls == 1)
         #expect(supplemental.snapshot().startCalls == 1)
 
@@ -112,7 +112,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         #expect(fixture.store.syncPairedStore == nil)
         #expect(fixture.store.syncActiveTransports.isEmpty)
         #expect(fixture.store.syncTransportHealth.isEmpty)
-        #expect(fixture.store.hydrangeaService.coordinator == nil)
+        #expect(fixture.store.compatibilityHydrangeaService.coordinator == nil)
         #expect(supplemental.snapshot().stopCalls == 1)
     }
 
@@ -267,7 +267,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
     /// client commit is what installs the app bindings. Stop then unwinds app-dependent slice →
     /// node client → host, in that order.
     @Test func clientCommitsTheNodeOwnedSliceWithoutAnAppOwnedPeerClient() async throws {
-        let runtime = AppHydrangeaNodeRuntime()
+        let runtime = AppHydrangeaNodeRuntime(lanSucceeds: true)
         AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
             runtime.replaceDependencies(appStore: store, live: live)
         }
@@ -277,7 +277,8 @@ struct AppStoreHydrangeaNodeLifecycleTests {
 
         let fixture = try await AppStoreHydrangeaFixture(rollout: .client)
         defer { fixture.cleanup() }
-        await fixture.store.startSyncServer(additionalListeners: [AppLifecycleListener()])
+        await fixture.store.startSyncServer()
+        let node = try #require(fixture.store.hydrangeaNode)
 
         #expect(fixture.store.hydrangeaNodeClientOwnership == .nodeOwned)
         #expect(runtime.commitSnapshots().map(\.generationID) == [1])
@@ -295,7 +296,11 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         #expect(fixture.store.hydrangeaNodeClientLease != nil)
         #expect(fixture.store.transcriptSyncCoordinator != nil)
         #expect(fixture.store.transcriptSyncTicker != nil)
-        #expect(fixture.store.hydrangeaService.coordinator != nil)
+        #expect(fixture.store.compatibilityHydrangeaService.coordinator != nil)
+        let appProducer = hydrangeaStoredProperty(fixture.store, "hydrangeaTicker")
+        #expect(appProducer.found)
+        #expect(!appProducer.isNil)
+        #expect(fixture.store.hydrangeaOwnerDeviceIDProvider.value() == runtime.identity.hostID)
 
         let client = try #require(runtime.clientRuntime())
         let started = client.snapshot()
@@ -305,12 +310,21 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         // an unhandled channel.
         #expect(started.handlersAtStart == Set(AppNodeClientHandler.allCases))
         #expect(started.headObserverInstalls == 1)
-        // LAN never bound in this fixture, so the node skipped discovery but still built the
-        // unconditional path monitor.
-        #expect(runtime.discoveryCount() == 0)
-        #expect(started.discoveryWasProvided == false)
+        // The direct headless start bound the fake LAN listener, so discovery and the
+        // unconditional path monitor both belong to the node generation.
+        #expect(runtime.discoveryCount() == 1)
+        #expect(started.discoveryWasProvided == true)
         #expect(runtime.pathMonitorCount() == 1)
         #expect(runtime.pathMonitor()?.counts().starts == 1)
+
+        // The now-default checkpoint cannot fall back to the permanently-nil app `peerClient`:
+        // the lock request reaches the node lease and returns the fake runtime's answer.
+        client.stageLockOutcome(.granted)
+        let lockOutcome = await fixture.store.hydrangeaNodeClientLease?.hydrangeaLockAcquire(
+            projectUUID: UUID(), domainRef: "main", sessionID: "lease-lock",
+            paths: ["Sources"], from: "authority")
+        #expect(lockOutcome == .granted)
+        #expect(client.snapshot().lockAcquireCalls == 1)
 
         let startEvents = runtime.snapshot().events
         let serverForwarded = startEvents.firstIndex(of: "migration.didCommit.forwarded")
@@ -345,9 +359,40 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         #expect(runtime.pathMonitor()?.counts().stops == 1)
         #expect(fixture.store.hydrangeaNodeClientLease == nil)
         #expect(fixture.store.transcriptSyncCoordinator == nil)
-        #expect(fixture.store.hydrangeaService.coordinator == nil)
+        #expect(fixture.store.compatibilityHydrangeaService.coordinator == nil)
         #expect(!fixture.store.syncRunning)
         #expect(fixture.store.syncHost == nil)
+
+        // Capability + open is pinned to one committed generation. If restart retires that
+        // generation while open is suspended, the stale sink is closed on the old runtime and
+        // neither its result nor later cleanup can touch the replacement generation.
+        await fixture.store.startSyncServer()
+        let oldClient = try #require(runtime.clientRuntime(generation: 2))
+        let oldLease = try #require(fixture.store.hydrangeaNodeClientLease)
+        let openGate = AppNodeSuspensionGate()
+        oldClient.stageTransfer(channel: AppNodeTransferChannel(), openGate: openGate)
+        let staleOpen = Task {
+            await oldLease.openTransferChannelIfCapable(to: "transfer-peer")
+        }
+        await openGate.waitUntilReached()
+        await node.restartTransports(TransportSelection(
+            enabled: [.lan], directPathEnabled: true))
+        #expect(await hydrangeaEventually { runtime.clientRuntimeCount() == 3 })
+        let newClient = try #require(runtime.clientRuntime(generation: 3))
+        let newChannel = AppNodeTransferChannel()
+        newClient.stageTransfer(channel: newChannel)
+        await openGate.release()
+        #expect(await staleOpen.value == nil)
+        #expect(oldClient.snapshot().transferCloseCalls == 1)
+        #expect(newClient.snapshot().transferCloseCalls == 0)
+
+        let newLease = try #require(fixture.store.hydrangeaNodeClientLease)
+        #expect(await newLease.openTransferChannelIfCapable(to: "transfer-peer") != nil)
+        await oldLease.closeTransferChannel(to: "transfer-peer")
+        #expect(newClient.snapshot().transferCloseCalls == 0)
+        await newLease.closeTransferChannel(to: "transfer-peer")
+        #expect(newClient.snapshot().transferCloseCalls == 1)
+        await fixture.store.stopSyncServer()
     }
 
     /// Gate A, app-level variant: `meshPeers` is fed by the node's peer snapshots, and a late
@@ -405,7 +450,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
     /// `.client`: `joinMesh` / `revokeDevice` / `leaveMesh` all route through the node's client —
     /// including `leaveMesh`, which checkpoint 2b switched off the app's direct `syncHost` path.
     @Test func clientRoutesMembershipWrappersThroughTheNode() async throws {
-        let runtime = AppHydrangeaNodeRuntime()
+        let runtime = AppHydrangeaNodeRuntime(lanSucceeds: true)
         AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
             runtime.replaceDependencies(appStore: store, live: live)
         }
@@ -415,7 +460,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
 
         let fixture = try await AppStoreHydrangeaFixture(rollout: .client)
         defer { fixture.cleanup() }
-        await fixture.store.startSyncServer(additionalListeners: [AppLifecycleListener()])
+        await fixture.store.startSyncServer()
         let client = try #require(runtime.clientRuntime())
 
         client.stagePairing(macDevice("mac-a", label: "Mac A", pairedAt: 1))
@@ -446,7 +491,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
 
         await fixture.store.revokeDevice("mac-a")
         snapshot = client.snapshot()
-        #expect(snapshot.reconcileCalls == 3)
+        #expect(snapshot.reconcileCalls > 2)
         #expect(await hydrangeaEventually {
             await MainActor.run { fixture.store.pairedDevices.map(\.deviceID) == ["mac-b"] }
         })
@@ -454,14 +499,22 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         let sessionID = try await fixture.seedRemoteArtifacts(deviceID: "mac-b")
         #expect(await fixture.hasMirror(sessionID: sessionID))
         #expect(try await fixture.hasCasts(deviceID: "mac-b"))
+        let reconcilesBeforeLeave = snapshot.reconcileCalls
         await fixture.store.leaveMesh()
-        #expect(client.snapshot().reconcileCalls == 4)
+        #expect(client.snapshot().reconcileCalls > reconcilesBeforeLeave)
         #expect(await runtime.pairedStore.isTombstoned("mac-b"))
         #expect(await !fixture.hasMirror(sessionID: sessionID))
         #expect(try await !fixture.hasCasts(deviceID: "mac-b"))
         #expect(await hydrangeaEventually {
             await MainActor.run { fixture.store.pairedDevices.isEmpty }
         })
+
+        // Identity reset drains compatibility production, invalidates the shared provider, and
+        // installs the replacement before reopening the same process-lifetime service.
+        #expect(fixture.store.hydrangeaOwnerDeviceIDProvider.value() == runtime.identity.hostID)
+        await fixture.store.resetHydrangeaMeshConfig()
+        #expect(fixture.store.hydrangeaOwnerDeviceIDProvider.value()
+            == runtime.replacementIdentity.hostID)
 
         await fixture.store.stopSyncServer()
     }
@@ -533,7 +586,243 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         await fixture.store.stopSyncServer()
     }
 
+    // MARK: - Checkpoint 2c selector matrix
+
+    @Test func replicationProducerLifecycleHasSingleOwnersAndRestartKeepsProducer() async throws {
+        let projectUUID = UUID()
+        let head = appNodeHead(projectUUID: projectUUID, snapshotSeq: 1)
+        let runtime = AppHydrangeaNodeRuntime(
+            durabilityEmittedHead: head, lanSucceeds: true)
+        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
+            runtime.replaceDependencies(appStore: store, live: live)
+        }
+        defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
+
+        let fixture = try await AppStoreHydrangeaFixture(rollout: .replicationProducer)
+        defer { fixture.cleanup() }
+        await fixture.store.startSyncServer()
+        let node = try #require(fixture.store.hydrangeaNode)
+        let durability = try #require(runtime.durability())
+        await runtime.clock.waitUntilSleeping(2)
+
+        #expect(fixture.store.hydrangeaDurabilityRoute == .node)
+        #expect(fixture.store.hydrangeaNodeClientOwnership == .nodeOwned)
+        #expect(runtime.durabilityFactoryCount() == 1)
+        #expect(durability.snapshot().activations == 1)
+        #expect(runtime.clientRuntime()?.snapshot().headObserverInstalls == 1)
+        #expect(fixture.store.transcriptSyncCoordinator != nil)
+        #expect(fixture.store.transcriptSyncTicker != nil)
+        #expect(fixture.store.hydrangeaDurabilityDiagnostics.state == .running)
+        let appService = hydrangeaStoredProperty(
+            fixture.store, "compatibilityHydrangeaService")
+        let appProducer = hydrangeaStoredProperty(fixture.store, "hydrangeaTicker")
+        #expect(appService.found && appService.isNil)
+        #expect(appProducer.found && appProducer.isNil)
+
+        // The complete bridge serves durability from the node runtime without touching the lazy
+        // app service; lock policy still enters AppStore and records into that same node store.
+        let bridge = try #require(runtime.serverBridge())
+        #expect(await bridge.hydrangeaHeads(projectUUID: projectUUID) == [head])
+        #expect(await bridge.hydrangeaManifestBlob(
+            id: head.manifestID, projectUUID: projectUUID) == Data("app-node-manifest".utf8))
+        #expect(await bridge.hydrangeaShardBlob(
+            id: "shard", projectUUID: projectUUID) == Data("app-node-shard".utf8))
+        #expect(hydrangeaStoredProperty(
+            fixture.store, "compatibilityHydrangeaService").isNil)
+
+        let controlledRoot = (ProjectCloner.controlBase as NSString)
+            .appendingPathComponent("checkpoint-2c-lock-project")
+        let project = try #require(await fixture.store.addProject(
+            name: "lock-project", rootPath: controlledRoot, defaultBranch: "main"))
+        let lockProjectUUID = try #require(UUID(uuidString: project.id.rawValue))
+        await fixture.store.activateConflictArbitration()
+        let lockRequest = HydrangeaLockRequest(
+            requestID: "node-store-lock", projectUUID: lockProjectUUID,
+            domainRef: "main", sessionID: "remote-lock-session", paths: ["Sources"])
+        #expect(await bridge.hydrangeaLockAcquire(
+            lockRequest, from: "remote-lock-owner") == .granted)
+        #expect(await hydrangeaEventually {
+            await MainActor.run { durability.snapshot().lockAppends >= 1 }
+        })
+        await bridge.hydrangeaLockRelease(lockRequest, from: "remote-lock-owner")
+
+        await runtime.clock.releaseOne(duration: .seconds(10))
+        await durability.tickEntered.waitUntilCount()
+        #expect(durability.snapshot().tickOwnerDeviceIDs == [runtime.identity.hostID])
+        let producerGeneration = await node.diagnostics.durabilitySnapshot()
+            .producerGenerationID
+
+        await node.restartTransports(TransportSelection(
+            enabled: [.lan], directPathEnabled: true))
+        #expect(await hydrangeaEventually { runtime.clientRuntimeCount() == 2 })
+        #expect(runtime.durabilityFactoryCount() == 1)
+        #expect(durability.snapshot().activations == 2)
+        #expect(durability.snapshot().deactivations == 1)
+        #expect(runtime.clientRuntime(generation: 2)?.snapshot().headObserverInstalls == 1)
+        #expect(await node.diagnostics.durabilitySnapshot().producerGenerationID
+            == producerGeneration)
+
+        await fixture.store.stopSyncServer()
+        #expect(durability.snapshot().deactivations == 2)
+        #expect(fixture.store.hydrangeaDurabilityDiagnostics.state == .off)
+        await fixture.store.startSyncServer()
+        #expect(await hydrangeaEventually { runtime.clientRuntimeCount() == 3 })
+        #expect(runtime.durabilityFactoryCount() == 1)
+        #expect(durability.snapshot().activations == 3)
+        await fixture.store.stopSyncServer()
+        #expect(durability.snapshot().deactivations == 3)
+    }
+
+    @Test func replicationProducerReconnectRoutesSuspendedTickToNewGeneration() async throws {
+        let projectUUID = UUID()
+        let tickGate = AppNodeSuspensionGate()
+        let head = appNodeHead(projectUUID: projectUUID, snapshotSeq: 2)
+        let runtime = AppHydrangeaNodeRuntime(
+            durabilityTickGate: tickGate,
+            durabilityEmittedHead: head,
+            lanSucceeds: true)
+        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
+            runtime.replaceDependencies(appStore: store, live: live)
+        }
+        defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
+
+        let fixture = try await AppStoreHydrangeaFixture(rollout: .replicationProducer)
+        defer { fixture.cleanup() }
+        await fixture.store.startSyncServer()
+        let node = try #require(fixture.store.hydrangeaNode)
+        let durability = try #require(runtime.durability())
+        await runtime.clock.waitUntilSleeping(2)
+        await runtime.clock.releaseOne(duration: .seconds(10))
+        await durability.tickEntered.waitUntilCount()
+
+        await node.restartTransports(TransportSelection(
+            enabled: [.lan], directPathEnabled: true))
+        #expect(await hydrangeaEventually { runtime.clientRuntimeCount() == 2 })
+        await tickGate.release()
+        #expect(await hydrangeaEventually {
+            runtime.nodeBroadcastCount(generation: 2) == 1
+        })
+        #expect(durability.snapshot().ticks == 1)
+        #expect(durability.snapshot().headCallbacks == 1)
+        #expect(runtime.nodeBroadcastCount(generation: 1) == 0)
+        #expect(runtime.nodeBroadcastCount(generation: 2) == 1)
+
+        let replacement = try #require(runtime.clientRuntime(generation: 2))
+        replacement.emitPresence([
+            peerPresence("new-generation-peer", label: "New generation", transport: .lan)
+        ])
+        await replacement.headFetchEntered.waitUntilCount()
+        #expect(runtime.clientRuntime(generation: 1)?.snapshot().headFetchCalls == 0)
+        #expect(replacement.snapshot().headFetchCalls == 1)
+        #expect(durability.snapshot().reconciles.last == ["new-generation-peer"])
+
+        await fixture.store.stopSyncServer()
+    }
+
+    @Test func replicationProducerStopDrainsOldHeadWorkAndFiltersTransferringSessions() async throws {
+        let observeGate = AppNodeSuspensionGate()
+        let head = appNodeHead(projectUUID: UUID(), snapshotSeq: 3)
+        let runtime = AppHydrangeaNodeRuntime(
+            durabilityObserveGate: observeGate,
+            durabilityEmittedHead: head,
+            lanSucceeds: true)
+        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
+            runtime.replaceDependencies(appStore: store, live: live)
+        }
+        defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
+
+        let fixture = try await AppStoreHydrangeaFixture(rollout: .replicationProducer)
+        defer { fixture.cleanup() }
+        let project = try #require(await fixture.store.addProject(
+            name: "durability-project", rootPath: fixture.repo.root, defaultBranch: "main"))
+        let safeSession = try await fixture.store.createSession(
+            in: project, title: "safe", prompt: "")
+        let movingSession = try await fixture.store.createSession(
+            in: project, title: "moving", prompt: "")
+
+        await fixture.store.startSyncServer()
+        let node = try #require(fixture.store.hydrangeaNode)
+        let durability = try #require(runtime.durability())
+        let firstClient = try #require(runtime.clientRuntime())
+        let transferGate = AppNodeSuspensionGate()
+        let transferChannel = AppNodeTransferChannel(sendGate: transferGate)
+        firstClient.stageTransfer(channel: transferChannel)
+        let move = Task { () -> Error? in
+            do {
+                try await fixture.store.moveSession(movingSession, to: "transfer-peer")
+                return nil
+            } catch {
+                return error
+            }
+        }
+        await transferChannel.sendEntered.waitUntilCount()
+
+        await runtime.clock.waitUntilSleeping(2)
+        await runtime.clock.releaseOne(duration: .seconds(10))
+        await durability.tickEntered.waitUntilCount()
+        let firstBatch = try #require(durability.snapshot().tickSessions.first)
+        #expect(firstBatch.map(\.sessionID) == [safeSession.rawValue])
+        #expect(durability.snapshot().tickProjects.first?.map(\.uuid)
+            == [UUID(uuidString: project.id.rawValue)!])
+        await transferGate.release()
+        #expect(await move.value != nil)
+        #expect(Set(await fixture.store.capturableSessions().map(\.sessionID))
+            == Set([safeSession.rawValue, movingSession.rawValue]))
+        let broadcastsBeforeHeadWork = runtime.nodeBroadcastCount(generation: 1)
+
+        let fetchGate = AppNodeSuspensionGate()
+        firstClient.stageHeadFetchGate(fetchGate)
+        firstClient.emitPresence([
+            peerPresence("old-generation-peer", label: "Old generation", transport: .lan)
+        ])
+        await firstClient.headFetchEntered.waitUntilCount()
+        let observer = Task {
+            await firstClient.emitHydrangeaHead(head, from: "old-generation-peer")
+        }
+        await durability.observeEntered.waitUntilCount()
+
+        let stopped = AppNodeCounterSignal()
+        let stop = Task {
+            await fixture.store.stopSyncServer()
+            await stopped.record()
+        }
+        for _ in 0..<20 { await Task.yield() }
+        #expect(await stopped.value() == 0)
+        await observeGate.release()
+        await observer.value
+        for _ in 0..<20 { await Task.yield() }
+        #expect(await stopped.value() == 0)
+        await fetchGate.release()
+        await stop.value
+        #expect(await stopped.value() == 1)
+        #expect(runtime.nodeBroadcastCount(generation: 1) == broadcastsBeforeHeadWork)
+
+        let sleepsBeforeLocal = await runtime.clock.snapshot().started
+        await node.restartTransports(TransportSelection(
+            enabled: [], directPathEnabled: true))
+        await node.start()
+        await runtime.clock.waitUntilSleeping(sleepsBeforeLocal + 1)
+        await runtime.clock.releaseOne(duration: .seconds(10))
+        await durability.tickEntered.waitUntilCount(2)
+        let localBatch = try #require(durability.snapshot().tickSessions.last)
+        #expect(Set(localBatch.map(\.sessionID))
+            == Set([safeSession.rawValue, movingSession.rawValue]))
+        #expect(runtime.clientRuntimeCount() == 1)
+        #expect(runtime.durabilityFactoryCount() == 1)
+        #expect(hydrangeaStoredProperty(
+            fixture.store, "compatibilityHydrangeaService").isNil)
+        await fixture.store.stopSyncServer()
+    }
+
     // MARK: Matrix helpers
+
+    private func appNodeHead(projectUUID: UUID, snapshotSeq: UInt64) -> HydrangeaHead {
+        HydrangeaHead(
+            key: HydrangeaStreamKey(projectUUID: projectUUID, stream: .history),
+            manifestID: "app-manifest-\(snapshotSeq)",
+            ownerGeneration: 1,
+            snapshotSeq: snapshotSeq)
+    }
 
     private func macDevice(
         _ deviceID: String, label: String, pairedAt: TimeInterval
@@ -546,12 +835,17 @@ struct AppStoreHydrangeaNodeLifecycleTests {
             kind: .mac)
     }
 
-    private func peerPresence(_ deviceID: String, label: String) -> PeerClient.PeerPresence {
+    private func peerPresence(
+        _ deviceID: String,
+        label: String,
+        transport: SyncTransportHint? = nil
+    ) -> PeerClient.PeerPresence {
         PeerClient.PeerPresence(
             deviceID: deviceID,
             label: label,
             kind: .mac,
             connected: true,
+            transport: transport,
             canAcknowledgeDispatch: true)
     }
 

@@ -23,16 +23,15 @@ directory. The manifest byte-pins both expected line pairs. They are masked only
 matches its expected line exactly; every other byte in the file is compared normally. This is not
 a general path-literal normalization rule.
 
-Eighteen Node files have exact import-block masks for package module boundaries that disappear or
-merge in the monorepo: nine source files collapse `HydrangeaProtocol` plus `HydrangeaMesh` to
-`NucleicProtocol`, `HydrangeaNodeClient.swift` collapses its protocol/continuity imports,
-`HydrangeaTransportManager.swift` additionally preserves the renamed tailnet import, and all four
-legacy tests plus the three checkpoint-2b gate suites collapse their Node/mesh imports to
-`@testable import NucleicCore`.
+Twenty-three Node files have exact import-block masks for package module boundaries that disappear
+or merge in the monorepo. The checkpoint-2c durability data source, diagnostics, runtime,
+replication producer, DTO/support updates, and producer race suite pin their added
+`HydrangeaCore` imports; the older Node source/test masks continue to collapse protocol, mesh,
+continuity, tailnet, and test-target boundaries to their monorepo forms.
 These are byte-pinned rather than broad rewrites. In particular, this avoids rewriting the
 `HydrangeaNode` type when its same-named package module becomes `NucleicCore`. Together with the
-two mesh-test import masks and the ABI test's two masks, the inventory is 22 pinned differences
-across 21 files.
+two mesh-test import masks and the ABI test's two masks, the inventory is 27 pinned differences
+across 26 files.
 
 Run it from anywhere in the checkout:
 
@@ -40,7 +39,7 @@ Run it from anywhere in the checkout:
 python3 tools/hydrangea-convergence/check.py
 ```
 
-A converged tree exits zero after printing a `PASS` line for each of the 197 mapped files and a
+A converged tree exits zero after printing a `PASS` line for each of the 201 mapped files and a
 summary. Drift exits nonzero and includes a normalized unified diff for every affected file.
 
 ## Manifest
@@ -60,9 +59,9 @@ two trees at runtime. Its current shared mappings are:
 | `Sources/HydrangeaMesh` | 20 moved files from `Sources/NucleicCore/Sync` | 20 |
 | `Sources/HydrangeaMesh/Support/{SecretStore,KeychainOwnedAccess,PortableLogging,SecretFile,FilePermissions}.swift` | Their named `Sources/NucleicCore` and `Sources/NucleicCore/Windows` origins | 5 |
 | `Tests/HydrangeaMeshTests` | 14 explicitly scoped files from `Tests/NucleicCoreTests` | 14 |
-| `Sources/HydrangeaNode` | `Sources/NucleicCore/Node` | 16 |
-| `Tests/HydrangeaNodeTests` | `Tests/NucleicHydrangeaTests/Node` | 7 |
-| **Total** |  | **197** |
+| `Sources/HydrangeaNode` | `Sources/NucleicCore/Node` | 19 |
+| `Tests/HydrangeaNodeTests` | `Tests/NucleicHydrangeaTests/Node` | 8 |
+| **Total** |  | **201** |
 
 The mesh source root has 25 mapped files: 20 files with the common `Sync` root and five relocated
 verbatim Support helpers. Its four monorepo-side ignores are the Phase 1 files that deliberately
@@ -78,10 +77,11 @@ being copied into a brittle 147-name ignore list; the Hydrangea side is still sc
 unmapped addition. Two tests split one monorepo `@testable import NucleicCore` into imports of both
 `HydrangeaMesh` and `HydrangeaCore`; those exact two-line/one-line pairs are byte-pinned.
 
-The Node source root maps all sixteen implementation and contract files, including six client
-implementation files and three files under `Server/`. Its sole package-side exclusion is
-`Support/LegacyNodePaths.swift`, a documented compatibility shim. The Node test root maps all seven
-files, including the client, outbound-pairing, and correlation race gates, and scans both sides
+The Node source root maps all nineteen implementation and contract files, including six client
+implementation files, the durability data-source contract, two files under `Durability/`, and
+three files under `Server/`. Its sole package-side exclusion is `Support/LegacyNodePaths.swift`, a
+documented compatibility shim. The Node test root maps all eight files, including the client,
+outbound-pairing, correlation, and replication-producer race gates, and scans both sides
 exhaustively. The
 broader `HydrangeaCoreTests` ↔ `NucleicHydrangeaTests` mapping excludes only the nested `Node/`
 subtree from its monorepo scan because that subtree is owned by this narrower mapping; every other

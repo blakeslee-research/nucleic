@@ -210,7 +210,10 @@ NODE_FILES = (
     "Client/HydrangeaClientLifecycle.swift",
     "Client/HydrangeaClientMembership.swift",
     "Client/HydrangeaClientRuntime.swift",
+    "Durability/HydrangeaDurabilityRuntime.swift",
+    "Durability/HydrangeaReplicationProducer.swift",
     "HydrangeaCredentialDelegate.swift",
+    "HydrangeaDurabilityDataSource.swift",
     "HydrangeaHostDelegate.swift",
     "HydrangeaNode.swift",
     "HydrangeaNodeClient.swift",
@@ -228,6 +231,7 @@ NODE_TEST_FILES = (
     "HydrangeaNodeDTOCodingTests.swift",
     "HydrangeaNodeOutboundPairingRaceTests.swift",
     "HydrangeaNodePairingTests.swift",
+    "HydrangeaNodeReplicationProducerRaceTests.swift",
     "HydrangeaNodeServerTests.swift",
     "HydrangeaNodeTestSupport.swift",
 )
@@ -464,6 +468,46 @@ DELIBERATE_EXCLUSIONS = (
 # changes, the pair drifts. All other bytes in the file remain comparable.
 PINNED_FILE_DIFFERENCES = {
     (
+        "hydrangea/Sources/HydrangeaNode/Durability/HydrangeaDurabilityRuntime.swift",
+        "Sources/NucleicCore/Node/Durability/HydrangeaDurabilityRuntime.swift",
+    ): (
+        (
+            "import HydrangeaProtocol\nimport HydrangeaMesh\nimport HydrangeaCore\n",
+            "import NucleicProtocol\n",
+            "package protocol, mesh, and core imports collapse inside NucleicCore",
+        ),
+    ),
+    (
+        "hydrangea/Sources/HydrangeaNode/Durability/HydrangeaReplicationProducer.swift",
+        "Sources/NucleicCore/Node/Durability/HydrangeaReplicationProducer.swift",
+    ): (
+        (
+            "import HydrangeaProtocol\nimport HydrangeaMesh\nimport HydrangeaCore\n",
+            "import NucleicProtocol\n",
+            "package protocol, mesh, and core imports collapse inside NucleicCore",
+        ),
+    ),
+    (
+        "hydrangea/Sources/HydrangeaNode/HydrangeaDurabilityDataSource.swift",
+        "Sources/NucleicCore/Node/HydrangeaDurabilityDataSource.swift",
+    ): (
+        (
+            "import Foundation\nimport HydrangeaCore\n",
+            "import Foundation\n",
+            "package core import collapses inside NucleicCore",
+        ),
+    ),
+    (
+        "hydrangea/Sources/HydrangeaNode/HydrangeaNodeDiagnostics.swift",
+        "Sources/NucleicCore/Node/HydrangeaNodeDiagnostics.swift",
+    ): (
+        (
+            "import Foundation\nimport HydrangeaCore\n",
+            "import Foundation\n",
+            "package core import collapses inside NucleicCore",
+        ),
+    ),
+    (
         "hydrangea/Sources/HydrangeaNode/Client/HydrangeaClientCompatibilityLease.swift",
         "Sources/NucleicCore/Node/Client/HydrangeaClientCompatibilityLease.swift",
     ): (
@@ -633,9 +677,9 @@ PINNED_FILE_DIFFERENCES = {
         "Tests/NucleicHydrangeaTests/Node/HydrangeaNodeDTOCodingTests.swift",
     ): (
         (
-            "import HydrangeaProtocol\n@testable import HydrangeaNode\n",
+            "import HydrangeaProtocol\nimport HydrangeaCore\n@testable import HydrangeaNode\n",
             "import NucleicProtocol\n@testable import NucleicCore\n",
-            "package protocol and node test imports collapse to monorepo modules",
+            "package protocol, core, and node test imports collapse inside NucleicCore",
         ),
     ),
     (
@@ -659,6 +703,16 @@ PINNED_FILE_DIFFERENCES = {
         ),
     ),
     (
+        "hydrangea/Tests/HydrangeaNodeTests/HydrangeaNodeReplicationProducerRaceTests.swift",
+        "Tests/NucleicHydrangeaTests/Node/HydrangeaNodeReplicationProducerRaceTests.swift",
+    ): (
+        (
+            "import HydrangeaProtocol\nimport HydrangeaMesh\nimport HydrangeaCore\n@testable import HydrangeaNode\n",
+            "import NucleicProtocol\n@testable import NucleicCore\n",
+            "package protocol, mesh, core, and node test imports collapse inside NucleicCore",
+        ),
+    ),
+    (
         "hydrangea/Tests/HydrangeaNodeTests/HydrangeaNodeServerTests.swift",
         "Tests/NucleicHydrangeaTests/Node/HydrangeaNodeServerTests.swift",
     ): (
@@ -673,9 +727,9 @@ PINNED_FILE_DIFFERENCES = {
         "Tests/NucleicHydrangeaTests/Node/HydrangeaNodeTestSupport.swift",
     ): (
         (
-            "import HydrangeaProtocol\nimport HydrangeaMesh\n@testable import HydrangeaNode\n",
+            "import HydrangeaProtocol\nimport HydrangeaMesh\nimport HydrangeaCore\n@testable import HydrangeaNode\n",
             "import NucleicProtocol\n@testable import NucleicCore\n",
-            "package protocol, mesh, and node test imports collapse inside NucleicCore",
+            "package protocol, mesh, core, and node test imports collapse inside NucleicCore",
         ),
     ),
 }
@@ -689,8 +743,8 @@ EXPECTED_GROUP_COUNTS = {
     "continuity sources": 2,
     "mesh sources": 20,
     "mesh tests": 14,
-    "node sources": 16,
-    "node tests": 7,
+    "node sources": 19,
+    "node tests": 8,
 }
 
 

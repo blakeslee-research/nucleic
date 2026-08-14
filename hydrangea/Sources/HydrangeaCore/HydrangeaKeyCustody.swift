@@ -8,8 +8,9 @@ import Foundation
 ///
 /// Escrow/recover are **injected** so this type never touches the real Keychain in tests (a
 /// headless Keychain read can hang on an invisible ACL prompt — the MESH_TRANSFER lesson).
-/// `AppStore` binds them to `HydrangeaKeyEscrow` on Darwin; Linux runners leave them nil (their
-/// keys arrive via the credential mesh, phase 5).
+/// The selected owner binds them to `HydrangeaKeyEscrow` on Darwin; the complete node receives
+/// that binding through an internal seam. Linux runners leave them nil (their keys arrive via the
+/// credential mesh, phase 5).
 public final class HydrangeaKeyCustody: @unchecked Sendable {
     private let lock = NSLock()
     private let keysDir: URL

@@ -83,6 +83,20 @@ actor HydrangeaNodeClientCompatibilityLease {
             generationID: generationID)
     }
 
+    func canTransfer(to deviceID: String) async -> Bool {
+        await node?.compatibilityCanTransfer(
+            to: deviceID,
+            generationID: generationID) ?? false
+    }
+
+    func openTransferChannelIfCapable(
+        to deviceID: String
+    ) async -> (any TransferChannel)? {
+        await node?.compatibilityOpenTransferChannelIfCapable(
+            to: deviceID,
+            generationID: generationID)
+    }
+
     func closeTransferChannel(to deviceID: String) async {
         await node?.compatibilityCloseTransferChannel(
             to: deviceID,
@@ -173,6 +187,20 @@ actor HydrangeaNodeClientCompatibilityLease {
             reconnectStaleTransports: reconnectStaleTransports,
             generationID: generationID)
     }
+
+    func reconcile() async {
+        await node?.compatibilityReconcile(generationID: generationID)
+    }
+
+    func pushRoster(_ roster: MeshRosterPush) async {
+        await node?.compatibilityPushRoster(roster, generationID: generationID)
+    }
+
+    func pushCredentialRevocation(_ tombstones: [CredentialTombstone]) async {
+        await node?.compatibilityPushCredentialRevocation(
+            tombstones,
+            generationID: generationID)
+    }
 }
 
 extension HydrangeaNode {
@@ -185,10 +213,15 @@ extension HydrangeaNode {
         guard let client = currentCommittedClient(expectedGenerationID: generationID) else {
             return AsyncStream { $0.finish() }
         }
-        return await client.runtime.openRemoteSession(
+        let stream = await client.runtime.openRemoteSession(
             sessionID,
             on: deviceID,
             sinceSeq: sinceSeq)
+        guard currentCommittedClient(expectedGenerationID: generationID) != nil else {
+            await client.runtime.closeRemoteSession()
+            return AsyncStream { $0.finish() }
+        }
+        return stream
     }
 
     func compatibilityCloseRemoteSession(generationID: UInt64) async {
@@ -230,7 +263,11 @@ extension HydrangeaNode {
         guard let client = currentCommittedClient(expectedGenerationID: generationID) else {
             return false
         }
-        return await client.runtime.sendCommand(message, to: deviceID)
+        let result = await client.runtime.sendCommand(message, to: deviceID)
+        guard currentCommittedClient(expectedGenerationID: generationID) != nil else {
+            return false
+        }
+        return result
     }
 
     func compatibilityFetchTranscript(
@@ -245,10 +282,17 @@ extension HydrangeaNode {
                 continuation.finish()
             }
         }
-        return await client.runtime.fetchTranscript(
+        let stream = await client.runtime.fetchTranscript(
             sessionID,
             afterSeq: afterSeq,
             from: deviceID)
+        guard currentCommittedClient(expectedGenerationID: generationID) != nil else {
+            return AsyncStream { continuation in
+                continuation.yield(.disconnected)
+                continuation.finish()
+            }
+        }
+        return stream
     }
 
     func compatibilityOpenTransferChannel(
@@ -258,7 +302,39 @@ extension HydrangeaNode {
         guard let client = currentCommittedClient(expectedGenerationID: generationID) else {
             return nil
         }
-        return await client.runtime.openCompatibilityTransferChannel(to: deviceID)
+        let channel = await client.runtime.openCompatibilityTransferChannel(to: deviceID)
+        guard currentCommittedClient(expectedGenerationID: generationID) != nil else {
+            if channel != nil { await client.runtime.closeTransferChannel(to: deviceID) }
+            return nil
+        }
+        return channel
+    }
+
+    func compatibilityCanTransfer(to deviceID: String, generationID: UInt64) async -> Bool {
+        guard let client = currentCommittedClient(expectedGenerationID: generationID) else {
+            return false
+        }
+        let capable = await client.runtime.canTransfer(to: deviceID)
+        guard currentCommittedClient(expectedGenerationID: generationID) != nil else {
+            return false
+        }
+        return capable
+    }
+
+    func compatibilityOpenTransferChannelIfCapable(
+        to deviceID: String,
+        generationID: UInt64
+    ) async -> (any TransferChannel)? {
+        guard let client = currentCommittedClient(expectedGenerationID: generationID),
+              await client.runtime.canTransfer(to: deviceID),
+              currentCommittedClient(expectedGenerationID: generationID) != nil
+        else { return nil }
+        let channel = await client.runtime.openCompatibilityTransferChannel(to: deviceID)
+        guard currentCommittedClient(expectedGenerationID: generationID) != nil else {
+            if channel != nil { await client.runtime.closeTransferChannel(to: deviceID) }
+            return nil
+        }
+        return channel
     }
 
     func compatibilityCloseTransferChannel(
@@ -289,9 +365,11 @@ extension HydrangeaNode {
         guard let client = currentCommittedClient(expectedGenerationID: generationID) else {
             return nil
         }
-        return await client.runtime.fetchHydrangeaHeads(
+        let result = await client.runtime.fetchHydrangeaHeads(
             projectUUID: projectUUID,
             from: deviceID)
+        guard currentCommittedClient(expectedGenerationID: generationID) != nil else { return nil }
+        return result
     }
 
     func compatibilityFetchHydrangeaManifests(
@@ -303,10 +381,12 @@ extension HydrangeaNode {
         guard let client = currentCommittedClient(expectedGenerationID: generationID) else {
             return [:]
         }
-        return await client.runtime.fetchHydrangeaManifests(
+        let result = await client.runtime.fetchHydrangeaManifests(
             ids: ids,
             projectUUID: projectUUID,
             from: deviceID)
+        guard currentCommittedClient(expectedGenerationID: generationID) != nil else { return [:] }
+        return result
     }
 
     func compatibilityFetchHydrangeaShards(
@@ -318,10 +398,12 @@ extension HydrangeaNode {
         guard let client = currentCommittedClient(expectedGenerationID: generationID) else {
             return [:]
         }
-        return await client.runtime.fetchHydrangeaShards(
+        let result = await client.runtime.fetchHydrangeaShards(
             ids: ids,
             projectUUID: projectUUID,
             from: deviceID)
+        guard currentCommittedClient(expectedGenerationID: generationID) != nil else { return [:] }
+        return result
     }
 
     func compatibilityHydrangeaLockAcquire(
@@ -336,13 +418,15 @@ extension HydrangeaNode {
         guard let client = currentCommittedClient(expectedGenerationID: generationID) else {
             return nil
         }
-        return await client.runtime.hydrangeaLockAcquire(
+        let result = await client.runtime.hydrangeaLockAcquire(
             projectUUID: projectUUID,
             domainRef: domainRef,
             sessionID: sessionID,
             paths: paths,
             from: deviceID,
             onQueued: onQueued)
+        guard currentCommittedClient(expectedGenerationID: generationID) != nil else { return nil }
+        return result
     }
 
     func compatibilityHydrangeaLockRelease(
@@ -357,13 +441,15 @@ extension HydrangeaNode {
         guard let client = currentCommittedClient(expectedGenerationID: generationID) else {
             return false
         }
-        return await client.runtime.hydrangeaLockRelease(
+        let result = await client.runtime.hydrangeaLockRelease(
             projectUUID: projectUUID,
             domainRef: domainRef,
             sessionID: sessionID,
             paths: paths,
             requiredHeads: requiredHeads,
             from: deviceID)
+        guard currentCommittedClient(expectedGenerationID: generationID) != nil else { return false }
+        return result
     }
 
     func compatibilityRefreshAfterWake(
@@ -375,5 +461,31 @@ extension HydrangeaNode {
         }
         await client.runtime.refreshAfterWake(
             reconnectStaleTransports: reconnectStaleTransports)
+        guard currentCommittedClient(expectedGenerationID: generationID) != nil else { return }
+        await republishLocalAddresses(generationID: generationID)
+    }
+
+    func compatibilityReconcile(generationID: UInt64) async {
+        guard let client = currentCommittedClient(expectedGenerationID: generationID) else {
+            return
+        }
+        await client.runtime.reconcile()
+    }
+
+    func compatibilityPushRoster(_ roster: MeshRosterPush, generationID: UInt64) async {
+        guard let client = currentCommittedClient(expectedGenerationID: generationID) else {
+            return
+        }
+        await client.runtime.pushRoster(roster)
+    }
+
+    func compatibilityPushCredentialRevocation(
+        _ tombstones: [CredentialTombstone],
+        generationID: UInt64
+    ) async {
+        guard let client = currentCommittedClient(expectedGenerationID: generationID) else {
+            return
+        }
+        await client.runtime.pushCredentialRevocation(tombstones)
     }
 }

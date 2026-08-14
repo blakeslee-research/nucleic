@@ -6,20 +6,22 @@ import Testing
 @MainActor
 @Suite("HydrangeaNode rollout", .serialized, .isolatedContainerSettings)
 struct HydrangeaNodeRolloutTests {
-    @Test func resolverPrecedenceIsEnvironmentThenDefaultsThenServer() {
+    @Test func resolverPrecedenceIsEnvironmentThenDefaultsThenClient() {
         let defaults = EphemeralDefaults()
-        #expect(HydrangeaNodeRollout.resolve(environment: [:], defaults: defaults) == .server)
+        #expect(HydrangeaNodeRollout.resolve(environment: [:], defaults: defaults) == .client)
 
-        defaults.set(HydrangeaNodeRollout.server.rawValue,
-            forKey: HydrangeaNodeRollout.defaultsKey)
-        #expect(HydrangeaNodeRollout.resolve(environment: [:], defaults: defaults) == .server)
+        for checkpoint in [HydrangeaNodeRollout.legacy, .server, .client, .replicationProducer] {
+            defaults.set(checkpoint.rawValue, forKey: HydrangeaNodeRollout.defaultsKey)
+            #expect(HydrangeaNodeRollout.resolve(
+                environment: [:], defaults: defaults) == checkpoint)
+        }
 
-        let environment = [
-            HydrangeaNodeRollout.environmentKey: HydrangeaNodeRollout.legacy.rawValue
-        ]
-        #expect(HydrangeaNodeRollout.resolve(
-            environment: environment,
-            defaults: defaults) == .legacy)
+        for checkpoint in [HydrangeaNodeRollout.legacy, .server, .client, .replicationProducer] {
+            let environment = [HydrangeaNodeRollout.environmentKey: checkpoint.rawValue]
+            #expect(HydrangeaNodeRollout.resolve(
+                environment: environment,
+                defaults: defaults) == checkpoint)
+        }
     }
 
     @Test func invalidEnvironmentFailsClosedInsteadOfFallingThrough() {
@@ -32,40 +34,36 @@ struct HydrangeaNodeRolloutTests {
             defaults: defaults) == .legacy)
     }
 
-    @Test("Unavailable ownership checkpoints clamp to client", arguments: [
+    @Test("Compiled ownership checkpoints pass through", arguments: [
+        HydrangeaNodeRollout.legacy,
+        HydrangeaNodeRollout.server,
+        HydrangeaNodeRollout.client,
         HydrangeaNodeRollout.replicationProducer,
     ])
-    func unavailableCheckpointClampsToClient(_ checkpoint: HydrangeaNodeRollout) {
+    func compiledCheckpointsPassThrough(_ checkpoint: HydrangeaNodeRollout) {
         let defaults = EphemeralDefaults()
         defaults.set(checkpoint.rawValue, forKey: HydrangeaNodeRollout.defaultsKey)
-        #expect(HydrangeaNodeRollout.resolve(environment: [:], defaults: defaults) == .client)
+        #expect(HydrangeaNodeRollout.resolve(environment: [:], defaults: defaults) == checkpoint)
         #expect(HydrangeaNodeRollout.resolve(
             environment: [HydrangeaNodeRollout.environmentKey: checkpoint.rawValue],
-            defaults: EphemeralDefaults()) == .client)
+            defaults: EphemeralDefaults()) == checkpoint)
     }
 
     /// The in-process test override takes precedence over environment/defaults, but it is not a
-    /// way around the compiled ceiling: it goes through the same clamp, so a test cannot select
-    /// a checkpoint the binary does not implement.
-    @Test("The task-local override is clamped by the same compiled ceiling")
-    func taskLocalOverrideClampsIdentically() {
+    /// way around the compiled ceiling: it goes through the same clamp as every persisted choice.
+    @Test("The task-local override uses the compiled ceiling")
+    func taskLocalOverrideUsesTheCompiledCeiling() {
         let defaults = EphemeralDefaults()
         defaults.set(
             HydrangeaNodeRollout.legacy.rawValue, forKey: HydrangeaNodeRollout.defaultsKey)
 
         // Compiled checkpoints pass through, and beat the persisted default.
-        for checkpoint in [HydrangeaNodeRollout.legacy, .server, .client] {
+        for checkpoint in [
+            HydrangeaNodeRollout.legacy, .server, .client, .replicationProducer,
+        ] {
             #expect(HydrangeaNodeRollout.resolve(
                 override: checkpoint, environment: [:], defaults: defaults) == checkpoint)
         }
-
-        // The uncompiled one clamps to the same ceiling the other paths use.
-        #expect(HydrangeaNodeRollout.resolve(
-            override: .replicationProducer, environment: [:], defaults: defaults) == .client)
-        #expect(HydrangeaNodeRollout.resolve(
-            override: .replicationProducer,
-            environment: [HydrangeaNodeRollout.environmentKey: "server"],
-            defaults: defaults) == .client)
 
         // No override falls back to the environment/defaults chain unchanged.
         #expect(HydrangeaNodeRollout.resolve(

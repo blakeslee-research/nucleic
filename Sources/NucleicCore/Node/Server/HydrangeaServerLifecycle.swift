@@ -128,8 +128,12 @@ struct HydrangeaNodeServerDependencies: Sendable {
     var compatibilityBridge: any SyncHostBridge
     var migrationHook: any HydrangeaNodeMigrationHook
     var supplementalListeners: [any SyncListener]
-    var clientOwnership: HydrangeaNodeClientOwnership = .compatibilityHook
+    var clientOwnership: HydrangeaNodeClientOwnership
     var clientDependencies: HydrangeaNodeClientDependencies = .live
+    var durabilityOwnership: HydrangeaNodeDurabilityOwnership
+    var durabilityRuntimeFactory: HydrangeaDurabilityRuntimeFactory
+    var durabilityEscrow: HydrangeaDurabilityEscrowSeam
+    var ownerDeviceIDProvider: HydrangeaOwnerDeviceIDProvider
 
     static func live(hostDelegate: any HydrangeaHostDelegate) -> Self {
         HydrangeaNodeServerDependencies(
@@ -143,7 +147,12 @@ struct HydrangeaNodeServerDependencies: Sendable {
             clock: .continuous,
             compatibilityBridge: HydrangeaHostDelegateBridge(delegate: hostDelegate),
             migrationHook: HydrangeaNoopNodeMigrationHook(),
-            supplementalListeners: [])
+            supplementalListeners: [],
+            clientOwnership: .nodeOwned,
+            durabilityOwnership: .nodeOwned,
+            durabilityRuntimeFactory: .live,
+            durabilityEscrow: .live,
+            ownerDeviceIDProvider: HydrangeaOwnerDeviceIDProvider())
     }
 
     private static var defaultLegacyPairedStoreURL: URL? {
@@ -196,7 +205,13 @@ extension HydrangeaNode {
 
             let identity: DeviceIdentity
             do {
-                identity = try await serverDependencies.identityLoader.load()
+                if let prefetchedIdentity {
+                    identity = prefetchedIdentity
+                    self.prefetchedIdentity = nil
+                } else {
+                    identity = try await serverDependencies.identityLoader.load()
+                }
+                serverDependencies.ownerDeviceIDProvider.install(identity.hostID)
             } catch {
                 guard attemptIsCurrent(revision: revision, generationID: generationID) else {
                     continue
@@ -251,11 +266,13 @@ extension HydrangeaNode {
 
             guard attemptIsCurrent(revision: revision, generationID: generationID) else {
                 await transports.abandon()
+                await bridge.retireBroadcasts()
                 continue
             }
             guard transports.hasViableListener else {
                 let rows = transports.healthRows(now: serverDependencies.clock.now())
                 await transports.abandon()
+                await bridge.retireBroadcasts()
                 guard attemptIsCurrent(revision: revision, generationID: generationID) else {
                     continue
                 }
@@ -276,6 +293,7 @@ extension HydrangeaNode {
                     now: serverDependencies.clock.now())
                 let allListenersFailed = transports.allListenersFailed
                 await transports.abandon()
+                await bridge.retireBroadcasts()
                 guard attemptIsCurrent(revision: revision, generationID: generationID) else {
                     continue
                 }
@@ -293,6 +311,7 @@ extension HydrangeaNode {
 
             guard attemptIsCurrent(revision: revision, generationID: generationID) else {
                 await serverDependencies.hostFactory.stopHost(host)
+                await bridge.retireBroadcasts()
                 await transports.retireCommitted()
                 continue
             }
@@ -308,6 +327,7 @@ extension HydrangeaNode {
                 transports: transports)
             committedServer = committed
             startingGenerationID = nil
+            flushPendingDurabilityAnnouncements(to: bridge)
             let rows = transports.healthRowsAfterStart(now: serverDependencies.clock.now())
             let activeTransports = transports.activeTransportsAfterStart
 
@@ -372,6 +392,7 @@ extension HydrangeaNode {
             await stopCommittedClient(client)
         }
         await serverDependencies.hostFactory.stopHost(committed.host)
+        await committed.bridge.retireBroadcasts()
         // SyncHost.stop() above is the sole owner of the committed composite listener stop.
         // retireCommitted() only cancels transport bookkeeping and the tailnet runtime.
         await committed.transports.retireCommitted()

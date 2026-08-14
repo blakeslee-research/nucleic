@@ -69,27 +69,30 @@ public struct TransportSelection: Codable, Sendable, Equatable {
 }
 
 public extension HydrangeaNode {
-    /// Checkpoint-2a node configuration. Persistence location and later subsystem settings stay
-    /// behind the temporary migration hook until their owning phases land.
+    /// Value-shaped node configuration. Ambient escrow/provider wiring stays behind internal
+    /// seams; only the durability data root crosses the public facade.
     struct Configuration: Codable, Sendable, Equatable {
         public var hostName: String
         public var selfKind: PeerKind
         public var releaseChannel: ReleaseChannel?
         public var transports: TransportSelection
         public var inboundPairingPolicy: InboundPairingPolicy
+        public var durabilityStoreRoot: URL
 
         public init(
             hostName: String,
             selfKind: PeerKind,
             releaseChannel: ReleaseChannel? = nil,
             transports: TransportSelection,
-            inboundPairingPolicy: InboundPairingPolicy
+            inboundPairingPolicy: InboundPairingPolicy,
+            durabilityStoreRoot: URL
         ) {
             self.hostName = hostName
             self.selfKind = selfKind
             self.releaseChannel = releaseChannel
             self.transports = transports
             self.inboundPairingPolicy = inboundPairingPolicy
+            self.durabilityStoreRoot = durabilityStoreRoot
         }
     }
 
@@ -97,6 +100,7 @@ public extension HydrangeaNode {
     /// while every argument and result crossing them is a Codable DTO.
     struct Delegates: Sendable {
         public var host: any HydrangeaHostDelegate
+        public var durability: any HydrangeaDurabilityDataSource
         /// Nil offers and lands no credential material. Node-owned tombstones are still retained
         /// and gossiped so a later delegate cannot resurrect a deleted revision.
         public var credentials: (any HydrangeaCredentialDelegate)?
@@ -105,10 +109,12 @@ public extension HydrangeaNode {
 
         public init(
             host: any HydrangeaHostDelegate,
+            durability: any HydrangeaDurabilityDataSource,
             credentials: (any HydrangeaCredentialDelegate)? = nil,
             intelligence: (any HydrangeaIntelligenceExecutor)? = nil
         ) {
             self.host = host
+            self.durability = durability
             self.credentials = credentials
             self.intelligence = intelligence
         }

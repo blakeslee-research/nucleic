@@ -74,6 +74,7 @@ protocol HydrangeaPeerClientRuntime: Sendable {
         afterSeq: UInt64,
         from deviceID: String
     ) async -> AsyncStream<PeerClient.TranscriptFetchUpdate>
+    func canTransfer(to deviceID: String) async -> Bool
     func openCompatibilityTransferChannel(
         to deviceID: String
     ) async -> (any TransferChannel)?
@@ -202,6 +203,9 @@ private struct HydrangeaLivePeerClientRuntime: HydrangeaPeerClientRuntime {
         from deviceID: String
     ) async -> AsyncStream<PeerClient.TranscriptFetchUpdate> {
         await client.fetchTranscript(sessionID, afterSeq: afterSeq, from: deviceID)
+    }
+    func canTransfer(to deviceID: String) async -> Bool {
+        await client.canTransfer(to: deviceID)
     }
     func openCompatibilityTransferChannel(
         to deviceID: String

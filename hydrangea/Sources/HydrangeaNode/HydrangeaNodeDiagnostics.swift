@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaCore
 
 public enum HydrangeaServerState: String, Codable, Sendable, Equatable, CaseIterable {
     case off
@@ -49,6 +50,7 @@ public struct HydrangeaNodeFailure: Error, Codable, Sendable, Equatable {
         case identityUnavailable
         case hostStartFailed
         case transportFailed
+        case durabilityUnavailable
     }
 
     public let code: Code
@@ -75,6 +77,33 @@ public struct HydrangeaClientDiagnostics: Codable, Sendable, Equatable {
         self.state = state
         self.generationID = generationID
         self.peerCount = peerCount
+        self.lastError = lastError
+    }
+}
+
+public enum HydrangeaDurabilityState: String, Codable, Sendable, Equatable {
+    case off
+    case running
+}
+
+public struct HydrangeaDurabilityDiagnostics: Codable, Sendable, Equatable {
+    public let state: HydrangeaDurabilityState
+    public let producerGenerationID: UInt64?
+    public let replicationGenerationID: UInt64?
+    public let lastTickAt: Date?
+    public let lastError: HydrangeaNodeFailure?
+
+    public init(
+        state: HydrangeaDurabilityState,
+        producerGenerationID: UInt64? = nil,
+        replicationGenerationID: UInt64? = nil,
+        lastTickAt: Date? = nil,
+        lastError: HydrangeaNodeFailure? = nil
+    ) {
+        self.state = state
+        self.producerGenerationID = producerGenerationID
+        self.replicationGenerationID = replicationGenerationID
+        self.lastTickAt = lastTickAt
         self.lastError = lastError
     }
 }
@@ -144,18 +173,25 @@ public struct HydrangeaServerDiagnostics: Codable, Sendable, Equatable {
     }
 }
 
-/// Actor-backed read-only diagnostics facade for independently observable server and client
-/// lifecycles. Later checkpoints add replication and store snapshots without changing these APIs.
+/// Actor-backed read-only diagnostics facade for independently observable server, client, and
+/// durability lifecycles plus operation-shaped store reads.
 public actor HydrangeaDiagnostics {
     private var server: HydrangeaServerDiagnostics
     private var client: HydrangeaClientDiagnostics
+    private var durability: HydrangeaDurabilityDiagnostics
+    private var durabilityPeers: [String] = []
+    private let durabilityRuntimeBox: HydrangeaDurabilityRuntimeBox
 
     init(
         initialSnapshot: HydrangeaServerDiagnostics,
-        initialClientSnapshot: HydrangeaClientDiagnostics
+        initialClientSnapshot: HydrangeaClientDiagnostics,
+        initialDurabilitySnapshot: HydrangeaDurabilityDiagnostics,
+        durabilityRuntimeBox: HydrangeaDurabilityRuntimeBox
     ) {
         self.server = initialSnapshot
         self.client = initialClientSnapshot
+        self.durability = initialDurabilitySnapshot
+        self.durabilityRuntimeBox = durabilityRuntimeBox
     }
 
     public func serverSnapshot() -> HydrangeaServerDiagnostics {
@@ -166,12 +202,35 @@ public actor HydrangeaDiagnostics {
         client
     }
 
+    public func durabilitySnapshot() -> HydrangeaDurabilityDiagnostics { durability }
+
+    public func storeSnapshot() async -> HydrangeaStoreSnapshot {
+        let peers = durabilityPeers
+        return await durabilityRuntimeBox.withRuntime { runtime in
+            await runtime.storeSnapshot(peers: peers)
+        } ?? HydrangeaStoreSnapshot(projects: [], blocked: [], peers: [])
+    }
+
+    public func lockFold(projectUUID: UUID) async -> HydrangeaLockFold? {
+        await durabilityRuntimeBox.withRuntime { runtime in
+            await runtime.lockFold(projectUUID: projectUUID)
+        } ?? nil
+    }
+
     func replaceServerSnapshot(_ snapshot: HydrangeaServerDiagnostics) {
         server = snapshot
     }
 
     func replaceClientSnapshot(_ snapshot: HydrangeaClientDiagnostics) {
         client = snapshot
+    }
+
+    func replaceDurabilitySnapshot(_ snapshot: HydrangeaDurabilityDiagnostics) {
+        durability = snapshot
+    }
+
+    func replaceDurabilityPeers(_ peers: [String]) {
+        durabilityPeers = peers
     }
 }
 

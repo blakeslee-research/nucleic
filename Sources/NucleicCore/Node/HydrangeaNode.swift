@@ -16,16 +16,22 @@ public actor HydrangeaNode {
         case clientDiagnosticsChanged(HydrangeaClientDiagnostics)
         case peersChanged(HydrangeaPeerSnapshot)
         case dispatchOutcome(HydrangeaDispatchOutcome)
+        case durabilityDiagnosticsChanged(HydrangeaDurabilityDiagnostics)
+        case headAdvanced(HydrangeaHead)
+        case lockLedgerAdvanced(HydrangeaHead)
     }
 
     public nonisolated let diagnostics: HydrangeaDiagnostics
     public nonisolated let events: AsyncStream<Event>
+    nonisolated let durabilityCompatibilityPort: HydrangeaNodeDurabilityCompatibilityPort
 
     var configuration: Configuration
     let delegates: Delegates
     let serverDependencies: HydrangeaNodeServerDependencies
     let clientOwnership: HydrangeaNodeClientOwnership
     let eventsContinuation: AsyncStream<Event>.Continuation
+    let durabilityRuntimeBox: HydrangeaDurabilityRuntimeBox
+    let durabilityAnnouncementIngress: HydrangeaDurabilityAnnouncementIngress
 
     var desiredRunning = false
     var desiredRevision: UInt64 = 0
@@ -35,6 +41,7 @@ public actor HydrangeaNode {
     var serverTeardownInFlight = false
     var serverResetInFlight = false
     var committedServer: HydrangeaCommittedServer?
+    var prefetchedIdentity: DeviceIdentity?
 
     var startingClientGenerationID: UInt64?
     var startingClientTask: Task<Void, Never>?
@@ -45,6 +52,15 @@ public actor HydrangeaNode {
     var lastGossipedRoster: MeshRosterPush?
     var chatStartedWaiters: [CorrelationIdentity: PendingCorrelation<WireChatStarted>] = [:]
     var projectCreatedWaiters: [CorrelationIdentity: PendingCorrelation<WireProjectCreated>] = [:]
+    var currentReplicationGeneration: HydrangeaReplicationGeneration?
+
+    var nextDurabilityProducerGenerationID: UInt64 = 0
+    var activeDurabilityProducerGenerationID: UInt64?
+    var durabilityProducerTask: Task<Void, Never>?
+    var durabilityAnnouncementPumpTask: Task<Void, Never>?
+    var pendingDurabilityAnnouncements:
+        [HydrangeaDurabilityAnnouncementKey: HydrangeaDurabilityAnnouncement] = [:]
+    var handledDurabilityAnnouncements: Set<HydrangeaDurabilityAnnouncementKey> = []
 
     var diagnosticState: HydrangeaServerState = .off
     var diagnosticActiveTransports: Set<ListenerTransport> = []
@@ -54,6 +70,8 @@ public actor HydrangeaNode {
     var pairingWindowSnapshot: HydrangeaPairingWindow?
     var pairingWindowGenerationID: UInt64?
     var pendingInboundPairing: HydrangeaPendingInboundPairing?
+    var durabilityDiagnosticSnapshot = HydrangeaDurabilityDiagnostics(state: .off)
+    var durabilityDiagnosticLastTickAt: Date?
 
     public init(configuration: Configuration, delegates: Delegates) {
         self.init(
@@ -68,6 +86,8 @@ public actor HydrangeaNode {
         serverDependencies: HydrangeaNodeServerDependencies
     ) {
         let eventChannel = AsyncStream<Event>.makeStream()
+        let durabilityRuntimeBox = HydrangeaDurabilityRuntimeBox()
+        let durabilityAnnouncementIngress = HydrangeaDurabilityAnnouncementIngress()
         let initialDiagnostics = HydrangeaServerDiagnostics(
             state: .off,
             enabledTransports: configuration.transports.enabled,
@@ -77,15 +97,22 @@ public actor HydrangeaNode {
         let initialClientDiagnostics = HydrangeaClientDiagnostics(
             state: .off,
             peerCount: 0)
+        let initialDurabilityDiagnostics = HydrangeaDurabilityDiagnostics(state: .off)
         self.configuration = configuration
         self.delegates = delegates
         self.serverDependencies = serverDependencies
         self.clientOwnership = serverDependencies.clientOwnership
         self.diagnostics = HydrangeaDiagnostics(
             initialSnapshot: initialDiagnostics,
-            initialClientSnapshot: initialClientDiagnostics)
+            initialClientSnapshot: initialClientDiagnostics,
+            initialDurabilitySnapshot: initialDurabilityDiagnostics,
+            durabilityRuntimeBox: durabilityRuntimeBox)
         self.events = eventChannel.stream
         self.eventsContinuation = eventChannel.continuation
+        self.durabilityRuntimeBox = durabilityRuntimeBox
+        self.durabilityAnnouncementIngress = durabilityAnnouncementIngress
+        self.durabilityCompatibilityPort = HydrangeaNodeDurabilityCompatibilityPort(
+            runtimeBox: durabilityRuntimeBox)
     }
 
     /// Idempotent and single-flight. Failures are reported through diagnostics.
@@ -94,6 +121,7 @@ public actor HydrangeaNode {
             desiredRunning = true
             desiredRevision &+= 1
         }
+        await startDurabilityProducerIfNeeded()
         guard committedServer == nil else { return }
         await reconcileServerIfNeeded()
     }
@@ -103,6 +131,7 @@ public actor HydrangeaNode {
         desiredRunning = false
         desiredRevision &+= 1
         startingGenerationID = nil
+        await stopDurabilityProducer()
         await closePairingState(reason: .serverStopped, cancelHostSecret: true)
         await tearDownCommittedServer(publishOff: true)
         if desiredRunning { await reconcileServerIfNeeded() }
@@ -154,6 +183,8 @@ public actor HydrangeaNode {
         desiredRevision &+= 1
         startingGenerationID = nil
         serverResetInFlight = true
+        await stopDurabilityProducer()
+        serverDependencies.ownerDeviceIDProvider.invalidate()
         await closePairingState(reason: .serverRestarted, cancelHostSecret: true)
         let previousStore = committedServer?.store
         await tearDownCommittedServer(publishOff: false)
@@ -176,6 +207,23 @@ public actor HydrangeaNode {
         lastGossipedRoster = nil
 
         serverResetInFlight = false
-        if desiredRunning { await reconcileServerIfNeeded() }
+        if desiredRunning {
+            do {
+                let identity = try await serverDependencies.identityLoader.load()
+                serverDependencies.ownerDeviceIDProvider.install(identity.hostID)
+                prefetchedIdentity = identity
+                await startDurabilityProducerIfNeeded()
+            } catch {
+                await publishDurabilityDiagnostics(
+                    state: .off,
+                    producerGenerationID: nil,
+                    replicationGenerationID: nil,
+                    lastTickAt: durabilityDiagnosticLastTickAt,
+                    lastError: HydrangeaNodeFailure(
+                        code: .durabilityUnavailable,
+                        message: "Couldn't reload the Hydrangea owner identity: \(error.localizedDescription)"))
+            }
+            await reconcileServerIfNeeded()
+        }
     }
 }

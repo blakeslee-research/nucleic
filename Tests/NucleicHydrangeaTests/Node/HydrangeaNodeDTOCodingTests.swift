@@ -38,8 +38,9 @@ struct HydrangeaNodeDTOCodingTests {
                 selfKind: .mac,
                 releaseChannel: .beta,
                 transports: transports,
-                inboundPairingPolicy: .requireApproval),
-            pinned: #"{"hostName":"Studio","inboundPairingPolicy":"requireApproval","releaseChannel":"beta","selfKind":"mac","transports":{"directPathEnabled":true,"enabled":["lan","relay"],"pushRelay":{"apnsEnvironment":"sandbox","baseURL":"https://push.example.test/v1"},"relayBaseURL":"https://relay.example.test"}}"#)
+                inboundPairingPolicy: .requireApproval,
+                durabilityStoreRoot: URL(fileURLWithPath: "/tmp/carbon", isDirectory: true)),
+            pinned: #"{"durabilityStoreRoot":"file:///tmp/carbon/","hostName":"Studio","inboundPairingPolicy":"requireApproval","releaseChannel":"beta","selfKind":"mac","transports":{"directPathEnabled":true,"enabled":["lan","relay"],"pushRelay":{"apnsEnvironment":"sandbox","baseURL":"https://push.example.test/v1"},"relayBaseURL":"https://relay.example.test"}}"#)
     }
 
     @Test func pairingDTOsHavePinnedStableJSON() throws {
@@ -111,9 +112,70 @@ struct HydrangeaNodeDTOCodingTests {
                 requestID: requestID,
                 reason: .timedOut),
             pinned: #"{"inboundPairingClosed":{"reason":"timedOut","requestID":"11111111-2222-3333-4444-555555555555"}}"#)
+
+        let durability = HydrangeaDurabilityDiagnostics(
+            state: .running,
+            producerGenerationID: 8,
+            replicationGenerationID: 7,
+            lastTickAt: instant,
+            lastError: failure)
+        try expectCoding(HydrangeaDurabilityState.running, pinned: #""running""#)
+        try expectCoding(
+            durability,
+            pinned: #"{"lastError":{"code":"transportFailed","message":"relay unavailable"},"lastTickAt":"2024-01-02T03:04:05Z","producerGenerationID":8,"replicationGenerationID":7,"state":"running"}"#)
+        try expectCoding(
+            HydrangeaNode.Event.durabilityDiagnosticsChanged(durability),
+            pinned: #"{"durabilityDiagnosticsChanged":{"_0":{"lastError":{"code":"transportFailed","message":"relay unavailable"},"lastTickAt":"2024-01-02T03:04:05Z","producerGenerationID":8,"replicationGenerationID":7,"state":"running"}}}"#)
+
+        let head = HydrangeaHead(
+            key: HydrangeaStreamKey(
+                projectUUID: requestID,
+                stream: .history,
+                sessionID: "session-1"),
+            manifestID: "manifest-1",
+            ownerGeneration: 2,
+            snapshotSeq: 3)
+        try expectCoding(
+            HydrangeaNode.Event.headAdvanced(head),
+            pinned: #"{"headAdvanced":{"_0":{"key":{"projectUUID":"11111111-2222-3333-4444-555555555555","sessionID":"session-1","stream":"history"},"keyMissing":false,"manifestID":"manifest-1","ownerGeneration":2,"snapshotSeq":3}}}"#)
+        try expectCoding(
+            HydrangeaNode.Event.lockLedgerAdvanced(head),
+            pinned: #"{"lockLedgerAdvanced":{"_0":{"key":{"projectUUID":"11111111-2222-3333-4444-555555555555","sessionID":"session-1","stream":"history"},"keyMissing":false,"manifestID":"manifest-1","ownerGeneration":2,"snapshotSeq":3}}}"#)
+
+        try expectCoding(
+            HydrangeaStoreSnapshot(
+                projects: [.init(
+                    uuid: requestID,
+                    usage: HydrangeaStoreUsage(
+                        shardCount: 1,
+                        manifestCount: 2,
+                        quarantinedCount: 3,
+                        bytes: 4),
+                    heads: [head])],
+                blocked: [.init(uuid: requestID, reason: "shallow clone")],
+                peers: [.init(deviceID: "peer-1", reported: true, caughtUp: 1, behind: 0)]),
+            pinned: #"{"blocked":[{"reason":"shallow clone","uuid":"11111111-2222-3333-4444-555555555555"}],"peers":[{"behind":0,"caughtUp":1,"deviceID":"peer-1","reported":true}],"projects":[{"heads":[{"key":{"projectUUID":"11111111-2222-3333-4444-555555555555","sessionID":"session-1","stream":"history"},"keyMissing":false,"manifestID":"manifest-1","ownerGeneration":2,"snapshotSeq":3}],"usage":{"bytes":4,"manifestCount":2,"quarantinedCount":3,"shardCount":1},"uuid":"11111111-2222-3333-4444-555555555555"}]}"#)
     }
 
     @Test func clientDTOsHavePinnedStableJSON() throws {
+        let project = HydrangeaService.ProjectInput(
+            uuid: requestID,
+            rootPath: "/repo",
+            defaultBranch: "main")
+        try expectCoding(
+            project,
+            pinned: #"{"defaultBranch":"main","rootPath":"/repo","uuid":"11111111-2222-3333-4444-555555555555"}"#)
+        try expectCoding(
+            HydrangeaService.SessionInput(
+                sessionID: "session-1",
+                worktreePath: "/repo/worktree",
+                branch: "feature",
+                baseSHA: "abc123",
+                project: project,
+                nativeTranscriptURL: URL(fileURLWithPath: "/tmp/transcript.jsonl"),
+                backendSessionID: "backend-1"),
+            pinned: #"{"backendSessionID":"backend-1","baseSHA":"abc123","branch":"feature","nativeTranscriptURL":"file:///tmp/transcript.jsonl","project":{"defaultBranch":"main","rootPath":"/repo","uuid":"11111111-2222-3333-4444-555555555555"},"sessionID":"session-1","worktreePath":"/repo/worktree"}"#)
+
         try expectCoding(
             clientPeer,
             pinned: #"{"canAcknowledgeDispatch":false,"canReceiveSessionTransfer":true,"canTransferOnRequest":true,"connected":true,"deviceID":"peer-1","grantedScope":"control","kind":"cloud","label":"Studio Peer","lastError":"degraded","remotePeers":[],"sessions":[],"transport":"direct"}"#)

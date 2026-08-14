@@ -87,7 +87,7 @@ let hydrangeaMeshTestsTarget: Target = .testTarget(
 
 let hydrangeaNodeTestsTarget: Target = .testTarget(
     name: "HydrangeaNodeTests",
-    dependencies: ["HydrangeaNode", "HydrangeaProtocol"])
+    dependencies: ["HydrangeaNode", "HydrangeaProtocol", "HydrangeaCore"])
 
 let package = Package(
     name: "Hydrangea",

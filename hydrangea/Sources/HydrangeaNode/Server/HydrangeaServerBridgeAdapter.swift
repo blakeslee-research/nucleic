@@ -8,15 +8,31 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
     private weak var node: HydrangeaNode?
     private let generationID: UInt64
     private let compatibilityBridge: any SyncHostBridge
+    private let broadcastLock = NSLock()
+    private let broadcastStream: AsyncStream<HostBroadcast>
+    private let broadcastContinuation: AsyncStream<HostBroadcast>.Continuation
+    private var compatibilityBroadcastPump: Task<Void, Never>?
+    private var broadcastsRetired = false
+    private var recordedNodeBroadcasts = 0
 
     init(
         node: HydrangeaNode,
         generationID: UInt64,
         compatibilityBridge: any SyncHostBridge
     ) {
+        let channel = AsyncStream<HostBroadcast>.makeStream()
         self.node = node
         self.generationID = generationID
         self.compatibilityBridge = compatibilityBridge
+        self.broadcastStream = channel.stream
+        self.broadcastContinuation = channel.continuation
+        self.compatibilityBroadcastPump = Task { [weak self, compatibilityBridge] in
+            let source = await compatibilityBridge.broadcasts()
+            for await broadcast in source {
+                guard !Task.isCancelled else { return }
+                self?.yieldBroadcast(broadcast)
+            }
+        }
     }
 
     var hostInfo: HostInfo { get async { await compatibilityBridge.hostInfo } }
@@ -128,13 +144,22 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
     }
 
     func hydrangeaHeads(projectUUID: UUID?) async -> [HydrangeaHead] {
-        await compatibilityBridge.hydrangeaHeads(projectUUID: projectUUID)
+        if await node?.durabilityIsNodeOwned == true {
+            return await node?.durabilityHeads(projectUUID: projectUUID) ?? []
+        }
+        return await compatibilityBridge.hydrangeaHeads(projectUUID: projectUUID)
     }
     func hydrangeaManifestBlob(id: String, projectUUID: UUID) async -> Data? {
-        await compatibilityBridge.hydrangeaManifestBlob(id: id, projectUUID: projectUUID)
+        if await node?.durabilityIsNodeOwned == true {
+            return await node?.durabilityManifestBlob(id: id, projectUUID: projectUUID)
+        }
+        return await compatibilityBridge.hydrangeaManifestBlob(id: id, projectUUID: projectUUID)
     }
     func hydrangeaShardBlob(id: String, projectUUID: UUID) async -> Data? {
-        await compatibilityBridge.hydrangeaShardBlob(id: id, projectUUID: projectUUID)
+        if await node?.durabilityIsNodeOwned == true {
+            return await node?.durabilityShardBlob(id: id, projectUUID: projectUUID)
+        }
+        return await compatibilityBridge.hydrangeaShardBlob(id: id, projectUUID: projectUUID)
     }
     func hydrangeaLockWouldBlock(
         _ request: HydrangeaLockRequest, from deviceID: String
@@ -153,7 +178,38 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
     }
 
     func broadcasts() async -> AsyncStream<HostBroadcast> {
-        await compatibilityBridge.broadcasts()
+        broadcastStream
+    }
+
+    func yieldNodeBroadcast(_ broadcast: HostBroadcast) {
+        let active = broadcastLock.nodeWithLock { () -> Bool in
+            guard !broadcastsRetired else { return false }
+            recordedNodeBroadcasts += 1
+            return true
+        }
+        if active { broadcastContinuation.yield(broadcast) }
+    }
+
+    func recordedNodeBroadcastCount() -> Int {
+        broadcastLock.nodeWithLock { recordedNodeBroadcasts }
+    }
+
+    func retireBroadcasts() async {
+        let pump: Task<Void, Never>? = broadcastLock.nodeWithLock {
+            guard !broadcastsRetired else { return nil }
+            broadcastsRetired = true
+            let pump = compatibilityBroadcastPump
+            compatibilityBroadcastPump = nil
+            return pump
+        }
+        pump?.cancel()
+        await pump?.value
+        broadcastContinuation.finish()
+    }
+
+    private func yieldBroadcast(_ broadcast: HostBroadcast) {
+        let active = broadcastLock.nodeWithLock { !broadcastsRetired }
+        if active { broadcastContinuation.yield(broadcast) }
     }
     func peerSummaries() async -> [PeerSummary] {
         await node?.peerSummaries(generationID: generationID) ?? []
@@ -362,6 +418,14 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
     var syncedSettings: SyncedSettings { get async { await compatibilityBridge.syncedSettings } }
     func updateSyncedSettings(_ settings: SyncedSettings) async {
         await compatibilityBridge.updateSyncedSettings(settings)
+    }
+}
+
+private extension NSLock {
+    func nodeWithLock<T>(_ body: () -> T) -> T {
+        lock()
+        defer { unlock() }
+        return body()
     }
 }
 

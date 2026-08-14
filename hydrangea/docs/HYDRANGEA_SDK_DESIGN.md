@@ -1028,26 +1028,56 @@ correlation, with replication, durability production and subsystem delegates sti
 
 **2c — node-owned replication and producer.**
 
+**Status (amended 2026-08-14, pending owner approval).** Executed 2026-08-14: the checkpoint landed
+with its gate below green, the compiled ceiling rose to `.replicationProducer`, and the default was
+promoted `.server` → `.client` — the post-gate promotion checkpoint 2b earned. `.replicationProducer`
+ships dark beside `.client` pending acceptance of its own gate; rollback remains a selector change
+plus restart, and both displaced adapters stay until that acceptance.
+
 - **Takes over.** The node constructs the durability service and its escrow/recovery/owner-device
-  dependencies (`AppStore.swift:1233–1248`); activates the peer transport and head observer
-  (`AppStore.swift:15927–15945`), owns the presence/periodic reconcile edges
-  (`AppStore.swift:15959, 15968`) and their reconcile/head-push/transport-class helpers
-  (`AppStore.swift:16138–16162`), and deactivates that transport with the client generation
-  (`AppStore.swift:15772–15774`). It also installs both head-advance broadcasts and the single
-  ten-second ticker (`AppStore.swift:16069–16090`) and serves heads/manifests/shards without an app
-  bridge (`AppStore.swift:17571–17580`). The ambient closure wiring remains private inside the node;
-  only the batch-shaped durability delegate crosses the §4 facade.
+  dependencies (`AppStore.swift:1336–1353`); activates the peer transport and head observer
+  (`AppStore.swift:16783–16801`), owns the presence/periodic reconcile edges
+  (`AppStore.swift:16815, 16824`) and their reconcile/head-push/transport-class helpers
+  (`AppStore.swift:17071–17097`), and deactivates that transport with the client generation
+  (`AppStore.swift:16601–16603, 16647–16649`). It also installs both head-advance broadcasts and the
+  single ten-second ticker (`AppStore.swift:16928–16958`) and serves heads/manifests/shards without
+  an app bridge (`AppStore.swift:18807–18822`). The ambient closure wiring remains private inside the
+  node; only the batch-shaped durability delegate crosses the §4 facade.
 - **App afterwards.** `AppStore` implements `HydrangeaDurabilityDataSource` by mapping live,
   non-terminal, non-archived, non-transferring controllers and projects
-  (`AppStore.swift:16092–16122`), then consumes node events/diagnostics; it no longer owns a
-  replication transport, observer or ticker. Transcript mirroring remains until phase 5. Lock
+  (`AppStore.swift:16981–17037`, conformed at `AppStore+HydrangeaNode.swift:417–425`), then consumes
+  node events/diagnostics; it no longer owns a replication transport, observer or ticker.
+  Transcript mirroring remains until phase 5. Lock
   authority is explicitly not smuggled into this checkpoint: the app still answers would-block,
-  acquire and release, including remote-session authorization (`AppStore.swift:17587–17673`),
+  acquire and release, including remote-session authorization (`AppStore.swift:18828–18914`),
   until phase 3 moves that policy with its typed lock-context/worktree hooks.
 - **Compatibility path.** `.replicationProducer` selects the complete node; `.client` leaves the
-  node-owned server/client in place but retains `AppStore`'s `hydrangeaService`, replication and
-  producer adapter. The two paths use separate process-lifetime service instances selected before
-  startup — never dual producers or dual head observers — and rollback is `.client` plus restart.
+  node-owned server/client in place but retains `AppStore`'s `compatibilityHydrangeaService`,
+  replication and producer adapter. The two paths use separate process-lifetime service instances
+  selected before startup — never dual producers or dual head observers — and rollback is `.client` plus restart.
+  The remaining direct-`peerClient` compatibility audit shipped with 2c rather than later because
+  promoting the default to `.client` made every one of those paths default-reachable: `proxyArbitrate`
+  is the exemplar — its wire lock acquire (`AppStore.swift:7383`) must reach the node's client
+  through the routed helper (`AppStore.swift:17163`) or it dials a client the app no longer owns.
+- **Reconcile-edge split** (amended 2026-08-14, pending owner approval). The two edges the app
+  installs with the peer client — the presence loop and the 90-second ticker — each drive *two*
+  reconciles: `reconcileTranscriptSync` (transcript mirroring, a phase-5 property that stays
+  app-side) and `reconcileHydrangeaSync` (durability, node-owned at this checkpoint)
+  (`AppStore.swift:16814–16815, 16823–16824`). 2c therefore splits each edge rather than moving it
+  wholesale: under `.replicationProducer` the app still installs its transcript coordinator and
+  90-second transcript ticker, and only the Hydrangea half becomes the node's own reconcile. 2b's
+  "both reconciliation triggers" names that same pair before the split.
+- **Displaced adapters** (amended 2026-08-14, pending owner approval). 2c displaces *two* adapters,
+  not one: the legacy replication block inside `startPeerClient` (`AppStore.swift:16783–16801`) and
+  the checkpoint-2b compatibility-lease slice through which app-owned callers still reach the
+  node's client (`Sources/NucleicCore/Node/Client/HydrangeaClientCompatibilityLease.swift:7–203`,
+  routed at `AppStore.swift:17099–17287`). Per the preamble's rule both survive until 2c is
+  accepted, then are deleted together. A third temporary hook exists in the same spirit and is
+  *not* displaced by 2c: an internal durability compatibility port
+  (`Sources/NucleicCore/Node/Durability/HydrangeaDurabilityRuntime.swift:215–269`) through which
+  app-side lock authority — a phase-3 property — operates on the node-owned store (lock append,
+  remote authority, release fence). It is module-internal and operation-shaped, exposes neither the
+  runtime nor the store, is not SDK API, and disappears with phase 3.
 - **Gate.** App-level tests require: (a) start→stop→start creates one ticker, one head observer and
   one replication transport, a transport restart deactivates replication without stopping the
   mandatory local producer, and full `node.stop()` cancels both; (b) a peer reconnect during a
@@ -1063,10 +1093,11 @@ with one `HydrangeaNode`; only typed delegates, event folding and the phase-3–
 **Ordering and unlocked work.** Server precedes client because the client shares the server's
 identity/store and uses the just-committed `SyncHost` as its stop-race generation token
 (`AppStore.swift:15806–15813`). Client precedes replication because `PeerTransport` and the head
-observer capture that exact client (`AppStore.swift:15927–15945`); reversing them would preserve
+observer capture that exact client (`AppStore.swift:16783–16801`); reversing them would preserve
 the ambient cross-owner closures §4 forbids. Producer lands with replication because its two
 advance callbacks broadcast over the same peer generation and stop intentionally detaches
-replication while local production continues (`AppStore.swift:15772–15774, 16069–16090`).
+replication while local production continues
+(`AppStore.swift:16601–16603, 16647–16649, 16928–16958`).
 
 The split refines the phase table's broad “depends on 2” edges. Phase 3 (locks) and phase 4
 (transfer) may start after 2b exposes node-owned messaging, but ship after 2c because ledger/head

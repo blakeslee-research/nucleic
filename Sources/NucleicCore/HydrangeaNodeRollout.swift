@@ -47,7 +47,7 @@ public enum HydrangeaNodeRollout: String, Codable, Sendable {
             return clampToCompiledCheckpoint(resolved, source: defaultsKey)
         }
 
-        return .server
+        return .client
     }
 
     /// Resolve with an in-process override (the test task-local) taking precedence over the
@@ -66,17 +66,11 @@ public enum HydrangeaNodeRollout: String, Codable, Sendable {
 
     private static func clampToCompiledCheckpoint(
         _ resolved: HydrangeaNodeRollout,
-        source: String
+        source _: String
     ) -> HydrangeaNodeRollout {
         switch resolved {
-        case .legacy, .server, .client:
+        case .legacy, .server, .client, .replicationProducer:
             return resolved
-        case .replicationProducer:
-            #if canImport(os)
-            hydrangeaNodeRolloutLog.warning(
-                "\(source, privacy: .public)=\(resolved.rawValue, privacy: .public) is not compiled yet; clamping to client")
-            #endif
-            return .client
         }
     }
 }
