@@ -1,1 +1,1 @@
-{"ack":{"chunkIndex":0,"kind":"transcript","transferID":"transfer-1"},"t":"transferChunkAck"}
+{"ack":{"chunkIndex":0,"itemID":"claude-native","kind":"backendPayload","transferID":"transfer-1"},"t":"transferChunkAck"}

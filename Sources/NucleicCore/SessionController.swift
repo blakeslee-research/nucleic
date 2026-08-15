@@ -1991,6 +1991,26 @@ public actor SessionController {
         locateNativeTranscript().map { URL(fileURLWithPath: $0) }
     }
 
+    /// The explicit transfer allowlist for backend-owned state. The UI transcript is always the
+    /// source of truth; today the only opaque backend payload is Claude Code's native JSONL,
+    /// located by the same host/sandbox rule used for undo. Credentials, auth files, caches, and
+    /// every other backend-home entry are deliberately absent.
+    public func transferPayloadInventory() -> TransferPayloadInventory {
+        var payloads: [TransferBackendPayloadSource] = []
+        if session.backend == .claudeCode, session.backendSessionID != nil,
+           let native = locateNativeTranscript().map({ URL(fileURLWithPath: $0) }) {
+            payloads.append(TransferBackendPayloadSource(
+                itemID: TransferBackendPayloadSource.claudeNativeTranscriptItemID,
+                backendID: .claudeCode, payloadVersion: 1, metadata: Data(),
+                restoresBackendSession: true, sourceURL: native))
+        }
+        return TransferPayloadInventory(
+            transcript: TransferTranscriptSource(
+                sourceURL: URL(fileURLWithPath: session.transcriptPath),
+                headerVersion: SessionHeader.currentVersion),
+            backendPayloads: payloads)
+    }
+
     private func locateNativeTranscript() -> String? {
         guard let sid = session.backendSessionID, !sid.isEmpty else { return nil }
         let fm = FileManager.default

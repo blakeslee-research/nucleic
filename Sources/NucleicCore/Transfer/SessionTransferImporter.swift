@@ -1,486 +1,612 @@
 import Foundation
 import NucleicProtocol
 
-/// The destination side of a session transfer (mesh P5): receives the offer, stages the session
-/// **non-runnable** (git bundle imported, transcript written, native memory placed best-effort),
-/// and — only on `transferCommit` — activates it as a live session. Idempotent on commit so a
-/// re-delivered commit after a reconnect just re-acks.
-///
-/// One instance per host (owned by the app), keyed by `transferID`, so several transfers can
-/// stage concurrently. All per-transfer mutable state lives in the actor.
+/// Destination-side DTO importer. It resolves projects and all opaque destinations exactly once
+/// at offer acceptance, stages only inert DTO state, and invokes app activation/discard at edges.
 public actor SessionTransferImporter {
-    private let store: any SessionMetadataStore
-    private let worktrees: any WorktreeManaging
-    private let environment: any TransferImportEnvironment
-    private let stagingRoot: URL
-    private let now: @Sendable () -> Date
+    private struct PayloadPlan: Sendable {
+        let descriptor: TransferBackendPayloadDescriptor
+        let wireIdentity: TransferItemIdentity
+        let disposition: TransferPayloadDestinationDisposition
+        let destinationURL: URL?
+    }
 
-    /// Per-transfer staging state.
     private final class Staging {
         let offer: TransferOffer
-        let project: Project
+        let project: TransferDestinationProject
         let sourceDeviceID: String
         let dir: URL
-        /// Expected items = the offer's known items plus the always-present bundle.
-        var expected: Set<TransferItemKind>
-        /// How many chunks of each item have been appended (the resume cursor).
-        var received: [TransferItemKind: Int] = [:]
-        /// The declared chunk count + whole-item sha, learned from the chunks.
-        var chunkCounts: [TransferItemKind: Int] = [:]
-        var itemHashes: [TransferItemKind: String] = [:]
-        var handles: [TransferItemKind: FileHandle] = [:]
-        var complete: Set<TransferItemKind> = []
-        var staged = false
-        /// The rebuilt destination session, ready to activate on commit.
-        var stagedSession: Session?
+        let legacyDialect: Bool
+        let haveSHAs: [String]
+        let payloadPlans: [String: PayloadPlan]
+        let skippedPayloadItemIDs: [String]
+        var expected: Set<TransferItemIdentity>
+        var received: [TransferItemIdentity: Int] = [:]
+        var chunkCounts: [TransferItemIdentity: Int] = [:]
+        var itemHashes: [TransferItemIdentity: String] = [:]
+        var handles: [TransferItemIdentity: FileHandle] = [:]
+        var complete: Set<TransferItemIdentity> = []
+        var manifest: TransferStagedSessionManifest?
 
-        init(offer: TransferOffer, project: Project, sourceDeviceID: String, dir: URL) {
-            self.offer = offer
-            self.project = project
-            self.sourceDeviceID = sourceDeviceID
-            self.dir = dir
-            self.expected = Set(offer.knownItems.map(\.kind)).union([.bundle])
+        init(
+            offer: TransferOffer, project: TransferDestinationProject, sourceDeviceID: String,
+            dir: URL, legacyDialect: Bool, haveSHAs: [String],
+            payloadPlans: [String: PayloadPlan], skippedPayloadItemIDs: [String]
+        ) {
+            self.offer = offer; self.project = project; self.sourceDeviceID = sourceDeviceID
+            self.dir = dir; self.legacyDialect = legacyDialect; self.haveSHAs = haveSHAs
+            self.payloadPlans = payloadPlans; self.skippedPayloadItemIDs = skippedPayloadItemIDs
+            var expected = Set(offer.knownItems.map { TransferItemIdentity.legacy($0.kind) })
+            expected.insert(.legacy(.bundle))
+            for plan in payloadPlans.values where plan.disposition == .receive {
+                expected.insert(plan.wireIdentity)
+            }
+            if legacyDialect,
+               payloadPlans["nativeTranscript"]?.disposition != .receive {
+                expected.remove(.legacy(.nativeTranscript))
+            }
+            self.expected = expected
         }
     }
+
+    private let persistence: any HydrangeaTransferPersistence
+    private let repository: any HydrangeaTransferRepository
+    private let payloadDelegate: (any HydrangeaTransferPayloadDelegate)?
+    private let mirrorSource: any HydrangeaTransferMirrorSource
+    private let stagingRoot: URL
+    private let now: @Sendable () -> Date
     private var staging: [String: Staging] = [:]
 
-    public init(
-        store: any SessionMetadataStore, worktrees: any WorktreeManaging,
-        environment: any TransferImportEnvironment, stagingRoot: URL,
-        now: @escaping @Sendable () -> Date = { Date() }
+    init(
+        persistence: any HydrangeaTransferPersistence,
+        repository: any HydrangeaTransferRepository,
+        payloadDelegate: (any HydrangeaTransferPayloadDelegate)?,
+        mirrorSource: (any HydrangeaTransferMirrorSource)? = nil,
+        stagingRoot: URL, now: @escaping @Sendable () -> Date = { Date() }
     ) {
-        self.store = store
-        self.worktrees = worktrees
-        self.environment = environment
-        self.stagingRoot = stagingRoot
-        self.now = now
+        self.persistence = persistence; self.repository = repository
+        self.payloadDelegate = payloadDelegate
+        self.mirrorSource = mirrorSource ?? EmptyHydrangeaTransferMirrorSource()
+        self.stagingRoot = stagingRoot; self.now = now
     }
 
-    // MARK: - Offer
+    // MARK: Offer
 
     public func receiveOffer(_ offer: TransferOffer, from deviceID: String) async -> [HostMsg] {
         func reject(_ reason: TransferRejectReason, _ message: String? = nil) -> [HostMsg] {
             [.transferReject(TransferReject(transferID: offer.transferID, reason: reason, message: message))]
         }
-
-        // Format + transcript version gates (first consumer of transcript versioning).
+        guard let payloadDelegate else { return reject(.transferUnavailable) }
         guard offer.formatVersion <= SessionTransferFormat.version else { return reject(.unsupportedFormat) }
-        guard offer.transcriptHeaderVersion <= SessionHeader.maxSupported else { return reject(.versionMismatch) }
+        guard offer.transcriptHeaderVersion <= SessionHeader.maxSupported else {
+            return reject(.versionMismatch)
+        }
 
-        // The identifiers below become filesystem paths (staging dir, transcript dir, worktree
-        // dir, native-transcript dir) on this Mac, and the offer comes from a paired *peer* — a
-        // compromised one could smuggle `../` to write outside our directories. Reject anything
-        // that isn't a safe path component before touching the filesystem.
+        let legacyDialect = offer.formatVersion < SessionTransferFormat.version
+        let allowedLegacyKinds = offer.knownItems.allSatisfy {
+            $0.kind == .transcript || (legacyDialect && $0.kind == .nativeTranscript)
+        }
+        guard allowedLegacyKinds, legacyDialect ? offer.backendPayloadItems.isEmpty : true else {
+            return reject(.verificationFailed, "Unsupported transfer item kind.")
+        }
+        guard validateDescriptors(offer.backendPayloadItems) else {
+            return reject(.verificationFailed, "Invalid backend payload descriptor.")
+        }
         guard Self.isSafePathComponent(offer.transferID),
               Self.isSafePathComponent(offer.record.sessionID.rawValue),
               Self.isSafeBranch(offer.record.branch),
-              // `backendSessionID` names the native-transcript file for memory carry — it too
-              // becomes a filesystem path component, so it must be a safe component when present.
               offer.record.backendSessionID.map(Self.isSafePathComponent) ?? true
         else { return reject(.verificationFailed, "Rejected an unsafe identifier in the transfer.") }
 
-        // A re-offer for an already-staging transfer → resume from where we are.
         if let existing = staging[offer.transferID] {
-            return [.transferAccept(await accept(for: existing))]
+            guard existing.offer == offer, existing.sourceDeviceID == deviceID else {
+                return reject(.verificationFailed, "Transfer offer changed while resuming.")
+            }
+            return [.transferAccept(accept(for: existing))]
         }
 
-        // Resolve the destination project.
-        guard let project = await environment.resolveProject(offer.project) else {
-            return reject(.projectNotFound)
+        let project: TransferDestinationProject
+        switch await payloadDelegate.resolveTransferDestinationProject(TransferDestinationProjectRequest(
+            transferID: offer.transferID, sourceDeviceID: deviceID, descriptor: offer.project)) {
+        case .resolved(let value): project = value
+        case .projectNotFound: return reject(.projectNotFound)
         }
-        // Branch collision.
-        if (try? await worktrees.branchExists(offer.record.branch, in: project)) == true {
-            return reject(.branchCollision)
-        }
-        // One active transfer per session.
-        if let _ = try? await store.activeTransfer(sessionID: offer.record.sessionID) {
+        let repositoryFacts = await repository.destinationFacts(TransferDestinationRepositoryRequest(
+            projectRoot: project.root, branch: offer.record.branch,
+            availableBaseSHAs: offer.availableBaseSHAs))
+        if repositoryFacts.branchExists { return reject(.branchCollision) }
+        if (try? await persistence.activeTransfer(sessionID: offer.record.sessionID)) != nil {
             return reject(.alreadyTransferring)
         }
 
-        // Claim the inbound lock + open staging.
+        let slug = String(offer.record.branch.dropFirst("nucleic/".count))
+        let destinationWorktree = project.worktreeBase.appendingPathComponent(slug, isDirectory: true)
+        var descriptors = offer.backendPayloadItems
+        var wireIdentityByItemID = Dictionary(uniqueKeysWithValues:
+            descriptors.map { ($0.itemID, TransferItemIdentity.backendPayload($0.itemID)) })
+        if legacyDialect,
+           let native = offer.knownItems.first(where: { $0.kind == .nativeTranscript }) {
+            let descriptor = TransferBackendPayloadDescriptor(
+                itemID: "nativeTranscript", backendID: offer.record.backend, payloadVersion: 1,
+                metadata: Data(), restoresBackendSession: true, byteCount: native.byteCount,
+                sha256: native.sha256, chunkCount: native.chunkCount)
+            descriptors = [descriptor]
+            wireIdentityByItemID[descriptor.itemID] = .legacy(.nativeTranscript)
+        }
+
+        let result = await payloadDelegate.resolveTransferPayloadDestinations(
+            TransferPayloadDestinationBatchRequest(
+                transferID: offer.transferID, sourceDeviceID: deviceID, record: offer.record,
+                project: project, worktree: destinationWorktree, items: descriptors))
+        let decisions = Dictionary(uniqueKeysWithValues: result.decisions.map { ($0.itemID, $0) })
+        var plans: [String: PayloadPlan] = [:]
+        var skipped: [String] = []
+        for descriptor in descriptors.sorted(by: { $0.itemID < $1.itemID }) {
+            let decision = decisions[descriptor.itemID]
+            let receive = decision?.disposition == .receive && decision?.destinationURL != nil
+            let disposition: TransferPayloadDestinationDisposition = receive ? .receive : .skip
+            if disposition == .skip { skipped.append(descriptor.itemID) }
+            plans[descriptor.itemID] = PayloadPlan(
+                descriptor: descriptor,
+                wireIdentity: wireIdentityByItemID[descriptor.itemID] ?? .backendPayload(descriptor.itemID),
+                disposition: disposition, destinationURL: receive ? decision?.destinationURL : nil)
+        }
+
         let lock = SessionTransferLock(
             transferID: offer.transferID, sessionID: offer.record.sessionID, direction: .inbound,
             peerDeviceID: deviceID, state: .staging, createdAt: now(), updatedAt: now())
-        do {
-            try await store.beginTransfer(lock)
-        } catch {
-            return reject(.alreadyTransferring)
-        }
+        do { try await persistence.beginTransfer(lock) }
+        catch { return reject(.alreadyTransferring) }
 
         let dir = stagingRoot.appendingPathComponent(offer.transferID, isDirectory: true)
         try? FileManager.default.removeItem(at: dir)
-        do {
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        } catch {
-            try? await store.clearTransfer(transferID: offer.transferID)
+        do { try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
+        catch {
+            try? await persistence.clearTransfer(transferID: offer.transferID)
             return reject(.internalError, "Couldn't create staging directory.")
         }
-        let entry = Staging(offer: offer, project: project, sourceDeviceID: deviceID, dir: dir)
+        let entry = Staging(
+            offer: offer, project: project, sourceDeviceID: deviceID, dir: dir,
+            legacyDialect: legacyDialect, haveSHAs: repositoryFacts.presentSHAs,
+            payloadPlans: plans, skippedPayloadItemIDs: skipped)
         staging[offer.transferID] = entry
-        // Mesh-mirror fast path: adopt the transcript from the local full-transcript mirror when
-        // it's current, so the source only streams the git bundle (the Hydrangea between-turn move).
         await adoptMirroredTranscript(entry)
-        return [.transferAccept(await accept(for: entry))]
+        return [.transferAccept(accept(for: entry))]
     }
 
-    private func accept(for entry: Staging) async -> TransferAccept {
-        let have = (try? await worktrees.presentSHAs(entry.offer.availableBaseSHAs, in: entry.project)) ?? []
-        // Resume cursor: the next chunk index we still need for each item.
-        var resume: [TransferItemKind: Int] = [:]
-        for kind in entry.expected { resume[kind] = entry.received[kind] ?? 0 }
+    private func accept(for entry: Staging) -> TransferAccept {
+        var legacyResume: [TransferItemKind: Int] = [:]
+        var backendResume: [TransferBackendPayloadResume] = []
+        for identity in entry.expected {
+            switch identity {
+            case .legacy(let kind): legacyResume[kind] = entry.received[identity] ?? 0
+            case .backendPayload(let itemID):
+                if !entry.legacyDialect {
+                    backendResume.append(TransferBackendPayloadResume(
+                        itemID: itemID, nextChunkIndex: entry.received[identity] ?? 0))
+                }
+            }
+        }
+        var completeLegacy = entry.complete.compactMap { identity -> TransferItemKind? in
+            if case .legacy(let kind) = identity { kind } else { nil }
+        }
+        // A v1 reply has no opaque skip list. Mark a deliberately skipped legacy native item as
+        // already held so the old source omits it, while keeping every v2-only reply field empty.
+        if entry.legacyDialect,
+           entry.payloadPlans["nativeTranscript"]?.disposition == .skip {
+            completeLegacy.append(.nativeTranscript)
+        }
+        completeLegacy = Array(Set(completeLegacy)).sorted { $0.rawValue < $1.rawValue }
         return TransferAccept(
-            transferID: entry.offer.transferID, resolvedProjectID: entry.project.id,
-            haveSHAs: have, resumeFrom: resume,
-            alreadyHaveItems: entry.complete.sorted { $0.rawValue < $1.rawValue })
+            transferID: entry.offer.transferID, resolvedProjectID: entry.project.projectID,
+            haveSHAs: entry.haveSHAs, resumeFrom: legacyResume,
+            alreadyHaveItems: completeLegacy,
+            backendPayloadResume: entry.legacyDialect ? [] : backendResume.sorted { $0.itemID < $1.itemID },
+            skippedBackendPayloadItemIDs: entry.legacyDialect ? [] : entry.skippedPayloadItemIDs)
     }
 
-    /// Adopt the session's transcript from this device's mesh transcript mirror instead of the
-    /// chunk stream, when the mirror holds everything the offer describes (`heldSeq >=
-    /// record.lastSeq` — the environment enforces it via `minSeq`). Events carry canonical
-    /// source-assigned seqs and are host-invariant, so a current mirror IS the transcript; the
-    /// header is rewritten at staging either way. Any copy failure just leaves the ordinary
-    /// stream path in place. Only meaningful for a fresh offer (a resume already has bytes).
     private func adoptMirroredTranscript(_ entry: Staging) async {
-        guard !entry.complete.contains(.transcript), (entry.received[.transcript] ?? 0) == 0,
+        let identity = TransferItemIdentity.legacy(.transcript)
+        guard !entry.complete.contains(identity), (entry.received[identity] ?? 0) == 0,
               entry.offer.record.lastSeq > 0,
               let descriptor = entry.offer.knownItems.first(where: { $0.kind == .transcript }),
-              let mirror = await environment.mirroredTranscript(
-                  sessionID: entry.offer.record.sessionID, from: entry.sourceDeviceID,
-                  minSeq: entry.offer.record.lastSeq)
+              let mirror = await mirrorSource.completeMirroredTranscript(
+                sessionID: entry.offer.record.sessionID, from: entry.sourceDeviceID,
+                throughSeq: entry.offer.record.lastSeq)
         else { return }
-        let dest = entry.dir.appendingPathComponent(fileName(for: .transcript))
+        let destination = entry.dir.appendingPathComponent("transcript.jsonl")
         do {
-            try? FileManager.default.removeItem(at: dest)
-            try FileManager.default.copyItem(at: mirror, to: dest)
-            entry.received[.transcript] = descriptor.chunkCount
-            entry.chunkCounts[.transcript] = descriptor.chunkCount
-            entry.itemHashes[.transcript] = descriptor.sha256
-            entry.complete.insert(.transcript)
-        } catch {
-            try? FileManager.default.removeItem(at: dest)
-        }
+            try? FileManager.default.removeItem(at: destination)
+            try FileManager.default.copyItem(at: mirror, to: destination)
+            guard try TransferHash.sha256Hex(ofFileAt: destination) == descriptor.sha256 else {
+                try? FileManager.default.removeItem(at: destination); return
+            }
+            entry.received[identity] = descriptor.chunkCount
+            entry.chunkCounts[identity] = descriptor.chunkCount
+            entry.itemHashes[identity] = descriptor.sha256
+            entry.complete.insert(identity)
+        } catch { try? FileManager.default.removeItem(at: destination) }
     }
 
-    // MARK: - Chunk
+    // MARK: Chunk
 
     public func receiveChunk(_ chunk: TransferChunk) async -> [HostMsg] {
         guard let entry = staging[chunk.transferID] else {
-            // A chunk with no live offer — nothing to stage.
-            return [.transferReject(TransferReject(
-                transferID: chunk.transferID, reason: .internalError, message: "No staged transfer."))]
+            return [rejectChunk(chunk, .internalError, "No staged transfer.")]
         }
-        entry.chunkCounts[chunk.kind] = chunk.chunkCount
-        entry.itemHashes[chunk.kind] = chunk.sha256
+        let identity: TransferItemIdentity
+        if chunk.kind == .backendPayload, !entry.legacyDialect,
+           let itemID = chunk.itemID, Self.isSafeOpaqueItemID(itemID) {
+            identity = .backendPayload(itemID)
+        } else if chunk.itemID == nil,
+                  chunk.kind == .bundle || chunk.kind == .transcript
+                    || (entry.legacyDialect && chunk.kind == .nativeTranscript) {
+            identity = .legacy(chunk.kind)
+        } else {
+            return [rejectChunk(chunk, .verificationFailed, "Unsupported transfer item kind.")]
+        }
+        guard entry.expected.contains(identity), chunk.chunkCount > 0,
+              chunk.chunkIndex >= 0, chunk.chunkIndex < chunk.chunkCount,
+              chunk.data.count <= TransferChunk.maxDataBytes, Self.isSHA256(chunk.sha256)
+        else { return [rejectChunk(chunk, .verificationFailed, "Unexpected transfer item.")] }
 
-        let next = entry.received[chunk.kind] ?? 0
-        let ack: HostMsg = .transferChunkAck(TransferChunkAck(
-            transferID: chunk.transferID, kind: chunk.kind, chunkIndex: chunk.chunkIndex))
-        if chunk.chunkIndex < next {
-            return [ack]  // duplicate (resume overlap) — idempotent ack.
+        if let expected = expectedDescriptor(identity, entry: entry),
+           expected.chunkCount != chunk.chunkCount || expected.sha256 != chunk.sha256 {
+            return await failStaging(entry, .verificationFailed, "Transfer descriptor mismatch.")
         }
+        if let count = entry.chunkCounts[identity], count != chunk.chunkCount {
+            return await failStaging(entry, .verificationFailed, "Transfer chunk count changed.")
+        }
+        if let hash = entry.itemHashes[identity], hash != chunk.sha256 {
+            return await failStaging(entry, .verificationFailed, "Transfer chunk metadata changed.")
+        }
+        entry.chunkCounts[identity] = chunk.chunkCount
+        entry.itemHashes[identity] = chunk.sha256
+
+        let next = entry.received[identity] ?? 0
+        let ack = HostMsg.transferChunkAck(TransferChunkAck(
+            transferID: chunk.transferID, kind: chunk.kind,
+            chunkIndex: chunk.chunkIndex, itemID: chunk.itemID))
+        if chunk.chunkIndex < next { return [ack] }
         guard chunk.chunkIndex == next else {
-            // Out of order — stop-and-wait shouldn't produce this.
-            return [.transferReject(TransferReject(
-                transferID: chunk.transferID, reason: .verificationFailed, message: "Out-of-order chunk."))]
+            return [rejectChunk(chunk, .verificationFailed, "Out-of-order chunk.")]
         }
-
         do {
-            let handle = try openHandle(for: chunk.kind, in: entry)
+            let handle = try openHandle(for: identity, in: entry)
             try handle.write(contentsOf: chunk.data)
-            entry.received[chunk.kind] = next + 1
-        } catch {
-            return failStaging(entry, .internalError, "Couldn't write staged chunk.")
-        }
+            entry.received[identity] = next + 1
+        } catch { return await failStaging(entry, .internalError, "Couldn't write staged chunk.") }
 
-        // Item complete?
-        if entry.received[chunk.kind] == chunk.chunkCount {
-            try? entry.handles[chunk.kind]?.close()
-            entry.handles[chunk.kind] = nil
-            let url = entry.dir.appendingPathComponent(fileName(for: chunk.kind))
-            if (try? TransferHash.sha256Hex(ofFileAt: url)) != chunk.sha256 {
-                return failStaging(entry, .verificationFailed, "\(chunk.kind.rawValue) hash mismatch.")
+        if entry.received[identity] == chunk.chunkCount {
+            try? entry.handles[identity]?.close(); entry.handles[identity] = nil
+            let url = entry.dir.appendingPathComponent(fileName(for: identity))
+            if let expected = expectedDescriptor(identity, entry: entry) {
+                let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+                let actualByteCount = (attributes?[.size] as? NSNumber)?.intValue ?? -1
+                if actualByteCount != expected.byteCount {
+                    return await failStaging(entry, .verificationFailed, "Transfer byte count mismatch.")
+                }
             }
-            entry.complete.insert(chunk.kind)
+            guard (try? TransferHash.sha256Hex(ofFileAt: url)) == chunk.sha256 else {
+                return await failStaging(entry, .verificationFailed, "\(chunk.kind.rawValue) hash mismatch.")
+            }
+            entry.complete.insert(identity)
         }
 
-        // All items complete → stage the session non-runnable, then report ready.
-        if entry.expected.isSubset(of: entry.complete), !entry.staged {
+        if entry.expected.isSubset(of: entry.complete), entry.manifest == nil {
             do {
-                try await stage(entry)
-                entry.staged = true
-                try await store.updateTransferState(transferID: chunk.transferID, to: .ready, at: now())
+                entry.manifest = try await stage(entry)
+                try await persistence.updateTransferState(
+                    transferID: chunk.transferID, to: .ready, at: now())
                 return [ack, .transferReady(chunk.transferID)]
             } catch {
-                return [ack] + failStaging(entry, .internalError, "Staging failed: \(error)")
+                return [ack] + (await failStaging(entry, .internalError, "Staging failed: \(error)"))
             }
         }
         return [ack]
     }
 
-    // MARK: - Commit
+    // MARK: Commit, cancel, recovery
 
     public func receiveCommit(_ transferID: String) async -> [HostMsg] {
-        // Idempotent: an already-activated transfer just re-acks.
-        if let lock = try? await store.transfer(transferID: transferID), lock.state == .activated {
+        if let lock = try? await persistence.transfer(transferID: transferID), lock.state == .activated {
             return [.transferCommitted(transferID)]
         }
-        guard let entry = staging[transferID], entry.staged, let session = entry.stagedSession else {
+        guard let payloadDelegate, let entry = staging[transferID], let manifest = entry.manifest else {
             return [.transferReject(TransferReject(
-                transferID: transferID, reason: .internalError, message: "Nothing staged to activate."))]
+                transferID: transferID, reason: .internalError,
+                message: "Nothing staged to activate."))]
         }
+        let activation = TransferDestinationActivation(
+            manifest: manifest,
+            status: manifest.record.lastSeq > 0 ? .awaitingInput : .idle,
+            activatedAt: now())
         do {
-            try await store.activateTransferredSession(session, transferID: transferID)
-            await environment.didActivateTransferredSession(session)
+            try await persistence.activateDestination(activation)
+            await payloadDelegate.activateTransferredSession(activation)
             staging[transferID] = nil
             try? FileManager.default.removeItem(at: entry.dir)
             return [.transferCommitted(transferID)]
         } catch {
             return [.transferReject(TransferReject(
-                transferID: transferID, reason: .internalError, message: "Activation failed: \(error)"))]
+                transferID: transferID, reason: .internalError,
+                message: "Activation failed: \(error)"))]
         }
     }
-
-    // MARK: - Cancel
 
     public func receiveCancel(_ transferID: String) async {
         if let entry = staging[transferID] {
             for handle in entry.handles.values { try? handle.close() }
+            if let manifest = entry.manifest, let payloadDelegate {
+                try? await payloadDelegate.discardTransferredSession(TransferDestinationDiscard(
+                    manifest: manifest, reason: .sourceCancelled, discardedAt: now()))
+            }
             try? FileManager.default.removeItem(at: entry.dir)
         }
         staging[transferID] = nil
-        try? await store.clearTransfer(transferID: transferID)
+        try? await persistence.clearTransfer(transferID: transferID)
     }
 
-    /// Relaunch recovery: drop staging dirs + locks for inbound transfers that never finished
-    /// staging (`.staging`). A `.ready` transfer — staged + verified, but the source vanished before
-    /// commit — is recovered separately via `recoverableInboundTransfers` (activate-anyway/discard).
     public func discardStaleInboundTransfers() async {
-        guard let active = try? await store.allActiveTransfers() else { return }
+        guard let active = try? await persistence.allActiveTransfers() else { return }
         for lock in active where lock.direction == .inbound && lock.state == .staging {
-            try? FileManager.default.removeItem(
-                at: stagingRoot.appendingPathComponent(lock.transferID, isDirectory: true))
-            try? await store.clearTransfer(transferID: lock.transferID)
-        }
-    }
-
-    /// A stranded inbound transfer (mesh P5): staged + verified (`.ready`) on this Mac, but the
-    /// source vanished before sending `transferCommit`. Rebuilt from the on-disk manifest after a
-    /// relaunch lost the in-memory staging, so the app can offer "Activate anyway" or "Discard".
-    public struct RecoverableInboundTransfer: Sendable, Equatable {
-        public let transferID: String
-        /// The staged destination session (from the manifest) — ready to insert on activate.
-        public let session: Session
-        /// The source Mac's `HostID` (the inbound lock's peer), for a friendly "from <Mac>" label.
-        public let sourceDeviceID: String
-    }
-
-    /// Scan for inbound transfers stranded at `.ready` and rebuild each from its persisted manifest.
-    /// A `.ready` lock whose manifest/staging is gone is unrecoverable — its orphan lock + dir are
-    /// dropped so it doesn't linger. Safe to call repeatedly (launch + on demand).
-    public func recoverableInboundTransfers() async -> [RecoverableInboundTransfer] {
-        guard let active = try? await store.allActiveTransfers() else { return [] }
-        var out: [RecoverableInboundTransfer] = []
-        for lock in active where lock.direction == .inbound && lock.state == .ready {
-            // Already staged in memory (this session, no relaunch) — recover from that.
-            if let entry = staging[lock.transferID], let session = entry.stagedSession {
-                out.append(RecoverableInboundTransfer(
-                    transferID: lock.transferID, session: session, sourceDeviceID: lock.peerDeviceID))
-                continue
-            }
             let dir = stagingRoot.appendingPathComponent(lock.transferID, isDirectory: true)
-            guard let data = try? Data(contentsOf: dir.appendingPathComponent(Self.stagedManifestName)),
-                  let session = try? JSONDecoder().decode(Session.self, from: data) else {
-                // Manifest gone → nothing to activate; clear the orphan.
+            if let manifest = loadManifest(at: dir), let payloadDelegate {
+                try? await payloadDelegate.discardTransferredSession(TransferDestinationDiscard(
+                    manifest: manifest, reason: .staleStaging, discardedAt: now()))
+            }
+            try? FileManager.default.removeItem(at: dir)
+            try? await persistence.clearTransfer(transferID: lock.transferID)
+        }
+    }
+
+    public func recoverableInboundTransfers() async -> [TransferRecoverableInboundTransfer] {
+        guard let active = try? await persistence.allActiveTransfers() else { return [] }
+        var result: [TransferRecoverableInboundTransfer] = []
+        for lock in active where lock.direction == .inbound && lock.state == .ready {
+            let dir = stagingRoot.appendingPathComponent(lock.transferID, isDirectory: true)
+            guard let manifest = staging[lock.transferID]?.manifest ?? loadManifest(at: dir) else {
                 try? FileManager.default.removeItem(at: dir)
-                try? await store.clearTransfer(transferID: lock.transferID)
+                try? await persistence.clearTransfer(transferID: lock.transferID)
                 continue
             }
-            out.append(RecoverableInboundTransfer(
-                transferID: lock.transferID, session: session, sourceDeviceID: lock.peerDeviceID))
+            result.append(TransferRecoverableInboundTransfer(manifest: manifest))
         }
-        return out
+        return result.sorted {
+            ($0.stagedAt, $0.transferID) < ($1.stagedAt, $1.transferID)
+        }
     }
 
-    /// Activate a stranded inbound transfer the user chose to keep (mesh P5 "Activate anyway"):
-    /// insert the staged session row + flip the lock to `.activated` (atomic, idempotent), notify
-    /// the environment (which builds the controller + broadcasts), and clean up the staging dir.
-    /// Returns the activated session, or nil if there's nothing recoverable under `transferID`.
     @discardableResult
-    public func activateRecoveredTransfer(_ transferID: String) async throws -> Session? {
-        let session: Session
-        if let entry = staging[transferID], let staged = entry.stagedSession {
-            session = staged
-        } else {
-            let dir = stagingRoot.appendingPathComponent(transferID, isDirectory: true)
-            guard let data = try? Data(contentsOf: dir.appendingPathComponent(Self.stagedManifestName)),
-                  let decoded = try? JSONDecoder().decode(Session.self, from: data) else { return nil }
-            session = decoded
+    public func activateRecoveredTransfer(
+        _ transferID: String
+    ) async throws -> TransferDestinationActivation? {
+        guard let payloadDelegate else {
+            throw SessionTransferError.unavailable("Session transfer is unavailable on this device.")
         }
-        try await store.activateTransferredSession(session, transferID: transferID)
-        await environment.didActivateTransferredSession(session)
+        let dir = stagingRoot.appendingPathComponent(transferID, isDirectory: true)
+        guard let manifest = staging[transferID]?.manifest ?? loadManifest(at: dir) else { return nil }
+        let activation = TransferDestinationActivation(
+            manifest: manifest,
+            status: manifest.record.lastSeq > 0 ? .awaitingInput : .idle,
+            activatedAt: now())
+        try await persistence.activateDestination(activation)
+        await payloadDelegate.activateTransferredSession(activation)
         staging[transferID] = nil
-        try? FileManager.default.removeItem(
-            at: stagingRoot.appendingPathComponent(transferID, isDirectory: true))
-        return session
+        try? FileManager.default.removeItem(at: dir)
+        return activation
     }
 
-    /// Forget a stranded inbound transfer's in-memory staging + drop its staging dir (mesh P5). The
-    /// imported worktree/branch + placed transcript are the app's to tear down (it owns the project +
-    /// worktree manager); this just clears what the importer owns, then the lock.
+    public func discardRecoveredTransfer(_ transferID: String) async throws {
+        let dir = stagingRoot.appendingPathComponent(transferID, isDirectory: true)
+        guard let manifest = staging[transferID]?.manifest ?? loadManifest(at: dir) else {
+            staging[transferID] = nil
+            try? FileManager.default.removeItem(at: dir)
+            try? await persistence.clearTransfer(transferID: transferID)
+            return
+        }
+        if let payloadDelegate {
+            try await payloadDelegate.discardTransferredSession(TransferDestinationDiscard(
+                manifest: manifest, reason: .userDiscardedRecovery, discardedAt: now()))
+        }
+        staging[transferID] = nil
+        try? FileManager.default.removeItem(at: dir)
+        try? await persistence.clearTransfer(transferID: transferID)
+    }
+
     public func clearInboundStaging(_ transferID: String) async {
-        if let entry = staging[transferID] {
-            for handle in entry.handles.values { try? handle.close() }
-        }
-        staging[transferID] = nil
-        try? FileManager.default.removeItem(
-            at: stagingRoot.appendingPathComponent(transferID, isDirectory: true))
-        try? await store.clearTransfer(transferID: transferID)
+        try? await discardRecoveredTransfer(transferID)
     }
 
-    // MARK: - Staging (build the non-runnable session)
+    // MARK: Staging
 
-    private func stage(_ entry: Staging) async throws {
+    private func stage(_ entry: Staging) async throws -> TransferStagedSessionManifest {
         let record = entry.offer.record
-        let project = entry.project
-        let slug = record.branch.hasPrefix("nucleic/")
-            ? String(record.branch.dropFirst("nucleic/".count)) : record.branch
-        let worktreePath = (project.resolvedWorktreeBase as NSString)
-            .appendingPathComponent(slug)
+        let bundleURL = entry.dir.appendingPathComponent("session.bundle")
+        let slug = String(record.branch.dropFirst("nucleic/".count))
+        let worktreeURL = entry.project.worktreeBase.appendingPathComponent(slug, isDirectory: true)
+        let worktree = try await repository.stageWorktree(TransferStageWorktreeRequest(
+            transferID: entry.offer.transferID, sessionID: record.sessionID,
+            projectRoot: entry.project.root, bundleURL: bundleURL, branch: record.branch,
+            baseSHA: record.baseSHA, destinationURL: worktreeURL))
+        do {
+            let transcriptDir = entry.project.transcriptsRoot
+                .appendingPathComponent(record.sessionID.rawValue, isDirectory: true)
+            try FileManager.default.createDirectory(at: transcriptDir, withIntermediateDirectories: true)
+            let transcriptURL = transcriptDir.appendingPathComponent("transcript.jsonl")
+            try? FileManager.default.removeItem(at: transcriptURL)
+            try FileManager.default.copyItem(
+                at: entry.dir.appendingPathComponent("transcript.jsonl"), to: transcriptURL)
 
-        // 1. Import the git branch into a destination worktree.
-        let bundleURL = entry.dir.appendingPathComponent(fileName(for: .bundle))
-        _ = try await worktrees.createFromTransfer(
-            bundle: bundleURL, branch: record.branch, baseSHA: record.baseSHA,
-            destPath: worktreePath, in: project)
-
-        // 2. Place our transcript at the destination path and rewrite its header for the new
-        //    worktree / native path / memory-carry decision.
-        let destTranscriptDir = environment.transcriptsDir
-            .appendingPathComponent(record.sessionID.rawValue, isDirectory: true)
-        try FileManager.default.createDirectory(at: destTranscriptDir, withIntermediateDirectories: true)
-        let destTranscript = destTranscriptDir.appendingPathComponent("transcript.jsonl")
-        try? FileManager.default.removeItem(at: destTranscript)
-        try FileManager.default.copyItem(
-            at: entry.dir.appendingPathComponent(fileName(for: .transcript)), to: destTranscript)
-
-        // 3. Best-effort native memory carry. Only if the source sent it AND the destination can
-        //    host it AND the copy succeeds; any failure falls back to fresh context.
-        var carriedBackendSessionID: String? = nil
-        var destNativePath: String? = nil
-        if let backendSessionID = record.backendSessionID,
-           entry.complete.contains(.nativeTranscript),
-           let destNativeURL = environment.nativeTranscriptDestination(
-                session: draftSession(record: record, project: project, worktreePath: worktreePath,
-                                      transcriptPath: destTranscript.path, backendSessionID: backendSessionID,
-                                      nativeTranscriptPath: nil),
-                project: project, worktreePath: worktreePath, backendSessionID: backendSessionID) {
-            do {
-                try FileManager.default.createDirectory(
-                    at: destNativeURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try? FileManager.default.removeItem(at: destNativeURL)
-                try FileManager.default.copyItem(
-                    at: entry.dir.appendingPathComponent(fileName(for: .nativeTranscript)), to: destNativeURL)
-                carriedBackendSessionID = backendSessionID
-                destNativePath = destNativeURL.path
-            } catch {
-                carriedBackendSessionID = nil  // fresh-context fallback
+            var stagedPayloads: [TransferStagedPayload] = []
+            var restoresBackendSession = false
+            var nativeTranscriptPath: String?
+            for plan in entry.payloadPlans.values.sorted(by: { $0.descriptor.itemID < $1.descriptor.itemID }) {
+                var placed = false
+                if plan.disposition == .receive, entry.complete.contains(plan.wireIdentity),
+                   let destination = plan.destinationURL {
+                    do {
+                        try FileManager.default.createDirectory(
+                            at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+                        try? FileManager.default.removeItem(at: destination)
+                        try FileManager.default.copyItem(
+                            at: entry.dir.appendingPathComponent(fileName(for: plan.wireIdentity)),
+                            to: destination)
+                        placed = true
+                        if plan.descriptor.itemID == TransferBackendPayloadSource.claudeNativeTranscriptItemID
+                            || (entry.legacyDialect && plan.descriptor.itemID == "nativeTranscript") {
+                            nativeTranscriptPath = destination.path
+                        }
+                    } catch { placed = false }
+                }
+                restoresBackendSession = restoresBackendSession
+                    || (placed && plan.descriptor.restoresBackendSession)
+                stagedPayloads.append(TransferStagedPayload(
+                    descriptor: plan.descriptor, destinationURL: plan.destinationURL,
+                    disposition: plan.disposition, verified: placed))
             }
+            let effectiveBackendSessionID = restoresBackendSession ? record.backendSessionID : nil
+
+            let (sourceHeader, _) = try TranscriptReader(url: transcriptURL).read()
+            let destinationHeader = TranscriptHeaderRewriter.destinationHeader(
+                from: sourceHeader, worktree: worktree.path.path,
+                nativeTranscriptPath: nativeTranscriptPath,
+                backendSessionID: effectiveBackendSessionID)
+            try TranscriptHeaderRewriter.rewrite(at: transcriptURL, to: destinationHeader)
+
+            let manifest = TransferStagedSessionManifest(
+                transferID: entry.offer.transferID, sourceDeviceID: entry.sourceDeviceID,
+                record: record, project: entry.project, worktree: worktree,
+                transcriptURL: transcriptURL, payloads: stagedPayloads,
+                effectiveBackendSessionID: effectiveBackendSessionID,
+                nativeTranscriptPath: nativeTranscriptPath,
+                revertEpoch: sourceHeader.revertEpoch ?? 0, stagedAt: now())
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            encoder.dateEncodingStrategy = .iso8601
+            try encoder.encode(manifest).write(
+                to: entry.dir.appendingPathComponent(Self.stagedManifestName), options: .atomic)
+            return manifest
+        } catch {
+            try? await repository.discardWorktree(TransferDiscardWorktreeRequest(
+                transferID: entry.offer.transferID, sessionID: record.sessionID,
+                projectRoot: entry.project.root, worktree: worktree))
+            try? FileManager.default.removeItem(
+                at: entry.project.transcriptsRoot
+                    .appendingPathComponent(record.sessionID.rawValue, isDirectory: true))
+            for plan in entry.payloadPlans.values {
+                if let destinationURL = plan.destinationURL { try? FileManager.default.removeItem(at: destinationURL) }
+            }
+            throw error
         }
-
-        // 4. Rewrite the transcript header for the destination.
-        let (sourceHeader, _) = try TranscriptReader(url: destTranscript).read()
-        let destHeader = TranscriptHeaderRewriter.destinationHeader(
-            from: sourceHeader, worktree: worktreePath,
-            nativeTranscriptPath: destNativePath, backendSessionID: carriedBackendSessionID)
-        try TranscriptHeaderRewriter.rewrite(at: destTranscript, to: destHeader)
-
-        // 5. Build the staged (not-yet-inserted) session. Status is quiescent — a moved session
-        //    arrives done/awaiting the user, resumable. Stamp its provenance (where it arrived from)
-        //    so the destination can show "Arrived from <Mac>".
-        let staged = draftSession(
-            record: record, project: project, worktreePath: worktreePath,
-            transcriptPath: destTranscript.path, backendSessionID: carriedBackendSessionID,
-            nativeTranscriptPath: destNativePath, arrivedFromDeviceID: entry.sourceDeviceID,
-            // Continue the source's revert counter (carried on the transcript header) — restarting
-            // at 0 would make every existing mirror of this session read as diverged.
-            revertEpoch: sourceHeader.revertEpoch ?? 0)
-        entry.stagedSession = staged
-
-        // 6. Persist the staged session to the staging dir so a destination relaunch (which loses
-        //    the in-memory offer + staged session) can still recover it — activate-anyway or discard
-        //    — for a transfer stranded at `.ready` because the source vanished before commit. Removed
-        //    with the staging dir on a normal commit.
-        let manifest = entry.dir.appendingPathComponent(Self.stagedManifestName)
-        try JSONEncoder().encode(staged).write(to: manifest, options: .atomic)
     }
 
-    private func draftSession(
-        record: SessionTransferRecord, project: Project, worktreePath: String,
-        transcriptPath: String, backendSessionID: String?, nativeTranscriptPath: String?,
-        arrivedFromDeviceID: String? = nil, revertEpoch: UInt64 = 0
-    ) -> Session {
-        Session(
-            id: record.sessionID, projectID: project.id, backend: record.backend,
-            backendSessionID: backendSessionID, title: record.title,
-            status: record.lastSeq > 0 ? .awaitingInput : .idle,
-            worktreePath: worktreePath, branch: record.branch, baseSHA: record.baseSHA,
-            model: record.model, effort: record.effort, lastSeq: record.lastSeq,
-            revertEpoch: revertEpoch,
-            transcriptPath: transcriptPath, nativeTranscriptPath: nativeTranscriptPath,
-            arrivedFromDeviceID: arrivedFromDeviceID, arrivedAt: arrivedFromDeviceID == nil ? nil : now(),
-            // Hydrangea: the management duty rides the transfer — the new owner keeps rebalancing.
-            hydrangeaOriginDeviceID: record.hydrangeaOriginDeviceID,
-            createdAt: record.createdAt, updatedAt: now())
+    // MARK: Helpers
+
+    private func expectedDescriptor(
+        _ identity: TransferItemIdentity, entry: Staging
+    ) -> (byteCount: Int, chunkCount: Int, sha256: String)? {
+        switch identity {
+        case .legacy(.bundle): return nil
+        case .legacy(let kind):
+            guard let descriptor = entry.offer.knownItems.first(where: { $0.kind == kind }) else { return nil }
+            return (descriptor.byteCount, descriptor.chunkCount, descriptor.sha256)
+        case .backendPayload(let itemID):
+            guard let descriptor = entry.payloadPlans[itemID]?.descriptor else { return nil }
+            return (descriptor.byteCount, descriptor.chunkCount, descriptor.sha256)
+        }
     }
 
-    // MARK: - Helpers
-
-    private func openHandle(for kind: TransferItemKind, in entry: Staging) throws -> FileHandle {
-        if let handle = entry.handles[kind] { return handle }
-        let url = entry.dir.appendingPathComponent(fileName(for: kind))
-        FileManager.default.createFile(atPath: url.path, contents: nil)
+    private func openHandle(
+        for identity: TransferItemIdentity, in entry: Staging
+    ) throws -> FileHandle {
+        if let handle = entry.handles[identity] { return handle }
+        let url = entry.dir.appendingPathComponent(fileName(for: identity))
+        _ = FileManager.default.createFile(atPath: url.path, contents: nil)
         let handle = try FileHandle(forWritingTo: url)
-        entry.handles[kind] = handle
+        entry.handles[identity] = handle
         return handle
     }
 
-    /// A single path component we'll trust to build a directory/file name: non-empty, no path
-    /// separators, no `..`, no leading dot, and only characters git/filesystems produce for our
-    /// ids and slugs. Blocks path traversal from a compromised peer's offer.
-    static func isSafePathComponent(_ s: String) -> Bool {
-        guard !s.isEmpty, s.count <= 255, s != ".", s != ".." else { return false }
-        if s.hasPrefix(".") || s.hasPrefix("-") { return false }
-        if s.contains("/") || s.contains("\\") || s.contains("\0") || s.contains("..") { return false }
-        let allowed = CharacterSet(charactersIn:
-            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.")
-        return s.unicodeScalars.allSatisfy { allowed.contains($0) }
-    }
-
-    /// A branch name we'll turn into a worktree dir + a git ref: the `nucleic/<slug>` shape, whose
-    /// slug must be a safe component. Rejects anything else (arbitrary refs / traversal).
-    static func isSafeBranch(_ branch: String) -> Bool {
-        guard branch.hasPrefix("nucleic/") else { return false }
-        let slug = String(branch.dropFirst("nucleic/".count))
-        return isSafePathComponent(slug)
-    }
-
-    private func fileName(for kind: TransferItemKind) -> String {
-        switch kind {
-        case .bundle: "session.bundle"
-        case .transcript: "transcript.jsonl"
-        case .nativeTranscript: "native.jsonl"
+    private func fileName(for identity: TransferItemIdentity) -> String {
+        switch identity {
+        case .legacy(.bundle): "session.bundle"
+        case .legacy(.transcript): "transcript.jsonl"
+        case .legacy(.nativeTranscript): "native.jsonl"
+        case .legacy(let kind): "unsupported-\(kind.rawValue)"
+        case .backendPayload(let itemID): "backend-\(itemID).payload"
         }
     }
 
-    /// The staged-session manifest inside a transfer's staging dir — the JSON-encoded destination
-    /// `Session`, written at `.ready` so a relaunch can recover a stranded inbound transfer.
-    static let stagedManifestName = "staged-session.json"
+    private func rejectChunk(
+        _ chunk: TransferChunk, _ reason: TransferRejectReason, _ message: String
+    ) -> HostMsg {
+        .transferReject(TransferReject(transferID: chunk.transferID, reason: reason, message: message))
+    }
 
-    private func failStaging(_ entry: Staging, _ reason: TransferRejectReason, _ message: String) -> [HostMsg] {
+    private func failStaging(
+        _ entry: Staging, _ reason: TransferRejectReason, _ message: String
+    ) async -> [HostMsg] {
         for handle in entry.handles.values { try? handle.close() }
+        if let manifest = entry.manifest, let payloadDelegate {
+            try? await payloadDelegate.discardTransferredSession(TransferDestinationDiscard(
+                manifest: manifest, reason: .verificationFailed, discardedAt: now()))
+        }
         try? FileManager.default.removeItem(at: entry.dir)
         staging[entry.offer.transferID] = nil
-        Task { [store, id = entry.offer.transferID] in try? await store.clearTransfer(transferID: id) }
-        return [.transferReject(TransferReject(transferID: entry.offer.transferID, reason: reason, message: message))]
+        try? await persistence.clearTransfer(transferID: entry.offer.transferID)
+        return [.transferReject(TransferReject(
+            transferID: entry.offer.transferID, reason: reason, message: message))]
     }
+
+    private func loadManifest(at directory: URL) -> TransferStagedSessionManifest? {
+        guard let data = try? Data(contentsOf: directory.appendingPathComponent(Self.stagedManifestName))
+        else { return nil }
+        let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
+        return try? decoder.decode(TransferStagedSessionManifest.self, from: data)
+    }
+
+    private func validateDescriptors(_ descriptors: [TransferBackendPayloadDescriptor]) -> Bool {
+        guard descriptors.count <= 64 else { return false }
+        var itemIDs: Set<String> = []
+        for descriptor in descriptors {
+            guard Self.isSafeOpaqueItemID(descriptor.itemID), itemIDs.insert(descriptor.itemID).inserted,
+                  descriptor.payloadVersion > 0, descriptor.metadata.count <= 64 * 1024,
+                  descriptor.byteCount >= 0, descriptor.chunkCount > 0,
+                  Self.isSHA256(descriptor.sha256)
+            else { return false }
+        }
+        return true
+    }
+
+    static func isSafeOpaqueItemID(_ value: String) -> Bool {
+        guard !value.isEmpty, value.utf8.count <= 128, value.utf8.allSatisfy({ $0 < 128 }) else {
+            return false
+        }
+        return isSafePathComponent(value)
+    }
+
+    static func isSafePathComponent(_ value: String) -> Bool {
+        guard !value.isEmpty, value.count <= 255, value != ".", value != ".." else { return false }
+        if value.hasPrefix(".") || value.hasPrefix("-") { return false }
+        if value.contains("/") || value.contains("\\") || value.contains("\0") || value.contains("..") {
+            return false
+        }
+        let allowed = CharacterSet(charactersIn:
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.")
+        return value.unicodeScalars.allSatisfy { allowed.contains($0) }
+    }
+
+    static func isSafeBranch(_ branch: String) -> Bool {
+        guard branch.hasPrefix("nucleic/") else { return false }
+        return isSafePathComponent(String(branch.dropFirst("nucleic/".count)))
+    }
+
+    private static func isSHA256(_ value: String) -> Bool {
+        value.utf8.count == 64 && value.utf8.allSatisfy {
+            ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102)
+        }
+    }
+
+    static let stagedManifestName = "staged-session.json"
 }

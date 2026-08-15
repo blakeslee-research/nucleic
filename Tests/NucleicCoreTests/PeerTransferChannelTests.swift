@@ -96,12 +96,17 @@ import NucleicProtocol
         let destProject = Project(id: .generate(), name: "dest", rootPath: destRoot, defaultBranch: "main", createdAt: now)
         let destStore = try GRDBMetadataStore(path: nil)
         try await destStore.saveProject(destProject)
-        let env = SessionTransferTests.FakeImportEnvironment(
-            project: destProject,
-            transcriptsDir: URL(fileURLWithPath: destContainer).appendingPathComponent("sessions"),
-            nativeRoot: nil, onActivate: { _ in })
+        let transcriptsRoot = URL(fileURLWithPath: destContainer).appendingPathComponent("sessions")
+        let destinationDelegate = SessionTransferTests.PayloadDelegate(
+            destinationProject: TransferDestinationProject(
+                projectID: destProject.id, root: URL(fileURLWithPath: destProject.rootPath),
+                defaultBranch: destProject.defaultBranch.value,
+                worktreeBase: URL(fileURLWithPath: destProject.resolvedWorktreeBase),
+                transcriptsRoot: transcriptsRoot))
         let importer = SessionTransferImporter(
-            store: destStore, worktrees: GitWorktreeManager(), environment: env,
+            persistence: SessionMetadataTransferPersistence(destStore),
+            repository: WorktreeTransferRepository(GitWorktreeManager()),
+            payloadDelegate: destinationDelegate,
             stagingRoot: URL(fileURLWithPath: destContainer).appendingPathComponent("xfer-dest"),
             now: { self.now })
         let bridge = ImporterBridge(importer: importer)
@@ -134,19 +139,37 @@ import NucleicProtocol
 
         // Drive the transfer through the real PeerClient channel.
         let channel = try #require(await peerClient.openTransferChannel(to: destDeviceID))
-        let package = try SessionHydrangeaCopy.prepare(
-            transferID: "xfer-1", session: session, project: project,
-            projectDescriptor: ProjectDescriptor(
+        let leaseID = UUID()
+        let sourceDelegate = SessionTransferTests.PayloadDelegate(sourceLease: TransferSourceLease(
+            leaseID: leaseID, transferID: "xfer-1",
+            record: SessionTransferRecord(
+                sessionID: session.id, backend: session.backend, backendSessionID: nil,
+                title: session.title, branch: wt.branch, baseSHA: wt.baseSHA,
+                model: session.model, effort: session.effort, lastSeq: session.lastSeq,
+                createdAt: session.createdAt),
+            project: ProjectDescriptor(
                 projectID: project.id, name: project.name, rootCommitSHA: nil,
                 normalizedRemote: nil, defaultBranch: "main"),
-            worktree: wt, transcriptURL: transcript, nativeTranscriptURL: nil,
-            branchTipSHA: tip, transcriptHeaderVersion: SessionHeader.currentVersion,
+            worktree: TransferSourceWorktreeFacts(
+                projectRoot: URL(fileURLWithPath: project.rootPath),
+                worktree: URL(fileURLWithPath: wt.path), branch: wt.branch,
+                baseSHA: wt.baseSHA, branchTipSHA: tip,
+                availableBaseSHAs: [wt.baseSHA, tip]),
+            payloads: TransferPayloadInventory(
+                transcript: TransferTranscriptSource(
+                    sourceURL: transcript, headerVersion: SessionHeader.currentVersion),
+                backendPayloads: []),
             stagingRoot: URL(fileURLWithPath: repo.container).appendingPathComponent("xfer-src"),
-            worktrees: wm)
+            quiesce: TransferSourceQuiesceProof(
+                leaseID: leaseID, sessionID: session.id, reservedAt: now,
+                detachedAt: now, committedAt: now, committedHeadSHA: tip,
+                disposition: .committedWithoutMerge)))
         let coordinator = SessionTransferCoordinator(
-            session: session, project: project, worktree: wt, destinationDeviceID: destDeviceID,
-            package: package, channel: channel, store: srcStore, worktrees: wm)
-        try await coordinator.run(now: now)
+            request: TransferRequest(sessionID: session.id, destinationDeviceID: destDeviceID),
+            transferID: "xfer-1", payloadDelegate: sourceDelegate, channel: channel,
+            persistence: SessionMetadataTransferPersistence(srcStore),
+            repository: WorktreeTransferRepository(wm))
+        _ = try await coordinator.run(now: now)
         await peerClient.closeTransferChannel(to: destDeviceID)
 
         // Source tombstoned; destination has the live session.

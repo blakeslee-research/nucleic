@@ -44,7 +44,7 @@ public enum SessionTransferState: String, Sendable, Codable {
 }
 
 /// One row of the `session_transfer` table — the persisted transfer lock (mesh P5).
-public struct SessionTransferLock: Sendable, Equatable {
+public struct SessionTransferLock: Codable, Sendable, Equatable {
     public let transferID: String
     public let sessionID: SessionID
     public let direction: TransferDirection
@@ -53,6 +53,10 @@ public struct SessionTransferLock: Sendable, Equatable {
     public var state: SessionTransferState
     public let createdAt: Date
     public var updatedAt: Date
+
+    private enum CodingKeys: String, CodingKey {
+        case transferID, sessionID, direction, peerDeviceID, state, createdAt, updatedAt
+    }
 
     public init(
         transferID: String, sessionID: SessionID, direction: TransferDirection,
