@@ -1,8 +1,29 @@
-// Extraction shim: copies only TransferReply and TransferChannel from
-// Sources/NucleicCore/Transfer/TransferChannel.swift. The rest of the origin imports Crypto and
-// app-owned transfer environment types, while PeerClient needs only this channel surface.
 import Foundation
 import HydrangeaProtocol
+
+#if canImport(CryptoKit)
+import CryptoKit
+#else
+import Crypto
+#endif
+
+/// SHA-256 hex of some bytes — the transfer manifest's per-item integrity check.
+enum TransferHash {
+    static func sha256Hex(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Stream a file through SHA-256 without loading it whole (transcripts/bundles can be large).
+    static func sha256Hex(ofFileAt url: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty {
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+}
 
 /// A reply the source coordinator observes from the destination during a transfer. The
 /// production adapter maps `SyncClient.Event` transfer cases (and connection loss) onto these;
@@ -25,3 +46,6 @@ public protocol TransferChannel: Sendable {
     func send(_ msg: ClientMsg) async
     func replies() -> AsyncStream<TransferReply>
 }
+
+
+// MARK: - Transfer DTO contract

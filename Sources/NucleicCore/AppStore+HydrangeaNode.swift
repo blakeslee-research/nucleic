@@ -79,7 +79,8 @@ extension AppStore {
             host: self,
             durability: self,
             credentials: self,
-            intelligence: HydrangeaAppStoreIntelligenceExecutor(store: self))
+            intelligence: HydrangeaAppStoreIntelligenceExecutor(store: self),
+            transferPayloads: self)
         let selectedDurabilityRoute = hydrangeaDurabilityRoute
         let liveDurabilityFactory = HydrangeaDurabilityRuntimeFactory.live
         let durabilityRuntimeFactory = HydrangeaDurabilityRuntimeFactory {
@@ -89,6 +90,7 @@ extension AppStore {
                 "The node Hydrangea service is unavailable under compatibility durability")
             return try liveDurabilityFactory.makeRuntime(root, escrow, ownerDeviceID)
         }
+        let transfer = hydrangeaNodeTransferDependencies()
         let liveDependencies = HydrangeaNodeServerDependencies(
             identityLoader: .live,
             pairedStoreFactory: .live,
@@ -107,6 +109,12 @@ extension AppStore {
             durabilityRuntimeFactory: durabilityRuntimeFactory,
             durabilityEscrow: .live,
             ownerDeviceIDProvider: hydrangeaOwnerDeviceIDProvider,
+            transferPersistence: transfer.persistence,
+            transferRepository: transfer.repository,
+            transferMirrorSource: transfer.mirrorSource,
+            transferClaimProjection: self,
+            transferTransport: HydrangeaNodeTransferTransport(),
+            transferStagingRoot: transfer.stagingRoot,
             // BORROWED, never constructed (HYDRANGEA_SDK_DESIGN §3.2): the app's single
             // `HydrangeaLockManager` is what makes LOCKING §11 `reservedBySession` re-entrancy work
             // across two Orchestra siblings, so the node must arbitrate on the very same table the
@@ -191,6 +199,10 @@ extension AppStore {
                 // Both local production and a completed generation-scoped peer observe can
                 // satisfy a release fence. Wire fan-out remains wholly inside the node.
                 await recheckHydrangeaLockFences()
+            case .transferClaimsChanged:
+                // The synchronous projection port installed the snapshot before this diagnostic
+                // event was yielded. There is deliberately no second asynchronous state write.
+                break
             }
         }
 

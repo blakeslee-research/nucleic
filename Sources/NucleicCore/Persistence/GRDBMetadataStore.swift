@@ -4,7 +4,7 @@ import GRDB
 /// GRDB-backed `SessionMetadataStore` (RUNTIME §4). WAL-mode SQLite on disk;
 /// an in-memory queue for tests. Named to avoid clashing with GRDB's own
 /// `Database` type used inside the read/write closures.
-public final class GRDBMetadataStore: SessionMetadataStore {
+public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPersistence {
     /// Internal (not private) so same-module extensions in sibling files — e.g. the cast table
     /// (`GRDBMetadataStore+Cast.swift`) — share the one connection/migration lifecycle.
     let writer: any DatabaseWriter
@@ -628,7 +628,7 @@ public final class GRDBMetadataStore: SessionMetadataStore {
 
     public func transfer(transferID: String) async throws -> SessionTransferLock? {
         try await writer.read { db in
-            try TransferRow.fetchOne(db, key: transferID)?.toLock()
+            try TransferRow.fetchOne(db, key: transferID).map { try $0.toLock() }
         }
     }
 
@@ -637,14 +637,38 @@ public final class GRDBMetadataStore: SessionMetadataStore {
             try TransferRow
                 .filter(Column("session_id") == sessionID.rawValue)
                 .fetchAll(db)
-                .map { $0.toLock() }
+                .map { try $0.toLock() }
                 .first { $0.state.isActive }
         }
     }
 
     public func allActiveTransfers() async throws -> [SessionTransferLock] {
         try await writer.read { db in
-            try TransferRow.fetchAll(db).map { $0.toLock() }.filter { $0.state.isActive }
+            try TransferRow.fetchAll(db).map { try $0.toLock() }.filter { $0.state.isActive }
+        }
+    }
+
+    public func sourceRecoveryFacts(
+        transferID: String
+    ) async throws -> TransferSourceRecoveryFacts? {
+        try await writer.read { db in
+            guard let transferRow = try TransferRow.fetchOne(db, key: transferID) else { return nil }
+            let lock = try transferRow.toLock()
+            guard lock.direction == .outbound, lock.state == .tombstoned,
+                  let session = try SessionRow.fetchOne(db, key: lock.sessionID.rawValue),
+                  let project = try ProjectRow.fetchOne(db, key: session.project_id),
+                  let worktreePath = session.worktree_path,
+                  let branch = session.branch,
+                  let baseSHA = session.base_sha
+            else { return nil }
+            return TransferSourceRecoveryFacts(
+                transferID: lock.transferID, sessionID: lock.sessionID,
+                destinationDeviceID: lock.peerDeviceID,
+                originProjectID: ProjectID(rawValue: session.project_id),
+                projectRoot: URL(fileURLWithPath: project.root_path),
+                worktree: TransferStagedWorktree(
+                    path: URL(fileURLWithPath: worktreePath), branch: branch, baseSHA: baseSHA),
+                tombstonedAt: lock.updatedAt)
         }
     }
 
@@ -661,6 +685,32 @@ public final class GRDBMetadataStore: SessionMetadataStore {
         }
     }
 
+    public func tombstoneSource(_ request: TransferSourceTombstoneRequest) async throws {
+        try await writer.write { db in
+            try db.execute(
+                sql: """
+                    UPDATE session
+                    SET archived = 1, archived_at = ?, moved_to_device_id = ?, moved_at = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                arguments: [
+                    request.tombstonedAt,
+                    request.destinationDeviceID,
+                    request.tombstonedAt,
+                    request.tombstonedAt,
+                    request.sessionID.rawValue,
+                ])
+            try db.execute(
+                sql: "UPDATE session_transfer SET state = ?, updated_at = ? WHERE transfer_id = ?",
+                arguments: [
+                    SessionTransferState.tombstoned.rawValue,
+                    request.tombstonedAt,
+                    request.transferID,
+                ])
+        }
+    }
+
     public func activateTransferredSession(_ session: Session, transferID: String) async throws {
         try await writer.write { db in
             // Idempotent: if the session already exists (a re-delivered commit), leave it and just
@@ -673,9 +723,55 @@ public final class GRDBMetadataStore: SessionMetadataStore {
                 arguments: [SessionTransferState.activated.rawValue, session.updatedAt, transferID])
         }
     }
+
+    public func activateDestination(_ activation: TransferDestinationActivation) async throws {
+        let session = Self.session(from: activation)
+        try await writer.write { db in
+            if try SessionRow.fetchOne(db, key: session.id.rawValue) == nil {
+                try SessionRow(session).insert(db)
+            }
+            try db.execute(
+                sql: "UPDATE session_transfer SET state = ?, updated_at = ? WHERE transfer_id = ?",
+                arguments: [
+                    SessionTransferState.activated.rawValue,
+                    activation.activatedAt,
+                    activation.manifest.transferID,
+                ])
+        }
+    }
+
+    private static func session(from activation: TransferDestinationActivation) -> Session {
+        let manifest = activation.manifest
+        return Session(
+            id: manifest.record.sessionID,
+            projectID: manifest.project.projectID,
+            backend: manifest.record.backend,
+            backendSessionID: manifest.effectiveBackendSessionID,
+            title: manifest.record.title,
+            status: activation.status == .awaitingInput ? .awaitingInput : .idle,
+            worktreePath: manifest.worktree.path.path,
+            branch: manifest.worktree.branch,
+            baseSHA: manifest.worktree.baseSHA,
+            model: manifest.record.model,
+            effort: manifest.record.effort,
+            lastSeq: manifest.record.lastSeq,
+            revertEpoch: manifest.revertEpoch,
+            transcriptPath: manifest.transcriptURL.path,
+            nativeTranscriptPath: manifest.nativeTranscriptPath,
+            arrivedFromDeviceID: manifest.sourceDeviceID,
+            arrivedAt: activation.activatedAt,
+            hydrangeaOriginDeviceID: manifest.record.hydrangeaOriginDeviceID,
+            createdAt: manifest.record.createdAt,
+            updatedAt: activation.activatedAt)
+    }
 }
 
 // MARK: - Row records (1:1 with columns; converted to/from domain types)
+
+private enum TransferRowDecodeError: Error {
+    case unknownDirection(String)
+    case unknownState(String)
+}
 
 private struct TransferRow: Codable, FetchableRecord, PersistableRecord {
     static let databaseTableName = "session_transfer"
@@ -697,13 +793,19 @@ private struct TransferRow: Codable, FetchableRecord, PersistableRecord {
         updated_at = lock.updatedAt
     }
 
-    func toLock() -> SessionTransferLock {
-        SessionTransferLock(
+    func toLock() throws -> SessionTransferLock {
+        guard let decodedDirection = TransferDirection(rawValue: direction) else {
+            throw TransferRowDecodeError.unknownDirection(direction)
+        }
+        guard let decodedState = SessionTransferState(rawValue: state) else {
+            throw TransferRowDecodeError.unknownState(state)
+        }
+        return SessionTransferLock(
             transferID: transfer_id,
             sessionID: SessionID(rawValue: session_id),
-            direction: TransferDirection(rawValue: direction) ?? .outbound,
+            direction: decodedDirection,
             peerDeviceID: peer_device_id,
-            state: SessionTransferState(rawValue: state) ?? .offering,
+            state: decodedState,
             createdAt: created_at,
             updatedAt: updated_at)
     }

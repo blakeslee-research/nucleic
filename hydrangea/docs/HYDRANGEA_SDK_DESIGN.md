@@ -346,6 +346,38 @@ are SDK-internal (§5.4).
 > backend-payload item (not a raw-string kind); the source-lease and destination-activation DTO
 > design remains phase-4 work.
 
+*(As-built, 2026-08-15 — a plain factual update, no design change. Phase 4 shipped the delegate at
+`Sources/NucleicCore/Transfer/HydrangeaTransferPayloadDelegate.swift:4` (twin
+`hydrangea/Sources/HydrangeaTransfer/HydrangeaTransferPayloadDelegate.swift:4`) as **seven**
+methods, against the six clauses of the prose list above:
+`acquireTransferSourceLease(_: TransferSourceLeaseRequest) -> TransferSourceLeaseAcquisition`,
+`releaseTransferSourceLease(_: TransferSourceLeaseRelease)`,
+`resolveTransferDestinationProject(_: TransferDestinationProjectRequest) ->
+TransferDestinationProjectResolution`,
+`resolveTransferPayloadDestinations(_: TransferPayloadDestinationBatchRequest) ->
+TransferPayloadDestinationBatchResult`,
+`finalizeRecoveredTransfer(_: TransferSourceRecoveryFinalize)`,
+`activateTransferredSession(_: TransferDestinationActivation)`, and
+`discardTransferredSession(_: TransferDestinationDiscard) throws`. The naming differences are
+deliberate. **Quiesce / detach / restore / finalize are not separate calls**: they collapse into
+the lease pair, because a source that has quiesced but not yet been told the outcome is exactly the
+state a separate call would leave unrepresentable. The acquisition carries the quiesce evidence
+(`TransferSourceQuiesceProof`, `TransferQuiesceDisposition`) and the enumerated artifacts
+(`TransferPayloadInventory`, `TransferBackendPayloadSource`, `TransferTranscriptSource`), and
+release carries a closed three-state `TransferSourceReleaseOutcome` — `.restore` / `.finalize` /
+`.committedButUnconfirmed` — so the source can only land in a state the 2PC admits.
+"Enumerate backend-native artifacts" is therefore part of the acquisition result, and "produce a
+transferable session/project descriptor" is `TransferSourceWorktreeFacts` plus
+`TransferDestinationProject` rather than a standalone method. `finalizeRecoveredTransfer(_:)` is
+the addition beyond the sketch (supervisor-approved, 2026-08-15): after a relaunch there is no
+lease ID and no detached-controller context to release, so it is idempotent app-side bookkeeping
+driven by DTO-only recovery facts — see §5.4. All of these DTOs are `Codable, Sendable, Equatable`
+in `HydrangeaTransferDTOs.swift`. The 2PC engine and the mirror fast path stayed SDK-internal as
+promised: the mirror seam is the `package`-scoped `HydrangeaTransferMirrorSource` (`:23` of the
+delegate file), which never crosses the public facade. The REVIEW's wire blocker above is closed —
+`TransferItemKind.backendPayload` is the versioned opaque item
+(`Sources/NucleicProtocol/Sync/TransferMessages.swift:34`) and the format gate is hard v2 (§5.4).)*
+
 **Deliberately not delegates.** Lock authority answering (`AppStore.swift:19018–19104`, re-anchored
 2026-08-15 from `:17554–17601`) becomes SDK-internal end-to-end (decision 16) — the app only
 observes fold state for UI (`hydrangeaLockFold`, `AppStore.swift:7071`, re-anchored from `:6312`). Head broadcasting, roster merge, transcript-revert
@@ -578,12 +610,126 @@ health rows from diagnostics.
 **Files** (from `Sources/NucleicCore/Transfer/`): `SessionCopy.swift` (type
 `SessionHydrangeaCopy`), `SessionTransferCoordinator.swift`, `SessionTransferImporter.swift`,
 `TransferChannel.swift`, `TransferClassifier.swift`, `TransferGit.swift`.
+*(File list re-anchored 2026-08-15 to the as-built target. `HydrangeaTransfer` ships **12 files**:
+the five above that stayed (`SessionCopy.swift`, `SessionTransferCoordinator.swift`,
+`SessionTransferImporter.swift`, `TransferChannel.swift`, `TransferClassifier.swift`), plus
+`SessionTransferLock.swift` — which **moved out of `Sources/NucleicCore/Persistence/` into
+`Sources/NucleicCore/Transfer/`** in the same change — `TransferRepository.swift`, and the five
+new engine files `HydrangeaTransferEngine.swift`, `HydrangeaTransferDTOs.swift`,
+`HydrangeaTransferPayloadDelegate.swift`, `HydrangeaTransferPersistence.swift` and
+`HydrangeaTransferClaimAuthority.swift`. `TransferGit.swift` is the one listed file that did
+**not** land here: it is a git helper with no transfer-engine dependency and went to
+`hydrangea/Sources/HydrangeaCore/Support/TransferGit.swift`. `TransferChannel.swift` shrank to the
+51-line protocol plus `TransferHash`; the concrete channel is `PeerClientTransferChannel` in the
+mesh target (`Sources/NucleicCore/Sync/PeerClient.swift:1595`, twin
+`hydrangea/Sources/HydrangeaMesh/PeerClient.swift:1596`).)*
 **Refactor.** Backend-specific payload enumeration extracts to
-`HydrangeaTransferPayloadDelegate` (decision 13); worktree quiescing ("never mid-transfer",
-`AppStore.swift:16064`) becomes a node-mediated claim so durability and transfer cannot race;
+`HydrangeaTransferPayloadDelegate` (decision 13); worktree quiescing ("never mid-transfer")
+becomes a node-mediated claim so durability and transfer cannot race;
 the importer's app-side session-adoption step becomes a delegate callback.
+*(Citation re-anchored 2026-08-15 to the post-Phase-4 tree; the pre-implementation value was
+`AppStore.swift:16064`. The quiescing site is now `hydrangeaCapturableSessionInputs()`
+(`AppStore.swift:17218`), which skips claimed sessions at `:17229`, `:17232` and `:17245`; the
+predicate is `sessionIsTransferClaimed(_:)` (`AppStore.swift:2073`) reading the synchronous
+main-actor projection `transferClaimSnapshot` (`:2070`), published by `publishTransferClaims(_:)`
+(`:18166`). The same predicate now guards every other never-mid-transfer site — `:3804`, `:7177`,
+`:8406`, `:9031`, `:12426`, `:18964`, `:19109`, `:19210`, `:19296`, `:19315` and `:19471` — in
+place of the deleted `transferringSessions` set.)*
 **Ships:** transfer engine in SDK, driven end-to-end from the node; **Nucleic after:** transfer
 UI only (progress from `events`).
+
+**Status (executed 2026-08-15).** Phase 4 landed across five commits: `bcdc27b13` (stage W, wire
+v2), `9f807813d` (owner's mid-outage checkpoint, in ancestry), `947a2065d` (stage R, DTO refactor +
+payload delegate + `AppStore` integration), `7b3c24a6b` (stages C+P, atomic: node-mediated transfer
+claim, node engine hosting, and the `HydrangeaTransfer` target) and `12416fac1` (adversarial
+verification fixes, including two claim-lifecycle repairs — a claim is no longer released while the
+durable transfer journal is still active, and recovery reconciles retained in-memory claims against
+the refreshed durable lock set so an orphaned claim cannot outlive its transfer).
+
+Two owner decisions governed the execution:
+
+- **Refactor-in-place-then-copy**, resolving the collision between §5's standing exception (the
+  `Transfer/` "move" *copies*, leaving the monorepo copy live) and this phase's refactor mandate.
+  A refactor cannot be applied twice independently without drift, so the monorepo was refactored
+  first and the package twin copied from it byte-convergent, rather than refactoring both sides or
+  copying first and refactoring the copy. The convergence gate (`tools/hydrangea-convergence/`) was
+  green throughout and reports **223 PASS, 0 DRIFT, 223 checked (0 missing, 0 unmapped); 12
+  documented exclusions** at this commit.
+- **A HARD v2 transfer format.** `SessionTransferFormat.version` is `2`
+  (`Sources/NucleicProtocol/Sync/TransferMessages.swift:16–18`) and the versioned opaque
+  backend-payload item ships as `TransferItemKind.backendPayload` (`:34`) with per-item resume
+  cursors (`TransferBackendPayloadResume`, `:151`) — closing the §3.3 REVIEW's closed-enum gap.
+  There is **no downgrade path**: a v1 destination rejects a v2 offer cleanly at the format gate
+  with `unsupportedFormat`, and the source renders the source-owned upgrade message
+  (`TransferRejectReason.unsupportedFormatSourceMessage`, `:91`, used at
+  `SessionTransferCoordinator.swift:329`). Frozen-v1 rejection is pinned by
+  `Tests/NucleicProtocolTests/WireMessageTests.swift:578–579`.
+
+The engine is **node-hosted under `.replicationProducer`** and rides the existing selector rather
+than introducing one — the same ride-the-selector pattern §5.7 established for lock authority.
+`HydrangeaNode` owns the `HydrangeaTransferEngine` and its `HydrangeaTransferClaimAuthority`
+(`Sources/NucleicCore/Node/HydrangeaNode.swift:136`, twin
+`hydrangea/Sources/HydrangeaNode/HydrangeaNode.swift:137`), and `AppStore` dispatches every
+transfer entry point on `hydrangeaDurabilityRoute` (assigned from the launch-immutable rollout at
+`AppStore.swift:3116–3120`): `.node` under `.replicationProducer`, `.compatibilityService` under
+`.legacy`/`.server`/`.client`. The compatibility arm runs **the same engine type** from an
+app-owned dependency set (`compatibilityTransferEngine()`, `AppStore.swift:18598`), so the two
+routes are byte-equivalent by construction rather than by parallel maintenance; the route branches
+are at `AppStore.swift:18843`, `:18854`, `:18863`, `:18873` (inbound offer/chunk/commit/cancel) and
+`:19118–19123` (outbound). Because the launch selector is immutable, the two claim authorities can
+never overlap.
+
+The transfer claim is the **node-mediated writer/read-lease**: `HydrangeaTransferClaimAuthority`
+(`Sources/NucleicCore/Transfer/HydrangeaTransferClaimAuthority.swift:53`, twin
+`hydrangea/Sources/HydrangeaTransfer/HydrangeaTransferClaimAuthority.swift:53`) is FIFO and
+writer-preferred — durability captures are readers, session moves are writers, and a queued writer
+immediately closes admission to later readers for its session, which is what makes "durability and
+transfer cannot race" enforceable rather than advisory. Its `HydrangeaTransferClaimSnapshot` is
+projected **synchronously** into `AppStore` through `HydrangeaTransferClaimProjection`
+(same file, `:6`): the projection must not return until every main-actor guard can observe the
+supplied revision, so the app's guards are the safety read and node events are only a redundant
+observable mirror. `HydrangeaTransferEngine.start()` bootstraps the authority from the durable
+locks before the selected durability producer starts.
+
+Transport: a **permanent, generation-scoped** `HydrangeaNodeTransferTransport`
+(`Sources/NucleicCore/Node/Client/HydrangeaClientRuntime.swift:13`, twin
+`hydrangea/Sources/HydrangeaNode/Client/HydrangeaClientRuntime.swift:15`) binds directly to the
+committed node client — installed at the client commit point
+(`Node/Client/HydrangeaClientLifecycle.swift:160`) and retired with that generation (`:310`), never
+calling through the legacy selector helper. It replaced the compatibility-lease transfer path on
+the node route. The lease's four transfer methods
+(`Node/Client/HydrangeaClientCompatibilityLease.swift:79–103`) survive only to feed the
+compatibility engine's transport closure through `routedPeerOpenTransferIfCapable(_:)`
+(`AppStore.swift:17640`). That helper's second arm still names `.replicationProducer` alongside
+`.client` (`:17656–17662`), but on `.replicationProducer` the compatibility engine is never
+dispatched to at all, so the arm is unreachable there and the node route holds no dependency on the
+lease — **selector retirement deletes that adapter cleanly**.
+
+Also shipped, as a supervisor-approved addition to the ported surface: **DTO-only recovery facts
+plus an idempotent recovery-finalize** for post-relaunch `committedButUnconfirmed` recovery. A
+relaunched process holds no lease ID and no detached-controller context, so live-lease release
+cannot express the finalize; `TransferSourceRecoveryFacts`
+(`Sources/NucleicCore/Transfer/HydrangeaTransferPersistence.swift:55`) is read back from
+persistence (`:13`) and projected to `TransferSourceRecoveryFinalize` (`:33`) by
+`finalization(confirmedAt:)` (`:83`), which drives
+`HydrangeaTransferPayloadDelegate.finalizeRecoveredTransfer(_:)` (`:18` of
+`HydrangeaTransferPayloadDelegate.swift`). It is deliberately separate from
+`releaseTransferSourceLease(_:)` and safe to call more than once.
+
+**SessionTransferLock's §3.4 obligation is discharged here.** §3.4 lists `SessionTransferLock`
+among the shapes that were `Sendable`-only and must gain stable coding keys and fixtures before
+being exposed as SDK vocabulary; because the type moved into `HydrangeaTransfer` in this phase, the
+obligation landed with it rather than in a separate §3.4 pass. It is now
+`Codable, Sendable, Equatable` (`Sources/NucleicCore/Transfer/SessionTransferLock.swift:47`, twin
+`hydrangea/Sources/HydrangeaTransfer/SessionTransferLock.swift:47`) with its keys pinned by an
+exact-JSON assertion rather than a fixture file —
+`HydrangeaTransferDTOCodingTests.sessionTransferLockHasPinnedStableJSONKeys`
+(`hydrangea/Tests/HydrangeaTransferTests/HydrangeaTransferDTOCodingTests.swift:10`, monorepo twin
+`Tests/NucleicCoreTests/HydrangeaTransferDTOCodingTests.swift`), which round-trips the encoded form
+and so fails on any key rename or reordering. The same suite pins
+`HydrangeaTransferClaimSnapshot` and the three-state `TransferSourceReleaseOutcome` tags. The
+`fixtures/protocol-abi/v1/` corpus remains the wire-ABI guard (§3.5) and is unchanged by this: it
+covers the frozen v1 transfer messages, not the SDK-facing DTOs.
 
 ### 5.5 Mirroring → `HydrangeaMirror`
 

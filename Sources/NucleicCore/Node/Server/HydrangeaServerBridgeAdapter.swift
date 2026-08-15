@@ -7,6 +7,7 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
     private weak var node: HydrangeaNode?
     private let generationID: UInt64
     private let compatibilityBridge: any SyncHostBridge
+    private let transferPayloadsAvailable: Bool
     private let broadcastLock = NSLock()
     private let broadcastStream: AsyncStream<HostBroadcast>
     private let broadcastContinuation: AsyncStream<HostBroadcast>.Continuation
@@ -17,12 +18,14 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
     init(
         node: HydrangeaNode,
         generationID: UInt64,
-        compatibilityBridge: any SyncHostBridge
+        compatibilityBridge: any SyncHostBridge,
+        transferPayloadsAvailable: Bool
     ) {
         let channel = AsyncStream<HostBroadcast>.makeStream()
         self.node = node
         self.generationID = generationID
         self.compatibilityBridge = compatibilityBridge
+        self.transferPayloadsAvailable = transferPayloadsAvailable
         self.broadcastStream = channel.stream
         self.broadcastContinuation = channel.continuation
         self.compatibilityBroadcastPump = Task { [weak self, compatibilityBridge] in
@@ -39,9 +42,11 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
         get async {
             let base = await compatibilityBridge.capabilities
             guard let enabled = await node?.directPathEnabled(generationID: generationID) else {
-                return base
+                return base.replacingTransferEnabled(transferPayloadsAvailable)
             }
-            return base.replacingDirectPathEnabled(enabled)
+            return base.replacingNodeCapabilities(
+                directPathEnabled: enabled,
+                transferEnabled: transferPayloadsAvailable)
         }
     }
     var hostKind: PeerKind { get async { await compatibilityBridge.hostKind } }
@@ -285,18 +290,36 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
     func receiveTransferOffer(
         _ offer: TransferOffer, from deviceID: String
     ) async -> [HostMsg] {
-        await compatibilityBridge.receiveTransferOffer(offer, from: deviceID)
+        if await node?.durabilityIsNodeOwned == true {
+            return await node?.receiveTransferOffer(offer, from: deviceID) ?? []
+        }
+        return await compatibilityBridge.receiveTransferOffer(offer, from: deviceID)
     }
     func receiveTransferChunk(_ chunk: TransferChunk) async -> [HostMsg] {
-        await compatibilityBridge.receiveTransferChunk(chunk)
+        if await node?.durabilityIsNodeOwned == true {
+            return await node?.receiveTransferChunk(chunk) ?? []
+        }
+        return await compatibilityBridge.receiveTransferChunk(chunk)
     }
     func receiveTransferCommit(_ transferID: String) async -> [HostMsg] {
-        await compatibilityBridge.receiveTransferCommit(transferID)
+        if await node?.durabilityIsNodeOwned == true {
+            return await node?.receiveTransferCommit(transferID) ?? []
+        }
+        return await compatibilityBridge.receiveTransferCommit(transferID)
     }
     func receiveTransferCancel(_ transferID: String) async {
+        if await node?.durabilityIsNodeOwned == true {
+            await node?.receiveTransferCancel(transferID)
+            return
+        }
         await compatibilityBridge.receiveTransferCancel(transferID)
     }
     func transferSession(_ id: SessionID, to destinationDeviceID: String) async throws {
+        if await node?.durabilityIsNodeOwned == true {
+            _ = try await node?.transferSession(TransferRequest(
+                sessionID: id, destinationDeviceID: destinationDeviceID))
+            return
+        }
         try await compatibilityBridge.transferSession(id, to: destinationDeviceID)
     }
     func receiveIntelligenceResult(
@@ -471,14 +494,23 @@ extension HydrangeaNode {
 }
 
 private extension WireCapabilities {
-    func replacingDirectPathEnabled(_ enabled: Bool) -> WireCapabilities {
+    func replacingTransferEnabled(_ enabled: Bool) -> WireCapabilities {
+        replacingNodeCapabilities(
+            directPathEnabled: canDirectConnect,
+            transferEnabled: enabled)
+    }
+
+    func replacingNodeCapabilities(
+        directPathEnabled: Bool,
+        transferEnabled: Bool
+    ) -> WireCapabilities {
         WireCapabilities(
             canModifyToolInput: canModifyToolInput,
             allowAlwaysScopes: allowAlwaysScopes,
             canFetchDiff: canFetchDiff,
             canListPeers: canListPeers,
             canUpdateAddresses: canUpdateAddresses,
-            canReceiveSessionTransfer: canReceiveSessionTransfer,
+            canReceiveSessionTransfer: transferEnabled && canReceiveSessionTransfer,
             canSyncRoster: canSyncRoster,
             canSyncTranscripts: canSyncTranscripts,
             canPushLiveActivity: canPushLiveActivity,
@@ -492,11 +524,11 @@ private extension WireCapabilities {
             canStreamComposer: canStreamComposer,
             canAcknowledgeDispatch: canAcknowledgeDispatch,
             canSyncSettings: canSyncSettings,
-            canDirectConnect: enabled,
+            canDirectConnect: directPathEnabled,
             canBrokerAgentLogin: canBrokerAgentLogin,
             canRevokeCredentials: canRevokeCredentials,
             canResolveProcessStall: canResolveProcessStall,
-            canTransferOnRequest: canTransferOnRequest,
+            canTransferOnRequest: transferEnabled && canTransferOnRequest,
             canServeHydrangea: canServeHydrangea,
             canMarkSessionDone: canMarkSessionDone,
             canRouteIntelligence: canRouteIntelligence)

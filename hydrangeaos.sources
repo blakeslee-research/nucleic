@@ -1,0 +1,5 @@
+Types: deb
+URIs: https://version.blakeslee.xyz/api/packages/blakeslee-research/debian
+Suites: edge
+Components: main
+Signed-By: /usr/share/keyrings/hydrangeaos-archive-keyring.gpg

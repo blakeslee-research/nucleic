@@ -1,5 +1,6 @@
 import Foundation
 import HydrangeaProtocol
+import HydrangeaTransfer
 
 /// Shared vocabulary between the accepting host (`ConnectionHandler`) and the joining client
 /// (`PeerClient`) for the Mac-pairing ceremony.

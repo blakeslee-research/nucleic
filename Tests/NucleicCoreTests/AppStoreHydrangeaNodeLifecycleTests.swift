@@ -588,6 +588,55 @@ struct AppStoreHydrangeaNodeLifecycleTests {
 
     // MARK: - Checkpoint 2c selector matrix
 
+    @Test func clientRouteHostsTransferInCompatibilityEngineOnly() async throws {
+        let runtime = AppHydrangeaNodeRuntime(lanSucceeds: true)
+        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
+            runtime.replaceDependencies(appStore: store, live: live)
+        }
+        defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
+
+        let fixture = try await AppStoreHydrangeaFixture(rollout: .client)
+        defer { fixture.cleanup() }
+        let project = try #require(await fixture.store.addProject(
+            name: "compat-transfer-project", rootPath: fixture.repo.root, defaultBranch: "main"))
+        let movingSession = try await fixture.store.createSession(
+            in: project, title: "compat-moving", prompt: "")
+        await fixture.store.startSyncServer()
+
+        let node = try #require(fixture.store.hydrangeaNode)
+        let client = try #require(runtime.clientRuntime())
+        let sendGate = AppNodeSuspensionGate()
+        let channel = AppNodeTransferChannel(sendGate: sendGate)
+        client.stageTransfer(channel: channel)
+        client.emitPresence([
+            peerPresence(
+                "compat-transfer-peer", label: "Compatibility peer", transport: .lan,
+                canReceiveSessionTransfer: true)
+        ])
+        let move = Task { () -> Error? in
+            do {
+                try await fixture.store.moveSession(movingSession, to: "compat-transfer-peer")
+                return nil
+            } catch {
+                return error
+            }
+        }
+        await channel.sendEntered.waitUntilCount()
+
+        let compatibilityEngine = hydrangeaStoredProperty(
+            fixture.store, "_compatibilityTransferEngine")
+        #expect(compatibilityEngine.found && !compatibilityEngine.isNil)
+        #expect((await node.transferClaimAuthority.snapshot()).sessionIDs.isEmpty)
+        #expect(!(await fixture.store.capturableSessions().map(\.sessionID))
+            .contains(movingSession.rawValue))
+
+        await sendGate.release()
+        #expect(await move.value != nil)
+        #expect((await fixture.store.capturableSessions().map(\.sessionID))
+            .contains(movingSession.rawValue))
+        await fixture.store.stopSyncServer()
+    }
+
     @Test func replicationProducerLifecycleHasSingleOwnersAndRestartKeepsProducer() async throws {
         let projectUUID = UUID()
         let head = appNodeHead(projectUUID: projectUUID, snapshotSeq: 1)
@@ -763,20 +812,33 @@ struct AppStoreHydrangeaNodeLifecycleTests {
 
         await fixture.store.startSyncServer()
         let node = try #require(fixture.store.hydrangeaNode)
+        let bridge = try #require(runtime.serverBridge())
         let durability = try #require(runtime.durability())
         let firstClient = try #require(runtime.clientRuntime())
         let transferGate = AppNodeSuspensionGate()
         let transferChannel = AppNodeTransferChannel(sendGate: transferGate)
         firstClient.stageTransfer(channel: transferChannel)
+        firstClient.emitPresence([
+            peerPresence(
+                "transfer-peer", label: "Transfer peer", transport: .lan,
+                canReceiveSessionTransfer: true)
+        ])
         let move = Task { () -> Error? in
             do {
-                try await fixture.store.moveSession(movingSession, to: "transfer-peer")
+                // This is the bridge entry used by ConnectionHandler's off-loop remote request.
+                // Under node durability it must select the node-hosted source engine.
+                try await bridge.transferSession(movingSession, to: "transfer-peer")
                 return nil
             } catch {
                 return error
             }
         }
         await transferChannel.sendEntered.waitUntilCount()
+        #expect(firstClient.snapshot().transferCapabilityCalls == 1)
+        #expect(firstClient.snapshot().transferOpenCalls == 1)
+        let compatibilityTransferEngine = hydrangeaStoredProperty(
+            fixture.store, "_compatibilityTransferEngine")
+        #expect(compatibilityTransferEngine.found && compatibilityTransferEngine.isNil)
 
         await runtime.clock.waitUntilSleeping(2)
         await runtime.clock.releaseOne(duration: .seconds(10))
@@ -1151,7 +1213,8 @@ struct AppStoreHydrangeaNodeLifecycleTests {
     private func peerPresence(
         _ deviceID: String,
         label: String,
-        transport: SyncTransportHint? = nil
+        transport: SyncTransportHint? = nil,
+        canReceiveSessionTransfer: Bool = false
     ) -> PeerClient.PeerPresence {
         PeerClient.PeerPresence(
             deviceID: deviceID,
@@ -1159,6 +1222,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
             kind: .mac,
             connected: true,
             transport: transport,
+            canReceiveSessionTransfer: canReceiveSessionTransfer,
             canAcknowledgeDispatch: true)
     }
 

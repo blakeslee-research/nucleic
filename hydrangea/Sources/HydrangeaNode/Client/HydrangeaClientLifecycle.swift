@@ -1,6 +1,7 @@
 import Foundation
 import HydrangeaProtocol
 import HydrangeaMesh
+import HydrangeaTransfer
 
 final class HydrangeaCommittedClient: @unchecked Sendable {
     let generationID: UInt64
@@ -158,6 +159,8 @@ extension HydrangeaNode {
         committedClient = committed
         startingClientGenerationID = nil
         nextPeerSequence = 0
+        await serverDependencies.transferTransport.install(
+            runtime: runtime, generationID: generationID)
 
         if serverDependencies.durabilityOwnership == .nodeOwned {
             let replication = HydrangeaReplicationGeneration(
@@ -306,6 +309,8 @@ extension HydrangeaNode {
     }
 
     func stopCommittedClient(_ committed: HydrangeaCommittedClient) async {
+        await serverDependencies.transferTransport.retire(
+            generationID: committed.generationID)
         committed.presenceTask?.cancel()
         committed.lanAddressTask?.cancel()
         committed.tailnetAddressTask?.cancel()

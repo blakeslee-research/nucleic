@@ -41,9 +41,19 @@ let tailnetTarget: Target = .target(
     name: "HydrangeaTailnet",
     dependencies: ["HydrangeaProtocol"] + (tailscaleKitAvailable ? ["TailscaleKit"] : []))
 
+let hydrangeaTransferTarget: Target = .target(
+    name: "HydrangeaTransfer",
+    dependencies: [
+        "HydrangeaProtocol",
+        "HydrangeaCore",
+        .product(
+            name: "Crypto", package: "swift-crypto",
+            condition: .when(platforms: [.linux, .windows])),
+    ])
+
 let hydrangeaMeshTarget: Target = .target(
     name: "HydrangeaMesh",
-    dependencies: ["HydrangeaProtocol", "HydrangeaTailnet"])
+    dependencies: ["HydrangeaProtocol", "HydrangeaTailnet", "HydrangeaTransfer"])
 
 let hydrangeaCoreTarget: Target = .target(
     name: "HydrangeaCore",
@@ -66,6 +76,7 @@ let hydrangeaNodeTarget: Target = .target(
         "HydrangeaMesh",
         "HydrangeaCore",
         "HydrangeaContinuity",
+        "HydrangeaTransfer",
     ])
 
 let protocolTestsTarget: Target = .testTarget(
@@ -87,7 +98,13 @@ let hydrangeaMeshTestsTarget: Target = .testTarget(
 
 let hydrangeaNodeTestsTarget: Target = .testTarget(
     name: "HydrangeaNodeTests",
-    dependencies: ["HydrangeaNode", "HydrangeaProtocol", "HydrangeaCore"])
+    dependencies: [
+        "HydrangeaNode", "HydrangeaProtocol", "HydrangeaCore", "HydrangeaTransfer",
+    ])
+
+let hydrangeaTransferTestsTarget: Target = .testTarget(
+    name: "HydrangeaTransferTests",
+    dependencies: ["HydrangeaTransfer", "HydrangeaProtocol", "HydrangeaCore"])
 
 let package = Package(
     name: "Hydrangea",
@@ -98,6 +115,7 @@ let package = Package(
         .library(name: "HydrangeaMesh", targets: ["HydrangeaMesh"]),
         .library(name: "HydrangeaCore", targets: ["HydrangeaCore"]),
         .library(name: "HydrangeaContinuity", targets: ["HydrangeaContinuity"]),
+        .library(name: "HydrangeaTransfer", targets: ["HydrangeaTransfer"]),
         .library(name: "HydrangeaNode", targets: ["HydrangeaNode"]),
     ],
     dependencies: [
@@ -110,6 +128,7 @@ let package = Package(
     targets: [
         protocolTarget,
         tailnetTarget,
+        hydrangeaTransferTarget,
         hydrangeaMeshTarget,
         hydrangeaCoreTarget,
         hydrangeaContinuityTarget,
@@ -118,6 +137,7 @@ let package = Package(
         hydrangeaTestsTarget,
         hydrangeaMeshTestsTarget,
         hydrangeaNodeTestsTarget,
+        hydrangeaTransferTestsTarget,
     ] + (tailscaleKitAvailable
         ? [.binaryTarget(
             name: "TailscaleKit",

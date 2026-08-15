@@ -8,6 +8,60 @@ enum HydrangeaNodeClientOwnership: Sendable, Equatable {
     case nodeOwned
 }
 
+/// Permanent transfer transport. It binds directly to the currently committed node client and
+/// never calls through the legacy selector helper.
+actor HydrangeaNodeTransferTransport: HydrangeaTransferTransport {
+    private struct Generation {
+        let id: UInt64
+        let runtime: any HydrangeaPeerClientRuntime
+    }
+
+    private var generation: Generation?
+    private var openGenerations: [String: Generation] = [:]
+
+    func install(runtime: any HydrangeaPeerClientRuntime, generationID: UInt64) {
+        generation = Generation(id: generationID, runtime: runtime)
+    }
+
+    func retire(generationID: UInt64) async {
+        guard generation?.id == generationID else { return }
+        generation = nil
+        let retiring = openGenerations.filter { $0.value.id == generationID }
+        for (deviceID, generation) in retiring {
+            openGenerations[deviceID] = nil
+            await generation.runtime.closeTransferChannel(to: deviceID)
+        }
+    }
+
+    func openChannel(to deviceID: String) async -> (any TransferChannel)? {
+        if let stale = openGenerations.removeValue(forKey: deviceID) {
+            await stale.runtime.closeTransferChannel(to: deviceID)
+        }
+        guard let current = generation else { return nil }
+        let peers = await current.runtime.presences()
+        guard generation?.id == current.id,
+              let peer = peers.first(where: { $0.deviceID == deviceID }),
+              peer.connected,
+              peer.kind.canOwnSessions,
+              peer.canReceiveSessionTransfer,
+              await current.runtime.canTransfer(to: deviceID),
+              generation?.id == current.id
+        else { return nil }
+        let channel = await current.runtime.openCompatibilityTransferChannel(to: deviceID)
+        guard generation?.id == current.id else {
+            if channel != nil { await current.runtime.closeTransferChannel(to: deviceID) }
+            return nil
+        }
+        if channel != nil { openGenerations[deviceID] = current }
+        return channel
+    }
+
+    func closeTransferChannel(to deviceID: String) async {
+        guard let opened = openGenerations.removeValue(forKey: deviceID) else { return }
+        await opened.runtime.closeTransferChannel(to: deviceID)
+    }
+}
+
 /// The node-facing subset of `PeerClient`. Keeping the concrete actor behind this seam lets the
 /// portable lifecycle tests suspend handler installation, start, and outbound pairing without
 /// loading Network.framework or exposing a lifecycle-capable client to the app.

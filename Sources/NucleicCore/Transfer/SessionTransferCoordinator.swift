@@ -28,6 +28,7 @@ public actor SessionTransferCoordinator {
     private var package: SessionHydrangeaCopy?
     private var lease: TransferSourceLease?
     private var tombstonedAt: Date?
+    private var sourceWasFinalized = false
 
     private var pending: [TransferReply] = []
     private var waiter: CheckedContinuation<TransferReply?, Never>?
@@ -93,17 +94,20 @@ public actor SessionTransferCoordinator {
                 outcome: .finalize(TransferSourceFinalize(
                     destinationDeviceID: request.destinationDeviceID,
                     tombstonedAt: completion.tombstonedAt, confirmedAt: now))))
-            try? await repository.discardWorktree(sourceDiscardRequest(acquired))
-            try? await persistence.clearTransfer(transferID: transferID)
+            sourceWasFinalized = true
+            try await repository.discardWorktree(sourceDiscardRequest(acquired))
+            try await persistence.clearTransfer(transferID: transferID)
             package?.cleanup()
             return .committed(completion)
         } catch {
             if let committedAt = tombstonedAt {
-                await payloadDelegate.releaseTransferSourceLease(TransferSourceLeaseRelease(
-                    leaseID: acquired.leaseID, transferID: transferID, sessionID: request.sessionID,
-                    outcome: .committedButUnconfirmed(TransferSourceCommittedButUnconfirmed(
-                        destinationDeviceID: request.destinationDeviceID,
-                        tombstonedAt: committedAt, lastFailure: String(describing: error)))))
+                if !sourceWasFinalized {
+                    await payloadDelegate.releaseTransferSourceLease(TransferSourceLeaseRelease(
+                        leaseID: acquired.leaseID, transferID: transferID, sessionID: request.sessionID,
+                        outcome: .committedButUnconfirmed(TransferSourceCommittedButUnconfirmed(
+                            destinationDeviceID: request.destinationDeviceID,
+                            tombstonedAt: committedAt, lastFailure: String(describing: error)))))
+                }
                 throw SessionTransferError.committedButUnconfirmed
             }
             await payloadDelegate.releaseTransferSourceLease(TransferSourceLeaseRelease(
@@ -124,8 +128,13 @@ public actor SessionTransferCoordinator {
         _ = try await package.buildBundle(haveSHAs: accept.haveSHAs)
         try await persistence.updateTransferState(transferID: transferID, to: .streaming, at: now)
         let skipped = Set(accept.skippedBackendPayloadItemIDs)
-        let backendResume = Dictionary(
-            uniqueKeysWithValues: accept.backendPayloadResume.map { ($0.itemID, $0.nextChunkIndex) })
+        var backendResume: [String: Int] = [:]
+        for cursor in accept.backendPayloadResume {
+            guard backendResume[cursor.itemID] == nil else {
+                throw SessionTransferError.unexpectedReply
+            }
+            backendResume[cursor.itemID] = cursor.nextChunkIndex
+        }
         for identity in package.streamOrder {
             switch identity {
             case .legacy(let kind) where accept.alreadyHaveItems.contains(kind): continue
@@ -150,7 +159,6 @@ public actor SessionTransferCoordinator {
 
         await channel.send(.transferCommit(transferID))
         try await expectCommitted()
-        try await persistence.updateTransferState(transferID: transferID, to: .committed, at: now)
         return TransferCompletion(
             transferID: transferID, sessionID: request.sessionID,
             destinationDeviceID: request.destinationDeviceID, tombstonedAt: now)
@@ -172,6 +180,7 @@ public actor SessionTransferCoordinator {
         lock: SessionTransferLock, sourceWorktree: TransferDiscardWorktreeRequest?,
         channel: any TransferChannel, persistence: any HydrangeaTransferPersistence,
         repository: any HydrangeaTransferRepository, now: Date = Date(),
+        beforeCleanup: (@Sendable () async -> Void)? = nil,
         timeout: Duration = .seconds(20)
     ) async -> Bool {
         await channel.send(.transferCommit(lock.transferID))
@@ -192,10 +201,22 @@ public actor SessionTransferCoordinator {
             return result
         }
         guard confirmed else { return false }
-        if let sourceWorktree { try? await repository.discardWorktree(sourceWorktree) }
-        try? await persistence.updateTransferState(
-            transferID: lock.transferID, to: .committed, at: now)
-        try? await persistence.clearTransfer(transferID: lock.transferID)
+        await beforeCleanup?()
+        if let sourceWorktree {
+            do {
+                try await repository.discardWorktree(sourceWorktree)
+            } catch {
+                // Keep the tombstoned row/writer so idempotent recovery can retry cleanup.
+                return false
+            }
+        }
+        do {
+            try await persistence.clearTransfer(transferID: lock.transferID)
+        } catch {
+            // The row must remain active/tombstoned until cleanup is durable; otherwise relaunch
+            // bootstrap would omit it and allow durability to race the unfinished source cleanup.
+            return false
+        }
         return true
     }
 

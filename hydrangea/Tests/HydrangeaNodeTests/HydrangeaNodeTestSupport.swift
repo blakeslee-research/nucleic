@@ -2,6 +2,7 @@ import Foundation
 import HydrangeaProtocol
 import HydrangeaMesh
 import HydrangeaCore
+import HydrangeaTransfer
 @testable import HydrangeaNode
 
 struct NodeTestEmptyDurabilityDataSource: HydrangeaDurabilityDataSource {
@@ -877,6 +878,14 @@ actor NodeTestHostDelegate: HydrangeaHostDelegate {
 
     private var pairingRequests: [HydrangeaInboundPairingRequest] = []
     private var pairingClosures: [Closure] = []
+    private let advertisedCapabilities: WireCapabilities
+
+    init(advertisedCapabilities: WireCapabilities = WireCapabilities(
+        canModifyToolInput: true,
+        allowAlwaysScopes: []
+    )) {
+        self.advertisedCapabilities = advertisedCapabilities
+    }
 
     func inboundPairingConfirmationRequested(_ request: HydrangeaInboundPairingRequest) async {
         pairingRequests.append(request)
@@ -896,9 +905,7 @@ actor NodeTestHostDelegate: HydrangeaHostDelegate {
         HydrangeaHostSnapshot(
             hostInfo: HostInfo(hostID: "node-test-host", hostName: "Node Test Host"),
             hostKind: .mac,
-            capabilities: WireCapabilities(
-                canModifyToolInput: true,
-                allowAlwaysScopes: []),
+            capabilities: advertisedCapabilities,
             modelCatalog: .empty,
             intelligenceCatalog: .empty)
     }
@@ -1124,6 +1131,13 @@ final class NodeTestRuntime: HydrangeaNode2aMigrationHook, @unchecked Sendable {
             durabilityRuntimeFactory: durabilityRuntimeFactory,
             durabilityEscrow: .none,
             ownerDeviceIDProvider: ownerDeviceIDProvider,
+            transferPersistence: UnavailableHydrangeaTransferPersistence(),
+            transferRepository: UnavailableHydrangeaTransferRepository(),
+            transferMirrorSource: EmptyHydrangeaTransferMirrorSource(),
+            transferClaimProjection: NoopHydrangeaTransferClaimProjection(),
+            transferTransport: HydrangeaNodeTransferTransport(),
+            transferStagingRoot: FileManager.default.temporaryDirectory
+                .appendingPathComponent("hydrangea-node-test-transfers", isDirectory: true),
             lockEngine: lockEngine)
         let node = HydrangeaNode(
             configuration: Self.configuration(enabled: enabled),
@@ -1499,6 +1513,13 @@ final class NodeTestRealSyncHostRuntime: HydrangeaNode2aMigrationHook, @unchecke
             durabilityRuntimeFactory: .live,
             durabilityEscrow: .none,
             ownerDeviceIDProvider: HydrangeaOwnerDeviceIDProvider(),
+            transferPersistence: UnavailableHydrangeaTransferPersistence(),
+            transferRepository: UnavailableHydrangeaTransferRepository(),
+            transferMirrorSource: EmptyHydrangeaTransferMirrorSource(),
+            transferClaimProjection: NoopHydrangeaTransferClaimProjection(),
+            transferTransport: HydrangeaNodeTransferTransport(),
+            transferStagingRoot: FileManager.default.temporaryDirectory
+                .appendingPathComponent("hydrangea-node-real-host-transfers", isDirectory: true),
             lockEngine: HydrangeaLockManager())
         return HydrangeaNode(
             configuration: NodeTestRuntime.configuration(enabled: [.lan, .relay]),

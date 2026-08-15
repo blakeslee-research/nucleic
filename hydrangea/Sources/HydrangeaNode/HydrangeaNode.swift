@@ -1,5 +1,16 @@
 import Foundation
 import HydrangeaProtocol
+import HydrangeaTransfer
+
+private struct HydrangeaNodeTransferClaimProjection: HydrangeaTransferClaimProjection {
+    let downstream: any HydrangeaTransferClaimProjection
+    let events: AsyncStream<HydrangeaNode.Event>.Continuation
+
+    func publishTransferClaims(_ snapshot: HydrangeaTransferClaimSnapshot) async {
+        await downstream.publishTransferClaims(snapshot)
+        events.yield(.transferClaimsChanged(snapshot))
+    }
+}
 
 /// The node facade. One actor owns each server/client generation, pairing lifetime, correlation
 /// state, and the replacement snapshots emitted to observers.
@@ -19,6 +30,7 @@ public actor HydrangeaNode {
         case durabilityDiagnosticsChanged(HydrangeaDurabilityDiagnostics)
         case headAdvanced(HydrangeaHead)
         case lockLedgerAdvanced(HydrangeaHead)
+        case transferClaimsChanged(HydrangeaTransferClaimSnapshot)
     }
 
     public nonisolated let diagnostics: HydrangeaDiagnostics
@@ -32,6 +44,8 @@ public actor HydrangeaNode {
     let eventsContinuation: AsyncStream<Event>.Continuation
     let durabilityRuntimeBox: HydrangeaDurabilityRuntimeBox
     let durabilityAnnouncementIngress: HydrangeaDurabilityAnnouncementIngress
+    let transferClaimAuthority: HydrangeaTransferClaimAuthority
+    let transferEngine: HydrangeaTransferEngine
 
     var desiredRunning = false
     var desiredRevision: UInt64 = 0
@@ -95,6 +109,7 @@ public actor HydrangeaNode {
         let eventChannel = AsyncStream<Event>.makeStream()
         let durabilityRuntimeBox = HydrangeaDurabilityRuntimeBox()
         let durabilityAnnouncementIngress = HydrangeaDurabilityAnnouncementIngress()
+        let transferClaimAuthority = HydrangeaTransferClaimAuthority()
         let initialDiagnostics = HydrangeaServerDiagnostics(
             state: .off,
             enabledTransports: configuration.transports.enabled,
@@ -118,6 +133,19 @@ public actor HydrangeaNode {
         self.eventsContinuation = eventChannel.continuation
         self.durabilityRuntimeBox = durabilityRuntimeBox
         self.durabilityAnnouncementIngress = durabilityAnnouncementIngress
+        self.transferClaimAuthority = transferClaimAuthority
+        self.transferEngine = HydrangeaTransferEngine(dependencies: .init(
+            payloadDelegate: delegates.transferPayloads,
+            persistence: serverDependencies.transferPersistence,
+            repository: serverDependencies.transferRepository,
+            transport: serverDependencies.transferTransport,
+            mirrorSource: serverDependencies.transferMirrorSource,
+            claimAuthority: transferClaimAuthority,
+            claimProjection: HydrangeaNodeTransferClaimProjection(
+                downstream: serverDependencies.transferClaimProjection,
+                events: eventChannel.continuation),
+            stagingRoot: serverDependencies.transferStagingRoot,
+            now: serverDependencies.clock.now))
         self.durabilityCompatibilityPort = HydrangeaNodeDurabilityCompatibilityPort(
             runtimeBox: durabilityRuntimeBox)
     }
@@ -127,6 +155,21 @@ public actor HydrangeaNode {
         if !desiredRunning {
             desiredRunning = true
             desiredRevision &+= 1
+        }
+        if durabilityIsNodeOwned {
+            do {
+                _ = try await transferEngine.start()
+            } catch {
+                await publishDurabilityDiagnostics(
+                    state: .off,
+                    producerGenerationID: nil,
+                    replicationGenerationID: nil,
+                    lastTickAt: durabilityDiagnosticLastTickAt,
+                    lastError: HydrangeaNodeFailure(
+                        code: .durabilityUnavailable,
+                        message: "Couldn't rebuild session-transfer claims: \(error.localizedDescription)"))
+                return
+            }
         }
         await startDurabilityProducerIfNeeded()
         guard committedServer == nil else { return }
@@ -232,5 +275,61 @@ public actor HydrangeaNode {
             }
             await reconcileServerIfNeeded()
         }
+    }
+}
+
+public extension HydrangeaNode {
+    func transferSession(_ request: TransferRequest) async throws -> TransferResult {
+        guard durabilityIsNodeOwned else {
+            throw SessionTransferError.unavailable(
+                "The Hydrangea transfer node does not own this rollout route.")
+        }
+        return try await transferEngine.transfer(request)
+    }
+
+    func recoverInterruptedTransfers() async -> [TransferRecoverableInboundTransfer] {
+        guard durabilityIsNodeOwned else { return [] }
+        return await transferEngine.recoverInterruptedTransfers()
+    }
+
+    func recoverableInboundTransfers() async -> [TransferRecoverableInboundTransfer] {
+        guard durabilityIsNodeOwned else { return [] }
+        return await transferEngine.recoverableInboundTransfers()
+    }
+
+    func activateRecoveredTransfer(_ transferID: String) async throws {
+        guard durabilityIsNodeOwned else {
+            throw SessionTransferError.unavailable(
+                "The Hydrangea transfer node does not own this rollout route.")
+        }
+        try await transferEngine.activateRecoveredTransfer(transferID)
+    }
+
+    func discardRecoveredTransfer(_ transferID: String) async throws {
+        guard durabilityIsNodeOwned else {
+            throw SessionTransferError.unavailable(
+                "The Hydrangea transfer node does not own this rollout route.")
+        }
+        try await transferEngine.discardRecoveredTransfer(transferID)
+    }
+}
+
+extension HydrangeaNode {
+    func receiveTransferOffer(
+        _ offer: TransferOffer, from deviceID: String
+    ) async -> [HostMsg] {
+        await transferEngine.receiveOffer(offer, from: deviceID)
+    }
+
+    func receiveTransferChunk(_ chunk: TransferChunk) async -> [HostMsg] {
+        await transferEngine.receiveChunk(chunk)
+    }
+
+    func receiveTransferCommit(_ transferID: String) async -> [HostMsg] {
+        await transferEngine.receiveCommit(transferID)
+    }
+
+    func receiveTransferCancel(_ transferID: String) async {
+        await transferEngine.receiveCancel(transferID)
     }
 }

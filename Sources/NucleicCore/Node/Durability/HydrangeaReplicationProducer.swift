@@ -329,16 +329,24 @@ extension HydrangeaNode {
         guard activeDurabilityProducerGenerationID == epoch,
               serverDependencies.ownerDeviceIDProvider.isResolved()
         else { return }
-        let sessions = await delegates.durability.capturableSessions()
+        let candidates = await delegates.durability.capturableSessions()
+        let capture = await transferClaimAuthority.acquireDurabilityCapture(
+            sessionIDs: candidates.map { SessionID(rawValue: $0.sessionID) })
+        let granted = Set(capture.sessionIDs.map(\.rawValue))
+        let sessions = candidates.filter { granted.contains($0.sessionID) }
         let projects = await delegates.durability.projectInputs()
         guard activeDurabilityProducerGenerationID == epoch,
               serverDependencies.ownerDeviceIDProvider.isResolved()
-        else { return }
+        else {
+            await transferClaimAuthority.releaseDurabilityCapture(capture)
+            return
+        }
         let now = serverDependencies.clock.now()
         let ran = await durabilityRuntimeBox.withProducingRuntime { runtime in
             await runtime.tick(sessions: sessions, projects: projects, now: now)
             return true
         } ?? false
+        await transferClaimAuthority.releaseDurabilityCapture(capture)
         guard ran, activeDurabilityProducerGenerationID == epoch else { return }
         durabilityDiagnosticLastTickAt = now
         await publishDurabilityDiagnostics(
@@ -423,10 +431,20 @@ public extension HydrangeaNode {
     func captureDurabilitySession(_ sessionID: String) async {
         guard serverDependencies.durabilityOwnership == .nodeOwned else { return }
         let sessions = await delegates.durability.capturableSessions()
+        let transferSessionID = SessionID(rawValue: sessionID)
+        let capture = await transferClaimAuthority.acquireDurabilityCapture(
+            sessionIDs: [transferSessionID])
+        guard capture.sessionIDs.contains(transferSessionID) else {
+            await transferClaimAuthority.releaseDurabilityCapture(capture)
+            return
+        }
         let projects = await delegates.durability.projectInputs()
         guard let session = sessions.first(where: { $0.sessionID == sessionID }),
               let project = projects.first(where: { $0.uuid == session.project.uuid })
-        else { return }
+        else {
+            await transferClaimAuthority.releaseDurabilityCapture(capture)
+            return
+        }
         let canonical = HydrangeaService.SessionInput(
             sessionID: session.sessionID,
             worktreePath: session.worktreePath,
@@ -438,6 +456,7 @@ public extension HydrangeaNode {
         _ = await durabilityRuntimeBox.withProducingRuntime { runtime in
             await runtime.tickSession(canonical)
         }
+        await transferClaimAuthority.releaseDurabilityCapture(capture)
     }
 }
 

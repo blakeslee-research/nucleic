@@ -294,8 +294,16 @@ is **mesh-durable** when `count ≥ min(2, |replicaSet|)`. Surfacing (never bloc
 
 An actor owned by `AppStore`, one instance per host, driving all enrolled projects. Mirrors
 NEVER produce. All git work for a session must serialize with `WorktreeManager` structural ops
-(run through the same actor) and must **skip** any session present in `transferringSessions`
-(`AppStore.swift:1181`) or mid-integrate.
+(run through the same actor) and must **skip** any session under a transfer claim or
+mid-integrate. *(Anchor corrected 2026-08-15: the `transferringSessions` set named here no longer
+exists. SDK Phase 4 re-homed the claim to `HydrangeaTransferClaimAuthority`, a node-mediated
+writer/read-lease arbitrating durability captures (readers) against session moves (writers),
+hosted by `HydrangeaNode` under `HydrangeaNodeRollout.replicationProducer`. The producer now reads
+its synchronous main-actor projection: the predicate is `AppStore.sessionIsTransferClaimed(_:)`
+(`AppStore.swift:2073`) over `transferClaimSnapshot` (`:2070`, published by
+`publishTransferClaims(_:)` at `:18166`), and the producer's own skip is in
+`hydrangeaCapturableSessionInputs()` (`AppStore.swift:17218`, guards at `:17229`, `:17232` and
+`:17245`). See HYDRANGEA_SDK_DESIGN.md §5.4.)*
 
 ### 6.1 Per-tick pipeline for one dirty session worktree
 

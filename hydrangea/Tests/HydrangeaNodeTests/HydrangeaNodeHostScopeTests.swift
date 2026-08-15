@@ -69,6 +69,26 @@ struct HydrangeaNodeHostScopeTests {
         #expect(delegates.hostControl == nil)
     }
 
+    @Test("A nil transfer delegate masks compatibility transfer capabilities")
+    func nilTransferDelegateMasksTransferCapabilities() async {
+        let advertised = WireCapabilities(
+            canModifyToolInput: true,
+            allowAlwaysScopes: [],
+            canReceiveSessionTransfer: true,
+            canTransferOnRequest: true)
+        let compatibility = HydrangeaHostDelegateBridge(
+            delegate: NodeTestHostDelegate(advertisedCapabilities: advertised))
+        let runtime = NodeTestRuntime(compatibilityBridge: compatibility)
+        let node = runtime.makeNode(enabled: [.lan])
+
+        await node.start()
+        let capabilities = await runtime.bridge(generation: 1).capabilities
+
+        #expect(capabilities.canReceiveSessionTransfer == false)
+        #expect(capabilities.canTransferOnRequest == false)
+        await node.stop()
+    }
+
     @Test("Passing one object as both scopes matches the full-witness initializer")
     func scopeSeparatedInitializerAcceptsOneObject() async {
         let delegate = NodeTestHostDelegate()

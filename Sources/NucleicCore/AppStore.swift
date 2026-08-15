@@ -2,6 +2,100 @@ import Foundation
 import NucleicTailnet
 import Observation
 
+public struct SessionMetadataTransferPersistence: HydrangeaTransferPersistence {
+    private let store: any SessionMetadataStore
+    public init(_ store: any SessionMetadataStore) { self.store = store }
+    public func beginTransfer(_ lock: SessionTransferLock) async throws { try await store.beginTransfer(lock) }
+    public func updateTransferState(
+        transferID: String, to state: SessionTransferState, at: Date
+    ) async throws { try await store.updateTransferState(transferID: transferID, to: state, at: at) }
+    public func tombstoneSource(_ request: TransferSourceTombstoneRequest) async throws {
+        try await store.tombstoneSource(request)
+    }
+    public func activateDestination(_ activation: TransferDestinationActivation) async throws {
+        try await store.activateDestination(activation)
+    }
+    public func clearTransfer(transferID: String) async throws {
+        try await store.clearTransfer(transferID: transferID)
+    }
+    public func transfer(transferID: String) async throws -> SessionTransferLock? {
+        try await store.transfer(transferID: transferID)
+    }
+    public func activeTransfer(sessionID: SessionID) async throws -> SessionTransferLock? {
+        try await store.activeTransfer(sessionID: sessionID)
+    }
+    public func allActiveTransfers() async throws -> [SessionTransferLock] {
+        try await store.allActiveTransfers()
+    }
+    public func sourceRecoveryFacts(
+        transferID: String
+    ) async throws -> TransferSourceRecoveryFacts? {
+        try await store.sourceRecoveryFacts(transferID: transferID)
+    }
+
+    static func session(from activation: TransferDestinationActivation) -> Session {
+        let m = activation.manifest
+        return Session(
+            id: m.record.sessionID, projectID: m.project.projectID, backend: m.record.backend,
+            backendSessionID: m.effectiveBackendSessionID, title: m.record.title,
+            status: activation.status == .awaitingInput ? .awaitingInput : .idle,
+            worktreePath: m.worktree.path.path, branch: m.worktree.branch, baseSHA: m.worktree.baseSHA,
+            model: m.record.model, effort: m.record.effort, lastSeq: m.record.lastSeq,
+            revertEpoch: m.revertEpoch, transcriptPath: m.transcriptURL.path,
+            nativeTranscriptPath: m.nativeTranscriptPath,
+            arrivedFromDeviceID: m.sourceDeviceID, arrivedAt: activation.activatedAt,
+            hydrangeaOriginDeviceID: m.record.hydrangeaOriginDeviceID,
+            createdAt: m.record.createdAt, updatedAt: activation.activatedAt)
+    }
+}
+
+public struct WorktreeTransferRepository: HydrangeaTransferRepository {
+    private let worktrees: any WorktreeManaging
+    public init(_ worktrees: any WorktreeManaging) { self.worktrees = worktrees }
+
+    public func createBundle(_ request: TransferBundleRequest) async throws -> URL {
+        let worktree = Worktree(
+            sessionID: SessionID(rawValue: request.transferID), path: request.worktree.path,
+            branch: request.branch, baseSHA: "", createdAt: .distantPast)
+        try await worktrees.createTransferBundle(
+            worktree, in: project(root: request.projectRoot, branch: request.branch),
+            haveSHAs: request.haveSHAs, to: request.destinationURL)
+        return request.destinationURL
+    }
+
+    public func destinationFacts(
+        _ request: TransferDestinationRepositoryRequest
+    ) async -> TransferDestinationRepositoryFacts {
+        let p = project(root: request.projectRoot, branch: request.branch)
+        async let collision = (try? worktrees.branchExists(request.branch, in: p)) ?? false
+        async let present = (try? worktrees.presentSHAs(request.availableBaseSHAs, in: p)) ?? []
+        return await TransferDestinationRepositoryFacts(branchExists: collision, presentSHAs: present)
+    }
+
+    public func stageWorktree(_ request: TransferStageWorktreeRequest) async throws -> TransferStagedWorktree {
+        let worktree = try await worktrees.createFromTransfer(
+            bundle: request.bundleURL, branch: request.branch, baseSHA: request.baseSHA,
+            destPath: request.destinationURL.path,
+            in: project(root: request.projectRoot, branch: request.branch))
+        return TransferStagedWorktree(
+            path: URL(fileURLWithPath: worktree.path), branch: worktree.branch, baseSHA: worktree.baseSHA)
+    }
+
+    public func discardWorktree(_ request: TransferDiscardWorktreeRequest) async throws {
+        let worktree = Worktree(
+            sessionID: request.sessionID, path: request.worktree.path.path,
+            branch: request.worktree.branch, baseSHA: request.worktree.baseSHA,
+            createdAt: .distantPast)
+        try await worktrees.discardAfterTransfer(
+            worktree, in: project(root: request.projectRoot, branch: request.worktree.branch))
+    }
+
+    private func project(root: URL, branch: String) -> Project {
+        Project(name: root.lastPathComponent, rootPath: root.path, defaultBranch: GitRef(branch))
+    }
+}
+
+
 /// Rollup numbers for the home dashboard.
 public struct DashboardStats: Sendable, Equatable {
     public var projects: Int
@@ -542,7 +636,7 @@ struct HydrangeaRoutedTransferHandle: Sendable {
 
 @MainActor
 @Observable
-public final class AppStore: ConflictArbiter {
+public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// Builds the backend for a new session. The app injects a `ClaudeCodeBackend`
     /// factory; tests inject a scripted one.
     public typealias BackendFactory = @Sendable (Session) -> any AgentBackend
@@ -1956,14 +2050,29 @@ public final class AppStore: ConflictArbiter {
     /// Single-flight guard for `reconcileSupersededMacIdentities` — it tombstones + reconciles,
     /// which re-enters the mesh-refresh path; the guard keeps two overlapping calls from racing.
     private var reconcilingSupersededIdentities = false
-    /// The destination-side session-transfer importer (mesh P5), built lazily on first inbound
-    /// transfer verb. Stages incoming sessions non-runnable and activates them on commit.
-    private var _transferImporter: SessionTransferImporter?
-    /// Sessions currently being moved away (mesh P5). While a session is in this set it is inert
-    /// on the source — hidden from the sync session list and refusing input — so a connected peer
-    /// can't run it during the transfer window (before the controller is torn down). This upholds
-    /// the "never runs in two places" invariant across the post-tombstone commit round-trip.
-    private var transferringSessions: Set<SessionID> = []
+    /// Compatibility-route transfer runtime. `.replicationProducer` owns the corresponding
+    /// runtime inside `HydrangeaNode`; every earlier selector keeps this one byte-equivalent.
+    private var _compatibilityTransferEngine: HydrangeaTransferEngine?
+    private let compatibilityTransferClaimAuthority = HydrangeaTransferClaimAuthority()
+    /// App-owned state retained only while the DTO transfer engine holds a source lease. The
+    /// controller is detached synchronously before lease acquisition can suspend; a pre-commit
+    /// release restores this exact state, while either committed outcome tears it down for good.
+    private struct TransferSourceLeaseContext {
+        let controller: SessionController
+        let removedSummary: SessionSummary?
+        let wasOpen: Bool
+        let projectID: ProjectID
+        let title: String
+    }
+    private var transferSourceLeaseContexts: [UUID: TransferSourceLeaseContext] = [:]
+    /// Synchronous main-actor projection of the selected claim authority. This is the safety read
+    /// for app guards; node events are only a redundant observable mirror.
+    private var transferClaimSnapshot = HydrangeaTransferClaimSnapshot(
+        sessionIDs: [], revision: 0)
+
+    private func sessionIsTransferClaimed(_ id: SessionID) -> Bool {
+        transferClaimSnapshot.sessionIDs.contains(id)
+    }
     /// Sessions with a delete in progress (mesh P5) — a synchronous claim so a concurrent
     /// `moveSession` can't grab a session that's about to be deleted (and vice versa).
     private var deletingSessions: Set<SessionID> = []
@@ -3692,7 +3801,7 @@ public final class AppStore: ConflictArbiter {
         for id: SessionID, prioritizing: Bool = false
     ) async -> SessionController? {
         if let controller = controllers[id] { return controller }
-        guard !transferringSessions.contains(id) else { return nil }
+        guard !sessionIsTransferClaimed(id) else { return nil }
 
         if let preparation = startupSessionPreparation,
            startupHydrationSessions[id] != nil
@@ -7065,7 +7174,7 @@ public final class AppStore: ConflictArbiter {
         branch: String, project: HydrangeaService.ProjectInput, excluding: SessionID
     ) async -> HydrangeaService.SessionInput? {
         for (id, controller) in controllers
-        where id != excluding && !transferringSessions.contains(id) {
+        where id != excluding && !sessionIsTransferClaimed(id) {
             let s = await controller.session
             guard s.branch == branch, !s.status.isTerminal, !s.archived,
                 let worktreePath = s.worktreePath, !worktreePath.isEmpty,
@@ -8294,7 +8403,7 @@ public final class AppStore: ConflictArbiter {
             // "gone" would free those files for the whole transfer, and a pre-tombstone failure
             // restores the controller without re-acquiring anything. It isn't dead: skip it, as
             // every other controller sweep here already does.
-            guard !transferringSessions.contains(sid) else { continue }
+            guard !sessionIsTransferClaimed(sid) else { continue }
             let heldPaths = await lockManager.heldPaths(sid)
             guard let controller = controllers[sid] else {
                 lockLog.notice("LOCKTRACE reconcile releaseAll(no-controller) session=\(sid.rawValue, privacy: .public) held=\(heldPaths.joined(separator: ","), privacy: .public)")
@@ -8919,7 +9028,7 @@ public final class AppStore: ConflictArbiter {
     /// Internal (not private) only so `AppStoreTests` can drive it directly — completion is
     /// classification-driven and awkward to combine with a manual lock acquire in a test.
     func releaseCompletedSessionLocks(_ sessionID: SessionID) async {
-        guard !transferringSessions.contains(sessionID) else { return }  // not gone — see reconcileLocks
+        guard !sessionIsTransferClaimed(sessionID) else { return }  // not gone — see reconcileLocks
         guard let controller = controllers[sessionID] else {
             await lockManager.releaseAll(sessionID); return
         }
@@ -12314,7 +12423,7 @@ public final class AppStore: ConflictArbiter {
         // Never delete a session that's mid-transfer or a still-pending moved tombstone (mesh P5):
         // deleting the worktree/branch/row out from under the coordinator would race it, and
         // destroying the `.tombstoned` recovery state would strand a moved-but-unconfirmed session.
-        guard !transferringSessions.contains(id) else {
+        guard !sessionIsTransferClaimed(id) else {
             lastError = "This session is being moved to another Mac — try again once that finishes."
             return
         }
@@ -15779,6 +15888,14 @@ public final class AppStore: ConflictArbiter {
         case .compatibilityService:
             // Headless hosts call this entry directly, so compatibility production ownership is
             // selected here rather than only from the GUI's resume path.
+            // Claim bootstrap is the launch barrier: no durability reader starts before every
+            // crash-durable transfer row is visible to synchronous app guards.
+            do {
+                _ = try await compatibilityTransferEngine().start()
+            } catch {
+                lastError = "Couldn't rebuild session-transfer claims: \(error.localizedDescription)"
+                return
+            }
             startCompatibilityHydrangeaProducer()
         case .node:
             break  // `node.start()` below is the sole producer owner.
@@ -17046,9 +17163,15 @@ public final class AppStore: ConflictArbiter {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(10))
                 guard let self, !Task.isCancelled else { break }
-                let sessions = await self.hydrangeaCapturableSessionInputs()
+                let candidateSessions = await self.hydrangeaCapturableSessionInputs()
                 let projects = self.hydrangeaDurabilityProjectInputs()
                 let capturedAt = self.now()
+                let capture = await self.compatibilityTransferClaimAuthority
+                    .acquireDurabilityCapture(sessionIDs: candidateSessions.map {
+                        SessionID(rawValue: $0.sessionID)
+                    })
+                let granted = Set(capture.sessionIDs.map(\.rawValue))
+                let sessions = candidateSessions.filter { granted.contains($0.sessionID) }
                 _ = await self.compatibilityHydrangeaProductionGate.withProducingLease(
                     owner: self.hydrangeaOwnerDeviceIDProvider
                 ) { [weak self] in
@@ -17058,6 +17181,8 @@ public final class AppStore: ConflictArbiter {
                         projects: projects,
                         now: capturedAt)
                 }
+                await self.compatibilityTransferClaimAuthority
+                    .releaseDurabilityCapture(capture)
             }
         }
     }
@@ -17070,12 +17195,19 @@ public final class AppStore: ConflictArbiter {
                       $0.sessionID == sessionID.rawValue
                   })
             else { return }
+            let capture = await compatibilityTransferClaimAuthority.acquireDurabilityCapture(
+                sessionIDs: [sessionID])
+            guard capture.sessionIDs.contains(sessionID) else {
+                await compatibilityTransferClaimAuthority.releaseDurabilityCapture(capture)
+                return
+            }
             _ = await compatibilityHydrangeaProductionGate.withProducingLease(
                 owner: hydrangeaOwnerDeviceIDProvider
             ) { [weak self] in
                 guard let self else { return }
                 await self.compatibilityHydrangeaService.tickSession(input)
             }
+            await compatibilityTransferClaimAuthority.releaseDurabilityCapture(capture)
         case .node:
             await hydrangeaNode?.captureDurabilitySession(sessionID.rawValue)
         }
@@ -17094,10 +17226,10 @@ public final class AppStore: ConflictArbiter {
         var inputs: [HydrangeaService.SessionInput] = []
         for id in controllers.keys.sorted(by: { $0.rawValue < $1.rawValue }) {
             guard let controller = controllers[id] else { continue }
-            guard !transferringSessions.contains(id) else { continue }
+            guard !sessionIsTransferClaimed(id) else { continue }
             let session = await controller.session
             guard controllers[id] === controller,
-                !transferringSessions.contains(id),
+                !sessionIsTransferClaimed(id),
                 let canonicalProject = canonicalProjects[session.projectID]
             else { continue }
             guard !session.status.isTerminal, !session.archived,
@@ -17110,7 +17242,7 @@ public final class AppStore: ConflictArbiter {
             // fact now, then append without another await so a move cannot enter the batch in the
             // reentrant window the durability owner is about to consume.
             guard controllers[id] === controller,
-                !transferringSessions.contains(id),
+                !sessionIsTransferClaimed(id),
                 !finalSession.status.isTerminal,
                 !finalSession.archived,
                 finalSession.projectID == session.projectID,
@@ -18028,6 +18160,15 @@ public struct MacPairRequest: Sendable, Equatable, Identifiable {
     }
 }
 
+extension AppStore: HydrangeaTransferClaimProjection {
+    /// No suspension occurs in this witness: returning is the barrier proving every synchronous
+    /// AppStore guard observes this revision before transfer delegate detachment may begin.
+    public func publishTransferClaims(_ snapshot: HydrangeaTransferClaimSnapshot) async {
+        guard snapshot.revision >= transferClaimSnapshot.revision else { return }
+        transferClaimSnapshot = snapshot
+    }
+}
+
 /// `AppStore` is the host authority the iPhone projects (SYNC_PROTOCOL §1). Conformance lives
 /// in this file so it can reach `controllers` and the broadcast continuation; everything is
 /// `@MainActor`, satisfying the protocol's `async` requirements via cross-actor hops.
@@ -18451,28 +18592,53 @@ extension AppStore: SyncHostBridge {
 
     // MARK: Session transfer — destination side (mesh P5)
 
-    /// The lazily-built importer. One per host, sharing this Mac's store + worktree manager, with
-    /// this `AppStore` as its `TransferImportEnvironment`.
-    private func transferImporter() -> SessionTransferImporter {
-        if let existing = _transferImporter { return existing }
-        let environment = StandardTransferImportEnvironment(
-            transcriptsDir: transcriptsDir,
-            resolveProject: { [weak self] descriptor in
-                await self?.resolveTransferProject(descriptor) ?? nil
-            },
-            didActivate: { [weak self] session in
-                await self?.activateTransferredSession(session)
-            },
-            mirroredTranscript: { [weak self] sessionID, _, minSeq in
-                await self?.mirroredTranscriptForTransfer(sessionID, minSeq: minSeq)
-            })
-        let importer = SessionTransferImporter(
-            store: database, worktrees: worktrees, environment: environment,
+    /// The compatibility runtime used by `.legacy`, `.server`, and `.client`. The launch selector
+    /// is immutable, so this authority can never overlap the node runtime selected by
+    /// `.replicationProducer`.
+    private func compatibilityTransferEngine() -> HydrangeaTransferEngine {
+        if let existing = _compatibilityTransferEngine { return existing }
+        let mirror = ClosureHydrangeaTransferMirrorSource { [weak self] sessionID, _, minSeq in
+            await self?.mirroredTranscriptForTransfer(sessionID, minSeq: minSeq)
+        }
+        let transport = ClosureHydrangeaTransferTransport { [weak self] deviceID in
+            guard let routed = await self?.routedPeerOpenTransferIfCapable(to: deviceID)
+            else { return nil }
+            return HydrangeaTransferTransportHandle(channel: routed.channel) {
+                await routed.close()
+            }
+        }
+        let engine = HydrangeaTransferEngine(dependencies: .init(
+            payloadDelegate: self,
+            persistence: database,
+            repository: WorktreeTransferRepository(worktrees),
+            transport: transport,
+            mirrorSource: mirror,
+            claimAuthority: compatibilityTransferClaimAuthority,
+            claimProjection: self,
             stagingRoot: transcriptsDir.deletingLastPathComponent()
                 .appendingPathComponent("transfers", isDirectory: true),
-            now: { [now] in now() })
-        _transferImporter = importer
-        return importer
+            now: { [now] in now() }))
+        _compatibilityTransferEngine = engine
+        return engine
+    }
+
+    /// The node factory lives in a separate file, while these storage owners intentionally remain
+    /// private to AppStore. Expose one narrow value bundle instead of widening their visibility.
+    func hydrangeaNodeTransferDependencies() -> (
+        persistence: any HydrangeaTransferPersistence,
+        repository: any HydrangeaTransferRepository,
+        mirrorSource: any HydrangeaTransferMirrorSource,
+        stagingRoot: URL
+    ) {
+        let mirror = ClosureHydrangeaTransferMirrorSource { [weak self] sessionID, _, minSeq in
+            await self?.mirroredTranscriptForTransfer(sessionID, minSeq: minSeq)
+        }
+        return (
+            persistence: database,
+            repository: WorktreeTransferRepository(worktrees),
+            mirrorSource: mirror,
+            stagingRoot: transcriptsDir.deletingLastPathComponent()
+                .appendingPathComponent("transfers", isDirectory: true))
     }
 
     /// The transfer importer's mesh-mirror fast path: this Mac's mirrored copy of an inbound
@@ -18504,30 +18670,17 @@ extension AppStore: SyncHostBridge {
         guard !isRecoveringTransfers else { return }
         isRecoveringTransfers = true
         defer { isRecoveringTransfers = false }
-        guard let locks = try? await database.allActiveTransfers(), !locks.isEmpty else { return }
-        meshDiag(.transfer, "recovering \(locks.count) interrupted transfer(s)")
-        var hadOrphanedInboundStaging = false
-        for lock in locks {
-            switch (lock.direction, lock.state) {
-            case (.outbound, .offering), (.outbound, .streaming), (.outbound, .awaitingReady):
-                try? await database.clearTransfer(transferID: lock.transferID)
-            case (.outbound, .tombstoned):
-                await completeTombstonedTransfer(lock)
-            case (.inbound, .staging):
-                hadOrphanedInboundStaging = true
-            default:
-                break   // inbound .ready (stranded, awaits activate-anyway) + terminal states
-            }
+        let recoverable: [TransferRecoverableInboundTransfer]
+        switch hydrangeaDurabilityRoute {
+        case .compatibilityService:
+            recoverable = await compatibilityTransferEngine().recoverInterruptedTransfers()
+        case .node:
+            let node = hydrangeaNode ?? hydrangeaNodeForStart(additionalListeners: [])
+            recoverable = await node.recoverInterruptedTransfers()
         }
-        if hadOrphanedInboundStaging { await transferImporter().discardStaleInboundTransfers() }
-
-        // Surface any transfer stranded at `.ready` (staged here, source vanished before commit) so
-        // the user can activate it anyway or discard it. `recoverableInboundTransfers` also drops any
-        // whose on-disk manifest is gone (unrecoverable).
-        let recoverable = await transferImporter().recoverableInboundTransfers()
         pendingArrivedTransfers = recoverable.map {
             ArrivedTransferPrompt(
-                transferID: $0.transferID, title: $0.session.title, sourceDeviceID: $0.sourceDeviceID)
+                transferID: $0.transferID, title: $0.title, sourceDeviceID: $0.sourceDeviceID)
         }
     }
 
@@ -18536,7 +18689,13 @@ extension AppStore: SyncHostBridge {
     /// joins the live list. Clears the prompt either way.
     public func activateArrivedSession(_ transferID: String) async {
         do {
-            _ = try await transferImporter().activateRecoveredTransfer(transferID)
+            switch hydrangeaDurabilityRoute {
+            case .compatibilityService:
+                try await compatibilityTransferEngine().activateRecoveredTransfer(transferID)
+            case .node:
+                let node = hydrangeaNode ?? hydrangeaNodeForStart(additionalListeners: [])
+                try await node.activateRecoveredTransfer(transferID)
+            }
         } catch {
             lastError = "Couldn't activate the arrived chat: \(error.localizedDescription)"
         }
@@ -18547,41 +18706,14 @@ extension AppStore: SyncHostBridge {
     /// branch and the placed transcript (the app owns those), then clear the importer's staging + the
     /// lock. Clears the prompt.
     public func discardArrivedSession(_ transferID: String) async {
-        let recoverable = await transferImporter().recoverableInboundTransfers()
-        if let target = recoverable.first(where: { $0.transferID == transferID }) {
-            let s = target.session
-            if let project = projectsByID[s.projectID], let path = s.worktreePath,
-               let branch = s.branch, let baseSHA = s.baseSHA {
-                let worktree = Worktree(
-                    sessionID: s.id, path: path, branch: branch, baseSHA: baseSHA, createdAt: s.createdAt)
-                try? await worktrees.discardAfterTransfer(worktree, in: project)
-            }
-            // Remove the transcript we placed for the staged (never-activated) session.
-            try? FileManager.default.removeItem(
-                at: URL(fileURLWithPath: s.transcriptPath).deletingLastPathComponent())
+        switch hydrangeaDurabilityRoute {
+        case .compatibilityService:
+            try? await compatibilityTransferEngine().discardRecoveredTransfer(transferID)
+        case .node:
+            let node = hydrangeaNode ?? hydrangeaNodeForStart(additionalListeners: [])
+            try? await node.discardRecoveredTransfer(transferID)
         }
-        await transferImporter().clearInboundStaging(transferID)
         pendingArrivedTransfers.removeAll { $0.transferID == transferID }
-    }
-
-    /// Re-send the idempotent commit for one `.tombstoned` outbound transfer to its destination peer,
-    /// if that peer is connected and advertising the capability. A no-op when unreachable — the lock
-    /// stays `.tombstoned` (and the source keeps reading "Moved to <Mac>") for a later attempt.
-    private func completeTombstonedTransfer(_ lock: SessionTransferLock) async {
-        guard let transfer = await routedPeerOpenTransferIfCapable(to: lock.peerDeviceID)
-        else { return }
-        let session = try? await database.loadSession(id: lock.sessionID)
-        let project = session.flatMap { projectsByID[$0.projectID] }
-        let confirmed = await SessionTransferCoordinator.recoverTombstoned(
-            lock: lock, session: session, project: project, channel: transfer.channel,
-            store: database, worktrees: worktrees, now: now())
-        await transfer.close()
-        // A move to a runner that only finished here on recovery still needs its fold record, or the
-        // arrived chat shows up under a second, globe-badged copy of the project.
-        if confirmed, let project {
-            await noteTransferLanding(
-                lock.sessionID, on: lock.peerDeviceID, originProjectID: project.id)
-        }
     }
 
     /// Match an incoming project descriptor to a local project (mesh P5): by UUID first, then by
@@ -18601,6 +18733,90 @@ extension AppStore: SyncHostBridge {
             if descriptor.matches(local) { return project }
         }
         return nil
+    }
+
+    public func resolveTransferDestinationProject(
+        _ request: TransferDestinationProjectRequest
+    ) async -> TransferDestinationProjectResolution {
+        guard let project = await resolveTransferProject(request.descriptor) else {
+            return .projectNotFound
+        }
+        return .resolved(TransferDestinationProject(
+            projectID: project.id, root: URL(fileURLWithPath: project.rootPath),
+            defaultBranch: project.defaultBranch.value,
+            worktreeBase: URL(fileURLWithPath: project.resolvedWorktreeBase),
+            transcriptsRoot: transcriptsDir))
+    }
+
+    /// Resolve every backend-owned payload in one policy call. This is an explicit allowlist:
+    /// only Claude Code's native JSONL is accepted; credentials, auth, caches, and unknown/future
+    /// payloads are skipped without ever receiving a destination path.
+    public func resolveTransferPayloadDestinations(
+        _ request: TransferPayloadDestinationBatchRequest
+    ) async -> TransferPayloadDestinationBatchResult {
+        let project = projectsByID[request.project.projectID]
+        let backendSessionID = request.record.backendSessionID
+        return TransferPayloadDestinationBatchResult(decisions: request.items.map { item in
+            let isClaudeNative =
+                item.itemID == TransferBackendPayloadSource.claudeNativeTranscriptItemID
+                || item.itemID == "nativeTranscript"
+            guard isClaudeNative, item.backendID == .claudeCode,
+                  request.record.backend == .claudeCode, item.payloadVersion == 1,
+                  item.restoresBackendSession, let project, let backendSessionID,
+                  SessionTransferImporter.isSafePathComponent(backendSessionID)
+            else {
+                return TransferPayloadDestinationDecision(
+                    itemID: item.itemID, disposition: .skip,
+                    message: "Unsupported backend payload.")
+            }
+
+            let claudeHome: URL
+            if ContainerServiceSettings.serviceEnabled, project.effectiveSandbox != nil {
+                claudeHome = request.project.transcriptsRoot
+                    .appendingPathComponent(request.record.sessionID.rawValue, isDirectory: true)
+                    .appendingPathComponent("claude-home", isDirectory: true)
+            } else {
+                claudeHome = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+                    .appendingPathComponent(".claude", isDirectory: true)
+            }
+            let canonicalWorktree = GitWorktreeManager.canonical(request.worktree.path)
+            let projectDir = SessionController.claudeProjectDirName(canonicalWorktree)
+            let destination = claudeHome
+                .appendingPathComponent("projects", isDirectory: true)
+                .appendingPathComponent(projectDir, isDirectory: true)
+                .appendingPathComponent("\(backendSessionID).jsonl")
+            return TransferPayloadDestinationDecision(
+                itemID: item.itemID, disposition: .receive, destinationURL: destination)
+        })
+    }
+
+    public func activateTransferredSession(_ activation: TransferDestinationActivation) async {
+        guard let session = try? await database.loadSession(id: activation.manifest.record.sessionID)
+        else { return }
+        await activateTransferredSession(session)
+    }
+
+    public func discardTransferredSession(_ discard: TransferDestinationDiscard) async throws {
+        let manifest = discard.manifest
+        let projectRoot = projectsByID[manifest.project.projectID]
+            .map { URL(fileURLWithPath: $0.rootPath, isDirectory: true) }
+            ?? manifest.project.root
+        var worktreeError: Error?
+        do {
+            try await WorktreeTransferRepository(worktrees).discardWorktree(
+                TransferDiscardWorktreeRequest(
+                    transferID: manifest.transferID, sessionID: manifest.record.sessionID,
+                    projectRoot: projectRoot, worktree: manifest.worktree))
+        } catch {
+            worktreeError = error
+        }
+        try? FileManager.default.removeItem(at: manifest.transcriptURL.deletingLastPathComponent())
+        for payload in manifest.payloads {
+            if let destinationURL = payload.destinationURL {
+                try? FileManager.default.removeItem(at: destinationURL)
+            }
+        }
+        if let worktreeError { throw worktreeError }
     }
 
     /// A transferred session was committed here (mesh P5): build its controller, register it, and
@@ -18627,19 +18843,43 @@ extension AppStore: SyncHostBridge {
     public func receiveTransferOffer(_ offer: TransferOffer, from deviceID: String) async -> [HostMsg] {
         meshDiag(.transfer, "transfer in: offer from \(meshHostLabel(deviceID))",
             detail: "id \(offer.transferID.prefix(8))")
-        return await transferImporter().receiveOffer(offer, from: deviceID)
+        switch hydrangeaDurabilityRoute {
+        case .compatibilityService:
+            return await compatibilityTransferEngine().receiveOffer(offer, from: deviceID)
+        case .node:
+            let node = hydrangeaNode ?? hydrangeaNodeForStart(additionalListeners: [])
+            return await node.receiveTransferOffer(offer, from: deviceID)
+        }
     }
     public func receiveTransferChunk(_ chunk: TransferChunk) async -> [HostMsg] {
-        await transferImporter().receiveChunk(chunk)
+        switch hydrangeaDurabilityRoute {
+        case .compatibilityService:
+            return await compatibilityTransferEngine().receiveChunk(chunk)
+        case .node:
+            let node = hydrangeaNode ?? hydrangeaNodeForStart(additionalListeners: [])
+            return await node.receiveTransferChunk(chunk)
+        }
     }
     public func receiveTransferCommit(_ transferID: String) async -> [HostMsg] {
         meshDiag(.transfer, "transfer in: commit received", detail: "id \(transferID.prefix(8))")
-        return await transferImporter().receiveCommit(transferID)
+        switch hydrangeaDurabilityRoute {
+        case .compatibilityService:
+            return await compatibilityTransferEngine().receiveCommit(transferID)
+        case .node:
+            let node = hydrangeaNode ?? hydrangeaNodeForStart(additionalListeners: [])
+            return await node.receiveTransferCommit(transferID)
+        }
     }
     public func receiveTransferCancel(_ transferID: String) async {
         meshDiag(.transfer, level: .warning, "transfer in: cancelled by source",
             detail: "id \(transferID.prefix(8))")
-        await transferImporter().receiveCancel(transferID)
+        switch hydrangeaDurabilityRoute {
+        case .compatibilityService:
+            await compatibilityTransferEngine().receiveCancel(transferID)
+        case .node:
+            let node = hydrangeaNode ?? hydrangeaNodeForStart(additionalListeners: [])
+            await node.receiveTransferCancel(transferID)
+        }
     }
 
     // MARK: Session transfer — source side (mesh P5)
@@ -18717,6 +18957,148 @@ extension AppStore: SyncHostBridge {
         try await moveSession(id, to: destinationDeviceID)
     }
 
+    public func acquireTransferSourceLease(
+        _ request: TransferSourceLeaseRequest
+    ) async -> TransferSourceLeaseAcquisition {
+        // The engine must already own and synchronously project the writer before this actor hop.
+        guard sessionIsTransferClaimed(request.sessionID),
+              !deletingSessions.contains(request.sessionID),
+              let controller = controllers[request.sessionID] else {
+            return TransferSourceLeaseAcquisition(
+                eligibility: .rejected, rejectionReason: .internalError,
+                message: "Session not found or already moving.")
+        }
+
+        // The detach segment is deliberately suspension-free. Every local and remote mutation
+        // resolves through `controllers`, so removing it here is the single app chokepoint that
+        // keeps the source inert while the DTO engine owns the lease.
+        let leaseID = UUID()
+        let detachedAt = now()
+        let removedSummary = summaries.first { $0.id == request.sessionID }
+        let wasOpen = openSessionID == request.sessionID
+        observers[request.sessionID]?.cancel(); observers[request.sessionID] = nil
+        projectors[request.sessionID] = nil
+        controllers[request.sessionID] = nil
+        summaries.removeAll { $0.id == request.sessionID }
+        if wasOpen { openSessionID = nil }
+
+        func restoreDetachedSource() async {
+            controllers[request.sessionID] = controller
+            await observe(controller, request.sessionID)
+            if let removedSummary { upsertSummary(removedSummary) }
+            if wasOpen { openSessionID = request.sessionID }
+            broadcastSessionListChanged()
+        }
+        func rejected(
+            _ reason: TransferRejectReason, message: String? = nil
+        ) async -> TransferSourceLeaseAcquisition {
+            await restoreDetachedSource()
+            return TransferSourceLeaseAcquisition(
+                eligibility: .rejected, rejectionReason: reason,
+                message: message ?? reason.message)
+        }
+
+        let session = await controller.snapshot.session
+        guard let project = projectsByID[session.projectID] else {
+            return await rejected(.internalError, message: "Project not found.")
+        }
+        let isParent = await isParentOfLiveChild(request.sessionID)
+        let facts = TransferSourceEligibilityFacts(
+            hasTurnInFlight: session.status.hasTurnInFlight,
+            nvrsionActive: project.nvrsionActive,
+            hasWorktree: session.worktreePath != nil,
+            hasBranch: session.branch != nil,
+            hasBaseSHA: session.baseSHA != nil,
+            isNested: session.parentSessionID != nil,
+            isParentOfLiveChild: isParent)
+        if let reason = TransferClassifier.sourceReject(facts) {
+            return await rejected(reason)
+        }
+        let probe = TransferGitProbe()
+        if let reason = (try? await probe.repoShape(rootPath: project.rootPath))?.rejectReason {
+            return await rejected(reason)
+        }
+        guard let path = session.worktreePath, let branch = session.branch,
+              let baseSHA = session.baseSHA else {
+            return await rejected(.noWorktree)
+        }
+
+        let worktree = Worktree(
+            sessionID: session.id, path: path, branch: branch, baseSHA: baseSHA,
+            createdAt: session.createdAt)
+        // Owner decision: snapshot best-effort, commit only, and never merge upward.
+        try? await worktrees.finalize(
+            worktree, commit: .auto(message: "nucleic: transfer snapshot"), onCommit: nil)
+        let committedAt = now()
+        let tip = (try? await GitRunner().checked(["rev-parse", "HEAD"], in: path)) ?? baseSHA
+        let identity = try? await probe.repoIdentity(rootPath: project.rootPath)
+        let inventory = await controller.transferPayloadInventory()
+        let descriptor = ProjectDescriptor(
+            projectID: project.id, name: project.name,
+            rootCommitSHA: identity?.rootCommitSHA,
+            normalizedRemote: identity?.normalizedRemote,
+            defaultBranch: project.defaultBranch.value)
+        let record = SessionTransferRecord(
+            sessionID: session.id, backend: session.backend,
+            backendSessionID: session.backendSessionID, title: session.title,
+            branch: branch, baseSHA: baseSHA, model: session.model, effort: session.effort,
+            lastSeq: session.lastSeq, createdAt: session.createdAt,
+            hydrangeaOriginDeviceID: session.hydrangeaOriginDeviceID)
+        let quiesce = TransferSourceQuiesceProof(
+            leaseID: leaseID, sessionID: session.id, reservedAt: request.requestedAt,
+            detachedAt: detachedAt, committedAt: committedAt, committedHeadSHA: tip,
+            disposition: .committedWithoutMerge)
+        let lease = TransferSourceLease(
+            leaseID: leaseID, transferID: request.transferID, record: record,
+            project: descriptor,
+            worktree: TransferSourceWorktreeFacts(
+                projectRoot: URL(fileURLWithPath: project.rootPath),
+                worktree: URL(fileURLWithPath: path), branch: branch, baseSHA: baseSHA,
+                branchTipSHA: tip, availableBaseSHAs: [baseSHA, tip]),
+            payloads: inventory,
+            stagingRoot: transcriptsDir.deletingLastPathComponent()
+                .appendingPathComponent("transfers", isDirectory: true),
+            quiesce: quiesce)
+        transferSourceLeaseContexts[leaseID] = TransferSourceLeaseContext(
+            controller: controller, removedSummary: removedSummary, wasOpen: wasOpen,
+            projectID: project.id, title: session.title)
+        return TransferSourceLeaseAcquisition(eligibility: .eligible, lease: lease)
+    }
+
+    public func releaseTransferSourceLease(_ release: TransferSourceLeaseRelease) async {
+        guard let context = transferSourceLeaseContexts.removeValue(forKey: release.leaseID)
+        else { return }
+        switch release.outcome {
+        case .restore:
+            controllers[release.sessionID] = context.controller
+            await observe(context.controller, release.sessionID)
+            if let removedSummary = context.removedSummary { upsertSummary(removedSummary) }
+            if context.wasOpen { openSessionID = release.sessionID }
+            broadcastSessionListChanged()
+        case .finalize(let finalized):
+            await noteTransferLanding(
+                release.sessionID, on: finalized.destinationDeviceID,
+                originProjectID: context.projectID)
+            await finalizeMovedTeardown(release.sessionID, controller: context.controller)
+        case .committedButUnconfirmed(let committed):
+            meshDiag(.transfer, level: .warning,
+                "transfer out: \"\(context.title)\" committed but unconfirmed — recovery finishes it")
+            await noteTransferLanding(
+                release.sessionID, on: committed.destinationDeviceID,
+                originProjectID: context.projectID)
+            await finalizeMovedTeardown(release.sessionID, controller: context.controller)
+        }
+    }
+
+    public func finalizeRecoveredTransfer(_ recovery: TransferSourceRecoveryFinalize) async {
+        // A recovery has no live lease/controller context. The moved row is already inert; this
+        // callback only repeats the idempotent destination-fold bookkeeping before the engine
+        // discards the old worktree and clears its durable writer row.
+        await noteTransferLanding(
+            recovery.sessionID, on: recovery.destinationDeviceID,
+            originProjectID: recovery.originProjectID)
+    }
+
     /// Move an idle session to a paired peer Mac (mesh P5). Classifies transferability, quiesces
     /// (auto-commits uncommitted work), packages the branch + transcript (+ best-effort native
     /// memory), and runs the 2-phase-commit coordinator over the peer connection. On success the
@@ -18724,122 +19106,33 @@ extension AppStore: SyncHostBridge {
     /// (including a typed classification reject) on failure, leaving the session untouched.
     public func moveSession(_ id: SessionID, to peerDeviceID: String) async throws {
         _ = await ensureController(for: id, prioritizing: true)
-        guard !transferringSessions.contains(id), !deletingSessions.contains(id),
-              let controller = controllers[id] else {
-            throw SessionTransferError.rejected(.internalError, message: "Session not found or already moving.")
+        guard !sessionIsTransferClaimed(id), !deletingSessions.contains(id),
+              controllers[id] != nil else {
+            throw SessionTransferError.rejected(
+                .internalError, message: "Session not found or already moving.")
         }
-        // Detach the controller SYNCHRONOUSLY, up front, before any `await`. This is the single
-        // chokepoint that makes the session inert on EVERY path — local composer, approval resume,
-        // remote sendInput/interrupt/integrate/setSession*/delete — because they all resolve
-        // `controllers[id]` and now find nothing. No new turn can start while it's being moved, so
-        // it can't run in two places. If we bail before the tombstone, `restore()` reattaches it.
-        transferringSessions.insert(id)
-        let removedSummary = summaries.first { $0.id == id }
-        let wasOpen = openSessionID == id
-        observers[id]?.cancel(); observers[id] = nil
-        projectors[id] = nil
-        controllers[id] = nil
-        summaries.removeAll { $0.id == id }
-        if wasOpen { openSessionID = nil }
-        func restore() async {
-            transferringSessions.remove(id)
-            controllers[id] = controller
-            await observe(controller, id)
-            if let removedSummary { upsertSummary(removedSummary) }
-            if wasOpen { openSessionID = id }  // a failed move returns the user to the open chat
-            // Mid-transfer the session is hidden from the wire list; a viewer that refreshed
-            // in that window dropped the row — push the restored list so it comes back.
-            broadcastSessionListChanged()
-        }
-
-        let session = await controller.snapshot.session
-        guard let project = projectsByID[session.projectID] else {
-            await restore(); throw SessionTransferError.rejected(.internalError, message: "Project not found.")
-        }
-
-        // Classify: session-level first, then repo shape (a git probe). An in-flight turn started
-        // before the detach is caught here (notQuiescent) and the session is restored.
-        let isParent = await isParentOfLiveChild(id)
-        if let reason = TransferClassifier.sessionReject(
-            session: session, project: project, isParentOfLiveChild: isParent) {
-            await restore(); throw SessionTransferError.rejected(reason, message: reason.message)
-        }
-        let probe = TransferGitProbe()
-        if let reason = (try? await probe.repoShape(rootPath: project.rootPath))?.rejectReason {
-            await restore(); throw SessionTransferError.rejected(reason, message: reason.message)
-        }
-
-        // Only send transfer verbs to a peer that advertised it can receive them (the locked
-        // capability-gating invariant) and is a connected mac.
-        guard let transfer = await routedPeerOpenTransferIfCapable(to: peerDeviceID) else {
-            await restore()
-            throw SessionTransferError.disconnected(
-                "The other Mac isn't connected or can't receive transfers.")
-        }
-        func close() async { await transfer.close() }
-
-        guard let path = session.worktreePath, let branch = session.branch, let baseSHA = session.baseSHA else {
-            await close(); await restore()
-            throw SessionTransferError.rejected(.noWorktree, message: TransferRejectReason.noWorktree.message)
-        }
-        let worktree = Worktree(sessionID: id, path: path, branch: branch, baseSHA: baseSHA, createdAt: session.createdAt)
-        // Quiesce: capture any uncommitted work into the branch so the bundle is complete.
-        try? await worktrees.finalize(worktree, commit: .auto(message: "nucleic: transfer snapshot"), onCommit: nil)
-
-        let tip = (try? await GitRunner().checked(["rev-parse", "HEAD"], in: path)) ?? baseSHA
-        let identity = try? await probe.repoIdentity(rootPath: project.rootPath)
-        let descriptor = ProjectDescriptor(
-            projectID: project.id, name: project.name,
-            rootCommitSHA: identity?.rootCommitSHA, normalizedRemote: identity?.normalizedRemote,
-            defaultBranch: project.defaultBranch.value)
-        let nativeURL = await controller.nativeTranscriptURL()
-        let stagingRoot = transcriptsDir.deletingLastPathComponent()
-            .appendingPathComponent("transfers", isDirectory: true)
-
-        let package: SessionHydrangeaCopy
-        do {
-            package = try SessionHydrangeaCopy.prepare(
-                transferID: UUID().uuidString, session: session, project: project,
-                projectDescriptor: descriptor, worktree: worktree,
-                transcriptURL: URL(fileURLWithPath: session.transcriptPath),
-                nativeTranscriptURL: nativeURL, branchTipSHA: tip,
-                transcriptHeaderVersion: SessionHeader.currentVersion,
-                stagingRoot: stagingRoot, worktrees: worktrees)
-        } catch {
-            await close(); await restore()  // pre-tombstone failure — the session lives here again
-            throw SessionTransferError.rejected(.internalError, message: "Couldn't package the session: \(error)")
-        }
-
         meshDiag(.transfer,
-            "transfer out: \"\(session.title)\" → \(meshHostLabel(peerDeviceID))")
-        let coordinator = SessionTransferCoordinator(
-            session: session, project: project, worktree: worktree,
-            destinationDeviceID: peerDeviceID, package: package, channel: transfer.channel,
-            store: database, worktrees: worktrees)
+            "transfer out: session \(id.short) → \(meshHostLabel(peerDeviceID))")
         do {
-            try await coordinator.run(now: now())
-        } catch SessionTransferError.committedButUnconfirmed {
-            // Past the tombstone: the session is durably moved. Shut the (already-detached) source
-            // controller down for good, regardless of the missing ack — the destination will
-            // activate on the redelivered commit. The DB tombstone + transfer lock survive.
-            meshDiag(.transfer, level: .warning,
-                "transfer out: \"\(session.title)\" committed but unconfirmed — recovery finishes it")
-            await close()
-            await noteTransferLanding(id, on: peerDeviceID, originProjectID: project.id)
-            await finalizeMovedTeardown(id, controller: controller)
-            throw SessionTransferError.committedButUnconfirmed
+            let request = TransferRequest(sessionID: id, destinationDeviceID: peerDeviceID)
+            switch hydrangeaDurabilityRoute {
+            case .compatibilityService:
+                _ = try await compatibilityTransferEngine().transfer(request)
+            case .node:
+                let node = hydrangeaNode ?? hydrangeaNodeForStart(additionalListeners: [])
+                _ = try await node.transferSession(request)
+            }
+            meshDiag(.transfer,
+                "transfer out: session \(id.short) committed to \(meshHostLabel(peerDeviceID))")
         } catch {
+            if case SessionTransferError.committedButUnconfirmed = error {
+                throw error
+            }
             meshDiag(.transfer, level: .error,
-                "transfer out: \"\(session.title)\" failed pre-tombstone — session stays",
+                "transfer out: session \(id.short) failed — session stays",
                 detail: "\(error)")
-            await close(); await restore()  // pre-tombstone failure — the session lives here again
             throw error
         }
-        meshDiag(.transfer,
-            "transfer out: \"\(session.title)\" committed to \(meshHostLabel(peerDeviceID))")
-        await close()
-        await noteTransferLanding(id, on: peerDeviceID, originProjectID: project.id)
-        await finalizeMovedTeardown(id, controller: controller)
     }
 
     /// Record where a just-moved session landed. A Hydrangea Cloud runner destination gets a mirror
@@ -18878,7 +19171,6 @@ extension AppStore: SyncHostBridge {
         if let name = await containerManager?.teardown(id, waitForActive: false) {
             reportSandboxCleanupFailures([name])
         }
-        transferringSessions.remove(id)
         if openSessionID == id { openSessionID = nil }
     }
 
@@ -18897,6 +19189,7 @@ extension AppStore: SyncHostBridge {
     /// bulk path counts as a success, so it's messaged as one here.
     private static func transferErrorMessage(_ error: Error, label: String) -> String {
         switch error {
+        case SessionTransferError.unavailable(let why): return "Couldn't move to \(label): \(why)"
         case SessionTransferError.rejected(_, let message): return message
         case SessionTransferError.disconnected(let why): return "Couldn't move to \(label): \(why)"
         case SessionTransferError.alreadyTransferring: return "That session is already being moved."
@@ -18914,12 +19207,19 @@ extension AppStore: SyncHostBridge {
     /// listed session can still fail at move time — surfaced in the batch's rollup.
     public func transferableSessions() async -> [SessionSummary] {
         var out: [SessionSummary] = []
-        for (id, controller) in controllers where !transferringSessions.contains(id) {
+        for (id, controller) in controllers where !sessionIsTransferClaimed(id) {
             let session = await controller.snapshot.session
             guard !session.archived, let project = projectsByID[session.projectID] else { continue }
             let isParent = await isParentOfLiveChild(id)
-            if TransferClassifier.sessionReject(
-                session: session, project: project, isParentOfLiveChild: isParent) == nil {
+            let facts = TransferSourceEligibilityFacts(
+                hasTurnInFlight: session.status.hasTurnInFlight,
+                nvrsionActive: project.nvrsionActive,
+                hasWorktree: session.worktreePath != nil,
+                hasBranch: session.branch != nil,
+                hasBaseSHA: session.baseSHA != nil,
+                isNested: session.parentSessionID != nil,
+                isParentOfLiveChild: isParent)
+            if TransferClassifier.sourceReject(facts) == nil {
                 out.append(SessionSummary(session, pendingApprovalCount: 0))
             }
         }
@@ -18993,7 +19293,7 @@ extension AppStore: SyncHostBridge {
         let rows = (try? await database.loadAllSessions()) ?? []
         let approvals = (try? await database.loadPendingApprovals()) ?? [:]
         for row in rows
-        where activeProjectIDs.contains(row.projectID) && !transferringSessions.contains(row.id) {
+        where activeProjectIDs.contains(row.projectID) && !sessionIsTransferClaimed(row.id) {
             // Ephemeral (Scratch) chats are local-only — never surface them to phones/peers.
             if isEphemeral(row) { continue }
             if let controller = controllers[row.id] {
@@ -19012,7 +19312,7 @@ extension AppStore: SyncHostBridge {
 
     public func snapshot(_ id: SessionID, sinceSeq: UInt64?) async -> SessionSnapshot? {
         // A session mid-transfer is inert here (mesh P5) — don't hand out a subscribable snapshot.
-        guard !transferringSessions.contains(id),
+        guard !sessionIsTransferClaimed(id),
               let controller = await ensureController(for: id, prioritizing: true) else { return nil }
         let snap = await controller.snapshot
         // Ephemeral (Scratch) chats are local-only — a peer should never be able to subscribe to one
@@ -19168,7 +19468,7 @@ extension AppStore: SyncHostBridge {
         // authoritative counter — and re-stamp it onto the served header, so a mirror built from
         // this fetch records the exact epoch we advertise in summaries even if the on-disk
         // header's stamp lagged (e.g. a failed header rewrite during a past revert).
-        if !transferringSessions.contains(id), let controller = controllers[id] {
+        if !sessionIsTransferClaimed(id), let controller = controllers[id] {
             let all = await controller.transcriptSoFar()
             let session = await controller.snapshot.session
             var header: SessionHeader?
@@ -19581,7 +19881,7 @@ extension AppStore: SyncHostBridge {
     public func sendInput(_ id: SessionID, _ input: AgentInput) async throws {
         // A session mid-transfer (or already moved) is inert here — it must not accept a turn
         // while the destination owns it (mesh P5 "never runs in two places").
-        guard !transferringSessions.contains(id) else {
+        guard !sessionIsTransferClaimed(id) else {
             throw WireError(code: .unsupported, message: "session is being moved to another Mac", sessionID: id)
         }
         guard let controller = await ensureController(for: id, prioritizing: true) else {
@@ -20614,7 +20914,7 @@ extension AppStore: SyncHostBridge {
     /// and moves when a strictly better host is open. Never touches a session mid-turn (the
     /// quiescence gates below + the transfer classifier's own re-check).
     func sweepHydrangeaRebalance() async {
-        for (id, controller) in controllers where !transferringSessions.contains(id) {
+        for (id, controller) in controllers where !sessionIsTransferClaimed(id) {
             let session = await controller.snapshot.session
             guard session.hydrangeaOriginDeviceID != nil else { continue }
             await rebalanceHydrangeaSession(session)
@@ -20639,7 +20939,7 @@ extension AppStore: SyncHostBridge {
         let id = session.id
         guard let originDeviceID = session.hydrangeaOriginDeviceID,
               !hydrangeaRebalancingSessions.contains(id),
-              !transferringSessions.contains(id),
+              !sessionIsTransferClaimed(id),
               !session.archived,
               session.status == .awaitingInput,
               composerTypingBySession[id]?.editing != true,
@@ -21002,7 +21302,7 @@ extension AppStore: SyncHostBridge {
                 projectName: projectsByID[session.projectID]?.name ?? "",
                 originDeviceID: origin, status: session.status,
                 isRebalancing: hydrangeaRebalancingSessions.contains(id)
-                    || transferringSessions.contains(id),
+                    || sessionIsTransferClaimed(id),
                 lastRebalanceAttempt: last, cooldownRemaining: remaining))
         }
         return out.sorted { $0.title < $1.title }

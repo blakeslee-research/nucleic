@@ -115,6 +115,8 @@ public extension HydrangeaNode {
         public var credentials: (any HydrangeaCredentialDelegate)?
         /// Nil answers delegated intelligence immediately with an ID-preserving error result.
         public var intelligence: (any HydrangeaIntelligenceExecutor)?
+        /// Nil advertises no transfer capability and makes source/inbound operations unavailable.
+        public var transferPayloads: (any HydrangeaTransferPayloadDelegate)?
 
         /// Full-scope construction: one witness of the composed `HydrangeaHostDelegate` populates
         /// observation and control alike. This is the pre-split signature, unchanged.
@@ -122,13 +124,15 @@ public extension HydrangeaNode {
             host: any HydrangeaHostDelegate,
             durability: any HydrangeaDurabilityDataSource,
             credentials: (any HydrangeaCredentialDelegate)? = nil,
-            intelligence: (any HydrangeaIntelligenceExecutor)? = nil
+            intelligence: (any HydrangeaIntelligenceExecutor)? = nil,
+            transferPayloads: (any HydrangeaTransferPayloadDelegate)? = nil
         ) {
             self.hostObservation = host
             self.hostControl = host
             self.durability = durability
             self.credentials = credentials
             self.intelligence = intelligence
+            self.transferPayloads = transferPayloads
         }
 
         /// Scope-separated construction. Passing one object as both arguments is exactly
@@ -138,13 +142,15 @@ public extension HydrangeaNode {
             hostControl: (any HydrangeaHostControlDelegate)? = nil,
             durability: any HydrangeaDurabilityDataSource,
             credentials: (any HydrangeaCredentialDelegate)? = nil,
-            intelligence: (any HydrangeaIntelligenceExecutor)? = nil
+            intelligence: (any HydrangeaIntelligenceExecutor)? = nil,
+            transferPayloads: (any HydrangeaTransferPayloadDelegate)? = nil
         ) {
             self.hostObservation = hostObservation
             self.hostControl = hostControl
             self.durability = durability
             self.credentials = credentials
             self.intelligence = intelligence
+            self.transferPayloads = transferPayloads
         }
     }
 }

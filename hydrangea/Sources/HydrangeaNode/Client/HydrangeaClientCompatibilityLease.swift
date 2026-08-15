@@ -1,6 +1,7 @@
 import Foundation
 import HydrangeaProtocol
 import HydrangeaMesh
+import HydrangeaTransfer
 
 /// Narrow, read/send-only bridge for app-owned consumers that move in later checkpoints. Every
 /// operation revalidates the generation in `HydrangeaNode`; no raw client or lifecycle setter is

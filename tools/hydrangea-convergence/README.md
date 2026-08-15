@@ -16,6 +16,9 @@ enabled only for the mesh and Node roots. The Node roots also normalize their pa
 references to the corresponding monorepo modules. It is never a global rewrite, so a
 `NucleicCore` reference in another shared tree cannot be hidden. Missing files, content
 differences, and new files under a covered tree that are not in the allowlist are all drift.
+The transfer roots separately normalize `HydrangeaProtocol`, `HydrangeaCore`, and
+`HydrangeaTransfer`; exact import pins remove only package imports that collapse into the
+monorepo's single `NucleicCore` module.
 
 `ProtocolABIFixtureTests.swift` has two unavoidable, exact structural differences: its comment
 names its renamed test target, and its source-lookup string points into the renamed protocol
@@ -23,15 +26,13 @@ directory. The manifest byte-pins both expected line pairs. They are masked only
 matches its expected line exactly; every other byte in the file is compared normally. This is not
 a general path-literal normalization rule.
 
-Twenty-three Node files have exact import-block masks for package module boundaries that disappear
-or merge in the monorepo. The checkpoint-2c durability data source, diagnostics, runtime,
-replication producer, DTO/support updates, and producer race suite pin their added
-`HydrangeaCore` imports; the older Node source/test masks continue to collapse protocol, mesh,
-continuity, tailnet, and test-target boundaries to their monorepo forms.
+Node, transfer, mesh, and protocol files have exact import-block/path masks for package module
+boundaries that disappear or merge in the monorepo. The transfer pins cover the Mesh channel
+consumer, node-hosting edges, repository's `HydrangeaCore` dependency, and all four portable test
+imports.
 These are byte-pinned rather than broad rewrites. In particular, this avoids rewriting the
 `HydrangeaNode` type when its same-named package module becomes `NucleicCore`. Together with the
-two mesh-test import masks and the ABI test's two masks, the inventory is 27 pinned differences
-across 26 files.
+mesh-test and ABI masks, the inventory is 40 pinned differences across 39 files.
 
 Run it from anywhere in the checkout:
 
@@ -39,7 +40,7 @@ Run it from anywhere in the checkout:
 python3 tools/hydrangea-convergence/check.py
 ```
 
-A converged tree exits zero after printing a `PASS` line for each of the 201 mapped files and a
+A converged tree exits zero after printing a `PASS` line for each of the 223 mapped files and a
 summary. Drift exits nonzero and includes a normalized unified diff for every affected file.
 
 ## Manifest
@@ -59,16 +60,18 @@ two trees at runtime. Its current shared mappings are:
 | `Sources/HydrangeaMesh` | 20 moved files from `Sources/NucleicCore/Sync` | 20 |
 | `Sources/HydrangeaMesh/Support/{SecretStore,KeychainOwnedAccess,PortableLogging,SecretFile,FilePermissions}.swift` | Their named `Sources/NucleicCore` and `Sources/NucleicCore/Windows` origins | 5 |
 | `Tests/HydrangeaMeshTests` | 14 explicitly scoped files from `Tests/NucleicCoreTests` | 14 |
-| `Sources/HydrangeaNode` | `Sources/NucleicCore/Node` | 19 |
-| `Tests/HydrangeaNodeTests` | `Tests/NucleicHydrangeaTests/Node` | 8 |
-| **Total** |  | **201** |
+| `Sources/HydrangeaTransfer` | `Sources/NucleicCore/Transfer` | 12 |
+| `Tests/HydrangeaTransferTests` | 4 explicitly scoped files from `Tests/NucleicCoreTests` | 4 |
+| `Sources/HydrangeaNode` | `Sources/NucleicCore/Node` | 22 |
+| `Tests/HydrangeaNodeTests` | `Tests/NucleicHydrangeaTests/Node` | 11 |
+| **Total** |  | **223** |
 
 The mesh source root has 25 mapped files: 20 files with the common `Sync` root and five relocated
 verbatim Support helpers. Its four monorepo-side ignores are the Phase 1 files that deliberately
 did not move: `RemoteIntelligence.swift`, `CredentialProvider.swift`,
-`RunnerCredentialVault.swift`, and `RunnerPoolClient.swift`. Its five Hydrangea-side exclusions
+`RunnerCredentialVault.swift`, and `RunnerPoolClient.swift`. Its four Hydrangea-side exclusions
 are the hand-written or extracted Support shims: `LinuxSecretStore.swift`, `NucleicPaths.swift`,
-`NucleicProtocolNamespace.swift`, `SyncHostBridgeTypes.swift`, and `TransferChannel.swift`.
+`NucleicProtocolNamespace.swift`, and `SyncHostBridgeTypes.swift`.
 Every file under `Sources/HydrangeaMesh` is therefore mapped or excluded.
 
 The mesh test root maps an explicit 14-file allowlist. `Tests/NucleicCoreTests` currently has 147
@@ -77,10 +80,16 @@ being copied into a brittle 147-name ignore list; the Hydrangea side is still sc
 unmapped addition. Two tests split one monorepo `@testable import NucleicCore` into imports of both
 `HydrangeaMesh` and `HydrangeaCore`; those exact two-line/one-line pairs are byte-pinned.
 
-The Node source root maps all nineteen implementation and contract files, including six client
+The transfer source root maps the twelve engine/DTO/port files. `TransferGit.swift` remains a
+monorepo-side ignore because non-transfer callers still require its original, while the standalone
+`TransferGitProbe` shim remains in `HydrangeaCore`. The transfer test root maps the four portable
+loopback, claim-race, DTO-coding, and real-git repository suites and scans the Hydrangea side for
+unmapped additions.
+
+The Node source root maps all twenty-two implementation and contract files, including six client
 implementation files, the durability data-source contract, two files under `Durability/`, and
 three files under `Server/`. Its sole package-side exclusion is `Support/LegacyNodePaths.swift`, a
-documented compatibility shim. The Node test root maps all eight files, including the client,
+documented compatibility shim. The Node test root maps all eleven files, including the client,
 outbound-pairing, correlation, and replication-producer race gates, and scans both sides
 exhaustively. The
 broader `HydrangeaCoreTests` ↔ `NucleicHydrangeaTests` mapping excludes only the nested `Node/`
@@ -94,7 +103,7 @@ shim, `Package.swift`, `README.md`, and `docs/**`. Five existing monorepo-only
 `NucleicCore/Cast` files are also named as scope ignores because they have not moved; naming them
 makes any *new* unmapped file in that directory fail the gate. The ABI fixture corpus is outside
 this source/test comparison and remains protected by its independent fixture tests, as §8.2
-specifies. The summary's 13 documented exclusions are the seven older scopes, the five mesh
+specifies. The summary's 12 documented exclusions are the seven older scopes, the four mesh
 Support shims, and the Node compatibility shim.
 
 When a later phase moves more code, add every new relative path to the appropriate explicit file

@@ -1,6 +1,52 @@
 import Foundation
 import NucleicProtocol
 
+private struct TransferTranscriptHeader: Codable, Sendable, Equatable {
+    static let maxSupported = 1
+
+    let version: Int
+    let sessionID: SessionID
+    let backend: BackendID
+    var backendSessionID: String?
+    let worktree: WorktreePath
+    let model: String?
+    let nativeTranscriptPath: String?
+    let createdAt: Date
+    var revertEpoch: UInt64?
+
+    static func read(from url: URL) throws -> Self {
+        let data = try Data(contentsOf: url)
+        let line = data.firstIndex(of: 0x0A).map { data[..<$0] } ?? data[...]
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try decoder.decode(Self.self, from: Data(line))
+    }
+
+    func replacingDestination(
+        worktree: WorktreePath, nativeTranscriptPath: String?, backendSessionID: String?
+    ) -> Self {
+        Self(
+            version: version, sessionID: sessionID, backend: backend,
+            backendSessionID: backendSessionID, worktree: worktree, model: model,
+            nativeTranscriptPath: nativeTranscriptPath, createdAt: createdAt,
+            revertEpoch: revertEpoch)
+    }
+
+    func rewriteFile(at url: URL) throws {
+        let existing = try Data(contentsOf: url)
+        let body = existing.firstIndex(of: 0x0A)
+            .map { existing.subdata(in: existing.index(after: $0)..<existing.endIndex) } ?? Data()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        encoder.dateEncodingStrategy = .iso8601
+        var output = try encoder.encode(self)
+        output.append(0x0A)
+        output.append(body)
+        try output.write(to: url, options: .atomic)
+    }
+}
+
+
 /// Destination-side DTO importer. It resolves projects and all opaque destinations exactly once
 /// at offer acceptance, stages only inert DTO state, and invokes app activation/discard at edges.
 public actor SessionTransferImporter {
@@ -78,7 +124,7 @@ public actor SessionTransferImporter {
         }
         guard let payloadDelegate else { return reject(.transferUnavailable) }
         guard offer.formatVersion <= SessionTransferFormat.version else { return reject(.unsupportedFormat) }
-        guard offer.transcriptHeaderVersion <= SessionHeader.maxSupported else {
+        guard offer.transcriptHeaderVersion <= TransferTranscriptHeader.maxSupported else {
             return reject(.versionMismatch)
         }
 
@@ -351,7 +397,7 @@ public actor SessionTransferImporter {
         guard let active = try? await persistence.allActiveTransfers() else { return }
         for lock in active where lock.direction == .inbound && lock.state == .staging {
             let dir = stagingRoot.appendingPathComponent(lock.transferID, isDirectory: true)
-            if let manifest = loadManifest(at: dir), let payloadDelegate {
+            if let manifest = loadManifest(at: dir, legacyLock: lock), let payloadDelegate {
                 try? await payloadDelegate.discardTransferredSession(TransferDestinationDiscard(
                     manifest: manifest, reason: .staleStaging, discardedAt: now()))
             }
@@ -365,7 +411,8 @@ public actor SessionTransferImporter {
         var result: [TransferRecoverableInboundTransfer] = []
         for lock in active where lock.direction == .inbound && lock.state == .ready {
             let dir = stagingRoot.appendingPathComponent(lock.transferID, isDirectory: true)
-            guard let manifest = staging[lock.transferID]?.manifest ?? loadManifest(at: dir) else {
+            guard let manifest = staging[lock.transferID]?.manifest
+                    ?? loadManifest(at: dir, legacyLock: lock) else {
                 try? FileManager.default.removeItem(at: dir)
                 try? await persistence.clearTransfer(transferID: lock.transferID)
                 continue
@@ -385,7 +432,9 @@ public actor SessionTransferImporter {
             throw SessionTransferError.unavailable("Session transfer is unavailable on this device.")
         }
         let dir = stagingRoot.appendingPathComponent(transferID, isDirectory: true)
-        guard let manifest = staging[transferID]?.manifest ?? loadManifest(at: dir) else { return nil }
+        let legacyLock = try? await persistence.transfer(transferID: transferID)
+        guard let manifest = staging[transferID]?.manifest
+                ?? loadManifest(at: dir, legacyLock: legacyLock) else { return nil }
         let activation = TransferDestinationActivation(
             manifest: manifest,
             status: manifest.record.lastSeq > 0 ? .awaitingInput : .idle,
@@ -399,10 +448,12 @@ public actor SessionTransferImporter {
 
     public func discardRecoveredTransfer(_ transferID: String) async throws {
         let dir = stagingRoot.appendingPathComponent(transferID, isDirectory: true)
-        guard let manifest = staging[transferID]?.manifest ?? loadManifest(at: dir) else {
+        let legacyLock = try? await persistence.transfer(transferID: transferID)
+        guard let manifest = staging[transferID]?.manifest
+                ?? loadManifest(at: dir, legacyLock: legacyLock) else {
             staging[transferID] = nil
             try? FileManager.default.removeItem(at: dir)
-            try? await persistence.clearTransfer(transferID: transferID)
+            try await persistence.clearTransfer(transferID: transferID)
             return
         }
         if let payloadDelegate {
@@ -411,7 +462,7 @@ public actor SessionTransferImporter {
         }
         staging[transferID] = nil
         try? FileManager.default.removeItem(at: dir)
-        try? await persistence.clearTransfer(transferID: transferID)
+        try await persistence.clearTransfer(transferID: transferID)
     }
 
     public func clearInboundStaging(_ transferID: String) async {
@@ -467,12 +518,12 @@ public actor SessionTransferImporter {
             }
             let effectiveBackendSessionID = restoresBackendSession ? record.backendSessionID : nil
 
-            let (sourceHeader, _) = try TranscriptReader(url: transcriptURL).read()
-            let destinationHeader = TranscriptHeaderRewriter.destinationHeader(
-                from: sourceHeader, worktree: worktree.path.path,
+            let sourceHeader = try TransferTranscriptHeader.read(from: transcriptURL)
+            let destinationHeader = sourceHeader.replacingDestination(
+                worktree: worktree.path.path,
                 nativeTranscriptPath: nativeTranscriptPath,
                 backendSessionID: effectiveBackendSessionID)
-            try TranscriptHeaderRewriter.rewrite(at: transcriptURL, to: destinationHeader)
+            try destinationHeader.rewriteFile(at: transcriptURL)
 
             let manifest = TransferStagedSessionManifest(
                 transferID: entry.offer.transferID, sourceDeviceID: entry.sourceDeviceID,
@@ -559,11 +610,66 @@ public actor SessionTransferImporter {
             transferID: entry.offer.transferID, reason: reason, message: message))]
     }
 
-    private func loadManifest(at directory: URL) -> TransferStagedSessionManifest? {
+    private struct LegacyStagedSession: Decodable {
+        let id: SessionID
+        let projectID: ProjectID
+        let backend: BackendID
+        let backendSessionID: String?
+        let title: String
+        let worktreePath: String?
+        let branch: String?
+        let baseSHA: String?
+        let model: String?
+        let effort: String?
+        let lastSeq: UInt64
+        let revertEpoch: UInt64?
+        let transcriptPath: String
+        let nativeTranscriptPath: String?
+        let hydrangeaOriginDeviceID: String?
+        let createdAt: Date
+        let updatedAt: Date?
+    }
+
+    private func loadManifest(
+        at directory: URL, legacyLock: SessionTransferLock?
+    ) -> TransferStagedSessionManifest? {
         guard let data = try? Data(contentsOf: directory.appendingPathComponent(Self.stagedManifestName))
         else { return nil }
         let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
-        return try? decoder.decode(TransferStagedSessionManifest.self, from: data)
+        if let manifest = try? decoder.decode(TransferStagedSessionManifest.self, from: data) {
+            return manifest
+        }
+
+        // Stage R replaced the old JSON-encoded `Session` recovery file with a DTO manifest. Keep
+        // stranded `.ready` arrivals written by the immediately preceding release recoverable,
+        // without reintroducing the app's `Session` type into the importer boundary.
+        guard let legacyLock,
+              let legacy = try? JSONDecoder().decode(LegacyStagedSession.self, from: data),
+              let worktreePath = legacy.worktreePath,
+              let branch = legacy.branch, let baseSHA = legacy.baseSHA else { return nil }
+        let worktreeURL = URL(fileURLWithPath: worktreePath)
+        let transcriptURL = URL(fileURLWithPath: legacy.transcriptPath)
+        return TransferStagedSessionManifest(
+            manifestVersion: 0, transferID: legacyLock.transferID,
+            sourceDeviceID: legacyLock.peerDeviceID,
+            record: SessionTransferRecord(
+                sessionID: legacy.id, backend: legacy.backend,
+                backendSessionID: legacy.backendSessionID, title: legacy.title,
+                branch: branch, baseSHA: baseSHA, model: legacy.model, effort: legacy.effort,
+                lastSeq: legacy.lastSeq, createdAt: legacy.createdAt,
+                hydrangeaOriginDeviceID: legacy.hydrangeaOriginDeviceID),
+            project: TransferDestinationProject(
+                projectID: legacy.projectID,
+                root: worktreeURL.deletingLastPathComponent(), defaultBranch: "main",
+                worktreeBase: worktreeURL.deletingLastPathComponent(),
+                transcriptsRoot: transcriptURL.deletingLastPathComponent()
+                    .deletingLastPathComponent()),
+            worktree: TransferStagedWorktree(path: worktreeURL, branch: branch, baseSHA: baseSHA),
+            transcriptURL: transcriptURL, payloads: [],
+            effectiveBackendSessionID: legacy.backendSessionID,
+            nativeTranscriptPath: legacy.nativeTranscriptPath,
+            revertEpoch: legacy.revertEpoch ?? 0,
+            stagedAt: legacy.updatedAt ?? legacy.createdAt)
     }
 
     private func validateDescriptors(_ descriptors: [TransferBackendPayloadDescriptor]) -> Bool {

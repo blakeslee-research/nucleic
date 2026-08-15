@@ -57,6 +57,50 @@ import NucleicProtocol
         func receiveTransferCancel(_ transferID: String) async { await importer.receiveCancel(transferID) }
     }
 
+    actor PayloadDelegate: HydrangeaTransferPayloadDelegate {
+        let sourceLease: TransferSourceLease?
+        let destinationProject: TransferDestinationProject?
+
+        init(
+            sourceLease: TransferSourceLease? = nil,
+            destinationProject: TransferDestinationProject? = nil
+        ) {
+            self.sourceLease = sourceLease
+            self.destinationProject = destinationProject
+        }
+
+        func acquireTransferSourceLease(
+            _ request: TransferSourceLeaseRequest
+        ) async -> TransferSourceLeaseAcquisition {
+            guard let sourceLease else {
+                return TransferSourceLeaseAcquisition(
+                    eligibility: .unavailable, message: "No source payload delegate.")
+            }
+            return TransferSourceLeaseAcquisition(eligibility: .eligible, lease: sourceLease)
+        }
+
+        func releaseTransferSourceLease(_ release: TransferSourceLeaseRelease) async {}
+        func finalizeRecoveredTransfer(_ recovery: TransferSourceRecoveryFinalize) async {}
+
+        func resolveTransferDestinationProject(
+            _ request: TransferDestinationProjectRequest
+        ) async -> TransferDestinationProjectResolution {
+            destinationProject.map(TransferDestinationProjectResolution.resolved) ?? .projectNotFound
+        }
+
+        func resolveTransferPayloadDestinations(
+            _ request: TransferPayloadDestinationBatchRequest
+        ) async -> TransferPayloadDestinationBatchResult {
+            TransferPayloadDestinationBatchResult(decisions: request.items.map { item in
+                TransferPayloadDestinationDecision(
+                    itemID: item.itemID, disposition: .skip, message: "unsupported")
+            })
+        }
+
+        func activateTransferredSession(_ activation: TransferDestinationActivation) async {}
+        func discardTransferredSession(_ discard: TransferDestinationDiscard) async throws {}
+    }
+
     @Test func endToEndTransferOverAPeerClientChannel() async throws {
         // Source repo + session (like SessionTransferTests.makeSource, condensed).
         let repo = try await GitTestRepo()
@@ -97,7 +141,7 @@ import NucleicProtocol
         let destStore = try GRDBMetadataStore(path: nil)
         try await destStore.saveProject(destProject)
         let transcriptsRoot = URL(fileURLWithPath: destContainer).appendingPathComponent("sessions")
-        let destinationDelegate = SessionTransferTests.PayloadDelegate(
+        let destinationDelegate = PayloadDelegate(
             destinationProject: TransferDestinationProject(
                 projectID: destProject.id, root: URL(fileURLWithPath: destProject.rootPath),
                 defaultBranch: destProject.defaultBranch.value,
@@ -140,7 +184,7 @@ import NucleicProtocol
         // Drive the transfer through the real PeerClient channel.
         let channel = try #require(await peerClient.openTransferChannel(to: destDeviceID))
         let leaseID = UUID()
-        let sourceDelegate = SessionTransferTests.PayloadDelegate(sourceLease: TransferSourceLease(
+        let sourceDelegate = PayloadDelegate(sourceLease: TransferSourceLease(
             leaseID: leaseID, transferID: "xfer-1",
             record: SessionTransferRecord(
                 sessionID: session.id, backend: session.backend, backendSessionID: nil,

@@ -2,6 +2,7 @@ import Foundation
 import HydrangeaProtocol
 import HydrangeaMesh
 import HydrangeaCore
+import HydrangeaTransfer
 
 protocol HydrangeaNodeMigrationHook: Sendable {
     func nodeServerDidCommit(_ lease: HydrangeaNodeServerLease) async
@@ -136,6 +137,12 @@ struct HydrangeaNodeServerDependencies: Sendable {
     var durabilityRuntimeFactory: HydrangeaDurabilityRuntimeFactory
     var durabilityEscrow: HydrangeaDurabilityEscrowSeam
     var ownerDeviceIDProvider: HydrangeaOwnerDeviceIDProvider
+    var transferPersistence: any HydrangeaTransferPersistence
+    var transferRepository: any HydrangeaTransferRepository
+    var transferMirrorSource: any HydrangeaTransferMirrorSource
+    var transferClaimProjection: any HydrangeaTransferClaimProjection
+    var transferTransport: HydrangeaNodeTransferTransport
+    var transferStagingRoot: URL
     /// The app's single lock engine, BORROWED — never constructed here (HYDRANGEA_SDK_DESIGN §3.2).
     /// One `HydrangeaLockManager` per process is what makes LOCKING §11's `reservedBySession`
     /// re-entrancy work, so a second instance would deadlock two Orchestra siblings under one
@@ -164,6 +171,13 @@ struct HydrangeaNodeServerDependencies: Sendable {
             durabilityRuntimeFactory: .live,
             durabilityEscrow: .live,
             ownerDeviceIDProvider: HydrangeaOwnerDeviceIDProvider(),
+            transferPersistence: UnavailableHydrangeaTransferPersistence(),
+            transferRepository: UnavailableHydrangeaTransferRepository(),
+            transferMirrorSource: EmptyHydrangeaTransferMirrorSource(),
+            transferClaimProjection: NoopHydrangeaTransferClaimProjection(),
+            transferTransport: HydrangeaNodeTransferTransport(),
+            transferStagingRoot: FileManager.default.temporaryDirectory
+                .appendingPathComponent("hydrangea-transfers", isDirectory: true),
             // Standalone node construction has no app to borrow from, so `.live` supplies a fresh
             // engine. The monorepo never takes this path — it injects `AppStore.lockManager`.
             lockEngine: HydrangeaLockManager())
@@ -246,7 +260,8 @@ extension HydrangeaNode {
             let bridge = HydrangeaServerBridgeAdapter(
                 node: self,
                 generationID: generationID,
-                compatibilityBridge: serverDependencies.compatibilityBridge)
+                compatibilityBridge: serverDependencies.compatibilityBridge,
+                transferPayloadsAvailable: delegates.transferPayloads != nil)
             let pushRelay = desiredConfiguration.transports.pushRelay.map {
                 PushRelayClient(config: PushRelayConfig(
                     baseURL: $0.baseURL, apnsEnv: $0.apnsEnvironment))

@@ -167,6 +167,7 @@ struct HydrangeaNodeCorrelationRaceTests {
             runtime: fixture.runtime.client(generation: 2))
         #expect(await newTask.value == .success(outcome(kind: kind, requestID: requestID)))
         #expect(await newCompletion.count() == 1)
+        await fixture.eventLog.waitForDispatchOutcomes(1)
         let outcomes = await fixture.eventLog.dispatchOutcomes()
         #expect(outcomes.count == 1)
         #expect(outcomeGeneration(outcomes.first) == 2)
