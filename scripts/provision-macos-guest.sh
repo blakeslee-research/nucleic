@@ -41,6 +41,11 @@ AGENT_USER="agent"
 AGENT_HOME="$(/usr/bin/dscl . -read "/Users/$AGENT_USER" NFSHomeDirectory 2>/dev/null | awk '{print $2}' || true)"
 AGENT_HOME="${AGENT_HOME:-/Users/$AGENT_USER}"
 
+# Xcode itself is copied from the host rather than downloaded in the guest (Apple gates this URL
+# behind an interactive Apple Account sign-in). Keep the current beta URL here only so a retired
+# component catalog can give the operator a direct, actionable host-side upgrade path.
+XCODE_27_BETA_5_URL="https://developer.apple.com/services-account/download?path=/Developer_Tools/Xcode_27_beta_5/Xcode_27_beta_5.xip"
+
 # Where this script itself is staged. Everything the host stages for us (hydrashell, NucleicVMAgent.app,
 # install-packages.sh, user-apps/) sits beside it, so this is the anchor for those lookups.
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -1004,7 +1009,9 @@ if [ -z "$XCODE_APP" ]; then
   exit 1
 else
   XCODE_DEVDIR="$XCODE_APP/Contents/Developer"
-  echo "  ▸ Using $XCODE_APP (version $XCODE_VER)"
+  XCODE_BUILD="$(/usr/libexec/PlistBuddy -c 'Print :ProductBuildVersion' \
+    "$XCODE_APP/Contents/version.plist" 2>/dev/null || true)"
+  echo "  ▸ Using $XCODE_APP (version $XCODE_VER${XCODE_BUILD:+, build $XCODE_BUILD})"
   # Point the toolchain at full Xcode (overrides the CLT selected in Phase 3) so xcodebuild/xcrun and
   # every agent shell resolve into it — and so first-launch/Metal act on THIS Xcode, not the CLT.
   if sudo /usr/bin/xcode-select -s "$XCODE_DEVDIR"; then
@@ -1146,6 +1153,16 @@ else
       echo "    ✓ Metal toolchain downloaded (-downloadComponent)."
     else
       echo "    ✗ Metal toolchain download failed/timed out — refusing to defer this to every clone." >&2
+      if [ "$XCODE_BUILD" = "27A5228h" ]; then
+        echo "      This is Xcode 27 beta 4, whose MetalToolchain MobileAsset catalog is no longer" >&2
+        echo "      available. Nucleic copies Xcode-beta.app from the host; it does not download Xcode" >&2
+        echo "      inside the guest. Install Xcode 27 beta 5 on the host at" >&2
+        echo "      /Applications/Xcode-beta.app, then rebuild the macOS base image:" >&2
+        echo "      $XCODE_27_BETA_5_URL" >&2
+      else
+        echo "      Selected Xcode build: ${XCODE_BUILD:-unknown}. Check the guest network and make sure" >&2
+        echo "      the host's Xcode is a current release whose component catalog Apple still serves." >&2
+      fi
       exit 1
     fi
   fi

@@ -1636,6 +1636,24 @@ import UniformTypeIdentifiers
         #expect(script.contains("METAL_RESOLVE_ATTEMPTS"))
     }
 
+    @Test func macOSGuestProvisionerDiagnosesRetiredXcode27Beta4MetalCatalog() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let script = try String(
+            contentsOf: repoRoot.appendingPathComponent("scripts/provision-macos-guest.sh"),
+            encoding: .utf8)
+
+        // Xcode itself is Apple-Account-gated and is copied from the host. When Apple's component
+        // service retires a beta's exact Metal catalog, identify the affected build and send the
+        // operator to the current host-side beta instead of reporting only an opaque timeout.
+        #expect(script.contains(#"[ "$XCODE_BUILD" = "27A5228h" ]"#))
+        #expect(script.contains("Nucleic copies Xcode-beta.app from the host"))
+        #expect(script.contains(
+            "https://developer.apple.com/services-account/download?path=/Developer_Tools/"
+                + "Xcode_27_beta_5/Xcode_27_beta_5.xip"))
+        #expect(script.contains("then rebuild the macOS base image"))
+    }
+
     @Test func macOSGuestProvisionerRequiresAUsableXcodeAndSwiftUIFrontend() throws {
         // A base build must fail at provisioning time instead of publishing a clone source that
         // cannot compile Apple-platform code. The copy is bundle-aware, and both missing Xcode and
