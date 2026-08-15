@@ -137,6 +137,12 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
     /// `AskUserQuestion` — the `pendingQuestionCount` analogue for `workerApprovalCount`, so a
     /// supervisor's row can name the block a question rather than a plain approval.
     public var workerQuestionCount: Int?
+    /// How many workers in this chat's spawn tree currently need the user, regardless of how the
+    /// block was raised. The sidebar hides workers, so their attention is projected onto its row.
+    public var workerAttentionCount: Int = 0
+    /// The subset whose ended turn is still awaiting disposition classification. Alarm edge
+    /// detection defers these just as it does an unclassified main-session turn.
+    public var workerPendingAttentionCount: Int = 0
     public var auto: Bool
     /// The session's selected reasoning effort, or the orchestra sentinel when orchestration
     /// mode is on — raw per-session state (not default-resolved), so `nil` means the chat
@@ -325,11 +331,14 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         // A blocked Orchestra worker is answered in *this* chat's composer, and the worker itself
         // has no sidebar row — so name that block here rather than letting the supervisor's own
         // (usually `.running`) state hide a run that's actually waiting on the user.
-        if pendingApprovalCount == 0, workerApprovalCount > 0 {
+        if !needsOwnAttention, workerApprovalCount > 0 {
             if let workerQuestionCount {
                 return workerQuestionCount > 1 ? "Worker Questions" : "Worker Question"
             }
             return workerApprovalCount > 1 ? "Workers Need Approval" : "Worker Needs Approval"
+        }
+        if !needsOwnAttention, workerAttentionCount > 0 {
+            return workerAttentionCount > 1 ? "Workers Need You" : "Worker Needs You"
         }
         if status == .awaitingInput, disposition == .completed { return "Done" }
         // Waiting on an armed background watch (`nucleic_monitor`) — not done, not blocked on you.
@@ -363,8 +372,8 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
     /// that simply *finished* its work is not "needs attention" — it carries the unread
     /// dot (`unseenCompletion`) instead. Mirrors `ProjectView`'s home "Needs your
     /// attention" predicate, widened with the approval/autoship markers the row shows.
-    public var needsAttention: Bool {
-        if blockingApprovalCount > 0 || autoShipFailed || autoShipConflict { return true }
+    var needsOwnAttention: Bool {
+        if pendingApprovalCount > 0 || autoShipFailed || autoShipConflict { return true }
         switch status {
         case .awaitingApproval: return true
         // `.waitingBackground` is waiting on a monitor, not on the user — it carries no attention
@@ -372,6 +381,10 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         case .awaitingInput: return disposition != .completed && disposition != .waitingBackground
         default: return false
         }
+    }
+
+    public var needsAttention: Bool {
+        needsOwnAttention || workerApprovalCount > 0 || workerAttentionCount > 0
     }
 }
 
@@ -11611,15 +11624,46 @@ public final class AppStore: ConflictArbiter {
         for sessionID in Set(sessionIDs.compactMap { $0 }) { refreshWorkerAttention(of: sessionID) }
     }
 
-    /// Recompute one chat's worker-block markers from its workers' pending sets and publish the
-    /// row if they moved. Routed through `upsertSummary`, so the supervisor row picks up the
-    /// attention wash *and* the blocked/quiet cue the hidden worker can't raise itself.
-    private func refreshWorkerAttention(of sessionID: SessionID) {
-        guard let index = summaries.firstIndex(where: { $0.id == sessionID }) else { return }
-        let requests = workerApprovals(for: sessionID)
-        var updated = summaries[index]
+    /// Apply the complete attention state of a chat's worker tree to its summary. Approval cards
+    /// are visibility-filtered so an answer clears the parent immediately, while non-approval
+    /// states use the same status/disposition rules as a top-level chat.
+    private func applyingWorkerAttention(to summary: SessionSummary) -> SessionSummary {
+        var updated = summary
+        let workers = workerSummaries(for: summary.id)
+        let requests = workerApprovals(for: summary.id)
+        let workersWithVisibleApprovals = Set(requests.map(\.sessionID))
         updated.workerApprovalCount = requests.count
         updated.workerQuestionCount = SessionSummary.questionCount(of: requests.first)
+        updated.workerAttentionCount = workers.filter { worker in
+            if workersWithVisibleApprovals.contains(worker.id) { return true }
+            if worker.autoShipFailed || worker.autoShipConflict { return true }
+            switch worker.status {
+            case .awaitingApproval:
+                // A just-answered request stays in the controller until the backend round-trip
+                // completes. Do not keep the supervisor lit during that window; a status-only
+                // awaiting-approval state still counts defensively.
+                return worker.pendingApprovalCount == 0
+            case .awaitingInput:
+                return worker.disposition != .completed
+                    && worker.disposition != .waitingBackground
+            default:
+                return false
+            }
+        }.count
+        updated.workerPendingAttentionCount = workers.filter { worker in
+            worker.status == .awaitingInput && worker.disposition == nil
+                && worker.pendingApprovalCount == 0
+                && !worker.autoShipFailed && !worker.autoShipConflict
+        }.count
+        return updated
+    }
+
+    /// Recompute one chat's worker-block markers and publish the row if they moved. Routed through
+    /// `upsertSummary`, so the supervisor row picks up the attention wash *and* the blocked/quiet
+    /// cue the hidden worker can't raise itself.
+    private func refreshWorkerAttention(of sessionID: SessionID) {
+        guard let index = summaries.firstIndex(where: { $0.id == sessionID }) else { return }
+        let updated = applyingWorkerAttention(to: summaries[index])
         guard updated != summaries[index] else { return }
         upsertSummary(updated)
     }
@@ -14472,11 +14516,15 @@ public final class AppStore: ConflictArbiter {
     private func chatCueState(_ s: SessionSummary) -> ChatCueState {
         if s.isCompleted { return .done }
         guard s.needsAttention else { return .quiet }
-        // Awaiting input with no classification yet is the one unsettled "needs you": the
-        // run just finished and `classifyDisposition` will resolve it momentarily. Any other
-        // needs-attention reason (approval/question/autoship) is settled now → blocked.
-        if s.status == .awaitingInput, s.disposition == nil,
-           s.pendingApprovalCount == 0, !s.autoShipFailed, !s.autoShipConflict {
+        // An unclassified turn ending is unsettled whether it belongs to the sidebar chat or one
+        // of its hidden workers. Defer only when *all* attention is unsettled; a simultaneous
+        // approval/question/autoship block anywhere in the Orchestra tree is actionable now.
+        let ownPending = s.status == .awaitingInput && s.disposition == nil
+            && s.pendingApprovalCount == 0 && !s.autoShipFailed && !s.autoShipConflict
+        let ownSettled = s.needsOwnAttention && !ownPending
+        let workerSettled = s.workerApprovalCount > 0
+            || s.workerAttentionCount > s.workerPendingAttentionCount
+        if !ownSettled && !workerSettled {
             return .pending
         }
         return .blocked
@@ -15656,6 +15704,10 @@ public final class AppStore: ConflictArbiter {
     }
 
     private func upsertSummary(_ summary: SessionSummary) {
+        // Worker attention is derived state. Reapply it whenever the owner publishes a fresh raw
+        // summary, otherwise its next streamed event resets the rollup to zero and extinguishes the
+        // glow while the worker is still blocked.
+        let summary = applyingWorkerAttention(to: summary)
         if let index = summaries.firstIndex(where: { $0.id == summary.id }) {
             // Skip the no-op write: with @Observable, re-assigning an identical row still
             // invalidates every view reading `summaries` (the whole sidebar, Recents, the
@@ -15666,6 +15718,9 @@ public final class AppStore: ConflictArbiter {
             summaries.append(summary)
         }
         announceChatCue(summary)
+        // Every worker status transition can change the only visible row for its Orchestra tree,
+        // not just approvalRequested/approvalResolved events.
+        refreshWorkerAttention(from: summary.id)
     }
 
     /// Upsert many summaries in a single observable update (one re-render), so a batch

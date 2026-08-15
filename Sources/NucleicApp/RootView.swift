@@ -1298,7 +1298,7 @@ struct RootView: View {
                 || ($0.status == .awaitingInput && $0.disposition == .awaitingInput)
                 // A supervisor whose worker is blocked reads as working, but the answer has to
                 // come from the user here — count it with the rest of the "needs you" rollup.
-                || $0.workerApprovalCount > 0
+                || $0.workerAttentionCount > 0
         }.count
         // The count is every unarchived chat touched in the last 24h — not the (eight-row)
         // listed set — so it reflects the day's real activity, not just what's on screen.

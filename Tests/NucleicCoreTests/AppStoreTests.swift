@@ -555,8 +555,9 @@ struct AppStoreTests {
         // Holds the supervisor's own turn open for the whole test, so it sits `.running` — the
         // state a real supervisor is in while it waits on a worker, and one that carries no
         // attention of its own. Anything the row shows below therefore came from the worker.
+        let supervisorChurn = TestGate()
         let supervisorTurn = TestGate()
-        defer { Task { await supervisorTurn.open() } }
+        defer { Task { await supervisorChurn.open(); await supervisorTurn.open() } }
         let store = AppStore(
             database: try! GRDBMetadataStore(path: nil), worktrees: GitWorktreeManager(now: now),
             transcriptsDir: URL(fileURLWithPath: (repo.container as NSString)
@@ -577,6 +578,10 @@ struct AppStoreTests {
                     let resolved = await approvals.waitForDecision(request)
                     e.emit(.approvalResolved(resolved))
                 } else {
+                    await supervisorChurn.wait()
+                    e.emit(.assistantText(TextChunk(
+                        messageID: "supervisor-progress", text: "Still supervising.",
+                        isPartial: true)))
                     await supervisorTurn.wait()
                 }
                 e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
@@ -600,12 +605,28 @@ struct AppStoreTests {
         #expect(blocked.status == .running)  // its *own* state still reads as working
         #expect(blocked.pendingApprovalCount == 0)  // the request belongs to the worker
         #expect(blocked.blockingApprovalCount == 1)  // …but the user answers it here
+        #expect(blocked.workerAttentionCount == 1)
         #expect(blocked.needsAttention)  // the amber wash + pause icon the sidebar draws
         #expect(blocked.statusLabel == "Worker Needs Approval")  // instead of "Running"
 
+        // A fresh supervisor event rebuilds its raw summary. The derived worker alarm must be
+        // reapplied rather than reset to zero until that worker is actually answered.
+        store.openSessionID = supervisor
+        await store.awaitOpenSessionSettled()
+        await supervisorChurn.open()
+        await waitFor {
+            store.openTranscript.contains {
+                if case .assistantText(let text) = $0.kind {
+                    return text.messageID == "supervisor-progress"
+                }
+                return false
+            }
+        }
+        #expect(store.summaries.first { $0.id == supervisor }?.workerApprovalCount == 1)
+        #expect(store.summaries.first { $0.id == supervisor }?.needsAttention == true)
+
         // Answering in the supervisor's composer retires the markers with the card, on the click —
         // not on the backend round-trip, or the row keeps pulsing at an already-answered user.
-        store.openSessionID = supervisor
         await waitFor { store.openApprovals.first?.sessionID == worker }
         let requestID = try #require(store.openApprovals.first?.id)
         await store.respondToOpenApproval(requestID, .allow())
@@ -615,6 +636,71 @@ struct AppStoreTests {
         #expect(!answered.needsAttention)
         await waitForAsync { await store.liveSnapshot(worker)?.pendingApprovals.isEmpty == true }
         #expect(store.summaries.first { $0.id == supervisor }?.workerApprovalCount == 0)
+    }
+
+    /// A worker can need the user without owning a pending approval card (for example, an ordinary
+    /// conversational turn that ends with a question). That state must roll up too, including the
+    /// same deferred alarm edge while disposition classification is still unsettled.
+    @Test func supervisorRowRollsUpEveryWorkerAttentionState() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let now: @Sendable () -> Date = { Date(timeIntervalSince1970: 1_700_000_000) }
+        let supervisorTurn = TestGate()
+        defer { Task { await supervisorTurn.open() } }
+        let store = AppStore(
+            database: try! GRDBMetadataStore(path: nil), worktrees: GitWorktreeManager(now: now),
+            transcriptsDir: URL(fileURLWithPath: (repo.container as NSString)
+                .appendingPathComponent("transcripts")),
+            now: now
+        ) { session in
+            ScriptedBackend { e, _ in
+                e.emit(.sessionStarted(SessionStarted(
+                    backendSessionID: "be-worker-question", model: "m",
+                    cwd: session.worktreePath ?? "/tmp", toolNames: [])))
+                if session.spawnedBySessionID == nil {
+                    await supervisorTurn.wait()
+                } else {
+                    e.emit(.assistantText(TextChunk(
+                        messageID: "worker-question",
+                        text: "I found two valid approaches. Which would you prefer?",
+                        isPartial: false)))
+                }
+                e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                e.emit(.runFinished(RunFinished(outcome: .completed)))
+            }
+        }
+        let alarmEdges = LockedBox([Bool]())
+        store.chatAlarmHook = { active in
+            var edges = alarmEdges.get(); edges.append(active); alarmEdges.set(edges)
+        }
+
+        let project = try #require(await store.addProject(
+            name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let supervisor = try await store.createSession(
+            in: project, title: "supervisor", prompt: "delegate this")
+        await waitFor { store.summaries.first { $0.id == supervisor }?.status == .running }
+        let worker = try await store.createSession(
+            in: project, title: "worker", prompt: "compare", spawnedBy: supervisor)
+
+        await waitFor {
+            store.summaries.first { $0.id == worker }?.disposition == .awaitingInput
+                && store.summaries.first { $0.id == supervisor }?.workerAttentionCount == 1
+        }
+        let blocked = try #require(store.summaries.first { $0.id == supervisor })
+        #expect(blocked.pendingApprovalCount == 0)
+        #expect(blocked.workerApprovalCount == 0)
+        #expect(blocked.needsAttention)
+        #expect(blocked.statusLabel == "Worker Needs You")
+        #expect(alarmEdges.get().contains(true))
+
+        // Settling the child clears the same parent row and alarm edge; the hidden worker never
+        // owns a separate audible cue.
+        await store.markSessionDone(worker)
+        await waitFor {
+            store.summaries.first { $0.id == supervisor }?.workerAttentionCount == 0
+        }
+        #expect(store.summaries.first { $0.id == supervisor }?.needsAttention == false)
+        #expect(alarmEdges.get().last == false)
     }
 
     /// The observer must be attached to the controller's fan-out *before* the opening turn
