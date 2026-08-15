@@ -294,6 +294,111 @@ struct HydrangeaNodeDTOCodingTests {
             pinned: #"{"sessionListChanged":{"_0":[]}}"#)
     }
 
+    @Test func lockContextDTOsHavePinnedStableJSON() throws {
+        try expectCoding(
+            lockProject,
+            pinned: #"{"defaultBranch":"main","isNucleicControlled":true,"resolvedTrunkPath":"/Users/dev/acme/trunk","rootPath":"/Users/dev/acme","uuid":"AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"}"#)
+        try expectCoding(
+            lockSession,
+            pinned: #"{"branch":"nucleic/s-1","domainOrigin":"rootRef","domainRef":"main","formatVersion":1,"isNvrsionTrunkSession":false,"liveness":"liveController","lockOwnerSessionID":"supervisor-1","parentRef":"feature/base","rootRef":"main","sessionID":"s-1","worktreePath":"/Users/dev/acme-wt"}"#)
+
+        // An unattached session carries nothing but its id and liveness: every optional is absent,
+        // never null, so the canonical form stays stable as fields are added.
+        try expectCoding(
+            unattachedLockSession,
+            pinned: #"{"formatVersion":1,"isNvrsionTrunkSession":false,"liveness":"dormant","sessionID":"s-2"}"#)
+
+        try expectCoding(
+            HydrangeaLockContext(project: lockProject, sessions: [lockSession]),
+            pinned: #"{"formatVersion":1,"project":{"defaultBranch":"main","isNucleicControlled":true,"resolvedTrunkPath":"/Users/dev/acme/trunk","rootPath":"/Users/dev/acme","uuid":"AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"},"sessions":[{"branch":"nucleic/s-1","domainOrigin":"rootRef","domainRef":"main","formatVersion":1,"isNvrsionTrunkSession":false,"liveness":"liveController","lockOwnerSessionID":"supervisor-1","parentRef":"feature/base","rootRef":"main","sessionID":"s-1","worktreePath":"/Users/dev/acme-wt"}]}"#)
+        // The unattached context omits `project` entirely rather than encoding a null.
+        try expectCoding(
+            HydrangeaLockContext(project: nil, sessions: [unattachedLockSession]),
+            pinned: #"{"formatVersion":1,"sessions":[{"formatVersion":1,"isNvrsionTrunkSession":false,"liveness":"dormant","sessionID":"s-2"}]}"#)
+
+        try expectCoding(
+            HydrangeaLockPreparationBatch(items: [
+                HydrangeaLockPreparationBatch.Item(
+                    sessionID: "s-1",
+                    domainRef: "main",
+                    paths: ["Sources/A.swift", "Sources/B.swift"])
+            ]),
+            pinned: #"{"formatVersion":1,"items":[{"domainRef":"main","paths":["Sources/A.swift","Sources/B.swift"],"sessionID":"s-1"}]}"#)
+
+        try expectCoding(
+            HydrangeaLockPreparationBatchResult(items: [
+                HydrangeaLockPreparationBatchResult.Item(sessionID: "s-1", outcome: .clean),
+                HydrangeaLockPreparationBatchResult.Item(
+                    sessionID: "s-2",
+                    outcome: .changed(files: ["Sources/A.swift"], diff: "@@ -1 +1 @@")),
+                HydrangeaLockPreparationBatchResult.Item(
+                    sessionID: "s-3", outcome: .conflicted(files: ["Sources/B.swift"])),
+                HydrangeaLockPreparationBatchResult.Item(
+                    sessionID: "s-4", outcome: .failed(reason: "worktree missing"))
+            ]),
+            pinned: #"{"formatVersion":1,"items":[{"outcome":{"clean":{}},"sessionID":"s-1"},{"outcome":{"changed":{"diff":"@@ -1 +1 @@","files":["Sources/A.swift"]}},"sessionID":"s-2"},{"outcome":{"conflicted":{"files":["Sources/B.swift"]}},"sessionID":"s-3"},{"outcome":{"failed":{"reason":"worktree missing"}},"sessionID":"s-4"}]}"#)
+    }
+
+    @Test func lockPreparationOutcomeLookupIsFailClosed() {
+        let result = HydrangeaLockPreparationBatchResult(items: [
+            HydrangeaLockPreparationBatchResult.Item(sessionID: "s-1", outcome: .clean),
+            // Duplicates collapse to the most severe outcome, not to last-wins.
+            HydrangeaLockPreparationBatchResult.Item(
+                sessionID: "s-1", outcome: .conflicted(files: ["Sources/A.swift"])),
+            HydrangeaLockPreparationBatchResult.Item(
+                sessionID: "s-2", outcome: .failed(reason: "worktree missing")),
+            HydrangeaLockPreparationBatchResult.Item(sessionID: "s-2", outcome: .clean),
+            HydrangeaLockPreparationBatchResult.Item(
+                sessionID: "s-3", outcome: .changed(files: ["Sources/B.swift"], diff: "")),
+            HydrangeaLockPreparationBatchResult.Item(sessionID: "s-3", outcome: .clean)
+        ])
+
+        #expect(result.outcome(for: "s-1") == .conflicted(files: ["Sources/A.swift"]))
+        #expect(result.outcome(for: "s-2") == .failed(reason: "worktree missing"))
+        #expect(result.outcome(for: "s-3") == .changed(files: ["Sources/B.swift"], diff: ""))
+        // A session the result never mentions fails closed — it must never read as `.clean`.
+        #expect(result.outcome(for: "s-9") == .failed(
+            reason: HydrangeaLockPreparationBatchResult.missingOutcomeReason))
+        #expect(HydrangeaLockPreparationBatchResult(items: []).outcome(for: "s-1") != .clean)
+    }
+
+    private var lockProject: HydrangeaLockProjectContext {
+        HydrangeaLockProjectContext(
+            uuid: UUID(uuidString: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")!,
+            rootPath: "/Users/dev/acme",
+            defaultBranch: "main",
+            isNucleicControlled: true,
+            resolvedTrunkPath: "/Users/dev/acme/trunk")
+    }
+
+    private var lockSession: HydrangeaLockSessionContext {
+        HydrangeaLockSessionContext(
+            sessionID: "s-1",
+            liveness: .liveController,
+            worktreePath: "/Users/dev/acme-wt",
+            branch: "nucleic/s-1",
+            parentRef: "feature/base",
+            rootRef: "main",
+            domainRef: "main",
+            domainOrigin: .rootRef,
+            isNvrsionTrunkSession: false,
+            lockOwnerSessionID: "supervisor-1")
+    }
+
+    private var unattachedLockSession: HydrangeaLockSessionContext {
+        HydrangeaLockSessionContext(
+            sessionID: "s-2",
+            liveness: .dormant,
+            worktreePath: nil,
+            branch: nil,
+            parentRef: nil,
+            rootRef: nil,
+            domainRef: nil,
+            domainOrigin: nil,
+            isNvrsionTrunkSession: false,
+            lockOwnerSessionID: nil)
+    }
+
     private var pairedDevice: HydrangeaPairedDevice {
         HydrangeaPairedDevice(
             deviceID: "device-1",

@@ -600,6 +600,10 @@ struct AppStoreHydrangeaNodeLifecycleTests {
 
         let fixture = try await AppStoreHydrangeaFixture(rollout: .replicationProducer)
         defer { fixture.cleanup() }
+        // Launch order: arbitration is activated before the sync server, as production does — under
+        // Phase 3 the app's lock collaborators are bootstraps the node overwrites, so activating
+        // after the node would put the fail-closed ones back (see "Phase 3 lock routing" below).
+        await fixture.store.activateConflictArbitration()
         await fixture.store.startSyncServer()
         let node = try #require(fixture.store.hydrangeaNode)
         let durability = try #require(runtime.durability())
@@ -620,7 +624,8 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         #expect(appProducer.found && appProducer.isNil)
 
         // The complete bridge serves durability from the node runtime without touching the lazy
-        // app service; lock policy still enters AppStore and records into that same node store.
+        // app service; the lock trio is served by the node's authority against the same runtime
+        // (which route serves it is pinned separately, below in "Phase 3 lock routing").
         let bridge = try #require(runtime.serverBridge())
         #expect(await bridge.hydrangeaHeads(projectUUID: projectUUID) == [head])
         #expect(await bridge.hydrangeaManifestBlob(
@@ -635,7 +640,6 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         let project = try #require(await fixture.store.addProject(
             name: "lock-project", rootPath: controlledRoot, defaultBranch: "main"))
         let lockProjectUUID = try #require(UUID(uuidString: project.id.rawValue))
-        await fixture.store.activateConflictArbitration()
         let lockRequest = HydrangeaLockRequest(
             requestID: "node-store-lock", projectUUID: lockProjectUUID,
             domainRef: "main", sessionID: "remote-lock-session", paths: ["Sources"])
@@ -828,6 +832,298 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         #expect(runtime.durabilityFactoryCount() == 1)
         #expect(hydrangeaStoredProperty(
             fixture.store, "compatibilityHydrangeaService").isNil)
+        await fixture.store.stopSyncServer()
+    }
+
+    // MARK: - Phase 3 lock routing (HYDRANGEA_SDK_DESIGN §10.5)
+
+    /// `<= .client` — the rollback half of the displaced-adapter story. The bridge adapter forwards
+    /// the wire lock trio to `AppStore`, which is observable WITHOUT a spy: the app's own origin map
+    /// (`remoteLockSessions`) is what records the §17.5 binding, and the node's authority — which
+    /// exists on this route, it is simply not consulted — never learns the session.
+    @Test func clientRouteKeepsTheWireLockTrioInsideTheApp() async throws {
+        let runtime = AppHydrangeaNodeRuntime(lanSucceeds: true)
+        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
+            runtime.replaceDependencies(appStore: store, live: live)
+        }
+        defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
+
+        let fixture = try await AppStoreHydrangeaFixture(rollout: .client)
+        defer { fixture.cleanup() }
+        // Launch order, and it is load-bearing on the node route (see the next test): the app
+        // installs its collaborators once, BEFORE any node exists, and the node's authority
+        // overwrites its three when the producer goes live.
+        await fixture.store.activateConflictArbitration()
+        await fixture.store.startSyncServer()
+        let node = try #require(fixture.store.hydrangeaNode)
+        let bridge = try #require(runtime.serverBridge())
+        #expect(fixture.store.hydrangeaDurabilityRoute == .compatibilityService)
+
+        let project = try #require(await fixture.store.addProject(
+            name: "client-lock-project", rootPath: fixture.repo.root, defaultBranch: "main"))
+        let session = SessionID(rawValue: "client-route-session")
+        let projectUUID = try #require(UUID(uuidString: project.id.rawValue))
+        let request = HydrangeaLockRequest(
+            requestID: "client-route-lock", projectUUID: projectUUID,
+            domainRef: "main", sessionID: session.rawValue, paths: ["Sources"])
+
+        #expect(await bridge.hydrangeaLockAcquire(request, from: "client-route-owner") == .granted)
+        #expect(try #require(hydrangeaStoredCount(fixture.store, "remoteLockSessions")) == 1)
+        #expect(await node.lockSessionIsRemote(session) == false)
+        #expect(await fixture.store.lockManager.heldPaths(session) == ["Sources"])
+
+        // A path-scoped release frees the files but KEEPS the origin record — the binding is
+        // dropped only by the whole-session form, so an editor releasing one path at a time
+        // doesn't hand its own session id back to any peer that names it.
+        await bridge.hydrangeaLockRelease(request, from: "client-route-owner")
+        #expect(await fixture.store.lockManager.heldPaths(session).isEmpty)
+        #expect(try #require(hydrangeaStoredCount(fixture.store, "remoteLockSessions")) == 1)
+        await bridge.hydrangeaLockRelease(
+            HydrangeaLockRequest(
+                requestID: "client-route-release-all", projectUUID: projectUUID,
+                domainRef: "main", sessionID: session.rawValue, paths: nil),
+            from: "client-route-owner")
+        #expect(try #require(hydrangeaStoredCount(fixture.store, "remoteLockSessions")) == 0)
+        await fixture.store.stopSyncServer()
+    }
+
+    /// `.replicationProducer` — the same three calls, served by the node. `AppStore`'s wire trio is
+    /// never entered (its origin map stays empty while the node's authority answers "remote"), the
+    /// ledger append lands on the node's durability runtime, and the fail-closed `{ _ in false }`
+    /// fence bootstrap the app installed at launch has been overwritten by the authority's own
+    /// check — a fenced release that frees its path is only possible once that swap happened.
+    @Test func replicationProducerServesTheWireLockTrioFromTheNode() async throws {
+        let projectUUID = UUID()
+        let head = appNodeHead(projectUUID: projectUUID, snapshotSeq: 7)
+        let runtime = AppHydrangeaNodeRuntime(durabilityEmittedHead: head, lanSucceeds: true)
+        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
+            runtime.replaceDependencies(appStore: store, live: live)
+        }
+        defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
+
+        let fixture = try await AppStoreHydrangeaFixture(rollout: .replicationProducer)
+        defer { fixture.cleanup() }
+        // Production order (`NucleicApp.swift:340`, `NucleicHeadless.loadPersistentState`): the app
+        // installs its fail-closed bootstraps at launch and the node overwrites them when its
+        // producer starts. Running `activateConflictArbitration()` AFTER the server would reinstate
+        // `setFenceCheck { _ in false }` over the authority's, and the fenced release below is
+        // exactly what would then hang — which is why this ordering is written out, not incidental.
+        await fixture.store.activateConflictArbitration()
+        await fixture.store.startSyncServer()
+        let node = try #require(fixture.store.hydrangeaNode)
+        let durability = try #require(runtime.durability())
+        await runtime.clock.waitUntilSleeping(2)
+        #expect(fixture.store.hydrangeaDurabilityRoute == .node)
+
+        // Under the Control base, so the project is `isNucleicControlled` and the authority's
+        // ledger resolution has a project to attribute the append to (§17.2).
+        let controlledRoot = (ProjectCloner.controlBase as NSString)
+            .appendingPathComponent("phase3-node-lock-project")
+        let project = try #require(await fixture.store.addProject(
+            name: "node-lock-project", rootPath: controlledRoot, defaultBranch: "main"))
+        let bridge = try #require(runtime.serverBridge())
+        let session = SessionID(rawValue: "node-route-session")
+        let lockProjectUUID = try #require(UUID(uuidString: project.id.rawValue))
+        let request = HydrangeaLockRequest(
+            requestID: "node-route-lock", projectUUID: lockProjectUUID,
+            domainRef: "main", sessionID: session.rawValue, paths: ["Sources"])
+
+        #expect(await bridge.hydrangeaLockWouldBlock(request, from: "node-route-owner") == false)
+        #expect(await bridge.hydrangeaLockAcquire(request, from: "node-route-owner") == .granted)
+        // The app never saw the acquire; the node's authority owns the binding now.
+        #expect(try #require(hydrangeaStoredCount(fixture.store, "remoteLockSessions")) == 0)
+        #expect(await node.lockSessionIsRemote(session))
+        #expect(await fixture.store.lockManager.heldPaths(session) == ["Sources"])
+        #expect(await hydrangeaEventually {
+            await MainActor.run { durability.snapshot().lockAppends >= 1 }
+        })
+
+        // The fence check is the node's: this fake runtime answers "satisfied", so the path leaves
+        // `releasing` inside the release itself. Under the app's `{ _ in false }` bootstrap the same
+        // call would park "Sources" indefinitely — that contrast IS the assertion.
+        await fixture.store.lockManager.release(
+            session, paths: ["Sources"], requiredHeads: [head])
+        #expect(await fixture.store.lockManager.allReleasingPaths().isEmpty)
+        #expect(await fixture.store.lockManager.heldPaths(session).isEmpty)
+
+        await bridge.hydrangeaLockRelease(
+            HydrangeaLockRequest(
+                requestID: "node-route-release-all", projectUUID: lockProjectUUID,
+                domainRef: "main", sessionID: session.rawValue, paths: nil),
+            from: "node-route-owner")
+        #expect(await node.lockSessionIsRemote(session) == false)
+        await fixture.store.stopSyncServer()
+    }
+
+    /// §3.2's top risk: a SECOND lock table in the process. The node must borrow the app's engine,
+    /// so this asserts reference identity against the LIVE dependency literal with no override
+    /// installed (A10 — asserting through the fixture override would pin the fixture), and then that
+    /// the override path forwards the same instance rather than substituting one.
+    @Test func nodeBorrowsTheAppsOneLockEngine() async throws {
+        let live = try await AppStoreHydrangeaFixture(rollout: .replicationProducer)
+        defer { live.cleanup() }
+        #expect(AppStore.hydrangeaNodeServerDependenciesOverride == nil)
+        let liveNode = live.store.hydrangeaNodeForStart(additionalListeners: [])
+        #expect(await liveNode.serverDependencies.lockEngine === live.store.lockManager)
+
+        let runtime = AppHydrangeaNodeRuntime(lanSucceeds: true)
+        AppStore.hydrangeaNodeServerDependenciesOverride = { store, dependencies in
+            runtime.replaceDependencies(appStore: store, live: dependencies)
+        }
+        defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
+        let overridden = try await AppStoreHydrangeaFixture(rollout: .replicationProducer)
+        defer { overridden.cleanup() }
+        let overriddenNode = overridden.store.hydrangeaNodeForStart(additionalListeners: [])
+        #expect(await overriddenNode.serverDependencies.lockEngine === overridden.store.lockManager)
+        #expect(await overriddenNode.serverDependencies.lockEngine !== live.store.lockManager)
+    }
+
+    /// §13.0's refutation target for the lock-context batch: for every id in `controllers.keys`
+    /// there is a context naming it with `liveness == .liveController`.
+    ///
+    /// Under the node route this batch IS the §17.5 locality oracle. A live session missing from it
+    /// reads to the authority as "not running here", which is the exact input that turns refusal 1
+    /// off — the peer then acquires under that id, becomes its recorded origin, and can release its
+    /// files mid-edit. The builder suspends once per controller (`await controller.session`), so
+    /// nothing but its final unconditional completeness sweep keeps the set whole; this pins the
+    /// property that sweep exists for. It does not reproduce the interleaving itself: a controller
+    /// registering inside one of those suspensions is a timing window, and a test that raced it
+    /// would be load-sensitive rather than a gate.
+    @Test func everyLiveControllerAppearsInTheLockContextBatch() async throws {
+        let fixture = try await AppStoreHydrangeaFixture(
+            rollout: .replicationProducer, controlled: true)
+        defer { fixture.cleanup() }
+        let project = try #require(await fixture.store.addProject(
+            name: "lock-context-batch", rootPath: fixture.repo.root, defaultBranch: "main"))
+        let first = try await fixture.store.createSession(
+            in: project, title: "first", prompt: "", startRun: false)
+        let second = try await fixture.store.createSession(
+            in: project, title: "second", prompt: "", startRun: false)
+        // Assert the precondition rather than assuming it: without live controllers the check below
+        // would pass vacuously, which is the one way this gate could rot silently.
+        #expect(fixture.store.hasControllerForTesting(first))
+        #expect(fixture.store.hasControllerForTesting(second))
+
+        let contexts = await fixture.store.hydrangeaLockContextBatch()
+        let live = Set(
+            contexts.flatMap(\.sessions)
+                .filter { $0.liveness == .liveController }
+                .map(\.sessionID))
+        #expect(live.contains(first.rawValue))
+        #expect(live.contains(second.rawValue))
+    }
+
+    /// Invariant 42, the observable consequence of that single instance: two Orchestra siblings sent
+    /// at the same file under `.replicationProducer` both proceed, because `poll(D)`'s per-pass
+    /// `reservedBySession` sees ONE holder of record — the supervisor — on the one table the node
+    /// arbitrates in. A second engine would put the second worker in a queue behind the first.
+    @Test func siblingWorkersShareTheNodesEngineUnderTheProducerRoute() async throws {
+        let runtime = AppHydrangeaNodeRuntime(
+            durabilityRemoteLockAuthority: nil, lanSucceeds: true)
+        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
+            runtime.replaceDependencies(appStore: store, live: live)
+        }
+        defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
+
+        let fixture = try await AppStoreHydrangeaFixture(
+            rollout: .replicationProducer, controlled: true)
+        defer { fixture.cleanup() }
+        await fixture.store.activateConflictArbitration()
+        await fixture.store.startSyncServer()
+        let node = try #require(fixture.store.hydrangeaNode)
+
+        let project = try #require(await fixture.store.addProject(
+            name: "orchestra-lock-project", rootPath: fixture.repo.root, defaultBranch: "main"))
+        // One slot, already taken: every worker spawned below parks with its scope recorded, which
+        // is the live mid-fan-out state these assertions are about.
+        fixture.store.defaultOrchestraMaxConcurrentWorkers = 1
+        #expect(await fixture.store.acquireOrchestraWorkerSlot())
+        let supervisorID = try await fixture.store.createSession(
+            in: project, title: "supervisor", prompt: "",
+            effort: OrchestrationMode.effortSentinel)
+        let supervisor = try #require(await fixture.store.liveSnapshot(supervisorID)).session
+        let first = await fixture.store.spawnOrchestraWorker(
+            OrchestraWorkerRequest(
+                task: "top", prompt: "edit the top",
+                files: [OrchestraFileScope(path: "shared.txt", region: "the header")]),
+            parent: supervisor, project: project)
+        let second = await fixture.store.spawnOrchestraWorker(
+            OrchestraWorkerRequest(
+                task: "bottom", prompt: "edit the bottom",
+                files: [OrchestraFileScope(path: "shared.txt", region: "the footer")]),
+            parent: supervisor, project: project)
+        guard case .spawned(let workerA, _, _) = first,
+            case .spawned(let workerB, _, _) = second
+        else {
+            Issue.record("expected two spawned workers, got \(first) / \(second)")
+            return
+        }
+
+        #expect(await fixture.store.arbitrate(
+            sessionID: workerA, task: "edit", files: ["shared.txt"]).resolution == .proceed)
+        #expect(await fixture.store.arbitrate(
+            sessionID: workerB, task: "edit", files: ["shared.txt"]).resolution == .proceed)
+        #expect(fixture.store.sessionsWaitingForAccess.isEmpty)
+        // Read the hold back through the NODE's engine reference, not the app's: same actor, so the
+        // supervisor's paths are visible from both ends of the borrow.
+        let nodeEngine = await node.serverDependencies.lockEngine
+        #expect(await nodeEngine.heldPaths(supervisorID) == ["shared.txt"])
+        #expect(await nodeEngine.heldPaths(workerA).isEmpty)
+        #expect(await nodeEngine.heldPaths(workerB).isEmpty)
+
+        await fixture.store.teardownOrchestra(supervisor: supervisorID)
+        fixture.store.releaseOrchestraWorkerSlot()
+        await fixture.store.stopSyncServer()
+    }
+
+    /// Invariant 29 (§13.7): a landing-driven release under `.replicationProducer` frees its path
+    /// within the SAME `poll(D)` pass the release runs — the waiter is resumed by the time
+    /// `release(_:paths:requiredHeads:)` returns, with no extra `recheckFences()` in between. This
+    /// is what a fence that never resolves (or a node that installs its check but forgets the pump)
+    /// would turn into an indefinite park.
+    @Test func landingReleaseFreesTheWaiterInTheSamePollPass() async throws {
+        let projectUUID = UUID()
+        let head = appNodeHead(projectUUID: projectUUID, snapshotSeq: 8)
+        let runtime = AppHydrangeaNodeRuntime(durabilityEmittedHead: head, lanSucceeds: true)
+        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
+            runtime.replaceDependencies(appStore: store, live: live)
+        }
+        defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
+
+        let fixture = try await AppStoreHydrangeaFixture(rollout: .replicationProducer)
+        defer { fixture.cleanup() }
+        let project = try #require(await fixture.store.addProject(
+            name: "fence-latency-project", rootPath: fixture.repo.root, defaultBranch: "main"))
+        let waiterID = try await fixture.store.createSession(
+            in: project, title: "waiter", prompt: "")
+        await fixture.store.activateConflictArbitration()
+        await fixture.store.startSyncServer()
+        let bridge = try #require(runtime.serverBridge())
+
+        // The holder is a wire-arbitrated session — it has no controller here BY DESIGN, so the
+        // app's reap sweep must leave it alone while the local waiter queues behind it.
+        let holder = SessionID(rawValue: "landing-holder-session")
+        let request = HydrangeaLockRequest(
+            requestID: "landing-holder-lock",
+            projectUUID: try #require(UUID(uuidString: project.id.rawValue)),
+            domainRef: "main", sessionID: holder.rawValue, paths: ["Sources"])
+        #expect(await bridge.hydrangeaLockAcquire(request, from: "landing-owner") == .granted)
+
+        let domain = LockDomain("main")
+        let waiter = Task { [engine = fixture.store.lockManager] in
+            await engine.acquire(waiterID, domain: domain, files: ["Sources"])
+        }
+        #expect(await hydrangeaEventually {
+            await fixture.store.lockManager.isWaiting(waiterID)
+        })
+
+        await fixture.store.lockManager.release(
+            holder, paths: ["Sources"], requiredHeads: [head])
+        #expect(await fixture.store.lockManager.allReleasingPaths().isEmpty)
+        #expect(await waiter.value == .granted)
+        #expect(await fixture.store.lockManager.heldPaths(waiterID) == ["Sources"])
+
+        await fixture.store.lockManager.releaseAll(waiterID)
         await fixture.store.stopSyncServer()
     }
 

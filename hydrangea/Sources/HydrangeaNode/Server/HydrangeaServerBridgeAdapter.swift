@@ -161,19 +161,36 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
         }
         return await compatibilityBridge.hydrangeaShardBlob(id: id, projectUUID: projectUUID)
     }
+    // The lock trio branches on the same durability-ownership selector as the manifest/shard
+    // requirements above. Under `.nodeOwned` the node answers from its own authority; under
+    // `.compatibilityHook` these forward BYTE-IDENTICALLY to the displaced app implementation,
+    // which is what makes the selector a rollback (HYDRANGEA_SDK_DESIGN checkpoint 2c).
+    //
+    // The `??` defaults cover only a deallocated node, and each is the fail-closed answer:
+    // "blocked", "cancelled", and — for the void release — simply not releasing.
     func hydrangeaLockWouldBlock(
         _ request: HydrangeaLockRequest, from deviceID: String
     ) async -> Bool {
-        await compatibilityBridge.hydrangeaLockWouldBlock(request, from: deviceID)
+        if await node?.durabilityIsNodeOwned == true {
+            return await node?.lockWouldBlock(request, from: deviceID) ?? true
+        }
+        return await compatibilityBridge.hydrangeaLockWouldBlock(request, from: deviceID)
     }
     func hydrangeaLockAcquire(
         _ request: HydrangeaLockRequest, from deviceID: String
     ) async -> HydrangeaLockDecisionMsg.Outcome {
-        await compatibilityBridge.hydrangeaLockAcquire(request, from: deviceID)
+        if await node?.durabilityIsNodeOwned == true {
+            return await node?.lockAcquire(request, from: deviceID) ?? .cancelled
+        }
+        return await compatibilityBridge.hydrangeaLockAcquire(request, from: deviceID)
     }
     func hydrangeaLockRelease(
         _ request: HydrangeaLockRequest, from deviceID: String
     ) async {
+        if await node?.durabilityIsNodeOwned == true {
+            await node?.lockRelease(request, from: deviceID)
+            return
+        }
         await compatibilityBridge.hydrangeaLockRelease(request, from: deviceID)
     }
 

@@ -10,8 +10,11 @@ struct AppStoreHydrangeaFixture {
     let database: GRDBMetadataStore
     let store: AppStore
 
-    init(rollout: HydrangeaNodeRollout) async throws {
-        let repo = try await GitTestRepo()
+    /// `controlled` puts the repo under the Control base so `Project.isNucleicControlled` holds —
+    /// the precondition for Orchestra fan-outs, which the Phase 3 lock matrix needs to exercise
+    /// LOCKING §11 re-entrancy on the node route.
+    init(rollout: HydrangeaNodeRollout, controlled: Bool = false) async throws {
+        let repo = try await GitTestRepo(controlled: controlled)
         let database = try GRDBMetadataStore(path: nil)
         let worktrees = GitWorktreeManager(now: {
             Date(timeIntervalSince1970: 1_700_000_000)
@@ -399,6 +402,10 @@ final class AppNodeDurabilityRuntime: HydrangeaDurabilityRuntime, @unchecked Sen
     private let tickGate: AppNodeSuspensionGate?
     private let observeGate: AppNodeSuspensionGate?
     private let emittedHead: HydrangeaHead?
+    /// What `remoteLockAuthority` answers for every project. The default keeps the pre-Phase-3
+    /// fixtures on "some other host owns this ledger"; a lock test that wants the LOCAL arbitration
+    /// path (LOCKING §11's two siblings) passes nil so `AppStore.arbitrate` stops proxying.
+    private let remoteLockAuthorityAnswer: String?
     private var ticks = 0
     private var tickSessions: [[HydrangeaService.SessionInput]] = []
     private var tickProjects: [[HydrangeaService.ProjectInput]] = []
@@ -420,12 +427,14 @@ final class AppNodeDurabilityRuntime: HydrangeaDurabilityRuntime, @unchecked Sen
         ownerDeviceID: HydrangeaOwnerDeviceIDProvider,
         tickGate: AppNodeSuspensionGate? = nil,
         observeGate: AppNodeSuspensionGate? = nil,
-        emittedHead: HydrangeaHead? = nil
+        emittedHead: HydrangeaHead? = nil,
+        remoteLockAuthority: String? = "remote-authority"
     ) {
         self.ownerDeviceID = ownerDeviceID
         self.tickGate = tickGate
         self.observeGate = observeGate
         self.emittedHead = emittedHead
+        self.remoteLockAuthorityAnswer = remoteLockAuthority
     }
 
     func tick(
@@ -521,7 +530,7 @@ final class AppNodeDurabilityRuntime: HydrangeaDurabilityRuntime, @unchecked Sen
     func remoteLockAuthority(projectUUID: UUID, localDeviceID: String?) async -> String? {
         _ = projectUUID
         _ = localDeviceID
-        return "remote-authority"
+        return remoteLockAuthorityAnswer
     }
 
     func lockFenceSatisfied(
@@ -615,6 +624,7 @@ final class AppHydrangeaNodeRuntime: @unchecked Sendable {
     private let durabilityTickGate: AppNodeSuspensionGate?
     private let durabilityObserveGate: AppNodeSuspensionGate?
     private let durabilityEmittedHead: HydrangeaHead?
+    private let durabilityRemoteLockAuthority: String?
 
     private let lock = NSLock()
     private var identityLoads = 0
@@ -639,11 +649,13 @@ final class AppHydrangeaNodeRuntime: @unchecked Sendable {
         durabilityTickGate: AppNodeSuspensionGate? = nil,
         durabilityObserveGate: AppNodeSuspensionGate? = nil,
         durabilityEmittedHead: HydrangeaHead? = nil,
+        durabilityRemoteLockAuthority: String? = "remote-authority",
         lanSucceeds: Bool = false
     ) {
         self.durabilityTickGate = durabilityTickGate
         self.durabilityObserveGate = durabilityObserveGate
         self.durabilityEmittedHead = durabilityEmittedHead
+        self.durabilityRemoteLockAuthority = durabilityRemoteLockAuthority
         self.lanListener = AppLifecycleListener(
             mode: lanSucceeds ? .succeeds : .fails("port unavailable"))
     }
@@ -725,7 +737,8 @@ final class AppHydrangeaNodeRuntime: @unchecked Sendable {
             ownerDeviceID: dependencies.ownerDeviceIDProvider,
             tickGate: durabilityTickGate,
             observeGate: durabilityObserveGate,
-            emittedHead: durabilityEmittedHead)
+            emittedHead: durabilityEmittedHead,
+            remoteLockAuthority: durabilityRemoteLockAuthority)
         lock.withLock { durabilityRuntime = durability }
         dependencies.durabilityRuntimeFactory = HydrangeaDurabilityRuntimeFactory {
             [self, durability] _, _, _ in
@@ -1475,6 +1488,21 @@ func hydrangeaStoredProperty(
         return (true, isNil)
     }
     return (false, true)
+}
+
+/// How many elements a stored collection on `store` currently holds, or nil when no such property
+/// exists. The Phase 3 lock matrix needs this for `remoteLockSessions`, which is `private` (so
+/// `@testable` cannot reach it) and whose EMPTINESS is the observable difference between the two
+/// routes: under `<= .client` the app's wire trio records the origin there, and under
+/// `.replicationProducer` the bridge adapter never enters `AppStore` at all.
+func hydrangeaStoredCount(_ store: AppStore, _ name: String) -> Int? {
+    for child in Mirror(reflecting: store).children {
+        guard let label = child.label,
+              label == name || label == "_" + name || label.hasSuffix(name)
+        else { continue }
+        return Mirror(reflecting: child.value).children.count
+    }
+    return nil
 }
 
 func hydrangeaEventually(

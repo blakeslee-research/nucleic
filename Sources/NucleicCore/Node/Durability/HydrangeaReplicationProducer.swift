@@ -274,6 +274,7 @@ extension HydrangeaNode {
         let epoch = nextDurabilityProducerGenerationID
         activeDurabilityProducerGenerationID = epoch
         await durabilityRuntimeBox.startProducing()
+        await activateLockAuthority()
         let announcements = durabilityAnnouncementIngress.begin(epoch: epoch)
         durabilityAnnouncementPumpTask = Task { [weak self] in
             for await announcement in announcements {

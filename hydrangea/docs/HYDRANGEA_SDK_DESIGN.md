@@ -275,6 +275,29 @@ public protocol HydrangeaDurabilityDataSource: Sendable {
 }
 ```
 
+*(As-built, 2026-08-15 — a plain factual update, no design change. Both methods shipped in Phase 3
+with the names and signatures sketched above, at
+`Sources/NucleicCore/Node/HydrangeaDurabilityDataSource.swift:17` and `:25` and the twin
+`hydrangea/Sources/HydrangeaNode/HydrangeaDurabilityDataSource.swift:18` and `:26`; neither is
+protocol-defaulted, because a defaulted `lockContexts()` returning `[]` would report every session
+as non-local and turn a missing conformance into a §17.5 authorization bypass rather than a compile
+error. The DTOs live in `Node/Lock/HydrangeaLockContext.swift` (twin
+`HydrangeaNode/Lock/HydrangeaLockContext.swift`) and are **project-keyed**, not session-keyed: one
+`HydrangeaLockContext` per project carries an optional `HydrangeaLockProjectContext` (uuid,
+rootPath, defaultBranch, isNucleicControlled, resolvedTrunkPath) and its
+`[HydrangeaLockSessionContext]` (sessionID, `liveness`, worktreePath, branch, parentRef, rootRef,
+`domainRef`, `domainOrigin`, isNvrsionTrunkSession, and `lockOwnerSessionID` — the Orchestra
+supervisor mapping §5.7 promises). `HydrangeaLockPreparationBatch` is `[Item(sessionID, domainRef,
+paths)]`. `HydrangeaLockPreparationBatchResult` is `[Item(sessionID, outcome)]` and exposes
+`outcome(for:) -> Outcome`, **not** the earlier sketch's `lockUpdateResult(for:)`: the engine's
+`LockUpdateResult` lives in core and deliberately does not cross this facade, so the DTO file
+imports only `Foundation` plus the protocol module. The lookup is fail-closed — an omitted session
+yields `.failed(reason: HydrangeaLockPreparationBatchResult.missingOutcomeReason)`, never `.clean`,
+and duplicates collapse to the most severe of `failed > conflicted > changed > clean`; the node maps
+`.failed` to a held-lock conflict at the engine boundary. `AppStore` conforms in
+`AppStore+HydrangeaNode.swift:432–440`, delegating to `hydrangeaLockContextBatch()`
+(`AppStore.swift:17113`) and `runHydrangeaLockGrantPreparation(_:)`.)*
+
 **`HydrangeaDispatchDelegate`** — the scheduler moves in (decision 15); starting an actual chat
 stays app-side. Replaces the `chatStarted`/`projectCreated` correlation handlers
 (`AppStore.swift:15864–15870`) and presence publication (`AppStore.swift:15882`):
@@ -323,9 +346,9 @@ are SDK-internal (§5.4).
 > backend-payload item (not a raw-string kind); the source-lease and destination-activation DTO
 > design remains phase-4 work.
 
-**Deliberately not delegates.** Lock authority answering (`AppStore.swift:17554–17601`) becomes
-SDK-internal end-to-end (decision 16) — the app only observes fold state for UI
-(`hydrangeaLockFold`, `AppStore.swift:6312`). Head broadcasting, roster merge, transcript-revert
+**Deliberately not delegates.** Lock authority answering (`AppStore.swift:19018–19104`, re-anchored
+2026-08-15 from `:17554–17601`) becomes SDK-internal end-to-end (decision 16) — the app only
+observes fold state for UI (`hydrangeaLockFold`, `AppStore.swift:7071`, re-anchored from `:6312`). Head broadcasting, roster merge, transcript-revert
 application, cast cursor bookkeeping, and paired-device persistence
 (`FilePairedDeviceStore`, `AppStore.swift:14885`) likewise move inside the node. Explicit Mac-pair
 approval remains an app UX decision through `HydrangeaHostDelegate`; it is not roster policy.
@@ -592,17 +615,40 @@ callbacks.
 
 **Files/behavior:** the engine (`HydrangeaLockManager`/`Ledger`/`Fence`) is already in
 `HydrangeaCore`; what moves is the authority wiring — answering peers' acquire/release/would-
-block (`AppStore.swift:17554–17601`), remote-authority resolution
-(`remoteLockAuthority`, `AppStore.swift:6194`), fence checks
-(`hydrangeaLockFenceSatisfied`, `AppStore.swift:6246`), and ledger-advance broadcasting
-(`AppStore.swift:16046`).
+block (`AppStore.swift:19018–19104`), remote-authority resolution
+(`remoteLockAuthority`, `AppStore.swift:6921`), fence checks
+(`hydrangeaLockFenceSatisfied`, `AppStore.swift:7003`), and ledger-advance broadcasting
+(`AppStore.swift:16978–16989` — `onHeadAdvanced` `:16981`, `onLockLedgerAdvanced` `:16986`).
+*(Citations re-anchored 2026-08-15 to the post-Phase-3 tree; the pre-implementation values were
+`:17554–17601`, `:6194`, `:6246` and `:16046`. All four now name the retained
+`.compatibilityService` implementations — see the end-state note below.)*
 **Refactor.** All of it becomes node-internal message handling; the app's remaining surface is
 read-only fold state for UI (`hydrangeaLockFold`) plus lifecycle hints (a session released its
 worktree). Orchestra supervisor-held lock ownership (`AppStore.orchestraLockOwner(of:)`,
 LOCKING.md §11) rides the typed `lockContexts()` snapshots of §3.3: the lock-context batch includes
 the session→supervising-session ownership mapping, so node-internal arbitration resolves supervisor
 ownership from data without calling back into the app (owner decision 2026-08-14).
-**Ships:** decision 16 done; **Nucleic after:** no lock protocol code.
+**Status (executed 2026-08-14).** Phase 3 landed. Node-internal lock authority **rides the existing
+`hydrangeaDurabilityRoute` selector** rather than introducing one: it activates under
+`HydrangeaNodeRollout.replicationProducer` (`AppStore.swift:2994–2999` maps that value to
+`HydrangeaDurabilityRoute.node`), keyed off durability-store ownership, exactly as `hydrangeaHeads`
+/ `hydrangeaManifestBlob` / `hydrangeaShardBlob` already branch in `HydrangeaServerBridgeAdapter`
+(the lock trio branches beside them at
+`Sources/NucleicCore/Node/Server/HydrangeaServerBridgeAdapter.swift:170–194`). **No new rollout
+value and no new feature flag** — `HYDRANGEA_SHARDING` §17.6 forbids putting lock correctness behind
+a flag, and conditioning on store ownership is *coherence*, not preference: the lock ledger is a
+stream in the durability store and §17.2 permits one writer per chain, so whoever owns the store
+must be the one appending. A configuration where the app owns the store and the node appends is not
+"the other setting", it is a dual-writer bug (owner decision 2026-08-14).
+
+**Ships:** decision 16 done; **Nucleic after:** no lock protocol code *reachable on the default
+route*. The app's lock answering stack (`AppStore.swift:19018–19104`, `remoteLockSessions`, and the
+`.compatibilityService` arms of `appendLockLedgerRecord` / `remoteLockAuthority` /
+`hydrangeaLockFenceSatisfied`, installed by the route switch at `AppStore.swift:6165–6195`) is
+retained byte-equivalent under `.legacy`/`.server`/`.client` as the rollback path — the
+displaced-adapter pattern of checkpoint 2c — and is deleted together with the selector at the
+already-scheduled retirement step. The literal "no lock protocol code" end state is therefore
+reached at selector retirement, not at Phase 3 landing.
 
 ### 5.8 Persistence import (§6 in full)
 
@@ -1120,10 +1166,18 @@ adapters and retiring the selector remain the scheduled later step, and an expli
   routed at `AppStore.swift:17099–17287`). Per the preamble's rule both survive until 2c is
   accepted, then are deleted together. A third temporary hook exists in the same spirit and is
   *not* displaced by 2c: an internal durability compatibility port
-  (`Sources/NucleicCore/Node/Durability/HydrangeaDurabilityRuntime.swift:215–269`) through which
-  app-side lock authority — a phase-3 property — operates on the node-owned store (lock append,
-  remote authority, release fence). It is module-internal and operation-shaped, exposes neither the
-  runtime nor the store, is not SDK API, and disappears with phase 3.
+  (`Sources/NucleicCore/Node/Durability/HydrangeaDurabilityRuntime.swift:215–245`) through which
+  app-side callers operate on the node-owned store. It is module-internal and operation-shaped,
+  exposes neither the runtime nor the store, is not SDK API, and **narrows with phase 3** — its
+  three lock operations (`appendLockEvent`, `remoteLockAuthority`, `lockFenceSatisfied`) are
+  deleted when lock wiring becomes node-internal, leaving `producerIsRunning`,
+  `produceSessionHistoryNow` and `produceBaseHistoryNow` for the app's §17.4 stage-1 head
+  production at the landing site. It **disappears with §5.8**, when the landing site itself moves
+  behind the daemon boundary. *(Corrected 2026-08-15: this bullet previously said the port
+  "disappears with phase 3". Phase 3 executed and deleted exactly the three lock operations; the
+  three durability operations survive, because `landedRequiredHeads(for:)`
+  (`AppStore.swift:7023`) is §17.4 stage-1 publication input produced at the landing site, and the
+  landing site is app-side merge-queue policy that §5.7 does not move.)*
 - **Gate.** App-level tests require: (a) start→stop→start creates one ticker, one head observer and
   one replication transport, a transport restart deactivates replication without stopping the
   mandatory local producer, and full `node.stop()` cancels both; (b) a peer reconnect during a

@@ -214,44 +214,20 @@ extension HydrangeaService: HydrangeaDurabilityRuntime {
     }
 }
 
-/// Temporary Phase-3 compatibility surface. It exposes operations, never the runtime or store.
+/// Temporary Phase-3 compatibility surface for the DURABILITY operations the app still drives:
+/// the two on-demand history productions and the producer-liveness read they are gated on. It
+/// exposes operations, never the runtime or store.
+///
+/// The lock operations that used to live here moved to `HydrangeaLockAuthority`, which owns the
+/// remote-session bindings the ledger append needs for attribution and answers the wire trio
+/// directly. Nothing lock-shaped belongs on this port: routing a lock decision through an
+/// operation seam would put the authorization record on one side and the decision on the other.
 actor HydrangeaNodeDurabilityCompatibilityPort {
     private let runtimeBox: HydrangeaDurabilityRuntimeBox
 
     init(runtimeBox: HydrangeaDurabilityRuntimeBox) { self.runtimeBox = runtimeBox }
 
     func producerIsRunning() async -> Bool { await runtimeBox.producerIsRunning() }
-
-    func appendLockEvent(
-        _ record: HydrangeaLockLedgerRecord,
-        project: HydrangeaService.ProjectInput,
-        sessionDeviceID: String?
-    ) async {
-        _ = await runtimeBox.withProducingRuntime { runtime in
-            await runtime.appendLockEvent(
-                record,
-                project: project,
-                sessionDeviceID: sessionDeviceID)
-        }
-    }
-
-    func remoteLockAuthority(
-        projectUUID: UUID, localDeviceID: String?
-    ) async -> String? {
-        await runtimeBox.withRuntime { runtime in
-            await runtime.remoteLockAuthority(
-                projectUUID: projectUUID,
-                localDeviceID: localDeviceID)
-        } ?? nil
-    }
-
-    func lockFenceSatisfied(
-        _ heads: [HydrangeaHead], projectRoots: [UUID: String]
-    ) async -> Bool {
-        await runtimeBox.withRuntime { runtime in
-            await runtime.lockFenceSatisfied(heads, projectRoots: projectRoots)
-        } ?? false
-    }
 
     func produceSessionHistoryNow(
         _ session: HydrangeaService.SessionInput

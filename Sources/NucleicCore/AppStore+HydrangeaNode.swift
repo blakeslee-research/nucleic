@@ -106,7 +106,13 @@ extension AppStore {
             durabilityOwnership: hydrangeaNodeDurabilityOwnership,
             durabilityRuntimeFactory: durabilityRuntimeFactory,
             durabilityEscrow: .live,
-            ownerDeviceIDProvider: hydrangeaOwnerDeviceIDProvider)
+            ownerDeviceIDProvider: hydrangeaOwnerDeviceIDProvider,
+            // BORROWED, never constructed (HYDRANGEA_SDK_DESIGN §3.2): the app's single
+            // `HydrangeaLockManager` is what makes LOCKING §11 `reservedBySession` re-entrancy work
+            // across two Orchestra siblings, so the node must arbitrate on the very same table the
+            // ~35 app-side call sites drive. `lockEngine` is deliberately undefaulted upstream, so
+            // dropping this line is a compile error rather than a silent second lock table.
+            lockEngine: lockManager)
         let dependencies = Self.hydrangeaNodeServerDependenciesOverride?(
             self, liveDependencies) ?? liveDependencies
         let node = HydrangeaNode(
@@ -421,6 +427,16 @@ extension AppStore: HydrangeaDurabilityDataSource {
 
     public func projectInputs() async -> [HydrangeaService.ProjectInput] {
         hydrangeaDurabilityProjectInputs()
+    }
+
+    public func lockContexts() async -> [HydrangeaLockContext] {
+        await hydrangeaLockContextBatch()
+    }
+
+    public func prepareWorktreesForLockGrant(
+        _ batch: HydrangeaLockPreparationBatch
+    ) async -> HydrangeaLockPreparationBatchResult {
+        await runHydrangeaLockGrantPreparation(batch)
     }
 }
 

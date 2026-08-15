@@ -1363,7 +1363,11 @@ public final class AppStore: ConflictArbiter {
     /// The dedicated file-lock system (LOCKING §4): authoritative per-root-tree locks that
     /// replace the old `unmergedFiles`-derived "lock". Acquired via `arbitrate` on edit, released
     /// by `reconcileLocks` once work lands in the parent (any merger), plus mediated/lifecycle.
-    private let lockManager = LockManager()
+    /// Module-internal rather than `private` solely so `AppStore+HydrangeaNode.swift` can inject
+    /// THIS instance as the node's `lockEngine` (HYDRANGEA_SDK_DESIGN §3.2 — one engine per
+    /// process, or two Orchestra siblings contend instead of re-entering). Still app-owned and
+    /// app-constructed; nothing outside `AppStore`'s own files reads it.
+    let lockManager = LockManager()
     /// Host-side coordinator for the shared nvrsion trunk (NVRSION). Owns each nvrsion project's
     /// `nucleic/trunk` checkout and lands per-edit commits into it; nil-effect for non-nvrsion
     /// projects (it's only ever invoked when `project.nvrsionActive`).
@@ -6136,10 +6140,6 @@ public final class AppStore: ConflictArbiter {
         await mergeQueue.setIntegrator { [weak self] request in
             await self?.performShip(request) ?? .failed("app store gone")
         }
-        await lockManager.setUpdateOnGrant { [weak self] sid, files in
-            guard let self else { return .clean }
-            return await self.runUpdateOnGrant(sid, files: files)
-        }
         await lockManager.setLockEventHandler { [weak self] sid, event in
             await self?.recordLockEvent(sid, event)
         }
@@ -6153,12 +6153,45 @@ public final class AppStore: ConflictArbiter {
         // Hydrangea locks (HYDRANGEA_SHARDING §17): publish every lock-table mutation to the owning
         // project's lock ledger, and fence landing-driven releases on this device holding the
         // landed content (trivially satisfied on the landing host — §17.4).
-        await lockManager.setLedgerAppend { [weak self] record in
-            await self?.appendLockLedgerRecord(record)
-        }
-        await lockManager.setFenceCheck { [weak self] heads in
-            guard let self else { return true }
-            return await self.hydrangeaLockFenceSatisfied(heads)
+        //
+        // These three are the only route-conditional collaborators; `setIntegrator`,
+        // `setLockEventHandler`, `setReapCheck` and the observer task below are app-owned on both
+        // routes. Under `.node` the app installs BOOTSTRAPS that the node's lock authority
+        // overwrites when its producer goes live, because `HydrangeaLockManager`'s collaborators
+        // have load-bearing "unset" defaults — an unset `fenceCheck` means every fence is
+        // *satisfied*, which would hand files to a waiter on a device that doesn't hold the
+        // content. Reading the route once here is safe: `hydrangeaDurabilityRoute` is a `let` and
+        // `activateMergeQueue()` runs once at launch.
+        switch hydrangeaDurabilityRoute {
+        case .compatibilityService:
+            await lockManager.setUpdateOnGrant { [weak self] sid, files in
+                guard let self else { return .clean }
+                return await self.runUpdateOnGrant(sid, files: files)
+            }
+            await lockManager.setLedgerAppend { [weak self] record in
+                await self?.appendLockLedgerRecord(record)
+            }
+            await lockManager.setFenceCheck { [weak self] heads in
+                guard let self else { return true }
+                return await self.hydrangeaLockFenceSatisfied(heads)
+            }
+        case .node:
+            // Preparation is the one bootstrap that is *semantically identical* to what replaces
+            // it: the node routes `setUpdateOnGrant` through the durability delegate, whose
+            // implementation calls this very method. Clobbering in either order is harmless.
+            await lockManager.setUpdateOnGrant { [weak self] sid, files in
+                guard let self else { return .clean }
+                return await self.runUpdateOnGrant(sid, files: files)
+            }
+            // No ledger until the node's producer runs — byte-equivalent to today's
+            // `guard await selectedHydrangeaProducerIsRunning() else { return }`.
+            await lockManager.setLedgerAppend { _ in }
+            // FAIL CLOSED, and never `{ _ in true }` or left unset: an unsatisfied fence parks the
+            // path in `releasing`, so the lock stays effectively held until the node answers for
+            // real. This is exactly today's `.node` behaviour — `port.lockFenceSatisfied(…) ?? false`
+            // with a nil port — expressed without the port. It is not self-clearing, so the node
+            // pumps `recheckFences()` right after installing its own (§13.2).
+            await lockManager.setFenceCheck { _ in false }
         }
         guard mergeQueueObserver == nil else { return }
         let stream = await mergeQueue.updates()
@@ -6826,23 +6859,22 @@ public final class AppStore: ConflictArbiter {
     /// the owning project's lock ledger (§17.2). No-op until the Hydrangea producer runs (the
     /// same `hydrangeaTicker` gate as turn-boundary snapshots), and for domains that don't
     /// resolve to an enrolled control project.
+    ///
+    /// Reached only under `.compatibilityService`: `activateMergeQueue()` installs this as the
+    /// `setLedgerAppend` collaborator on that route alone, and under `.node` the authority's own
+    /// `appendLedgerRecord` replaces it. Kept compiled and correct so the selector remains a
+    /// rollback.
     private func appendLockLedgerRecord(_ record: HydrangeaLockLedgerRecord) async {
         guard await selectedHydrangeaProducerIsRunning() else { return }
         guard let project = await lockLedgerProject(for: record) else { return }
         // A wire-arbitrated session's events carry the device actually running it (§17.2
         // `deviceID`); local sessions default to this host inside `appendLockEvent`.
         let origin = record.session.flatMap { remoteLockSessions[$0]?.deviceID }
-        switch hydrangeaDurabilityRoute {
-        case .compatibilityService:
-            _ = await compatibilityHydrangeaProductionGate.withProducingLease(
-                owner: hydrangeaOwnerDeviceIDProvider
-            ) { [weak self] in
-                guard let self else { return }
-                await self.compatibilityHydrangeaService.appendLockEvent(
-                    record, project: project, sessionDeviceID: origin)
-            }
-        case .node:
-            await hydrangeaNodeDurabilityCompatibilityPort?.appendLockEvent(
+        _ = await compatibilityHydrangeaProductionGate.withProducingLease(
+            owner: hydrangeaOwnerDeviceIDProvider
+        ) { [weak self] in
+            guard let self else { return }
+            await self.compatibilityHydrangeaService.appendLockEvent(
                 record, project: project, sessionDeviceID: origin)
         }
     }
@@ -6899,8 +6931,28 @@ public final class AppStore: ConflictArbiter {
             else { return nil }
             return manifest.ownerDeviceID
         case .node:
-            return await hydrangeaNodeDurabilityCompatibilityPort?.remoteLockAuthority(
-                projectUUID: projectUUID, localDeviceID: syncHostID)
+            // The node's authority reads the same replicated ledger head; it resolves the local
+            // device id itself, from the provider the runtime was installed with.
+            return await hydrangeaNode?.lockRemoteAuthority(projectUUID: projectUUID)
+        }
+    }
+
+    /// Whether `sessionID` is a wire-arbitrated session this host is the authority for (§17.5) —
+    /// the reap exemption consulted by the two app-owned liveness sweeps, `reconcileLocks()` and
+    /// `lockWaiterIsDead(_:)`. Such a session has no local controller BY DESIGN, so without the
+    /// exemption both sweeps read "no controller" as "dead" and free a remote editor's files.
+    ///
+    /// Route-conditional because the origin record moved, not because the answer differs: under
+    /// `.compatibilityService` this is exactly the `remoteLockSessions[sid] != nil` both callers
+    /// used to inline, against the same map written by the same wire trio. Under `.node` that map
+    /// is never populated — the bridge adapter routes acquires to the node — so asking it there
+    /// would silently answer "not remote" for every remote session.
+    private func hydrangeaLockSessionIsRemote(_ sessionID: SessionID) async -> Bool {
+        switch hydrangeaDurabilityRoute {
+        case .compatibilityService:
+            return remoteLockSessions[sessionID] != nil
+        case .node:
+            return await hydrangeaNode?.lockSessionIsRemote(sessionID) ?? false
         }
     }
 
@@ -6944,21 +6996,19 @@ public final class AppStore: ConflictArbiter {
     /// `HydrangeaLockManager.setFenceCheck` collaborator (§17.4 stage 2): does this device hold
     /// the landed content — chains persisted, packs applied, refs fast-forwarded? The repo
     /// map is snapshotted here (main actor) so the fence itself runs unisolated.
+    ///
+    /// Reached only under `.compatibilityService` — `activateMergeQueue()` installs it there, and
+    /// under `.node` the app installs the fail-closed bootstrap that the authority's
+    /// `fenceSatisfied` replaces.
     private func hydrangeaLockFenceSatisfied(_ heads: [HydrangeaHead]) async -> Bool {
         var rootsByUUID: [UUID: String] = [:]
         for project in projects {
             guard let input = hydrangeaProjectInput(for: project) else { continue }
             rootsByUUID[input.uuid] = input.rootPath
         }
-        switch hydrangeaDurabilityRoute {
-        case .compatibilityService:
-            let roots = rootsByUUID
-            let fence = compatibilityHydrangeaService.makeLockFence(repoPath: { roots[$0] })
-            return await fence.satisfied(heads)
-        case .node:
-            return await hydrangeaNodeDurabilityCompatibilityPort?.lockFenceSatisfied(
-                heads, projectRoots: rootsByUUID) ?? false
-        }
+        let roots = rootsByUUID
+        let fence = compatibilityHydrangeaService.makeLockFence(repoPath: { roots[$0] })
+        return await fence.satisfied(heads)
     }
 
     /// §17.4 stage-1 publication input: produce — synchronously, at the landing site, before
@@ -8224,7 +8274,7 @@ public final class AppStore: ConflictArbiter {
             // Wire-arbitrated sessions (§17.5) hold locks HERE (this host is their authority)
             // but run — and land — on their own host, which detects the landing and proxies
             // the release. Never treat "no local controller" as dead for them.
-            guard remoteLockSessions[sid] == nil else { continue }
+            guard await !hydrangeaLockSessionIsRemote(sid) else { continue }
             // A session mid-transfer has had its controller detached synchronously
             // (`moveSession`) while its worktree still holds unmerged work — the transfer quiesce
             // *commits* that work, it never merges it upward. Treating the missing controller as
@@ -8978,7 +9028,7 @@ public final class AppStore: ConflictArbiter {
     private func lockWaiterIsDead(_ sessionID: SessionID) async -> Bool {
         // A remote session (HYDRANGEA_SHARDING §17.5) has no local controller by design — its
         // liveness is its own host's concern; never reap it for being unknown here.
-        if remoteLockSessions[sessionID] != nil { return false }
+        if await hydrangeaLockSessionIsRemote(sessionID) { return false }
         guard let controller = controllers[sessionID] else { return true }
         let session = await controller.snapshot.session
         return session.status.isTerminal || session.archived
@@ -17044,6 +17094,146 @@ public final class AppStore: ConflictArbiter {
             ?? HydrangeaService.derivedUUID(fromLegacyID: project.id.rawValue)
         return HydrangeaService.ProjectInput(
             uuid: uuid, rootPath: project.rootPath, defaultBranch: project.defaultBranch.value)
+    }
+
+    // MARK: Hydrangea lock contexts (node data facade)
+
+    /// Every lock-relevant project and session this host knows, for the node's lock wiring.
+    ///
+    /// Completeness here is **over live session controllers**, not over projects: the node answers
+    /// a peer's acquire by testing whether the named session id is absent from this batch
+    /// (HYDRANGEA_SHARDING §17.5 anti-laundering refusal), so a live session omitted from it is a
+    /// session a peer could acquire and release under a locally-live id. Hence the unattached
+    /// context at the end — ephemeral and out-of-project chats hold controllers but have no project
+    /// row, and they must still be visible as local.
+    ///
+    /// Projects are listed **unfiltered** (archived and non-Nucleic-Control alike), matching
+    /// `hydrangeaLockFenceSatisfied`'s root map rather than `hydrangeaDurabilityProjectInputs`'
+    /// archived filter: a fence root must resolve for a project whose sessions still exist.
+    func hydrangeaLockContextBatch() async -> [HydrangeaLockContext] {
+        var projectContexts: [ProjectID: HydrangeaLockProjectContext] = [:]
+        for project in projects {
+            guard let input = hydrangeaProjectInput(for: project) else { continue }
+            projectContexts[project.id] = HydrangeaLockProjectContext(
+                uuid: input.uuid,
+                rootPath: input.rootPath,
+                defaultBranch: input.defaultBranch,
+                isNucleicControlled: project.isNucleicControlled,
+                resolvedTrunkPath: project.resolvedTrunkPath)
+        }
+
+        var sessionsByProject: [ProjectID: [HydrangeaLockSessionContext]] = [:]
+        var unattached: [HydrangeaLockSessionContext] = []
+        var emitted: Set<SessionID> = []
+        for id in controllers.keys.sorted(by: { $0.rawValue < $1.rawValue }) {
+            guard let controller = controllers[id] else { continue }
+            emitted.insert(id)
+            let session = await controller.session
+            // The controller moved under the await: we no longer have coherent facts for this id,
+            // but it was live when the pass began, so it still enters the batch — fail-closed, since
+            // omitting it is what would authorize a peer to acquire it.
+            guard controllers[id] === controller else {
+                unattached.append(HydrangeaLockSessionContext(
+                    sessionID: id.rawValue,
+                    liveness: .liveController,
+                    worktreePath: nil,
+                    branch: nil,
+                    parentRef: nil,
+                    rootRef: nil,
+                    domainRef: nil,
+                    domainOrigin: nil,
+                    isNvrsionTrunkSession: false,
+                    lockOwnerSessionID: nil))
+                continue
+            }
+            let project = projectsByID[session.projectID]
+            let domain = lockDomain(for: session)
+            let context = HydrangeaLockSessionContext(
+                sessionID: id.rawValue,
+                liveness: .liveController,
+                worktreePath: session.worktreePath,
+                branch: session.branch,
+                parentRef: session.parentRef,
+                rootRef: session.rootRef,
+                domainRef: domain?.ref,
+                domainOrigin: domain.map { hydrangeaLockDomainOrigin(for: session, resolved: $0.ref) },
+                isNvrsionTrunkSession: project.map { isNvrsionSession(session, in: $0) } ?? false,
+                lockOwnerSessionID: orchestraLockOwner(of: id)?.rawValue)
+            if projectContexts[session.projectID] != nil {
+                sessionsByProject[session.projectID, default: []].append(context)
+            } else {
+                unattached.append(context)
+            }
+        }
+
+        // Completeness sweep — final, non-optional, and in ONE main-actor step (no `await`, so it
+        // opens no window of its own). The id list above is snapshotted before the first
+        // `await controller.session`, so a controller registered while this pass was suspended is
+        // absent from it. Under the node route that absence IS the §17.5 locality answer: the
+        // authority reads "no live controller" and lets a peer acquire under a locally-live session
+        // id, become its recorded origin, and release its locks mid-edit. The app's own compat-route
+        // refusal reads `controllers[sid]` at decision time and has no such window, so anything less
+        // than this sweep is a regression in an authorization refusal, not just a missing row.
+        // Coherent facts aren't required to close it — liveness alone is what the refusal reads.
+        for id in controllers.keys where !emitted.contains(id) {
+            unattached.append(HydrangeaLockSessionContext(
+                sessionID: id.rawValue,
+                liveness: .liveController,
+                worktreePath: nil,
+                branch: nil,
+                parentRef: nil,
+                rootRef: nil,
+                domainRef: nil,
+                domainOrigin: nil,
+                isNvrsionTrunkSession: false,
+                lockOwnerSessionID: nil))
+        }
+
+        let ordered = projectContexts.sorted {
+            ($0.value.uuid.uuidString, $0.key.rawValue) < ($1.value.uuid.uuidString, $1.key.rawValue)
+        }
+        var contexts = ordered.map { entry in
+            HydrangeaLockContext(project: entry.value, sessions: sessionsByProject[entry.key] ?? [])
+        }
+        if !unattached.isEmpty {
+            contexts.append(HydrangeaLockContext(
+                project: nil, sessions: unattached.sorted { $0.sessionID < $1.sessionID }))
+        }
+        return contexts
+    }
+
+    /// Which term of the domain precedence chain produced the ref `lockDomain(for:)` resolved.
+    /// Derived from that one resolution rather than re-implementing the chain, so the two cannot
+    /// drift apart.
+    private func hydrangeaLockDomainOrigin(
+        for session: Session, resolved: String
+    ) -> HydrangeaLockSessionContext.DomainOrigin {
+        if session.rootRef == resolved { return .rootRef }
+        if session.parentRef == resolved { return .parentRef }
+        return .projectDefaultBranch
+    }
+
+    /// Run update-on-grant (LOCKING §4.5) for a batch of about-to-be-granted locks, one outcome per
+    /// item, through the same host path the in-process LockManager hook uses.
+    func runHydrangeaLockGrantPreparation(
+        _ batch: HydrangeaLockPreparationBatch
+    ) async -> HydrangeaLockPreparationBatchResult {
+        var items: [HydrangeaLockPreparationBatchResult.Item] = []
+        items.reserveCapacity(batch.items.count)
+        for item in batch.items {
+            let outcome: HydrangeaLockPreparationBatchResult.Outcome
+            switch await runUpdateOnGrant(SessionID(rawValue: item.sessionID), files: item.paths) {
+            case .clean:
+                outcome = .clean
+            case .changed(let files, let diff):
+                outcome = .changed(files: files, diff: diff)
+            case .conflicted(let files):
+                outcome = .conflicted(files: files)
+            }
+            items.append(HydrangeaLockPreparationBatchResult.Item(
+                sessionID: item.sessionID, outcome: outcome))
+        }
+        return HydrangeaLockPreparationBatchResult(items: items)
     }
 
     /// The Hydrangea Viewer's data source (spec §12): what this Mac holds plus what gossip says the

@@ -7,6 +7,18 @@ import HydrangeaCore
 struct NodeTestEmptyDurabilityDataSource: HydrangeaDurabilityDataSource {
     func capturableSessions() async -> [HydrangeaService.SessionInput] { [] }
     func projectInputs() async -> [HydrangeaService.ProjectInput] { [] }
+
+    func lockContexts() async -> [HydrangeaLockContext] { [] }
+
+    /// Fail-closed like a host that cannot prepare: every item comes back `.failed`, never `.clean`.
+    func prepareWorktreesForLockGrant(
+        _ batch: HydrangeaLockPreparationBatch
+    ) async -> HydrangeaLockPreparationBatchResult {
+        HydrangeaLockPreparationBatchResult(items: batch.items.map {
+            HydrangeaLockPreparationBatchResult.Item(
+                sessionID: $0.sessionID, outcome: .failed(reason: "no data source"))
+        })
+    }
 }
 
 enum NodeTestSuspension: CaseIterable, Sendable {
@@ -988,6 +1000,9 @@ final class NodeTestRuntime: HydrangeaNode2aMigrationHook, @unchecked Sendable {
     private let durabilityRuntimeFactory: HydrangeaDurabilityRuntimeFactory
     private let compatibilityBridge: (any SyncHostBridge)?
     let ownerDeviceIDProvider: HydrangeaOwnerDeviceIDProvider
+    /// The engine the harness injects and the tests assert against — the SAME instance, which is
+    /// what lets a test check reference identity with `===` after the node has started.
+    let lockEngine: HydrangeaLockManager
     private let pairingRace: NodeTestPairingRace
     private let pairingDevice: PairedDevice
     private let lock = NSLock()
@@ -1018,6 +1033,7 @@ final class NodeTestRuntime: HydrangeaNode2aMigrationHook, @unchecked Sendable {
         durabilityRuntimeFactory: HydrangeaDurabilityRuntimeFactory = .live,
         ownerDeviceIDProvider: HydrangeaOwnerDeviceIDProvider =
             HydrangeaOwnerDeviceIDProvider(),
+        lockEngine: HydrangeaLockManager = HydrangeaLockManager(),
         compatibilityBridge: (any SyncHostBridge)? = nil,
         pairingRace: NodeTestPairingRace = .cancellationWins,
         pairingDevice: PairedDevice = nodeTestDevice(id: "node-test-paired-device"),
@@ -1032,6 +1048,7 @@ final class NodeTestRuntime: HydrangeaNode2aMigrationHook, @unchecked Sendable {
         self.durabilityDataSource = durabilityDataSource
         self.durabilityRuntimeFactory = durabilityRuntimeFactory
         self.ownerDeviceIDProvider = ownerDeviceIDProvider
+        self.lockEngine = lockEngine
         self.compatibilityBridge = compatibilityBridge
         self.pairingRace = pairingRace
         self.pairingDevice = pairingDevice
@@ -1106,7 +1123,8 @@ final class NodeTestRuntime: HydrangeaNode2aMigrationHook, @unchecked Sendable {
             durabilityOwnership: durabilityOwnership,
             durabilityRuntimeFactory: durabilityRuntimeFactory,
             durabilityEscrow: .none,
-            ownerDeviceIDProvider: ownerDeviceIDProvider)
+            ownerDeviceIDProvider: ownerDeviceIDProvider,
+            lockEngine: lockEngine)
         let node = HydrangeaNode(
             configuration: Self.configuration(enabled: enabled),
             delegates: HydrangeaNode.Delegates(
@@ -1480,7 +1498,8 @@ final class NodeTestRealSyncHostRuntime: HydrangeaNode2aMigrationHook, @unchecke
             durabilityOwnership: .compatibilityHook,
             durabilityRuntimeFactory: .live,
             durabilityEscrow: .none,
-            ownerDeviceIDProvider: HydrangeaOwnerDeviceIDProvider())
+            ownerDeviceIDProvider: HydrangeaOwnerDeviceIDProvider(),
+            lockEngine: HydrangeaLockManager())
         return HydrangeaNode(
             configuration: NodeTestRuntime.configuration(enabled: [.lan, .relay]),
             delegates: HydrangeaNode.Delegates(
@@ -1519,12 +1538,21 @@ actor NodeTestDurabilityDataSource: HydrangeaDurabilityDataSource {
         let projectCalls: Int
     }
 
+    struct LockSnapshot: Sendable, Equatable {
+        let lockContextCalls: Int
+        let preparedBatches: [HydrangeaLockPreparationBatch]
+    }
+
     private var sessions: [HydrangeaService.SessionInput]
     private var projects: [HydrangeaService.ProjectInput]
     private let sessionGate: NodeTestSuspensionGate?
     private let projectGate: NodeTestSuspensionGate?
     private var sessionCalls = 0
     private var projectCalls = 0
+    private var contexts: [HydrangeaLockContext] = []
+    private var preparationOutcomes: [String: HydrangeaLockPreparationBatchResult.Outcome] = [:]
+    private var preparedBatches: [HydrangeaLockPreparationBatch] = []
+    private var lockContextCalls = 0
 
     init(
         sessions: [HydrangeaService.SessionInput] = [],
@@ -1552,6 +1580,25 @@ actor NodeTestDurabilityDataSource: HydrangeaDurabilityDataSource {
         return captured
     }
 
+    func lockContexts() async -> [HydrangeaLockContext] {
+        lockContextCalls += 1
+        return contexts
+    }
+
+    /// Replays whatever `stage(preparationOutcomes:)` staged, keyed by session id; an unstaged item
+    /// comes back `.failed` rather than `.clean`, so a test that forgets to stage one cannot
+    /// accidentally assert a granted lock.
+    func prepareWorktreesForLockGrant(
+        _ batch: HydrangeaLockPreparationBatch
+    ) async -> HydrangeaLockPreparationBatchResult {
+        preparedBatches.append(batch)
+        return HydrangeaLockPreparationBatchResult(items: batch.items.map { item in
+            HydrangeaLockPreparationBatchResult.Item(
+                sessionID: item.sessionID,
+                outcome: preparationOutcomes[item.sessionID] ?? .failed(reason: "not staged"))
+        })
+    }
+
     func stage(
         sessions: [HydrangeaService.SessionInput],
         projects: [HydrangeaService.ProjectInput]
@@ -1560,8 +1607,20 @@ actor NodeTestDurabilityDataSource: HydrangeaDurabilityDataSource {
         self.projects = projects
     }
 
+    func stage(lockContexts: [HydrangeaLockContext]) {
+        contexts = lockContexts
+    }
+
+    func stage(preparationOutcomes: [String: HydrangeaLockPreparationBatchResult.Outcome]) {
+        self.preparationOutcomes = preparationOutcomes
+    }
+
     func snapshot() -> Snapshot {
         Snapshot(sessionCalls: sessionCalls, projectCalls: projectCalls)
+    }
+
+    func lockSnapshot() -> LockSnapshot {
+        LockSnapshot(lockContextCalls: lockContextCalls, preparedBatches: preparedBatches)
     }
 }
 

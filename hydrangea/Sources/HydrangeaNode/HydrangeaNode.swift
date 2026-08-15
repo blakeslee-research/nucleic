@@ -60,6 +60,11 @@ public actor HydrangeaNode {
     var durabilityAnnouncementPumpTask: Task<Void, Never>?
     var pendingDurabilityAnnouncements:
         [HydrangeaDurabilityAnnouncementKey: HydrangeaDurabilityAnnouncement] = [:]
+    /// Constructed on the first producer generation start under node durability ownership and
+    /// memoized for the node's lifetime — the remote-session bindings it owns are the §17.5
+    /// authorization records, and rebuilding it per generation would amnesty every in-flight
+    /// remote session's origin. nil until then, which the lock routing reads as "fail closed".
+    var lockAuthority: HydrangeaLockAuthority?
     var handledDurabilityAnnouncements: Set<HydrangeaDurabilityAnnouncementKey> = []
 
     var diagnosticState: HydrangeaServerState = .off

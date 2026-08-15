@@ -1,0 +1,188 @@
+import Foundation
+import NucleicProtocol
+
+// os.Logger on Darwin; the stderr shim in Support/PortableLogging.swift elsewhere.
+#if canImport(os)
+import os
+#endif
+
+/// Lock-lifecycle tracing for the node-owned authority. Same subsystem and category as the engine's
+/// own logger, so `LOCKTRACE` greps and `log stream --predicate 'subsystem == "com.nucleic"'` see
+/// one interleaved stream; a distinct symbol because the engine's is module-internal to core.
+private let lockAuthorityLog = Logger(subsystem: "com.nucleic", category: "locks")
+
+// Hydrangea lock arbitration (HYDRANGEA_SHARDING §17.5): this host is the lock authority for
+// the projects it controls (§17.3); a remote session's acquire/release routes here and
+// runs through the same `HydrangeaLockManager` as local sessions — single-actor semantics
+// preserved, the suspension just spans the wire.
+//
+// This is the app's wire trio transposed onto the node, with exactly three substitutions:
+// `controllers[sid] != nil` becomes `isLocalLiveSession(_:in:)` against a snapshot,
+// `remoteLockSessions` becomes the authority's own map, and `lockManager` becomes `engine` — the
+// same object, borrowed. Every comment below is the normative statement of a §17.5 refusal.
+extension HydrangeaLockAuthority {
+    func wouldBlock(_ request: HydrangeaLockRequest, from deviceID: String) async -> Bool {
+        await engine.wouldBlock(
+            SessionID(rawValue: request.sessionID), domain: LockDomain(request.domainRef),
+            files: request.paths ?? [])
+    }
+
+    func acquire(_ request: HydrangeaLockRequest, from deviceID: String) async
+        -> HydrangeaLockDecisionMsg.Outcome
+    {
+        guard let paths = request.paths, !paths.isEmpty else { return .cancelled }
+        let sid = SessionID(rawValue: request.sessionID)
+        // Fetched exactly once, before the first refusal, and reused. Fetching it lazily inside the
+        // guard, or twice, would open a window where the two refusals disagree about locality — and
+        // caching it across decisions would be the §13.5 stale-locality bug.
+        let contexts = await durability.lockContexts()
+        // AUTHORIZATION (§17.5). `sessionID` is attacker-chosen data on the wire, not a
+        // capability, so a peer must not be able to name a session it doesn't own. Two refusals:
+        //
+        // 1. A session running HERE arbitrates locally through `arbitrate` and never routes over
+        //    the wire. Accepting a remote acquire under its id would let a peer record itself as
+        //    that session's origin and then release its locks mid-edit (see `release`).
+        // 2. A session already claimed by a DIFFERENT device while that device still holds locks
+        //    for it. A stale claim holding nothing stays re-claimable, so a transferred session
+        //    arbitrating from its new host isn't wedged out.
+        guard !isLocalLiveSession(request.sessionID, in: contexts) else {
+            lockAuthorityLog.error("LOCKTRACE wire-acquire REFUSED(local-session) session=\(sid.rawValue, privacy: .public) from=\(deviceID, privacy: .public)")
+            return .cancelled
+        }
+        if let origin = remoteLockSessions[sid], origin.deviceID != deviceID,
+            !(await engine.heldPaths(sid).isEmpty)
+        {
+            lockAuthorityLog.error("LOCKTRACE wire-acquire REFUSED(owned-by-other) session=\(sid.rawValue, privacy: .public) from=\(deviceID, privacy: .public) owner=\(origin.deviceID, privacy: .public)")
+            return .cancelled
+        }
+        // Record the session's origin: it has no local controller, so this map is the reap
+        // exemption (its parked waiter isn't culled as "gone" — its own host re-acquires after a
+        // crash, the LOCKING §6.2 restart argument mesh-wide), the ledger attribution source
+        // (device + project) for its events, AND the authorization record a later release checks.
+        remoteLockSessions[sid] = RemoteLockSession(
+            deviceID: deviceID, projectUUID: request.projectUUID)
+        switch await engine.acquire(sid, domain: LockDomain(request.domainRef), files: paths) {
+        case .granted, .grantedNeedsReground, .updateConflict:
+            // Update-on-grant/re-ground run on the session's own host against its worktree;
+            // the authority's answer is simply "you hold the locks".
+            return .granted
+        case .cancelled:
+            if await engine.heldPaths(sid).isEmpty { remoteLockSessions[sid] = nil }
+            return .cancelled
+        }
+    }
+
+    func release(_ request: HydrangeaLockRequest, from deviceID: String) async {
+        let sid = SessionID(rawValue: request.sessionID)
+        // AUTHORIZATION (§17.5). Releasing is the destructive half of arbitration — it hands the
+        // session's files to whoever is queued behind them — so it is honored ONLY from the device
+        // that owns the session. `deviceID` is the authenticated peer identity; the origin record
+        // is written when that device acquires (which is itself now ownership-checked). Without
+        // this, any control-scope peer could free ANY session's locks by naming its id, including
+        // a session running locally on this host, mid-edit.
+        //
+        // Refusing is safe: it leaves the lock held (fail closed, §17.3). The owning host's own
+        // landing-driven release retries, and the manual force-release remains the escape hatch.
+        guard let origin = remoteLockSessions[sid] else {
+            lockAuthorityLog.error("LOCKTRACE wire-release REFUSED(not-a-remote-session) session=\(sid.rawValue, privacy: .public) from=\(deviceID, privacy: .public)")
+            return
+        }
+        guard origin.deviceID == deviceID else {
+            lockAuthorityLog.error("LOCKTRACE wire-release REFUSED(wrong-device) session=\(sid.rawValue, privacy: .public) from=\(deviceID, privacy: .public) owner=\(origin.deviceID, privacy: .public)")
+            return
+        }
+        guard origin.projectUUID == request.projectUUID else {
+            lockAuthorityLog.error("LOCKTRACE wire-release REFUSED(wrong-project) session=\(sid.rawValue, privacy: .public) from=\(deviceID, privacy: .public)")
+            return
+        }
+        // The landing host produced (and replicated) the fence heads before sending; the
+        // authority publishes `released(paths, requiredHeads)` with them (§17.4 stage 1).
+        // These are a *liveness* hint, not a proof of landing: they only gate when each device
+        // observes the release. Trusting them from the wire is fine precisely because the release
+        // itself is now authorized above — the worst a malformed set can do is release as
+        // promptly as an unfenced one, i.e. today's single-host behavior.
+        let heads = request.requiredHeads ?? []
+        if let paths = request.paths {
+            await engine.release(sid, paths: paths, requiredHeads: heads)
+        } else {
+            await engine.releaseAll(sid, requiredHeads: heads)
+            // Drop the origin record only after the release published (the ledger append
+            // resolves attribution through it).
+            await engine.ledgerQuiesce()
+            remoteLockSessions[sid] = nil
+        }
+    }
+}
+
+// MARK: - Node routing
+
+/// The node's half of the lock wiring: the bridge adapter's `hydrangeaLock*` trio and the app's
+/// authority read land here, and here alone, before reaching the authority.
+///
+/// Every entry point fails CLOSED while `lockAuthority` is nil — the window between a node-owned
+/// generation committing its server and its producer going live. Blocked, cancelled, ignored and
+/// "no remote authority" are all the answers that leave locks held and arbitration local, so a
+/// peer that races the producer start loses nothing it was entitled to.
+extension HydrangeaNode {
+    /// Called on every producer generation start, immediately after `startProducing()`.
+    ///
+    /// The authority is memoized, but `installCollaborators()` runs EVERY time: the app installed
+    /// its own fail-closed bootstraps at launch, and a generation that restarts after a stop must
+    /// re-assert the node's closures. Both steps are idempotent.
+    ///
+    /// Then the fence pump, and the order matters. `recheckFences()` re-evaluates every path
+    /// parked in `releasing` against the now-live `fenceCheck`; running it BEFORE the install would
+    /// re-evaluate them against the bootstrap that answers "unsatisfied" for everything, leaving
+    /// them parked. Nothing else re-drives them — `reconcileLocks()` never calls `recheckFences()`,
+    /// and `isIdle()` reports true for a table holding only fenced paths — so without this pump a
+    /// path fenced while the producer was down stays held until the next unrelated release.
+    func activateLockAuthority() async {
+        let authority =
+            lockAuthority
+            ?? HydrangeaLockAuthority(
+                engine: serverDependencies.lockEngine,
+                durability: delegates.durability,
+                runtimeBox: durabilityRuntimeBox,
+                ownerDeviceIDProvider: serverDependencies.ownerDeviceIDProvider)
+        lockAuthority = authority
+        await authority.installCollaborators()
+        await serverDependencies.lockEngine.recheckFences()
+    }
+
+    func lockWouldBlock(_ request: HydrangeaLockRequest, from deviceID: String) async -> Bool {
+        guard let lockAuthority else { return true }
+        return await lockAuthority.wouldBlock(request, from: deviceID)
+    }
+
+    func lockAcquire(
+        _ request: HydrangeaLockRequest, from deviceID: String
+    ) async -> HydrangeaLockDecisionMsg.Outcome {
+        guard let lockAuthority else { return .cancelled }
+        return await lockAuthority.acquire(request, from: deviceID)
+    }
+
+    func lockRelease(_ request: HydrangeaLockRequest, from deviceID: String) async {
+        guard let lockAuthority else { return }
+        await lockAuthority.release(request, from: deviceID)
+    }
+
+    /// §17.3 authority discovery for the app's arbitration path. nil ⇒ arbitrate locally, which is
+    /// also the pre-producer answer: a host with no replicated ledger yet IS the authority by
+    /// bootstrap.
+    public func lockRemoteAuthority(projectUUID: UUID) async -> String? {
+        guard let lockAuthority else { return nil }
+        return await lockAuthority.remoteAuthority(projectUUID: projectUUID)
+    }
+
+    /// The §17.5 reap exemption, read by the app's two liveness sweeps (its lock reconcile and the
+    /// engine's `reapCheck`). Both are app-owned on BOTH routes, but the origin record they consult
+    /// moved here, so on this route they have to ask.
+    ///
+    /// `false` while the authority is nil is the fail-closed answer *for this question*: no
+    /// authority means no session was ever wire-arbitrated here, so nothing is exempt, and the
+    /// sweeps behave exactly as they do on a host that has never served a remote acquire.
+    public func lockSessionIsRemote(_ sessionID: SessionID) async -> Bool {
+        guard let lockAuthority else { return false }
+        return await lockAuthority.sessionIsRemote(sessionID)
+    }
+}

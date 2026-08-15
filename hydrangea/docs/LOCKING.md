@@ -264,7 +264,12 @@ columns.
 A new `actor LockManager` (`Sources/NucleicCore/LockManager.swift`) owns all lock state.
 *(2026-07-21: the actor relocates to `Sources/NucleicCore/Hydrangea/HydrangeaLockManager.swift` and
 runs on the domain's lock authority — HYDRANGEA_SHARDING §17.3/§17.7. Its state is backed by the
-replicated lock ledger; every semantic in this section is unchanged.)* It is decoupled from
+replicated lock ledger; every semantic in this section is unchanged.)*
+*(2026-08-15, as-built: that relocation is done, so the opening sentence above is stale as written —
+`Sources/NucleicCore/LockManager.swift` no longer exists. The actor is `HydrangeaLockManager`, at
+`Sources/NucleicCore/Hydrangea/HydrangeaLockManager.swift:119` (SDK twin
+`hydrangea/Sources/HydrangeaCore/HydrangeaLockManager.swift:119`). Elsewhere in this doc
+`LockManager` names the *role*, not the Swift type — see §7.)* It is decoupled from
 git/session internals via **injected collaborators** (the same pattern as
 `MergeQueue.setIntegrator`), so it is unit-testable with fakes:
 
@@ -283,6 +288,13 @@ public struct LockDomain: Hashable, Sendable { let ref: String }   // value = pa
 public enum UpdateResult: Sendable { case clean; case conflicted([String]); case failed(String) }
 public enum AcquireOutcome: Sendable { case granted; case cancelled }
 ```
+
+*(**Correction**, 2026-08-15: the `// value = parent branch ref` comment on `LockDomain` above is
+wrong. The domain key is the §2 `rootRef` — invariant 2 (§1) and `HYDRANGEA_SHARDING` §17.2 both key
+the domain on `rootRef` for worktree projects (the trunk branch for nvrsion projects). The parent
+ref is the **release target** (§4.4), not the domain. Building a lock context from this sketch
+mis-keys the domain and breaks cross-session contention within one tree. `AcquireOutcome`'s two
+cases here are likewise superseded — see the note under §7.)*
 
 ### 4.1 State
 
@@ -904,6 +916,17 @@ public actor HydrangeaLockManager {
 }
 ```
 
+*(**Superseded** 2026-08-15, as-built. Two corrections to the block above. (1) `AcquireOutcome` has
+**four** cases, not the two sketched here and in §4: `.granted`,
+`.grantedNeedsReground(files:diff:)`, `.cancelled` and `.updateConflict([String])`
+(`HydrangeaLockManager.swift:24–37`). The mesh wire collapses `.granted` / `.grantedNeedsReground` /
+`.updateConflict` to `.granted`, because update-on-grant runs on the session's own host. (2)
+`setCollaborators(...)` is not one call: the surface is **five** separate setters
+(`HydrangeaLockManager.swift:146–150`) — `setReapCheck`, `setUpdateOnGrant`, `setLockEventHandler`,
+`setLedgerAppend`, `setFenceCheck`. Each is last-writer-wins, and each has a load-bearing "unset ⇒"
+default; an unset `fenceCheck` means **every fence is satisfied**, so it must never be left unset on
+a route that has a fence.)*
+
 `LockQueueSnapshot` / `FileLock` / `LockParticipant` / `WaitingSession`
 (`Sources/NucleicCore/Conflict.swift`) are reused unchanged, now sourced from `LockManager`
 records rather than `gatherActiveWork`, and filterable per domain.
@@ -1021,6 +1044,22 @@ Built on the existing hermetic git-temp-repo harness (`AppStoreTests`, `Autoship
 | 19 | Codex gate fail-closed | A wired hook whose gate is unreachable / answers 401 denies the call (patch NOT applied, model told to retry); an unwired hook allows |
 | 20 | **Re-routed edit still acquires** (2026-08-04) | The same edit written any other way — `apply_patch <<'EOF'` in a shell command, `cp`/`mv` over the file, `git restore` of it, `python3 -c "open(…,'w')"`, `bash -c` around any of them — locks the same paths the structured edit would; what still can't be named (`git apply`, `cp -r`, a runtime-built path) is denied, not waved through |
 | 21 | **No denial says "stop"** (2026-08-07) | Every generic `.deferred`/`.cancelled` text — at the shared shell gate and the Codex patch gate, and matched at the Claude/Grok edit gates — names what didn't happen, says what to tell the user, and ends "carry on with the rest of your task", with no stop directive anywhere; a refusal carrying a `denialNotice` is relayed verbatim instead (§4.6) |
+
+*(**Correction** to row 14, 2026-08-15: "carried to grandparent domain" is pre-invariant-2 language.
+A cascade re-target does **not** migrate domains — parent and child share one root-tree domain
+(invariant 2, §1), so there is nothing to move. §5.3 is normative: re-target rewrites only the
+**release target**. Implementing row 14 as written would create a domain migration that must not
+exist.)*
+
+**Remote-session authorization — normative elsewhere.** *(2026-08-15.)* This document states no
+rules for lock verbs arriving over the mesh wire, and deliberately does not restate them. The five
+refusals an implementer must preserve — acquire refuses a session id that is locally live on the
+authority, and one already claimed by another device while that device still holds locks; release is
+honoured only from the owning device, and only for the project it was acquired under; and every
+refusal leaves the lock **held** (fail closed) — are normative in `HYDRANGEA_SHARDING.md` §17.5
+(`:982–999`). `requiredHeads` on a release is a **liveness hint, never a proof of landing** (the
+fence of row 17); trusting it off the wire is sound only because the release itself is authorized.
+The two are load-bearing on each other and must be changed together.
 
 ---
 

@@ -1,6 +1,7 @@
 import Foundation
 import HydrangeaProtocol
 import HydrangeaMesh
+import HydrangeaCore
 
 protocol HydrangeaNodeMigrationHook: Sendable {
     func nodeServerDidCommit(_ lease: HydrangeaNodeServerLease) async
@@ -135,6 +136,11 @@ struct HydrangeaNodeServerDependencies: Sendable {
     var durabilityRuntimeFactory: HydrangeaDurabilityRuntimeFactory
     var durabilityEscrow: HydrangeaDurabilityEscrowSeam
     var ownerDeviceIDProvider: HydrangeaOwnerDeviceIDProvider
+    /// The app's single lock engine, BORROWED — never constructed here (HYDRANGEA_SDK_DESIGN §3.2).
+    /// One `HydrangeaLockManager` per process is what makes LOCKING §11's `reservedBySession`
+    /// re-entrancy work, so a second instance would deadlock two Orchestra siblings under one
+    /// supervisor. Deliberately undefaulted: a default would let "forgot to inject" compile silently.
+    var lockEngine: HydrangeaLockManager
 
     static func live(
         hostObservation: any HydrangeaHostObservationDelegate,
@@ -157,7 +163,10 @@ struct HydrangeaNodeServerDependencies: Sendable {
             durabilityOwnership: .nodeOwned,
             durabilityRuntimeFactory: .live,
             durabilityEscrow: .live,
-            ownerDeviceIDProvider: HydrangeaOwnerDeviceIDProvider())
+            ownerDeviceIDProvider: HydrangeaOwnerDeviceIDProvider(),
+            // Standalone node construction has no app to borrow from, so `.live` supplies a fresh
+            // engine. The monorepo never takes this path — it injects `AppStore.lockManager`.
+            lockEngine: HydrangeaLockManager())
     }
 
     private static var defaultLegacyPairedStoreURL: URL? {
