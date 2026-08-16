@@ -549,8 +549,11 @@ This is what gives a guest a `metal` compiler, and there is no alternative:
 `-downloadComponent metalToolchain` as the logged-in `agent` (not through `sudo`). Metal is delivered as
 a MobileAsset-backed cryptex: downloading as root can report success while leaving the agent unable to
 resolve it. The provisioner asks Xcode to register/remount the component, gives cryptexd a bounded resolve
-window, and finally **verifies** it through `xcrun` by compiling a probe kernel; `-showComponent` alone is
-not proof because it can report an installed but unmounted asset.
+window, and finally **verifies** it through the macOS system shim `/usr/bin/xcrun`, pinned to the copied
+Xcode with `DEVELOPER_DIR`, by compiling a probe kernel. (`xcrun` does not live under
+`Xcode.app/Contents/Developer`; treating it as an Xcode-bundled binary makes every probe fail even when
+the cryptex is mounted.) `-showComponent` alone is not proof because it can report an installed but
+unmounted asset.
 
 The license step matters as much as the download: a *copied* Xcode refuses build/first-launch commands
 with *"You have not agreed to the Xcode license agreements"* until root records the agreement, and an

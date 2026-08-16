@@ -1145,7 +1145,10 @@ else
   # mounts it in the invoking developer's context. A root download can report success while the agent's
   # immediately-following `xcrun` cannot see the toolchain — exactly the unusable base this gate rejects.
   # The guest NAT network is up by this point (the common-packages phase above relies on it too).
-  if "$XCODE_DEVDIR/usr/bin/xcrun" --find metal >/dev/null 2>&1; then
+  # `xcrun` is the macOS system shim at /usr/bin/xcrun; it is NOT stored under an Xcode
+  # Contents/Developer directory. Pin it to this copied Xcode explicitly so the probe cannot inherit
+  # a stale developer-dir choice even if xcode-select changes underneath us.
+  if DEVELOPER_DIR="$XCODE_DEVDIR" /usr/bin/xcrun --find metal >/dev/null 2>&1; then
     echo "    ✓ Metal toolchain already present (xcrun found 'metal') — skipping download."
   else
     echo "    downloading the Metal toolchain …"
@@ -1178,7 +1181,7 @@ else
   METAL_BIN=""
   METAL_RESOLVE_ATTEMPTS=0
   while [ "$METAL_RESOLVE_ATTEMPTS" -lt 12 ]; do
-    METAL_BIN="$("$XCODE_DEVDIR/usr/bin/xcrun" --find metal 2>/dev/null || true)"
+    METAL_BIN="$(DEVELOPER_DIR="$XCODE_DEVDIR" /usr/bin/xcrun --find metal 2>/dev/null || true)"
     [ -n "$METAL_BIN" ] && break
     METAL_RESOLVE_ATTEMPTS=$((METAL_RESOLVE_ATTEMPTS + 1))
     [ "$METAL_RESOLVE_ATTEMPTS" -lt 12 ] && sleep 5
@@ -1191,7 +1194,7 @@ else
   else
     METAL_PROBE="$(mktemp -d)"
     printf '#include <metal_stdlib>\nkernel void nucleic_probe() {}\n' > "$METAL_PROBE/probe.metal"
-    if run_timeout 300 "$XCODE_DEVDIR/usr/bin/xcrun" -sdk macosx metal \
+    if run_timeout 300 /usr/bin/env DEVELOPER_DIR="$XCODE_DEVDIR" /usr/bin/xcrun -sdk macosx metal \
          -c "$METAL_PROBE/probe.metal" -o "$METAL_PROBE/probe.air"; then
       echo "    ✓ metal verified — $METAL_BIN compiled a probe kernel."
     else
@@ -1213,7 +1216,7 @@ struct NucleicSwiftUIProbe: View {
     var body: some View { Text("Nucleic") }
 }
 SWIFT
-  if run_timeout 300 "$XCODE_DEVDIR/usr/bin/xcrun" -sdk macosx swiftc \
+  if run_timeout 300 /usr/bin/env DEVELOPER_DIR="$XCODE_DEVDIR" /usr/bin/xcrun -sdk macosx swiftc \
        -typecheck "$SWIFTUI_PROBE/Probe.swift"; then
     echo "    ✓ SwiftUI verified — the selected Xcode typechecked a frontend probe."
   else

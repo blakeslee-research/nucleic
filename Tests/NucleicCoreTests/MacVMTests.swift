@@ -1634,6 +1634,16 @@ import UniformTypeIdentifiers
         // (and then a real shader compile) as the publication authority.
         #expect(script.contains("-showComponent metalToolchain"))
         #expect(script.contains("METAL_RESOLVE_ATTEMPTS"))
+        // xcrun is a system shim selected with DEVELOPER_DIR, not a binary inside Xcode.app.
+        // The old invented Contents/Developer/usr/bin/xcrun path made every probe fail even after
+        // beta 5 had downloaded and mounted a healthy Metal cryptex.
+        #expect(script.contains(
+            #"DEVELOPER_DIR="$XCODE_DEVDIR" /usr/bin/xcrun --find metal"#))
+        #expect(script.contains(
+            #"/usr/bin/env DEVELOPER_DIR="$XCODE_DEVDIR" /usr/bin/xcrun -sdk macosx metal"#))
+        #expect(script.contains(
+            #"/usr/bin/env DEVELOPER_DIR="$XCODE_DEVDIR" /usr/bin/xcrun -sdk macosx swiftc"#))
+        #expect(!script.contains(#"$XCODE_DEVDIR/usr/bin/xcrun"#))
     }
 
     @Test func macOSGuestProvisionerDiagnosesRetiredXcode27Beta4MetalCatalog() throws {
