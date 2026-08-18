@@ -80,9 +80,8 @@ actor HydrangeaLockAuthority {
         }
         await engine.setFenceCheck { [weak self] heads in
             // Fail CLOSED when the authority is gone: an unsatisfied fence parks the path in
-            // `releasing`, so the lock stays effectively held. Deliberately NOT the app-side
-            // `guard let self else { return true }` (`AppStore.swift:6160`) — that pre-existing
-            // fail-open must not be copied here.
+            // `releasing`, so the lock stays effectively held. Never `return true` here — a
+            // fail-open default would treat every fence as satisfied and drop the lock.
             guard let self else { return false }
             return await self.fenceSatisfied(heads)
         }
@@ -193,13 +192,10 @@ actor HydrangeaLockAuthority {
         return sessionID
     }
 
-    /// The control project owning a lock domain — `lockLedgerProject(for:)` (`AppStore.swift:6853`)
-    /// transposed against the snapshot, preserving its three-step resolution in order.
+    /// The control project owning a lock domain, resolved against the snapshot in three steps.
     ///
-    /// Steps 1 and 3 require `liveness == .liveController` because the app's resolve through
-    /// `controllers[sid]` and its scan of `controllers` are both live-only; matching any known
-    /// session would attribute a ledger record to a project the app would have left to
-    /// `remoteLockSessions`.
+    /// Steps 1 and 3 require `liveness == .liveController`: matching any known session would
+    /// attribute a ledger record to a project whose controller is not live on this host.
     func ledgerProject(
         for record: HydrangeaLockLedgerRecord, in contexts: [HydrangeaLockContext]
     ) -> HydrangeaService.ProjectInput? {

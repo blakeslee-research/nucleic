@@ -1,0 +1,177 @@
+import Foundation
+import HydrangeaProtocol
+import HydrangeaTransfer
+
+/// One host-approved, presently quiescent session. The app owns eligibility facts; the node owns
+/// cooldown, candidate scoring, transfer selection and outcome classification.
+public struct HydrangeaRebalanceCandidate: Codable, Sendable, Equatable {
+    public let sessionID: SessionID
+    public let title: String
+    public let projectID: ProjectID
+    public let backend: BackendID?
+    public let originDeviceID: String
+    public let cloneURL: String?
+
+    public init(
+        sessionID: SessionID,
+        title: String,
+        projectID: ProjectID,
+        backend: BackendID?,
+        originDeviceID: String,
+        cloneURL: String?
+    ) {
+        self.sessionID = sessionID
+        self.title = title
+        self.projectID = projectID
+        self.backend = backend
+        self.originDeviceID = originDeviceID
+        self.cloneURL = cloneURL
+    }
+}
+
+/// The node's rebalance bookkeeping for one session. The node owns the in-flight guard and the
+/// cooldown stamps; this is the only read of them from outside a sweep.
+public struct HydrangeaRebalanceStatus: Sendable, Equatable {
+    /// A rebalance transfer for this session is in flight right now.
+    public let isRebalancing: Bool
+    /// When this session was last evaluated for a move (nil = never this launch).
+    public let lastAttempt: Date?
+    /// Seconds until the per-session cooldown lapses (0 = eligible now).
+    public let cooldownRemaining: TimeInterval
+
+    public init(isRebalancing: Bool, lastAttempt: Date?, cooldownRemaining: TimeInterval) {
+        self.isRebalancing = isRebalancing
+        self.lastAttempt = lastAttempt
+        self.cooldownRemaining = cooldownRemaining
+    }
+}
+
+/// One snapshot of the rebalancer for a diagnostics reader. Sessions the node has not evaluated
+/// this launch are absent rather than present-and-inert, so a caller can tell the two apart.
+public struct HydrangeaRebalanceDiagnostics: Sendable, Equatable {
+    public let sweepArmed: Bool
+    public let sessions: [SessionID: HydrangeaRebalanceStatus]
+
+    public init(sweepArmed: Bool, sessions: [SessionID: HydrangeaRebalanceStatus]) {
+        self.sweepArmed = sweepArmed
+        self.sessions = sessions
+    }
+}
+
+public extension HydrangeaNode {
+    static let rebalanceCooldown: TimeInterval = 120
+
+    /// The rebalancer's live state, for the app's mesh diagnostics. Read-only, and taken on this
+    /// actor from the same clock the sweep stamps with, so a remaining interval reported here is
+    /// exactly the one the next sweep will honour.
+    func rebalanceDiagnostics() -> HydrangeaRebalanceDiagnostics {
+        let now = serverDependencies.clock.now()
+        var sessions: [SessionID: HydrangeaRebalanceStatus] = [:]
+        for sessionID in Set(rebalanceLastAttempt.keys).union(rebalancingSessions) {
+            let last = rebalanceLastAttempt[sessionID]
+            sessions[sessionID] = HydrangeaRebalanceStatus(
+                isRebalancing: rebalancingSessions.contains(sessionID),
+                lastAttempt: last,
+                cooldownRemaining: last.map {
+                    max(0, Self.rebalanceCooldown - now.timeIntervalSince($0))
+                } ?? 0)
+        }
+        return HydrangeaRebalanceDiagnostics(
+            sweepArmed: rebalanceSweepTask != nil,
+            sessions: sessions)
+    }
+
+    /// Arm one three-second debounce. Repeated triggers replace the timer; the sweep itself has a
+    /// separate actor-isolated single-flight gate, so cancellation can never create two owners.
+    func scheduleRebalanceSweep() {
+        rebalanceSweepTask?.cancel()
+        rebalanceSweepTask = Task { [weak self] in
+            guard let self else { return }
+            do { try await self.serverDependencies.clock.sleep(.seconds(3)) }
+            catch { return }
+            guard !Task.isCancelled else { return }
+            await self.sweepRebalance()
+        }
+    }
+
+    /// One node-owned sweep. Host eligibility is batch-shaped; every scheduling and placement
+    /// decision after that boundary is isolated on this actor.
+    func sweepRebalance() async {
+        guard !rebalanceSweepInProgress, let dispatch = delegates.dispatch else { return }
+        rebalanceSweepInProgress = true
+        defer { rebalanceSweepInProgress = false }
+
+        let candidates = await dispatch.rebalanceCandidates()
+        guard !Task.isCancelled else { return }
+        for candidate in candidates {
+            guard !Task.isCancelled else { return }
+            await rebalance(candidate, delegate: dispatch)
+        }
+    }
+}
+
+extension HydrangeaNode {
+    typealias RebalanceTransferOperation = @Sendable (
+        HydrangeaNode,
+        TransferRequest
+    ) async throws -> Void
+
+    /// Deterministic test seam over the final node transfer edge. Production always calls the
+    /// real transfer engine; tests replace only the outcome of that one operation.
+    @TaskLocal static var rebalanceTransferOperation: RebalanceTransferOperation = {
+        node, request in
+        _ = try await node.transferSession(request)
+    }
+
+    private func rebalance(
+        _ candidate: HydrangeaRebalanceCandidate,
+        delegate: any HydrangeaDispatchDelegate
+    ) async {
+        let sessionID = candidate.sessionID
+        guard !rebalancingSessions.contains(sessionID) else { return }
+        let now = serverDependencies.clock.now()
+        if let last = rebalanceLastAttempt[sessionID],
+           now.timeIntervalSince(last) < Self.rebalanceCooldown {
+            return
+        }
+        guard let selfDeviceID = serverDependencies.ownerDeviceIDProvider.value() else { return }
+        let local = await delegate.presenceCard()
+        guard let project = local.projects.first(where: {
+            $0.projectID == candidate.projectID
+        }) else { return }
+        let excluded: Set<String> = [selfDeviceID, candidate.originDeviceID]
+        guard let pick = MeshDispatchScorer.rebalanceTarget(
+            current: local,
+            candidates: dispatchCandidates(),
+            project: project,
+            backend: candidate.backend,
+            excluding: excluded)
+        else { return }
+
+        // Load-bearing order: stamp before the transfer edge. A rejection and a missing final ack
+        // both retain the cooldown, preventing immediate retry churn.
+        rebalanceLastAttempt[sessionID] = now
+        rebalancingSessions.insert(sessionID)
+        defer { rebalancingSessions.remove(sessionID) }
+        do {
+            try await Self.rebalanceTransferOperation(
+                self,
+                TransferRequest(
+                    sessionID: sessionID,
+                    destinationDeviceID: pick.hostID))
+            await delegate.didRebalanceSession(
+                sessionID,
+                to: pick.hostID,
+                ackPending: false)
+        } catch SessionTransferError.committedButUnconfirmed {
+            // Durably moved; recovery owes only the final acknowledgement. Never classify this as
+            // a failed move or retry it from the old owner.
+            await delegate.didRebalanceSession(
+                sessionID,
+                to: pick.hostID,
+                ackPending: true)
+        } catch {
+            // Background rebalancing is best-effort. The pre-attempt cooldown remains stamped.
+        }
+    }
+}

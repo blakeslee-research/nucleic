@@ -1,9 +1,8 @@
 import Foundation
 import NucleicProtocol
 
-/// The host-side Hydrangea orchestrator owned by the selected durability owner
-/// (docs/HYDRANGEA_SHARDING.md §15 phase 3): the complete node owns it in the node route, while
-/// `AppStore` remains its temporary compatibility owner for earlier rollout values. It contains
+/// The host-side Hydrangea orchestrator owned by the complete node
+/// (docs/HYDRANGEA_SHARDING.md §15 phase 3). It contains
 /// one store + key custody + producer + (when the mesh is up) a sync coordinator. Hydrangea is **mandatory**
 /// (D17): the producer runs whenever the app runs — a mesh of one still snapshots locally
 /// (that alone powers the restore browser); replication activates when peers exist.
@@ -88,10 +87,10 @@ public final class HydrangeaService {
     private var projectRefs: [UUID: HydrangeaManifest.ProjectRef] = [:]
     /// The mesh replication half — non-nil only while the peer client is up.
     private(set) var coordinator: HydrangeaSyncCoordinator?
-    /// Fired on every locally produced manifest so the node or compatibility owner can push
+    /// Fired on every locally produced manifest so the node can push
     /// `hydrangeaHeadAdvanced` to connected mirrors (§8.2 step 1).
     public var onHeadAdvanced: (@MainActor (HydrangeaHead) -> Void)?
-    /// Fired on every lock-ledger append so the node or compatibility owner can push
+    /// Fired on every lock-ledger append so the node can push
     /// `hydrangeaLockLedgerAdvanced` to connected mirrors (§17.5).
     public var onLockLedgerAdvanced: (@MainActor (HydrangeaHead) -> Void)?
     /// The per-project lock ledger (§17.2) — this host appends as lock authority (§17.3).

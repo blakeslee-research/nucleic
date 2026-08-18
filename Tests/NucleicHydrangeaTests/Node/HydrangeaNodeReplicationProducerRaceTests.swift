@@ -16,15 +16,13 @@ struct HydrangeaNodeReplicationProducerRaceTests {
         }
         let factory = NodeTestDurabilityFactoryProbe(runtime: durability)
         let delegate = NodeTestHostDelegate()
-        let compatibility = NodeTestCompatibilityBridge(
+        let hostBridge = NodeTestHostBridge(
             base: HydrangeaHostDelegateBridge(delegate: delegate))
         let runtime = NodeTestRuntime(
             suspension: .identityLoad,
-            clientOwnership: .nodeOwned,
-            durabilityOwnership: .nodeOwned,
             durabilityRuntimeFactory: factory.factory,
             ownerDeviceIDProvider: provider,
-            compatibilityBridge: compatibility,
+            hostBridge: hostBridge,
             timeoutClock: clock)
         let node = runtime.makeNode(enabled: [.lan])
 
@@ -57,11 +55,11 @@ struct HydrangeaNodeReplicationProducerRaceTests {
             id: head.manifestID, projectUUID: projectUUID) == Data("node-manifest".utf8))
         #expect(await adapter.hydrangeaShardBlob(
             id: "shard-1", projectUUID: projectUUID) == Data("node-shard".utf8))
-        // Phase 3: under `.nodeOwned` durability the lock trio is answered by the node's own
-        // authority and never reaches the displaced compatibility implementation — the same
-        // branch the manifests and shards above already take. `remote-session` is absent from the
-        // (empty) lock-context batch, so it is remote by absence and the acquire is authorized;
-        // the paths land in the engine the HARNESS injected, which is the borrow made visible.
+        // Phase 3: the lock trio is answered by the node's own authority and never reaches the
+        // displaced host-bridge implementation — the same branch the manifests and shards above
+        // already take. `remote-session` is absent from the (empty) lock-context batch, so it is
+        // remote by absence and the acquire is authorized; the paths land in the engine the
+        // HARNESS injected, which is the borrow made visible.
         let session = SessionID(rawValue: "remote-session")
         let lockRequest = HydrangeaLockRequest(
             requestID: "wrong-project",
@@ -78,7 +76,7 @@ struct HydrangeaNodeReplicationProducerRaceTests {
         #expect(await runtime.lockEngine.heldPaths(session).isEmpty)
 
         let served = await durability.snapshot()
-        let forwarded = compatibility.snapshot()
+        let forwarded = hostBridge.snapshot()
         #expect(served.headsServed == 1)
         #expect(served.manifestsServed == 1)
         #expect(served.shardsServed == 1)
@@ -134,8 +132,6 @@ struct HydrangeaNodeReplicationProducerRaceTests {
         }
         let factory = NodeTestDurabilityFactoryProbe(runtime: durability)
         let runtime = NodeTestRuntime(
-            clientOwnership: .nodeOwned,
-            durabilityOwnership: .nodeOwned,
             durabilityRuntimeFactory: factory.factory,
             ownerDeviceIDProvider: provider,
             timeoutClock: clock)
@@ -207,8 +203,6 @@ struct HydrangeaNodeReplicationProducerRaceTests {
         let factory = NodeTestDurabilityFactoryProbe(runtime: durability)
         let runtime = NodeTestRuntime(
             suspension: .hydrangeaHeadFetch,
-            clientOwnership: .nodeOwned,
-            durabilityOwnership: .nodeOwned,
             durabilityDataSource: dataSource,
             durabilityRuntimeFactory: factory.factory,
             ownerDeviceIDProvider: provider,
@@ -236,7 +230,7 @@ struct HydrangeaNodeReplicationProducerRaceTests {
         }
         await durability.observeEntered.waitUntilCount()
         let port = Task {
-            await node.durabilityCompatibilityPort.produceBaseHistoryNow(
+            await node.durabilityPort.produceBaseHistoryNow(
                 project, branch: "main")
         }
         await durability.baseProduceEntered.waitUntilCount()
@@ -299,46 +293,6 @@ struct HydrangeaNodeReplicationProducerRaceTests {
         #expect(factory.makeCount() == 1)
         #expect(durabilityState.tickOwnerDeviceIDs == [firstOwner, "replacement-device"])
         #expect(durabilityState.maximumConcurrentProducingOperations == 1)
-
-        await node.stop()
-    }
-
-    // The other half of P1's inversion, and the reason the inversion is safe to make: with the
-    // selector left at its shipped default the very same trio still lands on the displaced
-    // compatibility implementation, byte-for-byte. P1 asserts `forwarded == 0` because the route
-    // moved; this asserts `forwarded == 1` because the OLD route did not change underneath it.
-    // Losing this test would make P1 unfalsifiable — a trio that forwarded nowhere at all would
-    // satisfy it just as well.
-    @Test("P4: compatibility durability keeps the lock trio on the displaced adapter")
-    func compatibilityDurabilityKeepsLockTrioOnDisplacedAdapter() async throws {
-        let delegate = NodeTestHostDelegate()
-        let compatibility = NodeTestCompatibilityBridge(
-            base: HydrangeaHostDelegateBridge(delegate: delegate))
-        let runtime = NodeTestRuntime(
-            durabilityOwnership: .compatibilityHook,
-            compatibilityBridge: compatibility)
-        let node = runtime.makeNode(enabled: [.lan])
-        await node.start()
-
-        let adapter = runtime.bridge(generation: 1)
-        let session = SessionID(rawValue: "remote-session")
-        let lockRequest = HydrangeaLockRequest(
-            requestID: "wrong-project",
-            projectUUID: UUID(),
-            domainRef: "main",
-            sessionID: session.rawValue,
-            paths: ["Sources"])
-        _ = await adapter.hydrangeaLockWouldBlock(lockRequest, from: "wrong-device")
-        _ = await adapter.hydrangeaLockAcquire(lockRequest, from: "wrong-device")
-        await adapter.hydrangeaLockRelease(lockRequest, from: "wrong-device")
-
-        let forwarded = compatibility.snapshot()
-        #expect(forwarded.lockWouldBlock == 1)
-        #expect(forwarded.lockAcquire == 1)
-        #expect(forwarded.lockRelease == 1)
-        // No authority was ever constructed on this route, so the borrowed engine is untouched:
-        // the node did not quietly arbitrate alongside the app.
-        #expect(await runtime.lockEngine.heldPaths(session).isEmpty)
 
         await node.stop()
     }

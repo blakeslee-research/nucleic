@@ -69,6 +69,14 @@ public struct TransportSelection: Codable, Sendable, Equatable {
 }
 
 public extension HydrangeaNode {
+    /// The participation profile for this node. Profile deliberately governs dispatch only;
+    /// every other optional delegate keeps its existing fail-closed behavior.
+    enum Profile: String, Codable, Sendable, CaseIterable {
+        case full
+        case phone
+        case headless
+    }
+
     /// Value-shaped node configuration. Ambient escrow/provider wiring stays behind internal
     /// seams; only the durability data root crosses the public facade.
     struct Configuration: Codable, Sendable, Equatable {
@@ -78,6 +86,7 @@ public extension HydrangeaNode {
         public var transports: TransportSelection
         public var inboundPairingPolicy: InboundPairingPolicy
         public var durabilityStoreRoot: URL
+        public var profile: Profile
 
         public init(
             hostName: String,
@@ -85,7 +94,8 @@ public extension HydrangeaNode {
             releaseChannel: ReleaseChannel? = nil,
             transports: TransportSelection,
             inboundPairingPolicy: InboundPairingPolicy,
-            durabilityStoreRoot: URL
+            durabilityStoreRoot: URL,
+            profile: Profile = .full
         ) {
             self.hostName = hostName
             self.selfKind = selfKind
@@ -93,6 +103,29 @@ public extension HydrangeaNode {
             self.transports = transports
             self.inboundPairingPolicy = inboundPairingPolicy
             self.durabilityStoreRoot = durabilityStoreRoot
+            self.profile = profile
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case hostName, selfKind, releaseChannel, transports, inboundPairingPolicy
+            case durabilityStoreRoot, profile
+        }
+
+        /// Configurations persisted before profiles existed describe the only then-supported
+        /// participant: a full node.
+        public init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            self.hostName = try container.decode(String.self, forKey: .hostName)
+            self.selfKind = try container.decode(PeerKind.self, forKey: .selfKind)
+            self.releaseChannel = try container.decodeIfPresent(
+                ReleaseChannel.self, forKey: .releaseChannel)
+            self.transports = try container.decode(
+                TransportSelection.self, forKey: .transports)
+            self.inboundPairingPolicy = try container.decode(
+                InboundPairingPolicy.self, forKey: .inboundPairingPolicy)
+            self.durabilityStoreRoot = try container.decode(
+                URL.self, forKey: .durabilityStoreRoot)
+            self.profile = try container.decodeIfPresent(Profile.self, forKey: .profile) ?? .full
         }
     }
 
@@ -117,12 +150,16 @@ public extension HydrangeaNode {
         public var intelligence: (any HydrangeaIntelligenceExecutor)?
         /// Nil advertises no transfer capability and makes source/inbound operations unavailable.
         public var transferPayloads: (any HydrangeaTransferPayloadDelegate)?
+        /// Required at every construction site even though the capability is optional. A full
+        /// profile must supply it; phone and headless profiles deliberately pass nil.
+        public var dispatch: (any HydrangeaDispatchDelegate)?
 
         /// Full-scope construction: one witness of the composed `HydrangeaHostDelegate` populates
         /// observation and control alike. This is the pre-split signature, unchanged.
         public init(
             host: any HydrangeaHostDelegate,
             durability: any HydrangeaDurabilityDataSource,
+            dispatch: (any HydrangeaDispatchDelegate)?,
             credentials: (any HydrangeaCredentialDelegate)? = nil,
             intelligence: (any HydrangeaIntelligenceExecutor)? = nil,
             transferPayloads: (any HydrangeaTransferPayloadDelegate)? = nil
@@ -130,6 +167,7 @@ public extension HydrangeaNode {
             self.hostObservation = host
             self.hostControl = host
             self.durability = durability
+            self.dispatch = dispatch
             self.credentials = credentials
             self.intelligence = intelligence
             self.transferPayloads = transferPayloads
@@ -141,6 +179,7 @@ public extension HydrangeaNode {
             hostObservation: any HydrangeaHostObservationDelegate,
             hostControl: (any HydrangeaHostControlDelegate)? = nil,
             durability: any HydrangeaDurabilityDataSource,
+            dispatch: (any HydrangeaDispatchDelegate)?,
             credentials: (any HydrangeaCredentialDelegate)? = nil,
             intelligence: (any HydrangeaIntelligenceExecutor)? = nil,
             transferPayloads: (any HydrangeaTransferPayloadDelegate)? = nil
@@ -148,6 +187,7 @@ public extension HydrangeaNode {
             self.hostObservation = hostObservation
             self.hostControl = hostControl
             self.durability = durability
+            self.dispatch = dispatch
             self.credentials = credentials
             self.intelligence = intelligence
             self.transferPayloads = transferPayloads

@@ -16,6 +16,9 @@ struct HydrangeaNodeDTOCodingTests {
         try expectCoding(
             ListenerTransport.relay,
             pinned: #""relay""#)
+        try expectCoding(
+            HydrangeaNode.Profile.headless,
+            pinned: #""headless""#)
 
         let push = PushRelayConfiguration(
             baseURL: URL(string: "https://push.example.test/v1")!,
@@ -41,7 +44,23 @@ struct HydrangeaNodeDTOCodingTests {
                 transports: transports,
                 inboundPairingPolicy: .requireApproval,
                 durabilityStoreRoot: URL(fileURLWithPath: "/tmp/carbon", isDirectory: true)),
-            pinned: #"{"durabilityStoreRoot":"file:///tmp/carbon/","hostName":"Studio","inboundPairingPolicy":"requireApproval","releaseChannel":"beta","selfKind":"mac","transports":{"directPathEnabled":true,"enabled":["lan","relay"],"pushRelay":{"apnsEnvironment":"sandbox","baseURL":"https://push.example.test/v1"},"relayBaseURL":"https://relay.example.test"}}"#)
+            pinned: #"{"durabilityStoreRoot":"file:///tmp/carbon/","hostName":"Studio","inboundPairingPolicy":"requireApproval","profile":"full","releaseChannel":"beta","selfKind":"mac","transports":{"directPathEnabled":true,"enabled":["lan","relay"],"pushRelay":{"apnsEnvironment":"sandbox","baseURL":"https://push.example.test/v1"},"relayBaseURL":"https://relay.example.test"}}"#)
+
+        try expectCoding(
+            HydrangeaNode.Configuration(
+                hostName: "Runner",
+                selfKind: .cloud,
+                transports: transports,
+                inboundPairingPolicy: .autoApprove,
+                durabilityStoreRoot: URL(fileURLWithPath: "/tmp/runner", isDirectory: true),
+                profile: .headless),
+            pinned: #"{"durabilityStoreRoot":"file:///tmp/runner/","hostName":"Runner","inboundPairingPolicy":"autoApprove","profile":"headless","selfKind":"cloud","transports":{"directPathEnabled":true,"enabled":["lan","relay"],"pushRelay":{"apnsEnvironment":"sandbox","baseURL":"https://push.example.test/v1"},"relayBaseURL":"https://relay.example.test"}}"#)
+
+        let preProfileJSON = #"{"durabilityStoreRoot":"file:///tmp/carbon/","hostName":"Studio","inboundPairingPolicy":"requireApproval","releaseChannel":"beta","selfKind":"mac","transports":{"directPathEnabled":true,"enabled":["lan","relay"],"pushRelay":{"apnsEnvironment":"sandbox","baseURL":"https://push.example.test/v1"},"relayBaseURL":"https://relay.example.test"}}"#
+        let decoder = JSONDecoder()
+        let decoded = try decoder.decode(
+            HydrangeaNode.Configuration.self, from: Data(preProfileJSON.utf8))
+        #expect(decoded.profile == .full)
     }
 
     @Test func pairingDTOsHavePinnedStableJSON() throws {
@@ -240,6 +259,37 @@ struct HydrangeaNodeDTOCodingTests {
         try expectCoding(
             HydrangeaNode.Event.dispatchOutcome(chat),
             pinned: #"{"dispatchOutcome":{"_0":{"chatStarted":{"generationID":7,"outcome":{"requestID":"dispatch-1","sessionID":"session-1"},"peerDeviceID":"peer-1"}}}}"#)
+    }
+
+    @Test func stageGSchedulerDTOsHavePinnedStableJSON() throws {
+        let presence = RunnerPresence(
+            hostName: "Peer",
+            kind: .mac,
+            canRunAgents: true,
+            acceptsMeshDispatch: true,
+            activeSessionCount: 2,
+            maxConcurrent: 8,
+            backends: [.codex],
+            projects: [],
+            canCreateProjects: true,
+            updatedAt: instant)
+        try expectCoding(
+            HydrangeaRebalanceCandidate(
+                sessionID: SessionID(rawValue: "session-managed"),
+                title: "Managed",
+                projectID: ProjectID(rawValue: "project-local"),
+                backend: .codex,
+                originDeviceID: "origin-device",
+                cloneURL: "https://example.test/repo.git"),
+            pinned: #"{"backend":"codex","cloneURL":"https://example.test/repo.git","originDeviceID":"origin-device","projectID":"project-local","sessionID":"session-managed","title":"Managed"}"#)
+        try expectCoding(
+            HydrangeaNode.Event.runnerPresenceChanged(
+                hostID: "peer-1",
+                presence: presence),
+            pinned: #"{"runnerPresenceChanged":{"hostID":"peer-1","presence":{"acceptsMeshDispatch":true,"activeSessionCount":2,"backends":["codex"],"canCreateProjects":true,"canRunAgents":true,"hostName":"Peer","kind":"mac","maxConcurrent":8,"projects":[],"updatedAt":"2024-01-02T03:04:05Z"}}}"#)
+        try expectCoding(
+            HydrangeaNode.Event.runnerPresenceRemoved(hostID: "peer-1"),
+            pinned: #"{"runnerPresenceRemoved":{"hostID":"peer-1"}}"#)
     }
 
     @Test func credentialBoundaryDTOsHavePinnedStableJSON() throws {

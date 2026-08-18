@@ -1,5 +1,6 @@
 import Foundation
 import HydrangeaProtocol
+import HydrangeaCore
 
 /// The authority seam between the sync server and the running host (RUNTIME §1; the phone is
 /// "another renderer of the same authority"). `SyncHost` depends only on this, so it's

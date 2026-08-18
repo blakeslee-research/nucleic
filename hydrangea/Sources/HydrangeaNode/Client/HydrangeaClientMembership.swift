@@ -60,9 +60,8 @@ extension HydrangeaNode {
         else { return false }
         await server.host.tombstone(deviceID: id)
         await refreshPairedDevices(expectedGenerationID: server.generationID)
-        guard clientOwnership == .nodeOwned,
-              let client = currentCommittedClient(
-                expectedGenerationID: server.generationID)
+        guard let client = currentCommittedClient(
+            expectedGenerationID: server.generationID)
         else { return true }
         await client.runtime.reconcile()
         guard currentCommittedClient(expectedGenerationID: server.generationID) != nil else {

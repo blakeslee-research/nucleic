@@ -52,7 +52,8 @@ struct HydrangeaNodeHostScopeTests {
         let delegate = NodeTestHostDelegate()
         let delegates = HydrangeaNode.Delegates(
             host: delegate,
-            durability: NodeTestEmptyDurabilityDataSource())
+            durability: NodeTestEmptyDurabilityDataSource(),
+            dispatch: nil)
 
         #expect(delegates.hostObservation as AnyObject === delegate)
         #expect(delegates.hostControl as AnyObject? === delegate)
@@ -63,22 +64,23 @@ struct HydrangeaNodeHostScopeTests {
         let delegate = NodeTestObservationOnlyHostDelegate()
         let delegates = HydrangeaNode.Delegates(
             hostObservation: delegate,
-            durability: NodeTestEmptyDurabilityDataSource())
+            durability: NodeTestEmptyDurabilityDataSource(),
+            dispatch: nil)
 
         #expect(delegates.hostObservation as AnyObject === delegate)
         #expect(delegates.hostControl == nil)
     }
 
-    @Test("A nil transfer delegate masks compatibility transfer capabilities")
+    @Test("A nil transfer delegate masks advertised transfer capabilities")
     func nilTransferDelegateMasksTransferCapabilities() async {
         let advertised = WireCapabilities(
             canModifyToolInput: true,
             allowAlwaysScopes: [],
             canReceiveSessionTransfer: true,
             canTransferOnRequest: true)
-        let compatibility = HydrangeaHostDelegateBridge(
+        let bridge = HydrangeaHostDelegateBridge(
             delegate: NodeTestHostDelegate(advertisedCapabilities: advertised))
-        let runtime = NodeTestRuntime(compatibilityBridge: compatibility)
+        let runtime = NodeTestRuntime(hostBridge: bridge)
         let node = runtime.makeNode(enabled: [.lan])
 
         await node.start()
@@ -95,7 +97,8 @@ struct HydrangeaNodeHostScopeTests {
         let delegates = HydrangeaNode.Delegates(
             hostObservation: delegate,
             hostControl: delegate,
-            durability: NodeTestEmptyDurabilityDataSource())
+            durability: NodeTestEmptyDurabilityDataSource(),
+            dispatch: nil)
 
         #expect(delegates.hostObservation as AnyObject === delegate)
         #expect(delegates.hostControl as AnyObject? === delegate)

@@ -74,9 +74,15 @@
    everything.
 3. **The replication pattern exists.** The transcript mirror
    ([`TranscriptMirrorStore.swift`](../Sources/NucleicCore/Mirror/TranscriptMirrorStore.swift),
-   [`TranscriptSyncCoordinator.swift:62-79`](../Sources/NucleicCore/Mirror/TranscriptSyncCoordinator.swift))
+   [`TranscriptSyncCoordinator.swift:87-136`](../Sources/NucleicCore/Mirror/TranscriptSyncCoordinator.swift))
    is a pull-based, holder-probing replicator. Hydrangea reuses that shape with content addressing
    (reconciliation = set difference) and placement (D2).
+   *(Coordinator anchors in this document re-derived from HEAD 2026-08-15; the pre-Phase-5 offsets
+   `:62-79`, `:96-111`, `:59-62` and `TranscriptMirrorStore` `:112-116` are stale. Both files now
+   also exist as convergent package twins under `hydrangea/Sources/HydrangeaMirror/`, at the same
+   line numbers, and under `.replicationProducer` the coordinator is driven by the node's
+   `HydrangeaMirrorPolicy` — HYDRANGEA_SDK_DESIGN §5.5. The pattern being reused here is unchanged
+   by either.)*
 
 Substrate facts an implementor must know before writing code:
 
@@ -303,7 +309,10 @@ its synchronous main-actor projection: the predicate is `AppStore.sessionIsTrans
 (`AppStore.swift:2073`) over `transferClaimSnapshot` (`:2070`, published by
 `publishTransferClaims(_:)` at `:18166`), and the producer's own skip is in
 `hydrangeaCapturableSessionInputs()` (`AppStore.swift:17218`, guards at `:17229`, `:17232` and
-`:17245`). See HYDRANGEA_SDK_DESIGN.md §5.4.)*
+`:17245`). Further corrected 2026-08-18: `HydrangeaNodeRollout` and its `.replicationProducer`
+value no longer exist — the selector was deleted at retirement, so the claim authority is hosted by
+`HydrangeaNode` unconditionally rather than under any rollout value. See HYDRANGEA_SDK_DESIGN.md
+§5.4 and §9.1.)*
 
 ### 6.1 Per-tick pipeline for one dirty session worktree
 
@@ -463,9 +472,16 @@ Actor, sibling of `TranscriptMirrorStore`, rooted beside the mirror root:
   placement.json                    # cached replica-set computation; always recomputable
 ```
 
+*(Since Phase 5 that mirror root is the **app-owned, node-borrowed** one — a single filesystem
+owner constructed once at `AppStore.swift:1428` and lent to `HydrangeaNode` under
+`.replicationProducer`, never reconstructed inside the package. The shard store's "beside the
+mirror root" siblinghood therefore points at that app-owned root on every route, and a shard-store
+root must be derived from the same `transcriptsDir` parent rather than from a second store
+handle.)*
+
 Writes: temp file in the same directory + `rename()` (atomic), `fsync` the file before rename.
 A `put` of an existing ID is a no-op success (idempotent). Eviction of a project = directory
-drop, mirroring `TranscriptMirrorStore.removeSource` (`:112-116`).
+drop, mirroring `TranscriptMirrorStore.removeSource` (`:167-169`).
 
 ### 7.2 Verify on write AND on read (load-bearing, not optional)
 
@@ -568,7 +584,8 @@ only under `xcodebuild` and every case there is **inert**.
    walk `parentManifest` links until it reaches a manifest it holds (or chain start) →
    `fetchHydrangeaShards(missing)` from the sender; on `shardUnavailable`/disconnect, probe other
    holders (owner first, then replica-set members claiming the head) — the
-   `TranscriptSyncCoordinator.attempt` fallthrough discipline (`:96-111`).
+   `TranscriptSyncCoordinator.attempt` fallthrough discipline (`runFetch` `:196-201`, `attempt`
+   `:225`).
 3. Member persists shards → manifests → then advances its head (this order makes the gossiped
    head an honest "I hold everything reachable" claim = the durability ack, §5.3).
 4. On (re)connect to any peer: exchange `fetchHydrangeaHeads` both ways — heads are state, not
@@ -592,7 +609,8 @@ inserts `Task.yield()` between frames (the `ConnectionHandler` streaming discipl
   Settings). Larger payloads over the relay: the mirror defers that chain until a LAN/tailnet
   path exists and the durability chip shows `reduced redundancy (awaiting direct link)`.
 - **Bulk backfill** (§8.5): LAN/tailnet candidates only — verbatim the transcript-sync
-  restriction (`TranscriptSyncCoordinator.swift:59-62`).
+  restriction (`TranscriptSyncCoordinator.swift:84-86`, enforced by its callers at
+  `AppStore.swift:17141-17143` and `HydrangeaMirrorPolicy.directCandidates`, `:103-107`).
 - Per-project opt-out of relay entirely (Settings).
 
 ### 8.5 Backfill (new replica member, returning device, replaced device)

@@ -23,8 +23,8 @@ package struct HydrangeaTransferTransportHandle: Sendable {
     package func close() async { await closeOperation() }
 }
 
-/// Temporary compatibility-route adapter. Its opener may use the compatibility lease; the
-/// permanent node transport conforms directly against the committed client runtime instead.
+/// A closure-backed transport, for a caller that already owns the channel-opening decision. The
+/// node's own transport conforms directly against the committed client runtime instead.
 package actor ClosureHydrangeaTransferTransport: HydrangeaTransferTransport {
     package typealias Open = @Sendable (String) async -> HydrangeaTransferTransportHandle?
 

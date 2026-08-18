@@ -127,3 +127,14 @@ public struct TranscriptUnavailable: Sendable, Codable, Equatable {
         self.reason = reason
     }
 }
+
+/// One step of an in-flight transcript fetch, as the requester observes it. Declared here rather
+/// than on the client that produces it: the mirror layer (HYDRANGEA_SDK_DESIGN §5.5) consumes
+/// this stream and must not depend on the mesh client to name its own input. `PeerClient`
+/// re-exports it as `PeerClient.TranscriptFetchUpdate` so existing call sites are unchanged.
+public enum TranscriptFetchUpdate: Sendable {
+    case chunk(TranscriptChunk)
+    case complete(TranscriptFetchComplete)
+    case unavailable(TranscriptUnavailable)
+    case disconnected
+}

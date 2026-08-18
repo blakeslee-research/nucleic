@@ -199,8 +199,8 @@ public protocol HydrangeaHostControlDelegate: Sendable {
 }
 
 /// The app-owned checkpoint-2a remote-control surface. Node-owned mesh, roster, pairing-store,
-/// transfer, replication, credential, cast, and lock traffic remains on the temporary internal
-/// compatibility bridge until its owning checkpoint moves.
+/// transfer, replication, credential, cast, and lock traffic is answered on the node's internal
+/// host bridge instead.
 ///
 /// Per the 2026-08-14 §3.6 owner decision this is the *composition* of the two host scopes rather
 /// than a flat protocol. It adds no requirements of its own, so a pre-split conformer — one

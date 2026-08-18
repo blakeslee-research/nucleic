@@ -67,7 +67,7 @@ struct Spike {
         let transcriptURL = outputBase.appendingPathComponent("transcript.jsonl")
         let writer: TranscriptWriter
         do {
-            writer = try TranscriptWriter(url: transcriptURL, header: header)
+            writer = try TranscriptWriter.appOwned(url: transcriptURL, header: header)
         } catch {
             fail("Cannot create transcript at \(transcriptURL.path): \(error)")
         }

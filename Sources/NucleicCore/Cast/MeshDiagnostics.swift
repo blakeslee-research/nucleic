@@ -2,15 +2,31 @@ import Foundation
 import Observation
 import NucleicProtocol
 
-// os.Logger on Darwin; the stderr shim in LinuxSupport.swift elsewhere.
+// Keep the portable Continuity target independent of the app's logging shim.
 #if canImport(os)
 import os
 #endif
 
-/// Mesh/Hydrangea diagnostics tracing — Console.app category "mesh". Every event recorded in the
-/// in-app `MeshDiagnosticsLog` is mirrored here, so the same trail is available via `log stream`
-/// / sysdiagnose even when the viewer window was never opened.
-let meshLog = Logger(subsystem: "com.nucleic", category: "mesh")
+private func logMeshEvent(
+    _ category: MeshDiagnosticsEvent.Category,
+    level: MeshDiagnosticsEvent.Level,
+    line: String
+) {
+#if canImport(os)
+    let logger = Logger(subsystem: "com.nucleic", category: "mesh")
+    switch level {
+    case .info:
+        logger.info("\(category.rawValue, privacy: .public): \(line, privacy: .public)")
+    case .warning:
+        logger.warning("\(category.rawValue, privacy: .public): \(line, privacy: .public)")
+    case .error:
+        logger.error("\(category.rawValue, privacy: .public): \(line, privacy: .public)")
+    }
+#else
+    FileHandle.standardError.write(Data(
+        "[com.nucleic.mesh] \(level.rawValue): \(category.rawValue): \(line)\n".utf8))
+#endif
+}
 
 /// One structural mesh-diagnostics event (the Hydrangea Mesh Viewer's log rows).
 ///
@@ -19,9 +35,9 @@ let meshLog = Logger(subsystem: "com.nucleic", category: "mesh")
 /// prompt, a composer draft, a dispatch message body, or any other user content. Session titles
 /// and host names are already broadcast mesh-wide (feed casts, presence cards), so they don't
 /// widen what a log line can leak.
-public struct MeshDiagnosticsEvent: Identifiable, Sendable, Equatable {
+public struct MeshDiagnosticsEvent: Identifiable, Codable, Sendable, Equatable {
     /// What part of the mesh produced the event — the viewer's filter axis.
-    public enum Category: String, CaseIterable, Sendable {
+    public enum Category: String, Codable, CaseIterable, Sendable {
         /// Peer connections: connect/disconnect/transport changes, mesh service lifecycle.
         case peer
         /// `runner.presence` card folds — the dispatcher's candidate pool changing.
@@ -51,7 +67,7 @@ public struct MeshDiagnosticsEvent: Identifiable, Sendable, Equatable {
         }
     }
 
-    public enum Level: String, Sendable {
+    public enum Level: String, Codable, Sendable {
         case info
         /// Degraded but self-healing (a peer dropped, a candidate declined, a retry parked).
         case warning
@@ -104,9 +120,27 @@ public final class MeshDiagnosticsLog {
     public let capacity: Int
 
     private var nextSeq: UInt64 = 1
+    private let debugLogRoot: URL?
 
-    public init(capacity: Int = 500) {
+    /// `debugLogRoot` is injected by the app. Standalone/package users default to no on-disk
+    /// sink instead of reimplementing Nucleic's host-path/environment policy.
+    public init(capacity: Int = 500, debugLogRoot: URL? = nil) {
         self.capacity = max(1, capacity)
+        self.debugLogRoot = debugLogRoot
+    }
+
+    public var debugLoggingEnabled: Bool { debugLogRoot != nil && MeshDebugLog.enabled }
+    public var debugLogFileURL: URL? { debugLogRoot.map(MeshDebugLog.logFileURL(in:)) }
+    public var previousDebugLogFileURL: URL? {
+        debugLogRoot.map(MeshDebugLog.previousLogFileURL(in:))
+    }
+
+    public func recentDebugText(maxBytes: Int = 512 * 1024) -> String? {
+        debugLogRoot.flatMap { MeshDebugLog.recentText(root: $0, maxBytes: maxBytes) }
+    }
+
+    public func previousDebugText(maxBytes: Int = 512 * 1024) -> String? {
+        debugLogRoot.flatMap { MeshDebugLog.previousText(root: $0, maxBytes: maxBytes) }
     }
 
     /// Append one event (and mirror it to the "mesh" unified-logging category). Structural
@@ -127,17 +161,13 @@ public final class MeshDiagnosticsLog {
         }
         totalsByCategory[category, default: 0] += 1
         let line = detail.map { "\(message) — \($0)" } ?? message
-        switch level {
-        case .info:
-            meshLog.info("\(category.rawValue, privacy: .public): \(line, privacy: .public)")
-        case .warning:
-            meshLog.warning("\(category.rawValue, privacy: .public): \(line, privacy: .public)")
-        case .error:
-            meshLog.error("\(category.rawValue, privacy: .public): \(line, privacy: .public)")
-        }
+        logMeshEvent(category, level: level, line: line)
         // Debug mode (Settings ▸ Hydrangea ▸ Diagnostics): the same trail, durable on disk —
         // survives relaunches and ring trimming, and feeds the mesh-log export.
-        MeshDebugLog.append("[\(level.rawValue)] \(category.rawValue): \(line)")
+        if let debugLogRoot {
+            MeshDebugLog.append(
+                "[\(level.rawValue)] \(category.rawValue): \(line)", root: debugLogRoot)
+        }
         return event
     }
 
@@ -149,7 +179,7 @@ public final class MeshDiagnosticsLog {
 
 /// One Hydrangea-managed session as the viewer shows it: the session plus this host's rebalance
 /// bookkeeping (in-flight flag, cooldown), assembled by `AppStore.hydrangeaSessionDiagnostics()`.
-public struct HydrangeaSessionDiagnostic: Identifiable, Sendable, Equatable {
+public struct HydrangeaSessionDiagnostic: Identifiable, Codable, Sendable, Equatable {
     public let sessionID: SessionID
     public let title: String
     public let projectName: String

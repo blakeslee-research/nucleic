@@ -225,9 +225,14 @@ extension HydrangeaNode {
         generationID: UInt64
     ) async {
         guard currentCommittedClient(expectedGenerationID: generationID) != nil else { return }
+        let presenceChanged = ingestRunnerPresence(event)
         await serverDependencies.clientDependencies.castMigrationPort.ingest(
             event,
             from: deviceID)
+        if presenceChanged {
+            requestDispatchDrain()
+            scheduleRebalanceSweep()
+        }
     }
 
     func clientApplyRevert(

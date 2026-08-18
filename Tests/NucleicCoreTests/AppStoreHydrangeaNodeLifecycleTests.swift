@@ -7,45 +7,7 @@ import NucleicProtocol
 @MainActor
 @Suite("AppStore HydrangeaNode lifecycle", .serialized, .isolatedContainerSettings)
 struct AppStoreHydrangeaNodeLifecycleTests {
-    @Test func legacyRoutesThroughIntactServerBodyAndStopOrder() async throws {
-        let identity = DeviceIdentity()
-        AppStore.hydrangeaLegacyIdentityLoaderOverride = { identity }
-        defer {
-            AppStore.hydrangeaLegacyIdentityLoaderOverride = nil
-        }
-
-        let fixture = try await AppStoreHydrangeaFixture(rollout: .legacy)
-        defer { fixture.cleanup() }
-        let listener = AppLifecycleListener(blockOnStop: true)
-
-        await fixture.store.startSyncServer(additionalListeners: [listener])
-
-        #expect(fixture.store.hydrangeaNode == nil)
-        #expect(fixture.store.syncHostID == identity.hostID)
-        #expect(fixture.store.syncRunning)
-        #expect(listener.snapshot().startCalls == 1)
-        #expect(listener.snapshot().isLive)
-
-        let stop = Task { await fixture.store.stopSyncServer() }
-        let stopReached = await hydrangeaEventually {
-            listener.snapshot().stopEntered
-        }
-        #expect(stopReached)
-        // The intact legacy body clears its published state only after SyncHost/listener teardown.
-        #expect(fixture.store.syncRunning)
-        #expect(fixture.store.syncHost != nil)
-
-        listener.releaseStop()
-        await stop.value
-
-        #expect(listener.snapshot().stopCalls == 1)
-        #expect(!fixture.store.syncRunning)
-        #expect(fixture.store.syncHost == nil)
-        #expect(fixture.store.syncActiveTransports.isEmpty)
-        #expect(fixture.store.syncTransportHealth.isEmpty)
-    }
-
-    @Test func serverRoutesThroughOneNodeAndFoldsLifecycleDiagnostics() async throws {
+    @Test func pairingWrappersUseNodeWindowAndRequestIDs() async throws {
         let runtime = AppHydrangeaNodeRuntime()
         AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
             runtime.replaceDependencies(appStore: store, live: live)
@@ -54,78 +16,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
             AppStore.hydrangeaNodeServerDependenciesOverride = nil
         }
 
-        let fixture = try await AppStoreHydrangeaFixture(rollout: .server)
-        defer { fixture.cleanup() }
-        let supplemental = AppLifecycleListener()
-
-        await fixture.store.startSyncServer(additionalListeners: [supplemental])
-        let firstNode = try #require(fixture.store.hydrangeaNode)
-        await fixture.store.startSyncServer(additionalListeners: [supplemental])
-        let secondNode = try #require(fixture.store.hydrangeaNode)
-
-        let running = runtime.snapshot()
-        let commits = runtime.commitSnapshots()
-        #expect(firstNode === secondNode)
-        #expect(running.identityLoads == 1)
-        #expect(running.storeCreations == 1)
-        #expect(running.hostCreations == 1)
-        #expect(running.hostStarts == 1)
-        #expect(commits == [AppStoreMigrationHookProbe.LeaseSnapshot(
-            generationID: 1,
-            identityHostID: runtime.identity.hostID,
-            hostMatches: true,
-            storeMatches: true)])
-        #expect(running.events.prefix(3) == [
-            "host.start",
-            "migration.didCommit",
-            "migration.didCommit.forwarded",
-        ])
-
-        // LAN failed, but the supplemental listener kept the node viable; the node snapshot was
-        // folded into the legacy AppStore observables consumed by Settings and headless hosts.
-        #expect(fixture.store.syncRunning)
-        #expect(fixture.store.syncActiveTransports.isEmpty)
-        #expect(fixture.store.syncTransportHealth[.lan] == "LAN: port unavailable")
-        #expect(fixture.store.syncHostID == runtime.identity.hostID)
-        #expect(fixture.store.syncHost != nil)
-        #expect(fixture.store.syncPairedStore != nil)
-        #expect(fixture.store.compatibilityHydrangeaService.coordinator != nil)
-        #expect(runtime.lanListener.snapshot().startCalls == 1)
-        #expect(supplemental.snapshot().startCalls == 1)
-
-        await fixture.store.stopSyncServer()
-
-        let stopped = runtime.snapshot()
-        #expect(runtime.recordedStopCalls() == [1])
-        #expect(stopped.hostStops == 1)
-        #expect(stopped.clientSliceWasStoppedBeforeHost == true)
-        let willStop = stopped.events.firstIndex(of: "migration.willStop")
-        let clientStopped = stopped.events.firstIndex(of: "migration.clientSliceStopped")
-        let hostStopped = stopped.events.firstIndex(of: "host.stop")
-        #expect(willStop != nil && clientStopped != nil && hostStopped != nil)
-        if let willStop, let clientStopped, let hostStopped {
-            #expect(willStop < clientStopped)
-            #expect(clientStopped < hostStopped)
-        }
-        #expect(!fixture.store.syncRunning)
-        #expect(fixture.store.syncHost == nil)
-        #expect(fixture.store.syncPairedStore == nil)
-        #expect(fixture.store.syncActiveTransports.isEmpty)
-        #expect(fixture.store.syncTransportHealth.isEmpty)
-        #expect(fixture.store.compatibilityHydrangeaService.coordinator == nil)
-        #expect(supplemental.snapshot().stopCalls == 1)
-    }
-
-    @Test func serverPairingWrappersUseNodeWindowAndRequestIDs() async throws {
-        let runtime = AppHydrangeaNodeRuntime()
-        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
-            runtime.replaceDependencies(appStore: store, live: live)
-        }
-        defer {
-            AppStore.hydrangeaNodeServerDependenciesOverride = nil
-        }
-
-        let fixture = try await AppStoreHydrangeaFixture(rollout: .server)
+        let fixture = try await AppStoreHydrangeaFixture()
         defer { fixture.cleanup() }
         let supplemental = AppLifecycleListener()
         await fixture.store.startSyncServer(additionalListeners: [supplemental])
@@ -171,57 +62,14 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         await fixture.store.stopSyncServer()
     }
 
-    // MARK: - Checkpoint 2b selector matrix
+    // MARK: - Checkpoint 2b: node-owned mesh membership and peer state
     //
-    // `.legacy` and `.server` are pinned above (and by the first case in this section): the node
-    // client must not exist and the *compatibility hook* must keep starting the app-owned
-    // `PeerClient`. Everything below asserts that `.client` moves exactly that ownership — and
-    // nothing else — to the node.
+    // The node owns `PeerClient`; the app holds no dialer of its own. Everything below asserts
+    // that the app's membership and peer surfaces are exactly what the node hands it — no more,
+    // and never from a retired generation.
 
-    /// `.server` regression pin: the app still owns the client, the node builds none of the
-    /// node-owned client machinery, and teardown still runs the deprecated compatibility slice.
-    @Test func serverKeepsTheLegacyAppOwnedClientAndBuildsNoNodeClient() async throws {
-        let runtime = AppHydrangeaNodeRuntime()
-        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
-            runtime.replaceDependencies(appStore: store, live: live)
-        }
-        defer {
-            AppStore.hydrangeaNodeServerDependenciesOverride = nil
-        }
-
-        let fixture = try await AppStoreHydrangeaFixture(rollout: .server)
-        defer { fixture.cleanup() }
-        await fixture.store.startSyncServer(additionalListeners: [AppLifecycleListener()])
-
-        #expect(fixture.store.hydrangeaNodeClientOwnership == .compatibilityHook)
-        // The app-owned `PeerClient` is private, so the pin goes through a Mirror lookup that
-        // reports `found` separately — a rename or storage change fails loudly instead of
-        // silently reading as "nil, so the node must own it".
-        let legacyClient = hydrangeaStoredProperty(fixture.store, "peerClient")
-        #expect(legacyClient.found)
-        #expect(!legacyClient.isNil)
-        #expect(runtime.sampleAtServerCommit()?.legacyPeerClient == true)
-        #expect(runtime.snapshot().events.contains("app.legacyClientStarted"))
-
-        // …and none of the node-owned client slice was built.
-        #expect(runtime.clientRuntimeCount() == 0)
-        #expect(runtime.discoveryCount() == 0)
-        #expect(runtime.pathMonitorCount() == 0)
-        #expect(runtime.clientCommitGenerations().isEmpty)
-        #expect(runtime.sampleAtClientCommit() == nil)
-        #expect(fixture.store.hydrangeaNodeClientLease == nil)
-
-        await fixture.store.stopSyncServer()
-
-        #expect(runtime.recordedStopOwnerships() == [.compatibilityHook])
-        #expect(runtime.recordedStopCalls() == [1])
-        let events = runtime.snapshot().events
-        #expect(events.contains("migration.clientSliceStopped"))
-        #expect(!events.contains("migration.appDependentSliceStopped"))
-    }
-
-    @Test func serverLeaveMeshPurgesRemoteArtifactsWhileMeshIsStopped() async throws {
-        let fixture = try await AppStoreHydrangeaFixture(rollout: .server)
+    @Test func leaveMeshPurgesRemoteArtifactsWhileMeshIsStopped() async throws {
+        let fixture = try await AppStoreHydrangeaFixture()
         defer { fixture.cleanup() }
         let deviceID = "mesh-off-mac"
         let sessionID = try await fixture.seedRemoteArtifacts(deviceID: deviceID)
@@ -234,7 +82,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         #expect(try await !fixture.hasCasts(deviceID: deviceID))
     }
 
-    @Test func serverLeaveMeshTombstonesAndPurgesWhileMeshIsRunning() async throws {
+    @Test func leaveMeshTombstonesAndPurgesWhileMeshIsRunning() async throws {
         let runtime = AppHydrangeaNodeRuntime()
         AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
             runtime.replaceDependencies(appStore: store, live: live)
@@ -243,7 +91,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
             AppStore.hydrangeaNodeServerDependenciesOverride = nil
         }
 
-        let fixture = try await AppStoreHydrangeaFixture(rollout: .server)
+        let fixture = try await AppStoreHydrangeaFixture()
         defer { fixture.cleanup() }
         await fixture.store.startSyncServer(additionalListeners: [AppLifecycleListener()])
         let deviceID = "mesh-on-mac"
@@ -263,141 +111,9 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         await fixture.store.stopSyncServer()
     }
 
-    /// `.client`: the server commit folds without starting an app-owned client, and the node's own
-    /// client commit is what installs the app bindings. Stop then unwinds app-dependent slice →
-    /// node client → host, in that order.
-    @Test func clientCommitsTheNodeOwnedSliceWithoutAnAppOwnedPeerClient() async throws {
-        let runtime = AppHydrangeaNodeRuntime(lanSucceeds: true)
-        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
-            runtime.replaceDependencies(appStore: store, live: live)
-        }
-        defer {
-            AppStore.hydrangeaNodeServerDependenciesOverride = nil
-        }
-
-        let fixture = try await AppStoreHydrangeaFixture(rollout: .client)
-        defer { fixture.cleanup() }
-        await fixture.store.startSyncServer()
-        let node = try #require(fixture.store.hydrangeaNode)
-
-        #expect(fixture.store.hydrangeaNodeClientOwnership == .nodeOwned)
-        #expect(runtime.commitSnapshots().map(\.generationID) == [1])
-        // Gate: `nodeServerDidCommit` still folds the server, but starts no app client.
-        #expect(runtime.sampleAtServerCommit()?.legacyPeerClient == false)
-        let legacyClient = hydrangeaStoredProperty(fixture.store, "peerClient")
-        #expect(legacyClient.found)
-        #expect(legacyClient.isNil)
-        #expect(!runtime.snapshot().events.contains("app.legacyClientStarted"))
-
-        // The node committed its own client, and *that* is what installed the app bindings.
-        #expect(runtime.clientCommitGenerations() == [1])
-        #expect(runtime.sampleAtClientCommit()?.sliceLive == true)
-        #expect(runtime.snapshot().events.contains("app.nodeClientBindingsInstalled"))
-        #expect(fixture.store.hydrangeaNodeClientLease != nil)
-        #expect(fixture.store.transcriptSyncCoordinator != nil)
-        #expect(fixture.store.transcriptSyncTicker != nil)
-        #expect(fixture.store.compatibilityHydrangeaService.coordinator != nil)
-        let appProducer = hydrangeaStoredProperty(fixture.store, "hydrangeaTicker")
-        #expect(appProducer.found)
-        #expect(!appProducer.isNil)
-        #expect(fixture.store.hydrangeaOwnerDeviceIDProvider.value() == runtime.identity.hostID)
-
-        let client = try #require(runtime.clientRuntime())
-        let started = client.snapshot()
-        #expect(runtime.clientRuntimeCount() == 1)
-        #expect(started.startCalls == 1)
-        // Every handler is installed *before* the runtime starts, so no inbound frame can race
-        // an unhandled channel.
-        #expect(started.handlersAtStart == Set(AppNodeClientHandler.allCases))
-        #expect(started.headObserverInstalls == 1)
-        // The direct headless start bound the fake LAN listener, so discovery and the
-        // unconditional path monitor both belong to the node generation.
-        #expect(runtime.discoveryCount() == 1)
-        #expect(started.discoveryWasProvided == true)
-        #expect(runtime.pathMonitorCount() == 1)
-        #expect(runtime.pathMonitor()?.counts().starts == 1)
-
-        // The now-default checkpoint cannot fall back to the permanently-nil app `peerClient`:
-        // the lock request reaches the node lease and returns the fake runtime's answer.
-        client.stageLockOutcome(.granted)
-        let lockOutcome = await fixture.store.hydrangeaNodeClientLease?.hydrangeaLockAcquire(
-            projectUUID: UUID(), domainRef: "main", sessionID: "lease-lock",
-            paths: ["Sources"], from: "authority")
-        #expect(lockOutcome == .granted)
-        #expect(client.snapshot().lockAcquireCalls == 1)
-
-        let startEvents = runtime.snapshot().events
-        let serverForwarded = startEvents.firstIndex(of: "migration.didCommit.forwarded")
-        let clientStarted = startEvents.firstIndex(of: "client.start")
-        let clientCommitted = startEvents.firstIndex(of: "migration.clientDidCommit")
-        #expect(serverForwarded != nil && clientStarted != nil && clientCommitted != nil)
-        if let serverForwarded, let clientStarted, let clientCommitted {
-            #expect(serverForwarded < clientStarted)
-            #expect(clientStarted < clientCommitted)
-        }
-
-        await fixture.store.stopSyncServer()
-
-        // The node-owned generation stop drives the *app-dependent* slice, never the deprecated
-        // compatibility one.
-        #expect(runtime.recordedStopOwnerships() == [.nodeOwned])
-        #expect(runtime.recordedStopCalls() == [1])
-        let stopEvents = runtime.snapshot().events
-        #expect(!stopEvents.contains("migration.clientSliceStopped"))
-        let willStop = stopEvents.firstIndex(of: "migration.generationWillStop")
-        let appDependent = stopEvents.firstIndex(of: "migration.appDependentSliceStopped")
-        let clientStopped = stopEvents.lastIndex(of: "client.stop")
-        let hostStopped = stopEvents.firstIndex(of: "host.stop")
-        #expect(willStop != nil && appDependent != nil && clientStopped != nil && hostStopped != nil)
-        if let willStop, let appDependent, let clientStopped, let hostStopped {
-            #expect(willStop < appDependent)
-            #expect(appDependent < clientStopped)  // app-dependent < node client
-            #expect(clientStopped < hostStopped)  // node client < host
-        }
-        #expect(runtime.snapshot().clientSliceWasStoppedBeforeHost == true)
-        #expect(client.snapshot().stopCalls == 1)
-        #expect(runtime.pathMonitor()?.counts().stops == 1)
-        #expect(fixture.store.hydrangeaNodeClientLease == nil)
-        #expect(fixture.store.transcriptSyncCoordinator == nil)
-        #expect(fixture.store.compatibilityHydrangeaService.coordinator == nil)
-        #expect(!fixture.store.syncRunning)
-        #expect(fixture.store.syncHost == nil)
-
-        // Capability + open is pinned to one committed generation. If restart retires that
-        // generation while open is suspended, the stale sink is closed on the old runtime and
-        // neither its result nor later cleanup can touch the replacement generation.
-        await fixture.store.startSyncServer()
-        let oldClient = try #require(runtime.clientRuntime(generation: 2))
-        let oldLease = try #require(fixture.store.hydrangeaNodeClientLease)
-        let openGate = AppNodeSuspensionGate()
-        oldClient.stageTransfer(channel: AppNodeTransferChannel(), openGate: openGate)
-        let staleOpen = Task {
-            await oldLease.openTransferChannelIfCapable(to: "transfer-peer")
-        }
-        await openGate.waitUntilReached()
-        await node.restartTransports(TransportSelection(
-            enabled: [.lan], directPathEnabled: true))
-        #expect(await hydrangeaEventually { runtime.clientRuntimeCount() == 3 })
-        let newClient = try #require(runtime.clientRuntime(generation: 3))
-        let newChannel = AppNodeTransferChannel()
-        newClient.stageTransfer(channel: newChannel)
-        await openGate.release()
-        #expect(await staleOpen.value == nil)
-        #expect(oldClient.snapshot().transferCloseCalls == 1)
-        #expect(newClient.snapshot().transferCloseCalls == 0)
-
-        let newLease = try #require(fixture.store.hydrangeaNodeClientLease)
-        #expect(await newLease.openTransferChannelIfCapable(to: "transfer-peer") != nil)
-        await oldLease.closeTransferChannel(to: "transfer-peer")
-        #expect(newClient.snapshot().transferCloseCalls == 0)
-        await newLease.closeTransferChannel(to: "transfer-peer")
-        #expect(newClient.snapshot().transferCloseCalls == 1)
-        await fixture.store.stopSyncServer()
-    }
-
     /// Gate A, app-level variant: `meshPeers` is fed by the node's peer snapshots, and a late
     /// emission from a *retired* generation can never repopulate it.
-    @Test func clientFoldsNodePeerSnapshotsAndIgnoresRetiredGenerations() async throws {
+    @Test func foldsNodePeerSnapshotsAndIgnoresRetiredGenerations() async throws {
         let runtime = AppHydrangeaNodeRuntime()
         AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
             runtime.replaceDependencies(appStore: store, live: live)
@@ -406,7 +122,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
             AppStore.hydrangeaNodeServerDependenciesOverride = nil
         }
 
-        let fixture = try await AppStoreHydrangeaFixture(rollout: .client)
+        let fixture = try await AppStoreHydrangeaFixture()
         defer { fixture.cleanup() }
         await fixture.store.startSyncServer(additionalListeners: [AppLifecycleListener()])
 
@@ -447,9 +163,9 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         await fixture.store.stopSyncServer()
     }
 
-    /// `.client`: `joinMesh` / `revokeDevice` / `leaveMesh` all route through the node's client —
-    /// including `leaveMesh`, which checkpoint 2b switched off the app's direct `syncHost` path.
-    @Test func clientRoutesMembershipWrappersThroughTheNode() async throws {
+    /// `joinMesh` / `revokeDevice` / `leaveMesh` all route through the node's client — including
+    /// `leaveMesh`, which checkpoint 2b switched off the app's direct `syncHost` path.
+    @Test func routesMembershipWrappersThroughTheNode() async throws {
         let runtime = AppHydrangeaNodeRuntime(lanSucceeds: true)
         AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
             runtime.replaceDependencies(appStore: store, live: live)
@@ -458,7 +174,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
             AppStore.hydrangeaNodeServerDependenciesOverride = nil
         }
 
-        let fixture = try await AppStoreHydrangeaFixture(rollout: .client)
+        let fixture = try await AppStoreHydrangeaFixture()
         defer { fixture.cleanup() }
         await fixture.store.startSyncServer()
         let client = try #require(runtime.clientRuntime())
@@ -475,7 +191,6 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         #expect(snapshot.localAddressUpdates >= 2)
         #expect(snapshot.reconcileCalls == 2)
         #expect(snapshot.rosterPushes >= 2)
-        #expect(hydrangeaStoredProperty(fixture.store, "peerClient").isNil)
         #expect(await hydrangeaEventually {
             await MainActor.run {
                 fixture.store.pairedDevices.map(\.deviceID).sorted() == ["mac-a", "mac-b"]
@@ -509,7 +224,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
             await MainActor.run { fixture.store.pairedDevices.isEmpty }
         })
 
-        // Identity reset drains compatibility production, invalidates the shared provider, and
+        // Identity reset drains in-flight production, invalidates the shared provider, and
         // installs the replacement before reopening the same process-lifetime service.
         #expect(fixture.store.hydrangeaOwnerDeviceIDProvider.value() == runtime.identity.hostID)
         await fixture.store.resetHydrangeaMeshConfig()
@@ -519,9 +234,9 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         await fixture.store.stopSyncServer()
     }
 
-    /// `.client`: a mesh dispatch is sent by the *node's* client runtime, and the app installs no
-    /// correlation waiter of its own at any point along the way.
-    @Test func clientRoutesDispatchThroughTheNodeAndKeepsNoAppWaiters() async throws {
+    /// A mesh dispatch is sent by the *node's* client runtime, and every correlated request along
+    /// the way carries an id minted there — the app contributes no request of its own.
+    @Test func routesDispatchAndCorrelationThroughTheNode() async throws {
         let runtime = AppHydrangeaNodeRuntime()
         AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
             runtime.replaceDependencies(appStore: store, live: live)
@@ -530,7 +245,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
             AppStore.hydrangeaNodeServerDependenciesOverride = nil
         }
 
-        let fixture = try await AppStoreHydrangeaFixture(rollout: .client)
+        let fixture = try await AppStoreHydrangeaFixture()
         defer { fixture.cleanup() }
         // A cloneable origin makes the peer an eligible *cloner*, so one dispatch exercises both
         // node-routed request kinds: `createProject`, then `startChat` into the cloned project.
@@ -542,14 +257,28 @@ struct AppStoreHydrangeaNodeLifecycleTests {
             projectID: project.id, name: project.name, rootCommitSHA: "root-commit",
             normalizedRemote: nil, defaultBranch: "main")
 
-        await fixture.store.startSyncServer(additionalListeners: [AppLifecycleListener()])
-        let client = try #require(runtime.clientRuntime())
-
         let peerID = "peer-runner"
-        fixture.store.runnerPresenceByHost[peerID] = RunnerPresence(
+        let runner = RunnerPresence(
             hostName: "Runner", kind: .mac, canRunAgents: true, acceptsMeshDispatch: true,
             activeSessionCount: 0, backends: [], projects: [], canCreateProjects: true,
             updatedAt: Date(timeIntervalSince1970: 1_700_000_000))
+        // Placement is the node's, and the node's runner table is fed by casts: it seeds from the
+        // cast store when the client generation starts (`HydrangeaClientLifecycle.seedRunnerPresence`),
+        // so the card must be published before the node comes up. `runnerPresenceByHost` is now only
+        // the app's rendering mirror — writing it would tell the placer nothing.
+        _ = try await fixture.database.ingestCasts([WireCast(
+            originHostID: peerID,
+            channel: MeshCastChannel.runnerPresence,
+            castSeq: 1,
+            mode: .state,
+            key: peerID,
+            typeID: RunnerPresence.typeID,
+            payload: try #require(runner.encodedCastPayload()),
+            sentAt: Date(timeIntervalSince1970: 1_700_000_000))])
+
+        await fixture.store.startSyncServer(additionalListeners: [AppLifecycleListener()])
+        let client = try #require(runtime.clientRuntime())
+
         // Liveness reaches the app only through the node's presence fold — the same path the
         // gate-A case pins.
         client.emitPresence([peerPresence(peerID, label: "Runner")])
@@ -573,11 +302,6 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         let sent = client.snapshot().sentCommands
         #expect(sent.map(sentCommandLabel) == ["project", "chat", "listSessions", "listDashboard"])
         #expect(sent.allSatisfy { $0.deviceID == peerID })
-        // The correlation waiter lives in the node: the app's maps were empty at every send, and
-        // stay empty after the round trip.
-        #expect(sent.allSatisfy { $0.chatWaitersAtSend == 0 && $0.projectWaitersAtSend == 0 })
-        #expect(fixture.store.chatStartedWaiters.isEmpty)
-        #expect(fixture.store.projectCreatedWaiters.isEmpty)
         // Each correlated request carried its own id — the chat is not a replay of the clone.
         let correlated = sent.compactMap(requestID(of:))
         #expect(correlated.count == 2)
@@ -586,58 +310,12 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         await fixture.store.stopSyncServer()
     }
 
-    // MARK: - Checkpoint 2c selector matrix
+    // MARK: - Checkpoint 2c: node-owned durability production
+    //
+    // The node owns the durability producer outright — there is no app-side producer to fall back
+    // to, so each test below pins one owner, one generation-scoped tick route, and one drain.
 
-    @Test func clientRouteHostsTransferInCompatibilityEngineOnly() async throws {
-        let runtime = AppHydrangeaNodeRuntime(lanSucceeds: true)
-        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
-            runtime.replaceDependencies(appStore: store, live: live)
-        }
-        defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
-
-        let fixture = try await AppStoreHydrangeaFixture(rollout: .client)
-        defer { fixture.cleanup() }
-        let project = try #require(await fixture.store.addProject(
-            name: "compat-transfer-project", rootPath: fixture.repo.root, defaultBranch: "main"))
-        let movingSession = try await fixture.store.createSession(
-            in: project, title: "compat-moving", prompt: "")
-        await fixture.store.startSyncServer()
-
-        let node = try #require(fixture.store.hydrangeaNode)
-        let client = try #require(runtime.clientRuntime())
-        let sendGate = AppNodeSuspensionGate()
-        let channel = AppNodeTransferChannel(sendGate: sendGate)
-        client.stageTransfer(channel: channel)
-        client.emitPresence([
-            peerPresence(
-                "compat-transfer-peer", label: "Compatibility peer", transport: .lan,
-                canReceiveSessionTransfer: true)
-        ])
-        let move = Task { () -> Error? in
-            do {
-                try await fixture.store.moveSession(movingSession, to: "compat-transfer-peer")
-                return nil
-            } catch {
-                return error
-            }
-        }
-        await channel.sendEntered.waitUntilCount()
-
-        let compatibilityEngine = hydrangeaStoredProperty(
-            fixture.store, "_compatibilityTransferEngine")
-        #expect(compatibilityEngine.found && !compatibilityEngine.isNil)
-        #expect((await node.transferClaimAuthority.snapshot()).sessionIDs.isEmpty)
-        #expect(!(await fixture.store.capturableSessions().map(\.sessionID))
-            .contains(movingSession.rawValue))
-
-        await sendGate.release()
-        #expect(await move.value != nil)
-        #expect((await fixture.store.capturableSessions().map(\.sessionID))
-            .contains(movingSession.rawValue))
-        await fixture.store.stopSyncServer()
-    }
-
-    @Test func replicationProducerLifecycleHasSingleOwnersAndRestartKeepsProducer() async throws {
+    @Test func durabilityLifecycleHasSingleOwnersAndRestartKeepsProducer() async throws {
         let projectUUID = UUID()
         let head = appNodeHead(projectUUID: projectUUID, snapshotSeq: 1)
         let runtime = AppHydrangeaNodeRuntime(
@@ -647,7 +325,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         }
         defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
 
-        let fixture = try await AppStoreHydrangeaFixture(rollout: .replicationProducer)
+        let fixture = try await AppStoreHydrangeaFixture()
         defer { fixture.cleanup() }
         // Launch order: arbitration is activated before the sync server, as production does — under
         // Phase 3 the app's lock collaborators are bootstraps the node overwrites, so activating
@@ -658,31 +336,24 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         let durability = try #require(runtime.durability())
         await runtime.clock.waitUntilSleeping(2)
 
-        #expect(fixture.store.hydrangeaDurabilityRoute == .node)
-        #expect(fixture.store.hydrangeaNodeClientOwnership == .nodeOwned)
         #expect(runtime.durabilityFactoryCount() == 1)
         #expect(durability.snapshot().activations == 1)
         #expect(runtime.clientRuntime()?.snapshot().headObserverInstalls == 1)
-        #expect(fixture.store.transcriptSyncCoordinator != nil)
-        #expect(fixture.store.transcriptSyncTicker != nil)
+        // Mirroring is node-owned (Phase 5), so the app installs neither the coordinator nor the
+        // 90 s ticker and the borrowed store has exactly one driver.
+        #expect(fixture.store.transcriptSyncCoordinator == nil)
+        #expect(fixture.store.transcriptSyncTicker == nil)
         #expect(fixture.store.hydrangeaDurabilityDiagnostics.state == .running)
-        let appService = hydrangeaStoredProperty(
-            fixture.store, "compatibilityHydrangeaService")
-        let appProducer = hydrangeaStoredProperty(fixture.store, "hydrangeaTicker")
-        #expect(appService.found && appService.isNil)
-        #expect(appProducer.found && appProducer.isNil)
 
-        // The complete bridge serves durability from the node runtime without touching the lazy
-        // app service; the lock trio is served by the node's authority against the same runtime
-        // (which route serves it is pinned separately, below in "Phase 3 lock routing").
+        // The complete bridge serves durability from the node runtime; the lock trio is served by
+        // the node's authority against the same runtime (which route serves it is pinned
+        // separately, below in "Phase 3 lock routing").
         let bridge = try #require(runtime.serverBridge())
         #expect(await bridge.hydrangeaHeads(projectUUID: projectUUID) == [head])
         #expect(await bridge.hydrangeaManifestBlob(
             id: head.manifestID, projectUUID: projectUUID) == Data("app-node-manifest".utf8))
         #expect(await bridge.hydrangeaShardBlob(
             id: "shard", projectUUID: projectUUID) == Data("app-node-shard".utf8))
-        #expect(hydrangeaStoredProperty(
-            fixture.store, "compatibilityHydrangeaService").isNil)
 
         let controlledRoot = (ProjectCloner.controlBase as NSString)
             .appendingPathComponent("checkpoint-2c-lock-project")
@@ -743,7 +414,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         #expect(durability.snapshot().deactivations == 4)
     }
 
-    @Test func replicationProducerReconnectRoutesSuspendedTickToNewGeneration() async throws {
+    @Test func reconnectRoutesSuspendedTickToNewGeneration() async throws {
         let projectUUID = UUID()
         let tickGate = AppNodeSuspensionGate()
         let head = appNodeHead(projectUUID: projectUUID, snapshotSeq: 2)
@@ -756,7 +427,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         }
         defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
 
-        let fixture = try await AppStoreHydrangeaFixture(rollout: .replicationProducer)
+        let fixture = try await AppStoreHydrangeaFixture()
         defer { fixture.cleanup() }
         await fixture.store.startSyncServer()
         let node = try #require(fixture.store.hydrangeaNode)
@@ -789,7 +460,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         await fixture.store.stopSyncServer()
     }
 
-    @Test func replicationProducerStopDrainsOldHeadWorkAndFiltersTransferringSessions() async throws {
+    @Test func stopDrainsOldHeadWorkAndFiltersTransferringSessions() async throws {
         let observeGate = AppNodeSuspensionGate()
         let head = appNodeHead(projectUUID: UUID(), snapshotSeq: 3)
         let runtime = AppHydrangeaNodeRuntime(
@@ -801,7 +472,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         }
         defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
 
-        let fixture = try await AppStoreHydrangeaFixture(rollout: .replicationProducer)
+        let fixture = try await AppStoreHydrangeaFixture()
         defer { fixture.cleanup() }
         let project = try #require(await fixture.store.addProject(
             name: "durability-project", rootPath: fixture.repo.root, defaultBranch: "main"))
@@ -836,9 +507,6 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         await transferChannel.sendEntered.waitUntilCount()
         #expect(firstClient.snapshot().transferCapabilityCalls == 1)
         #expect(firstClient.snapshot().transferOpenCalls == 1)
-        let compatibilityTransferEngine = hydrangeaStoredProperty(
-            fixture.store, "_compatibilityTransferEngine")
-        #expect(compatibilityTransferEngine.found && compatibilityTransferEngine.isNil)
 
         await runtime.clock.waitUntilSleeping(2)
         await runtime.clock.releaseOne(duration: .seconds(10))
@@ -892,69 +560,17 @@ struct AppStoreHydrangeaNodeLifecycleTests {
             == Set([safeSession.rawValue, movingSession.rawValue]))
         #expect(runtime.clientRuntimeCount() == 1)
         #expect(runtime.durabilityFactoryCount() == 1)
-        #expect(hydrangeaStoredProperty(
-            fixture.store, "compatibilityHydrangeaService").isNil)
         await fixture.store.stopSyncServer()
     }
 
     // MARK: - Phase 3 lock routing (HYDRANGEA_SDK_DESIGN §10.5)
 
-    /// `<= .client` — the rollback half of the displaced-adapter story. The bridge adapter forwards
-    /// the wire lock trio to `AppStore`, which is observable WITHOUT a spy: the app's own origin map
-    /// (`remoteLockSessions`) is what records the §17.5 binding, and the node's authority — which
-    /// exists on this route, it is simply not consulted — never learns the session.
-    @Test func clientRouteKeepsTheWireLockTrioInsideTheApp() async throws {
-        let runtime = AppHydrangeaNodeRuntime(lanSucceeds: true)
-        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
-            runtime.replaceDependencies(appStore: store, live: live)
-        }
-        defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
-
-        let fixture = try await AppStoreHydrangeaFixture(rollout: .client)
-        defer { fixture.cleanup() }
-        // Launch order, and it is load-bearing on the node route (see the next test): the app
-        // installs its collaborators once, BEFORE any node exists, and the node's authority
-        // overwrites its three when the producer goes live.
-        await fixture.store.activateConflictArbitration()
-        await fixture.store.startSyncServer()
-        let node = try #require(fixture.store.hydrangeaNode)
-        let bridge = try #require(runtime.serverBridge())
-        #expect(fixture.store.hydrangeaDurabilityRoute == .compatibilityService)
-
-        let project = try #require(await fixture.store.addProject(
-            name: "client-lock-project", rootPath: fixture.repo.root, defaultBranch: "main"))
-        let session = SessionID(rawValue: "client-route-session")
-        let projectUUID = try #require(UUID(uuidString: project.id.rawValue))
-        let request = HydrangeaLockRequest(
-            requestID: "client-route-lock", projectUUID: projectUUID,
-            domainRef: "main", sessionID: session.rawValue, paths: ["Sources"])
-
-        #expect(await bridge.hydrangeaLockAcquire(request, from: "client-route-owner") == .granted)
-        #expect(try #require(hydrangeaStoredCount(fixture.store, "remoteLockSessions")) == 1)
-        #expect(await node.lockSessionIsRemote(session) == false)
-        #expect(await fixture.store.lockManager.heldPaths(session) == ["Sources"])
-
-        // A path-scoped release frees the files but KEEPS the origin record — the binding is
-        // dropped only by the whole-session form, so an editor releasing one path at a time
-        // doesn't hand its own session id back to any peer that names it.
-        await bridge.hydrangeaLockRelease(request, from: "client-route-owner")
-        #expect(await fixture.store.lockManager.heldPaths(session).isEmpty)
-        #expect(try #require(hydrangeaStoredCount(fixture.store, "remoteLockSessions")) == 1)
-        await bridge.hydrangeaLockRelease(
-            HydrangeaLockRequest(
-                requestID: "client-route-release-all", projectUUID: projectUUID,
-                domainRef: "main", sessionID: session.rawValue, paths: nil),
-            from: "client-route-owner")
-        #expect(try #require(hydrangeaStoredCount(fixture.store, "remoteLockSessions")) == 0)
-        await fixture.store.stopSyncServer()
-    }
-
-    /// `.replicationProducer` — the same three calls, served by the node. `AppStore`'s wire trio is
-    /// never entered (its origin map stays empty while the node's authority answers "remote"), the
+    /// The wire lock trio, served by the node. `AppStore` no longer implements it at all — the
+    /// node's authority is the only answerer and the only holder of the origin binding — the
     /// ledger append lands on the node's durability runtime, and the fail-closed `{ _ in false }`
     /// fence bootstrap the app installed at launch has been overwritten by the authority's own
     /// check — a fenced release that frees its path is only possible once that swap happened.
-    @Test func replicationProducerServesTheWireLockTrioFromTheNode() async throws {
+    @Test func servesTheWireLockTrioFromTheNode() async throws {
         let projectUUID = UUID()
         let head = appNodeHead(projectUUID: projectUUID, snapshotSeq: 7)
         let runtime = AppHydrangeaNodeRuntime(durabilityEmittedHead: head, lanSucceeds: true)
@@ -963,7 +579,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         }
         defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
 
-        let fixture = try await AppStoreHydrangeaFixture(rollout: .replicationProducer)
+        let fixture = try await AppStoreHydrangeaFixture()
         defer { fixture.cleanup() }
         // Production order (`NucleicApp.swift:340`, `NucleicHeadless.loadPersistentState`): the app
         // installs its fail-closed bootstraps at launch and the node overwrites them when its
@@ -975,7 +591,6 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         let node = try #require(fixture.store.hydrangeaNode)
         let durability = try #require(runtime.durability())
         await runtime.clock.waitUntilSleeping(2)
-        #expect(fixture.store.hydrangeaDurabilityRoute == .node)
 
         // Under the Control base, so the project is `isNucleicControlled` and the authority's
         // ledger resolution has a project to attribute the append to (§17.2).
@@ -992,8 +607,9 @@ struct AppStoreHydrangeaNodeLifecycleTests {
 
         #expect(await bridge.hydrangeaLockWouldBlock(request, from: "node-route-owner") == false)
         #expect(await bridge.hydrangeaLockAcquire(request, from: "node-route-owner") == .granted)
-        // The app never saw the acquire; the node's authority owns the binding now.
-        #expect(try #require(hydrangeaStoredCount(fixture.store, "remoteLockSessions")) == 0)
+        // The app never saw the acquire; the node's authority owns the binding now. That the app
+        // holds no origin map of its own is a compile-time fact after R8, so the reflection probe
+        // that used to assert it here is gone rather than newly unasserted.
         #expect(await node.lockSessionIsRemote(session))
         #expect(await fixture.store.lockManager.heldPaths(session) == ["Sources"])
         #expect(await hydrangeaEventually {
@@ -1022,7 +638,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
     /// installed (A10 — asserting through the fixture override would pin the fixture), and then that
     /// the override path forwards the same instance rather than substituting one.
     @Test func nodeBorrowsTheAppsOneLockEngine() async throws {
-        let live = try await AppStoreHydrangeaFixture(rollout: .replicationProducer)
+        let live = try await AppStoreHydrangeaFixture()
         defer { live.cleanup() }
         #expect(AppStore.hydrangeaNodeServerDependenciesOverride == nil)
         let liveNode = live.store.hydrangeaNodeForStart(additionalListeners: [])
@@ -1033,7 +649,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
             runtime.replaceDependencies(appStore: store, live: dependencies)
         }
         defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
-        let overridden = try await AppStoreHydrangeaFixture(rollout: .replicationProducer)
+        let overridden = try await AppStoreHydrangeaFixture()
         defer { overridden.cleanup() }
         let overriddenNode = overridden.store.hydrangeaNodeForStart(additionalListeners: [])
         #expect(await overriddenNode.serverDependencies.lockEngine === overridden.store.lockManager)
@@ -1053,7 +669,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
     /// would be load-sensitive rather than a gate.
     @Test func everyLiveControllerAppearsInTheLockContextBatch() async throws {
         let fixture = try await AppStoreHydrangeaFixture(
-            rollout: .replicationProducer, controlled: true)
+            controlled: true)
         defer { fixture.cleanup() }
         let project = try #require(await fixture.store.addProject(
             name: "lock-context-batch", rootPath: fixture.repo.root, defaultBranch: "main"))
@@ -1076,10 +692,10 @@ struct AppStoreHydrangeaNodeLifecycleTests {
     }
 
     /// Invariant 42, the observable consequence of that single instance: two Orchestra siblings sent
-    /// at the same file under `.replicationProducer` both proceed, because `poll(D)`'s per-pass
+    /// at the same file both proceed, because `poll(D)`'s per-pass
     /// `reservedBySession` sees ONE holder of record — the supervisor — on the one table the node
     /// arbitrates in. A second engine would put the second worker in a queue behind the first.
-    @Test func siblingWorkersShareTheNodesEngineUnderTheProducerRoute() async throws {
+    @Test func siblingWorkersShareTheNodesEngine() async throws {
         let runtime = AppHydrangeaNodeRuntime(
             durabilityRemoteLockAuthority: nil, lanSucceeds: true)
         AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
@@ -1088,7 +704,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
 
         let fixture = try await AppStoreHydrangeaFixture(
-            rollout: .replicationProducer, controlled: true)
+            controlled: true)
         defer { fixture.cleanup() }
         await fixture.store.activateConflictArbitration()
         await fixture.store.startSyncServer()
@@ -1138,7 +754,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         await fixture.store.stopSyncServer()
     }
 
-    /// Invariant 29 (§13.7): a landing-driven release under `.replicationProducer` frees its path
+    /// Invariant 29 (§13.7): a landing-driven release frees its path
     /// within the SAME `poll(D)` pass the release runs — the waiter is resumed by the time
     /// `release(_:paths:requiredHeads:)` returns, with no extra `recheckFences()` in between. This
     /// is what a fence that never resolves (or a node that installs its check but forgets the pump)
@@ -1152,7 +768,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         }
         defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
 
-        let fixture = try await AppStoreHydrangeaFixture(rollout: .replicationProducer)
+        let fixture = try await AppStoreHydrangeaFixture()
         defer { fixture.cleanup() }
         let project = try #require(await fixture.store.addProject(
             name: "fence-latency-project", rootPath: fixture.repo.root, defaultBranch: "main"))
@@ -1189,7 +805,186 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         await fixture.store.stopSyncServer()
     }
 
-    // MARK: Matrix helpers
+    // MARK: - Phase 5 transcript mirroring (HYDRANGEA_SDK_DESIGN §5.5)
+
+    /// The borrow, pinned by identity on both hops. One `TranscriptMirrorStore` per process: the
+    /// app constructs it, the node's server dependencies and its client dependencies both carry
+    /// that same actor. A copy anywhere here would mean two mirror drivers over two files.
+    @Test func nodeBorrowsTheAppsMirrorStore() async throws {
+        let fixture = try await AppStoreHydrangeaFixture()
+        defer { fixture.cleanup() }
+        #expect(AppStore.hydrangeaNodeServerDependenciesOverride == nil)
+        let node = fixture.store.hydrangeaNodeForStart(additionalListeners: [])
+
+        let borrowed = try #require(await node.serverDependencies.mirrorStore)
+        #expect(borrowed === fixture.store.mirrorStore)
+        let clientBorrowed = try #require(
+            await node.serverDependencies.clientDependencies.mirrorStore)
+        #expect(clientBorrowed === fixture.store.mirrorStore)
+        #expect(clientBorrowed === borrowed)
+
+        // A second store would not be the app's, so pin against a different fixture's.
+        let other = try await AppStoreHydrangeaFixture()
+        defer { other.cleanup() }
+        #expect(borrowed !== other.store.mirrorStore)
+    }
+
+    /// The exit criterion, as a runtime assertion: the app drives zero transcript tickers and holds
+    /// no coordinator, while the node's policy is the one thing ticking over the borrowed store.
+    @Test func noAppTickerOrCoordinator() async throws {
+        let runtime = AppHydrangeaNodeRuntime(lanSucceeds: true)
+        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
+            runtime.replaceDependencies(appStore: store, live: live)
+        }
+        defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
+
+        let fixture = try await AppStoreHydrangeaFixture()
+        defer { fixture.cleanup() }
+        await fixture.store.startSyncServer()
+        let node = try #require(fixture.store.hydrangeaNode)
+
+        #expect(fixture.store.transcriptSyncCoordinator == nil)
+        #expect(fixture.store.transcriptSyncTicker == nil)
+        let policy = try #require(await node.currentCommittedClient()?.mirrorPolicy)
+        #expect(await policy.isTicking)
+
+        // The peer-snapshot fold is the app's other former reconcile edge. Folding one must not
+        // resurrect an app-side coordinator.
+        await fixture.store.foldHydrangeaPeerSnapshot(
+            HydrangeaPeerSnapshot(generationID: 1, sequence: 1, peers: []))
+        #expect(fixture.store.transcriptSyncCoordinator == nil)
+        #expect(fixture.store.transcriptSyncTicker == nil)
+
+        await fixture.store.stopSyncServer()
+    }
+
+    /// Teardown symmetry. The policy is cancelled on the generation stop, the app's client-dependent
+    /// slice is already down by the time the node stops the host, and the app's own mirror fields —
+    /// which nothing ever populated — stay nil through it, so the stop paths are idempotent rather
+    /// than merely unused.
+    @Test func mirrorPolicyStopsOnEveryGenerationStop() async throws {
+        let runtime = AppHydrangeaNodeRuntime(lanSucceeds: true)
+        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
+            runtime.replaceDependencies(appStore: store, live: live)
+        }
+        defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
+
+        let fixture = try await AppStoreHydrangeaFixture()
+        defer { fixture.cleanup() }
+        await fixture.store.startSyncServer()
+        let firstNode = try #require(fixture.store.hydrangeaNode)
+        let firstPolicy = try #require(await firstNode.currentCommittedClient()?.mirrorPolicy)
+        #expect(await firstPolicy.isTicking)
+
+        await fixture.store.stopSyncServer()
+        #expect(await firstPolicy.isTicking == false)
+        #expect(fixture.store.transcriptSyncCoordinator == nil)
+        #expect(fixture.store.transcriptSyncTicker == nil)
+        // Teardown is one ordered sequence: the app's client-dependent slice goes down first, and
+        // the node stops the host after it. Ordering is observed at the host factory, so a stop
+        // that skipped the app slice — or ran it late — would read `false` here.
+        #expect(runtime.clientSliceStoppedBeforeHost() == true)
+
+        // A second stop, and a restart-then-stop, must both land on the same nil state.
+        await fixture.store.stopSyncServer()
+        #expect(await firstPolicy.isTicking == false)
+
+        await fixture.store.startSyncServer()
+        let secondNode = try #require(fixture.store.hydrangeaNode)
+        let secondPolicy = try #require(await secondNode.currentCommittedClient()?.mirrorPolicy)
+        #expect(await secondPolicy.isTicking)
+        await fixture.store.stopSyncServer()
+        #expect(await secondPolicy.isTicking == false)
+        #expect(fixture.store.transcriptSyncCoordinator == nil)
+        #expect(fixture.store.transcriptSyncTicker == nil)
+    }
+
+    /// The transfer importer's mesh-mirror fast path follows the store. Normalised at node
+    /// construction so both the app's dependency literal and `.live` get the same rule.
+    @Test func transferMirrorSourceIsNodeBacked() async throws {
+        let fixture = try await AppStoreHydrangeaFixture()
+        defer { fixture.cleanup() }
+        let node = fixture.store.hydrangeaNodeForStart(additionalListeners: [])
+        let source = try #require(
+            await node.serverDependencies.transferMirrorSource
+                as? HydrangeaNodeTransferMirrorSource)
+        #expect(source.store === fixture.store.mirrorStore)
+
+        // C6.1: the node source keeps the app's contiguous-prefix rule — a mirror short of
+        // `throughSeq` is not adopted, one that reaches it is.
+        let sessionID = SessionID(rawValue: "phase5-transfer-mirror")
+        let header = SessionHeader(
+            sessionID: sessionID,
+            backend: .claudeCode,
+            worktree: fixture.repo.container,
+            createdAt: Date(timeIntervalSince1970: 1_700_000_000))
+        _ = try await fixture.store.mirrorStore.writeFull(
+            sessionID,
+            sourceDeviceID: "owner-mac",
+            header: header,
+            events: phase5MirrorEvents(sessionID, count: 3))
+        #expect(await source.completeMirroredTranscript(
+            sessionID: sessionID, from: "owner-mac", throughSeq: 4) == nil)
+        #expect(await source.completeMirroredTranscript(
+            sessionID: sessionID, from: "owner-mac", throughSeq: 3) != nil)
+    }
+
+    /// Tier 3 moves, it does not disappear. The app stops answering the mirror tier so the store
+    /// is not served twice; the node's bridge answers it from the same borrowed store, and C3.3
+    /// still holds — the epoch returned is the mirror header's own.
+    @Test func appDoesNotAnswerMirrorTier() async throws {
+        let sessionID = SessionID(rawValue: "phase5-mirror-tier")
+        let events = phase5MirrorEvents(sessionID, count: 3)
+
+        let runtime = AppHydrangeaNodeRuntime(lanSucceeds: true)
+        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
+            runtime.replaceDependencies(appStore: store, live: live)
+        }
+        defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
+
+        let fixture = try await AppStoreHydrangeaFixture()
+        defer { fixture.cleanup() }
+        _ = try await fixture.store.mirrorStore.writeFull(
+            sessionID,
+            sourceDeviceID: "owner-mac",
+            header: SessionHeader(
+                sessionID: sessionID,
+                backend: .claudeCode,
+                worktree: fixture.repo.container,
+                createdAt: Date(timeIntervalSince1970: 1_700_000_000),
+                revertEpoch: 7),
+            events: events)
+        await fixture.store.startSyncServer()
+
+        // The app holds nothing of its own for this id, and no longer falls through to the mirror.
+        #expect(await fixture.store.transcriptEvents(sessionID, afterSeq: 0) == nil)
+
+        // The node's bridge answers the same request from the same store, header epoch intact.
+        let bridge = try #require(runtime.serverBridge())
+        let served = try #require(await bridge.transcriptEvents(sessionID, afterSeq: 0))
+        #expect(served.header?.revertEpoch == 7)
+        #expect(served.revertEpoch == 7)
+        #expect(served.events.map(\.seq) == [1, 2, 3])
+        let incremental = try #require(await bridge.transcriptEvents(sessionID, afterSeq: 2))
+        #expect(incremental.header == nil)
+        #expect(incremental.events.map(\.seq) == [3])
+        await fixture.store.stopSyncServer()
+    }
+
+    private func phase5MirrorEvents(_ sessionID: SessionID, count: Int) -> [AgentEvent] {
+        (1...count).map { seq in
+            AgentEvent(
+                sessionID: sessionID,
+                seq: UInt64(seq),
+                at: Date(timeIntervalSince1970: 1_700_000_000 + Double(seq)),
+                backend: .claudeCode,
+                nativeType: nil,
+                kind: .assistantText(TextChunk(
+                    messageID: "m\(seq)", text: "mirror \(seq)", isPartial: false)))
+        }
+    }
+
+    // MARK: Shared fixtures
 
     private func appNodeHead(projectUUID: UUID, snapshotSeq: UInt64) -> HydrangeaHead {
         HydrangeaHead(

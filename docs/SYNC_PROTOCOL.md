@@ -277,6 +277,12 @@ struct SessionSnapshot: Codable {
   `WireCapabilities.canSyncTranscripts`; read-only (scope ≥ view). Macs proactively mirror all
   active, non-archived sessions over LAN/Tailnet; the relay stays on-demand. See
   `TranscriptSyncMessages.swift`, `TranscriptMirrorStore`, `TranscriptSyncCoordinator`.
+  **Ownership:** since Phase 5 (HYDRANGEA_SDK_DESIGN §5.5) these three live in the SDK —
+  `TranscriptFetchUpdate` in `HydrangeaProtocol`, the store and coordinator in `HydrangeaMirror` —
+  and under the `.replicationProducer` rollout the node owns the proactive reconcile policy, the
+  90 s re-scan and the mirror serve tier, with the app keeping only the app-owned store and its
+  transcript UI. On `.legacy`/`.server`/`.client` the app still owns them. The wire contract in
+  this section is identical on both routes and is not versioned by that change.
 - **Warm resubscribe** (`sinceSeq = k`): host replays events `> k` from the canonical
   transcript JSONL, then live-tails. Because the transcript is the source of truth
   (BACKEND_PROTOCOL §6), catch-up is just a file read from offset.

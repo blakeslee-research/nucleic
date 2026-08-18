@@ -30,8 +30,8 @@ struct MeshGraphTests {
         _ deviceID: String, label: String, kind: PeerKind = .mac, connected: Bool = true,
         transport: SyncTransportHint? = .lan, remotePeers: [PeerSummary] = [],
         canReceiveSessionTransfer: Bool = false, lastError: String? = nil
-    ) -> PeerClient.PeerPresence {
-        PeerClient.PeerPresence(
+    ) -> MeshGraphPeer {
+        MeshGraphPeer(
             deviceID: deviceID, label: label, kind: kind, connected: connected,
             transport: connected ? transport : nil, remotePeers: remotePeers,
             canReceiveSessionTransfer: canReceiveSessionTransfer, lastError: lastError)
@@ -39,15 +39,14 @@ struct MeshGraphTests {
 
     private func device(
         _ deviceID: String, label: String, kind: PeerKind = .iphone, lastSeenAt: Date? = nil
-    ) -> PairedDevice {
-        PairedDevice(
-            deviceID: deviceID, label: label, staticPublicKey: Data(), pairedAt: t0,
-            lastSeenAt: lastSeenAt, kind: kind)
+    ) -> MeshGraphDevice {
+        MeshGraphDevice(
+            deviceID: deviceID, label: label, kind: kind, lastSeenAt: lastSeenAt)
     }
 
     /// The label chain a store applies: peer label, then presence name, then the id prefix.
     private func hostLabel(
-        peers: [PeerClient.PeerPresence] = [], presence: [String: RunnerPresence] = [:]
+        peers: [MeshGraphPeer] = [], presence: [String: RunnerPresence] = [:]
     ) -> (String) -> String {
         { id in
             if let peer = peers.first(where: { $0.deviceID == id }), !peer.label.isEmpty {

@@ -259,7 +259,7 @@ private func tempRoot() -> URL {
     /// A fetch closure that serves a canned gap-fill from any holder in `goodHolders` and replies
     /// `notHeld` from everyone else, logging every call.
     private func makeFetch(log: CallLog, goodHolders: Set<String>, tip: UInt64)
-        -> @Sendable (SessionID, UInt64, String) async -> AsyncStream<PeerClient.TranscriptFetchUpdate> {
+        -> @Sendable (SessionID, UInt64, String) async -> AsyncStream<TranscriptFetchUpdate> {
         { sessionID, afterSeq, holder in
             await log.record(sessionID, afterSeq, holder)
             return AsyncStream { cont in
@@ -441,7 +441,7 @@ private func tempRoot() -> URL {
     /// Epoch-aware fetch fake: each holder in `holders` serves its canned generation; everyone
     /// else replies `notHeld`. Logs every call like `makeFetch`.
     private func makeEpochFetch(log: CallLog, holders: [String: Holder])
-        -> @Sendable (SessionID, UInt64, String) async -> AsyncStream<PeerClient.TranscriptFetchUpdate> {
+        -> @Sendable (SessionID, UInt64, String) async -> AsyncStream<TranscriptFetchUpdate> {
         { sessionID, afterSeq, holder in
             await log.record(sessionID, afterSeq, holder)
             return AsyncStream { cont in
@@ -686,5 +686,79 @@ private func tempRoot() -> URL {
         await settle(coordinator, sid)
 
         #expect(await store.has(sid) == false)
+    }
+}
+
+/// Codec regressions for the Phase 5 promotion of the transcript codec into the shared core
+/// (HYDRANGEA_SDK_DESIGN §5.5). The mirror is the only consumer that writes events it did not
+/// author, so it is where a coder-configuration drift between writer and reader would surface
+/// first — as a silently truncated cursor or a re-stamped seq, not as a compile error.
+@Suite struct TranscriptMirrorCodecTests {
+    @Test func mirroredEventsSurviveTheCodecRoundTripWhole() async throws {
+        let root = tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sid = SessionID(rawValue: "s1")
+        let events = (1...4).map { mirrorEvent(UInt64($0)) }
+        _ = try await TranscriptMirrorStore(root: root).writeFull(
+            sid, sourceDeviceID: "devA", header: mirrorHeader(epoch: 2), events: events)
+
+        // Whole events, not just their seqs: timestamp, backend, and payload all come back as
+        // written. The reader's decoder and the writer's encoder must agree on every field.
+        let url = try #require(await TranscriptMirrorStore(root: root).url(sid))
+        let read = try TranscriptReader(url: url).read()
+        #expect(read.events == events)
+        #expect(read.header == mirrorHeader(epoch: 2))
+
+        // The cold-scan cursor is derived by decoding the *last line* with its own decoder — a
+        // strategy mismatch there reads as "nothing held" rather than as a failure.
+        #expect(await TranscriptMirrorStore(root: root).heldSeq(sid) == 4)
+    }
+
+    @Test func sessionHeaderWireCoderRoundTripsBothEpochStates() async throws {
+        // The wire coder is deliberately independent of line 0's bytes (the receiver re-encodes
+        // through the writer), so it needs its own pin: what a holder ships must decode to the
+        // header it holds — including `revertEpoch`, which the requester verifies the serve with.
+        let stamped = mirrorHeader(epoch: 9)
+        #expect(try SessionHeader.decodeFromWire(stamped.encodedForWire()) == stamped)
+
+        // A pre-epoch header must round-trip as nil, not as 0: "never reverted, or provenance
+        // unknown" is a different answer from "epoch 0", and only nil suppresses verification.
+        let preEpoch = mirrorHeader()
+        let decodedPreEpoch = try SessionHeader.decodeFromWire(preEpoch.encodedForWire())
+        #expect(decodedPreEpoch == preEpoch)
+        #expect(decodedPreEpoch.revertEpoch == nil)
+
+        // And it agrees with what line 0 of a real mirror file holds, which is the whole point of
+        // shipping it: the receiver's mirror header equals the sender's.
+        let root = tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sid = SessionID(rawValue: "s1")
+        let store = TranscriptMirrorStore(root: root)
+        _ = try await store.writeFull(
+            sid, sourceDeviceID: "devA", header: stamped, events: [mirrorEvent(1)])
+        let onDisk = try TranscriptReader(url: #require(await store.url(sid))).read().header
+        #expect(try SessionHeader.decodeFromWire(onDisk.encodedForWire()) == stamped)
+    }
+
+    @Test func appendAfterTruncateKeepsSourceCanonicalSeqs() async throws {
+        let root = tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = TranscriptMirrorStore(root: root)
+        let sid = SessionID(rawValue: "s1")
+        _ = try await store.writeFull(
+            sid, sourceDeviceID: "devA", header: mirrorHeader(),
+            events: (1...5).map { mirrorEvent(UInt64($0)) })
+        #expect(try await store.truncate(sid, throughSeq: 2) == 2)
+
+        // Regrowth after a revert re-uses seqs 3…5. `appendVerbatim` must write the source's
+        // numbering, never the writer's own counter — a counter would stamp these 3,4 (its own
+        // next values after a truncate) and the mirror would silently disagree with the owner
+        // about which event is which.
+        let regrown = (3...5).map { regrownEvent(UInt64($0)) }
+        #expect(try await store.append(sid, events: regrown) == 5)
+        let read = try TranscriptReader(url: #require(await store.url(sid))).read()
+        #expect(read.events.map(\.seq) == [1, 2, 3, 4, 5])
+        #expect(Array(read.events.suffix(3)) == regrown)
+        #expect(await TranscriptMirrorStore(root: root).heldSeq(sid) == 5)
     }
 }

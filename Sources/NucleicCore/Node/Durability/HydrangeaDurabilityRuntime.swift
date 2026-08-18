@@ -1,11 +1,6 @@
 import Foundation
 import NucleicProtocol
 
-enum HydrangeaNodeDurabilityOwnership: Sendable, Equatable {
-    case compatibilityHook
-    case nodeOwned
-}
-
 struct HydrangeaDurabilityEscrowSeam: Sendable {
     var escrow: (@Sendable (HydrangeaCrypto.ProjectKey, UUID) throws -> Void)?
     var recover: (@Sendable (UUID) throws -> HydrangeaCrypto.ProjectKey?)?
@@ -212,15 +207,15 @@ extension HydrangeaService: HydrangeaDurabilityRuntime {
     }
 }
 
-/// Temporary Phase-3 compatibility surface for the DURABILITY operations the app still drives:
-/// the two on-demand history productions and the producer-liveness read they are gated on. It
-/// exposes operations, never the runtime or store.
+/// The node's port for the DURABILITY operations the app still drives: the two on-demand history
+/// productions and the producer-liveness read they are gated on. It exposes operations, never the
+/// runtime or store.
 ///
 /// The lock operations that used to live here moved to `HydrangeaLockAuthority`, which owns the
 /// remote-session bindings the ledger append needs for attribution and answers the wire trio
 /// directly. Nothing lock-shaped belongs on this port: routing a lock decision through an
 /// operation seam would put the authorization record on one side and the decision on the other.
-actor HydrangeaNodeDurabilityCompatibilityPort {
+actor HydrangeaNodeDurabilityPort {
     private let runtimeBox: HydrangeaDurabilityRuntimeBox
 
     init(runtimeBox: HydrangeaDurabilityRuntimeBox) { self.runtimeBox = runtimeBox }

@@ -335,13 +335,8 @@ extension HydrangeaNode {
         else { return [] }
         async let inbound = committedServer.host.connectedDeviceIDs()
         let onlineInbound = await inbound
-        let outboundOnline: Set<String>
-        if clientOwnership == .nodeOwned {
-            outboundOnline = Set(peerSnapshot?.peers.filter(\.connected).map(\.deviceID) ?? [])
-        } else {
-            outboundOnline = Set(await serverDependencies.compatibilityBridge.peerSummaries()
-                .filter(\.online).map(\.deviceID))
-        }
+        let outboundOnline = Set(
+            peerSnapshot?.peers.filter(\.connected).map(\.deviceID) ?? [])
         return (await committedServer.store.all())
             .sorted { $0.pairedAt < $1.pairedAt }
             .map { device in

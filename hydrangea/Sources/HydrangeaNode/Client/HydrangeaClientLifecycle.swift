@@ -14,6 +14,9 @@ final class HydrangeaCommittedClient: @unchecked Sendable {
     var tailnetAddressTask: Task<Void, Never>?
     var hydrangeaReconcileTask: Task<Void, Never>?
     var replicationGeneration: HydrangeaReplicationGeneration?
+    /// Non-nil only when a `TranscriptMirrorStore` was injected for this generation; every other
+    /// route leaves it nil, which is what makes node-side mirroring inert there.
+    var mirrorPolicy: HydrangeaMirrorPolicy?
 
     init(
         generationID: UInt64,
@@ -93,6 +96,8 @@ extension HydrangeaNode {
         }
 
         await installClientHandlers(runtime, generationID: generationID)
+        seedRunnerPresence(await serverDependencies.clientDependencies.castMigrationPort
+            .runnerPresenceSnapshot())
         guard clientStartIsCurrent(
             generationID: generationID,
             revision: expectedRevision)
@@ -102,13 +107,11 @@ extension HydrangeaNode {
             return
         }
 
-        if serverDependencies.durabilityOwnership == .nodeOwned {
-            await runtime.setHydrangeaHeadObserver { [weak self] head, deviceID in
-                await self?.receiveNodeOwnedHydrangeaHead(
-                    head,
-                    from: deviceID,
-                    generationID: generationID)
-            }
+        await runtime.setHydrangeaHeadObserver { [weak self] head, deviceID in
+            await self?.receiveNodeOwnedHydrangeaHead(
+                head,
+                from: deviceID,
+                generationID: generationID)
         }
 
         await runtime.setLocalAddresses(await server.transports.localAddresses(
@@ -162,40 +165,51 @@ extension HydrangeaNode {
         await serverDependencies.transferTransport.install(
             runtime: runtime, generationID: generationID)
 
-        if serverDependencies.durabilityOwnership == .nodeOwned {
-            let replication = HydrangeaReplicationGeneration(
-                generationID: generationID,
-                runtime: runtime,
-                durability: durabilityRuntimeBox,
-                isCurrent: { [weak self] generationID in
-                    await self?.currentCommittedClient(
-                        expectedGenerationID: generationID) != nil
-                },
-                peers: { [weak self] generationID in
-                    await self?.replicationPeers(generationID: generationID) ?? []
+        let replication = HydrangeaReplicationGeneration(
+            generationID: generationID,
+            runtime: runtime,
+            durability: durabilityRuntimeBox,
+            isCurrent: { [weak self] generationID in
+                await self?.currentCommittedClient(
+                    expectedGenerationID: generationID) != nil
+            },
+            peers: { [weak self] generationID in
+                await self?.replicationPeers(generationID: generationID) ?? []
+            })
+        committed.replicationGeneration = replication
+        currentReplicationGeneration = replication
+        await replication.activate()
+        guard currentCommittedClient(expectedGenerationID: generationID) != nil else {
+            await replication.retire()
+            return
+        }
+        committed.hydrangeaReconcileTask = Task { [weak self] in
+            guard let self else { return }
+            while !Task.isCancelled {
+                do { try await self.serverDependencies.clock.sleep(.seconds(90)) }
+                catch { return }
+                guard !Task.isCancelled else { return }
+                await self.periodicHydrangeaReconcile(generationID: generationID)
+            }
+        }
+        await publishDurabilityDiagnostics(
+            state: .running,
+            producerGenerationID: activeDurabilityProducerGenerationID,
+            replicationGenerationID: generationID,
+            lastTickAt: durabilityDiagnosticLastTickAt,
+            lastError: nil)
+
+        // Transcript mirroring is generation-scoped policy over a borrowed store: constructed only
+        // when one was injected, started before presence flows, stopped with the generation.
+        if let mirrorStore = serverDependencies.clientDependencies.mirrorStore {
+            let policy = HydrangeaMirrorPolicy(
+                store: mirrorStore,
+                fetch: { sessionID, afterSeq, deviceID in
+                    await runtime.fetchTranscript(
+                        sessionID, afterSeq: afterSeq, from: deviceID)
                 })
-            committed.replicationGeneration = replication
-            currentReplicationGeneration = replication
-            await replication.activate()
-            guard currentCommittedClient(expectedGenerationID: generationID) != nil else {
-                await replication.retire()
-                return
-            }
-            committed.hydrangeaReconcileTask = Task { [weak self] in
-                guard let self else { return }
-                while !Task.isCancelled {
-                    do { try await self.serverDependencies.clock.sleep(.seconds(90)) }
-                    catch { return }
-                    guard !Task.isCancelled else { return }
-                    await self.periodicHydrangeaReconcile(generationID: generationID)
-                }
-            }
-            await publishDurabilityDiagnostics(
-                state: .running,
-                producerGenerationID: activeDurabilityProducerGenerationID,
-                replicationGenerationID: generationID,
-                lastTickAt: durabilityDiagnosticLastTickAt,
-                lastError: nil)
+            committed.mirrorPolicy = policy
+            await policy.start()
         }
 
         // `PeerClient.start()` may have emitted already. Nobody drains its buffered stream until
@@ -231,7 +245,7 @@ extension HydrangeaNode {
             peerCount: 0,
             lastError: nil)
         await serverDependencies.migrationHook.nodeClientDidCommit(
-            HydrangeaNodeClientCompatibilityLease(
+            HydrangeaNodeClientLease(
                 generationID: generationID,
                 node: self))
     }
@@ -315,6 +329,7 @@ extension HydrangeaNode {
         committed.lanAddressTask?.cancel()
         committed.tailnetAddressTask?.cancel()
         committed.hydrangeaReconcileTask?.cancel()
+        await committed.mirrorPolicy?.stop()
         await committed.presenceTask?.value
         await committed.lanAddressTask?.value
         await committed.tailnetAddressTask?.value
@@ -325,14 +340,12 @@ extension HydrangeaNode {
                 currentReplicationGeneration = nil
             }
         }
-        if serverDependencies.durabilityOwnership == .nodeOwned {
-            await publishDurabilityDiagnostics(
-                state: activeDurabilityProducerGenerationID == nil ? .off : .running,
-                producerGenerationID: activeDurabilityProducerGenerationID,
-                replicationGenerationID: nil,
-                lastTickAt: durabilityDiagnosticLastTickAt,
-                lastError: nil)
-        }
+        await publishDurabilityDiagnostics(
+            state: activeDurabilityProducerGenerationID == nil ? .off : .running,
+            producerGenerationID: activeDurabilityProducerGenerationID,
+            replicationGenerationID: nil,
+            lastTickAt: durabilityDiagnosticLastTickAt,
+            lastError: nil)
         await committed.pathMonitor?.stop()
         await committed.discovery?.stop()
         await committed.runtime.stop()
@@ -347,8 +360,7 @@ extension HydrangeaNode {
     func currentCommittedClient(
         expectedGenerationID: UInt64? = nil
     ) -> HydrangeaCommittedClient? {
-        guard clientOwnership == .nodeOwned,
-              let committedClient,
+        guard let committedClient,
               committedServer?.generationID == committedClient.generationID,
               committedClient.revision == desiredRevision,
               expectedGenerationID == nil
@@ -369,13 +381,19 @@ extension HydrangeaNode {
         _ presences: [PeerClient.PeerPresence],
         generationID: UInt64
     ) async {
-        guard currentCommittedClient(expectedGenerationID: generationID) != nil else { return }
+        guard let committed = currentCommittedClient(expectedGenerationID: generationID)
+        else { return }
         let peers = presences.map(MeshPeer.init)
         publishPeerSnapshot(peers, generationID: generationID)
         await diagnostics.replaceDurabilityPeers(peers.map(\.deviceID))
         if let replication = currentReplicationGeneration {
             await replication.reconcile(peers)
         }
+        if let mirrorPolicy = committed.mirrorPolicy, let snapshot = peerSnapshot {
+            await mirrorPolicy.reconcile(from: snapshot)
+        }
+        requestDispatchDrain()
+        scheduleRebalanceSweep()
         await publishClientDiagnostics(
             state: .running,
             generationID: generationID,

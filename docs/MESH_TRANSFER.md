@@ -42,6 +42,14 @@
 > `AppStore.sessionIsTransferClaimed(_:)`. The wire went to a **hard v2** in the same phase: a v1
 > destination rejects a v2 offer with `unsupportedFormat` and there is no downgrade path.
 >
+> **Amended 2026-08-18 — the selector is gone.** `HydrangeaNodeRollout`, its `.replicationProducer`
+> value and the `.legacy`/`.server`/`.client` compatibility route were all deleted at selector
+> retirement (HYDRANGEA_SDK_DESIGN.md §9.1). Read the two selector mentions above accordingly: the
+> transfer engine is hosted by `HydrangeaNode` **unconditionally**, and `AppStore`'s byte-equivalent
+> compatibility transfer route — `compatibilityTransferEngine()` and
+> `routedPeerOpenTransferIfCapable(_:)` — no longer exists. There is no runtime way to select the
+> old ownership map. Everything else in this note stands.
+>
 > **Phase numbers collide between documents.** This document's mesh phases P1–P5 are unrelated to
 > the SDK migration phases of HYDRANGEA_SDK_DESIGN.md §5. Session transfer is **mesh Phase 5**
 > here and **SDK Phase 4** there. Neither numbering implies anything about the other.

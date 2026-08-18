@@ -243,9 +243,7 @@ final class HydrangeaDurabilityAnnouncementIngress: @unchecked Sendable {
 
 extension HydrangeaNode {
     func startDurabilityProducerIfNeeded() async {
-        guard serverDependencies.durabilityOwnership == .nodeOwned,
-              durabilityProducerTask == nil
-        else { return }
+        guard durabilityProducerTask == nil else { return }
         do {
             try await durabilityRuntimeBox.installIfNeeded(
                 factory: serverDependencies.durabilityRuntimeFactory,
@@ -303,7 +301,6 @@ extension HydrangeaNode {
     }
 
     func stopDurabilityProducer() async {
-        guard serverDependencies.durabilityOwnership == .nodeOwned else { return }
         await durabilityRuntimeBox.beginStoppingProduction()
         activeDurabilityProducerGenerationID = nil
         durabilityAnnouncementIngress.invalidate()
@@ -423,16 +420,11 @@ extension HydrangeaNode {
             await runtime.shardBlob(id: id, projectUUID: projectUUID)
         } ?? nil
     }
-
-    var durabilityIsNodeOwned: Bool {
-        serverDependencies.durabilityOwnership == .nodeOwned
-    }
 }
 
 public extension HydrangeaNode {
     /// D8 turn-boundary capture. The node re-queries the complete delegate batch and selects ID.
     func captureDurabilitySession(_ sessionID: String) async {
-        guard serverDependencies.durabilityOwnership == .nodeOwned else { return }
         let sessions = await delegates.durability.capturableSessions()
         let transferSessionID = SessionID(rawValue: sessionID)
         let capture = await transferClaimAuthority.acquireDurabilityCapture(

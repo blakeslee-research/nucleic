@@ -2,34 +2,40 @@ import Foundation
 import NucleicProtocol
 
 /// One bridge per server generation. Node-owned server concerns carry the generation token;
-/// every other requirement is forwarded to the temporary compatibility bridge unchanged.
+/// every other requirement is forwarded to the embedder's host bridge unchanged.
 final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
     private weak var node: HydrangeaNode?
     private let generationID: UInt64
-    private let compatibilityBridge: any SyncHostBridge
+    private let hostBridge: any SyncHostBridge
     private let transferPayloadsAvailable: Bool
+    /// Tier 3 of the transcript fetch, present only when the node borrows a mirror store. nil
+    /// everywhere else, and a nil serving is exactly a no-op: the fetch answer is then whatever the
+    /// host bridge returned, including its nil.
+    private let mirrorServing: HydrangeaMirrorServing?
     private let broadcastLock = NSLock()
     private let broadcastStream: AsyncStream<HostBroadcast>
     private let broadcastContinuation: AsyncStream<HostBroadcast>.Continuation
-    private var compatibilityBroadcastPump: Task<Void, Never>?
+    private var broadcastPump: Task<Void, Never>?
     private var broadcastsRetired = false
     private var recordedNodeBroadcasts = 0
 
     init(
         node: HydrangeaNode,
         generationID: UInt64,
-        compatibilityBridge: any SyncHostBridge,
-        transferPayloadsAvailable: Bool
+        hostBridge: any SyncHostBridge,
+        transferPayloadsAvailable: Bool,
+        mirrorServing: HydrangeaMirrorServing? = nil
     ) {
         let channel = AsyncStream<HostBroadcast>.makeStream()
         self.node = node
         self.generationID = generationID
-        self.compatibilityBridge = compatibilityBridge
+        self.hostBridge = hostBridge
         self.transferPayloadsAvailable = transferPayloadsAvailable
+        self.mirrorServing = mirrorServing
         self.broadcastStream = channel.stream
         self.broadcastContinuation = channel.continuation
-        self.compatibilityBroadcastPump = Task { [weak self, compatibilityBridge] in
-            let source = await compatibilityBridge.broadcasts()
+        self.broadcastPump = Task { [weak self, hostBridge] in
+            let source = await hostBridge.broadcasts()
             for await broadcast in source {
                 guard !Task.isCancelled else { return }
                 self?.yieldBroadcast(broadcast)
@@ -37,10 +43,10 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
         }
     }
 
-    var hostInfo: HostInfo { get async { await compatibilityBridge.hostInfo } }
+    var hostInfo: HostInfo { get async { await hostBridge.hostInfo } }
     var capabilities: WireCapabilities {
         get async {
-            let base = await compatibilityBridge.capabilities
+            let base = await hostBridge.capabilities
             guard let enabled = await node?.directPathEnabled(generationID: generationID) else {
                 return base.replacingTransferEnabled(transferPayloadsAvailable)
             }
@@ -49,153 +55,142 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
                 transferEnabled: transferPayloadsAvailable)
         }
     }
-    var hostKind: PeerKind { get async { await compatibilityBridge.hostKind } }
-    var modelCatalog: WireModelCatalog { get async { await compatibilityBridge.modelCatalog } }
+    var hostKind: PeerKind { get async { await hostBridge.hostKind } }
+    var modelCatalog: WireModelCatalog { get async { await hostBridge.modelCatalog } }
     var intelligenceCatalog: WireIntelligenceCatalog {
-        get async { await compatibilityBridge.intelligenceCatalog }
+        get async { await hostBridge.intelligenceCatalog }
     }
-    var releaseChannel: ReleaseChannel? { get async { await compatibilityBridge.releaseChannel } }
+    var releaseChannel: ReleaseChannel? { get async { await hostBridge.releaseChannel } }
 
     func sessionSummaries() async -> [WireSessionSummary] {
-        await compatibilityBridge.sessionSummaries()
+        await hostBridge.sessionSummaries()
     }
     func snapshot(_ id: SessionID, sinceSeq: UInt64?) async -> SessionSnapshot? {
-        await compatibilityBridge.snapshot(id, sinceSeq: sinceSeq)
+        await hostBridge.snapshot(id, sinceSeq: sinceSeq)
     }
     func respondToApproval(
         _ id: ApprovalID, _ decision: Decision, by responder: String
     ) async throws {
-        try await compatibilityBridge.respondToApproval(id, decision, by: responder)
+        try await hostBridge.respondToApproval(id, decision, by: responder)
     }
     func sendInput(_ id: SessionID, _ input: AgentInput) async throws {
-        try await compatibilityBridge.sendInput(id, input)
+        try await hostBridge.sendInput(id, input)
     }
     func interrupt(_ id: SessionID) async throws {
-        try await compatibilityBridge.interrupt(id)
+        try await hostBridge.interrupt(id)
     }
     func cancelQueuedMessage(_ id: SessionID, _ messageID: UUID) async throws {
-        try await compatibilityBridge.cancelQueuedMessage(id, messageID)
+        try await hostBridge.cancelQueuedMessage(id, messageID)
     }
     func resolveProcessStall(
         _ id: SessionID, stallID: String, kill: Bool
     ) async throws {
-        try await compatibilityBridge.resolveProcessStall(id, stallID: stallID, kill: kill)
+        try await hostBridge.resolveProcessStall(id, stallID: stallID, kill: kill)
     }
     func dashboardSnapshot() async -> DashboardSnapshot {
-        await compatibilityBridge.dashboardSnapshot()
+        await hostBridge.dashboardSnapshot()
     }
     func startChat(_ request: StartChatRequest) async throws {
-        try await compatibilityBridge.startChat(request)
+        try await hostBridge.startChat(request)
     }
     func captureTodo(_ request: CaptureTodoRequest) async throws {
-        try await compatibilityBridge.captureTodo(request)
+        try await hostBridge.captureTodo(request)
     }
     func dispatchTodo(_ id: TodoID, in projectID: ProjectID) async throws {
-        try await compatibilityBridge.dispatchTodo(id, in: projectID)
+        try await hostBridge.dispatchTodo(id, in: projectID)
     }
     func remoteSetTodoStatus(_ id: TodoID, _ status: TodoStatus) async throws {
-        try await compatibilityBridge.remoteSetTodoStatus(id, status)
+        try await hostBridge.remoteSetTodoStatus(id, status)
     }
     func remoteDeleteTodo(_ id: TodoID) async throws {
-        try await compatibilityBridge.remoteDeleteTodo(id)
+        try await hostBridge.remoteDeleteTodo(id)
     }
     func renameSession(_ id: SessionID, to title: String) async throws {
-        try await compatibilityBridge.renameSession(id, to: title)
+        try await hostBridge.renameSession(id, to: title)
     }
     func setFavorite(_ id: SessionID, _ favorite: Bool) async throws {
-        try await compatibilityBridge.setFavorite(id, favorite)
+        try await hostBridge.setFavorite(id, favorite)
     }
     func setArchived(_ id: SessionID, _ archived: Bool) async throws {
-        try await compatibilityBridge.setArchived(id, archived)
+        try await hostBridge.setArchived(id, archived)
     }
     func markSessionDoneRemote(_ id: SessionID) async throws {
-        try await compatibilityBridge.markSessionDoneRemote(id)
+        try await hostBridge.markSessionDoneRemote(id)
     }
     func deleteSessionRemote(_ id: SessionID) async throws {
-        try await compatibilityBridge.deleteSessionRemote(id)
+        try await hostBridge.deleteSessionRemote(id)
     }
     func integrate(_ id: SessionID, _ mode: IntegrationMode) async throws {
-        try await compatibilityBridge.integrate(id, mode)
+        try await hostBridge.integrate(id, mode)
     }
     func discard(_ id: SessionID) async throws {
-        try await compatibilityBridge.discard(id)
+        try await hostBridge.discard(id)
     }
     func setSessionModel(_ id: SessionID, _ model: String?) async throws {
-        try await compatibilityBridge.setSessionModel(id, model)
+        try await hostBridge.setSessionModel(id, model)
     }
     func setSessionEffort(_ id: SessionID, _ effort: String?) async throws {
-        try await compatibilityBridge.setSessionEffort(id, effort)
+        try await hostBridge.setSessionEffort(id, effort)
     }
     func setSessionIntelligence(_ id: SessionID, level: Int) async throws {
-        try await compatibilityBridge.setSessionIntelligence(id, level: level)
+        try await hostBridge.setSessionIntelligence(id, level: level)
     }
     func setSessionAuto(_ id: SessionID, _ auto: Bool) async throws {
-        try await compatibilityBridge.setSessionAuto(id, auto)
+        try await hostBridge.setSessionAuto(id, auto)
     }
     func setSessionAutoShip(_ id: SessionID, _ autoShip: Bool) async throws {
-        try await compatibilityBridge.setSessionAutoShip(id, autoShip)
+        try await hostBridge.setSessionAutoShip(id, autoShip)
     }
     func setSessionShipBranch(_ id: SessionID, _ branch: String?) async throws {
-        try await compatibilityBridge.setSessionShipBranch(id, branch)
+        try await hostBridge.setSessionShipBranch(id, branch)
     }
     func sessionDiff(_ id: SessionID) async -> WireSessionDiff? {
-        await compatibilityBridge.sessionDiff(id)
+        await hostBridge.sessionDiff(id)
     }
+    /// Tiers 1 and 2 (live controller, owned on-disk transcript) belong to whoever holds the app
+    /// state, so the host bridge is always asked first and its answer always wins. Only its nil —
+    /// "this device holds nothing of its own for `id`" — falls through to tier 3, the mirrored
+    /// copy. Asking in that order is what keeps an owned session's serve byte-identical to today's,
+    /// and what makes a nil `mirrorServing` a provable no-op.
     func transcriptEvents(
         _ id: SessionID, afterSeq: UInt64
     ) async -> (header: SessionHeader?, revertEpoch: UInt64?, events: [AgentEvent])? {
-        await compatibilityBridge.transcriptEvents(id, afterSeq: afterSeq)
+        if let owned = await hostBridge.transcriptEvents(id, afterSeq: afterSeq) {
+            return owned
+        }
+        guard let batch = await mirrorServing?.transcriptBatch(id, afterSeq: afterSeq)
+        else { return nil }
+        return (batch.header, batch.revertEpoch, batch.events)
     }
 
     func hydrangeaHeads(projectUUID: UUID?) async -> [HydrangeaHead] {
-        if await node?.durabilityIsNodeOwned == true {
-            return await node?.durabilityHeads(projectUUID: projectUUID) ?? []
-        }
-        return await compatibilityBridge.hydrangeaHeads(projectUUID: projectUUID)
+        await node?.durabilityHeads(projectUUID: projectUUID) ?? []
     }
     func hydrangeaManifestBlob(id: String, projectUUID: UUID) async -> Data? {
-        if await node?.durabilityIsNodeOwned == true {
-            return await node?.durabilityManifestBlob(id: id, projectUUID: projectUUID)
-        }
-        return await compatibilityBridge.hydrangeaManifestBlob(id: id, projectUUID: projectUUID)
+        await node?.durabilityManifestBlob(id: id, projectUUID: projectUUID)
     }
     func hydrangeaShardBlob(id: String, projectUUID: UUID) async -> Data? {
-        if await node?.durabilityIsNodeOwned == true {
-            return await node?.durabilityShardBlob(id: id, projectUUID: projectUUID)
-        }
-        return await compatibilityBridge.hydrangeaShardBlob(id: id, projectUUID: projectUUID)
+        await node?.durabilityShardBlob(id: id, projectUUID: projectUUID)
     }
-    // The lock trio branches on the same durability-ownership selector as the manifest/shard
-    // requirements above. Under `.nodeOwned` the node answers from its own authority; under
-    // `.compatibilityHook` these forward BYTE-IDENTICALLY to the displaced app implementation,
-    // which is what makes the selector a rollback (HYDRANGEA_SDK_DESIGN checkpoint 2c).
+    // The lock trio is answered from the node's own lock authority, like the manifest/shard
+    // requirements above.
     //
     // The `??` defaults cover only a deallocated node, and each is the fail-closed answer:
     // "blocked", "cancelled", and — for the void release — simply not releasing.
     func hydrangeaLockWouldBlock(
         _ request: HydrangeaLockRequest, from deviceID: String
     ) async -> Bool {
-        if await node?.durabilityIsNodeOwned == true {
-            return await node?.lockWouldBlock(request, from: deviceID) ?? true
-        }
-        return await compatibilityBridge.hydrangeaLockWouldBlock(request, from: deviceID)
+        await node?.lockWouldBlock(request, from: deviceID) ?? true
     }
     func hydrangeaLockAcquire(
         _ request: HydrangeaLockRequest, from deviceID: String
     ) async -> HydrangeaLockDecisionMsg.Outcome {
-        if await node?.durabilityIsNodeOwned == true {
-            return await node?.lockAcquire(request, from: deviceID) ?? .cancelled
-        }
-        return await compatibilityBridge.hydrangeaLockAcquire(request, from: deviceID)
+        await node?.lockAcquire(request, from: deviceID) ?? .cancelled
     }
     func hydrangeaLockRelease(
         _ request: HydrangeaLockRequest, from deviceID: String
     ) async {
-        if await node?.durabilityIsNodeOwned == true {
-            await node?.lockRelease(request, from: deviceID)
-            return
-        }
-        await compatibilityBridge.hydrangeaLockRelease(request, from: deviceID)
+        await node?.lockRelease(request, from: deviceID)
     }
 
     func broadcasts() async -> AsyncStream<HostBroadcast> {
@@ -219,8 +214,8 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
         let pump: Task<Void, Never>? = broadcastLock.nodeWithLock {
             guard !broadcastsRetired else { return nil }
             broadcastsRetired = true
-            let pump = compatibilityBroadcastPump
-            compatibilityBroadcastPump = nil
+            let pump = broadcastPump
+            broadcastPump = nil
             return pump
         }
         pump?.cancel()
@@ -252,13 +247,13 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
         }
         await node?.refreshPairedDevices(expectedGenerationID: generationID)
         guard await node?.serverGenerationIsCurrent(generationID) == true else { return }
-        await compatibilityBridge.meshPeersChanged()
+        await hostBridge.meshPeersChanged()
     }
     func meshRoster() async -> MeshRosterPush {
         if await node?.clientGenerationIsNodeOwned(generationID) == true {
             return await node?.nodeMeshRoster(generationID: generationID) ?? MeshRosterPush()
         }
-        return await compatibilityBridge.meshRoster()
+        return await hostBridge.meshRoster()
     }
     func mergeMeshRoster(_ push: MeshRosterPush, from deviceID: String) async {
         if await node?.clientGenerationIsNodeOwned(generationID) == true {
@@ -268,7 +263,7 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
                 generationID: generationID)
             return
         }
-        await compatibilityBridge.mergeMeshRoster(push, from: deviceID)
+        await hostBridge.mergeMeshRoster(push, from: deviceID)
     }
     func mintPairingCode() async -> String? {
         try? await node?.openServerPairingWindow(
@@ -290,42 +285,25 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
     func receiveTransferOffer(
         _ offer: TransferOffer, from deviceID: String
     ) async -> [HostMsg] {
-        if await node?.durabilityIsNodeOwned == true {
-            return await node?.receiveTransferOffer(offer, from: deviceID) ?? []
-        }
-        return await compatibilityBridge.receiveTransferOffer(offer, from: deviceID)
+        await node?.receiveTransferOffer(offer, from: deviceID) ?? []
     }
     func receiveTransferChunk(_ chunk: TransferChunk) async -> [HostMsg] {
-        if await node?.durabilityIsNodeOwned == true {
-            return await node?.receiveTransferChunk(chunk) ?? []
-        }
-        return await compatibilityBridge.receiveTransferChunk(chunk)
+        await node?.receiveTransferChunk(chunk) ?? []
     }
     func receiveTransferCommit(_ transferID: String) async -> [HostMsg] {
-        if await node?.durabilityIsNodeOwned == true {
-            return await node?.receiveTransferCommit(transferID) ?? []
-        }
-        return await compatibilityBridge.receiveTransferCommit(transferID)
+        await node?.receiveTransferCommit(transferID) ?? []
     }
     func receiveTransferCancel(_ transferID: String) async {
-        if await node?.durabilityIsNodeOwned == true {
-            await node?.receiveTransferCancel(transferID)
-            return
-        }
-        await compatibilityBridge.receiveTransferCancel(transferID)
+        await node?.receiveTransferCancel(transferID)
     }
     func transferSession(_ id: SessionID, to destinationDeviceID: String) async throws {
-        if await node?.durabilityIsNodeOwned == true {
-            _ = try await node?.transferSession(TransferRequest(
-                sessionID: id, destinationDeviceID: destinationDeviceID))
-            return
-        }
-        try await compatibilityBridge.transferSession(id, to: destinationDeviceID)
+        _ = try await node?.transferSession(TransferRequest(
+            sessionID: id, destinationDeviceID: destinationDeviceID))
     }
     func receiveIntelligenceResult(
         _ result: WireIntelligenceResult, from deviceID: String
     ) async {
-        await compatibilityBridge.receiveIntelligenceResult(result, from: deviceID)
+        await hostBridge.receiveIntelligenceResult(result, from: deviceID)
     }
     func intelligenceWorkerConnected(
         deviceID: String,
@@ -333,26 +311,26 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
         profile: IntelligenceWorkerProfile,
         send: @escaping @Sendable (WireIntelligenceRequest) async -> Void
     ) async {
-        await compatibilityBridge.intelligenceWorkerConnected(
+        await hostBridge.intelligenceWorkerConnected(
             deviceID: deviceID,
             connectionID: connectionID,
             profile: profile,
             send: send)
     }
     func intelligenceWorkerDisconnected(deviceID: String, connectionID: String) async {
-        await compatibilityBridge.intelligenceWorkerDisconnected(
+        await hostBridge.intelligenceWorkerDisconnected(
             deviceID: deviceID, connectionID: connectionID)
     }
     func receiveCredentialManifest(
         _ manifest: CredentialManifest, from deviceID: String
     ) async {
-        await compatibilityBridge.receiveCredentialManifest(manifest, from: deviceID)
+        await hostBridge.receiveCredentialManifest(manifest, from: deviceID)
     }
     func receiveCredentialProvision(
         _ envelope: SealedCredentialEnvelope, from deviceID: String
     ) async {
         guard await node?.clientGenerationIsNodeOwned(generationID) == true else {
-            await compatibilityBridge.receiveCredentialProvision(envelope, from: deviceID)
+            await hostBridge.receiveCredentialProvision(envelope, from: deviceID)
             return
         }
         await node?.hostLandCredentialProvision(
@@ -362,7 +340,7 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
     }
     func credentialNeed() async -> WireCredentialNeed? {
         guard await node?.clientGenerationIsNodeOwned(generationID) == true else {
-            return await compatibilityBridge.credentialNeed()
+            return await hostBridge.credentialNeed()
         }
         return await node?.hostCredentialNeed(generationID: generationID)
     }
@@ -370,7 +348,7 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
         _ tombstones: [CredentialTombstone], from deviceID: String
     ) async {
         guard await node?.clientGenerationIsNodeOwned(generationID) == true else {
-            await compatibilityBridge.receiveCredentialRevocation(tombstones, from: deviceID)
+            await hostBridge.receiveCredentialRevocation(tombstones, from: deviceID)
             return
         }
         await node?.landCredentialRevocation(
@@ -380,33 +358,36 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
     }
     func credentialTombstones() async -> [CredentialTombstone] {
         guard await node?.clientGenerationIsNodeOwned(generationID) == true else {
-            return await compatibilityBridge.credentialTombstones()
+            return await hostBridge.credentialTombstones()
         }
         return await node?.hostCredentialTombstones(generationID: generationID) ?? []
     }
     func runnerPoolCredential() async -> WireRunnerPoolCredential? {
         guard await node?.clientGenerationIsNodeOwned(generationID) == true else {
-            return await compatibilityBridge.runnerPoolCredential()
+            return await hostBridge.runnerPoolCredential()
         }
         return await node?.hostRunnerPoolCredential(generationID: generationID)
     }
     func createProject(_ request: WireCreateProjectRequest) async throws -> WireProjectCreated {
-        try await compatibilityBridge.createProject(request)
+        try await hostBridge.createProject(request)
     }
-    func castTips() async -> [CastTip] { await compatibilityBridge.castTips() }
+    func castTips() async -> [CastTip] { await hostBridge.castTips() }
     func castCatchUp(
         origin: String, channel: String, afterSeq: UInt64
     ) async -> [CastCatchUp] {
-        await compatibilityBridge.castCatchUp(
+        await hostBridge.castCatchUp(
             origin: origin, channel: channel, afterSeq: afterSeq)
     }
     func receiveComposerTyping(_ typing: WireComposerTyping, from deviceID: String) async {
-        await compatibilityBridge.receiveComposerTyping(typing, from: deviceID)
+        await hostBridge.receiveComposerTyping(typing, from: deviceID)
     }
     func startChatAcknowledged(
         _ request: StartChatRequest, requestID: String
     ) async -> WireChatStarted {
-        await compatibilityBridge.startChatAcknowledged(request, requestID: requestID)
+        await node?.dispatch(chat: request, requestID: requestID)
+            ?? WireChatStarted(
+                requestID: requestID,
+                error: "This host can't accept mesh dispatches.")
     }
     func beginAgentLogin(
         _ request: WireAgentLoginBegin,
@@ -414,7 +395,7 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
         send: @escaping @Sendable (HostMsg) async -> Void
     ) async {
         guard await node?.clientGenerationIsNodeOwned(generationID) == true else {
-            await compatibilityBridge.beginAgentLogin(request, from: deviceID, send: send)
+            await hostBridge.beginAgentLogin(request, from: deviceID, send: send)
             return
         }
         guard let stream = await node?.hostBeginAgentLogin(
@@ -432,7 +413,7 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
     }
     func deliverAgentLoginCallback(_ callback: WireAgentLoginCallback) async {
         guard await node?.clientGenerationIsNodeOwned(generationID) == true else {
-            await compatibilityBridge.deliverAgentLoginCallback(callback)
+            await hostBridge.deliverAgentLoginCallback(callback)
             return
         }
         await node?.hostDeliverAgentLoginCallback(
@@ -441,7 +422,7 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
     }
     func cancelAgentLogin(requestID: String) async {
         guard await node?.clientGenerationIsNodeOwned(generationID) == true else {
-            await compatibilityBridge.cancelAgentLogin(requestID: requestID)
+            await hostBridge.cancelAgentLogin(requestID: requestID)
             return
         }
         await node?.hostCancelAgentLogin(
@@ -450,13 +431,13 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
     }
     func providerAuthStatuses() async -> [WireProviderAuthStatus] {
         guard await node?.clientGenerationIsNodeOwned(generationID) == true else {
-            return await compatibilityBridge.providerAuthStatuses()
+            return await hostBridge.providerAuthStatuses()
         }
         return await node?.hostProviderAuthStatuses(generationID: generationID) ?? []
     }
-    var syncedSettings: SyncedSettings { get async { await compatibilityBridge.syncedSettings } }
+    var syncedSettings: SyncedSettings { get async { await hostBridge.syncedSettings } }
     func updateSyncedSettings(_ settings: SyncedSettings) async {
-        await compatibilityBridge.updateSyncedSettings(settings)
+        await hostBridge.updateSyncedSettings(settings)
     }
 }
 
@@ -470,8 +451,7 @@ private extension NSLock {
 
 extension HydrangeaNode {
     func clientGenerationIsNodeOwned(_ generationID: UInt64) -> Bool {
-        clientOwnership == .nodeOwned
-            && currentCommittedServer(expectedGenerationID: generationID) != nil
+        currentCommittedServer(expectedGenerationID: generationID) != nil
     }
 
     func serverGenerationIsCurrent(_ generationID: UInt64) -> Bool {

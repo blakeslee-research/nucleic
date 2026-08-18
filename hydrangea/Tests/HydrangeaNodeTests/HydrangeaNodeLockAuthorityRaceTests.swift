@@ -241,7 +241,6 @@ private func makeLockRaceNodeRoute(
     }
     let engine = HydrangeaLockManager()
     let runtime = NodeTestRuntime(
-        durabilityOwnership: .nodeOwned,
         durabilityDataSource: dataSource,
         durabilityRuntimeFactory: NodeTestDurabilityFactoryProbe(runtime: durability).factory,
         ownerDeviceIDProvider: provider,

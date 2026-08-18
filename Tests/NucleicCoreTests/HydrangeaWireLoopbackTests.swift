@@ -209,3 +209,280 @@ struct HydrangeaWireLoopbackTests {
         #expect(Set(received) == Set(seeded.shardIDs))
     }
 }
+
+/// A holder that serves exactly one transcript, however it came by it — a live controller, an
+/// owned file on disk, or a mirror synced from another device. `serveTranscriptFetch` can't tell
+/// the three apart and mustn't try: it ships what the bridge answers, verbatim.
+private actor TranscriptHoldingBridge: SyncHostBridge {
+    let hostInfo = HostInfo(hostID: "holder", hostName: "Holder Mac")
+    let capabilities = WireCapabilities(
+        canModifyToolInput: true, allowAlwaysScopes: [], canSyncTranscripts: true)
+    let modelCatalog = WireModelCatalog.empty
+
+    private let held: [SessionID: (header: SessionHeader, revertEpoch: UInt64?, events: [AgentEvent])]
+    /// How many times the wire actually reached the holder — the format gate must reject *before*
+    /// this, so a skewed requester can't make an old holder read a transcript it can't describe.
+    private(set) var fetchCalls = 0
+
+    init(held: [SessionID: (header: SessionHeader, revertEpoch: UInt64?, events: [AgentEvent])]) {
+        self.held = held
+    }
+
+    func transcriptEvents(_ id: SessionID, afterSeq: UInt64) async
+        -> (header: SessionHeader?, revertEpoch: UInt64?, events: [AgentEvent])? {
+        fetchCalls += 1
+        guard let entry = held[id] else { return nil }
+        let events = afterSeq == 0 ? entry.events : entry.events.filter { $0.seq > afterSeq }
+        return (afterSeq == 0 ? entry.header : nil, entry.revertEpoch, events)
+    }
+
+    func sessionSummaries() async -> [WireSessionSummary] { [] }
+    func snapshot(_ id: SessionID, sinceSeq: UInt64?) async -> SessionSnapshot? { nil }
+    func respondToApproval(_ id: ApprovalID, _ decision: Decision, by responder: String) async throws {}
+    func sendInput(_ id: SessionID, _ input: AgentInput) async throws {}
+    func interrupt(_ id: SessionID) async throws {}
+    func cancelQueuedMessage(_ id: SessionID, _ messageID: UUID) async throws {}
+    func dashboardSnapshot() async -> DashboardSnapshot { .empty }
+    func startChat(_ request: StartChatRequest) async throws {}
+    func captureTodo(_ request: CaptureTodoRequest) async throws {}
+    func dispatchTodo(_ id: TodoID, in projectID: ProjectID) async throws {}
+    func remoteSetTodoStatus(_ id: TodoID, _ status: TodoStatus) async throws {}
+    func remoteDeleteTodo(_ id: TodoID) async throws {}
+    func renameSession(_ id: SessionID, to title: String) async throws {}
+    func setFavorite(_ id: SessionID, _ favorite: Bool) async throws {}
+    func setArchived(_ id: SessionID, _ archived: Bool) async throws {}
+    func deleteSessionRemote(_ id: SessionID) async throws {}
+    func integrate(_ id: SessionID, _ mode: IntegrationMode) async throws {}
+    func discard(_ id: SessionID) async throws {}
+    func setSessionModel(_ id: SessionID, _ model: String?) async throws {}
+    func setSessionEffort(_ id: SessionID, _ effort: String?) async throws {}
+    func setSessionAuto(_ id: SessionID, _ auto: Bool) async throws {}
+    func setSessionAutoShip(_ id: SessionID, _ autoShip: Bool) async throws {}
+    func setSessionShipBranch(_ id: SessionID, _ branch: String?) async throws {}
+    func broadcasts() -> AsyncStream<HostBroadcast> { AsyncStream { _ in } }
+}
+
+/// Full-transcript mesh sync, observed from the wire (SYNC §5.9): `fetchTranscript` served
+/// end-to-end through a real `SyncHost`/`SyncClient` pair over an in-memory pipe. Everything the
+/// mirroring client depends on lives in `serveTranscriptFetch`'s reply shape — the header only on
+/// a full fetch, 500-event batching, the terminal `throughSeq`/`revertEpoch`, and the two refusal
+/// reasons — and none of it was covered end-to-end before Phase 5.
+@Suite("Transcript fetch wire loopback", .serialized)
+struct TranscriptFetchWireLoopbackTests {
+    private func transcriptEvent(_ sessionID: SessionID, _ seq: UInt64) -> AgentEvent {
+        AgentEvent(
+            sessionID: sessionID, seq: seq,
+            at: Date(timeIntervalSince1970: 1_750_000_000 + Double(seq)),
+            backend: .claudeCode, nativeType: nil,
+            kind: .assistantText(TextChunk(
+                messageID: "m\(seq)", text: "line \(seq)", isPartial: false)))
+    }
+
+    private func transcriptHeader(_ sessionID: SessionID, epoch: UInt64?) -> SessionHeader {
+        SessionHeader(
+            sessionID: sessionID, backend: .claudeCode, worktree: "/tmp/wt",
+            createdAt: Date(timeIntervalSince1970: 1_750_000_000), revertEpoch: epoch)
+    }
+
+    private func makePaired(
+        bridge: TranscriptHoldingBridge
+    ) async throws -> (client: SyncClient, recorder: EventRecorder) {
+        let host = SyncHost(
+            identity: DeviceIdentity(), bridge: bridge, store: InMemoryPairedDeviceStore())
+        let (clientCh, serverCh) = MemoryChannel.pair()
+        try await host.start(listener: OneShotListener(serverCh))
+        let payload = await host.beginPairing()
+        let client = SyncClient(
+            channel: clientCh, identity: DeviceIdentity(), hostStaticKey: payload.hostStaticKey,
+            mode: .pair(secret: payload.pairingSecret), deviceID: "mirror-1",
+            deviceLabel: "Mirror Mac")
+        let recorder = EventRecorder()
+        await recorder.consume(client.start())
+        _ = await recorder.waitFor { if case .ready = $0 { return true } else { return false } }
+        return (client, recorder)
+    }
+
+    /// Drain one fetch: every chunk in arrival order, then the terminal completion.
+    private func drainFetch(
+        _ recorder: EventRecorder, requestID: String
+    ) async -> (chunks: [TranscriptChunk], complete: TranscriptFetchComplete?) {
+        var chunks: [TranscriptChunk] = []
+        while true {
+            let event = await recorder.waitFor {
+                switch $0 {
+                case .transcriptChunk(let c): return c.requestID == requestID
+                case .transcriptFetchComplete(let c): return c.requestID == requestID
+                default: return false
+                }
+            }
+            switch event {
+            case .transcriptChunk(let chunk): chunks.append(chunk)
+            case .transcriptFetchComplete(let complete): return (chunks, complete)
+            default: return (chunks, nil)
+            }
+        }
+    }
+
+    /// The full fetch a cold mirror makes: every event in one batch, plus the header it needs to
+    /// write a faithful line 0, plus the holder's epoch to verify the serve against.
+    @Test func fetchTranscriptRoundTripsHeaderAndEvents() async throws {
+        let sessionID = SessionID(rawValue: "wire-full")
+        let header = transcriptHeader(sessionID, epoch: 3)
+        let events = (1...3).map { transcriptEvent(sessionID, UInt64($0)) }
+        let bridge = TranscriptHoldingBridge(held: [sessionID: (header, 3, events)])
+        let (client, recorder) = try await makePaired(bridge: bridge)
+
+        await client.send(.fetchTranscript(TranscriptFetch(
+            requestID: "tx-full", sessionID: sessionID, afterSeq: 0)))
+        let (chunks, complete) = await drainFetch(recorder, requestID: "tx-full")
+
+        #expect(chunks.map(\.batchIndex) == [0])
+        #expect(chunks.flatMap(\.events) == events)
+        let done = try #require(complete)
+        #expect(done.sessionID == sessionID)
+        #expect(done.throughSeq == 3)
+        #expect(done.revertEpoch == 3)
+        let shipped = try #require(done.headerJSON)
+        #expect(try SessionHeader.decodeFromWire(shipped) == header)
+    }
+
+    /// A warm mirror tops up from its highest contiguous seq. The gap only, and no header: the
+    /// requester already wrote line 0 on the full fetch, so re-shipping it would be waste the
+    /// batching discipline is specifically trying to avoid.
+    @Test func fetchTranscriptOmitsHeaderOnIncrementalFetch() async throws {
+        let sessionID = SessionID(rawValue: "wire-topup")
+        let events = (1...5).map { transcriptEvent(sessionID, UInt64($0)) }
+        let bridge = TranscriptHoldingBridge(
+            held: [sessionID: (transcriptHeader(sessionID, epoch: 3), 3, events)])
+        let (client, recorder) = try await makePaired(bridge: bridge)
+
+        await client.send(.fetchTranscript(TranscriptFetch(
+            requestID: "tx-topup", sessionID: sessionID, afterSeq: 3)))
+        let (chunks, complete) = await drainFetch(recorder, requestID: "tx-topup")
+
+        #expect(chunks.flatMap(\.events).map(\.seq) == [4, 5])
+        let done = try #require(complete)
+        #expect(done.headerJSON == nil)
+        #expect(done.throughSeq == 5)
+        // The epoch rides top-ups too — that's what lets the requester reject a serve that raced
+        // a revert instead of stitching it onto the mirror at reused seqs.
+        #expect(done.revertEpoch == 3)
+
+        // Already current: no batches at all, and `throughSeq` falls back to the request's cursor
+        // so the requester learns there is no gap rather than inferring one from silence.
+        await client.send(.fetchTranscript(TranscriptFetch(
+            requestID: "tx-current", sessionID: sessionID, afterSeq: 5)))
+        let (empty, currentComplete) = await drainFetch(recorder, requestID: "tx-current")
+        #expect(empty.isEmpty)
+        #expect(try #require(currentComplete).throughSeq == 5)
+    }
+
+    /// The batching bound, from the wire: 1,200 events arrive as 500 / 500 / 200 in ascending
+    /// batch order with no seq lost, duplicated or reordered across the frame boundaries.
+    @Test func fetchTranscriptChunksAtFiveHundredEvents() async throws {
+        let sessionID = SessionID(rawValue: "wire-batches")
+        let events = (1...1200).map { transcriptEvent(sessionID, UInt64($0)) }
+        let bridge = TranscriptHoldingBridge(
+            held: [sessionID: (transcriptHeader(sessionID, epoch: nil), nil, events)])
+        let (client, recorder) = try await makePaired(bridge: bridge)
+
+        await client.send(.fetchTranscript(TranscriptFetch(
+            requestID: "tx-batch", sessionID: sessionID, afterSeq: 0)))
+        let (chunks, complete) = await drainFetch(recorder, requestID: "tx-batch")
+
+        #expect(chunks.map(\.batchIndex) == [0, 1, 2])
+        #expect(chunks.map(\.events.count) == [
+            TranscriptChunk.maxEventsPerBatch, TranscriptChunk.maxEventsPerBatch, 200,
+        ])
+        #expect(chunks.flatMap(\.events).map(\.seq) == (1...1200).map(UInt64.init))
+        let done = try #require(complete)
+        #expect(done.throughSeq == 1200)
+        // A pre-epoch holder answers nil rather than 0 — the requester then can't verify and
+        // treats the copy as best-effort, which is a different decision from "epoch 0".
+        #expect(done.revertEpoch == nil)
+    }
+
+    /// The expected answer while probing peers for one that holds the session: a clean refusal,
+    /// not an empty success a requester could mistake for "held, but empty".
+    @Test func fetchTranscriptRepliesNotHeldForUnknownSession() async throws {
+        let bridge = TranscriptHoldingBridge(held: [:])
+        let (client, recorder) = try await makePaired(bridge: bridge)
+        let sessionID = SessionID(rawValue: "wire-absent")
+
+        await client.send(.fetchTranscript(TranscriptFetch(
+            requestID: "tx-miss", sessionID: sessionID, afterSeq: 0)))
+        let event = await recorder.waitFor {
+            if case .transcriptUnavailable(let u) = $0 { return u.requestID == "tx-miss" }
+            return false
+        }
+        guard case .transcriptUnavailable(let unavailable) = event else { return }
+        #expect(unavailable.sessionID == sessionID)
+        #expect(unavailable.reason == .notHeld)
+        #expect(await !recorder.hasBuffered {
+            if case .transcriptChunk = $0 { return true }
+            return false
+        })
+    }
+
+    /// The format gate, ahead of everything else: a requester from a newer build is refused before
+    /// the holder is even asked, so no half-understood transcript is shipped in a shape the
+    /// requester asked us not to use.
+    @Test func fetchTranscriptRepliesUnsupportedFormatOnVersionSkew() async throws {
+        let sessionID = SessionID(rawValue: "wire-skew")
+        let events = (1...2).map { transcriptEvent(sessionID, UInt64($0)) }
+        let bridge = TranscriptHoldingBridge(
+            held: [sessionID: (transcriptHeader(sessionID, epoch: 1), 1, events)])
+        let (client, recorder) = try await makePaired(bridge: bridge)
+
+        await client.send(.fetchTranscript(TranscriptFetch(
+            requestID: "tx-skew", sessionID: sessionID, afterSeq: 0,
+            formatVersion: TranscriptSyncFormat.version + 1)))
+        let event = await recorder.waitFor {
+            if case .transcriptUnavailable(let u) = $0 { return u.requestID == "tx-skew" }
+            return false
+        }
+        guard case .transcriptUnavailable(let unavailable) = event else { return }
+        #expect(unavailable.reason == .unsupportedFormat)
+        #expect(await bridge.fetchCalls == 0)
+
+        // The same session at the supported version still serves — the gate is per-request.
+        await client.send(.fetchTranscript(TranscriptFetch(
+            requestID: "tx-ok", sessionID: sessionID, afterSeq: 0)))
+        let (chunks, complete) = await drainFetch(recorder, requestID: "tx-ok")
+        #expect(chunks.flatMap(\.events).map(\.seq) == [1, 2])
+        #expect(try #require(complete).throughSeq == 2)
+        #expect(await bridge.fetchCalls == 1)
+    }
+
+    /// A mirror-holding peer re-serving what it synced from someone else. The epoch it ships is
+    /// the *mirror header's own* — the generation the copy was taken at — on the completion and
+    /// in the shipped header alike. Re-stamping either with a local counter would let a requester
+    /// verify a stale copy against the wrong generation and stitch it on at reused seqs.
+    @Test func mirrorBackedServeCarriesItsOwnHeaderEpoch() async throws {
+        let sessionID = SessionID(rawValue: "wire-mirror")
+        let mirrorHeader = transcriptHeader(sessionID, epoch: 7)
+        let events = (1...4).map { transcriptEvent(sessionID, UInt64($0)) }
+        let bridge = TranscriptHoldingBridge(held: [sessionID: (mirrorHeader, 7, events)])
+        let (client, recorder) = try await makePaired(bridge: bridge)
+
+        await client.send(.fetchTranscript(TranscriptFetch(
+            requestID: "tx-mirror", sessionID: sessionID, afterSeq: 0)))
+        let (chunks, complete) = await drainFetch(recorder, requestID: "tx-mirror")
+
+        #expect(chunks.flatMap(\.events).map(\.seq) == [1, 2, 3, 4])
+        let done = try #require(complete)
+        #expect(done.revertEpoch == 7)
+        let shipped = try SessionHeader.decodeFromWire(try #require(done.headerJSON))
+        #expect(shipped.revertEpoch == 7)
+        #expect(shipped == mirrorHeader)
+
+        // A top-up off the same mirror keeps the copy's epoch and still omits the header.
+        await client.send(.fetchTranscript(TranscriptFetch(
+            requestID: "tx-mirror-topup", sessionID: sessionID, afterSeq: 2)))
+        let (topup, topupComplete) = await drainFetch(recorder, requestID: "tx-mirror-topup")
+        #expect(topup.flatMap(\.events).map(\.seq) == [3, 4])
+        let topupDone = try #require(topupComplete)
+        #expect(topupDone.headerJSON == nil)
+        #expect(topupDone.revertEpoch == 7)
+    }
+}

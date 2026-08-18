@@ -292,6 +292,96 @@ import Testing
         #expect(replayed == live)
     }
 
+    // MARK: - Render-index port (codec promotion, HYDRANGEA_SDK_DESIGN §5.5)
+
+    private func portHeader() -> SessionHeader {
+        SessionHeader(
+            sessionID: SessionID(rawValue: "t-session"), backend: .claudeCode,
+            worktree: "/tmp/wt", createdAt: Date(timeIntervalSince1970: 1_750_000_000))
+    }
+
+    /// The app factory wires the live render index; the plain initializer — the portable path the
+    /// promoted codec exposes, and the one every mirror writer uses — writes no derived sibling at
+    /// all. The transcript bytes are identical either way: the index is derived, never part of the
+    /// canonical stream.
+    @Test func appOwnedWriterInstallsRenderIndex() async throws {
+        let appURL = tempURL()
+        let plainURL = tempURL()
+        defer {
+            try? FileManager.default.removeItem(at: appURL.deletingLastPathComponent())
+            try? FileManager.default.removeItem(at: plainURL.deletingLastPathComponent())
+        }
+        let kind = AgentEvent.Kind.assistantText(
+            TextChunk(messageID: "m", text: "x", isPartial: false))
+
+        let appWriter = try TranscriptWriter.appOwned(url: appURL, header: portHeader())
+        try await appWriter.append(makeEvent(seq: 0, kind: kind))
+        try await appWriter.close()
+
+        let plainWriter = try TranscriptWriter(url: plainURL, header: portHeader())
+        try await plainWriter.append(makeEvent(seq: 0, kind: kind))
+        try await plainWriter.close()
+
+        #expect(FileManager.default.fileExists(
+            atPath: TranscriptRenderIndex.url(for: appURL).path))
+        #expect(!FileManager.default.fileExists(
+            atPath: TranscriptRenderIndex.url(for: plainURL).path))
+        let appBytes = try Data(contentsOf: appURL)
+        let plainBytes = try Data(contentsOf: plainURL)
+        #expect(appBytes == plainBytes)
+    }
+
+    /// The conditional invalidate on the new-transcript path: before promotion the initializer
+    /// unconditionally dropped a stale derived index whenever the appender could not be built.
+    /// With no port injected there is no index to drop, so a portable writer must leave an
+    /// existing sibling exactly where it found it — on first open and on reopen-for-append alike.
+    @Test func writerWithoutPortNeverTouchesTheIndexFile() async throws {
+        let url = tempURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let indexURL = TranscriptRenderIndex.url(for: url)
+        let sentinel = Data("STALE-INDEX-SENTINEL\n".utf8)
+        try sentinel.write(to: indexURL)
+        let kind = AgentEvent.Kind.assistantText(
+            TextChunk(messageID: "m", text: "x", isPartial: false))
+
+        let writer = try TranscriptWriter(url: url, header: portHeader())
+        try await writer.append(makeEvent(seq: 0, kind: kind))
+        try await writer.close()
+        #expect(try Data(contentsOf: indexURL) == sentinel)
+
+        let resumed = try TranscriptWriter(appendingTo: url, lastSeq: 1)
+        try await resumed.append(makeEvent(seq: 0, kind: kind))
+        try await resumed.close()
+        #expect(try Data(contentsOf: indexURL) == sentinel)
+    }
+
+    /// Revert rewrites every canonical offset, so `truncate(to:header:)` rebuilds the derived index
+    /// through the port and reattaches to it: the reader validates against the retained tail rather
+    /// than the pre-revert sequence.
+    @Test func truncateRebuildsIndexThroughThePort() async throws {
+        let url = tempURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let header = portHeader()
+        let writer = try TranscriptWriter.appOwned(url: url, header: header)
+        var retained: [AgentEvent] = []
+        for text in ["one", "two", "three"] {
+            let appended = try await writer.append(
+                makeEvent(seq: 0, kind: .assistantText(
+                    TextChunk(messageID: text, text: text, isPartial: false))))
+            if retained.count < 2 { retained.append(appended) }
+        }
+        try await writer.truncate(to: retained, header: header)
+        try await writer.close()
+
+        let reader = TranscriptRenderIndex.Reader(transcriptURL: url)
+        let validation = try reader.validate(expectedLastSequence: 2)
+        #expect(validation.header.transcriptID == header.sessionID)
+        let batch = try reader.readReverseBatch(maximumRecords: 10)
+        #expect(batch.records.map(\.sequence) == [1, 2])
+    }
+
     // MARK: - Tool-call coalescing
 
     private func toolEvent(_ seq: UInt64, _ id: String, _ name: String, _ path: String) -> AgentEvent {

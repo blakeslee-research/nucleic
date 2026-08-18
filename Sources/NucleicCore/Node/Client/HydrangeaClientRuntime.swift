@@ -1,13 +1,6 @@
 import Foundation
 import NucleicProtocol
 
-/// Internal ownership choice, snapshotted when the node is constructed. The app integration
-/// derives this once from its launch-snapshotted rollout selector.
-enum HydrangeaNodeClientOwnership: Sendable, Equatable {
-    case compatibilityHook
-    case nodeOwned
-}
-
 /// Permanent transfer transport. It binds directly to the currently committed node client and
 /// never calls through the legacy selector helper.
 actor HydrangeaNodeTransferTransport: HydrangeaTransferTransport {
@@ -47,7 +40,7 @@ actor HydrangeaNodeTransferTransport: HydrangeaTransferTransport {
               await current.runtime.canTransfer(to: deviceID),
               generation?.id == current.id
         else { return nil }
-        let channel = await current.runtime.openCompatibilityTransferChannel(to: deviceID)
+        let channel = await current.runtime.openTransferChannel(to: deviceID)
         guard generation?.id == current.id else {
             if channel != nil { await current.runtime.closeTransferChannel(to: deviceID) }
             return nil
@@ -128,7 +121,7 @@ protocol HydrangeaPeerClientRuntime: Sendable {
         from deviceID: String
     ) async -> AsyncStream<PeerClient.TranscriptFetchUpdate>
     func canTransfer(to deviceID: String) async -> Bool
-    func openCompatibilityTransferChannel(
+    func openTransferChannel(
         to deviceID: String
     ) async -> (any TransferChannel)?
     func closeTransferChannel(to deviceID: String) async
@@ -260,7 +253,7 @@ private struct HydrangeaLivePeerClientRuntime: HydrangeaPeerClientRuntime {
     func canTransfer(to deviceID: String) async -> Bool {
         await client.canTransfer(to: deviceID)
     }
-    func openCompatibilityTransferChannel(
+    func openTransferChannel(
         to deviceID: String
     ) async -> (any TransferChannel)? {
         await client.openTransferChannel(to: deviceID)
@@ -421,6 +414,12 @@ struct HydrangeaPathMonitorFactory: Sendable {
 /// Private app migration ports for data ownership that intentionally remains outside 2b.
 protocol HydrangeaNodeCastMigrationPort: Sendable {
     func subscriptionCursors() async -> [CastCursor]
+    func runnerPresenceSnapshot() async -> [String: RunnerPresence]
+    func publishRunnerPresence(_ presence: RunnerPresence) async
+    func queuedDispatchContexts() async -> [HydrangeaQueuedDispatchContext]
+    func didResolveQueuedDispatches(
+        _ resolutions: [HydrangeaQueuedDispatchResolution]
+    ) async
     func ingest(_ event: PeerClient.PeerCastEvent, from deviceID: String) async
 }
 
@@ -435,6 +434,12 @@ protocol HydrangeaNodeRevertMigrationPort: Sendable {
 
 private struct HydrangeaNoopNodeCastMigrationPort: HydrangeaNodeCastMigrationPort {
     func subscriptionCursors() async -> [CastCursor] { [] }
+    func runnerPresenceSnapshot() async -> [String: RunnerPresence] { [:] }
+    func publishRunnerPresence(_ presence: RunnerPresence) async {}
+    func queuedDispatchContexts() async -> [HydrangeaQueuedDispatchContext] { [] }
+    func didResolveQueuedDispatches(
+        _ resolutions: [HydrangeaQueuedDispatchResolution]
+    ) async {}
     func ingest(_ event: PeerClient.PeerCastEvent, from deviceID: String) async {}
 }
 
@@ -457,6 +462,11 @@ struct HydrangeaNodeClientDependencies: Sendable {
         HydrangeaNoopNodeCastMigrationPort()
     var revertMigrationPort: any HydrangeaNodeRevertMigrationPort =
         HydrangeaNoopNodeRevertMigrationPort()
+    /// Borrowed, never constructed (HYDRANGEA_SDK_DESIGN §3.2): the app owns the single
+    /// `TranscriptMirrorStore` for the process lifetime and hands it in only when the node is to
+    /// own mirroring. `nil` — the default — means no mirror policy is constructed for the
+    /// generation at all, so mirroring stays exactly where it is.
+    var mirrorStore: TranscriptMirrorStore?
 
     static let live = HydrangeaNodeClientDependencies()
 }

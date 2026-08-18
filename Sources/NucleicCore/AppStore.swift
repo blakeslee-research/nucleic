@@ -581,59 +581,6 @@ struct WorkerTokenTally: Sendable, Equatable {
 /// `SessionController` per live session, observing each one's canonical event
 /// stream to keep the observable summaries + open transcript current. The UI binds
 /// to this and sends intents; it never touches a backend or git directly.
-enum HydrangeaDurabilityRoute: Sendable, Equatable {
-    case compatibilityService
-    case node
-}
-
-actor HydrangeaCompatibilityProductionGate {
-    private var accepting = true
-    private var inFlight = 0
-    private var drainWaiters: [CheckedContinuation<Void, Never>] = []
-
-    func withProducingLease<Result: Sendable>(
-        owner: HydrangeaOwnerDeviceIDProvider,
-        _ operation: @escaping @Sendable @MainActor () async -> Result
-    ) async -> Result? {
-        guard accepting, owner.isResolved() else { return nil }
-        inFlight += 1
-        defer { finishProducingLease() }
-        return await operation()
-    }
-
-    func pauseAndDrain() async {
-        accepting = false
-        guard inFlight > 0 else { return }
-        await withCheckedContinuation { drainWaiters.append($0) }
-    }
-
-    func resume() { accepting = true }
-    func isAccepting() -> Bool { accepting }
-
-    private func finishProducingLease() {
-        inFlight -= 1
-        guard inFlight == 0 else { return }
-        let waiters = drainWaiters
-        drainWaiters.removeAll()
-        for waiter in waiters { waiter.resume() }
-    }
-}
-
-struct HydrangeaRoutedTransferHandle: Sendable {
-    let channel: any TransferChannel
-    private let closeOperation: @Sendable () async -> Void
-
-    init(
-        channel: any TransferChannel,
-        close: @escaping @Sendable () async -> Void
-    ) {
-        self.channel = channel
-        self.closeOperation = close
-    }
-
-    func close() async { await closeOperation() }
-}
-
 @MainActor
 @Observable
 public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
@@ -766,7 +713,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             if openHostID != nil {
                 remoteSessionTask?.cancel()
                 remoteSessionTask = nil
-                Task { [weak self] in await self?.routedPeerCloseRemoteSession() }
+                Task { [weak self] in await self?.hydrangeaNodeClientLease?.closeRemoteSession() }
             }
             openHostID = nil
             // The display throttle belongs to the chat that was open when it was armed. A
@@ -1327,6 +1274,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     public var homeDraft: String = ""
 
     private let database: any SessionMetadataStore
+    /// The required parked-dispatch dependency exposed to both the current app scheduler and the
+    /// node delegate. It remains closed until startup import and reconciliation verify exactly.
+    public nonisolated let hydrangeaDispatchStore: any MeshDispatchPersisting
+    nonisolated let hydrangeaDispatchImporter: MeshDispatchImporter
+    nonisolated let hydrangeaDispatchServingGate: StartupGatedMeshDispatchStore
+    @ObservationIgnored private var hydrangeaDispatchPreparationTask: Task<String?, Never>?
     private let worktrees: any WorktreeManaging
     private let backendFactory: BackendFactory
     private let transcriptsDir: URL
@@ -1435,34 +1388,6 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     var transcriptSyncCoordinator: TranscriptSyncCoordinator?
     var transcriptSyncTicker: Task<Void, Never>?
 
-    /// The Hydrangea data layer (docs/HYDRANGEA_SHARDING.md) — mandatory, always-on (D17): shards
-    /// every enrolled project's session state into the local store on a cadence, and
-    /// replicates to the mesh when peers exist. A sibling of the transcript mirror root.
-    /// Keychain escrow is bound on Darwin only (Linux runners receive keys via the credential
-    /// mesh, phase 5); tests construct their own `HydrangeaService` with nil escrow.
-    @ObservationIgnored lazy var compatibilityHydrangeaService: HydrangeaService = {
-        precondition(
-            hydrangeaDurabilityRoute == .compatibilityService,
-            "The app compatibility Hydrangea service is unavailable under node durability")
-        let seam = HydrangeaDurabilityEscrowSeam.live
-        let owner = hydrangeaOwnerDeviceIDProvider
-        return HydrangeaService(
-            root: hydrangeaDurabilityStoreRoot,
-            escrow: seam.escrow,
-            recover: seam.recover,
-            ownerDeviceID: {
-                guard let value = owner.value() else {
-                    preconditionFailure(
-                        "Hydrangea production bypassed the resolved owner-device gate")
-                }
-                return value
-            })
-    }()
-    /// The compatibility producer's drive loop (§6.4) — started once on launch
-    /// (`startCompatibilityHydrangeaProducer`),
-    /// independent of the mesh: a mesh of one still snapshots locally.
-    private var hydrangeaTicker: Task<Void, Never>?
-
     /// Autoship merge queue: serializes per-target merges of finished autoship sessions.
     /// Created here; its integrator + status observer are wired in `activateConflictArbitration`.
     private let mergeQueue = MergeQueue()
@@ -1549,15 +1474,6 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// outcome, invalidated by any release (the held set shrinks), and pruned each pass to
     /// sessions actually holding locks so a stale entry can't outlive a full release + re-acquire.
     private var reconcileStillHeld: [SessionID: (fingerprint: String, held: Set<String>)] = [:]
-    /// A wire-arbitrated session's origin (HYDRANGEA_SHARDING §17.5): the device running it and
-    /// the project its request named. This is how the authority attributes ledger events for
-    /// a session it has no controller for — and why the waiter-reap check must not cull such
-    /// sessions as "gone" (their liveness is their own host's concern).
-    struct RemoteLockSession: Sendable, Equatable {
-        let deviceID: String
-        let projectUUID: UUID
-    }
-    private var remoteLockSessions: [SessionID: RemoteLockSession] = [:]
     /// The release-reconcile loop; nil when nothing holds a lock (LOCKING §4.4).
     private var lockReconcileTask: Task<Void, Never>?
     /// Re-check cadence for `reconcileLocks` — a slow backstop, since release is also event-driven
@@ -1683,22 +1599,17 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// connected iPhone via `SyncHost`, which consumes this stream. Set lazily on the first
     /// `hostBroadcasts()` call; `broadcast(_:)` is a no-op until then.
     private var syncBroadcastContinuation: AsyncStream<HostBroadcast>.Continuation?
-    /// Immutable process-host rollout selection. Every AppStore-backed executable resolves the
-    /// same precedence at construction, before any lifecycle entry point can run.
-    public let hydrangeaNodeRollout: HydrangeaNodeRollout
-    let hydrangeaDurabilityRoute: HydrangeaDurabilityRoute
     let hydrangeaOwnerDeviceIDProvider = HydrangeaOwnerDeviceIDProvider()
-    let compatibilityHydrangeaProductionGate = HydrangeaCompatibilityProductionGate()
     @ObservationIgnored var hydrangeaNode: HydrangeaNode?
     @ObservationIgnored var hydrangeaNodeEventsTask: Task<Void, Never>?
-    @ObservationIgnored var hydrangeaNodeDurabilityCompatibilityPort:
-        HydrangeaNodeDurabilityCompatibilityPort?
+    @ObservationIgnored var hydrangeaDurabilityPort:
+        HydrangeaNodeDurabilityPort?
     @ObservationIgnored var hydrangeaDurabilityDiagnostics =
         HydrangeaDurabilityDiagnostics(state: .off)
-    /// The restricted client surface handed to the app by the committed generation. Under
-    /// `.client` the node owns `PeerClient`, so every app-side read/send goes through this lease
-    /// instead of the (permanently nil) `peerClient` property.
-    @ObservationIgnored var hydrangeaNodeClientLease: HydrangeaNodeClientCompatibilityLease?
+    /// The restricted client surface handed to the app by the committed generation. The node
+    /// owns `PeerClient`, so every app-side read/send goes through this lease — the app holds
+    /// no dialer of its own.
+    @ObservationIgnored var hydrangeaNodeClientLease: HydrangeaNodeClientLease?
     /// Last client state folded from the node's client diagnostics, so a repeated snapshot (the
     /// node republishes on every presence update) doesn't re-log a transition that didn't happen.
     @ObservationIgnored var hydrangeaNodeClientState: HydrangeaClientState = .off
@@ -1732,19 +1643,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     #if canImport(Network)
     private var syncLANListener: LANListener?
     #endif
-    private var syncTailnetListener: TailnetListener?
     private var syncRelayListener: RelayListener?
-    /// Bonjour browser for sibling Macs (mesh LAN reconnect) — resolves a peer's live endpoint by
-    /// fingerprint so `PeerClient` can redial a Mac that relaunched onto a new OS-assigned port
-    /// without waiting for a stored-hint refresh. Runs only while the LAN method is active.
-    #if canImport(Network)
-    private var syncLANBrowser: LANBrowser?
-    /// Watches this Mac's network path and nudges the mesh dialer to re-plan transports the moment
-    /// the link changes (Wi-Fi ⇄ cellular/wired), so a peer connection stuck on a now-dead LAN socket
-    /// re-forms over the tailnet immediately instead of waiting out TCP keepalive. Rides the sync
-    /// server lifecycle alongside the peer client.
-    private var meshPathMonitor: MeshPathMonitor?
-    #endif
     /// The host's relay account (mesh P2): PoP enrollment + membership minting. Built when
     /// the sync server starts with the Hydrangea method enabled; nil otherwise —
     /// the membership provider passed to `SyncHost` reads it, so it mints only while the
@@ -1802,8 +1701,6 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// instant the real session is registered — or left in place carrying `failure` if creation
     /// failed. `nil` at every other moment.
     public private(set) var openPendingNewChat: PendingNewChat?
-    /// Debounce for `publishRunnerPresence` (presence publishes on change, never as a heartbeat).
-    var presencePublishTask: Task<Void, Never>?
     /// The session's shared composer draft as other devices left it (mesh composer streaming) —
     /// folded from `composer.typing` casts, *other* devices only (this device's own entries are
     /// skipped, so it never locks itself or re-adopts its own text). An `editing` entry locks the
@@ -1827,21 +1724,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// Cached repo-identity descriptors (root commit / normalized remote are stable; probing is
     /// a git round-trip we don't want on every presence publish).
     var projectDescriptorCache: [ProjectID: ProjectDescriptor] = [:]
-    /// In-flight mesh dispatches awaiting their `chatStarted` ack, keyed by requestID.
-    var chatStartedWaiters: [String: CheckedContinuation<WireChatStarted?, Never>] = [:]
-    /// In-flight dispatch-time clones awaiting their `projectCreated` outcome, keyed by requestID.
-    var projectCreatedWaiters: [String: CheckedContinuation<WireProjectCreated?, Never>] = [:]
     /// The count of chats parked in the durable mesh-dispatch queue (mesh dispatch), for a
     /// Settings/UI "N queued" affordance. Refreshed after enqueue/reconcile.
     public internal(set) var queuedMeshDispatchCount = 0
-    /// Single-flight guard for `retryQueuedMeshDispatches`.
-    var reconcilingDispatches = false
-    /// Hydrangea rebalancing (mesh work queue) — per-session cooldown stamps (a session that just
-    /// moved, or just declined to, isn't re-evaluated for `hydrangeaRebalanceCooldown` seconds),
-    /// the in-flight guard, and the debounced sweep task armed by turn ends + presence changes.
-    var hydrangeaRebalanceLastAttempt: [SessionID: Date] = [:]
-    var hydrangeaRebalancingSessions: Set<SessionID> = []
-    var hydrangeaRebalanceSweepTask: Task<Void, Never>?
     /// This Mac's `ResponderLabel` — its display name plus the short fingerprint of its
     /// identity key — stamped as `decidedBy` on approvals answered here in the local UI. The
     /// fingerprint is stable across launches and matches the one peers see for this host, so
@@ -1871,15 +1756,6 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     public internal(set) var pairingQR: String?
     /// Labels of currently paired devices (for the Settings list).
     public internal(set) var pairedDevices: [PairedDevice] = []
-    /// The Mac-side mesh dialer (mesh P4): keeps outbound connections to paired sibling Macs
-    /// while the sync server runs. Its lifecycle rides `startSyncServer`/`stopSyncServer`.
-    private var peerClient: PeerClient?
-    private var peerPresenceTask: Task<Void, Never>?
-    /// Watches the embedded tailnet node and re-publishes this Mac's dialable addresses to peers
-    /// each time the node reaches `.running` — the node usually finishes starting *after* the first
-    /// address snapshot goes out (which therefore carries no tailnet IP), and its IP can also change
-    /// across a reconnection, so without this a peer never learns where to reach us over the tailnet.
-    private var tailnetAddressTask: Task<Void, Never>?
     /// The shared paired-device store the running sync server + peer dialer both use (mesh "join").
     /// Held here so the roster merge / gossip can read and mutate it. Rides the server lifecycle.
     var syncPairedStore: (any PairedDeviceStore)?
@@ -1895,7 +1771,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// of structural mesh events (peer churn, presence folds, dispatch/rebalance decisions,
     /// transfer phases) the Hydrangea Mesh Viewer window renders live. Fed by `meshDiag` at the
     /// mesh choke points; every record also lands on the "mesh" unified-logging category.
-    public let meshDiagnostics = MeshDiagnosticsLog()
+    public let meshDiagnostics: MeshDiagnosticsLog
 
     /// Everything the hydrashell agent shell emitted, per session (HydrashellEventLog.swift) — the Hydrashell Viewer
     /// panel's source. Fed at the top of `observeShellEvent`, so it holds *every* kind, including
@@ -2050,10 +1926,6 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// Single-flight guard for `reconcileSupersededMacIdentities` — it tombstones + reconciles,
     /// which re-enters the mesh-refresh path; the guard keeps two overlapping calls from racing.
     private var reconcilingSupersededIdentities = false
-    /// Compatibility-route transfer runtime. `.replicationProducer` owns the corresponding
-    /// runtime inside `HydrangeaNode`; every earlier selector keeps this one byte-equivalent.
-    private var _compatibilityTransferEngine: HydrangeaTransferEngine?
-    private let compatibilityTransferClaimAuthority = HydrangeaTransferClaimAuthority()
     /// App-owned state retained only while the DTO transfer engine holds a source lease. The
     /// controller is detached synchronously before lease acquisition can suspend; a pre-commit
     /// release restores this exact state, while either committed outcome tears it down for good.
@@ -3093,7 +2965,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     // MARK: - Git remotes end
 
     public init(
-        database: any SessionMetadataStore,
+        database: any SessionMetadataStore & MeshDispatchPersisting,
         worktrees: any WorktreeManaging,
         transcriptsDir: URL,
         containerManager: ContainerManager? = nil,
@@ -3110,19 +2982,27 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         now: @escaping @Sendable () -> Date = { Date() },
         backendFactory: @escaping BackendFactory
     ) {
-        let hydrangeaNodeRollout = HydrangeaNodeRollout.resolve(
-            override: Self.hydrangeaNodeRolloutOverride)
-        self.hydrangeaNodeRollout = hydrangeaNodeRollout
-        switch hydrangeaNodeRollout {
-        case .legacy, .server, .client:
-            self.hydrangeaDurabilityRoute = .compatibilityService
-        case .replicationProducer:
-            self.hydrangeaDurabilityRoute = .node
-        }
+        self.meshDiagnostics = MeshDiagnosticsLog(debugLogRoot: NucleicPaths.logsDirectory)
+        let hydrangeaRoot = transcriptsDir.deletingLastPathComponent()
+            .appendingPathComponent("carbon", isDirectory: true)
+            .appendingPathComponent("hydrangea", isDirectory: true)
+        let primaryDispatchStore = FileMeshDispatchStore(
+            directory: hydrangeaRoot.appendingPathComponent("dispatch", isDirectory: true))
+        let importMarkers = HydrangeaImportMarkerStore(
+            directory: hydrangeaRoot.appendingPathComponent("settings", isDirectory: true))
+        let legacyDispatchStore: any MeshDispatchPersisting = database
+        let dispatchImporter = MeshDispatchImporter(
+            legacy: legacyDispatchStore, node: primaryDispatchStore, markers: importMarkers)
+        let dualWriteDispatchStore = DualWriteMeshDispatchStore(
+            primary: primaryDispatchStore, legacy: legacyDispatchStore)
+        let dispatchServingGate = StartupGatedMeshDispatchStore(store: dualWriteDispatchStore)
+        self.hydrangeaDispatchImporter = dispatchImporter
+        self.hydrangeaDispatchServingGate = dispatchServingGate
+        self.hydrangeaDispatchStore = dispatchServingGate
         self.database = database
-        // Same `database as? …` shape the cast store uses: a metadata store that doesn't persist
-        // shell events just leaves the Hydrashell Viewer in-memory-only (docs/HYDRASHELL.md §9.4). The explicit
-        // injection keeps the transcript-readiness ordering deterministically testable.
+        // Hydrashell persistence remains an unrelated optional capability: a metadata store that
+        // doesn't persist shell events leaves the Viewer in-memory-only (docs/HYDRASHELL.md §9.4).
+        // The explicit injection keeps transcript-readiness ordering deterministically testable.
         self.hydrashellEvents = hydrashellEventLog ?? HydrashellEventLog(store: database as? HydrashellEventPersisting)
         self.worktrees = worktrees
         self.transcriptsDir = transcriptsDir
@@ -4070,7 +3950,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         pendingApprovals: [ApprovalRequest] = []
     ) -> SessionController? {
         let url = URL(fileURLWithPath: session.transcriptPath)
-        guard let writer = try? TranscriptWriter(
+        guard let writer = try? TranscriptWriter.appOwned(
             appendingTo: url, lastSeq: events.last?.seq ?? session.lastSeq,
             initialHistory: events)
         else { return nil }  // transcript file gone — skip (reconcile would clean it up)
@@ -5045,7 +4925,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             try await database.deleteProject(id: id)
             // Drop any chats parked in the durable mesh-dispatch queue for this project (mesh
             // dispatch) — the repo they'd run is gone.
-            try? await meshDispatchStore?.removeMeshDispatches(projectID: id)
+            try? await hydrangeaDispatchStore.removeMeshDispatches(projectID: id)
             await refreshQueuedDispatchCount()
             projectDescriptorCache[id] = nil
             // The project's knowledge graph is its own artifact in its own data directory, so it
@@ -6276,45 +6156,28 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // project's lock ledger, and fence landing-driven releases on this device holding the
         // landed content (trivially satisfied on the landing host — §17.4).
         //
-        // These three are the only route-conditional collaborators; `setIntegrator`,
-        // `setLockEventHandler`, `setReapCheck` and the observer task below are app-owned on both
-        // routes. Under `.node` the app installs BOOTSTRAPS that the node's lock authority
-        // overwrites when its producer goes live, because `HydrangeaLockManager`'s collaborators
-        // have load-bearing "unset" defaults — an unset `fenceCheck` means every fence is
-        // *satisfied*, which would hand files to a waiter on a device that doesn't hold the
-        // content. Reading the route once here is safe: `hydrangeaDurabilityRoute` is a `let` and
-        // `activateMergeQueue()` runs once at launch.
-        switch hydrangeaDurabilityRoute {
-        case .compatibilityService:
-            await lockManager.setUpdateOnGrant { [weak self] sid, files in
-                guard let self else { return .clean }
-                return await self.runUpdateOnGrant(sid, files: files)
-            }
-            await lockManager.setLedgerAppend { [weak self] record in
-                await self?.appendLockLedgerRecord(record)
-            }
-            await lockManager.setFenceCheck { [weak self] heads in
-                guard let self else { return true }
-                return await self.hydrangeaLockFenceSatisfied(heads)
-            }
-        case .node:
-            // Preparation is the one bootstrap that is *semantically identical* to what replaces
-            // it: the node routes `setUpdateOnGrant` through the durability delegate, whose
-            // implementation calls this very method. Clobbering in either order is harmless.
-            await lockManager.setUpdateOnGrant { [weak self] sid, files in
-                guard let self else { return .clean }
-                return await self.runUpdateOnGrant(sid, files: files)
-            }
-            // No ledger until the node's producer runs — byte-equivalent to today's
-            // `guard await selectedHydrangeaProducerIsRunning() else { return }`.
-            await lockManager.setLedgerAppend { _ in }
-            // FAIL CLOSED, and never `{ _ in true }` or left unset: an unsatisfied fence parks the
-            // path in `releasing`, so the lock stays effectively held until the node answers for
-            // real. This is exactly today's `.node` behaviour — `port.lockFenceSatisfied(…) ?? false`
-            // with a nil port — expressed without the port. It is not self-clearing, so the node
-            // pumps `recheckFences()` right after installing its own (§13.2).
-            await lockManager.setFenceCheck { _ in false }
+        // These three are BOOTSTRAPS that the node's lock authority overwrites when its producer
+        // goes live, because `HydrangeaLockManager`'s collaborators have load-bearing "unset"
+        // defaults — an unset `fenceCheck` means every fence is *satisfied*, which would hand
+        // files to a waiter on a device that doesn't hold the content. `setIntegrator`,
+        // `setLockEventHandler`, `setReapCheck` and the observer task below are app-owned outright.
+        //
+        // Preparation is the one bootstrap that is *semantically identical* to what replaces
+        // it: the node routes `setUpdateOnGrant` through the durability delegate, whose
+        // implementation calls this very method. Clobbering in either order is harmless.
+        await lockManager.setUpdateOnGrant { [weak self] sid, files in
+            guard let self else { return .clean }
+            return await self.runUpdateOnGrant(sid, files: files)
         }
+        // No ledger until the node's producer runs — byte-equivalent to the retired
+        // `guard await selectedHydrangeaProducerIsRunning() else { return }`.
+        await lockManager.setLedgerAppend { _ in }
+        // FAIL CLOSED, and never `{ _ in true }` or left unset: an unsatisfied fence parks the
+        // path in `releasing`, so the lock stays effectively held until the node answers for
+        // real. This is exactly the retired `port.lockFenceSatisfied(…) ?? false` with a nil port,
+        // expressed without the port. It is not self-clearing, so the node pumps
+        // `recheckFences()` right after installing its own (§13.2).
+        await lockManager.setFenceCheck { _ in false }
         guard mergeQueueObserver == nil else { return }
         let stream = await mergeQueue.updates()
         mergeQueueObserver = Task { [weak self] in
@@ -6929,110 +6792,21 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     }
 
     private func selectedHydrangeaProducerIsRunning() async -> Bool {
-        switch hydrangeaDurabilityRoute {
-        case .compatibilityService:
-            guard hydrangeaTicker != nil,
-                  hydrangeaOwnerDeviceIDProvider.isResolved()
-            else { return false }
-            return await compatibilityHydrangeaProductionGate.isAccepting()
-        case .node:
-            return await hydrangeaNodeDurabilityCompatibilityPort?.producerIsRunning() ?? false
-        }
+        return await hydrangeaDurabilityPort?.producerIsRunning() ?? false
     }
 
     private func produceHydrangeaSessionHistoryNow(
         _ input: HydrangeaService.SessionInput
     ) async -> HydrangeaHead? {
-        switch hydrangeaDurabilityRoute {
-        case .compatibilityService:
-            guard hydrangeaTicker != nil else { return nil }
-            return await compatibilityHydrangeaProductionGate.withProducingLease(
-                owner: hydrangeaOwnerDeviceIDProvider
-            ) { [weak self] in
-                guard let self else { return nil }
-                return await self.compatibilityHydrangeaService.produceSessionHistoryNow(input)
-            } ?? nil
-        case .node:
-            return await hydrangeaNodeDurabilityCompatibilityPort?.produceSessionHistoryNow(input)
-        }
+        return await hydrangeaDurabilityPort?.produceSessionHistoryNow(input)
     }
 
     private func produceHydrangeaBaseHistoryNow(
         _ input: HydrangeaService.ProjectInput,
         branch: String?
     ) async -> HydrangeaHead? {
-        switch hydrangeaDurabilityRoute {
-        case .compatibilityService:
-            guard hydrangeaTicker != nil else { return nil }
-            return await compatibilityHydrangeaProductionGate.withProducingLease(
-                owner: hydrangeaOwnerDeviceIDProvider
-            ) { [weak self] in
-                guard let self else { return nil }
-                return await self.compatibilityHydrangeaService.produceBaseHistoryNow(
-                    input, branch: branch)
-            } ?? nil
-        case .node:
-            return await hydrangeaNodeDurabilityCompatibilityPort?.produceBaseHistoryNow(
-                input, branch: branch)
-        }
-    }
-
-    /// `HydrangeaLockManager.setLedgerAppend` collaborator: publish one lock-table mutation to
-    /// the owning project's lock ledger (§17.2). No-op until the Hydrangea producer runs (the
-    /// same `hydrangeaTicker` gate as turn-boundary snapshots), and for domains that don't
-    /// resolve to an enrolled control project.
-    ///
-    /// Reached only under `.compatibilityService`: `activateMergeQueue()` installs this as the
-    /// `setLedgerAppend` collaborator on that route alone, and under `.node` the authority's own
-    /// `appendLedgerRecord` replaces it. Kept compiled and correct so the selector remains a
-    /// rollback.
-    private func appendLockLedgerRecord(_ record: HydrangeaLockLedgerRecord) async {
-        guard await selectedHydrangeaProducerIsRunning() else { return }
-        guard let project = await lockLedgerProject(for: record) else { return }
-        // A wire-arbitrated session's events carry the device actually running it (§17.2
-        // `deviceID`); local sessions default to this host inside `appendLockEvent`.
-        let origin = record.session.flatMap { remoteLockSessions[$0]?.deviceID }
-        _ = await compatibilityHydrangeaProductionGate.withProducingLease(
-            owner: hydrangeaOwnerDeviceIDProvider
-        ) { [weak self] in
-            guard let self else { return }
-            await self.compatibilityHydrangeaService.appendLockEvent(
-                record, project: project, sessionDeviceID: origin)
-        }
-    }
-
-    /// The control project owning a lock domain: resolved via the record's session — a local
-    /// controller, or a wire-arbitrated session's recorded origin (§17.5) — else by scanning
-    /// live sessions for one sharing the domain.
-    private func lockLedgerProject(for record: HydrangeaLockLedgerRecord) async -> HydrangeaService.ProjectInput? {
-        if let sid = record.session {
-            if let controller = controllers[sid] {
-                let session = await controller.session
-                guard let project = projectsByID[session.projectID], project.isNucleicControlled
-                else { return nil }
-                return hydrangeaProjectInput(for: project)
-            }
-            if let remote = remoteLockSessions[sid] {
-                return projectInput(forHydrangeaUUID: remote.projectUUID)
-            }
-        }
-        for (_, controller) in controllers {
-            let session = await controller.session
-            guard lockDomain(for: session)?.ref == record.domain.ref,
-                let project = projectsByID[session.projectID]
-            else { continue }
-            return hydrangeaProjectInput(for: project)
-        }
-        return nil
-    }
-
-    /// The local project whose Hydrangea identity is `uuid` (the reverse of
-    /// `hydrangeaProjectInput`), restricted to control projects — the only ones with a ledger.
-    private func projectInput(forHydrangeaUUID uuid: UUID) -> HydrangeaService.ProjectInput? {
-        for project in projects where project.isNucleicControlled {
-            if let input = hydrangeaProjectInput(for: project), input.uuid == uuid { return input }
-        }
-        return nil
+        return await hydrangeaDurabilityPort?.produceBaseHistoryNow(
+            input, branch: branch)
     }
 
     /// The lock authority for a project's domains when it is ANOTHER mesh host (§17.3):
@@ -7041,22 +6815,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// writer). nil ⇒ this host arbitrates locally: it authored the ledger, or none exists
     /// yet (bootstrap makes the first host to lock the authority, §17.3).
     private func remoteLockAuthority(projectUUID: UUID) async -> String? {
-        switch hydrangeaDurabilityRoute {
-        case .compatibilityService:
-            let key = HydrangeaStreamKey(
-                projectUUID: projectUUID, stream: .lock, sessionID: nil)
-            guard let head = await compatibilityHydrangeaService.store.heads(
-                projectUUID: projectUUID)[key],
-                let manifest = try? await compatibilityHydrangeaService.store.manifest(
-                    id: head.manifestID, projectUUID: projectUUID),
-                manifest.ownerDeviceID != syncHostID
-            else { return nil }
-            return manifest.ownerDeviceID
-        case .node:
-            // The node's authority reads the same replicated ledger head; it resolves the local
-            // device id itself, from the provider the runtime was installed with.
-            return await hydrangeaNode?.lockRemoteAuthority(projectUUID: projectUUID)
-        }
+        // The node's authority reads the replicated ledger head; it resolves the local device id
+        // itself, from the provider the runtime was installed with.
+        return await hydrangeaNode?.lockRemoteAuthority(projectUUID: projectUUID)
     }
 
     /// Whether `sessionID` is a wire-arbitrated session this host is the authority for (§17.5) —
@@ -7064,18 +6825,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// `lockWaiterIsDead(_:)`. Such a session has no local controller BY DESIGN, so without the
     /// exemption both sweeps read "no controller" as "dead" and free a remote editor's files.
     ///
-    /// Route-conditional because the origin record moved, not because the answer differs: under
-    /// `.compatibilityService` this is exactly the `remoteLockSessions[sid] != nil` both callers
-    /// used to inline, against the same map written by the same wire trio. Under `.node` that map
-    /// is never populated — the bridge adapter routes acquires to the node — so asking it there
-    /// would silently answer "not remote" for every remote session.
+    /// The node is the only record: the bridge adapter routes acquires there, so the app holds no
+    /// wire-session state of its own to consult.
     private func hydrangeaLockSessionIsRemote(_ sessionID: SessionID) async -> Bool {
-        switch hydrangeaDurabilityRoute {
-        case .compatibilityService:
-            return remoteLockSessions[sessionID] != nil
-        case .node:
-            return await hydrangeaNode?.lockSessionIsRemote(sessionID) ?? false
-        }
+        return await hydrangeaNode?.lockSessionIsRemote(sessionID) ?? false
     }
 
     /// Route a lock release to wherever the session's locks actually live: the remote
@@ -7096,10 +6849,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 let domain = lockDomain(for: session),
                 let authority = await remoteLockAuthority(projectUUID: input.uuid)
             {
-                if await routedPeerHydrangeaLockRelease(
+                if await hydrangeaNodeClientLease?.hydrangeaLockRelease(
                     projectUUID: input.uuid, domainRef: domain.ref,
                     sessionID: sessionID.rawValue, paths: paths,
-                    requiredHeads: requiredHeads, from: authority) {
+                    requiredHeads: requiredHeads, from: authority) == true {
                     return
                 }
                 lockLog.notice("LOCKTRACE proxy-release unreachable authority=\(authority, privacy: .public) session=\(sessionID.rawValue, privacy: .public)")
@@ -7113,24 +6866,6 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         } else {
             await lockManager.releaseAll(sessionID, requiredHeads: requiredHeads)
         }
-    }
-
-    /// `HydrangeaLockManager.setFenceCheck` collaborator (§17.4 stage 2): does this device hold
-    /// the landed content — chains persisted, packs applied, refs fast-forwarded? The repo
-    /// map is snapshotted here (main actor) so the fence itself runs unisolated.
-    ///
-    /// Reached only under `.compatibilityService` — `activateMergeQueue()` installs it there, and
-    /// under `.node` the app installs the fail-closed bootstrap that the authority's
-    /// `fenceSatisfied` replaces.
-    private func hydrangeaLockFenceSatisfied(_ heads: [HydrangeaHead]) async -> Bool {
-        var rootsByUUID: [UUID: String] = [:]
-        for project in projects {
-            guard let input = hydrangeaProjectInput(for: project) else { continue }
-            rootsByUUID[input.uuid] = input.rootPath
-        }
-        let roots = rootsByUUID
-        let fence = compatibilityHydrangeaService.makeLockFence(repoPath: { roots[$0] })
-        return await fence.satisfied(heads)
     }
 
     /// §17.4 stage-1 publication input: produce — synchronously, at the landing site, before
@@ -7194,12 +6929,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         guard let project = projectsByID[projectID],
             let input = hydrangeaProjectInput(for: project)
         else { return nil }
-        switch hydrangeaDurabilityRoute {
-        case .compatibilityService:
-            return await compatibilityHydrangeaService.lockFold(projectUUID: input.uuid)
-        case .node:
-            return await hydrangeaNode?.diagnostics.lockFold(projectUUID: input.uuid)
-        }
+        return await hydrangeaNode?.diagnostics.lockFold(projectUUID: input.uuid)
     }
 
     /// Update-on-grant hook for the LockManager (LOCKING §4.5): bring a just-granted session's
@@ -7566,7 +7296,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // A dead session stops asking; the authority's own reap/lifecycle paths clear its
             // remote record (its wire waiter, if parked, resolves when this connection drops).
             if await lockWaiterIsDead(sessionID) { return ArbitrationOutcome(.cancelled) }
-            let outcome = await routedPeerHydrangeaLockAcquire(
+            let outcome = await hydrangeaNodeClientLease?.hydrangeaLockAcquire(
                 projectUUID: projectUUID, domainRef: domain.ref,
                 sessionID: sessionID.rawValue, paths: files, from: authority,
                 onQueued: { [weak self] in
@@ -10384,7 +10114,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             .appendingPathComponent("transcript.jsonl")
         let header = SessionHeader(
             sessionID: sessionID, backend: backendID, worktree: worktreePath, createdAt: now())
-        let writer = try TranscriptWriter(url: transcriptURL, header: header)
+        let writer = try TranscriptWriter.appOwned(url: transcriptURL, header: header)
 
         // Drop any composer attachments into the new working tree and fold their paths into the
         // first prompt — done before the turn starts so the opening message references them. A
@@ -11839,7 +11569,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // without this the approval bar silently no-ops for a remote session.
         if let hostID = openHostID {
             markApprovalAnswered(id)
-            await routedPeerRespondRemoteApproval(id, decision, on: hostID)
+            await hydrangeaNodeClientLease?.respondRemoteApproval(id, decision, on: hostID)
             return
         }
         guard let sessionID = openSessionID else { return }
@@ -11866,7 +11596,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         if let hostID = openHostID, let sessionID = openSessionID {
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return }
-            await routedPeerSendRemoteInput(
+            await hydrangeaNodeClientLease?.sendRemoteInput(
                 AgentInput(text: trimmed), to: sessionID, on: hostID)
             return
         }
@@ -12033,7 +11763,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     public func interruptOpenSession() async {
         // A remote (peer Mac) session runs on its owner — interrupt it there (mesh session sync).
         if let hostID = openHostID, let sessionID = openSessionID {
-            _ = await routedPeerSendCommand(.interrupt(sessionID), to: hostID)
+            _ = await hydrangeaNodeClientLease?.sendCommand(.interrupt(sessionID), to: hostID)
             return
         }
         guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
@@ -12204,9 +11934,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         _ make: (SessionID) -> ClientMsg, onSent: () -> Void
     ) async -> Bool {
         guard let hostID = openHostID, let sessionID = openSessionID else { return false }
-        if await routedPeerSendCommand(make(sessionID), to: hostID) {
+        if await hydrangeaNodeClientLease?.sendCommand(make(sessionID), to: hostID) == true {
             onSent()
-            _ = await routedPeerSendCommand(.listSessions, to: hostID)
+            _ = await hydrangeaNodeClientLease?.sendCommand(.listSessions, to: hostID)
         } else {
             lastError = "\(openSession?.title ?? "That chat")’s Mac isn’t reachable right now — nothing was changed."
         }
@@ -12278,11 +12008,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// (`listSessions` is a v1 verb whose reply replaces the mirrored list). Surfaces the
     /// failure when the peer isn't reachable instead of pretending the verb landed.
     private func sendToPeer(_ msg: ClientMsg, host hostID: String, about title: String) async {
-        guard await routedPeerSendCommand(msg, to: hostID) else {
+        guard await hydrangeaNodeClientLease?.sendCommand(msg, to: hostID) == true else {
             lastError = "“\(title)”’s Mac isn’t reachable right now — nothing was changed."
             return
         }
-        _ = await routedPeerSendCommand(.listSessions, to: hostID)
+        _ = await hydrangeaNodeClientLease?.sendCommand(.listSessions, to: hostID)
     }
 
     /// Start a new chat in a project that lives on a peer Mac (mesh session sync) — the same
@@ -12294,14 +12024,14 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         model: String? = nil, effort: String? = nil, auto: Bool = false
     ) async {
         guard let hostID = project.hostID else { return }
-        guard await routedPeerSendCommand(.startChat(StartChatRequest(
+        guard await hydrangeaNodeClientLease?.sendCommand(.startChat(StartChatRequest(
             projectID: project.id, message: message, model: model, effort: effort,
-            auto: auto)), to: hostID) else {
+            auto: auto)), to: hostID) == true else {
             lastError = "\(project.hostLabel ?? "That Mac") isn’t reachable right now — the chat wasn’t started."
             return
         }
-        _ = await routedPeerSendCommand(.listSessions, to: hostID)
-        _ = await routedPeerSendCommand(.listDashboard, to: hostID)
+        _ = await hydrangeaNodeClientLease?.sendCommand(.listSessions, to: hostID)
+        _ = await hydrangeaNodeClientLease?.sendCommand(.listDashboard, to: hostID)
     }
 
     /// Manually mark a chat "Done" from the sidebar — the recovery action for a chat stuck
@@ -13917,20 +13647,16 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // starts a foreground overflow rather than duplicating the whole history through
         // `subscribe(sinceSeq: 0)`. Relay-only opens skip this bulk-mirror path and retain the live
         // subscription fallback below (proactive transcript payloads deliberately avoid relay).
-        let directCandidates = meshPeers
-            .filter { $0.connected && $0.transport != nil && $0.transport != .relay }
-            .map(\.deviceID)
-        if let coordinator = transcriptSyncCoordinator, let ownerSummary,
-           !directCandidates.isEmpty
-        {
-            await coordinator.prioritize(.init(
+        // The node holds the peer snapshot the candidate list is derived from — including the
+        // relay exclusion — so the app hands over the open and awaits the settle. Mirroring inert
+        // / no direct candidate returns immediately.
+        if let ownerSummary {
+            await hydrangeaNode?.prioritizeMirror(.init(
                 sessionID: sessionID, lastSeq: ownerSummary.lastSeq,
-                revertEpoch: ownerSummary.revertEpoch, archived: ownerSummary.archived,
-                ownerDeviceID: deviceID), candidates: directCandidates)
-            guard !Task.isCancelled, openSessionID == sessionID, openHostID == deviceID else {
-                return
-            }
+                revertEpoch: ownerSummary.revertEpoch,
+                archived: ownerSummary.archived, ownerDeviceID: deviceID))
         }
+        guard !Task.isCancelled, openSessionID == sessionID, openHostID == deviceID else { return }
         let mirrorDiverged: Bool
         if let ownerEpoch {
             let heldEpoch = await mirrorStore.heldEpoch(sessionID)
@@ -13949,8 +13675,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // Seeding happens above this guard on purpose: with no sync server running (or none yet
         // at launch) the mirror is all we have, and returning before the seed left the pane blank
         // for a session whose full history is sitting on disk.
-        let stream = await routedPeerOpenRemoteSession(
+        let stream = await hydrangeaNodeClientLease?.openRemoteSession(
             sessionID, on: deviceID, sinceSeq: seededSeq)
+            ?? AsyncStream { $0.finish() }
         for await update in stream {
             guard !Task.isCancelled,
                   openSessionID == sessionID, openHostID == deviceID else { break }
@@ -15876,6 +15603,46 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         await startSyncServer()
     }
 
+    /// Replay durable primary intent, copy or reconcile the legacy rollback queue, and only then
+    /// open the injected store to schedulers and the node delegate. A failed exact verification is
+    /// retried by the next start attempt and never exposes a partially imported queue.
+    @discardableResult
+    func prepareHydrangeaDispatchStore() async -> Bool {
+        if await hydrangeaDispatchServingGate.isServingEnabled() { return true }
+
+        let task: Task<String?, Never>
+        if let inFlight = hydrangeaDispatchPreparationTask {
+            task = inFlight
+        } else {
+            let importer = hydrangeaDispatchImporter
+            let servingGate = hydrangeaDispatchServingGate
+            let started = Task { () -> String? in
+                let imported = await importer.importIfNeeded()
+                guard imported.completed else {
+                    return "import verification failed (read \(imported.rowsRead), wrote "
+                        + "\(imported.recordsWritten), already present \(imported.alreadyPresent))"
+                }
+                let reconciled = await importer.reconcileParkedDispatches()
+                guard reconciled.completed else {
+                    return "rollback reconciliation failed (legacy \(reconciled.legacyRows), "
+                        + "node \(reconciled.nodeRows))"
+                }
+                await servingGate.enableServing()
+                return nil
+            }
+            hydrangeaDispatchPreparationTask = started
+            task = started
+        }
+
+        if let failure = await task.value {
+            lastError = "Couldn't prepare the Hydrangea dispatch queue: \(failure)"
+            meshDiag(.dispatch, level: .warning,
+                "dispatch queue startup verification failed", detail: failure)
+            return false
+        }
+        return true
+    }
+
     /// Start advertising + listening for remote clients (SYNC §3.1) on **every** connection
     /// method the Settings checkboxes enable — LAN (Bonjour + TCP) and/or the user's
     /// tailnet — merged by `CompositeSyncListener`. A method that fails to start degrades
@@ -15884,219 +15651,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// node login for seconds, and a toggle-off or method change during that window is
     /// honored at the commit point).
     public func startSyncServer(additionalListeners: [any SyncListener] = []) async {
-        switch hydrangeaDurabilityRoute {
-        case .compatibilityService:
-            // Headless hosts call this entry directly, so compatibility production ownership is
-            // selected here rather than only from the GUI's resume path.
-            // Claim bootstrap is the launch barrier: no durability reader starts before every
-            // crash-durable transfer row is visible to synchronous app guards.
-            do {
-                _ = try await compatibilityTransferEngine().start()
-            } catch {
-                lastError = "Couldn't rebuild session-transfer claims: \(error.localizedDescription)"
-                return
-            }
-            startCompatibilityHydrangeaProducer()
-        case .node:
-            break  // `node.start()` below is the sole producer owner.
-        }
-        switch hydrangeaNodeRollout {
-        case .legacy:
-            await legacyStartSyncServer(additionalListeners: additionalListeners)
-        case .server, .client, .replicationProducer:
-            let node = hydrangeaNodeForStart(additionalListeners: additionalListeners)
-            await node.restartTransports(resolvedHydrangeaTransportSelection())
-            await node.start()
-            await foldHydrangeaNode(snapshot: await node.diagnostics.serverSnapshot())
-        }
-    }
-
-    private func legacyStartSyncServer(additionalListeners: [any SyncListener] = []) async {
-        guard syncHost == nil, !syncStartInFlight else {
-            // A follow-up start while one is already in flight supersedes any stop that raced
-            // in between (restartIfRunning's stop→start pair landing mid-start): the in-flight
-            // start re-reads the method set at its commit point, so clearing the stop flag
-            // lets it commit with the new settings instead of abandoning — which previously
-            // left the server off while every toggle said on.
-            if syncStartInFlight { syncStopRequested = false }
-            return
-        }
-        syncStartInFlight = true
-        defer {
-            syncStartInFlight = false
-            syncStopRequested = false
-        }
-        if syncHostName == "Mac" { syncHostName = Host.current().localizedName ?? "Mac" }
-        let identity = Self.hydrangeaLegacyIdentityLoaderOverride?()
-            ?? HostIdentityStore.loadOrCreate()
-        syncHostID = identity.hostID
-        hydrangeaOwnerDeviceIDProvider.install(identity.hostID)
-        await compatibilityHydrangeaProductionGate.resume()
-        // Persist paired-device pins to disk so they survive a sync-server restart (notably a
-        // canary auto-update relaunch); an in-memory store forgot every phone on each launch,
-        // which broke reconnects with an unrecoverable "handshake closed" (see FilePairedDeviceStore).
-        let store = FilePairedDeviceStore(
-            url: transcriptsDir.deletingLastPathComponent()
-                .appendingPathComponent("paired-devices.json"))
-        syncPairedStore = store
-        // Out-of-band approval push (docs/PUSH_SETUP.md §4), active only when the relay
-        // is configured — a runtime setting (env vars first, then the same-named defaults
-        // keys the Settings UI writes). Relay-only by design: the APNS key stays in
-        // Worker secrets, never on a user's machine.
-        let pushRelay = PushRelayConfig.resolve().map { PushRelayClient(config: $0) }
-        let host = SyncHost(
-            identity: identity, bridge: self, store: store, pushRelay: pushRelay,
-            relayMembership: { [weak self] deviceID in
-                await self?.mintRelayMembership(for: deviceID)
-            })
-
-        while true {
-            var enabled = SyncTransportSetting.resolveEnabled()
-            // Cloud lock-screen approvals (SyncedSettings.resolveApprovalsViaCloud) require this
-            // Mac to be reachable in the relay room, so force the Hydrangea data-path
-            // on whenever the account opted in — the macOS Settings checkbox locks to match, and
-            // the phone routes Live-Activity approvals relay-first.
-            if UserDefaults.standard.bool(forKey: SyncedSettings.resolveApprovalsViaCloudKey) {
-                enabled.insert(.relay)
-            }
-            var health: [SyncTransportHint: String] = [:]
-            var children: [(transport: SyncTransportHint, listener: any SyncListener)] = []
-
-            // Kick the relay bring-up off first so its network legs (enroll + token mints +
-            // the room WebSocket, each individually bounded) overlap the tailnet/LAN bring-up
-            // below instead of serializing after them — an unreachable relay must cost the
-            // start at most its own deadline, never hold LAN/tailnet hostage.
-            var relayStart: Task<(RelayAccess, RelayListener, String?), Never>?
-            if enabled.contains(.relay) {
-                relayStart = Task { [identity] in
-                    await self.startRelayListener(identity: identity)
-                }
-            }
-
-            if enabled.contains(.tailnet) {
-                do {
-                    let tailnetListener = try await startTailnetListener()
-                    syncTailnetListener = tailnetListener
-                    children.append((.tailnet, tailnetListener))
-                } catch {
-                    tailnetStatus = await TailnetNode.shared.status.label
-                    // A half-started node must not outlive its failed start — nothing
-                    // else would own (or ever stop) it.
-                    await TailnetNode.shared.stop()
-                    health[.tailnet] = "Tailscale: \(error.localizedDescription)"
-                }
-            }
-            #if canImport(Network)
-            if enabled.contains(.lan) {
-                // Reuse last launch's LAN port so a sibling Mac's stored `lanHint` survives our
-                // relaunch/update. The OS otherwise assigns a fresh ephemeral port each launch, which
-                // stranded peers dialing our now-dead old port (they only relearn a port over a live
-                // connection — and after a coordinated update, none exists to bootstrap from).
-                let lanListener = LANListener(
-                    preferredPort: Self.preferredLANPort(),
-                    identityFingerprint: identity.fingerprint)
-                syncLANListener = lanListener
-                children.append((.lan, lanListener))
-            }
-            #endif
-            if let relayStart {
-                // The listener joins the composite even when its first connect failed — it
-                // keeps redialing from start() (launch-time churn is transient) and reports
-                // through relayStatusChanged; only the status row records the miss.
-                let (access, relayListener, initialFailure) = await relayStart.value
-                relayAccess = access
-                syncRelayListener = relayListener
-                children.append((.relay, relayListener))
-                if let initialFailure { health[.relay] = initialFailure }
-            }
-            guard !children.isEmpty || !additionalListeners.isEmpty else {
-                syncTransportHealth = health
-                lastError = "Couldn't start remote access: "
-                    + (health.values.first ?? "no connection methods are enabled.")
-                return
-            }
-
-            // Child start failures inside the composite (e.g. the LAN port) degrade to a
-            // status row, matching the tailnet handling above. The callback fires on the
-            // sync host's executor mid-`start`, so it records into a locked box the commit
-            // point below reads — not directly into observable state (ordering race).
-            let transports = children.map(\.transport)
-            let listeners = children.map(\.listener) + additionalListeners
-            let startFailures = TransportFailureBox()
-            let listener: any SyncListener = listeners.count == 1
-                ? listeners[0]
-                : CompositeSyncListener(listeners) { index, error in
-                    // Supplemental listeners (currently hostd's loopback renderer endpoint) are
-                    // not user-selectable remote transports, so they have no Settings health row.
-                    // Their owner checks their published endpoint after this start completes.
-                    guard index < transports.count else { return }
-                    startFailures.record(transports[index], "\(error.localizedDescription)")
-                }
-
-            // Release whatever this pass brought up without committing it.
-            func abandon() async {
-                listener.stop()
-                syncRelayListener?.stop()
-                #if canImport(Network)
-                syncLANListener = nil
-                #endif
-                syncTailnetListener = nil
-                syncRelayListener = nil
-                relayAccess = nil
-                if children.contains(where: { $0.transport == .tailnet }) {
-                    await TailnetNode.shared.stop()
-                    tailnetStatus = nil
-                }
-            }
-            if syncStopRequested {  // toggled off while the start was in flight
-                await abandon()
-                return
-            }
-            if SyncTransportSetting.resolveEnabled() != enabled {  // methods changed mid-start
-                await abandon()
-                continue
-            }
-            do {
-                try await host.start(listener: listener)
-                // A stop may also have landed during the host.start suspension — honoring
-                // it only before that await would commit a server the user turned off
-                // (with its child-listener refs already cleared by stopSyncServer).
-                if syncStopRequested {
-                    await host.stop()
-                    await abandon()
-                    return
-                }
-                syncHost = host
-                syncListener = listener
-                let failed = startFailures.snapshot()
-                for (transport, message) in failed {
-                    health[transport] = "\(transport.label): \(message)"
-                }
-                var inactive = Set(failed.keys)
-                // The relay's first connect may have lost its launch race (it keeps
-                // redialing) — or won it between the miss and this commit, in which case
-                // the recovery callback was already superseded by this snapshot.
-                if let relayListener = syncRelayListener, health[.relay] != nil {
-                    if relayListener.isConnected {
-                        health[.relay] = nil
-                    } else {
-                        inactive.insert(.relay)
-                    }
-                }
-                syncActiveTransports = Set(transports).subtracting(inactive)
-                syncTransportHealth = health
-                syncRunning = true
-                meshDiag(.peer, "mesh service started",
-                    detail: syncActiveTransports.map(\.label).sorted().joined(separator: ", "))
-                await refreshPairedDevices()
-                await startPeerClient(identity: identity, store: store, host: host)
-            } catch {
-                await abandon()
-                syncTransportHealth = health
-                lastError = "Couldn't start remote access: \(error)"
-            }
-            return
-        }
+        guard await prepareHydrangeaDispatchStore() else { return }
+        let node = hydrangeaNodeForStart(additionalListeners: additionalListeners)
+        await node.restartTransports(resolvedHydrangeaTransportSelection())
+        await node.start()
+        await foldHydrangeaNode(snapshot: await node.diagnostics.serverSnapshot())
     }
 
     /// Enroll with the Hydrangea Relay (X25519 proof-of-possession, mesh P2) and open
@@ -16621,7 +16180,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // Fan out: this host's other connected clients, then the peers this device dials
         // (each applies-then-propagates; replays no-op, so the wave terminates).
         await syncHost?.broadcastCredentialRevocation(fresh, excluding: excludingDevice)
-        await routedPeerPushCredentialRevocation(fresh)
+        await hydrangeaNodeClientLease?.pushCredentialRevocation(fresh)
         // The implicit ack: every device sees the provider row flip via the status push.
         await rebroadcastAgentAuthStatus()
     }
@@ -16749,377 +16308,22 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// finds the node already registered and just binds its listener. A no-op while a sync
     /// start is already in flight (that path brings the node up itself).
     public func startTailnetNode() async {
-        switch hydrangeaNodeRollout {
-        case .legacy:
-            await legacyStartTailnetNode()
-        case .server, .client, .replicationProducer:
-            await hydrangeaNodeForStart(additionalListeners: [])
-                .restartTransports(resolvedHydrangeaTransportSelection())
-        }
-    }
-
-    private func legacyStartTailnetNode() async {
-        guard TailnetSupport.isBuiltIn, !syncStartInFlight else { return }
-        syncTransportHealth[.tailnet] = nil
-        do {
-            try await bringUpTailnetNode()
-        } catch {
-            tailnetStatus = await TailnetNode.shared.status.label
-            // A half-started node must not linger — nothing else owns it while remote
-            // access is off.
-            await TailnetNode.shared.stop()
-            syncTransportHealth[.tailnet] = "Tailscale: \(error.localizedDescription)"
-        }
+        await hydrangeaNodeForStart(additionalListeners: [])
+            .restartTransports(resolvedHydrangeaTransportSelection())
     }
 
     /// Spin the standalone tailnet node down when the user disables the Tailnet method while
     /// remote access is off. A no-op once remote access is running — the sync server owns the
     /// node's lifecycle then, and `stopSyncServer` tears it down.
     public func stopTailnetNode() async {
-        switch hydrangeaNodeRollout {
-        case .legacy:
-            await legacyStopTailnetNode()
-        case .server, .client, .replicationProducer:
-            await hydrangeaNodeForStart(additionalListeners: [])
-                .restartTransports(resolvedHydrangeaTransportSelection())
-        }
-    }
-
-    private func legacyStopTailnetNode() async {
-        guard !syncRunning, syncTailnetListener == nil else { return }
-        await TailnetNode.shared.stop()
-        tailnetStatus = nil
-        tailnetLoginURL = nil
-        syncTransportHealth[.tailnet] = nil
+        await hydrangeaNodeForStart(additionalListeners: [])
+            .restartTransports(resolvedHydrangeaTransportSelection())
     }
 
     public func stopSyncServer() async {
-        switch hydrangeaNodeRollout {
-        case .legacy:
-            await legacyStopSyncServer()
-        case .server, .client, .replicationProducer:
-            guard let hydrangeaNode else { return }
-            await hydrangeaNode.stop()
-            await foldHydrangeaNode(snapshot: await hydrangeaNode.diagnostics.serverSnapshot())
-        }
-    }
-
-    private func legacyStopSyncServer() async {
-        // A start may be mid-flight (node login); it checks this at its commit point and
-        // abandons what it brought up.
-        if syncStartInFlight { syncStopRequested = true }
-        let hadTailnet = syncTailnetListener != nil
-        resolveMacPairing(false)  // a confirm can't outlive the server it arrived on
-        peerPresenceTask?.cancel()
-        peerPresenceTask = nil
-        cloudTombstonePruneTask?.cancel()
-        cloudTombstonePruneTask = nil
-        cloudPeerDisconnectedSince = [:]
-        tailnetAddressTask?.cancel()
-        tailnetAddressTask = nil
-        transcriptSyncTicker?.cancel()
-        transcriptSyncTicker = nil
-        transcriptSyncCoordinator = nil
-        // Hydrangea: replication dies with the mesh; the producer keeps running (mandatory, D17
-        // — a mesh of one still snapshots locally).
-        compatibilityHydrangeaService.deactivateReplication()
-        await peerClient?.stop()
-        peerClient = nil
-        meshPeers = []
-        #if canImport(Network)
-        syncLANBrowser?.stop()
-        syncLANBrowser = nil
-        meshPathMonitor?.stop()
-        meshPathMonitor = nil
-        #endif
-        await syncHost?.stop()
-        syncHost = nil
-        syncPairedStore = nil
-        lastGossipedRoster = nil
-        syncListener = nil
-        #if canImport(Network)
-        syncLANListener = nil
-        #endif
-        syncTailnetListener = nil
-        syncRelayListener = nil
-        relayAccess = nil
-        syncActiveTransports = []
-        syncTransportHealth = [:]
-        if syncRunning { meshDiag(.peer, "mesh service stopped") }
-        syncRunning = false
-        pairingQR = nil
-        if hadTailnet {
-            await TailnetNode.shared.stop()
-            tailnetStatus = nil
-        }
-    }
-
-    func stopHydrangeaNodeClientSlice() async {
-        syncStopRequested = true
-        peerPresenceTask?.cancel()
-        peerPresenceTask = nil
-        cloudTombstonePruneTask?.cancel()
-        cloudTombstonePruneTask = nil
-        cloudPeerDisconnectedSince = [:]
-        tailnetAddressTask?.cancel()
-        tailnetAddressTask = nil
-        transcriptSyncTicker?.cancel()
-        transcriptSyncTicker = nil
-        transcriptSyncCoordinator = nil
-        // Hydrangea: replication dies with the mesh; the producer keeps running (mandatory, D17
-        // — a mesh of one still snapshots locally).
-        compatibilityHydrangeaService.deactivateReplication()
-        await peerClient?.stop()
-        peerClient = nil
-        meshPeers = []
-        #if canImport(Network)
-        syncLANBrowser?.stop()
-        syncLANBrowser = nil
-        meshPathMonitor?.stop()
-        meshPathMonitor = nil
-        #endif
-        lastGossipedRoster = nil
-    }
-
-    /// Bring up the mesh dialer alongside the sync server (mesh P4): this Mac is a host to
-    /// its phones *and* a client of its paired sibling Macs, sharing one identity and one
-    /// paired-device store across both roles. `host` is the just-committed `SyncHost` — the
-    /// commit token: if a `stopSyncServer` raced our post-commit awaits (`syncHost` is no longer
-    /// this one), the client we built is orphaned, so we stop it instead of publishing it.
-    func startPeerClient(
-        identity: DeviceIdentity, store: any PairedDeviceStore, host: SyncHost
-    ) async {
-        // Bonjour rediscovery for sibling Macs (mesh LAN reconnect), live only while the LAN method
-        // is up. Lets the dialer find a peer that relaunched onto a new OS-assigned port before any
-        // stored hint refreshes — the direct-LAN counterpart to the relay's off-LAN healing.
-        var discovery: (any PeerLANBrowsing)?
-        #if canImport(Network)
-        if syncActiveTransports.contains(.lan) {
-            let browser = LANBrowser()
-            browser.start()
-            syncLANBrowser = browser
-            discovery = browser
-        }
-        #endif
-        let client = PeerClient(
-            identity: identity, store: store, dialer: MacPeerDialer(),
-            config: PeerClient.Config(
-                deviceID: identity.hostID, deviceLabel: syncHostName,
-                releaseChannel: releaseChannel,
-                // Advertise this device's mesh kind on outbound dials — `.cloud` for a runner
-                // (nucleicd sets `meshSelfKind`), `.mac` otherwise (docs/HYDRANGEA_RUNNER.md §3).
-                selfKind: meshSelfKind,
-                // Offer this device as an AFM executor to peers it dials (HYDRANGEA_RUNNER §5)
-                // — how a Mac serves a runner's mesh intelligence queue. Nil ⇒ never advertised.
-                intelligenceProfile: meshIntelligenceProfile,
-                // Hydrangea replication (HYDRANGEA_SHARDING §5.1): every Mac/runner mirrors
-                // (mandatory, D17); runners are always-on ⇒ pinned into replica sets (D4).
-                mirrorsHydrangea: true,
-                alwaysOn: meshSelfKind == .cloud),
-            discovery: discovery)
-        // Route a peer Mac's gossiped roster into the app's single merge path (mesh "join").
-        await client.setMeshRosterHandler { [weak self] push, deviceID in
-            await self?.mergeMeshRoster(push, from: deviceID)
-        }
-        // Adopt a runner-pool credential a peer shares (HYDRANGEA_RUNNER item 4), newest wins.
-        await client.setRunnerPoolCredentialHandler { [weak self] credential in
-            await self?.mergeRunnerPoolCredential(credential)
-        }
-        // Credential mesh, device side (HYDRANGEA_RUNNER §6, item 5): answer a runner peer's
-        // requests from this Mac's own Keychain/store credentials, and land a mirrored-back
-        // rotation. Reads happen on the credential provider (host id = provenance).
-        let credentialDeviceID = identity.hostID
-        await client.setCredentialHandlers(
-            manifest: {
-                CredentialProvider(deviceID: credentialDeviceID).manifest()
-            },
-            seal: { need in
-                CredentialProvider(deviceID: credentialDeviceID).sealedEnvelope(for: need)
-            },
-            landUpdate: { [weak self] envelope in
-                let landed = CredentialProvider(deviceID: credentialDeviceID).landUpdate(envelope)
-                if !landed.isEmpty {
-                    await self?.noteCredentialUpdateLanded(landed)
-                }
-            },
-            landRevocation: { [weak self] tombstones, deviceID in
-                // A peer landed a mesh-wide deletion — clear our copy + propagate onward
-                // (the apply path no-ops on a replay, so gossip loops terminate).
-                await self?.receiveCredentialRevocation(tombstones, from: deviceID)
-            })
-        // Execute delegated intelligence jobs a runner peer pushes (HYDRANGEA_RUNNER §5):
-        // render the shared template on this Mac's provider (AFM in the app; the heuristic
-        // default answers with an error result, so the runner falls back immediately).
-        await client.setIntelligenceExecutor { [weak self] request in
-            let provider: any IntelligenceProviding =
-                await self?.intelligence ?? HeuristicIntelligence()
-            return await IntelligenceDelegateExecutor.execute(request, provider: provider)
-        }
-        // Mesh casting: subscribe every dialed peer with cursors covering ALL origins we hold
-        // (any holder tops up any origin), and route what arrives into the single ingest path
-        // (dedup + re-broadcast of fresh rows only).
-        await client.setCastHandlers(
-            cursors: { [weak self] in
-                await self?.castSubscribeCursors() ?? []
-            },
-            ingest: { [weak self] event, deviceID in
-                await self?.ingestPeerCasts(event, from: deviceID)
-            })
-        // Transcript revert/undo (full-transcript mesh sync): when a peer reverts a session, drop
-        // the reverted tail from any mirror we hold for it so a later open doesn't re-seed it.
-        await client.setRevertHandler { [weak self] sessionID, throughSeq, revertEpoch, deviceID in
-            await self?.applyPeerRevert(
-                sessionID, throughSeq: throughSeq, revertEpoch: revertEpoch, from: deviceID)
-        }
-        // Mesh dispatch: route peers' `chatStarted` acks into the requestID correlation map.
-        await client.setChatStartedHandler { [weak self] outcome, _ in
-            await self?.handleChatStarted(outcome)
-        }
-        // Dispatch-time cloning: route peers' `projectCreated` outcomes likewise.
-        await client.setProjectCreatedHandler { [weak self] outcome, _ in
-            await self?.handleProjectCreated(outcome)
-        }
-        // Do all the actor hops on the *local* client first, before publishing it, so a stop
-        // landing in these awaits can't observe (or race) a half-installed peerClient.
-        await client.setLocalAddresses(await currentLocalAddresses())
-        let presenceStream = await client.start()
-        guard syncHost === host, !syncStopRequested else {
-            await client.stop()
-            return
-        }
-        // Commit synchronously — no await between the guard and here.
-        peerClient = client
-        // Mesh dispatch: (re)announce this host's presence card now the mesh is up.
-        publishRunnerPresence()
-        // Full-transcript mesh sync: proactively mirror peers' active-session transcripts so they
-        // open with full history (not a 200-event tail) and can be re-served to a third Mac. The
-        // fetch closure dials the peer through the same client. Mac-only by construction (this is
-        // the Mac authority; phones fetch on demand).
-        let coordinator = TranscriptSyncCoordinator(mirrorStore: mirrorStore) { [weak client] sessionID, afterSeq, deviceID in
-            guard let client else {
-                return AsyncStream<PeerClient.TranscriptFetchUpdate> { $0.finish() }
-            }
-            return await client.fetchTranscript(sessionID, afterSeq: afterSeq, from: deviceID)
-        }
-        transcriptSyncCoordinator = coordinator
-        // Hydrangea replication (HYDRANGEA_SHARDING §8.2): bind the sync coordinator's transport to
-        // this peer client, and route peers' head pushes into it. Relay peers are relay-class
-        // for the §8.4 payload policy; bulk reconcile candidates stay LAN/tailnet-only.
-        compatibilityHydrangeaService.activateReplication(transport: HydrangeaSyncCoordinator.PeerTransport(
-            fetchHeads: { [weak client] peer, project in
-                await client?.fetchHydrangeaHeads(projectUUID: project, from: peer)
-            },
-            fetchManifests: { [weak client] peer, project, ids in
-                await client?.fetchHydrangeaManifests(ids: ids, projectUUID: project, from: peer) ?? [:]
-            },
-            fetchShards: { [weak client] peer, project, ids in
-                await client?.fetchHydrangeaShards(ids: ids, projectUUID: project, from: peer) ?? [:]
-            },
-            transportClass: { [weak self] peer in
-                await self?.hydrangeaTransportClass(of: peer) ?? .direct
-            }))
-        await client.setHydrangeaHeadObserver { [weak self] head, deviceID in
-            await self?.handleHydrangeaHeadPush(head, from: deviceID)
-        }
-        peerPresenceTask = Task { [weak self] in
-            for await peers in presenceStream {
-                guard let self, !Task.isCancelled else { break }
-                self.recordMeshPeerChanges(from: self.meshPeers, to: peers)
-                self.meshPeers = peers
-                // Fold the runner's live sessions under their origin project and warm the cache for
-                // the next cold start (items 1 & 4).
-                self.refreshHydrangeaMirrors()
-                // Rotated-identity cleanup: a disconnected `.cloud` peer can never come back
-                // (per-boot identity rotation), so stamp it and revoke after the grace window —
-                // otherwise the dialer's reconnect loop wake-nudges its dead room forever.
-                self.trackCloudRunnerDisconnects(peers)
-                await self.reconcileTranscriptSync()
-                await self.reconcileHydrangeaSync()
-            }
-        }
-        // Periodic re-scan catches gaps missed between broadcasts / after a transient failure.
-        transcriptSyncTicker = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(90))
-                guard let self, !Task.isCancelled else { break }
-                await self.reconcileTranscriptSync()
-                await self.reconcileHydrangeaSync()
-            }
-        }
-        // The LAN listener binds its port (`.any` → OS-assigned) asynchronously, so the address
-        // snapshot pushed above omits our LAN hint. Once it lands, re-push: our reconnect hellos
-        // then carry the port, and every connected peer gets an `addressUpdate`. Without this a
-        // sibling Mac can never relearn our address after we quit and relaunch onto a fresh
-        // ephemeral port — it keeps dialing our now-dead old port and never reconnects.
-        #if canImport(Network)
-        if syncActiveTransports.contains(.lan) {
-            Task { [weak self] in
-                for _ in 0..<50 {
-                    guard let self, self.syncHost === host else { return }
-                    if self.syncLANListener?.assignedPort != nil { break }
-                    try? await Task.sleep(for: .milliseconds(100))
-                }
-                guard let self, self.syncHost === host else { return }
-                // Persist the live port so the next launch prefers it (stable-hint reconnect).
-                Self.persistLANPort(self.syncLANListener?.assignedPort)
-                await self.peerClient?.setLocalAddresses(await self.currentLocalAddresses())
-            }
-        }
-        #endif
-        // The tailnet counterpart to the LAN re-push above: the tsnet node registers/comes up
-        // asynchronously (a first-run browser login can take a while), so the initial address
-        // snapshot carries no tailnet IP. Watch the node's status and re-publish our addresses each
-        // time it reaches `.running`, so every connected peer's `addressUpdate` finally learns our
-        // tailnet endpoint — without which an off-LAN reconnect has nothing to dial.
-        if syncActiveTransports.contains(.tailnet) {
-            tailnetAddressTask?.cancel()
-            tailnetAddressTask = Task { [weak self] in
-                for await status in await TailnetNode.shared.statusStream() {
-                    guard let self, self.syncHost === host, !Task.isCancelled else { return }
-                    if case .running = status {
-                        await self.peerClient?.setLocalAddresses(await self.currentLocalAddresses())
-                    }
-                }
-            }
-        }
-        // Proactively re-plan the mesh on a network path change (Fix for "connection doesn't re-form
-        // over tailnet after LAN → cellular"): drop connections orphaned by the switch so they redial
-        // over a still-valid path, and re-publish our own addresses (our LAN IP just changed / went
-        // away). Runs off the monitor's queue → bounce onto the main actor to touch `AppStore`.
-        #if canImport(Network)
-        meshPathMonitor?.stop()
-        let monitor = MeshPathMonitor { [weak self] in
-            Task { @MainActor in
-                guard let self, self.syncHost === host else { return }
-                // Kick the Hydrangea room socket to redial now if it's down: a cellular/WAN
-                // device reaches this Mac only while it's holding the relay room, so coming
-                // back online must not leave the room hostless for the redial backoff (up to
-                // 30s) or the watchdog interval.
-                self.syncRelayListener?.networkPathChanged()
-                await self.peerClient?.networkPathChanged()
-                await self.peerClient?.setLocalAddresses(await self.currentLocalAddresses())
-            }
-        }
-        meshPathMonitor = monitor
-        monitor.start()
-        #endif
-    }
-
-    /// UserDefaults key holding the last LAN listener port, so a relaunch can reuse it and keep a
-    /// sibling Mac's stored `lanHint` dialable across the restart. `0`/absent ⇒ let the OS pick.
-    private static let lanPortDefaultsKey = "nucleic.sync.lanPort"
-
-    /// The LAN port to prefer at startup — the one this Mac bound last launch, or `nil` to let the
-    /// OS assign a fresh one (first launch, or after a `.any` fallback that never got persisted).
-    static func preferredLANPort() -> UInt16? {
-        let raw = UserDefaults.standard.integer(forKey: lanPortDefaultsKey)
-        return (raw > 0 && raw <= 65_535) ? UInt16(raw) : nil
-    }
-
-    /// Remember the port the LAN listener actually bound, for next launch to reuse.
-    static func persistLANPort(_ port: UInt16?) {
-        guard let port else { return }
-        UserDefaults.standard.set(Int(port), forKey: lanPortDefaultsKey)
+        guard let hydrangeaNode else { return }
+        await hydrangeaNode.stop()
+        await foldHydrangeaNode(snapshot: await hydrangeaNode.diagnostics.serverSnapshot())
     }
 
     /// Drive one transcript-sync reconcile pass from the current mesh presence. Proactive backfill
@@ -17144,73 +16348,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
 
     // MARK: - Hydrangea (docs/HYDRANGEA_SHARDING.md §15 phase 3 — producer drive + replication glue)
 
-    /// Start the Hydrangea producer loop (idempotent). Hydrangea is mandatory (D17): this runs from
-    /// launch regardless of mesh state — local snapshots alone power the restore browser and
-    /// bound the crash-loss window; replication joins in when the peer client starts.
-    func startCompatibilityHydrangeaProducer() {
-        precondition(hydrangeaDurabilityRoute == .compatibilityService)
-        guard hydrangeaTicker == nil else { return }
-        compatibilityHydrangeaService.onHeadAdvanced = { [weak self] head in
-            // §8.2 step 1: push every locally produced head to connected mirror-capable
-            // clients; mirrors pull-fetch what they lack.
-            self?.broadcast(.hydrangeaHeadAdvanced(head))
-        }
-        compatibilityHydrangeaService.onLockLedgerAdvanced = { [weak self] head in
-            // §17.5: push every lock-ledger append; members chain-sync + re-fold.
-            self?.broadcast(.hydrangeaLockLedgerAdvanced(head))
-        }
-        hydrangeaTicker = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(10))
-                guard let self, !Task.isCancelled else { break }
-                let candidateSessions = await self.hydrangeaCapturableSessionInputs()
-                let projects = self.hydrangeaDurabilityProjectInputs()
-                let capturedAt = self.now()
-                let capture = await self.compatibilityTransferClaimAuthority
-                    .acquireDurabilityCapture(sessionIDs: candidateSessions.map {
-                        SessionID(rawValue: $0.sessionID)
-                    })
-                let granted = Set(capture.sessionIDs.map(\.rawValue))
-                let sessions = candidateSessions.filter { granted.contains($0.sessionID) }
-                _ = await self.compatibilityHydrangeaProductionGate.withProducingLease(
-                    owner: self.hydrangeaOwnerDeviceIDProvider
-                ) { [weak self] in
-                    guard let self else { return }
-                    await self.compatibilityHydrangeaService.tick(
-                        sessions: sessions,
-                        projects: projects,
-                        now: capturedAt)
-                }
-                await self.compatibilityTransferClaimAuthority
-                    .releaseDurabilityCapture(capture)
-            }
-        }
-    }
-
     private func captureHydrangeaSessionAtTurnBoundary(_ sessionID: SessionID) async {
-        switch hydrangeaDurabilityRoute {
-        case .compatibilityService:
-            guard hydrangeaTicker != nil,
-                  let input = await hydrangeaCapturableSessionInputs().first(where: {
-                      $0.sessionID == sessionID.rawValue
-                  })
-            else { return }
-            let capture = await compatibilityTransferClaimAuthority.acquireDurabilityCapture(
-                sessionIDs: [sessionID])
-            guard capture.sessionIDs.contains(sessionID) else {
-                await compatibilityTransferClaimAuthority.releaseDurabilityCapture(capture)
-                return
-            }
-            _ = await compatibilityHydrangeaProductionGate.withProducingLease(
-                owner: hydrangeaOwnerDeviceIDProvider
-            ) { [weak self] in
-                guard let self else { return }
-                await self.compatibilityHydrangeaService.tickSession(input)
-            }
-            await compatibilityTransferClaimAuthority.releaseDurabilityCapture(capture)
-        case .node:
-            await hydrangeaNode?.captureDurabilitySession(sessionID.rawValue)
-        }
+        await hydrangeaNode?.captureDurabilitySession(sessionID.rawValue)
     }
 
     /// The live sessions the producer may capture this pass: worktree-backed, non-terminal,
@@ -17294,9 +16433,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// context at the end — ephemeral and out-of-project chats hold controllers but have no project
     /// row, and they must still be visible as local.
     ///
-    /// Projects are listed **unfiltered** (archived and non-Nucleic-Control alike), matching
-    /// `hydrangeaLockFenceSatisfied`'s root map rather than `hydrangeaDurabilityProjectInputs`'
-    /// archived filter: a fence root must resolve for a project whose sessions still exist.
+    /// Projects are listed **unfiltered** (archived and non-Nucleic-Control alike), rather than
+    /// applying `hydrangeaDurabilityProjectInputs`' archived filter: a fence root must resolve
+    /// for a project whose sessions still exist.
     func hydrangeaLockContextBatch() async -> [HydrangeaLockContext] {
         var projectContexts: [ProjectID: HydrangeaLockProjectContext] = [:]
         for project in projects {
@@ -17427,14 +16566,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// mesh holds, scoped to the members that can actually mirror (Macs + runners, never phones).
     /// Read-only and on demand — the viewer polls it, it never drives production.
     public func hydrangeaStoreSnapshot() async -> HydrangeaStoreSnapshot {
-        switch hydrangeaDurabilityRoute {
-        case .compatibilityService:
-            return await compatibilityHydrangeaService.storeSnapshot(
-                peers: meshPeers.filter { $0.kind.canOwnSessions }.map(\.deviceID))
-        case .node:
-            return await hydrangeaNode?.diagnostics.storeSnapshot()
-                ?? HydrangeaStoreSnapshot(projects: [], blocked: [], peers: [])
-        }
+        return await hydrangeaNode?.diagnostics.storeSnapshot()
+            ?? HydrangeaStoreSnapshot(projects: [], blocked: [], peers: [])
     }
 
     /// The display name for a Hydrangea project UUID — the store keys by UUID, the viewer shows
@@ -17443,224 +16576,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         projects.first { hydrangeaProjectInput(for: $0)?.uuid == uuid }?.name
     }
 
-    /// Reconcile Hydrangea chains against reachable peers (heads are state — §8.2 step 4). Bulk
-    /// backfill stays off the metered relay, exactly like transcript sync.
-    func reconcileHydrangeaSync() async {
-        guard hydrangeaDurabilityRoute == .compatibilityService else { return }
-        let candidates = meshPeers
-            .filter { $0.connected && $0.transport != nil && $0.transport != .relay }
-            .map(\.deviceID)
-        guard !candidates.isEmpty else { return }
-        await compatibilityHydrangeaService.reconcile(peers: candidates)
-    }
-
-    /// A peer pushed a Hydrangea head (§8.2 step 1) — chain-sync it, with the other connected
-    /// members as fallthrough holders.
-    func handleHydrangeaHeadPush(_ head: HydrangeaHead, from deviceID: String) async {
-        guard hydrangeaDurabilityRoute == .compatibilityService else { return }
-        let candidates = meshPeers
-            .filter { $0.connected && $0.deviceID != deviceID }
-            .map(\.deviceID)
-        await compatibilityHydrangeaService.observePeerHead(
-            head, from: deviceID, candidates: candidates)
-        // Newly-synced content may satisfy a pending release fence (§17.4): a lock shown
-        // `releasing — syncing files` clears the moment its heads land here.
-        await lockManager.recheckFences()
-    }
-
     /// The §8.4 transport class of a live peer connection (relay = metered, size-limited).
     func hydrangeaTransportClass(of peer: String) -> HydrangeaSyncCoordinator.TransportClass {
         meshPeers.first(where: { $0.deviceID == peer })?.transport == .relay ? .relay : .direct
-    }
-
-    // MARK: Checkpoint 2c routed peer compatibility
-
-    private func routedPeerSendCommand(_ message: ClientMsg, to deviceID: String) async -> Bool {
-        switch hydrangeaNodeRollout {
-        case .legacy, .server:
-            return await peerClient?.sendCommand(message, to: deviceID) ?? false
-        case .client, .replicationProducer:
-            return await hydrangeaNodeClientLease?.sendCommand(message, to: deviceID) ?? false
-        }
-    }
-
-    private func routedPeerOpenRemoteSession(
-        _ sessionID: SessionID,
-        on deviceID: String,
-        sinceSeq: UInt64?
-    ) async -> AsyncStream<PeerClient.RemoteSessionUpdate> {
-        switch hydrangeaNodeRollout {
-        case .legacy, .server:
-            return await peerClient?.openRemoteSession(
-                sessionID, on: deviceID, sinceSeq: sinceSeq)
-                ?? AsyncStream { $0.finish() }
-        case .client, .replicationProducer:
-            return await hydrangeaNodeClientLease?.openRemoteSession(
-                sessionID, on: deviceID, sinceSeq: sinceSeq)
-                ?? AsyncStream { $0.finish() }
-        }
-    }
-
-    private func routedPeerCloseRemoteSession() async {
-        switch hydrangeaNodeRollout {
-        case .legacy, .server:
-            await peerClient?.closeRemoteSession()
-        case .client, .replicationProducer:
-            await hydrangeaNodeClientLease?.closeRemoteSession()
-        }
-    }
-
-    private func routedPeerSendRemoteInput(
-        _ input: AgentInput,
-        to sessionID: SessionID,
-        on deviceID: String
-    ) async {
-        switch hydrangeaNodeRollout {
-        case .legacy, .server:
-            await peerClient?.sendRemoteInput(input, to: sessionID, on: deviceID)
-        case .client, .replicationProducer:
-            await hydrangeaNodeClientLease?.sendRemoteInput(
-                input, to: sessionID, on: deviceID)
-        }
-    }
-
-    private func routedPeerRespondRemoteApproval(
-        _ id: ApprovalID,
-        _ decision: Decision,
-        on deviceID: String
-    ) async {
-        switch hydrangeaNodeRollout {
-        case .legacy, .server:
-            await peerClient?.respondRemoteApproval(id, decision, on: deviceID)
-        case .client, .replicationProducer:
-            await hydrangeaNodeClientLease?.respondRemoteApproval(id, decision, on: deviceID)
-        }
-    }
-
-    private func routedPeerHydrangeaLockAcquire(
-        projectUUID: UUID,
-        domainRef: String,
-        sessionID: String,
-        paths: [String],
-        from deviceID: String,
-        onQueued: @escaping @Sendable () -> Void
-    ) async -> HydrangeaLockDecisionMsg.Outcome? {
-        switch hydrangeaNodeRollout {
-        case .legacy, .server:
-            return await peerClient?.hydrangeaLockAcquire(
-                projectUUID: projectUUID,
-                domainRef: domainRef,
-                sessionID: sessionID,
-                paths: paths,
-                from: deviceID,
-                onQueued: onQueued)
-        case .client, .replicationProducer:
-            return await hydrangeaNodeClientLease?.hydrangeaLockAcquire(
-                projectUUID: projectUUID,
-                domainRef: domainRef,
-                sessionID: sessionID,
-                paths: paths,
-                from: deviceID,
-                onQueued: onQueued)
-        }
-    }
-
-    private func routedPeerHydrangeaLockRelease(
-        projectUUID: UUID,
-        domainRef: String,
-        sessionID: String,
-        paths: [String]?,
-        requiredHeads: [HydrangeaHead],
-        from deviceID: String
-    ) async -> Bool {
-        switch hydrangeaNodeRollout {
-        case .legacy, .server:
-            return await peerClient?.hydrangeaLockRelease(
-                projectUUID: projectUUID,
-                domainRef: domainRef,
-                sessionID: sessionID,
-                paths: paths,
-                requiredHeads: requiredHeads,
-                from: deviceID) ?? false
-        case .client, .replicationProducer:
-            return await hydrangeaNodeClientLease?.hydrangeaLockRelease(
-                projectUUID: projectUUID,
-                domainRef: domainRef,
-                sessionID: sessionID,
-                paths: paths,
-                requiredHeads: requiredHeads,
-                from: deviceID) ?? false
-        }
-    }
-
-    private func routedPeerReconcile() async {
-        switch hydrangeaNodeRollout {
-        case .legacy, .server:
-            await peerClient?.reconcile()
-        case .client, .replicationProducer:
-            await hydrangeaNodeClientLease?.reconcile()
-        }
-    }
-
-    private func routedPeerRefreshAfterWake(
-        reconnectStaleTransports: Bool = true
-    ) async {
-        switch hydrangeaNodeRollout {
-        case .legacy, .server:
-            guard let peerClient else { return }
-            await peerClient.refreshAfterWake(
-                reconnectStaleTransports: reconnectStaleTransports)
-            await peerClient.setLocalAddresses(await currentLocalAddresses())
-        case .client, .replicationProducer:
-            await hydrangeaNodeClientLease?.refreshAfterWake(
-                reconnectStaleTransports: reconnectStaleTransports)
-        }
-    }
-
-    private func routedPeerPushRoster(_ roster: MeshRosterPush) async {
-        switch hydrangeaNodeRollout {
-        case .legacy, .server:
-            await peerClient?.pushRoster(roster)
-        case .client, .replicationProducer:
-            await hydrangeaNodeClientLease?.pushRoster(roster)
-        }
-    }
-
-    private func routedPeerPushCredentialRevocation(
-        _ tombstones: [CredentialTombstone]
-    ) async {
-        switch hydrangeaNodeRollout {
-        case .legacy, .server:
-            await peerClient?.pushCredentialRevocation(tombstones)
-        case .client, .replicationProducer:
-            await hydrangeaNodeClientLease?.pushCredentialRevocation(tombstones)
-        }
-    }
-
-    private func routedPeerOpenTransferIfCapable(
-        to deviceID: String
-    ) async -> HydrangeaRoutedTransferHandle? {
-        switch hydrangeaNodeRollout {
-        case .legacy, .server:
-            guard let peerClient,
-                  await peerClient.canTransfer(to: deviceID),
-                  let channel = await peerClient.openTransferChannel(to: deviceID)
-            else { return nil }
-            guard self.peerClient === peerClient else {
-                await peerClient.closeTransferChannel(to: deviceID)
-                return nil
-            }
-            return HydrangeaRoutedTransferHandle(channel: channel) {
-                await peerClient.closeTransferChannel(to: deviceID)
-            }
-        case .client, .replicationProducer:
-            guard let lease = hydrangeaNodeClientLease,
-                  let channel = await lease.openTransferChannelIfCapable(to: deviceID)
-            else { return nil }
-            return HydrangeaRoutedTransferHandle(channel: channel) {
-                await lease.closeTransferChannel(to: deviceID)
-            }
-        }
     }
 
     /// Where this Mac can be dialed right now — the LAN listener's live endpoint plus the
@@ -17674,11 +16592,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             lanHint = "\(host):\(port)"
         }
         #endif
-        var tailnetHost: String?
-        if syncActiveTransports.contains(.tailnet), syncTailnetListener != nil {
-            let addrs = await TailnetNode.shared.addresses
-            tailnetHost = addrs?.ip4 ?? addrs?.ip6
-        }
+        // No tailnet hint from here: the node owns its tailnet listener and publishes that address
+        // itself, so this snapshot only carries what the app still binds directly.
+        let tailnetHost: String? = nil
         // The relay room is this host's identity, dialable whenever the method is up.
         let relayRoomID = syncActiveTransports.contains(.relay) && syncRelayListener != nil
             ? syncHostID : nil
@@ -17705,22 +16621,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// pending request's `deviceID` so a stale answer (the request already resolved/withdrawn, or a
     /// different Mac is now pending) is ignored.
     public func respondToMacPairing(deviceID: String, approve: Bool) async {
-        switch hydrangeaNodeRollout {
-        case .legacy:
-            await legacyRespondToMacPairing(deviceID: deviceID, approve: approve)
-        case .server, .client, .replicationProducer:
-            guard pendingMacPairRequest?.deviceID == deviceID,
-                  let requestID = hydrangeaInboundPairingRequestID,
-                  let hydrangeaNode
-            else { return }
-            await hydrangeaNode.respondToInboundPairing(
-                HydrangeaInboundPairingResponse(requestID: requestID, approved: approve))
-        }
-    }
-
-    private func legacyRespondToMacPairing(deviceID: String, approve: Bool) async {
-        guard pendingMacPairRequest?.deviceID == deviceID else { return }
-        resolveMacPairing(approve)
+        guard pendingMacPairRequest?.deviceID == deviceID,
+              let requestID = hydrangeaInboundPairingRequestID,
+              let hydrangeaNode
+        else { return }
+        await hydrangeaNode.respondToInboundPairing(
+            HydrangeaInboundPairingResponse(requestID: requestID, approved: approve))
     }
 
     /// Pair this Mac to a sibling Mac by its pasted `nucleic://pair` link (mesh P4). Throws
@@ -17734,22 +16640,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     }
 
     public func pairPeerMac(code: String) async throws {
-        switch hydrangeaNodeRollout {
-        case .legacy, .server:
-            guard let peerClient else { throw PeerPairError.meshOffline }
-            // Refresh our own dialable addresses before the pairing hello goes out — the LAN port
-            // isn't bound the instant the server starts, so the snapshot from `startPeerClient` may
-            // be stale; by the time the user pastes a link it's live.
-            await peerClient.setLocalAddresses(await currentLocalAddresses())
-            try await peerClient.pair(with: code)
-            await refreshPairedDevices()
-        case .client, .replicationProducer:
-            // The node owns the outbound client: it republishes local addresses, pairs under its
-            // generation, reconciles, reloads the roster and gossips it — then pushes the new
-            // paired-device list back through `nodePairedDevicesChanged`.
-            guard let hydrangeaNode else { throw PeerPairError.meshOffline }
-            _ = try await hydrangeaNode.joinMesh(with: code)
-        }
+        // The node owns the outbound client: it republishes local addresses, pairs under its
+        // generation, reconciles, reloads the roster and gossips it — then pushes the new
+        // paired-device list back through `nodePairedDevicesChanged`.
+        guard let hydrangeaNode else { throw PeerPairError.meshOffline }
+        _ = try await hydrangeaNode.joinMesh(with: code)
     }
 
     /// Begin a pairing window and publish the QR string for the Settings sheet to render.
@@ -17757,50 +16652,14 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// LAN is up (Bonjour is only a fallback), plus the tailnet IP + fixed port when the
     /// tailnet is on — the phone tries LAN first and falls back to the tailnet.
     public func beginPairing() async {
-        switch hydrangeaNodeRollout {
-        case .legacy:
-            await legacyBeginPairing()
-        case .server, .client, .replicationProducer:
-            guard let hydrangeaNode else { return }
-            do {
-                let window = try await hydrangeaNode.openPairingWindow()
-                hydrangeaNodePairingWindowID = window.id
-                pairingQR = window.qrString
-            } catch {
-                lastError = "Couldn't begin pairing: \(error.localizedDescription)"
-            }
+        guard let hydrangeaNode else { return }
+        do {
+            let window = try await hydrangeaNode.openPairingWindow()
+            hydrangeaNodePairingWindowID = window.id
+            pairingQR = window.qrString
+        } catch {
+            lastError = "Couldn't begin pairing: \(error.localizedDescription)"
         }
-    }
-
-    private func legacyBeginPairing() async {
-        guard let syncHost else { return }
-        let tailnetActive = syncActiveTransports.contains(.tailnet) && syncTailnetListener != nil
-        let addrs = tailnetActive ? await TailnetNode.shared.addresses : nil
-        // Relay bootstrap (mesh P2): a membership token minted for a fresh pairing identity,
-        // so the very first connection can ride the relay when no direct path exists. After
-        // the hello, the host re-issues a token bound to the device's real id
-        // (`SyncHost.register` → `relayMembership`). Best-effort — a relay hiccup shouldn't
-        // block LAN pairing.
-        var relay: WireRelayMembership?
-        if syncActiveTransports.contains(.relay), syncRelayListener != nil {
-            let pairingDeviceID = "pair-" + UUID().uuidString.prefix(8).lowercased()
-            relay = await mintRelayMembership(for: pairingDeviceID)
-        }
-        #if canImport(Network)
-        let pairingLANHost = LANAddress.primaryIPv4()
-        let pairingLANPort = syncLANListener?.assignedPort
-        #else
-        let pairingLANHost: String? = nil
-        let pairingLANPort: UInt16? = nil
-        #endif
-        let payload = await syncHost.beginPairing(
-            lanHost: pairingLANHost,
-            lanPort: pairingLANPort,
-            transport: tailnetActive ? .tailnet : .lan,
-            tailnetHost: addrs?.ip4 ?? addrs?.ip6,
-            tailnetPort: tailnetActive ? syncTailnetListener?.port : nil,
-            relay: relay)
-        pairingQR = try? payload.qrString()
     }
 
     /// Arm the one-time PSK used by hostd's owner-only local rendezvous file.
@@ -17817,34 +16676,17 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     }
 
     public func endPairing() async {
-        switch hydrangeaNodeRollout {
-        case .legacy:
-            await legacyEndPairing()
-        case .server, .client, .replicationProducer:
-            guard let hydrangeaNode, let id = hydrangeaNodePairingWindowID else { return }
-            await hydrangeaNode.closePairingWindow(id: id)
-            await foldHydrangeaNode(snapshot: await hydrangeaNode.diagnostics.serverSnapshot())
-        }
-    }
-
-    private func legacyEndPairing() async {
-        await syncHost?.cancelPairing()
-        pairingQR = nil
-        resolveMacPairing(false)  // closing the window answers a pending confirm with "no"
-        await refreshPairedDevices()
+        guard let hydrangeaNode, let id = hydrangeaNodePairingWindowID else { return }
+        await hydrangeaNode.closePairingWindow(id: id)
+        await foldHydrangeaNode(snapshot: await hydrangeaNode.diagnostics.serverSnapshot())
     }
 
     public func revokeDevice(_ deviceID: String) async {
         // Mesh "join" group-wide revoke: tombstone (not just remove) so the death rides gossip and
         // other members drop the device too — and can't re-introduce it. The pin is gone, so its
         // next handshake to us fails `.unauthorized`; it also stops being dialed.
-        switch hydrangeaNodeRollout {
-        case .legacy:
-            await syncHost?.tombstone(deviceID: deviceID)
-        case .server, .client, .replicationProducer:
-            await hydrangeaNode?.revokePairedDevice(id: deviceID)
-        }
-        await routedPeerReconcile()
+        await hydrangeaNode?.revokePairedDevice(id: deviceID)
+        await hydrangeaNodeClientLease?.reconcile()
         // Drop every transcript mirror synced from the revoked device (full-transcript mesh sync)
         // — a single directory removal; we no longer trust or serve its history.
         await mirrorStore.removeSource(deviceID)
@@ -17858,27 +16700,17 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// this Mac's sessions vanish from the others (their connection to us fails its pin check) and
     /// theirs vanish from us. Paired phones are untouched.
     public func leaveMesh() async {
-        // Same rollout split `revokeDevice` uses: past `.legacy` the node owns the paired-device
-        // store and the tombstone path, so the revocation must go through it rather than reaching
-        // around it to `syncHost`.
-        switch hydrangeaNodeRollout {
-        case .legacy:
-            for mac in pairedDevices where mac.kind.canOwnSessions {
-                await syncHost?.tombstone(deviceID: mac.deviceID)
-                await mirrorStore.removeSource(mac.deviceID)  // drop its mirrored transcripts too
-                try? await castStore?.removeCasts(origin: mac.deviceID)  // and its mirrored casts
-            }
-        case .server, .client, .replicationProducer:
-            let departingDeviceIDs = pairedDevices
-                .filter { $0.kind.canOwnSessions }
-                .map(\.deviceID)
-            _ = await hydrangeaNode?.leaveMesh()
-            for deviceID in departingDeviceIDs {
-                await mirrorStore.removeSource(deviceID)
-                try? await castStore?.removeCasts(origin: deviceID)
-            }
+        // Same shape as `revokeDevice`: the node owns the paired-device store and the tombstone
+        // path, so the revocation must go through it rather than reaching around it to `syncHost`.
+        let departingDeviceIDs = pairedDevices
+            .filter { $0.kind.canOwnSessions }
+            .map(\.deviceID)
+        _ = await hydrangeaNode?.leaveMesh()
+        for deviceID in departingDeviceIDs {
+            await mirrorStore.removeSource(deviceID)
+            try? await castStore?.removeCasts(origin: deviceID)
         }
-        await routedPeerReconcile()
+        await hydrangeaNodeClientLease?.reconcile()
         await meshPeersChanged()
     }
 
@@ -17922,59 +16754,19 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// restarts on the fresh identity afterward — every existing pairing QR/relay room is invalidated
     /// regardless, so this is a clean re-mint (fresh identity, empty roster), not a silent bounce.
     public func resetHydrangeaMeshConfig() async {
-        switch hydrangeaNodeRollout {
-        case .legacy:
-            await compatibilityHydrangeaProductionGate.pauseAndDrain()
-            hydrangeaOwnerDeviceIDProvider.invalidate()
-            await legacyResetHydrangeaMeshConfig()
-        case .server, .client:
-            await compatibilityHydrangeaProductionGate.pauseAndDrain()
-            hydrangeaOwnerDeviceIDProvider.invalidate()
-            let node = hydrangeaNodeForStart(additionalListeners: [])
-            for device in pairedDevices {
-                await mirrorStore.removeSource(device.deviceID)
-                try? await castStore?.removeCasts(origin: device.deviceID)
-            }
-            pairedDevices = []
-            RelayRoomCredentialStore.clear()
-            syncHostID = nil
-            await node.resetIdentityAndPairings()
-            await node.start()
-            await foldHydrangeaNode(snapshot: await node.diagnostics.serverSnapshot())
-            await compatibilityHydrangeaProductionGate.resume()
-        case .replicationProducer:
-            let node = hydrangeaNodeForStart(additionalListeners: [])
-            for device in pairedDevices {
-                await mirrorStore.removeSource(device.deviceID)
-                try? await castStore?.removeCasts(origin: device.deviceID)
-            }
-            pairedDevices = []
-            RelayRoomCredentialStore.clear()
-            syncHostID = nil
-            // The node closes and drains its own producing leases before invalidating the shared
-            // owner provider, then reopens the same service after loading the replacement ID.
-            await node.resetIdentityAndPairings()
-            await node.start()
-            await foldHydrangeaNode(snapshot: await node.diagnostics.serverSnapshot())
-        }
-    }
-
-    private func legacyResetHydrangeaMeshConfig() async {
-        await stopSyncServer()
+        let node = hydrangeaNodeForStart(additionalListeners: [])
         for device in pairedDevices {
             await mirrorStore.removeSource(device.deviceID)
             try? await castStore?.removeCasts(origin: device.deviceID)
         }
         pairedDevices = []
-        let pairedDeviceStoreURL = transcriptsDir.deletingLastPathComponent()
-            .appendingPathComponent("paired-devices.json")
-        try? FileManager.default.removeItem(at: pairedDeviceStoreURL)
-        HostIdentityStore.reset()
         RelayRoomCredentialStore.clear()
         syncHostID = nil
-        // Hydrangea is mandatory, so bring it straight back up on the fresh identity — there's no
-        // longer a toggle for the user to turn it back on.
-        await startSyncServer()
+        // The node closes and drains its own producing leases before invalidating the shared
+        // owner provider, then reopens the same service after loading the replacement ID.
+        await node.resetIdentityAndPairings()
+        await node.start()
+        await foldHydrangeaNode(snapshot: await node.diagnostics.serverSnapshot())
     }
 
     /// Collects per-transport start failures from `CompositeSyncListener`, which reports on
@@ -18046,14 +16838,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         set.insert(.relay)
         SyncTransportSetting.saveEnabled(set)
         guard syncRunning else { return }
-        switch hydrangeaNodeRollout {
-        case .legacy:
-            Task { await self.stopSyncServer(); await self.startSyncServer() }
-        case .server, .client, .replicationProducer:
-            Task {
-                await self.hydrangeaNode?.restartTransports(
-                    self.resolvedHydrangeaTransportSelection())
-            }
+        Task {
+            await self.hydrangeaNode?.restartTransports(
+                self.resolvedHydrangeaTransportSelection())
         }
     }
 
@@ -18444,7 +17231,7 @@ extension AppStore: SyncHostBridge {
         guard syncHost != nil else { return }
         await refreshPairedDevices()
         await reconcileSupersededMacIdentities()
-        await routedPeerReconcile()
+        await hydrangeaNodeClientLease?.reconcile()
         // Mesh "join": membership/addresses changed → gossip the current roster to every connected
         // member so they converge without waiting for a reconnect. Deduped so an unchanged roster
         // doesn't re-push (breaks a re-gossip ping-pong).
@@ -18467,7 +17254,7 @@ extension AppStore: SyncHostBridge {
         // in its room immediately for cellular/WAN devices, rather than waiting out the redial
         // backoff. A no-op when the socket survived the wake (leaves the healthy one in place).
         syncRelayListener?.networkPathChanged()
-        await routedPeerRefreshAfterWake()
+        await hydrangeaNodeClientLease?.refreshAfterWake()
         meshDiag(.peer, "mesh reconciliation requested after wake")
     }
 
@@ -18476,7 +17263,7 @@ extension AppStore: SyncHostBridge {
     /// task, the next Dark Wake simply resumes it and performs the missed catch-up.
     public func reconcileMeshDuringDarkWake() async {
         guard syncHost != nil else { return }
-        await routedPeerRefreshAfterWake(reconnectStaleTransports: false)
+        await hydrangeaNodeClientLease?.refreshAfterWake(reconnectStaleTransports: false)
     }
 
     /// Collapse a Mac's **superseded mesh identities** (the "same Mac showing N times" bug). A Mac
@@ -18532,7 +17319,7 @@ extension AppStore: SyncHostBridge {
         // Reconcile our own view + gossip the tombstones onward — but NOT via `meshPeersChanged`,
         // which would re-enter this method (the single-flight guard also covers that).
         await refreshPairedDevices()
-        await routedPeerReconcile()
+        await hydrangeaNodeClientLease?.reconcile()
         await gossipRosterIfChanged()
     }
 
@@ -18570,7 +17357,7 @@ extension AppStore: SyncHostBridge {
         guard signature != lastGossipedRoster else { return }
         lastGossipedRoster = signature
         await syncHost.broadcastMeshRoster(roster)
-        await routedPeerPushRoster(roster)
+        await hydrangeaNodeClientLease?.pushRoster(roster)
     }
 
     /// The roster with its freshness metadata zeroed — what `gossipRosterIfChanged` dedups on.
@@ -18591,36 +17378,6 @@ extension AppStore: SyncHostBridge {
     }
 
     // MARK: Session transfer — destination side (mesh P5)
-
-    /// The compatibility runtime used by `.legacy`, `.server`, and `.client`. The launch selector
-    /// is immutable, so this authority can never overlap the node runtime selected by
-    /// `.replicationProducer`.
-    private func compatibilityTransferEngine() -> HydrangeaTransferEngine {
-        if let existing = _compatibilityTransferEngine { return existing }
-        let mirror = ClosureHydrangeaTransferMirrorSource { [weak self] sessionID, _, minSeq in
-            await self?.mirroredTranscriptForTransfer(sessionID, minSeq: minSeq)
-        }
-        let transport = ClosureHydrangeaTransferTransport { [weak self] deviceID in
-            guard let routed = await self?.routedPeerOpenTransferIfCapable(to: deviceID)
-            else { return nil }
-            return HydrangeaTransferTransportHandle(channel: routed.channel) {
-                await routed.close()
-            }
-        }
-        let engine = HydrangeaTransferEngine(dependencies: .init(
-            payloadDelegate: self,
-            persistence: database,
-            repository: WorktreeTransferRepository(worktrees),
-            transport: transport,
-            mirrorSource: mirror,
-            claimAuthority: compatibilityTransferClaimAuthority,
-            claimProjection: self,
-            stagingRoot: transcriptsDir.deletingLastPathComponent()
-                .appendingPathComponent("transfers", isDirectory: true),
-            now: { [now] in now() }))
-        _compatibilityTransferEngine = engine
-        return engine
-    }
 
     /// The node factory lives in a separate file, while these storage owners intentionally remain
     /// private to AppStore. Expose one narrow value bundle instead of widening their visibility.
@@ -18670,14 +17427,8 @@ extension AppStore: SyncHostBridge {
         guard !isRecoveringTransfers else { return }
         isRecoveringTransfers = true
         defer { isRecoveringTransfers = false }
-        let recoverable: [TransferRecoverableInboundTransfer]
-        switch hydrangeaDurabilityRoute {
-        case .compatibilityService:
-            recoverable = await compatibilityTransferEngine().recoverInterruptedTransfers()
-        case .node:
-            let node = hydrangeaNode ?? hydrangeaNodeForStart(additionalListeners: [])
-            recoverable = await node.recoverInterruptedTransfers()
-        }
+        let node = hydrangeaNode ?? hydrangeaNodeForStart(additionalListeners: [])
+        let recoverable = await node.recoverInterruptedTransfers()
         pendingArrivedTransfers = recoverable.map {
             ArrivedTransferPrompt(
                 transferID: $0.transferID, title: $0.title, sourceDeviceID: $0.sourceDeviceID)
@@ -18689,13 +17440,8 @@ extension AppStore: SyncHostBridge {
     /// joins the live list. Clears the prompt either way.
     public func activateArrivedSession(_ transferID: String) async {
         do {
-            switch hydrangeaDurabilityRoute {
-            case .compatibilityService:
-                try await compatibilityTransferEngine().activateRecoveredTransfer(transferID)
-            case .node:
-                let node = hydrangeaNode ?? hydrangeaNodeForStart(additionalListeners: [])
-                try await node.activateRecoveredTransfer(transferID)
-            }
+            let node = hydrangeaNode ?? hydrangeaNodeForStart(additionalListeners: [])
+            try await node.activateRecoveredTransfer(transferID)
         } catch {
             lastError = "Couldn't activate the arrived chat: \(error.localizedDescription)"
         }
@@ -18706,13 +17452,8 @@ extension AppStore: SyncHostBridge {
     /// branch and the placed transcript (the app owns those), then clear the importer's staging + the
     /// lock. Clears the prompt.
     public func discardArrivedSession(_ transferID: String) async {
-        switch hydrangeaDurabilityRoute {
-        case .compatibilityService:
-            try? await compatibilityTransferEngine().discardRecoveredTransfer(transferID)
-        case .node:
-            let node = hydrangeaNode ?? hydrangeaNodeForStart(additionalListeners: [])
-            try? await node.discardRecoveredTransfer(transferID)
-        }
+        let node = hydrangeaNode ?? hydrangeaNodeForStart(additionalListeners: [])
+        try? await node.discardRecoveredTransfer(transferID)
         pendingArrivedTransfers.removeAll { $0.transferID == transferID }
     }
 
@@ -18843,43 +17584,23 @@ extension AppStore: SyncHostBridge {
     public func receiveTransferOffer(_ offer: TransferOffer, from deviceID: String) async -> [HostMsg] {
         meshDiag(.transfer, "transfer in: offer from \(meshHostLabel(deviceID))",
             detail: "id \(offer.transferID.prefix(8))")
-        switch hydrangeaDurabilityRoute {
-        case .compatibilityService:
-            return await compatibilityTransferEngine().receiveOffer(offer, from: deviceID)
-        case .node:
-            let node = hydrangeaNode ?? hydrangeaNodeForStart(additionalListeners: [])
-            return await node.receiveTransferOffer(offer, from: deviceID)
-        }
+        let node = hydrangeaNode ?? hydrangeaNodeForStart(additionalListeners: [])
+        return await node.receiveTransferOffer(offer, from: deviceID)
     }
     public func receiveTransferChunk(_ chunk: TransferChunk) async -> [HostMsg] {
-        switch hydrangeaDurabilityRoute {
-        case .compatibilityService:
-            return await compatibilityTransferEngine().receiveChunk(chunk)
-        case .node:
-            let node = hydrangeaNode ?? hydrangeaNodeForStart(additionalListeners: [])
-            return await node.receiveTransferChunk(chunk)
-        }
+        let node = hydrangeaNode ?? hydrangeaNodeForStart(additionalListeners: [])
+        return await node.receiveTransferChunk(chunk)
     }
     public func receiveTransferCommit(_ transferID: String) async -> [HostMsg] {
         meshDiag(.transfer, "transfer in: commit received", detail: "id \(transferID.prefix(8))")
-        switch hydrangeaDurabilityRoute {
-        case .compatibilityService:
-            return await compatibilityTransferEngine().receiveCommit(transferID)
-        case .node:
-            let node = hydrangeaNode ?? hydrangeaNodeForStart(additionalListeners: [])
-            return await node.receiveTransferCommit(transferID)
-        }
+        let node = hydrangeaNode ?? hydrangeaNodeForStart(additionalListeners: [])
+        return await node.receiveTransferCommit(transferID)
     }
     public func receiveTransferCancel(_ transferID: String) async {
         meshDiag(.transfer, level: .warning, "transfer in: cancelled by source",
             detail: "id \(transferID.prefix(8))")
-        switch hydrangeaDurabilityRoute {
-        case .compatibilityService:
-            await compatibilityTransferEngine().receiveCancel(transferID)
-        case .node:
-            let node = hydrangeaNode ?? hydrangeaNodeForStart(additionalListeners: [])
-            await node.receiveTransferCancel(transferID)
-        }
+        let node = hydrangeaNode ?? hydrangeaNodeForStart(additionalListeners: [])
+        await node.receiveTransferCancel(transferID)
     }
 
     // MARK: Session transfer — source side (mesh P5)
@@ -19115,13 +17836,8 @@ extension AppStore: SyncHostBridge {
             "transfer out: session \(id.short) → \(meshHostLabel(peerDeviceID))")
         do {
             let request = TransferRequest(sessionID: id, destinationDeviceID: peerDeviceID)
-            switch hydrangeaDurabilityRoute {
-            case .compatibilityService:
-                _ = try await compatibilityTransferEngine().transfer(request)
-            case .node:
-                let node = hydrangeaNode ?? hydrangeaNodeForStart(additionalListeners: [])
-                _ = try await node.transferSession(request)
-            }
+            let node = hydrangeaNode ?? hydrangeaNodeForStart(additionalListeners: [])
+            _ = try await node.transferSession(request)
             meshDiag(.transfer,
                 "transfer out: session \(id.short) committed to \(meshHostLabel(peerDeviceID))")
         } catch {
@@ -19146,7 +17862,7 @@ extension AppStore: SyncHostBridge {
         guard isCloudRunnerHost(peerDeviceID) else { return }
         // Pull the runner's fresh list first so the mirror caches the arrived row's summary for an
         // immediate (and next-launch) render; the fold works either way once presence catches up.
-        _ = await routedPeerSendCommand(.listSessions, to: peerDeviceID)
+        _ = await hydrangeaNodeClientLease?.sendCommand(.listSessions, to: peerDeviceID)
         recordHydrangeaDispatch(
             sessionID: id, hostID: peerDeviceID, originProjectID: originProjectID)
     }
@@ -19346,118 +18062,6 @@ extension AppStore: SyncHostBridge {
     /// `afterSeq == 0` returns everything plus the header (so the requester can build a mirror
     /// file); a positive cursor returns only `seq > afterSeq` and no header (a top-up). Returns
     /// nil when this device holds no transcript for `id` (⇒ `transcriptUnavailable(notHeld)`).
-    // Hydrangea replication serving (HYDRANGEA_SHARDING §8.1): the shard store, read-only. Blobs
-    // are ciphertext, verified by the store on every read (§7.2) — a rotted blob answers as
-    // absent, never poisons the mesh.
-    public func hydrangeaHeads(projectUUID: UUID?) async -> [HydrangeaHead] {
-        precondition(hydrangeaDurabilityRoute == .compatibilityService)
-        return await compatibilityHydrangeaService.headsSnapshot(projectUUID: projectUUID)
-    }
-
-    public func hydrangeaManifestBlob(id: String, projectUUID: UUID) async -> Data? {
-        precondition(hydrangeaDurabilityRoute == .compatibilityService)
-        return await compatibilityHydrangeaService.store.manifestBlob(
-            id: id, projectUUID: projectUUID)
-    }
-
-    public func hydrangeaShardBlob(id: String, projectUUID: UUID) async -> Data? {
-        precondition(hydrangeaDurabilityRoute == .compatibilityService)
-        return await compatibilityHydrangeaService.store.shard(
-            id: id, projectUUID: projectUUID)
-    }
-
-    // Hydrangea lock arbitration (HYDRANGEA_SHARDING §17.5): this host is the lock authority for
-    // the projects it controls (§17.3); a remote session's acquire/release routes here and
-    // runs through the same `HydrangeaLockManager` as local sessions — single-actor semantics
-    // preserved, the suspension just spans the wire.
-    public func hydrangeaLockWouldBlock(_ request: HydrangeaLockRequest, from deviceID: String) async -> Bool {
-        await lockManager.wouldBlock(
-            SessionID(rawValue: request.sessionID), domain: LockDomain(request.domainRef),
-            files: request.paths ?? [])
-    }
-
-    public func hydrangeaLockAcquire(_ request: HydrangeaLockRequest, from deviceID: String) async
-        -> HydrangeaLockDecisionMsg.Outcome
-    {
-        guard let paths = request.paths, !paths.isEmpty else { return .cancelled }
-        let sid = SessionID(rawValue: request.sessionID)
-        // AUTHORIZATION (§17.5). `sessionID` is attacker-chosen data on the wire, not a
-        // capability, so a peer must not be able to name a session it doesn't own. Two refusals:
-        //
-        // 1. A session running HERE arbitrates locally through `arbitrate` and never routes over
-        //    the wire. Accepting a remote acquire under its id would let a peer record itself as
-        //    that session's origin and then release its locks mid-edit (see `hydrangeaLockRelease`).
-        // 2. A session already claimed by a DIFFERENT device while that device still holds locks
-        //    for it. A stale claim holding nothing stays re-claimable, so a transferred session
-        //    arbitrating from its new host isn't wedged out.
-        guard controllers[sid] == nil else {
-            lockLog.error("LOCKTRACE wire-acquire REFUSED(local-session) session=\(sid.rawValue, privacy: .public) from=\(deviceID, privacy: .public)")
-            return .cancelled
-        }
-        if let origin = remoteLockSessions[sid], origin.deviceID != deviceID,
-            !(await lockManager.heldPaths(sid).isEmpty)
-        {
-            lockLog.error("LOCKTRACE wire-acquire REFUSED(owned-by-other) session=\(sid.rawValue, privacy: .public) from=\(deviceID, privacy: .public) owner=\(origin.deviceID, privacy: .public)")
-            return .cancelled
-        }
-        // Record the session's origin: it has no local controller, so this map is the reap
-        // exemption (its parked waiter isn't culled as "gone" — its own host re-acquires after a
-        // crash, the LOCKING §6.2 restart argument mesh-wide), the ledger attribution source
-        // (device + project) for its events, AND the authorization record a later release checks.
-        remoteLockSessions[sid] = RemoteLockSession(
-            deviceID: deviceID, projectUUID: request.projectUUID)
-        switch await lockManager.acquire(sid, domain: LockDomain(request.domainRef), files: paths) {
-        case .granted, .grantedNeedsReground, .updateConflict:
-            // Update-on-grant/re-ground run on the session's own host against its worktree;
-            // the authority's answer is simply "you hold the locks".
-            return .granted
-        case .cancelled:
-            if await lockManager.heldPaths(sid).isEmpty { remoteLockSessions[sid] = nil }
-            return .cancelled
-        }
-    }
-
-    public func hydrangeaLockRelease(_ request: HydrangeaLockRequest, from deviceID: String) async {
-        let sid = SessionID(rawValue: request.sessionID)
-        // AUTHORIZATION (§17.5). Releasing is the destructive half of arbitration — it hands the
-        // session's files to whoever is queued behind them — so it is honored ONLY from the device
-        // that owns the session. `deviceID` is the authenticated peer identity; the origin record
-        // is written when that device acquires (which is itself now ownership-checked). Without
-        // this, any control-scope peer could free ANY session's locks by naming its id, including
-        // a session running locally on this host, mid-edit.
-        //
-        // Refusing is safe: it leaves the lock held (fail closed, §17.3). The owning host's own
-        // landing-driven release retries, and the manual force-release remains the escape hatch.
-        guard let origin = remoteLockSessions[sid] else {
-            lockLog.error("LOCKTRACE wire-release REFUSED(not-a-remote-session) session=\(sid.rawValue, privacy: .public) from=\(deviceID, privacy: .public)")
-            return
-        }
-        guard origin.deviceID == deviceID else {
-            lockLog.error("LOCKTRACE wire-release REFUSED(wrong-device) session=\(sid.rawValue, privacy: .public) from=\(deviceID, privacy: .public) owner=\(origin.deviceID, privacy: .public)")
-            return
-        }
-        guard origin.projectUUID == request.projectUUID else {
-            lockLog.error("LOCKTRACE wire-release REFUSED(wrong-project) session=\(sid.rawValue, privacy: .public) from=\(deviceID, privacy: .public)")
-            return
-        }
-        // The landing host produced (and replicated) the fence heads before sending; the
-        // authority publishes `released(paths, requiredHeads)` with them (§17.4 stage 1).
-        // These are a *liveness* hint, not a proof of landing: they only gate when each device
-        // observes the release. Trusting them from the wire is fine precisely because the release
-        // itself is now authorized above — the worst a malformed set can do is release as
-        // promptly as an unfenced one, i.e. today's single-host behavior.
-        let heads = request.requiredHeads ?? []
-        if let paths = request.paths {
-            await lockManager.release(sid, paths: paths, requiredHeads: heads)
-        } else {
-            await lockManager.releaseAll(sid, requiredHeads: heads)
-            // Drop the origin record only after the release published (the ledger append
-            // resolves attribution through it).
-            await lockManager.ledgerQuiesce()
-            remoteLockSessions[sid] = nil
-        }
-    }
-
     public func transcriptEvents(_ id: SessionID, afterSeq: UInt64) async
         -> (header: SessionHeader?, revertEpoch: UInt64?, events: [AgentEvent])? {
         func slice(_ all: [AgentEvent]) -> [AgentEvent] {
@@ -19504,14 +18108,9 @@ extension AppStore: SyncHostBridge {
             }
         }
 
-        // 3. Mirror synced from another device — re-served with the epoch its own header was
-        // synced at (nil if it predates epoch stamping; the requester then can't verify and
-        // treats the copy as best-effort).
-        if let url = await mirrorStore.url(id),
-           let (header, all) = try? TranscriptReader(url: url).read() {
-            return (afterSeq == 0 ? header : nil, header.revertEpoch, slice(all))
-        }
-
+        // 3. Mirror synced from another device: NOT answered here. The node serves that tier from
+        // the same borrowed store, one layer out in the bridge adapter, so the app must not answer
+        // it twice — this nil is what lets the mirror tier through.
         return nil
     }
 
@@ -19855,7 +18454,7 @@ extension AppStore: SyncHostBridge {
         // mesh, and optimistically drop it from the open strip (the owner confirms via broadcast).
         if let hostID = openHostID {
             markApprovalAnswered(id)
-            await routedPeerRespondRemoteApproval(id, decision, on: hostID)
+            await hydrangeaNodeClientLease?.respondRemoteApproval(id, decision, on: hostID)
             return
         }
         // Route by finding the controller whose pending set holds this approval. If none
@@ -20040,12 +18639,12 @@ extension AppStore: SyncHostBridge {
         guard let castStore else { return }
         let policy = CastChannelRegistry.policy(for: channel)
         guard payload.count <= policy.maxPayloadBytes else {
-            castLog.error("cast dropped: payload \(payload.count)B over cap on \(channel, privacy: .public)")
+            logCastError("cast dropped: payload \(payload.count)B over cap on \(channel)")
             return
         }
         let mode = policy.mode ?? .stream
         if mode == .state, key == nil {
-            castLog.error("cast dropped: state channel \(channel, privacy: .public) requires a key")
+            logCastError("cast dropped: state channel \(channel) requires a key")
             return
         }
         do {
@@ -20063,7 +18662,7 @@ extension AppStore: SyncHostBridge {
                 meshDiag(.cast, "cast → \(channel) #\(cast.castSeq)")
             }
         } catch {
-            castLog.error("cast publish failed on \(channel, privacy: .public): \(error)")
+            logCastError("cast publish failed on \(channel): \(error)")
             meshDiag(.cast, level: .error, "cast publish failed on \(channel)", detail: "\(error)")
         }
     }
@@ -20110,7 +18709,7 @@ extension AppStore: SyncHostBridge {
                 origin: origin, channel: channel, mode: mode, casts: casts,
                 tipSeq: tip.tipSeq, reset: reset)
         } catch {
-            castLog.error("cast catch-up failed for \(channel, privacy: .public): \(error)")
+            logCastError("cast catch-up failed for \(channel): \(error)")
             return []
         }
     }
@@ -20154,23 +18753,20 @@ extension AppStore: SyncHostBridge {
 
     // MARK: Mesh dispatch — presence + routing (the "runner.presence" channel)
 
-    /// Publish this host's runner-presence card, debounced 2 s — called on change (boot,
-    /// project add/remove, session start/finish, Settings flip), NEVER as a heartbeat:
-    /// liveness is the dispatcher's own connection to us, this cast carries only the
-    /// capability metadata a socket can't (capacity, backends, held projects).
+    /// Publish this host's runner-presence card — called on change (boot, project add/remove,
+    /// session start/finish, Settings flip), NEVER as a heartbeat: liveness is the dispatcher's
+    /// own connection to us, this cast carries only the capability metadata a socket can't
+    /// (capacity, backends, held projects). The node owns the debounce.
     public func publishRunnerPresence() {
-        presencePublishTask?.cancel()
-        presencePublishTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(2))
-            guard !Task.isCancelled else { return }
-            await self?.publishRunnerPresenceNow()
+        Task { [weak hydrangeaNode] in
+            await hydrangeaNode?.schedulePresencePublication()
         }
     }
 
-    func publishRunnerPresenceNow() async {
-        guard castStore != nil else { return }
-        guard let presence = await localRunnerPresence(),
-              let payload = presence.encodedCastPayload() else { return }
+    /// Node-owned authorship still publishes through the one durable app cast store during the
+    /// migration window. The card itself is supplied by the node and is not rebuilt here.
+    func publishNodeRunnerPresence(_ presence: RunnerPresence) async {
+        guard castStore != nil, let payload = presence.encodedCastPayload() else { return }
         await publishCast(
             channel: MeshCastChannel.runnerPresence, typeID: RunnerPresence.typeID,
             key: castOriginID, payload: payload)
@@ -20257,17 +18853,31 @@ extension AppStore: SyncHostBridge {
                         + (presence.canCreateProjects ? " · can clone" : ""))
             }
         }
-        // A runner's presence just changed (came online / freed capacity / added a project) — a
-        // chance to place a parked dispatch. Fire-and-forget + single-flight.
-        if changed, queuedMeshDispatchCount > 0 {
-            Task { [weak self] in await self?.retryQueuedMeshDispatches() }
-        }
         // Presence just told us which peers are `.cloud`; re-fold the mirror so runner sessions
-        // land under their origin project (items 1 & 4).
+        // land under their origin project (items 1 & 4). Placing a parked dispatch and re-ranking
+        // idle sessions against the fresh card are the node's own business now — it observes the
+        // same casts and drives both from its serving loop.
         if changed { refreshHydrangeaMirrors() }
-        // …and the "a more optimal host opened after a turn" moment for idle Hydrangea-managed
-        // sessions sitting here — re-rank them against the fresh card (debounced).
-        if changed { scheduleHydrangeaRebalanceSweep() }
+    }
+
+    /// Pre-serving seed for node-owned scoring. Re-read the durable state-channel snapshots so a
+    /// relaunch does not wait for peers to re-cast before dispatch can rank them.
+    func nodeRunnerPresenceSnapshot() async -> [String: RunnerPresence] {
+        guard let castStore else { return [:] }
+        var result: [String: RunnerPresence] = [:]
+        for tip in (try? await castStore.castTips()) ?? []
+        where tip.channel == MeshCastChannel.runnerPresence {
+            let casts = (try? await castStore.castStateSnapshot(
+                origin: tip.originHostID,
+                channel: tip.channel)) ?? []
+            for cast in casts where !cast.deleted {
+                guard let hostID = cast.key, let presence = RunnerPresence.decode(cast) else {
+                    continue
+                }
+                result[hostID] = presence
+            }
+        }
+        return result
     }
 
     // MARK: Live composer streaming (the "composer.typing" state channel)
@@ -20483,17 +19093,6 @@ extension AppStore: SyncHostBridge {
         }
     }
 
-    /// A peer's `chatStarted` dispatch ack arrived — resume the matching waiter.
-    func handleChatStarted(_ outcome: WireChatStarted) {
-        chatStartedWaiters.removeValue(forKey: outcome.requestID)?.resume(returning: outcome)
-    }
-
-    /// A peer's `projectCreated` outcome arrived (dispatch-time clone) — resume the waiter.
-    func handleProjectCreated(_ outcome: WireProjectCreated) {
-        guard let requestID = outcome.requestID else { return }
-        projectCreatedWaiters.removeValue(forKey: requestID)?.resume(returning: outcome)
-    }
-
     /// The cloneable origin URL for a local project (dispatch-time cloning). `git remote get-url
     /// origin` — the real URL (creds intact for the runner to clone with), not the normalized
     /// identity. Nil for a repo with no origin remote (a purely local repo can't be cloned onto
@@ -20503,73 +19102,6 @@ extension AppStore: SyncHostBridge {
         let trimmed = url?.trimmingCharacters(in: .whitespacesAndNewlines)
         return (trimmed?.isEmpty == false) ? trimmed : nil
     }
-
-    /// Ask `hostID` to clone `gitURL` and register it, awaiting the correlated `projectCreated`
-    /// (nil on timeout / unreachable / failure). The new project's id is used for the follow-up
-    /// `startChat`. Long timeout — a clone of a real repo can take a while.
-    private func sendCreateProject(
-        to hostID: String, gitURL: String, branch: String?, timeout: Duration
-    ) async -> ProjectID? {
-        let requestID = UUID().uuidString
-        let request = WireCreateProjectRequest(gitURL: gitURL, branch: branch, requestID: requestID)
-        let outcome: WireProjectCreated?
-        switch hydrangeaNodeRollout {
-        case .legacy, .server:
-            guard let peerClient else { return nil }
-            guard await peerClient.sendCommand(.createProject(request), to: hostID) else {
-                return nil
-            }
-            outcome = await withCheckedContinuation { continuation in
-                projectCreatedWaiters[requestID] = continuation
-                Task { [weak self] in
-                    try? await Task.sleep(for: timeout)
-                    self?.projectCreatedWaiters.removeValue(forKey: requestID)?.resume(returning: nil)
-                }
-            }
-        case .client, .replicationProducer:
-            // The node installs the waiter *before* it sends and times out on the same budget,
-            // so the app keeps no waiter map at all under `.client`.
-            guard let hydrangeaNode else { return nil }
-            outcome = try? await hydrangeaNode.createRemoteProject(
-                request, on: hostID,
-                options: HydrangeaRequestOptions(timeoutSeconds: timeout.hydrangeaSeconds))
-        }
-        if let error = outcome?.error {
-            lastError = "\(meshPeers.first { $0.deviceID == hostID }?.label ?? "Mesh host"): \(error)"
-        }
-        return outcome?.projectID
-    }
-
-    /// Send one dispatch to `hostID` and await its correlated ack (nil = timed out /
-    /// unreachable). The requestID makes a re-send of the SAME request idempotent host-side.
-    private func sendDispatch(
-        _ request: StartChatRequest, to hostID: String, timeout: Duration
-    ) async -> WireChatStarted? {
-        guard let requestID = request.requestID else { return nil }
-        switch hydrangeaNodeRollout {
-        case .legacy, .server:
-            guard let peerClient else { return nil }
-            guard await peerClient.sendCommand(.startChat(request), to: hostID) else { return nil }
-            return await withCheckedContinuation { continuation in
-                chatStartedWaiters[requestID] = continuation
-                Task { [weak self] in
-                    try? await Task.sleep(for: timeout)
-                    self?.chatStartedWaiters.removeValue(forKey: requestID)?.resume(returning: nil)
-                }
-            }
-        case .client, .replicationProducer:
-            // Same idempotency contract as above: the node rejects a duplicate
-            // (generation, peer, requestID) only while its waiter is live, so the caller's
-            // timeout-then-re-send window stays app-side and unchanged.
-            guard let hydrangeaNode else { return nil }
-            return try? await hydrangeaNode.startDispatchedChat(
-                request, on: hostID,
-                options: HydrangeaRequestOptions(timeoutSeconds: timeout.hydrangeaSeconds))
-        }
-    }
-
-    /// The durable dispatch queue, when the store provides one.
-    private var meshDispatchStore: (any MeshDispatchPersisting)? { database as? MeshDispatchPersisting }
 
     /// Dispatch a new chat to the abstract **Hydrangea** destination: the best eligible host on the
     /// mesh **other than this device** ("Hydrangea" means "anywhere but here" — the local run is the
@@ -20584,65 +19116,135 @@ extension AppStore: SyncHostBridge {
         project: Project, message: String, model: String? = nil, effort: String? = nil,
         auto: Bool? = nil
     ) async -> (hostID: String, sessionID: SessionID)? {
+        return await nodeDispatchChatToMesh(
+            project: project,
+            message: message,
+            model: model,
+            effort: effort,
+            auto: auto)
+    }
+
+    /// Node-owned placement. Stage G supplies only project facts; peer/presence scoring state is
+    /// joined at the node ingress, alongside attempts, retry identity and durable parking.
+    private func nodeDispatchChatToMesh(
+        project: Project, message: String, model: String?, effort: String?, auto: Bool?
+    ) async -> (hostID: String, sessionID: SessionID)? {
         let descriptors = await projectDescriptors()
         guard let descriptor = descriptors.first(where: { $0.projectID == project.id }) else {
             lastError = "Hydrangea dispatch: couldn't identify this project's repository."
             meshDiag(.dispatch, level: .error,
                 "dispatch failed: repository unidentifiable", detail: project.name)
-            return nil  // permanent — never queued
+            return nil
         }
+        guard let hydrangeaNode else {
+            lastError = "Hydrangea dispatch: node unavailable."
+            meshDiag(.dispatch, level: .error, "dispatch failed: node unavailable")
+            return nil
+        }
+
         meshDiag(.dispatch, "Hydrangea dispatch: new chat in \(project.name)")
-        if let landed = await attemptMeshDispatch(
-            project: project, descriptor: descriptor, message: message,
-            model: model, effort: effort, auto: auto, reveal: true) {
-            return landed
+        let chat = await hydrangeaChatDispatch(
+            project: project,
+            descriptor: descriptor,
+            message: message,
+            model: model,
+            effort: effort,
+            auto: auto,
+            reveal: true)
+        switch await hydrangeaNode.dispatch(chat: chat) {
+        case .landed(let landing):
+            foldNodeDispatchLanding(landing, reveal: true)
+            return (landing.hostID, landing.sessionID)
+        case .parked(let recordID):
+            await presentNodeParkedDispatch(
+                recordID: recordID,
+                project: project,
+                message: message)
+            return nil
+        case .refused(.unidentifiableRepository):
+            lastError = "Hydrangea dispatch: couldn't identify this project's repository."
+            meshDiag(.dispatch, level: .error,
+                "dispatch failed: repository unidentifiable", detail: project.name)
+            return nil
+        case .refused(.noDurableQueue):
+            lastError = "Couldn't park the Hydrangea dispatch."
+            meshDiag(.dispatch, level: .warning, "dispatch queue unavailable")
+            return nil
         }
-        // Transient: no runner free now — park it durably and retry when one appears.
-        let recordID = await enqueueMeshDispatch(
-            project: project, message: message, model: model, effort: effort, auto: auto)
-        // Zero-touch, demand-driven scale-up (HYDRANGEA_RUNNER §3): if the Hydrangea Cloud runner
-        // is enabled and the live fleet is below `maxRunners`, boot one more now. It joins the mesh
-        // as its own `.cloud` peer, publishes presence, and `retryQueuedMeshDispatches` — fired on
-        // that presence change — lands this parked chat with no further user action. Single-flight
-        // in `provisionAndJoinRunner`, so a burst of queued dispatches boots exactly one more runner
-        // per round; a later parked dispatch grows the fleet again until the cap is reached.
-        let willProvision = RunnerSettings.serviceEnabled && liveCloudRunnerCount < RunnerSettings.maxRunners
-        // Open a session view immediately with live provisioning progress (item 5) — no more
-        // opaque toast-then-wait. `waitingForRunner` distinguishes "at capacity, just waiting" from
-        // "a runner is booting for this chat right now".
-        if let recordID {
-            openPendingHydrangeaDispatch(PendingHydrangeaDispatch(
-                id: recordID, projectID: project.id, message: message, createdAt: now(),
-                waitingForRunner: !willProvision))
+    }
+
+    private func hydrangeaChatDispatch(
+        project: Project,
+        descriptor: ProjectDescriptor,
+        message: String,
+        model: String?,
+        effort: String?,
+        auto: Bool?,
+        reveal: Bool
+    ) async -> HydrangeaChatDispatch {
+        return HydrangeaChatDispatch(
+            projectID: project.id,
+            projectName: project.name,
+            project: descriptor,
+            cloneURL: await projectCloneURL(project),
+            cloneBranch: project.defaultBranch.value,
+            message: message,
+            model: model,
+            effort: effort,
+            auto: auto,
+            reveal: reveal)
+    }
+
+    private func foldNodeDispatchLanding(
+        _ landing: HydrangeaDispatchLanding,
+        reveal: Bool
+    ) {
+        if landing.isCloudRunner {
+            recordHydrangeaDispatch(
+                sessionID: landing.sessionID,
+                hostID: landing.hostID,
+                originProjectID: landing.projectID)
         }
+        meshDiag(.dispatch, "chat started on \(meshHostLabel(landing.hostID))",
+            detail: "session \(landing.sessionID.short)")
+        if reveal { openSessionID = landing.sessionID }
+    }
+
+    private func presentNodeParkedDispatch(
+        recordID: String,
+        project: Project,
+        message: String
+    ) async {
+        let willProvision = RunnerSettings.serviceEnabled
+            && liveCloudRunnerCount < RunnerSettings.maxRunners
+        openPendingHydrangeaDispatch(PendingHydrangeaDispatch(
+            id: recordID,
+            projectID: project.id,
+            message: message,
+            createdAt: now(),
+            waitingForRunner: !willProvision))
         if willProvision {
-            meshDiag(.dispatch, "Hydrangea fleet below cap — auto-provisioning another cloud runner",
+            meshDiag(.dispatch,
+                "Hydrangea fleet below cap — auto-provisioning another cloud runner",
                 detail: project.name)
-            // Await the choreography and surface its failure in the provisioning view (not a toast):
-            // a fire-and-forget provision used to leave an optimistic banner up forever whenever
-            // provision/pair/join failed. On success the parked dispatch is landed by
-            // `retryQueuedMeshDispatches` (fired on the runner's presence change), which opens it.
             Task { [weak self] in
                 guard let self else { return }
                 guard await self.provisionAndJoinRunner() else {
                     if case .failed(let reason) = self.runnerProvisionPhase {
-                        if let recordID { self.failPendingHydrangea(recordID: recordID, reason: reason) }
+                        self.failPendingHydrangea(recordID: recordID, reason: reason)
                         self.meshDiag(.dispatch, level: .error,
                             "cloud runner auto-provision failed", detail: reason)
                     }
                     return
                 }
-                // The runner is fully joined now — its dispatch capabilities are known, so place the
-                // parked chat deterministically instead of waiting for the next presence cast. This
-                // kills the "runner declines, then accepts on retry" churn (item 3), where the first
-                // retry fired on the presence cast before the peer's welcome/capabilities landed.
+                // The runner's welcome/capabilities must land before the deterministic drain.
                 await self.retryQueuedMeshDispatches()
             }
         } else {
             meshDiag(.dispatch, level: .warning,
                 "no Hydrangea host free — chat parked durably", detail: project.name)
         }
-        return nil
+        await refreshQueuedDispatchCount()
     }
 
     // MARK: - Pending Hydrangea provisioning (item 5)
@@ -20689,7 +19291,7 @@ extension AppStore: SyncHostBridge {
     /// User cancelled a Hydrangea chat still waiting for a runner: drop the durable parked record so
     /// it never lands, and clear its provisioning row/view.
     public func cancelPendingHydrangea(_ id: String) async {
-        try? await meshDispatchStore?.removeMeshDispatch(id: id)
+        try? await hydrangeaDispatchStore.removeMeshDispatch(id: id)
         await refreshQueuedDispatchCount()
         removePendingHydrangea(recordID: id)
     }
@@ -20707,8 +19309,7 @@ extension AppStore: SyncHostBridge {
     /// Rebuild the in-memory pending-Hydrangea list from the durable dispatch queue at launch, so a
     /// chat still waiting for a runner when the app quit shows its provisioning row again (item 5).
     func rehydratePendingHydrangea() async {
-        guard let store = meshDispatchStore else { return }
-        let queued = (try? await store.queuedMeshDispatches()) ?? []
+        let queued = (try? await hydrangeaDispatchStore.queuedMeshDispatches()) ?? []
         let existing = Set(pendingHydrangeaDispatches.map(\.id))
         for record in queued
         where !existing.contains(record.id) && projectsByID[record.projectID] != nil {
@@ -20735,261 +19336,116 @@ extension AppStore: SyncHostBridge {
         return "Waiting for a runner to free up…"
     }
 
-    /// Enqueue a mesh dispatch for later retry (durable queue). Returns the record id — the stable
-    /// handle the pending-Hydrangea provisioning view (item 5) correlates on — or `nil` if there's
-    /// no durable store to hold it.
-    @discardableResult
-    private func enqueueMeshDispatch(
-        project: Project, message: String, model: String?, effort: String?, auto: Bool?
-    ) async -> String? {
-        guard let store = meshDispatchStore else { return nil }
-        let id = UUID().uuidString
-        try? await store.enqueueMeshDispatch(MeshDispatchRecord(
-            id: id, projectID: project.id, message: message,
-            model: model, effort: effort, auto: auto, createdAt: now()))
-        await refreshQueuedDispatchCount()
-        return id
-    }
-
     /// Retry every parked mesh dispatch (durable queue) — driven when a runner's presence
     /// changes or a peer connects. Single-flight; a dispatch that places is removed, others stay.
     public func retryQueuedMeshDispatches() async {
-        guard let store = meshDispatchStore, !reconcilingDispatches else { return }
-        reconcilingDispatches = true
-        defer { reconcilingDispatches = false }
-        let queued = (try? await store.queuedMeshDispatches()) ?? []
+        await nodeRetryQueuedMeshDispatches()
+    }
+
+    /// Ask the node to snapshot project facts, perform the single-flight attempt loop and remove
+    /// successful rows. Missing/archived projects remain app-owned orphan decisions.
+    private func nodeRetryQueuedMeshDispatches() async {
+        guard let hydrangeaNode else { return }
+        _ = await hydrangeaNode.drainParkedDispatches()
+    }
+
+    /// Project ownership stays app-side for now. The node asks for this portable snapshot on each
+    /// drain trigger; this is also where missing/archived projects are durably dropped.
+    func nodeQueuedDispatchContexts() async -> [HydrangeaQueuedDispatchContext] {
+        let queued = (try? await hydrangeaDispatchStore.queuedMeshDispatches()) ?? []
         if !queued.isEmpty {
             meshDiag(.dispatch, "retrying \(queued.count) parked dispatch(es)")
         }
+        let descriptors = await projectDescriptors()
+        var contexts: [HydrangeaQueuedDispatchContext] = []
         for record in queued {
             guard let project = projectsByID[record.projectID], !project.isArchived else {
-                try? await store.removeMeshDispatch(id: record.id)  // project gone — drop it
+                try? await hydrangeaDispatchStore.removeMeshDispatch(id: record.id)
                 removePendingHydrangea(recordID: record.id)
                 meshDiag(.dispatch, level: .warning, "parked dispatch dropped — project gone")
                 continue
             }
-            let descriptors = await projectDescriptors()
             guard let descriptor = descriptors.first(where: { $0.projectID == project.id }) else {
                 continue
             }
-            // Reveal only in the interactive path — a background retry must not yank the user's view.
-            // The pending-Hydrangea view (item 5) is resolved explicitly below regardless of `reveal`.
-            if let landed = await attemptMeshDispatch(
-                project: project, descriptor: descriptor, message: record.message,
-                model: record.model, effort: record.effort, auto: record.auto, reveal: false) {
-                try? await store.removeMeshDispatch(id: record.id)
-                resolvePendingHydrangea(recordID: record.id, landed: landed)
-                meshDiag(.dispatch, "parked dispatch placed", detail: project.name)
-            }
+            contexts.append(HydrangeaQueuedDispatchContext(
+                recordID: record.id,
+                chat: await hydrangeaChatDispatch(
+                    project: project,
+                    descriptor: descriptor,
+                    message: record.message,
+                    model: record.model,
+                    effort: record.effort,
+                    auto: record.auto,
+                    reveal: false)))
+        }
+        return contexts
+    }
+
+    /// Project pending-view projection for drains the node may start from peer or presence ingress.
+    func foldNodeQueuedDispatchResolutions(
+        _ resolutions: [HydrangeaQueuedDispatchResolution]
+    ) async {
+        for resolution in resolutions {
+            foldNodeDispatchLanding(resolution.landing, reveal: false)
+            resolvePendingHydrangea(
+                recordID: resolution.recordID,
+                landed: (resolution.landing.hostID, resolution.landing.sessionID))
+            let projectName = projectsByID[resolution.landing.projectID]?.name ?? ""
+            meshDiag(.dispatch, "parked dispatch placed", detail: projectName)
         }
         await refreshQueuedDispatchCount()
     }
 
     private func refreshQueuedDispatchCount() async {
-        queuedMeshDispatchCount = ((try? await meshDispatchStore?.queuedMeshDispatches()) ?? []).count
-    }
-
-    /// One placement attempt: rank candidates and try them in order (clone-first when a cloner is
-    /// picked). Returns the landing, or nil when nothing could take it (the caller decides whether
-    /// to queue). Never queues; never emits the "no runner" error itself.
-    ///
-    /// Hydrangea's exclusion invariant lives here: this device is never a candidate — the composer's
-    /// "Hydrangea" target means "the best host on the mesh *other than* the one the job was issued
-    /// from", and the origin rides the request (`hydrangeaOriginDeviceID`) so the landed session's
-    /// between-turn rebalancing keeps honoring it.
-    private func attemptMeshDispatch(
-        project: Project, descriptor: ProjectDescriptor, message: String,
-        model: String?, effort: String?, auto: Bool?, reveal: Bool
-    ) async -> (hostID: String, sessionID: SessionID)? {
-        var candidates: [MeshDispatchScorer.Candidate] = []
-        for (hostID, presence) in runnerPresenceByHost where hostID != castOriginID {
-            let peer = meshPeers.first { $0.deviceID == hostID }
-            candidates.append(MeshDispatchScorer.Candidate(
-                hostID: hostID, presence: presence,
-                live: peer?.connected ?? false,
-                canAcknowledgeDispatch: peer?.canAcknowledgeDispatch ?? false))
-        }
-        // Dispatch-time cloning: a runner that doesn't hold the repo but can create projects is
-        // an eligible (lower-ranked) candidate when the repo has a cloneable origin.
-        let cloneURL = await projectCloneURL(project)
-        var excluded: Set<String> = []
-        while true {
-            guard let pick = MeshDispatchScorer.rank(
-                candidates: candidates, project: descriptor,
-                backend: nil, excluding: excluded, cloneURL: cloneURL).first
-            else {
-                meshDiag(.dispatch, level: .warning,
-                    "dispatch unplaced: no eligible host",
-                    detail: "\(candidates.count) candidate(s) known"
-                        + (excluded.isEmpty ? "" : ", \(excluded.count) declined"))
-                return nil  // exhausted — the caller queues it (or reports failure)
-            }
-            meshDiag(.dispatch,
-                "dispatch → \(meshHostLabel(pick.hostID))\(pick.mustClone ? " (clone-first)" : "")")
-            // A cloner pick: seed the repo onto the runner first, then dispatch into it. A clone
-            // failure/timeout cools the candidate down and falls through to the next.
-            let targetProjectID: ProjectID
-            if let held = pick.projectID {
-                targetProjectID = held
-            } else if let cloneURL,
-                      let cloned = await sendCreateProject(
-                        to: pick.hostID, gitURL: cloneURL,
-                        branch: project.defaultBranch.value, timeout: .seconds(180)) {
-                targetProjectID = cloned
-            } else {
-                meshDiag(.dispatch, level: .warning,
-                    "clone on \(meshHostLabel(pick.hostID)) failed — trying next candidate")
-                excluded.insert(pick.hostID)
-                continue
-            }
-            let requestID = UUID().uuidString
-            let request = StartChatRequest(
-                projectID: targetProjectID, message: message, model: model, effort: effort,
-                auto: auto, requestID: requestID, hydrangeaOriginDeviceID: castOriginID)
-            // One ack window, then one idempotent re-send to the SAME candidate — never a
-            // fresh requestID at a new host while the first could still be starting.
-            var outcome = await sendDispatch(request, to: pick.hostID, timeout: .seconds(10))
-            if outcome == nil {
-                outcome = await sendDispatch(request, to: pick.hostID, timeout: .seconds(5))
-            }
-            if let outcome, let sessionID = outcome.sessionID {
-                // Surface where it landed: refresh the peer's mirrored list, then open the row
-                // (remote routing in `openSessionID.didSet` handles a peer's session).
-                switch hydrangeaNodeRollout {
-                case .legacy, .server:
-                    if let peerClient {
-                        _ = await peerClient.sendCommand(.listSessions, to: pick.hostID)
-                        _ = await peerClient.sendCommand(.listDashboard, to: pick.hostID)
-                    }
-                case .client, .replicationProducer:
-                    if let lease = hydrangeaNodeClientLease {
-                        _ = await lease.sendCommand(.listSessions, to: pick.hostID)
-                        _ = await lease.sendCommand(.listDashboard, to: pick.hostID)
-                    }
-                }
-                // Remember a Hydrangea Cloud runner landing so the sidebar folds it under this local
-                // project (item 1) and renders it at next launch (item 4). A peer-Mac landing keeps
-                // that Mac's own project section, so it isn't mirrored.
-                if isCloudRunnerHost(pick.hostID) {
-                    recordHydrangeaDispatch(
-                        sessionID: sessionID, hostID: pick.hostID, originProjectID: project.id)
-                }
-                meshDiag(.dispatch, "chat started on \(meshHostLabel(pick.hostID))",
-                    detail: "session \(sessionID.short)")
-                if reveal { openSessionID = sessionID }
-                return (pick.hostID, sessionID)
-            }
-            if let failure = outcome?.error {
-                lastError = "\(meshPeers.first { $0.deviceID == pick.hostID }?.label ?? "Mesh host"): \(failure)"
-                meshDiag(.dispatch, level: .warning,
-                    "\(meshHostLabel(pick.hostID)) declined dispatch — trying next candidate",
-                    detail: failure)
-            } else {
-                meshDiag(.dispatch, level: .warning,
-                    "no ack from \(meshHostLabel(pick.hostID)) — trying next candidate")
-            }
-            excluded.insert(pick.hostID)
-        }
+        queuedMeshDispatchCount = (
+            (try? await hydrangeaDispatchStore.queuedMeshDispatches()) ?? []
+        ).count
     }
 
     // MARK: Hydrangea rebalancing — keep managed sessions on the optimal host between turns
 
-    /// How long a Hydrangea session rests after a rebalance evaluation (moved or declined) before
-    /// it's considered again. Belt-and-braces on top of the scorer's hysteresis margin.
-    static let hydrangeaRebalanceCooldown: TimeInterval = 120
-
-    /// Arm (or re-arm) the debounced Hydrangea rebalance sweep. Fired on turn ends and on
+    /// Arm (or re-arm) the node's debounced Hydrangea rebalance sweep. Fired on turn ends and on
     /// runner-presence changes ("a more optimal host opened") — the debounce coalesces the
-    /// burst both produce and lets the just-finished turn's status/presence settle first.
+    /// burst both produce and lets the just-finished turn's status/presence settle first. The
+    /// timer, the cooldown and the in-flight guard all live on the node's rebalancer (P6 stage G).
     func scheduleHydrangeaRebalanceSweep() {
-        hydrangeaRebalanceSweepTask?.cancel()
-        hydrangeaRebalanceSweepTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(3))
-            guard !Task.isCancelled else { return }
-            await self?.sweepHydrangeaRebalance()
+        Task { [weak hydrangeaNode] in
+            await hydrangeaNode?.scheduleRebalanceSweep()
         }
     }
 
-    /// One sweep: every idle Hydrangea-managed session on this host is re-ranked against the mesh,
-    /// and moves when a strictly better host is open. Never touches a session mid-turn (the
-    /// quiescence gates below + the transfer classifier's own re-check).
-    func sweepHydrangeaRebalance() async {
+    /// Portable quiescent-session inputs for the node-owned Stage-G sweep. Both transfer-claim
+    /// checks are intentional: the first avoids unnecessary controller reads, while the second
+    /// closes a claim that arrives during the suspension at `snapshot`.
+    func nodeRebalanceCandidates() async -> [HydrangeaRebalanceCandidate] {
+        var candidates: [HydrangeaRebalanceCandidate] = []
         for (id, controller) in controllers where !sessionIsTransferClaimed(id) {
             let session = await controller.snapshot.session
-            guard session.hydrangeaOriginDeviceID != nil else { continue }
-            await rebalanceHydrangeaSession(session)
+            guard let originDeviceID = session.hydrangeaOriginDeviceID,
+                  !sessionIsTransferClaimed(id),
+                  !session.archived,
+                  session.status == .awaitingInput,
+                  composerTypingBySession[id]?.editing != true,
+                  !session.autoShip,
+                  let project = projectsByID[session.projectID]
+            else { continue }
+            candidates.append(HydrangeaRebalanceCandidate(
+                sessionID: id,
+                title: session.title,
+                projectID: project.id,
+                backend: session.backend,
+                originDeviceID: originDeviceID,
+                cloneURL: await projectCloneURL(project)))
         }
+        return candidates.sorted { $0.sessionID.rawValue < $1.sessionID.rawValue }
     }
 
-    /// Evaluate one Hydrangea-managed session for a between-turn move, and run the move when a
-    /// strictly better host is open. Gates, in order: not already moving; quiescent
-    /// (`awaitingInput` — never mid-turn); nobody on the mesh is typing a follow-up into it
-    /// (an *editing* `composer.typing` entry — moving a chat out from under someone mid-keystroke
-    /// is the one case that reads as a user-intent veto; a draft they left settled rides the same
-    /// mesh-wide cast and is waiting on every device either way, so it doesn't veto the move
-    /// forever); not an autoship chat (its post-turn merge pipeline must not race a
-    /// transfer); past the per-session cooldown. Then the shared scorer decides: candidates are
-    /// every presence-known peer except this host and the session's Hydrangea origin device, and
-    /// the pick must beat our load by `MeshDispatchScorer.rebalanceMargin`.
-    ///
-    /// The move itself is the ordinary session transfer (2-phase commit, git bundle + mesh-
-    /// mirrored transcript), and the Hydrangea marker rides the transfer record — so the new owner
-    /// picks up the management duty and this host keeps only the tombstone.
-    func rebalanceHydrangeaSession(_ session: Session) async {
-        let id = session.id
-        guard let originDeviceID = session.hydrangeaOriginDeviceID,
-              !hydrangeaRebalancingSessions.contains(id),
-              !sessionIsTransferClaimed(id),
-              !session.archived,
-              session.status == .awaitingInput,
-              composerTypingBySession[id]?.editing != true,
-              !session.autoShip
-        else { return }
-        if let last = hydrangeaRebalanceLastAttempt[id],
-           now().timeIntervalSince(last) < Self.hydrangeaRebalanceCooldown { return }
-        guard let project = projectsByID[session.projectID],
-              let descriptor = await projectDescriptors()
-                  .first(where: { $0.projectID == project.id }),
-              let local = await localRunnerPresence()
-        else { return }
-
-        var candidates: [MeshDispatchScorer.Candidate] = []
-        for (hostID, presence) in runnerPresenceByHost
-        where hostID != castOriginID && hostID != originDeviceID {
-            guard let peer = meshPeers.first(where: { $0.deviceID == hostID }) else { continue }
-            candidates.append(MeshDispatchScorer.Candidate(
-                hostID: hostID, presence: presence,
-                live: peer.connected,
-                canAcknowledgeDispatch: peer.canAcknowledgeDispatch,
-                canReceiveSessionTransfer: peer.canReceiveSessionTransfer))
-        }
-        guard let pick = MeshDispatchScorer.rebalanceTarget(
-            current: local, candidates: candidates, project: descriptor)
-        else {
-            meshDiag(.rebalance, "\"\(session.title)\" stays here (no better host)",
-                detail: "local load "
-                    + String(format: "%.2f", MeshDispatchScorer.loadRatio(local))
-                    + " · \(candidates.count) candidate(s)")
-            return
-        }
-
-        meshDiag(.rebalance, "rebalancing \"\(session.title)\" → \(meshHostLabel(pick.hostID))")
-        hydrangeaRebalanceLastAttempt[id] = now()
-        hydrangeaRebalancingSessions.insert(id)
-        defer { hydrangeaRebalancingSessions.remove(id) }
-        do {
-            try await moveSession(id, to: pick.hostID)
-            meshDiag(.rebalance, "\"\(session.title)\" moved to \(meshHostLabel(pick.hostID))")
-        } catch SessionTransferError.committedButUnconfirmed {
-            // Durably moved; only the ack is missing — recovery finishes it. Not a failure.
-            meshDiag(.rebalance,
-                "\"\(session.title)\" moved to \(meshHostLabel(pick.hostID)) (ack pending)")
-        } catch {
-            // A background rebalance never alarms the user — the session simply stays here and
-            // the cooldown keeps it from thrashing against a host that just rejected it.
-            meshDiag(.rebalance, level: .warning,
-                "rebalance of \"\(session.title)\" failed — staying here", detail: "\(error)")
-        }
+    func recordNodeRebalance(_ id: SessionID, to hostID: String, ackPending: Bool) async {
+        let title = (await controllers[id]?.snapshot.session.title) ?? id.short
+        meshDiag(.rebalance,
+            "\"\(title)\" moved to \(meshHostLabel(hostID))"
+                + (ackPending ? " (ack pending)" : ""))
     }
 
     // MARK: Hydrangea mesh diagnostics (MeshDiagnostics.swift)
@@ -21040,7 +19496,7 @@ extension AppStore: SyncHostBridge {
         out.append("App: \(version) (\(build))  Host: \(syncHostName)")
         out.append("Room: \(identity.hostID)")
         out.append("Relay: \(RelayAccess.resolveBaseURL().absoluteString)")
-        out.append("Mesh debug logging: \(MeshDebugLog.enabled ? "on" : "off")")
+        out.append("Mesh debug logging: \(meshDiagnostics.debugLoggingEnabled ? "on" : "off")")
         out.append("")
 
         out.append("== Mesh state ==")
@@ -21072,15 +19528,19 @@ extension AppStore: SyncHostBridge {
         }
         out.append("")
 
-        if detailed, let previous = MeshDebugLog.previousText() {
+        if detailed,
+           let previous = meshDiagnostics.previousDebugText(),
+           let previousURL = meshDiagnostics.previousDebugLogFileURL
+        {
             out.append("== Debug trail, previous generation "
-                + "(\(MeshDebugLog.previousLogFileURL.path)) ==")
+                + "(\(previousURL.path)) ==")
             out.append(previous)
             out.append("")
         }
 
-        out.append("== Debug trail (\(MeshDebugLog.logFileURL.path)) ==")
-        out.append(MeshDebugLog.recentText()
+        let debugURL = meshDiagnostics.debugLogFileURL?.path ?? "not configured"
+        out.append("== Debug trail (\(debugURL)) ==")
+        out.append(meshDiagnostics.recentDebugText()
             ?? "(no debug trail on disk — enable “Mesh debug logging” to start one)")
         out.append("")
 
@@ -21128,9 +19588,10 @@ extension AppStore: SyncHostBridge {
         func seconds(_ interval: TimeInterval) -> String { "\(Int(interval.rounded()))s" }
 
         out.append("== Hydrangea sessions managed here ==")
-        out.append("Rebalance cooldown: \(seconds(Self.hydrangeaRebalanceCooldown))  "
+        let rebalance = await hydrangeaNode?.rebalanceDiagnostics()
+        out.append("Rebalance cooldown: \(seconds(HydrangeaNode.rebalanceCooldown))  "
             + "margin: \(MeshDispatchScorer.rebalanceMargin)  "
-            + "sweep armed: \(hydrangeaRebalanceSweepTask != nil)")
+            + "sweep armed: \(rebalance?.sweepArmed ?? false)")
         let managed = await hydrangeaSessionDiagnostics()
         if managed.isEmpty { out.append("(none — no Hydrangea-managed session runs on this host)") }
         for session in managed {
@@ -21268,15 +19729,13 @@ extension AppStore: SyncHostBridge {
     /// The chats parked in the durable mesh-dispatch queue, for the viewer's queue section.
     /// (The message body stays out of the UI — the viewer shows project/date/model only.)
     public func queuedMeshDispatchRecords() async -> [MeshDispatchRecord] {
-        guard let store = meshDispatchStore else { return [] }
-        return (try? await store.queuedMeshDispatches()) ?? []
+        (try? await hydrangeaDispatchStore.queuedMeshDispatches()) ?? []
     }
 
     /// Drop a single parked dispatch from the durable queue — the viewer's per-row remove action.
     /// The job is abandoned (never retried); the discarded prompt is gone with it.
     public func removeQueuedMeshDispatch(id: String) async {
-        guard let store = meshDispatchStore else { return }
-        try? await store.removeMeshDispatch(id: id)
+        try? await hydrangeaDispatchStore.removeMeshDispatch(id: id)
         meshDiag(.dispatch, "parked dispatch removed by user")
         await refreshQueuedDispatchCount()
     }
@@ -21290,20 +19749,21 @@ extension AppStore: SyncHostBridge {
     /// viewer's Hydrangea sessions section.
     public func hydrangeaSessionDiagnostics() async -> [HydrangeaSessionDiagnostic] {
         var out: [HydrangeaSessionDiagnostic] = []
+        // The rebalancer is the node's (P6 stage G): it owns the in-flight guard and the cooldown
+        // stamps, so these three fields are read straight out of it. A session the node has not
+        // evaluated this launch has no entry and reports idle, never stale bookkeeping.
+        let rebalance = await hydrangeaNode?.rebalanceDiagnostics()
         for (id, controller) in controllers {
             let session = await controller.snapshot.session
             guard let origin = session.hydrangeaOriginDeviceID, !session.archived else { continue }
-            let last = hydrangeaRebalanceLastAttempt[id]
-            let remaining = last.map {
-                max(0, Self.hydrangeaRebalanceCooldown - now().timeIntervalSince($0))
-            } ?? 0
+            let status = rebalance?.sessions[id]
             out.append(HydrangeaSessionDiagnostic(
                 sessionID: id, title: session.title,
                 projectName: projectsByID[session.projectID]?.name ?? "",
                 originDeviceID: origin, status: session.status,
-                isRebalancing: hydrangeaRebalancingSessions.contains(id)
-                    || sessionIsTransferClaimed(id),
-                lastRebalanceAttempt: last, cooldownRemaining: remaining))
+                isRebalancing: status?.isRebalancing ?? false,
+                lastRebalanceAttempt: status?.lastAttempt,
+                cooldownRemaining: status?.cooldownRemaining ?? 0))
         }
         return out.sorted { $0.title < $1.title }
     }
@@ -21623,7 +20083,7 @@ extension AppStore: SyncHostBridge {
                 }
             }
         } catch {
-            castLog.error("peer cast ingest failed: \(error)")
+            logCastError("peer cast ingest failed: \(error)")
             meshDiag(.cast, level: .error,
                 "peer cast ingest failed from \(meshHostLabel(deviceID))", detail: "\(error)")
         }

@@ -3,28 +3,18 @@ import NucleicProtocol
 
 protocol HydrangeaNodeMigrationHook: Sendable {
     func nodeServerDidCommit(_ lease: HydrangeaNodeServerLease) async
-    func nodeClientDidCommit(_ lease: HydrangeaNodeClientCompatibilityLease) async
+    func nodeClientDidCommit(_ lease: HydrangeaNodeClientLease) async
     func nodeGenerationWillStop(_ notice: HydrangeaNodeGenerationStopNotice) async
     func nodePairedDevicesChanged(_ devices: [HydrangeaPairedDevice]) async
-
-    // Deprecated internal compatibility requirement. Keeping it dynamically dispatched lets the
-    // 2a `.server` app/test conformers retain their exact stop behavior during the 2b wave.
-    func nodeServerWillStop(generationID: UInt64) async
 }
 
-typealias HydrangeaNode2aMigrationHook = HydrangeaNodeMigrationHook
-
 extension HydrangeaNodeMigrationHook {
-    func nodeClientDidCommit(_ lease: HydrangeaNodeClientCompatibilityLease) async {}
-    func nodeGenerationWillStop(_ notice: HydrangeaNodeGenerationStopNotice) async {
-        await nodeServerWillStop(generationID: notice.generationID)
-    }
-    func nodeServerWillStop(generationID: UInt64) async {}
+    func nodeClientDidCommit(_ lease: HydrangeaNodeClientLease) async {}
+    func nodeGenerationWillStop(_ notice: HydrangeaNodeGenerationStopNotice) async {}
 }
 
 struct HydrangeaNodeGenerationStopNotice: Sendable {
     let generationID: UInt64
-    let clientOwnership: HydrangeaNodeClientOwnership
 }
 
 actor HydrangeaNodeServerLease {
@@ -125,12 +115,10 @@ struct HydrangeaNodeServerDependencies: Sendable {
     var relayFactory: HydrangeaRelayFactory
     var hostFactory: HydrangeaHostFactory
     var clock: HydrangeaNodeClock
-    var compatibilityBridge: any SyncHostBridge
+    var hostBridge: any SyncHostBridge
     var migrationHook: any HydrangeaNodeMigrationHook
     var supplementalListeners: [any SyncListener]
-    var clientOwnership: HydrangeaNodeClientOwnership
     var clientDependencies: HydrangeaNodeClientDependencies = .live
-    var durabilityOwnership: HydrangeaNodeDurabilityOwnership
     var durabilityRuntimeFactory: HydrangeaDurabilityRuntimeFactory
     var durabilityEscrow: HydrangeaDurabilityEscrowSeam
     var ownerDeviceIDProvider: HydrangeaOwnerDeviceIDProvider
@@ -140,6 +128,11 @@ struct HydrangeaNodeServerDependencies: Sendable {
     var transferClaimProjection: any HydrangeaTransferClaimProjection
     var transferTransport: HydrangeaNodeTransferTransport
     var transferStagingRoot: URL
+    /// The app's single transcript mirror store, BORROWED like the lock engine below
+    /// (HYDRANGEA_SDK_DESIGN §3.2), and defaulted to nil because every route except the one where
+    /// the node owns mirroring leaves it unset. nil is the whole inertness argument: no mirror
+    /// serving tier is composed and the transfer mirror source is left exactly as injected.
+    var mirrorStore: TranscriptMirrorStore?
     /// The app's single lock engine, BORROWED — never constructed here (HYDRANGEA_SDK_DESIGN §3.2).
     /// One `HydrangeaLockManager` per process is what makes LOCKING §11's `reservedBySession`
     /// re-entrancy work, so a second instance would deadlock two Orchestra siblings under one
@@ -159,12 +152,10 @@ struct HydrangeaNodeServerDependencies: Sendable {
             relayFactory: .live,
             hostFactory: .live,
             clock: .continuous,
-            compatibilityBridge: HydrangeaHostDelegateBridge(
+            hostBridge: HydrangeaHostDelegateBridge(
                 observation: hostObservation, control: hostControl),
             migrationHook: HydrangeaNoopNodeMigrationHook(),
             supplementalListeners: [],
-            clientOwnership: .nodeOwned,
-            durabilityOwnership: .nodeOwned,
             durabilityRuntimeFactory: .live,
             durabilityEscrow: .live,
             ownerDeviceIDProvider: HydrangeaOwnerDeviceIDProvider(),
@@ -188,6 +179,23 @@ struct HydrangeaNodeServerDependencies: Sendable {
         // fallback nil prevents a second accidental persistence owner before that hook is installed.
         nil
         #endif
+    }
+
+    /// Tier 3 of the serve path, composed from the borrowed store — nil, and therefore absent from
+    /// the fetch tiers entirely, on every route that injects no store.
+    var mirrorServing: HydrangeaMirrorServing? {
+        mirrorStore.map(HydrangeaMirrorServing.init(store:))
+    }
+
+    /// Swap the injected transfer mirror source for the store-backed one on the route that owns
+    /// mirroring. A normalizer rather than a construction-site branch so that BOTH construction
+    /// routes — the app's literal and `.live` — get the same rule; with no store this returns `self`
+    /// unchanged, so whatever the caller injected (the app closure, or `Empty…`) is what runs.
+    func withNodeOwnedTransferMirrorSource() -> HydrangeaNodeServerDependencies {
+        guard let mirrorStore else { return self }
+        var dependencies = self
+        dependencies.transferMirrorSource = HydrangeaNodeTransferMirrorSource(store: mirrorStore)
+        return dependencies
     }
 }
 
@@ -257,8 +265,9 @@ extension HydrangeaNode {
             let bridge = HydrangeaServerBridgeAdapter(
                 node: self,
                 generationID: generationID,
-                compatibilityBridge: serverDependencies.compatibilityBridge,
-                transferPayloadsAvailable: delegates.transferPayloads != nil)
+                hostBridge: serverDependencies.hostBridge,
+                transferPayloadsAvailable: delegates.transferPayloads != nil,
+                mirrorServing: serverDependencies.mirrorServing)
             let pushRelay = desiredConfiguration.transports.pushRelay.map {
                 PushRelayClient(config: PushRelayConfig(
                     baseURL: $0.baseURL, apnsEnv: $0.apnsEnvironment))
@@ -373,7 +382,6 @@ extension HydrangeaNode {
                 host: host)
             await serverDependencies.migrationHook.nodeServerDidCommit(lease)
             guard currentCommittedServer(expectedGenerationID: generationID) != nil else { continue }
-            guard clientOwnership == .nodeOwned else { return }
             let clientTask = Task { [weak self] in
                 guard let self else { return }
                 await self.startCommittedClient(
@@ -411,9 +419,7 @@ extension HydrangeaNode {
         drainCorrelations(generationID: committed.generationID)
         await cancelAndDrainOutboundPairingTasks(generationID: committed.generationID)
         await serverDependencies.migrationHook.nodeGenerationWillStop(
-            HydrangeaNodeGenerationStopNotice(
-                generationID: committed.generationID,
-                clientOwnership: clientOwnership))
+            HydrangeaNodeGenerationStopNotice(generationID: committed.generationID))
         if let client {
             await stopCommittedClient(client)
         }

@@ -8,8 +8,8 @@ import NucleicProtocol
 /// never-fail-open proxy, and the three collaborators the node installs on the borrowed engine.
 ///
 /// Every case here is portable — no app, no AppKit, no git. The authority is exercised either
-/// directly (a bare actor over a borrowed `HydrangeaLockManager`) or through a started node on the
-/// `.nodeOwned` durability route, which is the only route that reaches it.
+/// directly (a bare actor over a borrowed `HydrangeaLockManager`) or through a started node, whose
+/// durability producer is what stands it up.
 @Suite("HydrangeaNode Phase 3 lock authority")
 struct HydrangeaNodeLockAuthorityTests {
 
@@ -603,8 +603,8 @@ private struct LockAuthorityNodeRoute: Sendable {
     let clock: NodeTestClockProbe
 }
 
-/// A node on the `.nodeOwned` durability route — the only route that reaches the authority — with
-/// the producer's tick loop parked on a controllable clock so nothing sleeps.
+/// A started node with durability running, which is what stands the authority up, and with the
+/// producer's tick loop parked on a controllable clock so nothing sleeps.
 private func makeLockAuthorityNodeRoute(projectUUID: UUID) async -> LockAuthorityNodeRoute {
     let provider = HydrangeaOwnerDeviceIDProvider()
     let durability = await MainActor.run {
@@ -616,7 +616,6 @@ private func makeLockAuthorityNodeRoute(projectUUID: UUID) async -> LockAuthorit
     let dataSource = NodeTestDurabilityDataSource()
     let clock = NodeTestClockProbe()
     let runtime = NodeTestRuntime(
-        durabilityOwnership: .nodeOwned,
         durabilityDataSource: dataSource,
         durabilityRuntimeFactory: NodeTestDurabilityFactoryProbe(runtime: durability).factory,
         ownerDeviceIDProvider: provider,

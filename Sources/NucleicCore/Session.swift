@@ -168,7 +168,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
     /// Hydrangea (mesh work queue): the device this chat was dispatched from via the composer's
     /// "Hydrangea" run target. Non-nil ⇒ the session is *Hydrangea-managed* — between turns the owning
     /// host re-ranks the mesh and moves the session to a strictly better host when one opens
-    /// (`AppStore.rebalanceHydrangeaSession`), and the origin device itself is never a destination
+    /// (`HydrangeaNode`'s rebalance sweep), and the origin device itself is never a destination
     /// ("Hydrangea" means "anywhere on the mesh but the device it was issued from"). Carried across
     /// transfers so the new owner keeps managing it. `nil` for an ordinary session.
     public var hydrangeaOriginDeviceID: String?

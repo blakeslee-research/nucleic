@@ -56,15 +56,19 @@ source.
 
 - **Full canonical transcript, byte-faithful, persisted.** Every Mac runs
   [`TranscriptSyncCoordinator`](../Sources/NucleicCore/Mirror/TranscriptSyncCoordinator.swift)
-  (wired at [`AppStore.swift:8255`](../Sources/NucleicCore/AppStore.swift)), which reconciles
+  (wired at [`AppStore.swift:17010`](../Sources/NucleicCore/AppStore.swift)), which reconciles
   each active session's tip (`SessionSummary.lastSeq`) against the local mirror and backfills
-  the gap owner-first (`:62-79`, `:135`).
+  the gap owner-first (`sync` `:87-136`, `orderedCandidates` `:280-285`).
   [`TranscriptMirrorStore`](../Sources/NucleicCore/Mirror/TranscriptMirrorStore.swift) persists
-  `<root>/<sourceDeviceID>/<sessionID>/transcript.jsonl` (`:120-124`) with **header as line 0 +
-  every event verbatim** through `TranscriptWriter.appendVerbatim` (`writeFull` `:59`, `append`
-  `:86`), preserving source-assigned seqs. `heldSeq` (`:36`) is rebuilt by scanning on launch,
+  `<root>/<sourceDeviceID>/<sessionID>/transcript.jsonl` (`:175-179`) with **header as line 0 +
+  every event verbatim** through `TranscriptWriter.appendVerbatim` (`writeFull` `:72`, `append`
+  `:101`), preserving source-assigned seqs. `heldSeq` (`:43`) is rebuilt by scanning on launch,
   so the mirror survives restarts. The host can already re-serve this mirror — it is fallback #3
-  in [`AppStore.transcriptEvents`](../Sources/NucleicCore/AppStore.swift) (`:9457`).
+  in [`AppStore.transcriptEvents`](../Sources/NucleicCore/AppStore.swift) (`:19473`, mirror tier
+  `:19524`). *(Anchors in this bullet re-derived from HEAD 2026-08-15; the previous values —
+  `AppStore.swift:8255`/`:9457` and the store/coordinator offsets — predate Phase 5. Both mirror
+  files now also exist as convergent package twins under
+  `hydrangea/Sources/HydrangeaMirror/`, and the line numbers above hold in either copy.)*
 - **The agent's native `--resume` id and worktree shape.** The mirrored **header** carries
   `SessionHeader.backendSessionID` ([`Transcript.swift:16`](../Sources/NucleicCore/Transcript.swift)),
   `worktree` (`:17`), `model` (`:18`), and `nativeTranscriptPath` (`:19`). A Mac that mirrored a
@@ -277,7 +281,11 @@ All changes are additive, decode-defaulted, and gated so old peers bounce cleanl
    - `HostMsg.resuscitableSessions([ResuscitableSessionInfo])` — a member's answer to "what sessions
      of host X do you hold a complete mirror of?" (`{sessionID, heldSeq, hasNativeTranscript,
      cloneURL, ownerGeneration}`), so the elector picks the most-complete source and confirms
-     coverage before claiming. Answered from `TranscriptMirrorStore.heldSeq`.
+     coverage before claiming. Answered from `TranscriptMirrorStore.heldSeq`. **Eligibility rests
+     on that value being a *contiguous-prefix* watermark rather than a high-water mark** — "I hold
+     every event through `heldSeq`, with no gaps" — a semantic now owned by `HydrangeaMirror`
+     (HYDRANGEA_SDK_DESIGN §5.5), enforced by the store's `where event.seq == held + 1` run guard;
+     an elector that treats it as a maximum will pick a source with holes.
 5. **Optional native-memory pull** (bridges toward §7 fidelity without full checkpointing):
    `ClientMsg.fetchNativeTranscript(sessionID)` → chunked reply, so a resuscitator that lacks the
    native `<backendSessionID>.jsonl` can pull it from a *peer that transferred the session earlier*
@@ -487,8 +495,11 @@ Everything the four-lane reconnaissance surfaced, so the next agent starts from 
 
 **Read as substrate (mirror + gossip + native path):**
 - [`TranscriptMirrorStore.swift`](../Sources/NucleicCore/Mirror/TranscriptMirrorStore.swift) (`heldSeq`
-  `:36`, `writeFull` `:59`, path `:120-124`), [`TranscriptSyncCoordinator.swift`](../Sources/NucleicCore/Mirror/TranscriptSyncCoordinator.swift)
-  (reconcile `:62-79`), wired `AppStore.swift:8255`.
+  `:43`, contiguous-prefix run guard `:106`, `writeFull` `:72`, path `:175-179`), [`TranscriptSyncCoordinator.swift`](../Sources/NucleicCore/Mirror/TranscriptSyncCoordinator.swift)
+  (reconcile `sync` `:87-136`), wired `AppStore.swift:17010`. Convergent package twins:
+  `hydrangea/Sources/HydrangeaMirror/` (same line numbers). Under `.replicationProducer` the
+  coordinator is node-owned (`HydrangeaMirrorPolicy`); the **store** stays app-owned and
+  node-borrowed on every route, so resuscitation reads the same file set regardless.
 - `SessionHeader.backendSessionID`/`worktree`/`model` —
   [`Transcript.swift:16-19`](../Sources/NucleicCore/Transcript.swift).
 - `SessionSummary` `:444-510`, `fetchTranscript` verbs

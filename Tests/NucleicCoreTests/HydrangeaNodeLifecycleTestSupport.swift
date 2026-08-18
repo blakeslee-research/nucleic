@@ -13,7 +13,7 @@ struct AppStoreHydrangeaFixture {
     /// `controlled` puts the repo under the Control base so `Project.isNucleicControlled` holds —
     /// the precondition for Orchestra fan-outs, which the Phase 3 lock matrix needs to exercise
     /// LOCKING §11 re-entrancy on the node route.
-    init(rollout: HydrangeaNodeRollout, controlled: Bool = false) async throws {
+    init(controlled: Bool = false) async throws {
         let repo = try await GitTestRepo(controlled: controlled)
         let database = try GRDBMetadataStore(path: nil)
         let worktrees = GitWorktreeManager(now: {
@@ -23,16 +23,14 @@ struct AppStoreHydrangeaFixture {
             .appendingPathComponent("transcripts"))
         self.repo = repo
         self.database = database
-        self.store = AppStore.$hydrangeaNodeRolloutOverride.withValue(rollout) {
-            AppStore(
-                database: database,
-                worktrees: worktrees,
-                transcriptsDir: transcriptsDir,
-                now: { Date(timeIntervalSince1970: 1_700_000_000) }
-            ) { _ in
-                ScriptedBackend { events, _ in
-                    events.emit(.runFinished(RunFinished(outcome: .completed)))
-                }
+        self.store = AppStore(
+            database: database,
+            worktrees: worktrees,
+            transcriptsDir: transcriptsDir,
+            now: { Date(timeIntervalSince1970: 1_700_000_000) }
+        ) { _ in
+            ScriptedBackend { events, _ in
+                events.emit(.runFinished(RunFinished(outcome: .completed)))
             }
         }
     }
@@ -248,126 +246,6 @@ final class AppLifecycleListener: SyncListener, @unchecked Sendable {
                 stopCalls: stopCalls,
                 stopEntered: stopEntered,
                 isLive: isLive)
-        }
-    }
-}
-
-final class AppStoreMigrationHookProbe: HydrangeaNode2aMigrationHook, @unchecked Sendable {
-    struct LeaseSnapshot: Sendable, Equatable {
-        let generationID: UInt64
-        let identityHostID: String
-        let hostMatches: Bool
-        let storeMatches: Bool
-    }
-
-    /// Whether the app's *client-dependent* slice (transcript sync / replication) and the legacy
-    /// app-owned `PeerClient` were live at a given hook point. Sampled at the forwarded edge of a
-    /// commit so the matrix can tell "the compatibility hook started an app client" apart from
-    /// "the node committed its own client and only then did app bindings install".
-    struct AppSliceSample: Sendable, Equatable {
-        let sliceLive: Bool
-        let durabilityState: HydrangeaDurabilityState
-        let legacyPeerClient: Bool
-    }
-
-    private let forwarding: any HydrangeaNode2aMigrationHook
-    private weak var runtime: AppHydrangeaNodeRuntime?
-    private weak var appStore: AppStore?
-    private let lock = NSLock()
-    private var commits: [LeaseSnapshot] = []
-    private var clientCommits: [UInt64] = []
-    private var stopCalls: [UInt64] = []
-    private var stopOwnerships: [HydrangeaNodeClientOwnership] = []
-    private var serverCommitSample: AppSliceSample?
-    private var clientCommitSample: AppSliceSample?
-
-    init(
-        forwarding: any HydrangeaNode2aMigrationHook,
-        runtime: AppHydrangeaNodeRuntime,
-        appStore: AppStore? = nil
-    ) {
-        self.forwarding = forwarding
-        self.runtime = runtime
-        self.appStore = appStore
-    }
-
-    func nodeServerDidCommit(_ lease: HydrangeaNodeServerLease) async {
-        let matches = runtime?.leaseMatches(lease) ?? (false, false)
-        lock.withLock {
-            commits.append(LeaseSnapshot(
-                generationID: lease.generationID,
-                identityHostID: lease.identity.hostID,
-                hostMatches: matches.0,
-                storeMatches: matches.1))
-        }
-        runtime?.record("migration.didCommit")
-        await forwarding.nodeServerDidCommit(lease)
-        runtime?.record("migration.didCommit.forwarded")
-        // Sampled *after* the forwarded body: under `.server` the compatibility hook starts the
-        // app-owned client inside this call, so the marker lands here. Under `.client` it must not.
-        let sample = await sampleAppSlice()
-        lock.withLock { serverCommitSample = sample }
-        if sample.legacyPeerClient { runtime?.record("app.legacyClientStarted") }
-    }
-
-    func nodeClientDidCommit(_ lease: HydrangeaNodeClientCompatibilityLease) async {
-        lock.withLock { clientCommits.append(lease.generationID) }
-        runtime?.record("migration.clientDidCommit")
-        await forwarding.nodeClientDidCommit(lease)
-        runtime?.record("migration.clientDidCommit.forwarded")
-        let sample = await sampleAppSlice()
-        lock.withLock { clientCommitSample = sample }
-        if sample.sliceLive { runtime?.record("app.nodeClientBindingsInstalled") }
-    }
-
-    /// Explicit so the spy stops inheriting the protocol-extension default that routes every
-    /// generation stop to the deprecated `nodeServerWillStop`. Under `.client` that default would
-    /// drive the *compatibility* stop slice instead of the node-owned one.
-    func nodeGenerationWillStop(_ notice: HydrangeaNodeGenerationStopNotice) async {
-        lock.withLock { stopOwnerships.append(notice.clientOwnership) }
-        switch notice.clientOwnership {
-        case .compatibilityHook:
-            await nodeServerWillStop(generationID: notice.generationID)
-        case .nodeOwned:
-            lock.withLock { stopCalls.append(notice.generationID) }
-            runtime?.record("migration.generationWillStop")
-            await forwarding.nodeGenerationWillStop(notice)
-            runtime?.record("migration.appDependentSliceStopped")
-        }
-    }
-
-    func nodeServerWillStop(generationID: UInt64) async {
-        lock.withLock { stopCalls.append(generationID) }
-        runtime?.record("migration.willStop")
-        await forwarding.nodeServerWillStop(generationID: generationID)
-        runtime?.record("migration.clientSliceStopped")
-    }
-
-    func nodePairedDevicesChanged(_ devices: [HydrangeaPairedDevice]) async {
-        await forwarding.nodePairedDevicesChanged(devices)
-    }
-
-    func commitSnapshots() -> [LeaseSnapshot] { lock.withLock { commits } }
-    func recordedStopCalls() -> [UInt64] { lock.withLock { stopCalls } }
-    func clientCommitGenerations() -> [UInt64] { lock.withLock { clientCommits } }
-    func recordedStopOwnerships() -> [HydrangeaNodeClientOwnership] {
-        lock.withLock { stopOwnerships }
-    }
-    func sampleAtServerCommit() -> AppSliceSample? { lock.withLock { serverCommitSample } }
-    func sampleAtClientCommit() -> AppSliceSample? { lock.withLock { clientCommitSample } }
-
-    private func sampleAppSlice() async -> AppSliceSample {
-        guard let appStore else {
-            return AppSliceSample(
-                sliceLive: false,
-                durabilityState: .off,
-                legacyPeerClient: false)
-        }
-        return await MainActor.run {
-            AppSliceSample(
-                sliceLive: appStore.transcriptSyncCoordinator != nil,
-                durabilityState: appStore.hydrangeaDurabilityDiagnostics.state,
-                legacyPeerClient: !hydrangeaStoredProperty(appStore, "peerClient").isNil)
         }
     }
 }
@@ -605,16 +483,6 @@ final class AppNodeDurabilityRuntime: HydrangeaDurabilityRuntime, @unchecked Sen
 }
 
 final class AppHydrangeaNodeRuntime: @unchecked Sendable {
-    struct Snapshot: Sendable {
-        let identityLoads: Int
-        let storeCreations: Int
-        let hostCreations: Int
-        let hostStarts: Int
-        let hostStops: Int
-        let clientSliceWasStoppedBeforeHost: Bool?
-        let events: [String]
-    }
-
     let identity = DeviceIdentity()
     let replacementIdentity = DeviceIdentity()
     let pairedStore = InMemoryPairedDeviceStore()
@@ -627,20 +495,11 @@ final class AppHydrangeaNodeRuntime: @unchecked Sendable {
     private let durabilityRemoteLockAuthority: String?
 
     private let lock = NSLock()
-    private var identityLoads = 0
-    private var storeCreations = 0
-    private var hostCreations = 0
-    private var hostStarts = 0
-    private var hostStops = 0
     private var clientSliceWasStoppedBeforeHost: Bool?
-    private var events: [String] = []
     private var host: SyncHost?
     private var bridge: HydrangeaServerBridgeAdapter?
     private var bridges: [HydrangeaServerBridgeAdapter] = []
-    private var probe: AppStoreMigrationHookProbe?
     private var clientRuntimes: [AppNodePeerClientRuntime] = []
-    private var discoveries: [AppNodeLANDiscoveryRuntime] = []
-    private var pathMonitors: [AppNodePathMonitorRuntime] = []
     private var durabilityRuntime: AppNodeDurabilityRuntime?
     private var durabilityFactoryMakes = 0
     private var identityWasReset = false
@@ -665,26 +524,14 @@ final class AppHydrangeaNodeRuntime: @unchecked Sendable {
         appStore: AppStore,
         live: HydrangeaNodeServerDependencies
     ) -> HydrangeaNodeServerDependencies {
-        let probe = AppStoreMigrationHookProbe(
-            forwarding: live.migrationHook,
-            runtime: self,
-            appStore: appStore)
-        lock.withLock { self.probe = probe }
-
         var dependencies = live
         dependencies.identityLoader = HydrangeaNodeIdentityLoader(
             load: { [self] in
-                lock.withLock {
-                    identityLoads += 1
-                    return identityWasReset ? replacementIdentity : identity
-                }
+                lock.withLock { identityWasReset ? replacementIdentity : identity }
             },
             reset: { [self] in lock.withLock { identityWasReset = true } })
         dependencies.pairedStoreFactory = HydrangeaPairedStoreFactory(
-            makeStore: { [self] _ in
-                lock.withLock { storeCreations += 1 }
-                return pairedStore
-            },
+            makeStore: { [pairedStore] _ in pairedStore },
             resetStore: { _, _ in })
         dependencies.listenerFactory = HydrangeaListenerFactory(
             makeLANListener: { [lanListener] _ in
@@ -701,7 +548,6 @@ final class AppHydrangeaNodeRuntime: @unchecked Sendable {
                 let made = liveHostFactory.makeHost(
                     identity, bridge, store, pushRelay, direct, membership)
                 lock.withLock {
-                    hostCreations += 1
                     host = made
                     self.bridge = bridge as? HydrangeaServerBridgeAdapter
                     if let bridge = bridge as? HydrangeaServerBridgeAdapter {
@@ -710,28 +556,19 @@ final class AppHydrangeaNodeRuntime: @unchecked Sendable {
                 }
                 return made
             },
-            startHost: { [self] host, listener in
-                lock.withLock {
-                    hostStarts += 1
-                    events.append("host.start")
-                }
+            startHost: { host, listener in
                 try await liveHostFactory.startHost(host, listener)
             },
             stopHost: { [self, weak appStore] host in
                 let clientStopped = await MainActor.run {
                     appStore?.transcriptSyncCoordinator == nil
                 }
-                lock.withLock {
-                    hostStops += 1
-                    clientSliceWasStoppedBeforeHost = clientStopped
-                    events.append("host.stop")
-                }
+                lock.withLock { clientSliceWasStoppedBeforeHost = clientStopped }
                 await liveHostFactory.stopHost(host)
             })
         dependencies.clock = HydrangeaNodeClock(
             now: { Date(timeIntervalSince1970: 1_704_164_645) },
             sleep: { [clock] duration in try await clock.sleep(duration) })
-        dependencies.migrationHook = probe
 
         let durability = AppNodeDurabilityRuntime(
             ownerDeviceID: dependencies.ownerDeviceIDProvider,
@@ -746,43 +583,23 @@ final class AppHydrangeaNodeRuntime: @unchecked Sendable {
             return durability
         }
 
-        // The node-owned client slice. Under `.legacy`/`.server` the node's ownership is
-        // `.compatibilityHook`, so none of these factories is ever invoked — which is itself an
-        // assertion those checkpoints can make (`clientRuntimeCount() == 0`).
-        let record: @Sendable (String) -> Void = { [weak self] event in self?.record(event) }
-        let waiterCounts: @Sendable () async -> (Int, Int) = { [weak appStore] in
-            await MainActor.run {
-                (appStore?.chatStartedWaiters.count ?? 0,
-                 appStore?.projectCreatedWaiters.count ?? 0)
-            }
-        }
+        // The node-owned client slice.
         var clientDependencies = dependencies.clientDependencies
         clientDependencies.peerRuntimeFactory = HydrangeaPeerRuntimeFactory {
             [self] generationID, _, store, discovery, _ in
             let runtime = AppNodePeerClientRuntime(
                 generationID: generationID,
                 store: store,
-                discoveryWasProvided: discovery != nil,
-                waiterCounts: waiterCounts,
-                record: record)
+                discoveryWasProvided: discovery != nil)
             lock.withLock { clientRuntimes.append(runtime) }
             return runtime
         }
-        clientDependencies.discoveryFactory = HydrangeaLANDiscoveryFactory { [self] generationID in
-            let discovery = AppNodeLANDiscoveryRuntime(
-                generationID: generationID,
-                record: record)
-            lock.withLock { discoveries.append(discovery) }
-            return discovery
+        clientDependencies.discoveryFactory = HydrangeaLANDiscoveryFactory { generationID in
+            AppNodeLANDiscoveryRuntime(generationID: generationID)
         }
         clientDependencies.pathMonitorFactory = HydrangeaPathMonitorFactory {
-            [self] generationID, onChange in
-            let monitor = AppNodePathMonitorRuntime(
-                generationID: generationID,
-                onChange: onChange,
-                record: record)
-            lock.withLock { pathMonitors.append(monitor) }
-            return monitor
+            generationID, onChange in
+            AppNodePathMonitorRuntime(generationID: generationID, onChange: onChange)
         }
         dependencies.clientDependencies = clientDependencies
         return dependencies
@@ -793,68 +610,21 @@ final class AppHydrangeaNodeRuntime: @unchecked Sendable {
         return await bridge?.approveMacPairing(deviceID: deviceID, label: label) ?? false
     }
 
-    func leaseMatches(_ lease: HydrangeaNodeServerLease) -> (Bool, Bool) {
-        lock.withLock {
-            (
-                host.map { lease.host === $0 } ?? false,
-                (lease.store as? InMemoryPairedDeviceStore) === pairedStore
-            )
-        }
-    }
-
-    func record(_ event: String) { lock.withLock { events.append(event) } }
-
-    func snapshot() -> Snapshot {
-        lock.withLock {
-            Snapshot(
-                identityLoads: identityLoads,
-                storeCreations: storeCreations,
-                hostCreations: hostCreations,
-                hostStarts: hostStarts,
-                hostStops: hostStops,
-                clientSliceWasStoppedBeforeHost: clientSliceWasStoppedBeforeHost,
-                events: events)
-        }
-    }
-
-    func commitSnapshots() -> [AppStoreMigrationHookProbe.LeaseSnapshot] {
-        lock.withLock { probe }?.commitSnapshots() ?? []
-    }
-
-    func recordedStopCalls() -> [UInt64] {
-        lock.withLock { probe }?.recordedStopCalls() ?? []
+    /// Whether the app's client-dependent slice had already been torn down when the node stopped
+    /// the host. Teardown is one ordered sequence on the single route, so this must never be
+    /// `false` once a stop has run.
+    func clientSliceStoppedBeforeHost() -> Bool? {
+        lock.withLock { clientSliceWasStoppedBeforeHost }
     }
 
     // MARK: Node-owned client slice
 
-    /// How many node client runtimes were constructed. Zero under `.legacy`/`.server`.
+    /// How many node client runtimes were constructed — one per committed client generation.
     func clientRuntimeCount() -> Int { lock.withLock { clientRuntimes.count } }
-    func discoveryCount() -> Int { lock.withLock { discoveries.count } }
-    func pathMonitorCount() -> Int { lock.withLock { pathMonitors.count } }
 
     /// The node client runtime for `generation` (1-based), or nil when it was never built.
     func clientRuntime(generation: Int = 1) -> AppNodePeerClientRuntime? {
         lock.withLock { clientRuntimes.count >= generation ? clientRuntimes[generation - 1] : nil }
-    }
-
-    func pathMonitor(generation: Int = 1) -> AppNodePathMonitorRuntime? {
-        lock.withLock { pathMonitors.count >= generation ? pathMonitors[generation - 1] : nil }
-    }
-
-    func clientCommitGenerations() -> [UInt64] {
-        lock.withLock { probe }?.clientCommitGenerations() ?? []
-    }
-
-    func recordedStopOwnerships() -> [HydrangeaNodeClientOwnership] {
-        lock.withLock { probe }?.recordedStopOwnerships() ?? []
-    }
-
-    func sampleAtServerCommit() -> AppStoreMigrationHookProbe.AppSliceSample? {
-        lock.withLock { probe }?.sampleAtServerCommit()
-    }
-
-    func sampleAtClientCommit() -> AppStoreMigrationHookProbe.AppSliceSample? {
-        lock.withLock { probe }?.sampleAtClientCommit()
     }
 
     func durability() -> AppNodeDurabilityRuntime? { lock.withLock { durabilityRuntime } }
@@ -874,9 +644,7 @@ final class AppHydrangeaNodeRuntime: @unchecked Sendable {
 
 // MARK: - Node-owned client fakes
 
-/// One command the node's client runtime was asked to send, together with the size of the
-/// **AppStore's** waiter maps at that instant. Under `.client` both must be zero: the node
-/// installs its own correlation waiter before it sends, so the app keeps no waiter map at all.
+/// One command the node's client runtime was asked to send.
 struct AppNodeSentCommand: Sendable, Equatable {
     enum Kind: Sendable, Equatable {
         case chat(requestID: String?)
@@ -888,8 +656,6 @@ struct AppNodeSentCommand: Sendable, Equatable {
 
     let kind: Kind
     let deviceID: String
-    let chatWaitersAtSend: Int
-    let projectWaitersAtSend: Int
 }
 
 enum AppNodeClientHandler: String, CaseIterable, Hashable, Sendable {
@@ -930,7 +696,7 @@ final class AppNodeTransferChannel: TransferChannel, @unchecked Sendable {
 
 /// The app-level stand-in for the node's `PeerClient`. It records handler installation, start /
 /// stop, publication, presence emission and every sent command, and can answer a dispatch
-/// synchronously so the matrix never waits on a real ack timeout.
+/// synchronously so a test never waits on a real ack timeout.
 final class AppNodePeerClientRuntime: HydrangeaPeerClientRuntime, @unchecked Sendable {
     struct Snapshot: Sendable {
         let generationID: UInt64
@@ -957,8 +723,6 @@ final class AppNodePeerClientRuntime: HydrangeaPeerClientRuntime, @unchecked Sen
 
     private let store: any PairedDeviceStore
     private let discoveryWasProvided: Bool
-    private let waiterCounts: @Sendable () async -> (Int, Int)
-    private let record: @Sendable (String) -> Void
     private let lock = NSLock()
     private let presenceStream: AsyncStream<[PeerClient.PeerPresence]>
     private let presenceContinuation: AsyncStream<[PeerClient.PeerPresence]>.Continuation
@@ -996,16 +760,12 @@ final class AppNodePeerClientRuntime: HydrangeaPeerClientRuntime, @unchecked Sen
     init(
         generationID: UInt64,
         store: any PairedDeviceStore,
-        discoveryWasProvided: Bool,
-        waiterCounts: @escaping @Sendable () async -> (Int, Int),
-        record: @escaping @Sendable (String) -> Void
+        discoveryWasProvided: Bool
     ) {
         let channel = AsyncStream<[PeerClient.PeerPresence]>.makeStream()
         self.generationID = generationID
         self.store = store
         self.discoveryWasProvided = discoveryWasProvided
-        self.waiterCounts = waiterCounts
-        self.record = record
         self.presenceStream = channel.stream
         self.presenceContinuation = channel.continuation
     }
@@ -1163,7 +923,6 @@ final class AppNodePeerClientRuntime: HydrangeaPeerClientRuntime, @unchecked Sen
             startCalls += 1
             handlersAtStart = installedHandlers
         }
-        record("client.start")
         return presenceStream
     }
 
@@ -1172,7 +931,6 @@ final class AppNodePeerClientRuntime: HydrangeaPeerClientRuntime, @unchecked Sen
             stopCalls += 1
             return stopFinishesStream
         }
-        record("client.stop")
         if finishes { presenceContinuation.finish() }
     }
 
@@ -1187,7 +945,6 @@ final class AppNodePeerClientRuntime: HydrangeaPeerClientRuntime, @unchecked Sen
             throw PeerPairError.meshOffline
         }
         await store.upsert(device)
-        record("client.pair")
         let presence = PeerClient.PeerPresence(
             deviceID: device.deviceID,
             label: device.label,
@@ -1213,7 +970,6 @@ final class AppNodePeerClientRuntime: HydrangeaPeerClientRuntime, @unchecked Sen
     // MARK: Requests
 
     func sendCommand(_ message: ClientMsg, to deviceID: String) async -> Bool {
-        let counts = await waiterCounts()
         let kind: AppNodeSentCommand.Kind
         switch message {
         case .startChat(let request): kind = .chat(requestID: request.requestID)
@@ -1223,13 +979,8 @@ final class AppNodePeerClientRuntime: HydrangeaPeerClientRuntime, @unchecked Sen
         default: kind = .other
         }
         lock.withLock {
-            sentCommands.append(AppNodeSentCommand(
-                kind: kind,
-                deviceID: deviceID,
-                chatWaitersAtSend: counts.0,
-                projectWaitersAtSend: counts.1))
+            sentCommands.append(AppNodeSentCommand(kind: kind, deviceID: deviceID))
         }
-        record("client.send")
         switch kind {
         case .chat(let requestID):
             if let requestID,
@@ -1295,7 +1046,7 @@ final class AppNodePeerClientRuntime: HydrangeaPeerClientRuntime, @unchecked Sen
         }
     }
 
-    func openCompatibilityTransferChannel(to deviceID: String) async -> (any TransferChannel)? {
+    func openTransferChannel(to deviceID: String) async -> (any TransferChannel)? {
         _ = deviceID
         let (gate, channel) = lock.withLock { () -> (AppNodeSuspensionGate?, (any TransferChannel)?) in
             transferOpenCalls += 1
@@ -1408,101 +1159,37 @@ final class AppNodePeerClientRuntime: HydrangeaPeerClientRuntime, @unchecked Sen
     }
 }
 
+/// Keeps the node's client generation off real LAN discovery. Nothing is asserted about it, so it
+/// answers the protocol and records nothing.
 final class AppNodeLANDiscoveryRuntime: HydrangeaLANDiscoveryRuntime, @unchecked Sendable {
     let generationID: UInt64
-    private let record: @Sendable (String) -> Void
-    private let lock = NSLock()
-    private var startCalls = 0
-    private var stopCalls = 0
 
-    init(generationID: UInt64, record: @escaping @Sendable (String) -> Void) {
-        self.generationID = generationID
-        self.record = record
-    }
+    init(generationID: UInt64) { self.generationID = generationID }
 
-    func start() async {
-        lock.withLock { startCalls += 1 }
-        record("discovery.start")
-    }
-
-    func stop() async {
-        lock.withLock { stopCalls += 1 }
-        record("discovery.stop")
-    }
+    func start() async {}
+    func stop() async {}
 
     func endpoint(forFingerprint fingerprint: String) async -> PeerEndpoint? {
         _ = fingerprint
         return nil
     }
-
-    func counts() -> (starts: Int, stops: Int) { lock.withLock { (startCalls, stopCalls) } }
 }
 
+/// Keeps the node's client generation off a real network-path monitor, and lets a test drive a
+/// path change synchronously through `emitChange()`.
 final class AppNodePathMonitorRuntime: HydrangeaPathMonitorRuntime, @unchecked Sendable {
     let generationID: UInt64
     private let onChange: @Sendable () -> Void
-    private let record: @Sendable (String) -> Void
-    private let lock = NSLock()
-    private var startCalls = 0
-    private var stopCalls = 0
 
-    init(
-        generationID: UInt64,
-        onChange: @escaping @Sendable () -> Void,
-        record: @escaping @Sendable (String) -> Void
-    ) {
+    init(generationID: UInt64, onChange: @escaping @Sendable () -> Void) {
         self.generationID = generationID
         self.onChange = onChange
-        self.record = record
     }
 
-    func start() async {
-        lock.withLock { startCalls += 1 }
-        record("path.start")
-    }
-
-    func stop() async {
-        lock.withLock { stopCalls += 1 }
-        record("path.stop")
-    }
+    func start() async {}
+    func stop() async {}
 
     func emitChange() { onChange() }
-    func counts() -> (starts: Int, stops: Int) { lock.withLock { (startCalls, stopCalls) } }
-}
-
-/// Read a stored property the app keeps `private` (so `@testable` can't see it) through the
-/// `@Observable` backing storage. `found` is reported separately from `isNil` on purpose: if the
-/// macro's storage layout or the property name ever changes, the assertion fails loudly instead of
-/// silently reading "nil" forever.
-@MainActor
-func hydrangeaStoredProperty(
-    _ store: AppStore,
-    _ name: String
-) -> (found: Bool, isNil: Bool) {
-    for child in Mirror(reflecting: store).children {
-        guard let label = child.label,
-              label == name || label == "_" + name || label.hasSuffix(name)
-        else { continue }
-        let valueMirror = Mirror(reflecting: child.value)
-        let isNil = valueMirror.displayStyle == .optional && valueMirror.children.isEmpty
-        return (true, isNil)
-    }
-    return (false, true)
-}
-
-/// How many elements a stored collection on `store` currently holds, or nil when no such property
-/// exists. The Phase 3 lock matrix needs this for `remoteLockSessions`, which is `private` (so
-/// `@testable` cannot reach it) and whose EMPTINESS is the observable difference between the two
-/// routes: under `<= .client` the app's wire trio records the origin there, and under
-/// `.replicationProducer` the bridge adapter never enters `AppStore` at all.
-func hydrangeaStoredCount(_ store: AppStore, _ name: String) -> Int? {
-    for child in Mirror(reflecting: store).children {
-        guard let label = child.label,
-              label == name || label == "_" + name || label.hasSuffix(name)
-        else { continue }
-        return Mirror(reflecting: child.value).children.count
-    }
-    return nil
 }
 
 func hydrangeaEventually(

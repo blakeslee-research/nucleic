@@ -51,7 +51,11 @@ facade, `HydrangeaNode` (§3).
    Hydrangea's. Nucleic maps GUI state onto SDK DTOs, not the reverse.
 6. **One SDK on every platform.** macOS, Linux, and Windows nodes run the full profile; iOS runs
    the same SDK with a phone profile (replication and lock authority inert; dispatch, observation,
-   and mirroring active). Cloud services build from the same repository.
+   and mirroring active). Cloud services build from the same repository. "Mirroring active" on the
+   phone means the *document* half — reading a mirrored transcript and fetching one on demand — not
+   the proactive reconcile policy, which is a first-class node-profile switch rather than an
+   accident of configuration: `HydrangeaMirrorPolicy` is constructed only when a
+   `TranscriptMirrorStore` is injected, so a phone profile leaves it inert by supplying none (§5.5).
 7. **Diagnostics are API.** Everything the Hydrangea viewer windows and the Systems sidebar
    display today is available as typed, subscribable SDK state — no reaching into internals.
 
@@ -134,7 +138,7 @@ HydrangeaProtocol            wire layer: CBOR, Noise, framing, envelope, relay/d
         │                                (depends on HydrangeaProtocol + HydrangeaTailnet)
         │
 HydrangeaTransfer            session copy/import engine (→ Protocol, Core)
-HydrangeaMirror              transcript mirror store + sync (→ Protocol)
+HydrangeaMirror              transcript mirror store + sync (→ Protocol, Core)
         ▲
         │
 HydrangeaNode                the facade (§3): owns persistence, wires Mesh ↔ Core ↔
@@ -150,6 +154,13 @@ capability questions but never interprets durability semantics; the binding betw
 connection and the sync coordinator (today hand-made in `AppStore`) is `HydrangeaNode`'s job.
 Only `HydrangeaNode` may depend on every other target; nothing depends on `HydrangeaNode` except
 executables and the app.
+
+*(`HydrangeaMirror`'s edge above is as-built since Phase 5 (§5.5), not a target:
+`Package.swift:69–71` declares `["HydrangeaProtocol", "HydrangeaCore"]`. The **Core** half was
+corrected here from the originally-projected "→ Protocol" — it is the promoted transcript codec
+(`HydrangeaCore/Transcript/`), a real and intended dependency, not a layering slip. The Protocol
+half became true when `TranscriptFetchUpdate` re-homed to
+`hydrangea/Sources/HydrangeaProtocol/Sync/TranscriptSyncMessages.swift:135` in stage B.)*
 
 Non-SwiftPM residents of the repository at end state: the cloud services (`nucleic-edge` relay
 and runner control plane — TypeScript/Wrangler projects, §5.9) and the docs. They live beside
@@ -241,6 +252,25 @@ public struct Delegates: Sendable {
     public var transferPayloads: (any HydrangeaTransferPayloadDelegate)?
 }
 ```
+
+*(As-built, 2026-08-16 — factual reconciliation of the sketch above with HEAD after Phase 6; the
+shape of the contract is unchanged, the spelling is not.
+`hydrangea/Sources/HydrangeaNode/HydrangeaNodeConfiguration.swift:140–156`. Four differences.
+**One:** the single `host` slot became the pair `hostObservation: any
+HydrangeaHostObservationDelegate` (required) and `hostControl: (any HydrangeaHostControlDelegate)?`
+— the observation/control split landed in `b2e3138d3`, so a headless or observe-only host can
+conform to half the surface. **Two:** `durability` is unconditionally required, not `.full`-gated —
+every profile replicates, so there is no profile for which a nil data source is meaningful.
+**Three:** `dispatch` is declared `(any HydrangeaDispatchDelegate)?` — optional-*typed* but
+required at every construction site, because "required on `.full`" is not expressible in the type
+system; it is enforced instead by `HydrangeaNode.validate(configuration:delegates:)`
+(`HydrangeaNode.swift:132–135`), which is why §3.2's `init(configuration:delegates:)` is now
+`throws` (`:120`); `Delegates` likewise gained a sibling initializer — a `host:`-shorthand one that
+populates both halves, and an explicit `hostObservation:hostControl:` one. **Four:**
+`Configuration` (`:83–90`) spells the persistence root
+`durabilityStoreRoot` rather than `dataDirectory`, `deviceLabel` is `hostName`, and it carries
+`inboundPairingPolicy`; `cadence` and `intelligenceProfile` are not yet configuration fields. It
+does carry `profile` as sketched (§5.6).)*
 
 **`HydrangeaHostDelegate`** — the app-owned subset of today's remote-control surface, seeded from
 `SyncHostBridge` (`Sources/NucleicCore/Sync/SyncHostBridge.swift:10`): session summaries and
@@ -428,6 +458,17 @@ must add stable coding keys and fixtures rather than merely being exposed as-is.
 thumb: if a viewer window or the phone renders
 it, it is SDK vocabulary; if only the Mac GUI renders it (palettes, panel layout), it is not.
 
+*(As-built, 2026-08-16 — the `Codable` promotion list above is now discharged for the continuity
+half. Six of the named shapes carry stable coding keys in `HydrangeaContinuity` at HEAD (paths
+relative to `hydrangea/Sources/HydrangeaContinuity/`, which is flat — the monorepo twins live under
+`Sources/NucleicCore/Cast/`): `MeshGraph` (`MeshGraph.swift:68`) and `MeshGraphPoint` (`:347`),
+`MeshDiagnosticsEvent` (`MeshDiagnostics.swift:38`) and `HydrangeaSessionDiagnostic` (`:182`),
+`CastTip` (`CastPersistence.swift:24` — promoted alongside them, not on the original list), and
+`MeshDispatchRecord` (`MeshDispatchQueue.swift:7`), whose conformance is now load-bearing
+rather than cosmetic: it is what lets §5.6's `queue.json` envelope be the queue's durable form.
+`HydrangeaService.ProjectInput`/`SessionInput`, `HydrangeaStoreSnapshot` and
+`SessionTransferLock` remain `Sendable`-only and are owed by a later phase.)*
+
 ### 3.5 Diagnostics surface
 
 Decision 22: diagnostics are first-class, typed, and sufficient to render everything the
@@ -481,6 +522,20 @@ project and shard counts, not collapse them into a generic health enum. Diagnost
 read-only except for the two curated viewer actions, `removeQueuedDispatch` and `clearLog`;
 anything else that mutates state goes through the node proper. `MeshDiagnosticsLog` itself is a
 live app object, so the daemon-ready surface exposes snapshots rather than that object.
+
+*(As-built, 2026-08-16 — the sketch above is still the target; this records how far HEAD has
+travelled toward it, since Phase 6 was expected to close the dispatch rows and did not. The actor
+(`hydrangea/Sources/HydrangeaNode/HydrangeaNodeDiagnostics.swift:178`) exposes `serverSnapshot()`,
+`clientSnapshot()`, `durabilitySnapshot()`, `storeSnapshot()` and `lockFold(projectUUID:)` — so of
+the members above only `storeSnapshot()` and `lockFold(projectUUID:)` have landed under their
+sketched names. `dispatchQueue()`, `removeQueuedDispatch(id:)` and `sessionDiagnostics()` were
+planned for Phase 6 and **did not ship**: what changed instead is where their app-side
+implementations read from. `AppStore.queuedMeshDispatchRecords()` (`AppStore.swift:21662`),
+`removeQueuedMeshDispatch(id:)` (`:21668`) and `hydrangeaSessionDiagnostics()` (`:21681`) now go
+through the injected node-owned `hydrangeaDispatchStore` (`:1332`), so the Mesh Viewer's queue,
+removal and session-diagnostic panels are already node-backed data with an app-side accessor. The
+remaining work is moving the accessor, not the ownership; it is a facade-completion item for a
+later phase, and none of the three members should be cited as existing API in the interim.)*
 
 ### 3.6 Review caveats
 
@@ -547,9 +602,11 @@ Each subsystem below states: the concrete files that move, the refactor they nee
 refactor, never rewrite — decision 9's rule generalized), what ships at the end of the phase,
 and what Nucleic looks like afterwards. Ordering and dependency edges are summarized in §9.
 Unless stated otherwise a "move" lands the files in the named SDK target with tests, while the
-monorepo copy is deleted and the app repointed in the same change. **The `Sync/`, `Transfer/`
-and `Mirror/` subsystems (§5.1–5.5) are the standing exception** (amended 2026-08-12, approved
-2026-08-14): their "move" *copies* into the SDK target for the parallel period — the
+monorepo copy is deleted and the app repointed in the same change. **The `Sync/`, `Transfer/`,
+`Mirror/` and `Cast/`-continuity subsystems (§5.1–5.6) are the standing exception** (amended
+2026-08-12, approved 2026-08-14; range corrected 2026-08-16 — the original text stopped at §5.5
+while §5.6 is a phase under the same rule, and Phase 6 shipped it that way): their "move"
+*copies* into the SDK target for the parallel period — the
 monorepo copy stays live under §8.2's drift policy and is deleted only at the §8.3 flip, which
 is where §8.3 step 1 already lists those files. A phase's "Nucleic after" clause therefore
 describes the post-flip end state, not that phase's own exit criterion; the phase exits when
@@ -704,6 +761,12 @@ compatibility engine's transport closure through `routedPeerOpenTransferIfCapabl
 `.client` (`:17656–17662`), but on `.replicationProducer` the compatibility engine is never
 dispatched to at all, so the arm is unreachable there and the node route holds no dependency on the
 lease — **selector retirement deletes that adapter cleanly**.
+*(Closed 2026-08-18: it did. Retirement deleted `compatibilityTransferEngine()`,
+`routedPeerOpenTransferIfCapable(_:)` and the lease's four transfer methods in the same
+changepoint; `compatibilityTransferEngine`, `routedPeer` and `routedPeerOpenTransferIfCapable`
+return no hits anywhere in `Sources/NucleicCore`, and the lease itself is now
+`HydrangeaClientLease` (`Node/Client/HydrangeaClientLease.swift`). The node route is the only
+transfer route. See the **Retirement** record in §9.1.)*
 
 Also shipped, as a supervisor-approved addition to the ported surface: **DTO-only recovery facts
 plus an idempotent recovery-finalize** for post-relaunch `committedButUnconfirmed` recovery. A
@@ -737,10 +800,119 @@ covers the frozen v1 transfer messages, not the SDK-facing DTOs.
 `TranscriptSyncCoordinator.swift`. Document-format ownership moves entirely (decision 14): the
 mirror file format's reader/writer and versioning live here, and the app consumes typed records.
 **Refactor.** The coordinator's fetch closure over `PeerClient`
-(`AppStore.swift:15887–15892`) becomes internal node wiring; reconcile triggers
-(`reconcileTranscriptSync` on presence change + 90 s ticker, `AppStore.swift:15925–15937`)
-become node policy.
+(`AppStore.swift:17010–17015`) becomes internal node wiring; reconcile triggers
+(`reconcileTranscriptSync` on presence change, `AppStore.swift:17048`, + 90 s ticker,
+`AppStore.swift:17053–17060`) become node policy.
+*(Both citations re-anchored 2026-08-15 from HEAD; the pre-implementation values were
+`AppStore.swift:15887–15892` and `:15925–15937` — ~1,100 and ~3,100 lines stale. The sites they
+name survive only as the `.compatibilityHook` arm; the node-owned equivalents are
+`HydrangeaMirrorPolicy`'s injected `fetch` closure, bound at
+`Node/Client/HydrangeaClientLifecycle.swift:206–214` (twin
+`hydrangea/Sources/HydrangeaNode/Client/HydrangeaClientLifecycle.swift:206–214`), and that actor's
+own 90 s ticker (`Node/Client/HydrangeaMirrorPolicy.swift:35`, installed by `start()` at `:44`).
+The app's second pair of construction sites, added when the node client slice landed, is
+`AppStore+HydrangeaNode.swift:402` (coordinator) and `:441` (ticker); both sit inside
+`if hydrangeaNodeMirrorOwnership == .compatibilityHook`, as does the presence-driven pass at
+`:336`.)*
 **Ships:** mirroring inside the node; **Nucleic after:** transcript views read via SDK queries.
+
+**Disambiguation.** `HydrangeaMirror` in this section means the **transcript** mirror — a peer's
+canonical transcript JSONL, replicated verbatim so any Mac can open or re-serve full history
+(`TranscriptMirrorStore` / `TranscriptSyncCoordinator`). It is unrelated to the cloud-runner
+`HydrangeaSessionMirror` / `hydrangeaMirrors` concept, which keeps its own names and lives in
+`HydrangeaContinuity` per §2.2's diagram ("session mirror"):
+`hydrangea/Sources/HydrangeaContinuity/HydrangeaSessionMirror.swift:16`, folded by
+`refreshHydrangeaMirrors()` (`AppStore.swift:9893`), which is a presence-fold of runner sessions
+and was untouched by this phase.
+
+**Status (executed 2026-08-15).** Phase 5 landed across six stage commits — `51213128f` (A, codec
+promotion), `287825810` (B, fetch enum to the protocol layer), `bc4c6e6a3` (C, the
+`HydrangeaMirror` target), `e3e8fc5f4` (D, node mirror policy, inert), `c9ac47e64` (E, node-owned
+mirroring under `.replicationProducer`), `31686cd5d` (F, acceptance tests) — plus `ebd0b03af`
+(adversarial verification fixes, two convergent tests pinning that `prioritize` awaits the fetch it
+starts and that it skips holders with no direct path).
+
+Four owner decisions governed the execution:
+
+- **The transcript codec promotes to `HydrangeaCore` as convergent copies, behind an injectable
+  render-index seam.** `SessionHeader`, `TranscriptWriter`, `TranscriptReader` and
+  `SerialQueueExecutor` moved out of the monolithic `Sources/NucleicCore/Transcript.swift` into
+  `Sources/NucleicCore/Transcript/` + `hydrangea/Sources/HydrangeaCore/Transcript/` (and
+  `HydrangeaCore/Support/SerialQueueExecutor.swift`). `TranscriptHeaderRewriter` deliberately did
+  **not** promote — it drives `TranscriptRenderIndex` directly and has zero package consumers, so it
+  stayed at `Sources/NucleicCore/Transcript/TranscriptHeaderRewriter.swift`. The writer's app-side
+  render index became the `TranscriptRenderIndexPort` / `TranscriptRenderIndexAppending` pair
+  (`Transcript/TranscriptWriter.swift:19` and `:8`), defaulting to `nil` — the portable and mirror
+  behaviour — with the app opting in through the monorepo-only
+  `TranscriptWriter.appOwned(…)` factories (`Transcript/TranscriptWriter+AppRenderIndex.swift:39`,
+  `:45`). Byte-format identity across the seam is pinned directly rather than by a golden file:
+  `TranscriptTests.appOwnedWriterInstallsRenderIndex`
+  (`Tests/NucleicCoreTests/TranscriptTests.swift:307`) ends by asserting the app-owned and
+  port-free writers produce identical bytes, and `writerWithoutPortNeverTouchesTheIndexFile`
+  (`:338`) pins the one semantic delta with a stale-index sentinel. `HydrangeaMesh`'s
+  `SessionHeader` shim narrowed in the same commit as the promotion (69 lines out of
+  `HydrangeaMesh/Support/SyncHostBridgeTypes.swift`; `CastTip` and `SessionTransferError` survive
+  there), so exactly one `struct SessionHeader` exists per tree and the ambiguity hazard is not
+  constructible.
+- **The target is named `HydrangeaMirror`, per this document.** `Package.swift:69–71`, depending on
+  `HydrangeaProtocol` and `HydrangeaCore`; sources
+  `hydrangea/Sources/HydrangeaMirror/TranscriptMirrorStore.swift` and
+  `TranscriptSyncCoordinator.swift`, convergent twins of `Sources/NucleicCore/Mirror/`. The name
+  collision with the cloud-runner concept is resolved by the Disambiguation paragraph above rather
+  than by renaming either side.
+- **The store is app-owned and node-borrowed — one filesystem owner, always.** The single
+  non-test construction site tree-wide is `AppStore.swift:1428`; nothing in `hydrangea/Sources`
+  constructs one. The node receives it by injection
+  (`AppStore+HydrangeaNode.swift:74`, `:139` — `nil` unless
+  `hydrangeaNodeMirrorOwnership == .nodeOwned`) and `HydrangeaMirrorPolicy` is constructed at all
+  only when a store was injected, which is what keeps mirroring inert on the compatibility routes
+  and for a standalone SDK embedder. A generation with no store gets no policy, not a rival store.
+- **Node ownership rides the existing selector** — the same pattern §5.7 established for lock
+  authority and §5.4 for transfer. `hydrangeaNodeMirrorOwnership`
+  (`AppStore+HydrangeaNode.swift:54–59`) is `.nodeOwned` under `.replicationProducer` and
+  `.compatibilityHook` under `.legacy`/`.server`/`.client`; it is deliberately its own predicate
+  rather than a read of client ownership, because mirroring flips with durability one checkpoint
+  later than the client does. Under `.replicationProducer` the node owns the coordinator and its
+  reconcile policy (`Node/Client/HydrangeaMirrorPolicy.swift`), mirror serving
+  (`Node/Server/HydrangeaMirrorServing.swift:14`, `transcriptBatch` `:24`) and the transfer mirror
+  source (`Node/Server/HydrangeaNodeTransferMirrorSource.swift:16`). Byte-equivalence with the
+  compatibility arm is by construction, not by parallel maintenance: both routes run the same
+  `TranscriptSyncCoordinator` type with the same `maxConcurrent: 3`
+  (`Mirror/TranscriptSyncCoordinator.swift:72`, passed through at
+  `Node/Client/HydrangeaMirrorPolicy.swift:36`), and the LAN/Tailnet-only candidate filter is
+  character-identical at its two enforcement sites (`AppStore.swift:17141–17143` and
+  `HydrangeaMirrorPolicy.directCandidates`, `:103–107`).
+
+**Exit criterion — zero app tickers under the default route — holds.** `transcriptSyncTicker` has
+exactly two installing assignments tree-wide — `AppStore.swift:17053` and
+`AppStore+HydrangeaNode.swift:441` — plus three teardown `nil`s (`AppStore.swift:16833`, `:16879`,
+`AppStore+HydrangeaNode.swift:365`). The first installer sits in `startPeerClient`
+(`AppStore.swift:16901`), reachable only from `AppStore+HydrangeaNode.swift:385` (guarded one line
+above at `:384` on `hydrangeaNodeClientOwnership == .compatibilityHook`) and from
+`legacyStartSyncServer` (`AppStore.swift:16104`), whose sole caller is the `case .legacy` arm of
+`startSyncServer` (`:15916–15917`); the second is inside the
+`hydrangeaNodeMirrorOwnership == .compatibilityHook` guard. Under `.replicationProducer` both
+predicates are `.nodeOwned` and the legacy arm is unreachable, so the app installs no coordinator
+and no ticker on any path. Teardown is symmetric across all three stop paths.
+
+*(Closed 2026-08-18: the exit criterion is now unconditional rather than route-dependent, and the
+"Node ownership rides the existing selector" bullet above is historical. Retirement deleted
+`hydrangeaNodeMirrorOwnership`, `hydrangeaNodeClientOwnership`, `startPeerClient` and
+`legacyStartSyncServer` outright, so no coordinator- or ticker-installing path survives in the app
+to be guarded. The eight-name legacy grep of the end-state record below — `legacyStartSyncServer`,
+`legacyStopSyncServer`, `legacyStartTailnetNode`, `legacyStopTailnetNode`,
+`legacyRespondToMacPairing`, `legacyBeginPairing`, `legacyEndPairing`,
+`legacyResetHydrangeaMeshConfig` — returns no hits over `Sources Tests hydrangea/Sources
+hydrangea/Tests`; the only surviving occurrences of any of the eight anywhere are the prose
+citations in this document.)*
+
+*(**"Decision 14"**, cited in the Files paragraph above, has no referent anywhere in this document —
+an editorial defect found by the spec explorer as finding E8 and confirmed unrecoverable during
+implementation. It is re-derived and recorded here rather than invented: document-format ownership
+did move entirely, in stage A, on exactly the terms the sentence states — the mirror file format's
+reader, writer and header type live in the package (`HydrangeaCore/Transcript/`), and the app
+consumes typed records through them, keeping only the render-index adornment behind the port seam.
+Treat this paragraph as the decision's record; the original referent is not recoverable.)*
 
 ### 5.6 Dispatch / parked work / rebalance → `HydrangeaContinuity`
 
@@ -750,12 +922,148 @@ around it — presence-card publication (`publishRunnerPresence`, `AppStore.swif
 parked-queue drain, and rebalance orchestration, plus `Sources/NucleicCore/Cast/`'s mesh
 bookkeeping (`MeshGraph.swift`, `MeshMessaging.swift`, `MeshDiagnostics.swift`,
 `MeshDebugLog.swift`, `CastPersistence.swift`).
+*(Both `AppStore` citations re-anchored 2026-08-16 from the as-built HEAD; the pre-implementation
+values were ~4,400 lines stale. Presence publication is `publishRunnerPresence`
+(`AppStore.swift:20240`), its immediate `publishRunnerPresenceNow` (`:20258`) and the card builder
+`localRunnerPresence` (`:20281`); the correlation maps are `chatStartedWaiters`
+(`AppStore.swift:1837`) and `projectCreatedWaiters` (`:1839`), routed at `:17050` and `:17054`.
+The scorer did not move and never needed to — `MeshDispatchScorer` was already protocol-layer at
+`Sources/NucleicProtocol/Sync/MeshDispatch.swift:14` (twin
+`hydrangea/Sources/HydrangeaProtocol/Sync/MeshDispatch.swift:14`); what moved is the *scheduler*
+that calls it. The node-side homes are `HydrangeaNode/Dispatch/HydrangeaNodePresence.swift`,
+`HydrangeaNodeDispatch.swift` and `HydrangeaNodeRebalance.swift`.)*
 **Refactor.** Capacity, presence, and acceptance policy invert to `HydrangeaDispatchDelegate`
 (§3.3); actually starting a chat stays app-side behind the same delegate. The durable queue's
 persistence swaps from `MeshDispatchPersisting`-over-GRDB to the node store (§6).
 **Ships:** a `HydrangeaContinuityTests` target at last (the seam the README calls out — today's
 tests ride `AppStore`); **Nucleic after:** dispatch is `node.dispatch(chat:)` plus delegate
 callbacks.
+
+**Status (executed 2026-08-16).** Phase 6 landed across seven stage commits — `6bc364859` (A, pin
+`committedButUnconfirmed`-as-moved *before* moving it), `d03c3282c` (B, node dispatch store,
+importer and dual-write, inert), `110158eb1` (C, `HydrangeaDispatchDelegate`, `Profile`, and the
+required-on-`.full` construction rule), `80cc86671` (D, injected dispatch store with verified
+import), `ea8c29839` (E, the node dispatch surface and inbound seam), `1d173a3e3` (F, `Cast/`
+bookkeeping to `HydrangeaContinuity`), `93013dbaa` (G, node-owned dispatch scheduling and
+presence). Both halves promised above ship: the outbound placement API is
+`HydrangeaNode.dispatch(chat:)` (`Dispatch/HydrangeaNodeDispatch.swift:144`, public, parking
+durably when no candidate accepts), the inbound seam is the internal
+`dispatch(chat:requestID:)` (`:222`), and the app supplies the rest through delegate callbacks.
+
+Three owner decisions governed the execution:
+
+- **The un-acked arm is retired from the *contract*, not from the wire** — a correction to the
+  factual premise of the 2026-08-15 decision, approved before drafting. The decision as given
+  asked the node to mint a local requestID for an inbound nil-requestID frame, invoke the same
+  delegate, and send no reply, "preserving legacy wire behavior exactly." It does not: at HEAD the
+  two branches of `ConnectionHandler.swift:569–578` are **two different product features that
+  happen to share a frame**, and only one of them is dispatch.
+
+  | | `requestID` present | `requestID` nil |
+  |---|---|---|
+  | Bridge method | `startChatAcknowledged(_:requestID:)` (`SyncHostBridge.swift:296`) | `startChat(_:)` (`SyncHostBridge.swift:59`) |
+  | App conformance | `AppStore.startChatAcknowledged(_:requestID:)` (`AppStore.swift:19747`) | `AppStore.startChat(_:)` (`AppStore.swift:19684`) |
+  | Delegate owner | `HydrangeaDispatchDelegate.runDispatchedChat` — **the Phase-6 seam** | `HydrangeaHostControlDelegate.startChat(_:)` (`HydrangeaHostDelegate.swift:145`, monorepo twin `:143`) |
+  | Product feature | **mesh dispatch** | **phone / peer-Mac remote-control "start a chat here"** |
+  | `MeshDispatchSettings.acceptsDispatch` gate | **yes** (`AppStore.swift:19754`) | **no** |
+  | Idempotent per requestID | yes (`recentDispatches`, 600 s TTL) | no |
+  | `recordFeedEvent(.dispatched)` | yes (`AppStore.swift:19782`) | no |
+  | Unknown project | returns `WireChatStarted(error:)` | **throws** `WireError(.unknownSession)`, which `guardedCall` renders to the phone |
+  | Reply frame | `.chatStarted` | none |
+
+  Routing the nil arm into the dispatch delegate would newly subject **phone-initiated** chat
+  starts to the "Accept Hydrangea-dispatched chats" toggle (`SettingsView.swift:3348`) — an
+  authorization regression — swallow the unknown-project error the phone surfaces today, and emit
+  spurious `.dispatched` feed events and idempotency-cache entries for starts that are not
+  dispatches. So the branch structure stayed **byte-identical** and only
+  `HydrangeaServerBridgeAdapter.startChatAcknowledged`
+  (`Sources/NucleicCore/Node/Server/HydrangeaServerBridgeAdapter.swift:422`, twin `:425`) was
+  re-pointed, under `dispatchIsNodeOwned` with a compatibility-bridge fallback. The decision's
+  *intent* is preserved intact and more cleanly: `runDispatchedChat(_:requestID:)` takes
+  `requestID` as a **required, non-optional `String`** and **always returns a `WireChatStarted`**
+  (`HydrangeaDispatchDelegate.swift:9–12`); there is **no minting**, because no frame can reach
+  the delegate without a requestID; and `StartChatRequest.requestID` stays `String?` on the wire,
+  so no fixture, ABI or negotiation change was needed. Genuinely old dispatching peers keep
+  landing on `hostControl.startChat` — exactly today's behavior for them, absent reply frame
+  included. The un-acked arm is retired from the **dispatch contract**; it stays on the **wire**
+  until Phase 8 (§7.2).
+- **`Profile` governs dispatch only.** `HydrangeaNode.Profile` (`.full` / `.phone` / `.headless`,
+  `HydrangeaNodeConfiguration.swift:75`) rides `Configuration.profile` (`:90`, defaulting to
+  `.full`, decode-defaulting to `.full` for configurations persisted before profiles existed,
+  `:129`). `Delegates.dispatch` is declared **optional-typed but required at every construction
+  site** (`:156`) — a `.full` node must supply a witness; `.phone` and `.headless` deliberately
+  pass nil. The rule is a **construction error**, not a runtime degradation:
+  `HydrangeaNode.validate(configuration:delegates:)` throws
+  `ConfigurationError.dispatchDelegateRequired` (`:20`) when `profile == .full` and `dispatch == nil`
+  (`HydrangeaNode.swift:132–135`), and the public initializer became `throws` to call it (`:120`). Validation is shared rather than duplicated: the app's dependency-injected route
+  calls the same `validate` before using the non-throwing internal initializer, so making only the
+  public initializer throw could not have validated production. **Profile governs dispatch and
+  nothing else** — every other optional delegate keeps its existing fail-closed semantics (nil
+  credentials still gossip tombstones, nil intelligence still returns an ID-preserving error, nil
+  transfer payloads still advertise no capability), and even the dispatch surface itself retains a
+  fail-closed store fallback (`UnavailableMeshDispatchStore`) because a non-`.full` profile may
+  still call the public API.
+- **The queue's durable home swaps to the node store, behind an importer and a dual-write
+  window.** `FileMeshDispatchStore` (`HydrangeaContinuity/FileMeshDispatchStore.swift:45`) owns
+  `<durabilityStoreRoot>/hydrangea/dispatch/queue.json` (`:66–68`) — one small JSON envelope
+  (`version`, `records`, `deletionTombstones`, `pendingLegacyOperations`, format version 1,
+  `:46–54`) replaced atomically on every mutation, which is what makes the store an
+  insert/delete set that never updates in place. `MeshDispatchImporter` performs the §6.2 one-time
+  import as a **copy, never a move**, idempotent under a marker
+  (`HydrangeaImportMarkerStore`) and refusing to mark complete or serve on any row, count or
+  byte-fingerprint mismatch (`MeshDispatchImporter.swift:66–74`, `:127`, `:215–220`).
+  `DualWriteMeshDispatchStore` (`FileMeshDispatchStore.swift:331`) records the
+  primary change and a durable pending legacy-mirror operation together, then clears the pending
+  operation only after the GRDB write verifies — the §6.3 zero-data-loss guarantee for the
+  rollback window — and `StartupGatedMeshDispatchStore` refuses to serve until the import has been
+  verified. The whole chain is assembled once at `AppStore.swift:3129–3141` and reaches the node by
+  **injection** through `HydrangeaDispatchDelegate.dispatchStore`, which is what finally killed the
+  ambient downcast. The GRDB `mesh_dispatch` table (migration `v28-mesh-dispatch`,
+  `GRDBMetadataStore.swift:282–298`) is **unchanged and still readable**, which is the rollback
+  arm. *(Clarified 2026-08-18: the "Until selector retirement" bound that opened this sentence was
+  wrong and has been removed. The dual-write and the GRDB table are Phase 7's **data**-rollback arm,
+  a different mechanism from the selector's code-rollback arms; they survive selector retirement
+  untouched — `DualWriteMeshDispatchStore` is still constructed at `AppStore.swift:2996`.)* See
+  §6.2 and §6.3, and `docs/HYDRANGEA_QUEUE.md` §5 for the queue-side prose.
+
+**Coverage note.** The app-side compatibility suites — `Tests/NucleicCoreTests/`
+`MeshDispatchQueueTests.swift` and `MeshDispatchRebalanceTests.swift` — are **deliberately
+retained**, not superseded, even though `HydrangeaNodeTests` now carries convergent twins of every
+case. §9's rule is that the compatibility code and the test that pins it die in the same
+changepoint: the app rebalancer and legacy drain remain reachable under `.legacy`/`.server`/
+`.client`, so deleting their pins now would reopen exactly the coverage gap the phase was staged
+to avoid. Retirement is selector-retirement work.
+
+*(Closed 2026-08-18: the code and its pins died in the same changepoint, as the rule requires.
+`MeshDispatchQueueTests.swift` was deleted whole alongside the app rebalancer and legacy drain in
+`390872e3c`. Of this note's four pinned cases three went with their region —
+`parksWhenNoRunnerAndClearsOnProjectDelete`, `neverLandsOnTheDispatchingDeviceItself` and
+`MeshDispatchRebalanceTests.committedButUnconfirmedCountsAsMoved` — each carried forward by a
+node-side successor that pins the same fact in both trees (`HydrangeaDispatchSeamTests`
+`parksWhenNoRunnerAndClearsOnProjectDelete` and `neverLandsOnTheDispatchingDeviceItself`;
+`HydrangeaRebalanceTests.committedButUnconfirmedIsMovedWithoutImmediateRetry`), so the coverage gap
+the staging was designed to avoid never opened. `MeshDispatchRebalanceTests.swift` survives with the
+two cases that pin app-side facts outliving the selector: node-candidate eligibility gates (`:26`)
+and session-diagnostics sourcing (`:72`). The route-permutation vocabulary collapsed with it:
+`AppStoreHydrangeaNodeLifecycleTests` went 28 → 19 cases — nine deletions of duplicated route
+permutations in `390872e3c`, then fourteen renames off the route vocabulary in `05d509572`.)*
+
+*(**Session mirror, out of scope and already home.** §5.5's Disambiguation paragraph says the
+cloud-runner `HydrangeaSessionMirror` / `hydrangeaMirrors` concept "was untouched by this phase" of
+Phase 5; the same is true of Phase 6, and it is worth stating positively so no later phase re-plans
+a move that is already done. It sits at
+`hydrangea/Sources/HydrangeaContinuity/HydrangeaSessionMirror.swift:16` exactly where §2.2's target
+graph puts it, with a convergent monorepo twin under the gate; only its **fold**,
+`refreshHydrangeaMirrors()` (`AppStore.swift:9893`), is still app-side, and it is a presence-fold,
+not dispatch. Nothing in this phase touched either. It remains unrelated to §5.5's transcript
+`HydrangeaMirror` despite the shared word.)*
+
+*(**Diagnostics divergence, recorded.** The plan for this phase proposed adding `dispatchQueue()`,
+`removeQueuedDispatch(id:)` and `sessionDiagnostics()` to the `HydrangeaDiagnostics` actor. That
+did **not** ship: the viewer's queue, removal and session-diagnostic reads stayed on `AppStore`
+(`AppStore.swift:21662`, `:21668`, `:21681`) and were re-pointed at the injected node-owned store
+instead, so the panels are node-backed without the facade growing. §3.5 records the as-built
+surface; the three members remain owed by a later phase.)*
 
 ### 5.7 Lock wiring (SDK-internal end-to-end)
 
@@ -774,9 +1082,9 @@ worktree). Orchestra supervisor-held lock ownership (`AppStore.orchestraLockOwne
 LOCKING.md §11) rides the typed `lockContexts()` snapshots of §3.3: the lock-context batch includes
 the session→supervising-session ownership mapping, so node-internal arbitration resolves supervisor
 ownership from data without calling back into the app (owner decision 2026-08-14).
-**Status (executed 2026-08-14).** Phase 3 landed. Node-internal lock authority **rides the existing
-`hydrangeaDurabilityRoute` selector** rather than introducing one: it activates under
-`HydrangeaNodeRollout.replicationProducer` (`AppStore.swift:2994–2999` maps that value to
+**Status (executed 2026-08-14).** Phase 3 landed. Node-internal lock authority **rode the existing
+`hydrangeaDurabilityRoute` selector** rather than introducing one: it activated under
+`HydrangeaNodeRollout.replicationProducer` (`AppStore.swift:2994–2999` mapped that value to
 `HydrangeaDurabilityRoute.node`), keyed off durability-store ownership, exactly as `hydrangeaHeads`
 / `hydrangeaManifestBlob` / `hydrangeaShardBlob` already branch in `HydrangeaServerBridgeAdapter`
 (the lock trio branches beside them at
@@ -786,15 +1094,41 @@ a flag, and conditioning on store ownership is *coherence*, not preference: the 
 stream in the durability store and §17.2 permits one writer per chain, so whoever owns the store
 must be the one appending. A configuration where the app owns the store and the node appends is not
 "the other setting", it is a dual-writer bug (owner decision 2026-08-14).
+*(Corrected 2026-08-18 — past tense: `HydrangeaNodeRollout`, its `.replicationProducer` value and
+`HydrangeaDurabilityRoute` were all deleted at retirement (§9.1), so nothing at
+`AppStore.swift:2994–2999` maps anything today. Node-internal lock authority is now the only
+authority, unconditionally. `HydrangeaServerBridgeAdapter` no longer branches on ownership at all:
+the durability trio (`:166–174`) and the lock trio (`:180–194`) delegate straight to the node,
+with `??` defaults that cover only a deallocated node and are fail-closed.)*
 
-**Ships:** decision 16 done; **Nucleic after:** no lock protocol code *reachable on the default
-route*. The app's lock answering stack (`AppStore.swift:19018–19104`, `remoteLockSessions`, and the
-`.compatibilityService` arms of `appendLockLedgerRecord` / `remoteLockAuthority` /
-`hydrangeaLockFenceSatisfied`, installed by the route switch at `AppStore.swift:6165–6195`) is
-retained byte-equivalent under `.legacy`/`.server`/`.client` as the rollback path — the
-displaced-adapter pattern of checkpoint 2c — and is deleted together with the selector at the
-already-scheduled retirement step. The literal "no lock protocol code" end state is therefore
-reached at selector retirement, not at Phase 3 landing.
+**Ships:** decision 16 done; **Nucleic after:** no lock protocol code. **COMPLETE 2026-08-18** —
+the sentence no longer carries the qualifier *reachable on the default route*, because it is now
+literally true. The app's lock answering stack (formerly `AppStore.swift:19018–19104`,
+`remoteLockSessions`, and the `.compatibilityService` arms of `appendLockLedgerRecord` /
+`remoteLockAuthority` / `hydrangeaLockFenceSatisfied`, installed by the route switch at
+`AppStore.swift:6165–6195`) was retained byte-equivalent under `.legacy`/`.server`/`.client` as
+the rollback path — the displaced-adapter pattern of checkpoint 2c — and was deleted together with
+the selector at the scheduled retirement step, executed 2026-08-16 → 2026-08-18 (§9.1). The literal
+"no lock protocol code" end state was therefore reached at selector retirement rather than at Phase
+3 landing — and it is reached.
+
+The proof is the union of three greps, each returning **no hits** when re-derived at HEAD
+2026-08-18:
+
+```text
+rg -n 'HydrangeaDurabilityRoute|hydrangeaDurabilityRoute|compatibilityService' \
+   Sources hydrangea/Sources
+rg -n 'compatibilityHydrangeaService|startCompatibilityHydrangeaProducer|HydrangeaCompatibilityProductionGate' \
+   Sources Tests
+rg -n 'appendLockLedgerRecord|hydrangeaLockFenceSatisfied|remoteLockSessions' \
+   Sources --glob '!Sources/NucleicCore/Node/**'
+```
+
+The Node exclusion on the third form is required, not a convenience: unscoped it matches the
+node-owned implementations, which are the *point* of Phase 3 rather than a residue of the app
+stack. Together the three cover the route type, the compatibility service and its production gate,
+and the app-side authority/ledger/fence entry points — no app-side lock protocol code remains to
+be reached, on any route, because there are no routes.
 
 ### 5.8 Persistence import (§6 in full)
 
@@ -1011,6 +1345,30 @@ The sub-protocol versions (`TranscriptSyncMessages.swift:19`, `TransferMessages.
 follow the same pattern if their payloads carry renamed keys; field-additive changes stay
 version-1 per the v30 precedent.
 
+**Handoff from Phase 6 — two decisions this bump inherits (recorded 2026-08-16).** Phase 6 retired
+the un-acked chat-start arm from the *dispatch contract* but deliberately left it on the wire
+(§5.6), which parks two questions on the v2 bump because both are wire-breaking and this is the
+one place a wire break is already being paid for:
+
+- **(a) Make `StartChatRequest.requestID` required.** It is `String?` today only because v1 peers
+  may omit it. Once v2 is the floor for dispatching peers, the field can become a non-optional
+  `String` — the delegate contract already treats it as one — and the `if let requestID` at
+  `ConnectionHandler.swift:571` collapses. Decoding a v1 frame keeps needing the optional, so the
+  concrete change is a v2-dialect required field with the v1 decode path supplying the absence,
+  not a blanket type flip. Doing this earlier than the bump would break v1 dispatchers; doing it
+  later means a second wire break for one field.
+- **(b) Decide whether remote-control start keeps sharing the frame.** The nil-requestID branch is
+  the phone's "start a chat here" feature, not dispatch — a different bridge method, a different
+  delegate, a different authorization gate, and no reply frame (see §5.6's comparison table). If
+  (a) lands, the two features can no longer be distinguished by the presence of a field, so the
+  branch needs its own verb (`startChatDirect`, replying with a real result the phone can render
+  instead of today's silent `guardedCall`) or an explicit mode discriminator on the shared frame.
+  Deciding (a) without (b) would silently route phone starts into the dispatch path and reopen
+  exactly the authorization regression §5.6 rejected, so **they must be decided together.**
+
+Until then the branch structure at `ConnectionHandler.swift:569–578` is load-bearing and must stay
+byte-identical; only its acknowledged arm is re-pointed at the node.
+
 ### 7.3 Fixture corpus v2
 
 `fixtures/protocol-abi/v2` is generated for the `hydrangea*` dialect. **The 234-file v1 corpus is
@@ -1177,16 +1535,136 @@ independent of each other.
 
 Phase 2 remains one public `HydrangeaNode`, delivered through three internal compatibility
 checkpoints. From 2a onward the app constructs that node; there is no server-only or producer-only
-facade. During the migration an app-internal, launch-snapshotted `HydrangeaNodeRollout` selector has
+facade. During the migration an app-internal, launch-snapshotted `HydrangeaNodeRollout` selector had
 four cumulative values — `.legacy`, `.server`, `.client`, `.replicationProducer` — persisted at
 `nucleic.hydrangea.nodeCheckpoint`, with `NUCLEIC_HYDRANGEA_NODE_CHECKPOINT` as the test/canary
-override. A value selects one complete ownership boundary for the process lifetime; independent
-booleans and live switching are forbidden because they permit two owners of a listener, client or
-ticker. This selector and the temporary adapter hooks are not SDK API. Each new value ships dark
-beside the immediately preceding value, becomes the default only after its gate below passes, and
-can be reverted by selecting that preceding value and restarting; the displaced adapter is deleted
-only after the checkpoint is accepted. After 2c, the selector and all three adapter paths disappear
-and `node.start()` / `node.stop()` are unconditional.
+override. *(Corrected 2026-08-18 — past tense throughout this paragraph. The selector, all four
+values, the defaults key and the environment override were deleted at retirement; see the
+**Retirement** record immediately below. Nothing in either tree reads any of them.)* A value
+selected one complete ownership boundary for the process lifetime; independent booleans and live
+switching were forbidden because they permit two owners of a listener, client or ticker. This
+selector and the temporary adapter hooks were never SDK API. Each new value shipped dark beside the
+immediately preceding value, became the default only after its gate below passed, and could be
+reverted by selecting that preceding value and restarting; the displaced adapter was deleted only
+after the checkpoint was accepted. After 2c, the selector and all three adapter paths disappear and
+`node.start()` / `node.stop()` are unconditional — executed exactly so, as recorded next.
+
+**Retirement (executed 2026-08-16 → 2026-08-18).** The scheduled cleanup ran, in fourteen commits
+from `390872e3c` to `52bb6ec91` (stage 1: `390872e3c`, `d6340a016`, `42d10b47a`, `df67d247e`,
+`acf48d9dd`, `c169a1ab1`, `cbd356c4b`, `bdf7363e4`, `774bbee8d`; stage 2: `09fff7c8e`, `f4a65e23f`,
+`05d509572`, `a6678ad02`; adversarial-verification fixes, comment-only: `52bb6ec91`).
+
+- **Gone whole.** The `HydrangeaNodeRollout` selector and all four of its values —
+  `.legacy`, `.server`, `.client`, `.replicationProducer`; the derived `HydrangeaDurabilityRoute`
+  switch (`.compatibilityService` / `.node`) and every predicate that read it; the defaults key
+  `nucleic.hydrangea.nodeCheckpoint` and the environment override
+  `NUCLEIC_HYDRANGEA_NODE_CHECKPOINT`; and `Tests/NucleicCoreTests/HydrangeaNodeRolloutTests.swift`.
+- **Every phase's displaced adapters are deleted**, not merely made unreachable: 2a's
+  `legacyStartSyncServer` / `legacyStopSyncServer` and their legacy bring-up and teardown bodies;
+  2b's app-owned `peerClient` / `startPeerClient` / `stopPeerClient` and the app-side waiter maps;
+  2c's `compatibilityHydrangeaService` and `HydrangeaCompatibilityProductionGate`; Phase 3's app
+  lock-answering stack (§5.7); Phase 4's `compatibilityTransferEngine()` and
+  `routedPeerOpenTransferIfCapable(_:)` (§5.4); Phase 5's app-installed `TranscriptSyncCoordinator`,
+  `transcriptSyncTicker` and the mirror-ownership predicate (§5.5); Phase 6's app rebalancer and
+  legacy dispatch drain (§5.6). The package's ownership-predicate vocabulary
+  (`clientOwnership` / `durabilityOwnership` / `mirrorOwnership` / `compatibilityHook`) went with
+  them, and the selector's `compatibility*`-prefixed symbol names were renamed away in `f4a65e23f`
+  — the compatibility lease is now **`HydrangeaClientLease`**
+  (`Node/Client/HydrangeaClientLease.swift`, both trees). No symbol in either tree still carries
+  that prefix — forms 2, 3, 7 and the first A6 form are what prove it. The `compatibility` matches
+  that do survive a case-insensitive sweep of `Sources`/`Tests` in both trees are prose in unrelated
+  contexts (wire back-compatibility comments, a Unicode `precomposedStringWithCompatibilityMapping`
+  call, a deprecated credential-delegate forwarding note) plus three identifiers with no rollout
+  lineage: `parsesMultiBucketResponseWhenCompatibilityViewIsAbsent`,
+  `compatibilityRequiresTheSameRenderingInputs` and that Unicode API.
+- **`node.start()` / `node.stop()` are unconditional.** `startSyncServer`
+  (`AppStore.swift:15653–15659`) prepares the dispatch store, builds the node, restarts transports,
+  `await node.start()`, then folds the diagnostics snapshot — no switch, no arms. `stopSyncServer`
+  (`:16323–16327`) guards only on `hydrangeaNode` being non-`nil`, then `await hydrangeaNode.stop()`
+  and folds. That is the whole of the §9.1 end state, in nine lines of code.
+- **Persisted values are inert; no migration was written and none is needed.** An unrestricted
+  repo-wide sweep (`rg -uu`, all file types, `.git` and `.build` excluded) for
+  `nucleic\.hydrangea\.nodeCheckpoint` and `NUCLEIC_HYDRANGEA_NODE_CHECKPOINT` returns **zero code
+  hits in either tree** — the only surviving occurrences anywhere are the prose of this section. A
+  stale defaults value written during the canary, or an exported environment variable still sitting
+  in someone's shell, is therefore **read by nothing**: dead bytes in the user domain, not a latent
+  alternate route. Nothing needs to be unset, cleared or migrated on upgrade.
+- **Rollback is `git revert` of the retirement commits — say it plainly: there is no runtime
+  rollback.** No environment variable, no defaults key, no selector value, no dark arm to
+  re-enable, no restart that changes behaviour. Reverting the fourteen-commit range above is the
+  entire procedure, and it is a code change plus a rebuild and redeploy. This is the deliberate end
+  of the displaced-adapter pattern, not an oversight in it. *(Phase 7's GRDB `mesh_dispatch`
+  **data**-rollback arm is a different mechanism and is untouched: the table is still readable and
+  `DualWriteMeshDispatchStore` is still constructed (`AppStore.swift:2996`). See §6.3 and
+  `docs/HYDRANGEA_QUEUE.md` §5.)*
+- **Convergence at the end state.** `tools/hydrangea-convergence/check.py` reports
+  `SUMMARY 255 PASS, 0 DRIFT, 255 checked (0 missing, 0 unmapped); 12 documented exclusions` —
+  the §8 twinning invariant held across the entire retirement, and `check.py` itself is
+  byte-unchanged since `cbd356c4b`.
+
+**End-state grep record.** These are the forms that constitute the proof, **as amended during
+implementation**; they, and not the blueprint's originals, are the record. Every one was re-derived
+from HEAD on 2026-08-18 and returns **no hits**:
+
+```text
+ 1  rg -n 'HydrangeaNodeRollout|hydrangeaNodeRollout|nodeCheckpoint|NUCLEIC_HYDRANGEA_NODE_CHECKPOINT' \
+       Sources Tests hydrangea/Sources hydrangea/Tests
+ 2  rg -n 'HydrangeaDurabilityRoute|hydrangeaDurabilityRoute|compatibilityService' Sources hydrangea/Sources
+ 3  rg -n 'compatibilityHydrangeaService|startCompatibilityHydrangeaProducer|HydrangeaCompatibilityProductionGate' \
+       Sources Tests
+ 4  rg -n 'func hydrangeaLock(WouldBlock|Acquire|Release)|remoteLockSessions|RemoteLockSession' \
+       Sources/NucleicCore/AppStore.swift Sources/NucleicCore/AppStore+HydrangeaNode.swift
+ 5  rg -n 'peerClient|startPeerClient|legacyStartSyncServer|legacyStopSyncServer' \
+       Sources/NucleicCore/AppStore.swift
+ 6  rg -n '_?compatibilityTransferEngine|routedPeerOpenTransferIfCapable|routedPeer' Sources/NucleicCore
+ 7  rg -n 'clientOwnership|durabilityOwnership|mirrorOwnership|durabilityIsNodeOwned|compatibilityHook' \
+       Sources hydrangea/Sources
+ 8  rg -n 'chatStartedWaiters|projectCreatedWaiters|compatibilityDispatchChatToMesh|compatibilityRetryQueuedMeshDispatches' \
+       Sources --glob '!Sources/NucleicCore/Node/**'
+ 9  rg -n 'sweepHydrangeaRebalance|rebalanceHydrangeaSession|hydrangeaRebalanceCooldown' \
+       Sources/NucleicCore --glob '!Sources/NucleicCore/Node/**'
+10  rg -n 'HydrangeaNode2aMigrationHook|nodeServerWillStop' Sources Tests hydrangea/Sources hydrangea/Tests
+A6  rg -n 'compatibilityService|compatibilityHydrangeaService' Sources Tests hydrangea/Sources hydrangea/Tests
+A6  rg -n 'appendLockLedgerRecord|hydrangeaLockFenceSatisfied|remoteLockSessions' \
+       Sources --glob '!Sources/NucleicCore/Node/**'
+A4  rg -n 'legacyStartSyncServer|legacyStopSyncServer|legacyStartTailnetNode|legacyStopTailnetNode|legacyRespondToMacPairing|legacyBeginPairing|legacyEndPairing|legacyResetHydrangeaMeshConfig' \
+       Sources Tests hydrangea/Sources hydrangea/Tests
+```
+
+Four amendments are load-bearing and are recorded here so a later reader does not "restore" the
+originals and conclude the retirement is incomplete:
+
+- **Forms 8, 9 and the second A6 form must be Node-scoped** (`--glob '!Sources/NucleicCore/Node/**'`).
+  Unscoped they match the node-owned implementations of exactly the behaviour the phases moved into
+  the node — the *goal*, not a residue of the app arms — and so return hits at a correct end state.
+- **Form 5 must stay scoped to `AppStore.swift`.** Its `peerClient` term is an app-property name
+  that is also an ordinary local identifier for the unrelated mesh `PeerClient` transport. Widened
+  to `Sources Tests hydrangea` it returns some two dozen hits in `Sync/PeerClient.swift`,
+  `CastSyncTests.swift` and `PeerTransferChannelTests.swift` (and their convergent twins), none of
+  them the retired app-owned property. The retired property is proven gone by form 5 as scoped.
+- **A4's original `\blegacy[A-Z]\w*` prefix form is over-broad and is superseded** by the
+  eight-name form above. The prefix form returns roughly 100 hits across some fifteen unrelated,
+  pre-existing identifiers (`legacyDialect`, `legacyImage`, `legacyShell`, `legacyByID`,
+  `legacyLock`, `legacyDispatchStore` and nine more) that have nothing to do with the rollout. The
+  eight names above are the four 2a bring-up/teardown methods and the four legacy pairing and
+  mesh-config methods that the prefix form was reaching for; they return no hits at all, and the
+  only surviving occurrences of any of them anywhere are the prose citations in this document.
+- **Path scoping.** The blueprint wrote the A4 and A6 forms over `NucleicApp/`, `nucleicd/` and
+  `nucleic-hostd/` as if they were top-level directories. They are not — they live under `Sources/`,
+  and the originals fail with `No such file or directory` rather than proving anything. The forms
+  above are re-scoped to `Sources Tests hydrangea/Sources hydrangea/Tests`.
+
+**Two open engineering notes for a selector-less world**, left by the adversarial verification and
+recorded here because neither is retirement work: (1) `SyncHostBridge`
+(`Sources/NucleicCore/Sync/SyncHostBridge.swift`) supplies defaulted implementations for all six
+hydrangea requirements (`[]`, `nil`, `nil`, `false`, `.cancelled`, `{}`), so with the selector gone
+a dropped conformance now degrades silently at run time instead of failing at compile time — a
+one-way door worth a future compile-time guard; and (2) the Orchestra
+`AppStoreTests.supervisorRow*` pair (`supervisorRowSignalsAttentionWhileItsWorkerIsBlocked()`,
+which hangs deterministically, and `supervisorRowRollsUpEveryWorkerAttentionState()`, which fails)
+is a **pre-existing defect unrelated to this work** — introduced 2026-08-07 by merge `76b8cd06d5`,
+with `git diff 774bbee8d..HEAD -- Tests/NucleicCoreTests/AppStoreTests.swift` empty across the
+whole retirement — and is owed to its own owner, not to this phase.
 
 **2a — node-owned server.**
 
