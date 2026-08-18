@@ -90,6 +90,14 @@ public actor SessionController {
     private var history: [AgentEvent] = []
     private var subscribers: [UUID: AsyncStream<AgentEvent>.Continuation] = [:]
     private var runTask: Task<Void, Never>?
+    /// Callers that care about the turn boundary rather than backend-stream teardown. Some harnesses
+    /// emit `runFinished(.interrupted)` before their transport/process stream actually closes; an
+    /// Orchestra worker waiting on `join()` would remain "running" throughout that tail even though
+    /// the canonical session outcome was already terminal.
+    private var turnEndWaiters: [UUID: CheckedContinuation<RunFinished?, Never>] = [:]
+    /// History boundary for the currently consuming backend stream. An Orchestra worker's `join`
+    /// uses it to ignore terminal events from earlier turns when that persisted worker is re-bound.
+    private var currentRunHistoryStart = 0
     /// True while this actor is awaiting the shared credential broker before spawning a turn.
     /// Actor reentrancy means a second message can arrive during that await; it joins the ordinary
     /// pending queue instead of starting a second process with stale credentials.
@@ -282,10 +290,54 @@ public actor SessionController {
         subscribers[id] = nil
     }
 
-    /// Await the current run's completion (the consume task finishing). Returns
-    /// immediately if no run is in flight. Useful for tests and orderly shutdown.
+    /// Await the current run's completion. Ordinary sessions wait for the consume task and backend
+    /// stream to finish. Orchestra workers instead return at their canonical terminal outcome: an
+    /// interrupted worker is no longer in progress merely because its transport is slow to close,
+    /// and its supervisor must be able to observe that failure and continue.
     public func join() async {
+        if isOrchestraWorker, runTask != nil {
+            _ = await waitForTurnEnd(afterHistoryCount: currentRunHistoryStart)
+            return
+        }
         await runTask?.value
+    }
+
+    /// Await the current turn's canonical terminal event, without requiring the backend stream to
+    /// close. Returns `nil` when the stream closes without one (the same malformed-stream fallback
+    /// `finishRun` already handles). `historyCount` closes the subscribe-after-start race: a very
+    /// fast run may have finished before this actor is entered, in which case its replayed event is
+    /// found directly in history.
+    func waitForTurnEnd(afterHistoryCount historyCount: Int) async -> RunFinished? {
+        if let finished = terminalOutcome(afterHistoryCount: historyCount) { return finished }
+        guard runTask != nil else { return nil }
+
+        let id = UUID()
+        return await withCheckedContinuation {
+            (continuation: CheckedContinuation<RunFinished?, Never>) in
+            // Re-check inside registration so an event cannot land between the first scan and
+            // parking this continuation (all three operations serialize on this actor).
+            if let finished = terminalOutcome(afterHistoryCount: historyCount) {
+                continuation.resume(returning: finished)
+            } else if runTask == nil {
+                continuation.resume(returning: nil)
+            } else {
+                turnEndWaiters[id] = continuation
+            }
+        }
+    }
+
+    private func terminalOutcome(afterHistoryCount historyCount: Int) -> RunFinished? {
+        let start = min(max(0, historyCount), history.count)
+        return history[start...].compactMap { event in
+            if case .runFinished(let finished) = event.kind { return finished }
+            return nil
+        }.first
+    }
+
+    private func resolveTurnEndWaiters(_ finished: RunFinished?) {
+        let waiters = Array(turnEndWaiters.values)
+        turnEndWaiters.removeAll()
+        for waiter in waiters { waiter.resume(returning: finished) }
     }
 
     // MARK: - Lifecycle intents
@@ -1559,6 +1611,7 @@ public actor SessionController {
         // one-shot run left behind.
         fanoutFinished = false
         currentRunFinished = false
+        currentRunHistoryStart = history.count
         lockWaitRecoveryActive = false
         runTask = Task {
             if let userChunk {
@@ -2722,6 +2775,17 @@ public actor SessionController {
     }
 
     private func ingest(_ incoming: AgentEvent) async {
+        // A managed worker's interrupted turn is a failed delegated task, not a successful return.
+        // Record that failure before the terminal event releases `join()`, so the Orchestra runner
+        // reports `.failed` through its existing last-error path. Keep it recoverable: interruption
+        // remains a resumable chat outcome and must not be rewritten into a fatal session error.
+        if isOrchestraWorker,
+           case .runFinished(let finished) = incoming.kind,
+           finished.outcome == .interrupted
+        {
+            await ingest(synthetic(.error(AgentError(
+                recoverable: true, message: "The worker was interrupted before it completed."))))
+        }
         let queuedEvent = eventMarkingQueuedInterruption(incoming)
         let event = await eventMarkingLockWait(queuedEvent)
         // 1. Canonical seq — the single serialization point (RUNTIME §2.1).
@@ -2734,7 +2798,15 @@ public actor SessionController {
 
         // 2. Derived status + metadata.
         let statusBefore = session.status
-        session.status = derivedStatus(session.status, canonical.kind)
+        // `runFinished` is the lifecycle boundary even when a backend leaks trailing transport or
+        // cleanup events before closing its stream. In particular, an interrupted conversational
+        // worker settles to `.awaitingInput`; without this guard a late raw/tool event would promote
+        // that non-terminal presentation state back to `.running`, leaving Orchestra convinced the
+        // worker was still in progress forever. A real queued follow-up explicitly sets `.running`
+        // in `sendInput`, and preserving the current value here keeps that close-window behavior.
+        if !currentRunFinished {
+            session.status = derivedStatus(session.status, canonical.kind)
+        }
         session.lastSeq = canonical.seq
         // Background waiting is structural, not an AI classification. Persist it at the same
         // single-writer boundary as the terminal event itself so monitor-backed turns never spend
@@ -2829,6 +2901,11 @@ public actor SessionController {
 
         // 4. Fan-out to in-process subscribers.
         history.append(canonical)
+        if case .runFinished(let finished) = canonical.kind {
+            // A terminal outcome, especially `.interrupted`, is the turn boundary. Do not make
+            // Orchestra wait for a harness transport that lingers after reporting it.
+            resolveTurnEndWaiters(finished)
+        }
         if Self.isContextSwitchDivider(canonical) {
             latestContextSwitchDividerSeq = canonical.seq
         }
@@ -2913,6 +2990,11 @@ public actor SessionController {
             interruptingToSendQueuedMessages = false
             await ingest(synthetic(.runFinished(RunFinished(
                 outcome: .interrupted, interruptionReason: .sendQueuedMessages))))
+        }
+        if !currentRunFinished {
+            // Preserve the old `join()` fallback for a malformed conversational stream that closes
+            // without a terminal event: turn-boundary waiters must not become a different hang.
+            resolveTurnEndWaiters(nil)
         }
         // Dismiss any approval cards orphaned by this run ending — the single choke point
         // every run passes through, so a lost/raced `approvalResolved` can never leave a
