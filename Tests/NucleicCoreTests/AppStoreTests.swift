@@ -612,7 +612,13 @@ struct AppStoreTests {
         // A fresh supervisor event rebuilds its raw summary. The derived worker alarm must be
         // reapplied rather than reset to zero until that worker is actually answered.
         store.openSessionID = supervisor
-        await store.awaitOpenSessionSettled()
+        // Wait for the *selection* to land, not for the run to go quiet. `awaitOpenSessionSettled`
+        // joins the open session's run task (`SessionController.join`), and this supervisor's turn
+        // is deliberately parked on `supervisorChurn` — which only the next line opens. Settling
+        // here would deadlock on a gate this test itself holds shut. Transcript readiness is the
+        // barrier that actually matters: it means the reload is done, so the assistant chunk
+        // emitted below can only arrive through the live fan-out being tested.
+        await waitFor { store.openTranscriptReadySessionID == supervisor }
         await supervisorChurn.open()
         await waitFor {
             store.openTranscript.contains {
@@ -638,9 +644,11 @@ struct AppStoreTests {
         #expect(store.summaries.first { $0.id == supervisor }?.workerApprovalCount == 0)
     }
 
-    /// A worker can need the user without owning a pending approval card (for example, an ordinary
-    /// conversational turn that ends with a question). That state must roll up too, including the
-    /// same deferred alarm edge while disposition classification is still unsettled.
+    /// A worker can need the user without owning a pending approval card — here, a turn that ran
+    /// out of room while asking the user to choose between two approaches. That state must roll up
+    /// too, including the same deferred alarm edge while disposition classification is still
+    /// unsettled. (The worker's ending is deliberately *not* clean: a worker that returns cleanly
+    /// is Done by design, so it can never be the subject of this rollup — see the backend below.)
     @Test func supervisorRowRollsUpEveryWorkerAttentionState() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
@@ -659,14 +667,22 @@ struct AppStoreTests {
                     cwd: session.worktreePath ?? "/tmp", toolNames: [])))
                 if session.spawnedBySessionID == nil {
                     await supervisorTurn.wait()
+                    e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                    e.emit(.runFinished(RunFinished(outcome: .completed)))
                 } else {
                     e.emit(.assistantText(TextChunk(
                         messageID: "worker-question",
                         text: "I found two valid approaches. Which would you prefer?",
                         isPartial: false)))
+                    e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                    // Not `.completed`: a managed worker owns one autonomous turn, so a *clean*
+                    // return is stamped Done by design — question or not — and short-circuits the
+                    // disposition classifier entirely (`AppStore.classifyDisposition`). A worker
+                    // whose turn ran out of room mid-thought is the state this test is about: it
+                    // still reaches the classifier, which reads the trailing question and leaves
+                    // the worker awaiting the user with no approval card of its own.
+                    e.emit(.runFinished(RunFinished(outcome: .maxTurns)))
                 }
-                e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
-                e.emit(.runFinished(RunFinished(outcome: .completed)))
             }
         }
         let alarmEdges = LockedBox([Bool]())
