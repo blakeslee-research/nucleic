@@ -493,7 +493,8 @@ public actor SyncHost {
                 // finishes stay silent), and — implicitly — only for a phone with a Live Activity to
                 // alert through (this loop is over its tokens). An approval (its Allow/Deny live on the
                 // glance) outranks a needs-input for the wording.
-                let alert: PushRelayClient.LiveActivityAlert? = connected.contains(deviceID) ? nil
+                let alert: PushRelayClient.LiveActivityAlert? = connected.contains(deviceID)
+                    || NotificationDoNotDisturb.suppressesRemoteNotifications() ? nil
                     : snapshot.approvalCount > (previous?.approvalCount ?? 0) ? .approval
                     : snapshot.needsYouCount > (previous?.needsYouCount ?? 0) ? .input
                     : nil
@@ -592,7 +593,8 @@ public actor SyncHost {
         // An approval blocks its session on a human — wake paired phones that aren't
         // connected right now (a connected one already got the broadcast frame). The
         // push is a content-free tickle (UX_IOS §5.1); the relay throttles per device.
-        if case .approvalRequested(let req) = broadcast, let pushRelay {
+        if case .approvalRequested(let req) = broadcast, let pushRelay,
+           !NotificationDoNotDisturb.suppressesRemoteNotifications() {
             // An `AskUserQuestion` block waits for an *answer*, not an approval — tag the wake so the
             // phone's lock-screen alert reads accurately (the tickle stays content-free otherwise).
             let question = req.toolName == AskUserQuestion.toolName

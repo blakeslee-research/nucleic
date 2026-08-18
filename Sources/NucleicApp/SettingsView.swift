@@ -429,6 +429,8 @@ private struct NotificationSettingsTab: View {
     @AppStorage(ChatStatusSounds.playOnBlockedKey) private var playBlockedSound = true
     @AppStorage(ChatStatusSounds.escalatingAlarmKey) private var escalatingAlarm = false
     @AppStorage(DockBounce.enabledKey) private var bounceDock = true
+    @AppStorage(NotificationDoNotDisturb.remoteNotificationsKey) private var suppressRemoteNotifications = false
+    @State private var quietHours: [NotificationDoNotDisturb.TimeRange] = []
 
     var body: some View {
         Form {
@@ -443,6 +445,34 @@ private struct NotificationSettingsTab: View {
                     }
             }
 
+            Section("Do Not Disturb") {
+                if quietHours.isEmpty {
+                    Text("No quiet hours scheduled.")
+                        .foregroundStyle(.secondary)
+                }
+
+                ForEach(quietHours.indices, id: \.self) { index in
+                    HStack {
+                        DatePicker("From", selection: timeBinding($quietHours[index], keyPath: \.startMinutes), displayedComponents: .hourAndMinute)
+                        DatePicker("To", selection: timeBinding($quietHours[index], keyPath: \.endMinutes), displayedComponents: .hourAndMinute)
+                        Button("Remove", systemImage: "minus.circle") {
+                            quietHours.remove(at: index)
+                        }
+                        .labelStyle(.iconOnly)
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Remove quiet-hours range")
+                    }
+                }
+
+                Button("Add time range", systemImage: "plus") {
+                    quietHours.append(.init(startMinutes: 22 * 60, endMinutes: 7 * 60))
+                }
+
+                Toggle("Apply Do Not Disturb to remote notifications", isOn: $suppressRemoteNotifications)
+                Text("During these hours, Nucleic silences local sounds and alarms. When enabled, it also silences alerting notifications sent to paired devices; background updates continue.")
+                    .settingsCaption()
+            }
+
             Section("Dock") {
                 Toggle("Bounce the Dock icon until you return", isOn: $bounceDock)
                     .onChange(of: bounceDock) { _, isOn in
@@ -451,6 +481,26 @@ private struct NotificationSettingsTab: View {
             }
         }
         .formStyle(.grouped)
+        .onAppear { quietHours = NotificationDoNotDisturb.ranges() }
+        .onChange(of: quietHours) { _, ranges in NotificationDoNotDisturb.save(ranges) }
+    }
+
+    private func timeBinding(
+        _ range: Binding<NotificationDoNotDisturb.TimeRange>,
+        keyPath: WritableKeyPath<NotificationDoNotDisturb.TimeRange, Int>
+    ) -> Binding<Date> {
+        Binding(
+            get: {
+                let calendar = Calendar.current
+                var components = calendar.dateComponents([.year, .month, .day], from: .now)
+                components.hour = range.wrappedValue[keyPath: keyPath] / 60
+                components.minute = range.wrappedValue[keyPath: keyPath] % 60
+                return calendar.date(from: components) ?? .now
+            },
+            set: { date in
+                let components = Calendar.current.dateComponents([.hour, .minute], from: date)
+                range.wrappedValue[keyPath: keyPath] = (components.hour ?? 0) * 60 + (components.minute ?? 0)
+            })
     }
 }
 
