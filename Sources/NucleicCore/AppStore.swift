@@ -10313,6 +10313,20 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// mutations never race. See `defaultOrchestraMaxConcurrentWorkers`. Internal (not private)
     /// only so tests can observe the gate.
     private(set) var orchestraWorkersRunning = 0
+    /// Orchestra workers that exist but whose turn has **not begun** — a prepared sequence step
+    /// still gated on its predecessor's report, or a spawn parked on `acquireOrchestraWorkerSlot`
+    /// because the concurrency cap is full.
+    ///
+    /// This is the only signal that separates "working" from "queued": `createSession` stamps a
+    /// session carrying a non-empty opening prompt as `.running` even under `startRun: false`, so a
+    /// queued worker is indistinguishable from a live one by status alone (the same creation-time
+    /// value `setUnstartedSubsessionInterrupted` exists to clean up). The Workers panel and the
+    /// composer's working card read it, so a chain of five with one step live reports one worker
+    /// working and four waiting rather than five working in parallel.
+    ///
+    /// A worker joins at preparation and leaves the instant its turn starts — or when its run task
+    /// unwinds without ever starting it — so membership never outlives the wait it describes.
+    public private(set) var orchestraQueuedWorkers: Set<SessionID> = []
     /// Per-supervisor live worker channel: the actor that bridges `nucleic_worker` /
     /// `nucleic_supervise` / `nucleic_reply_to_worker` (supervisor side) and `nucleic_ask_supervisor`
     /// (worker side). Keyed by SUPERVISOR session id, created lazily on the supervisor's first spawn,
@@ -10677,9 +10691,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         guard let controller = controllers[workerID] else {
             return (nil, "Worker session was created but its controller is unavailable.")
         }
-        // Set both before any run task can start. The coordinator counts a prepared dependent as
-        // outstanding, so waiting on its sequence does not return after only the first step.
+        // Set all three before any run task can start. The coordinator counts a prepared dependent as
+        // outstanding, so waiting on its sequence does not return after only the first step; the
+        // queued mark is what keeps the UI from reporting an unstarted worker as working.
         orchestraWorkerScopes[workerID] = request.files
+        orchestraQueuedWorkers.insert(workerID)
         await coordinator.register(
             workerID: workerID, task: request.task, batch: request.batch)
         return (
@@ -10799,6 +10815,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let briefedPrompt = briefing.isEmpty ? prompt : "\(briefing)\n\n\(prompt)"
         let coordinator = orchestraCoordinator(for: parent.id)
         orchestraWorkerScopes[workerID] = request.files
+        // A re-bound worker parks on the same cap as a fresh one, and its session still carries the
+        // *previous* turn's settled status until `sendInput` lands — so until it holds a slot it is
+        // queued, not working (and not done either).
+        orchestraQueuedWorkers.insert(workerID)
         await coordinator.register(workerID: workerID, task: task, batch: request.batch)
         // An explicitly archived worker can still be reactivated by its supervisor. Bring the same
         // chat back before its resumed turn so snapshots, activity, and resources all read as live.
@@ -10948,6 +10968,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     }
 
     private func runOrchestraSequence(_ workers: [PreparedOrchestraWorker]) async {
+        // Every step passes through `runOrchestraWorker`, which drops its own queued mark — but the
+        // chain is the only place that knows the whole set, so it sweeps on the way out too. A step
+        // this loop never reaches (a future early exit on cancellation) would otherwise be described
+        // as queued for the rest of the app's life.
+        defer { for worker in workers { orchestraQueuedWorkers.remove(worker.workerID) } }
         var predecessor: (task: String, report: OrchestraWorkerTerminalReport)?
         for worker in workers {
             let prompt: String
@@ -10987,6 +11012,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // The scope outlives nothing: once the worker's run is over it can't edit again, and a
             // stale entry would only refuse edits for a session id that no longer writes.
             orchestraWorkerScopes[workerID] = nil
+            // Belt and braces for the paths that never reach `start` below (a cancelled park, an
+            // early return): a worker that will never run must not be left described as queued.
+            orchestraQueuedWorkers.remove(workerID)
         }
         // Park for a slot. Cancelled while queued (supervisor's run ended) → never start the worker.
         guard await acquireOrchestraWorkerSlot() else {
@@ -10997,7 +11025,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             return .failed(message)
         }
         defer { releaseOrchestraWorkerSlot() }
-        // Now that we hold a slot, begin the worker's turn (createSession left it unstarted).
+        // Now that we hold a slot, begin the worker's turn (createSession left it unstarted). The
+        // queued mark drops here, in the same main-actor step that starts the turn, so the UI never
+        // shows a worker as both queued and working.
+        orchestraQueuedWorkers.remove(workerID)
         await controller.start(prompt: AgentInput(text: prompt))
         // If the supervisor's run ends mid-turn, interrupt the worker: its result has nowhere to go,
         // so running on only burns tokens and the slot. The worker session survives (interrupted,
@@ -11059,6 +11090,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         defer {
             orchestraWorkerRunTasks[workerID] = nil
             orchestraWorkerScopes[workerID] = nil
+            orchestraQueuedWorkers.remove(workerID)
         }
         guard await acquireOrchestraWorkerSlot() else {
             await coordinator.fail(
@@ -11067,6 +11099,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             return
         }
         defer { releaseOrchestraWorkerSlot() }
+        orchestraQueuedWorkers.remove(workerID)
         do {
             try await controller.sendInput(AgentInput(text: prompt))
         } catch {

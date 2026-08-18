@@ -3075,7 +3075,8 @@ struct SessionDetailView: View {
     /// aren't ours to count or to open.
     private var workingWorkers: WorkerProgress? {
         guard !isArchived, store.openHostID == nil, let id = session?.id else { return nil }
-        let progress = WorkerProgress.currentWave(store.workerSummaries(for: id))
+        let progress = WorkerProgress.currentWave(
+            store.workerSummaries(for: id), queued: store.orchestraQueuedWorkers)
         return progress.isActive ? progress : nil
     }
 
@@ -3096,8 +3097,11 @@ struct SessionDetailView: View {
             if !workerLockWaits.isEmpty { workerLockWaits = [] }
             return
         }
+        // Only workers mid-turn can be holding a lock wait open; a queued one hasn't started (and
+        // a re-bound one may still carry its previous turn's lock trail).
+        let queued = store.orchestraQueuedWorkers
         let workers = store.workerSummaries(for: sessionID).filter {
-            WorkerRunState(summary: $0).isRunning
+            WorkerRunState(summary: $0, isQueued: queued.contains($0.id)).isRunning
         }
         var waits: [WorkerLockWaitPresentation] = []
         for worker in workers {
@@ -5284,9 +5288,19 @@ struct WorkersWorkingBar: View {
 
     private let accent = AppTheme.orchestra
 
+    /// "2 workers are working in parallel, 4 waiting" — only the workers whose turn has actually
+    /// begun are counted as working. A chain is prepared all at once, and its later steps sit
+    /// gated on their predecessor (as do spawns parked on the concurrency cap); counting those as
+    /// parallel work described a chain of five with one live step as six workers at once.
     private var headline: String {
-        progress.running == 1
-            ? "A worker is working" : "\(progress.running) workers are working in parallel"
+        let waiting = progress.waiting > 0 ? ", \(progress.waiting) waiting" : ""
+        switch progress.running {
+        case 0:
+            return progress.waiting == 1
+                ? "A worker is queued" : "\(progress.waiting) workers are queued"
+        case 1: return "A worker is working" + waiting
+        default: return "\(progress.running) workers are working in parallel" + waiting
+        }
     }
 
     var body: some View {

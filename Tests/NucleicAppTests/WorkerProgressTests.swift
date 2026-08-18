@@ -122,6 +122,65 @@ struct WorkerProgressTests {
         #expect(WorkerRunState(summary: worker("f", status: .interrupted, createdAt: 0)) == .failed)
     }
 
+    /// A worker whose turn hasn't started is Waiting, whatever its session says. `createSession`
+    /// stamps a worker `.running` at creation even under `startRun: false`, so the store's queued
+    /// set — not the status — is what separates a gated sequence step or a cap-parked spawn from
+    /// work actually in progress.
+    @Test func queuedWorkersOutrankTheirSessionStatus() {
+        let queued = worker("gated", status: .running, createdAt: 0)
+        #expect(WorkerRunState(summary: queued, isQueued: true) == .waiting)
+        #expect(WorkerRunState(summary: queued, isQueued: false) == .running)
+        #expect(WorkerRunState(summary: queued, isQueued: true).label == "Waiting")
+        #expect(!WorkerRunState(summary: queued, isQueued: true).isRunning)
+        #expect(!WorkerRunState(summary: queued, isQueued: true).isSettled)
+        // A worker that already reported keeps its outcome even if it lingers in the set.
+        #expect(WorkerRunState(summary: worker("done", status: .finished, createdAt: 0)).isSettled)
+    }
+
+    /// The reported bug: a chain of five prepared up front, with only its first step live and one
+    /// unrelated worker running alongside. The card counted every prepared step as parallel work
+    /// and claimed six workers at once; it must report two working and four waiting.
+    @Test func preparedChainStepsCountAsWaitingNotWorking() {
+        let chainID = "chain"
+        func step(_ index: Int, dependsOn: String?, status: SessionStatus) -> SessionSummary {
+            worker(
+                "step-\(index)", status: status,
+                sequence: OrchestraSequencePlacement(
+                    id: chainID, name: "pipeline", purpose: "ordered work",
+                    step: index, count: 5,
+                    dependsOnWorkerID: dependsOn.map { SessionID(rawValue: $0) }),
+                createdAt: TimeInterval(index))
+        }
+        let steps = (1...5).map {
+            step($0, dependsOn: $0 == 1 ? nil : "step-\($0 - 1)", status: .running)
+        }
+        let solo = worker("solo", status: .running, createdAt: 6)
+        // Everything but the live first step and the standalone worker is parked.
+        let queued = Set(steps.dropFirst().map(\.id))
+
+        let progress = WorkerProgress.currentWave(steps + [solo], queued: queued)
+        #expect(progress.running == 2)
+        #expect(progress.waiting == 4)
+        #expect(progress.total == 6)
+        #expect(progress.settled == 0)
+        #expect(progress.isActive)
+        #expect(progress.summary == "2 working · 4 waiting")
+    }
+
+    /// A wave whose live step has just reported, with the next not yet started, is still in
+    /// flight: the turn is blocked on workers that exist and are going to run.
+    @Test func queuedWorkKeepsTheWaveActive() {
+        let first = worker("first", status: .finished, createdAt: 0)
+        let second = worker("second", status: .running, createdAt: 1)
+        let progress = WorkerProgress.currentWave([first, second], queued: [second.id])
+        #expect(progress.isActive)
+        #expect(progress.running == 0)
+        #expect(progress.waiting == 1)
+        #expect(progress.done == 1)
+        #expect(progress.fraction == 0.5)
+        #expect(progress.summary == "1 waiting · 1 done")
+    }
+
     /// The tally counts each bucket and reports blocked workers as a subset of the running ones —
     /// a worker waiting on an approval hasn't finished, it just won't move on its own.
     @Test func tallyCountsEachBucket() {

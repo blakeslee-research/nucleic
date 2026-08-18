@@ -3335,16 +3335,18 @@ private struct OrchestrationPlanCard: View {
     private var workerStates: [SessionID: WorkerRunState] {
         let wanted = Set(workers.map(\.sessionID))
         guard !wanted.isEmpty else { return [:] }
+        let queued = store.orchestraQueuedWorkers
         var out: [SessionID: WorkerRunState] = [:]
         for summary in store.summaries where wanted.contains(summary.id) {
-            out[summary.id] = WorkerRunState(summary: summary)
+            out[summary.id] = WorkerRunState(
+                summary: summary, isQueued: queued.contains(summary.id))
         }
         return out
     }
 
     /// Overall status: a denial or any failed/unspawnable worker fails the card; any worker still
-    /// running keeps it working; otherwise done. A dispatch whose result hasn't landed yet is
-    /// working — the plan is in flight.
+    /// running or queued keeps it working; otherwise done. A dispatch whose result hasn't landed
+    /// yet is working — the plan is in flight.
     private func overall(_ states: [SessionID: WorkerRunState]) -> WorkerRunState {
         if denial != nil { return .failed }
         guard let batches else { return finished ? .failed : .running }
@@ -3352,6 +3354,9 @@ private struct OrchestrationPlanCard: View {
         let resolved = workers.map { states[$0.sessionID] ?? .running }
         if resolved.contains(where: { if case .failed = $0 { true } else { false } }) { return .failed }
         if resolved.contains(where: { if case .running = $0 { true } else { false } }) { return .running }
+        // A queued step hasn't reported, so the plan as a whole is still in flight — the card must
+        // not fall through to Done just because nothing has started moving yet.
+        if resolved.contains(where: \.isWaiting) { return .waiting }
         return resolved.isEmpty ? .running : .done
     }
 
