@@ -210,9 +210,9 @@
     <p class="lede">When you let Nucleic clone and manage a project, it lives in a Nucleic-managed location instead of a folder you picked — and it runs in <em>Control</em> mode. Control makes an agent's work on that project observable and contained, not best-effort.</p>
     <p>Three things define a Control project:</p>
     <ul>
-      <li><strong>Every session runs inside an isolated Linux sandbox.</strong> The agent's tools run in a per-session container — not loose on your Mac. See <a href="/support/sandboxes.html">how agent sandboxing works</a> for details.</li>
+      <li><strong>Every session runs inside an isolated Linux sandbox.</strong> The agent's tools run in a per-session container — not loose on your own machine. See <a href="/support/sandboxes.html">how agent sandboxing works</a> for details.</li>
       <li><strong>Git is observed with certainty.</strong> Nucleic knows what an agent did to git — commits, merges, conflicts, pull requests — reported as they happen, not guessed at from terminal output.</li>
-      <li><strong>The agent's link to Nucleic never touches the network.</strong> No macOS firewall prompts, no open ports.</li>
+      <li><strong>The agent's link to Nucleic never touches the network.</strong> No firewall prompts, no open ports.</li>
     </ul>
     <p>Run an agent from an arbitrary folder and you get none of these guarantees: no sandbox, no certain git observation, no private control channel. Control adds all three.</p>
     <div class="callout note"><span class="lbl">The distinction</span>A project is either <strong>Control</strong> — Nucleic clones and manages it, and the guarantees above apply — or an ordinary folder you point an agent at. The features below exist only for Control projects. That's the whole reason to use one.</div>
