@@ -242,6 +242,8 @@ struct NucleicApp: App {
             store.toolSummaryScope = TranscriptDisplay.storedToolSummaryScope
             store.autoArchiveIdleInterval = AutoArchivePolicy.stored.interval
             store.archivedWorktreeCleanupInterval = ArchivedWorktreeCleanupPolicy.stored.interval
+            store.archivedWorktreeCleanupDeletesBranch =
+                ArchivedWorktreeCleanupPolicy.storedDeletesBranch
             // Archived-chat retention (opt-in, "Never" default): deletes on an Optimized-storage
             // Mac, compresses on an All-Copies one — the role rides along for that branch.
             store.sessionDataRetentionInterval = SessionDataRetentionPolicy.stored.interval

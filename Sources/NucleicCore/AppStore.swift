@@ -1230,6 +1230,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     public var archivedWorktreeCleanupInterval: TimeInterval? =
         AppStore.defaultArchivedWorktreeCleanupInterval
 
+    /// Whether `sweepArchivedWorktrees` also deletes the chat's **branch** when it reclaims the
+    /// checkout, rather than keeping it for `restore`. Opt-in and `false` by default — for the
+    /// same reason `sessionDataRetentionInterval` is: reclaiming a checkout is recoverable,
+    /// deleting the branch is not. With it on, a `git branch -D` follows the removal whether or
+    /// not the branch's commits ever landed anywhere, so unarchiving the chat can only bring
+    /// back an empty checkout at its base commit (`RestoreOutcome.recreatedFromBase`). Ignored
+    /// entirely when `archivedWorktreeCleanupInterval` is nil ("Never") — no sweep, no delete.
+    public var archivedWorktreeCleanupDeletesBranch: Bool = false
+
     /// Idle window after which a chat's *session storage* (`sessions/<id>/` — transcript, render
     /// sidecars, agent home) is compressed into a `.tar.gz` to reclaim disk, in seconds. `nil`
     /// disables the sweep — the default, because the app layer owns the policy: it pushes an
@@ -12210,6 +12219,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// cleanup interval reopens untouched). Because `restore` reuses the same path, branch, and
     /// `baseSHA`, the session's stored worktree fields and its controller's worktree stay valid
     /// — nothing else needs updating.
+    ///
+    /// Under the default policy the branch is still there and the chat comes back exactly. Under
+    /// `archivedWorktreeCleanupDeletesBranch` it isn't, and `restore` can only hand back a fresh
+    /// checkout at the base commit — the chat is workable but empty, which the user is told
+    /// rather than left to discover from a diff that lost its history.
     private func restoreReclaimedWorktree(_ id: SessionID) async {
         guard let controller = controllers[id] else { return }
         let session = await controller.snapshot.session
@@ -12219,8 +12233,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         else { return }
         let worktree = Worktree(
             sessionID: id, path: path, branch: branch, baseSHA: baseSHA, createdAt: session.createdAt)
-        do { try await worktrees.restore(worktree, in: project) }
-        catch { lastError = "Couldn't re-create the worktree for this chat: \(error)" }
+        do {
+            if try await worktrees.restore(worktree, in: project) == .recreatedFromBase {
+                lastError = "This chat's branch (\(branch)) was deleted when its worktree was "
+                    + "cleaned up, so its changes are gone. The worktree was re-created at the "
+                    + "chat's original base commit."
+            }
+        } catch { lastError = "Couldn't re-create the worktree for this chat: \(error)" }
     }
 
     /// Cascade re-target (LOCKING §5.2): when a parent session is removed, re-point each child's
@@ -12691,6 +12710,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// main checkout) have nothing to remove and are skipped, as is anything whose directory is
     /// already gone. Each reclaim is best-effort; a transient git failure is retried next pass.
     ///
+    /// With the opt-in `archivedWorktreeCleanupDeletesBranch` on, the branch is deleted with the
+    /// checkout instead of kept. That also widens what counts as a candidate: a chat whose
+    /// checkout is already gone still qualifies while its branch survives, which is what lets
+    /// the sweep retry a branch delete that failed on an earlier pass and catch up chats
+    /// reclaimed before the policy was turned on. Nothing else about eligibility changes — a
+    /// chat that isn't Done keeps its branch as surely as it keeps its checkout.
+    ///
     /// Candidates come from `database.loadAllSessions()` — not `persistedSessionRecords`, which
     /// only holds *active* projects' sessions (`loadSessions` filters on `activeProjectIDs`). A
     /// session whose project has since been archived (and the app relaunched) would otherwise
@@ -12704,19 +12730,28 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // (mesh P5) — the transfer owns the worktree until it discards it post-commit.
         let transferring = Set((try? await database.allActiveTransfers())?.map(\.sessionID) ?? [])
         let allSessions = (try? await database.loadAllSessions()) ?? []
+        let deletesBranch = archivedWorktreeCleanupDeletesBranch
         for session in allSessions {
             guard !transferring.contains(session.id),
                   session.archived, let archivedAt = session.archivedAt, archivedAt <= cutoff,
                   session.isCompleted || session.movedToDeviceID != nil,
                   let path = session.worktreePath, let branch = session.branch,
                   let baseSHA = session.baseSHA,
-                  FileManager.default.fileExists(atPath: path),
                   let project = projectsByID[session.projectID]
             else { continue }
+            if !FileManager.default.fileExists(atPath: path) {
+                // Nothing left to reclaim — unless the branch-deleting policy still owes this
+                // chat its branch. The `branchExists` probe is a git call, so it's deliberately
+                // last: only chats past every other gate reach it, and each drops out for good
+                // once its branch is gone.
+                guard deletesBranch,
+                      (try? await worktrees.branchExists(branch, in: project)) == true
+                else { continue }
+            }
             let worktree = Worktree(
                 sessionID: session.id, path: path, branch: branch, baseSHA: baseSHA,
                 createdAt: session.createdAt)
-            do { try await worktrees.reclaim(worktree, in: project) }
+            do { try await worktrees.reclaim(worktree, in: project, deletingBranch: deletesBranch) }
             catch { /* best-effort — leave it for the next sweep */ }
         }
     }

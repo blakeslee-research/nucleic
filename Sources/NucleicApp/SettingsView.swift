@@ -2771,6 +2771,7 @@ private struct ChatSettingsTab: View {
     @AppStorage(SubmitKeyMode.storageKey) private var submitKeyRaw = SubmitKeyMode.modifierSends.rawValue
     @AppStorage(AutoArchivePolicy.storageKey) private var autoArchiveRaw = AutoArchivePolicy.fallback.rawValue
     @AppStorage(ArchivedWorktreeCleanupPolicy.storageKey) private var worktreeCleanupRaw = ArchivedWorktreeCleanupPolicy.fallback.rawValue
+    @AppStorage(ArchivedWorktreeCleanupPolicy.deletesBranchKey) private var worktreeCleanupDeletesBranch = ArchivedWorktreeCleanupPolicy.deletesBranchFallback
     @AppStorage(SessionDataRetentionPolicy.storageKey) private var dataRetentionRaw = SessionDataRetentionPolicy.fallback.rawValue
     @AppStorage(EphemeralChatPolicy.savedByDefaultKey) private var scratchSavedByDefault = true
 
@@ -2814,6 +2815,16 @@ private struct ChatSettingsTab: View {
                         + "uncommitted work saved first) is kept, so unarchiving restores the "
                         + "chat exactly.")
                         .settingsCaption()
+
+                    Toggle("Delete the chat's branch too", isOn: $worktreeCleanupDeletesBranch)
+                    Text(worktreeCleanupDeletesBranch
+                        ? "The branch is deleted with the worktree, whether or not its commits "
+                            + "were merged or pushed anywhere. Work that never landed is gone for "
+                            + "good, and unarchiving the chat gives you an empty worktree at the "
+                            + "commit it started from."
+                        : "Only the checkout is removed \u{2014} the branch stays, so unarchiving "
+                            + "the chat brings its work back.")
+                        .settingsCaption()
                 }
 
                 Picker("Reclaim archived chat data", selection: $dataRetentionRaw) {
@@ -2844,6 +2855,7 @@ private struct ChatSettingsTab: View {
         .onAppear { pushDefaults() }
         .onChange(of: autoArchiveRaw) { _, _ in pushDefaults() }
         .onChange(of: worktreeCleanupRaw) { _, _ in pushDefaults() }
+        .onChange(of: worktreeCleanupDeletesBranch) { _, _ in pushDefaults() }
         .onChange(of: dataRetentionRaw) { _, _ in pushDefaults() }
         .onChange(of: store.hydrangeaSettings.storageMode) { _, _ in pushDefaults() }
     }
@@ -2851,6 +2863,10 @@ private struct ChatSettingsTab: View {
     private func pushDefaults() {
         store.autoArchiveIdleInterval = autoArchivePolicy.interval
         store.archivedWorktreeCleanupInterval = worktreeCleanupPolicy.interval
+        // Never-means-never: with no cleanup timer there's nothing for the branch toggle to
+        // ride on, so it resolves false rather than arming a delete the picker just disabled.
+        store.archivedWorktreeCleanupDeletesBranch =
+            worktreeCleanupPolicy != .never && worktreeCleanupDeletesBranch
         store.sessionDataRetentionInterval = dataRetentionPolicy.interval
         store.hydrangeaFullStorageEnabled = hydrangeaStorageMode == .all
     }

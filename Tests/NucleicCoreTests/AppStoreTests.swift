@@ -1774,6 +1774,83 @@ struct AppStoreTests {
         #expect(FileManager.default.fileExists(atPath: wtPath))  // nothing reclaimed
     }
 
+    /// The opt-in branch-deleting policy end to end: with it on, the sweep takes the branch as
+    /// well as the checkout, and unarchiving can only hand back an empty worktree at the chat's
+    /// base commit — with `lastError` telling the user so rather than letting them find out
+    /// from a missing file.
+    @Test func archivedWorktreeCleanupDeletesBranchWhenOptedIn() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let clock = LockedBox(t0)
+        let store = makeStore(repo: repo, now: { clock.get() })
+
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")
+        let projectID = try #require(project?.id)
+        let sessionID = try await store.createSession(
+            in: store.project(projectID)!, title: "make a file", prompt: "go")
+        store.openSessionID = sessionID
+        await store.awaitOpenSessionSettled()
+
+        let wtPath = (repo.root as NSString).appendingPathComponent(".nucleic/worktrees/make-a-file")
+        #expect(FileManager.default.fileExists(atPath: wtPath))
+        // Off by default — the toggle, not the timer, is what destroys work.
+        #expect(store.archivedWorktreeCleanupDeletesBranch == false)
+        store.archivedWorktreeCleanupDeletesBranch = true
+
+        await store.markSessionDone(sessionID)
+        await store.setSessionArchived(sessionID, true)
+        clock.set(t0.addingTimeInterval(AppStore.defaultArchivedWorktreeCleanupInterval))
+        await store.sweepArchivedWorktrees()
+
+        #expect(!FileManager.default.fileExists(atPath: wtPath))
+        let branch = try await repo.run(
+            ["rev-parse", "--verify", "--quiet", "refs/heads/nucleic/make-a-file"])
+        #expect(!branch.ok)  // the branch went with the checkout
+
+        // Unarchiving still gives a workable checkout, but an empty one, and says as much.
+        await store.setSessionArchived(sessionID, false)
+        #expect(FileManager.default.fileExists(atPath: wtPath))
+        #expect(!FileManager.default.fileExists(
+            atPath: (wtPath as NSString).appendingPathComponent("made.txt")))
+        #expect(store.lastError?.contains("nucleic/make-a-file") == true)
+    }
+
+    /// A chat whose checkout was already reclaimed under the old (branch-keeping) default is
+    /// still owed its branch once the policy is turned on — the sweep must not skip it just
+    /// because there's no worktree left on disk to remove.
+    @Test func archivedWorktreeCleanupCatchesUpBranchesOfAlreadyReclaimedChats() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let clock = LockedBox(t0)
+        let store = makeStore(repo: repo, now: { clock.get() })
+
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")
+        let projectID = try #require(project?.id)
+        let sessionID = try await store.createSession(
+            in: store.project(projectID)!, title: "make a file", prompt: "go")
+        store.openSessionID = sessionID
+        await store.awaitOpenSessionSettled()
+
+        let wtPath = (repo.root as NSString).appendingPathComponent(".nucleic/worktrees/make-a-file")
+        await store.markSessionDone(sessionID)
+        await store.setSessionArchived(sessionID, true)
+        clock.set(t0.addingTimeInterval(AppStore.defaultArchivedWorktreeCleanupInterval))
+
+        // First sweep under the default: checkout reclaimed, branch kept.
+        await store.sweepArchivedWorktrees()
+        #expect(!FileManager.default.fileExists(atPath: wtPath))
+        #expect(try await repo.run(
+            ["rev-parse", "--verify", "--quiet", "refs/heads/nucleic/make-a-file"]).ok)
+
+        // The user turns the toggle on afterwards; the next sweep finishes the job.
+        store.archivedWorktreeCleanupDeletesBranch = true
+        await store.sweepArchivedWorktrees()
+        #expect(try await repo.run(
+            ["rev-parse", "--verify", "--quiet", "refs/heads/nucleic/make-a-file"]).ok == false)
+    }
+
     /// End-to-end idle-chat storage compression (the Hydrangea "All Copies" role): the sweep packs
     /// a long-idle chat's `sessions/<id>/` into `sessions/<id>.tar.gz`, the sidebar row
     /// survives, and opening the chat unpacks everything byte-identically. Both gates hold it

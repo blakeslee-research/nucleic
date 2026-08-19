@@ -785,6 +785,77 @@ struct WorktreeManagerTests {
         #expect(tipAfter == tipBefore)  // nothing to commit → branch tip unchanged
     }
 
+    @Test func reclaimDeletingBranchRemovesUnmergedBranchToo() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let manager = manager()
+        let project = repo.project()
+        let wt = try await manager.create(for: .generate(), in: project, base: "main", slug: "purge")
+        // Work that never landed anywhere: `git branch -d` would refuse this, `-D` must not.
+        try repo.write("wip.txt", "never merged\n", in: wt.path)
+
+        try await manager.reclaim(wt, in: project, deletingBranch: true)
+
+        #expect(!FileManager.default.fileExists(atPath: wt.path))
+        #expect(try await manager.branchExists(wt.branch, in: project) == false)
+    }
+
+    @Test func reclaimDeletingBranchWorksWhenCheckoutIsAlreadyGone() async throws {
+        // The catch-up case the sweep relies on: a chat reclaimed before the policy was turned
+        // on (or whose branch delete failed once) has no checkout left, but still owes its
+        // branch. A second reclaim must finish the job rather than trip over the missing path.
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let manager = manager()
+        let project = repo.project()
+        let wt = try await manager.create(for: .generate(), in: project, base: "main", slug: "catch-up")
+
+        try await manager.reclaim(wt, in: project)  // checkout gone, branch kept
+        #expect(try await manager.branchExists(wt.branch, in: project))
+
+        try await manager.reclaim(wt, in: project, deletingBranch: true)
+        #expect(try await manager.branchExists(wt.branch, in: project) == false)
+    }
+
+    @Test func restoreAfterBranchDeletionReCreatesFromBase() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let manager = manager()
+        let project = repo.project()
+        let wt = try await manager.create(for: .generate(), in: project, base: "main", slug: "gone")
+        try repo.write("wip.txt", "in progress\n", in: wt.path)
+
+        try await manager.reclaim(wt, in: project, deletingBranch: true)
+        // Unarchiving still has to give the user a workable checkout — but it can only be an
+        // empty one at the chat's base commit, and `restore` has to say so.
+        let outcome = try await manager.restore(wt, in: project)
+
+        #expect(outcome == .recreatedFromBase)
+        #expect(FileManager.default.fileExists(atPath: wt.path))
+        #expect(!FileManager.default.fileExists(
+            atPath: (wt.path as NSString).appendingPathComponent("wip.txt")))
+        let head = try await repo.run(["rev-parse", "HEAD"], in: wt.path)
+        #expect(head.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == wt.baseSHA)
+        let onBranch = try await repo.run(
+            ["symbolic-ref", "--quiet", "--short", "HEAD"], in: wt.path)
+        #expect(onBranch.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == wt.branch)
+    }
+
+    @Test func restoreOfAPreservedBranchReportsNothingWasLost() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let manager = manager()
+        let project = repo.project()
+        let wt = try await manager.create(for: .generate(), in: project, base: "main", slug: "kept")
+        try repo.write("wip.txt", "in progress\n", in: wt.path)
+
+        try await manager.reclaim(wt, in: project)  // default: branch kept
+        #expect(try await manager.restore(wt, in: project) == .restored)
+        // Restoring a checkout that never went away is a no-op, not a re-create.
+        #expect(try await manager.restore(wt, in: project) == .restored)
+        #expect(repo.read("wip.txt", in: wt.path) == "in progress\n")
+    }
+
     // MARK: reconcile
 
     @Test func reconcileDetectsOrphansBothWays() async throws {
