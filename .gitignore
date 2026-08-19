@@ -3,6 +3,45 @@
 # Any other ad-hoc `--build-path` tree (BUILD.md says not to use them, but a 4.8 GB
 # .build-host was committed on 2026-08-03 and made every git op crawl — never again).
 .build-*/
+# ── Root-level dot-directories: deny by default, allow-list the real ones ─────────────────
+# Every incident here has the same shape: an agent picks a NEW scratch suffix, `git add -A`
+# sweeps it in, and a name-by-name ignore list is always one name behind. That has cost this
+# repo ~4.5 GB across .build-host, .cache-review-api, .swiftpm-cache-tokenproxy,
+# .swiftpm-cache-node2a, .linux-verify, .build-virtiofs-probe, .ocr-evidence,
+# .transcript-perf-probe … So the default at the repo root is now "ignored", and anything
+# genuinely tracked is re-allowed below. ADD A LINE HERE when you introduce a real root
+# dot-directory — the failure mode is a loud "git add does nothing", not a silent 600 MB commit.
+/.*/
+!/.claude/
+!/.gitea/
+!/.github/
+!/.swiftpm/
+
+# `.build-*/` above catches SwiftPM's --scratch-path, but its *sibling* flags write elsewhere,
+# and each agent invents its own suffix — so these are wildcarded rather than named. On
+# 2026-08-13 a `git add -A` in the calm-spruce-raven-rjva worktree committed 633 MB into dev:
+# --cache-path (.cache-review-api — full git mirrors of every dependency, 599 MB),
+# --module-cache-path (.modulecache-review-api — .pcm files, 34 MB), and TSC's temp dir
+# (.tmp-review-api — lock files). Ad-hoc cache paths cost another 856 MB earlier
+# (.swiftpm-cache-tokenproxy, .swiftpm-cache-node2a). Nothing in the tree is *supposed* to
+# create these; keep the patterns broad. Note `.swiftpm/` itself is NOT ignored — its
+# xcworkspace is a tracked deliverable, which is why these match `.swiftpm-cache*` only.
+.cache/
+.cache-*/
+.swiftpm-cache*/
+.modulecache*/
+.moduleCache*/
+ModuleCache*/
+.tmp/
+.tmp-*/
+# Clang/SwiftPM leftovers by extension, wherever an ad-hoc cache path drops them.
+*.pcm
+*.swiftmodule
+*.swiftdoc
+*.swiftsourceinfo
+*.o
+*.dia
+
 dist/
 .nucleic-spike/
 *.xcodeproj
