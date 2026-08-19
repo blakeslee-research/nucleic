@@ -69,13 +69,6 @@ struct SettingsView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                // Match the main window's detail surface. Each pane is a grouped `Form`, whose
-                // default scroll background is the system window gray (a warmer, lighter tone than
-                // our theme). Hide that and paint the app's own `AppTheme.background` so the Settings
-                // pane reads identically to the normal window's detail column (RootView paints the
-                // same fill there).
-                .scrollContentBackground(.hidden)
-                .background(AppTheme.background)
         }
         .navigationSplitViewStyle(.balanced)
         // Fixed overall width so the settings window can't be resized narrow (which is what
@@ -289,7 +282,7 @@ private struct SettingsWindowConfigurator: NSViewRepresentable {
         /// Settings should leave enough of the desktop visible to keep its parent context clear,
         /// while its shared detail scroller exposes every control below the fold.
         private static let maximumWindowHeightRatio: CGFloat = 0.8
-        private static let preferredMinimumWindowHeight: CGFloat = 560
+        private static let preferredMinimumWindowHeight: CGFloat = 672
         private static let fixedWindowWidth: CGFloat = 840
 
         func adopt(_ window: NSWindow) {
