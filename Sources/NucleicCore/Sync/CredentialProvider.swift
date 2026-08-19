@@ -29,12 +29,24 @@ public struct CredentialProvider: Sendable {
     private let sealingKeyBytes: Data
     /// Mesh-wide deletions this device knows: every offer (manifest/provision) and every
     /// landing runs through it, so a deleted kind stays dead until a strictly newer login.
-    private let tombstones: CredentialTombstoneStore
+    private let tombstoneReader: @Sendable () -> [CredentialTombstone]
+    private let tombstoneRecorder: @Sendable ([CredentialTombstone]) -> [CredentialTombstone]
 
-    public init(deviceID: String, tombstones: CredentialTombstoneStore = CredentialTombstoneStore()) {
+    public init(
+        deviceID: String,
+        tombstones: [CredentialTombstone] = []
+    ) {
         self.deviceID = deviceID
         self.sealingKeyBytes = DeviceSealingKeyStore.loadOrCreate()
-        self.tombstones = tombstones
+        self.tombstoneReader = { tombstones }
+        self.tombstoneRecorder = { $0 }
+    }
+
+    public init(deviceID: String, tombstones: CredentialTombstoneStore) {
+        self.deviceID = deviceID
+        self.sealingKeyBytes = DeviceSealingKeyStore.loadOrCreate()
+        self.tombstoneReader = { tombstones.all() }
+        self.tombstoneRecorder = { tombstones.record($0) }
     }
 
     /// The public half devices advertise in their manifest so a runner can seal updates back.
@@ -50,6 +62,7 @@ public struct CredentialProvider: Sendable {
     /// `updatedAt` is best-effort: the OAuth blob's own `expiresAt` when present (so a fresher
     /// login sorts newer across devices), else now.
     public func manifest(leases: [CredentialRefreshLease] = []) -> CredentialManifest {
+        let tombstones = tombstoneReader()
         var records: [CredentialRecordDescriptor] = []
         for kind in Self.allKinds where plaintext(for: kind) != nil {
             let updatedAt = freshness(of: kind)
@@ -64,7 +77,7 @@ public struct CredentialProvider: Sendable {
         return CredentialManifest(
             records: records, leases: leases,
             sealingPublicKey: key.isEmpty ? nil : key,
-            tombstones: tombstones.all())
+            tombstones: tombstones)
     }
 
     /// Land a credential a runner mirrored back (`HostMsg.credentialUpdate`) — the cloud
@@ -76,6 +89,7 @@ public struct CredentialProvider: Sendable {
     public func landUpdate(_ envelope: SealedCredentialEnvelope) -> [CredentialKind] {
         guard let key = try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: sealingKeyBytes)
         else { return [] }
+        let tombstones = tombstoneReader()
         var landed: [CredentialKind] = []
         for record in envelope.records {
             guard let plaintext = try? record.box.open(
@@ -160,14 +174,14 @@ public struct CredentialProvider: Sendable {
     /// returned (possibly bumped) stones onward.
     @discardableResult
     public func applyTombstones(_ incoming: [CredentialTombstone]) -> [CredentialTombstone] {
-        let fresh = tombstones.record(incoming)
+        let fresh = tombstoneRecorder(incoming)
         guard !fresh.isEmpty else { return [] }
         var applied: [CredentialTombstone] = []
         for stone in fresh {
             var effective = stone
             if plaintext(for: stone.kind) != nil {
                 effective = stone.absorbing(freshness: freshness(of: stone.kind))
-                if effective != stone { tombstones.record([effective]) }
+                if effective != stone { _ = tombstoneRecorder([effective]) }
             }
             clearLocalStore(for: stone.kind)
             applied.append(effective)
@@ -178,7 +192,7 @@ public struct CredentialProvider: Sendable {
     /// Every tombstone this device has recorded — pushed post-hello to connecting clients and
     /// gossiped inside the manifest so late joiners converge.
     public func recordedTombstones() -> [CredentialTombstone] {
-        tombstones.all()
+        tombstoneReader()
     }
 
     /// The deletion half of `applyTombstones` on its own: clear this device's local copy of each
@@ -260,6 +274,7 @@ public struct CredentialProvider: Sendable {
     /// is the AAD (a box can't be replayed as a different kind — `SealedCredentialRecord`'s
     /// contract). Kinds not held are skipped; an empty result means "nothing to offer".
     public func sealedEnvelope(for need: WireCredentialNeed) -> SealedCredentialEnvelope? {
+        let tombstones = tombstoneReader()
         var records: [SealedCredentialRecord] = []
         for kind in need.kinds {
             guard let plaintext = plaintext(for: kind) else { continue }
@@ -379,6 +394,12 @@ public struct CredentialProvider: Sendable {
             break
         }
         return Date()
+    }
+}
+
+private extension Array where Element == CredentialTombstone {
+    func suppresses(kind: CredentialKind, updatedAt: Date) -> Bool {
+        first { $0.kind == kind }?.suppresses(recordUpdatedAt: updatedAt) ?? false
     }
 }
 

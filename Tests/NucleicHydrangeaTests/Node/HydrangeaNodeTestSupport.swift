@@ -2,6 +2,210 @@ import Foundation
 import NucleicProtocol
 @testable import NucleicCore
 
+private struct NodeTestUnavailableLegacyPort: HydrangeaLegacyPersistencePort {
+    func readDocument(for source: HydrangeaPersistenceSourceID) async throws -> Data? { nil }
+    func replaceDocument(
+        _ document: Data?, for source: HydrangeaPersistenceSourceID
+    ) async throws {}
+}
+
+actor NodeTestPersistenceLegacyPort: HydrangeaLegacyPersistencePort {
+    private var documents: [HydrangeaPersistenceSourceID: Data]
+    private var failingReplacements: Set<HydrangeaPersistenceSourceID> = []
+    private var replacementOrder: [HydrangeaPersistenceSourceID] = []
+
+    init(documents: [HydrangeaPersistenceSourceID: Data] = [:]) {
+        self.documents = documents
+    }
+
+    func readDocument(for source: HydrangeaPersistenceSourceID) async throws -> Data? {
+        documents[source]
+    }
+
+    func replaceDocument(
+        _ document: Data?, for source: HydrangeaPersistenceSourceID
+    ) async throws {
+        replacementOrder.append(source)
+        guard !failingReplacements.contains(source) else {
+            throw NodeTestPersistenceLegacyPortError.injectedReplacementFailure(source)
+        }
+        documents[source] = document
+    }
+
+    func document(for source: HydrangeaPersistenceSourceID) -> Data? {
+        documents[source]
+    }
+
+    func replaceExternally(
+        _ document: Data?, for source: HydrangeaPersistenceSourceID
+    ) {
+        documents[source] = document
+    }
+
+    func failReplacements(for source: HydrangeaPersistenceSourceID) {
+        failingReplacements.insert(source)
+    }
+
+    func allowReplacements(for source: HydrangeaPersistenceSourceID) {
+        failingReplacements.remove(source)
+    }
+
+    func recordedReplacementOrder() -> [HydrangeaPersistenceSourceID] {
+        replacementOrder
+    }
+}
+
+enum NodeTestPersistenceLegacyPortError: Error {
+    case injectedReplacementFailure(HydrangeaPersistenceSourceID)
+}
+
+struct NodeTestPersistenceImportFixture {
+    let root: URL
+    let paths: HydrangeaPersistencePaths
+    let legacyPort: NodeTestPersistenceLegacyPort
+    let runtime: HydrangeaPersistenceRuntime
+    let coordinator: HydrangeaPersistenceCoordinator
+    let markers: HydrangeaImportMarkerStore
+
+    func remove() {
+        try? FileManager.default.removeItem(at: root)
+    }
+}
+
+func makeNodeTestPersistenceImportFixture(
+    documents: [HydrangeaPersistenceSourceID: Data] = [:]
+) throws -> NodeTestPersistenceImportFixture {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "hydrangea-document-import-\(UUID().uuidString)", isDirectory: true)
+    let paths = HydrangeaPersistencePaths(
+        durabilityStoreRoot: root.appendingPathComponent("carbon", isDirectory: true))
+    let legacyPort = NodeTestPersistenceLegacyPort(documents: documents)
+    let legacySecrets = NodeTestVerifiedSecretStore(values: [
+        HostIdentityStore.account: DeviceIdentity().exportRaw(),
+    ])
+    let suite = "hydrangea-document-import-\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    let markers = HydrangeaImportMarkerStore(url: paths.importMarkers)
+    let runtime = HydrangeaPersistenceRuntime(
+        verifyingDefaults: HydrangeaVerifyingUserDefaults(
+            defaults: defaults, domainName: suite),
+        legacyPortFactory: { _ in legacyPort },
+        legacySecretStore: legacySecrets,
+        nodeSecretStore: NodeTestVerifiedSecretStore(),
+        persistencePaths: paths,
+        legacyPairedDevicesURL: root.appendingPathComponent("paired-devices.json"),
+        importMarkers: markers,
+        identityGenerator: { DeviceIdentity() },
+        dispatchPreparation: HydrangeaPersistencePreparation(prepare: { true }),
+        dispatchServingGate: HydrangeaPersistenceServingControl(
+            enable: {}, disable: {}, isEnabled: { true }))
+    return NodeTestPersistenceImportFixture(
+        root: root,
+        paths: paths,
+        legacyPort: legacyPort,
+        runtime: runtime,
+        coordinator: HydrangeaPersistenceCoordinator(runtime: runtime),
+        markers: markers)
+}
+
+extension HydrangeaPersistenceRuntime {
+    static var nodeTest: HydrangeaPersistenceRuntime {
+        let suite = "hydrangea-node-tests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        return HydrangeaPersistenceRuntime(
+            verifyingDefaults: HydrangeaVerifyingUserDefaults(
+                defaults: defaults, domainName: suite),
+            legacyPortFactory: { _ in NodeTestUnavailableLegacyPort() },
+            dispatchPreparation: HydrangeaPersistencePreparation(prepare: { true }),
+            dispatchServingGate: HydrangeaPersistenceServingControl(
+                enable: {}, disable: {}, isEnabled: { true }))
+    }
+}
+
+final class NodeTestVerifiedSecretStore: VerifiedSecretStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [String: Data]
+    private var failingReads: Set<String>
+    private var failingWrites: Set<String>
+    private var failingRemovals: Set<String>
+
+    init(
+        values: [String: Data] = [:],
+        failingReads: Set<String> = [],
+        failingWrites: Set<String> = [],
+        failingRemovals: Set<String> = []
+    ) {
+        self.values = values
+        self.failingReads = failingReads
+        self.failingWrites = failingWrites
+        self.failingRemovals = failingRemovals
+    }
+
+    func readSecret(service: String?, account: String) -> SecretStoreReadStatus {
+        lock.lock()
+        defer { lock.unlock() }
+        if failingReads.contains(account) {
+            return .failure(SecretStoreFailure(
+                operation: .read, message: "injected read denial"))
+        }
+        return values[account].map(SecretStoreReadStatus.present) ?? .absent
+    }
+
+    func writeSecret(
+        service: String?, account: String, data: Data
+    ) -> SecretStoreMutationStatus {
+        lock.lock()
+        if failingWrites.contains(account) {
+            lock.unlock()
+            return .failure(SecretStoreFailure(
+                operation: .write, message: "injected write denial"))
+        }
+        values[account] = data
+        lock.unlock()
+        return .success
+    }
+
+    func removeSecret(service: String?, account: String) -> SecretStoreMutationStatus {
+        lock.lock()
+        if failingRemovals.contains(account) {
+            lock.unlock()
+            return .failure(SecretStoreFailure(
+                operation: .remove, message: "injected removal denial"))
+        }
+        values[account] = nil
+        lock.unlock()
+        return .success
+    }
+
+    func get(service: String?, account: String) -> Data? {
+        guard case .present(let data) = readSecret(service: service, account: account) else {
+            return nil
+        }
+        return data
+    }
+
+    @discardableResult
+    func set(service: String?, account: String, data: Data) -> Bool {
+        writeSecret(service: service, account: account, data: data) == .success
+    }
+
+    func remove(service: String?, account: String) {
+        _ = removeSecret(service: service, account: account)
+    }
+
+    func stored(account: String) -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        return values[account]
+    }
+
+    func failWrites(for account: String) {
+        lock.lock()
+        failingWrites.insert(account)
+        lock.unlock()
+    }
+}
+
 actor InMemoryMeshDispatchStore: MeshDispatchPersisting {
     private var records: [String: MeshDispatchRecord] = [:]
     private var reads = 0
@@ -37,13 +241,14 @@ actor InMemoryMeshDispatchStore: MeshDispatchPersisting {
     func readCount() -> Int { reads }
 }
 
-actor FakeDispatchDelegate: HydrangeaDispatchDelegate {
+actor FakeDispatchDelegate: HydrangeaDispatchDelegate, HydrangeaSessionDiagnosticsProviding {
     nonisolated let dispatchStore: any MeshDispatchPersisting
     private var card: RunnerPresence
     private var runResult: WireChatStarted
     private var runCalls: [(StartChatRequest, String)] = []
     private var createCalls: [WireCreateProjectRequest] = []
     private var candidates: [HydrangeaRebalanceCandidate]
+    private var sessionDiagnosticRows: [HydrangeaSessionDiagnostic]
     private var candidateReads = 0
     private var rebalanceCalls: [(SessionID, String, Bool)] = []
     private let rebalanceGate: NodeTestSuspensionGate?
@@ -58,12 +263,14 @@ actor FakeDispatchDelegate: HydrangeaDispatchDelegate {
             backends: [], projects: [], canCreateProjects: true,
             updatedAt: Date(timeIntervalSince1970: 1_704_164_645)),
         candidates: [HydrangeaRebalanceCandidate] = [],
+        sessionDiagnostics: [HydrangeaSessionDiagnostic] = [],
         rebalanceGate: NodeTestSuspensionGate? = nil
     ) {
         self.dispatchStore = dispatchStore
         self.runResult = runResult
         self.card = card
         self.candidates = candidates
+        self.sessionDiagnosticRows = sessionDiagnostics
         self.rebalanceGate = rebalanceGate
     }
 
@@ -91,6 +298,10 @@ actor FakeDispatchDelegate: HydrangeaDispatchDelegate {
         candidateReads += 1
         if let rebalanceGate { await rebalanceGate.wait() }
         return candidates
+    }
+
+    func hydrangeaSessionDiagnosticsSnapshot() async -> [HydrangeaSessionDiagnostic] {
+        sessionDiagnosticRows
     }
 
     func didRebalanceSession(
@@ -1172,6 +1383,7 @@ final class NodeTestRuntime: HydrangeaNodeMigrationHook, @unchecked Sendable {
     private let relayInitialFailure: String?
     private let durabilityDataSource: any HydrangeaDurabilityDataSource
     private let durabilityRuntimeFactory: HydrangeaDurabilityRuntimeFactory
+    private let persistenceRuntime: HydrangeaPersistenceRuntime
     private let hostBridge: (any SyncHostBridge)?
     private let dispatchDelegate: (any HydrangeaDispatchDelegate)?
     let ownerDeviceIDProvider: HydrangeaOwnerDeviceIDProvider
@@ -1182,6 +1394,7 @@ final class NodeTestRuntime: HydrangeaNodeMigrationHook, @unchecked Sendable {
     private let pairingDevice: PairedDevice
     private let lock = NSLock()
     private let identity = DeviceIdentity()
+    private let secretStore = NodeTestVerifiedSecretStore()
     private weak var node: HydrangeaNode?
     private var hosts: [HostRecord] = []
     private var listeners: [NodeTestListener] = []
@@ -1204,6 +1417,7 @@ final class NodeTestRuntime: HydrangeaNodeMigrationHook, @unchecked Sendable {
         durabilityDataSource: any HydrangeaDurabilityDataSource =
             NodeTestEmptyDurabilityDataSource(),
         durabilityRuntimeFactory: HydrangeaDurabilityRuntimeFactory = .live,
+        persistenceRuntime: HydrangeaPersistenceRuntime = .nodeTest,
         ownerDeviceIDProvider: HydrangeaOwnerDeviceIDProvider =
             HydrangeaOwnerDeviceIDProvider(),
         lockEngine: HydrangeaLockManager = HydrangeaLockManager(),
@@ -1221,6 +1435,7 @@ final class NodeTestRuntime: HydrangeaNodeMigrationHook, @unchecked Sendable {
         self.relayInitialFailure = relayInitialFailure
         self.durabilityDataSource = durabilityDataSource
         self.durabilityRuntimeFactory = durabilityRuntimeFactory
+        self.persistenceRuntime = persistenceRuntime
         self.ownerDeviceIDProvider = ownerDeviceIDProvider
         self.lockEngine = lockEngine
         self.hostBridge = hostBridge
@@ -1238,8 +1453,7 @@ final class NodeTestRuntime: HydrangeaNodeMigrationHook, @unchecked Sendable {
                 load: { [self, identity] in
                     if suspension == .identityLoad { await gate.wait() }
                     return identity
-                },
-                reset: {}),
+                }),
             pairedStoreFactory: HydrangeaPairedStoreFactory(
                 makeStore: { [self] url in makeStore(url: url) },
                 resetStore: { _, store in
@@ -1285,6 +1499,7 @@ final class NodeTestRuntime: HydrangeaNodeMigrationHook, @unchecked Sendable {
                         try await Task.sleep(for: duration)
                     }
                 }),
+            persistenceRuntime: persistenceRuntime,
             hostBridge: hostBridge
                 ?? HydrangeaHostDelegateBridge(delegate: delegate),
             migrationHook: self,
@@ -1440,7 +1655,7 @@ final class NodeTestRuntime: HydrangeaNodeMigrationHook, @unchecked Sendable {
     }
 
     private func makeStore(url: URL?) -> any PairedDeviceStore {
-        let base: any PairedDeviceStore = url.map(FilePairedDeviceStore.init(url:))
+        let base: any PairedDeviceStore = url.map { FilePairedDeviceStore(url: $0) }
             ?? InMemoryPairedDeviceStore()
         let store = NodeTestCountingPairedStore(
             base: base,
@@ -1540,7 +1755,8 @@ final class NodeTestRuntime: HydrangeaNodeMigrationHook, @unchecked Sendable {
             retryDelay: { _ in .seconds(3_600) },
             watchdogInterval: .seconds(3_600))
         return HydrangeaRelayCandidate(
-            access: RelayAccess(identity: identity, baseURL: baseURL),
+            access: RelayAccess(
+                identity: identity, baseURL: baseURL, secretStore: secretStore),
             listener: listener,
             initialFailure: relayInitialFailure)
     }
@@ -1617,6 +1833,7 @@ final class NodeTestRealSyncHostRuntime: HydrangeaNodeMigrationHook, @unchecked 
     }
 
     private let identity = DeviceIdentity()
+    private let secretStore = NodeTestVerifiedSecretStore()
     private let delegate = NodeTestHostDelegate()
     private let lock = NSLock()
     private let relaySocket = NodeTestRelayRoomSocket()
@@ -1631,8 +1848,7 @@ final class NodeTestRealSyncHostRuntime: HydrangeaNodeMigrationHook, @unchecked 
     func makeNode() -> HydrangeaNode {
         let dependencies = HydrangeaNodeServerDependencies(
             identityLoader: HydrangeaNodeIdentityLoader(
-                load: { [identity] in identity },
-                reset: {}),
+                load: { [identity] in identity }),
             pairedStoreFactory: HydrangeaPairedStoreFactory(
                 makeStore: { _ in InMemoryPairedDeviceStore() },
                 resetStore: { _, _ in }),
@@ -1669,7 +1885,8 @@ final class NodeTestRealSyncHostRuntime: HydrangeaNodeMigrationHook, @unchecked 
                 try! await listener.connect()
                 lock.nodeTestWithLock { relayListener = listener }
                 return HydrangeaRelayCandidate(
-                    access: RelayAccess(identity: identity, baseURL: baseURL),
+                    access: RelayAccess(
+                        identity: identity, baseURL: baseURL, secretStore: secretStore),
                     listener: listener,
                     initialFailure: nil)
             },
@@ -1677,6 +1894,7 @@ final class NodeTestRealSyncHostRuntime: HydrangeaNodeMigrationHook, @unchecked 
             clock: HydrangeaNodeClock(
                 now: { Date(timeIntervalSince1970: 1_704_164_645) },
                 sleep: { duration in try await Task.sleep(for: duration) }),
+            persistenceRuntime: .live,
             hostBridge: HydrangeaHostDelegateBridge(delegate: delegate),
             migrationHook: self,
             supplementalListeners: [supplementalListener],
@@ -2188,6 +2406,9 @@ final class NodeTestHostBridge: SyncHostBridge, @unchecked Sendable {
         _ = projectUUID
         lock.nodeTestWithLock { shards += 1 }
         return Data("bridge-shard".utf8)
+    }
+    func credentialTombstones() async -> [CredentialTombstone]? {
+        await base.credentialTombstones()
     }
     func hydrangeaLockWouldBlock(
         _ request: HydrangeaLockRequest, from deviceID: String

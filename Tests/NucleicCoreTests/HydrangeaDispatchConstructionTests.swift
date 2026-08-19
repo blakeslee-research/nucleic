@@ -17,12 +17,12 @@ struct HydrangeaDispatchConstructionTests {
             createdAt: Date(timeIntervalSince1970: 1_700_000_000))
         try await fixture.database.enqueueMeshDispatch(record)
 
-        #expect(await fixture.store.hydrangeaDispatchServingGate.isServingEnabled() == false)
         await #expect(throws: StartupGatedMeshDispatchStore.Error.startupIncomplete) {
             _ = try await fixture.store.dispatchStore.queuedMeshDispatches()
         }
-        #expect(await fixture.store.prepareHydrangeaDispatchStore())
-        #expect(await fixture.store.hydrangeaDispatchServingGate.isServingEnabled())
+        let node = fixture.store.hydrangeaNodeForStart(additionalListeners: [])
+        #expect(await node.persistenceCoordinator.prepareAndRequireVerified(.serverPrerequisites))
+        #expect((await node.diagnostics.persistenceStatus(for: .meshDispatch))?.state == .verified)
         #expect(try await fixture.store.dispatchStore.queuedMeshDispatches() == [record])
         #expect(try await fixture.database.queuedMeshDispatches() == [record])
         let parkedAfterUpgrade = MeshDispatchRecord(
@@ -64,14 +64,16 @@ struct HydrangeaDispatchConstructionTests {
             }
         }
 
-        #expect(await store.prepareHydrangeaDispatchStore() == false)
-        #expect(await store.hydrangeaDispatchServingGate.isServingEnabled() == false)
+        let node = store.hydrangeaNodeForStart(additionalListeners: [])
+        #expect(await node.persistenceCoordinator.prepareAndRequireVerified(
+            .serverPrerequisites) == false)
+        #expect((await node.diagnostics.persistenceStatus(for: .meshDispatch))?.state == .failed)
         await #expect(throws: StartupGatedMeshDispatchStore.Error.startupIncomplete) {
             _ = try await store.dispatchStore.queuedMeshDispatches()
         }
-        #expect(store.lastError?.contains("dispatch queue") == true)
         await store.startSyncServer(additionalListeners: [AppLifecycleListener()])
-        #expect(store.hydrangeaNode == nil)
+        #expect((await node.diagnostics.serverSnapshot()).state == .off)
+        #expect((await node.diagnostics.durabilitySnapshot()).state == .off)
     }
 
     @Test("The app's internal construction route validates a full dispatched node")

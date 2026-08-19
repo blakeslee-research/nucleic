@@ -1,6 +1,12 @@
 import Foundation
 import NucleicProtocol
 
+/// Type-erased startup preparation lets the node coordinator own sequencing without learning
+/// the concrete rollback store or queue representation.
+public protocol HydrangeaPersistencePreparing: Sendable {
+    func preparePersistence() async -> Bool
+}
+
 public struct MeshDispatchImportOutcome: Codable, Sendable, Equatable {
     public var rowsRead: Int
     public var recordsWritten: Int
@@ -40,7 +46,7 @@ public struct MeshDispatchReconcileOutcome: Codable, Sendable, Equatable {
 
 /// Copies the legacy queue into the node store once, then performs exact legacy-authoritative
 /// reconciliation on later launches. Completion is granted only after a full count/id/byte check.
-public actor MeshDispatchImporter {
+public actor MeshDispatchImporter: HydrangeaPersistencePreparing {
     public static let defaultSource = "grdb.mesh_dispatch.v28"
     public static let markerVersion = 1
     public static let tombstoneTTL: TimeInterval = 30 * 24 * 60 * 60
@@ -61,6 +67,14 @@ public actor MeshDispatchImporter {
         self.markers = markers
         self.source = source
         self.now = now
+    }
+
+    /// The common coordinator retains the Phase-6 sequence: import/replay first, then a complete
+    /// legacy-authoritative reconciliation before the serving gate may open.
+    public func preparePersistence() async -> Bool {
+        let imported = await importIfNeeded()
+        guard imported.completed else { return false }
+        return await reconcileParkedDispatches().completed
     }
 
     /// Idempotent initial copy. Once marked, changed legacy state is reconciled exactly rather than
@@ -214,10 +228,11 @@ public actor MeshDispatchImporter {
 
     private func writeMarker(records: [MeshDispatchRecord]) async throws {
         let bytes = try FileMeshDispatchStore.canonicalBytes(records)
+        let fingerprint = HydrangeaDispatchFingerprint.sha256Hex(bytes)
         try await markers.write(HydrangeaImportMarker(
             source: source, version: Self.markerVersion,
-            fingerprint: HydrangeaDispatchFingerprint.sha256Hex(bytes),
-            recordCount: records.count, completedAt: now()))
+            fingerprint: fingerprint, recordCount: records.count, completedAt: now(),
+            destinationFingerprint: fingerprint, byteCount: bytes.count))
     }
 
     private func failedImport(rowsRead: Int = 0) -> MeshDispatchImportOutcome {

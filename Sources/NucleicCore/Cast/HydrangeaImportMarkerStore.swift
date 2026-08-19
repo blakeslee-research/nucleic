@@ -6,6 +6,8 @@ public struct HydrangeaImportMarker: Codable, Sendable, Equatable {
     public var fingerprint: String
     public var recordCount: Int
     public var completedAt: Date
+    public var destinationFingerprint: String? = nil
+    public var byteCount: Int? = nil
 
     public init(
         source: String, version: Int = 1, fingerprint: String, recordCount: Int,
@@ -17,10 +19,41 @@ public struct HydrangeaImportMarker: Codable, Sendable, Equatable {
         self.recordCount = recordCount
         self.completedAt = completedAt
     }
+
+    public init(
+        source: String, version: Int = 1, fingerprint: String, recordCount: Int,
+        completedAt: Date, destinationFingerprint: String?, byteCount: Int?
+    ) {
+        self.source = source
+        self.version = version
+        self.fingerprint = fingerprint
+        self.recordCount = recordCount
+        self.completedAt = completedAt
+        self.destinationFingerprint = destinationFingerprint
+        self.byteCount = byteCount
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case source, version, fingerprint, recordCount, completedAt
+        case destinationFingerprint, byteCount
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.source = try container.decode(String.self, forKey: .source)
+        self.version = try container.decode(Int.self, forKey: .version)
+        self.fingerprint = try container.decode(String.self, forKey: .fingerprint)
+        self.recordCount = try container.decode(Int.self, forKey: .recordCount)
+        self.completedAt = try container.decode(Date.self, forKey: .completedAt)
+        self.destinationFingerprint = try container.decodeIfPresent(
+            String.self, forKey: .destinationFingerprint)
+        self.byteCount = try container.decodeIfPresent(Int.self, forKey: .byteCount)
+    }
 }
 
 /// Versioned completion markers live beside the other node settings, separately from queue data.
-/// A corrupt marker file never grants completion: reads return no marker and writes fail closed.
+/// A corrupt marker file never grants completion: reads return no marker until the next verified
+/// import atomically replaces the unreadable envelope.
 public actor HydrangeaImportMarkerStore {
     private struct Envelope: Codable {
         var version: Int
@@ -64,22 +97,38 @@ public actor HydrangeaImportMarkerStore {
     }
 
     public func write(_ marker: HydrangeaImportMarker) async throws {
-        if let loadFailure { throw loadFailure }
-        var next = markers
+        var next = loadFailure == nil ? markers : [:]
         next[marker.source] = marker
+        try persist(next)
+        markers = next
+        loadFailure = nil
+    }
+
+    /// Removes all supplied source markers with one atomic envelope replacement.
+    public func remove(sourceIDs: Set<String>) async throws {
+        guard !sourceIDs.isEmpty else { return }
+        var next = loadFailure == nil ? markers : [:]
+        for sourceID in sourceIDs {
+            next[sourceID] = nil
+        }
+        try persist(next)
+        markers = next
+        loadFailure = nil
+    }
+
+    private func persist(_ markers: [String: HydrangeaImportMarker]) throws {
         try FileManager.default.createDirectory(
             at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        try encoder.encode(Envelope(version: 1, markers: next))
+        try encoder.encode(Envelope(version: 1, markers: markers))
             .write(to: url, options: .atomic)
-        markers = next
     }
 }
 
 /// Small self-contained SHA-256 so Continuity keeps its Foundation + protocol-only dependency
 /// boundary on every platform.
-enum HydrangeaDispatchFingerprint {
+enum HydrangeaPersistenceFingerprint {
     private static let initial: [UInt32] = [
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
         0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
@@ -155,3 +204,7 @@ enum HydrangeaDispatchFingerprint {
         (value >> count) | (value << (32 - count))
     }
 }
+
+/// Stage 7 keeps the Phase-6 importer source unchanged while the common persistence coordinator
+/// adopts the generalized helper name.
+typealias HydrangeaDispatchFingerprint = HydrangeaPersistenceFingerprint

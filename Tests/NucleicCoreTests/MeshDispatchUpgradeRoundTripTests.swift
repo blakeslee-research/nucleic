@@ -13,18 +13,34 @@ struct MeshDispatchUpgradeRoundTripTests {
         let record = meshDispatchTestRecord("gated", createdAt: 1)
         let legacy = ScriptedMeshDispatchStore([record])
         let node = FileMeshDispatchStore(directory: root.appendingPathComponent("dispatch"))
-        let markers = HydrangeaImportMarkerStore(directory: root.appendingPathComponent("settings"))
-        let importer = MeshDispatchImporter(legacy: legacy, node: node, markers: markers)
+        let markerURL = root.appendingPathComponent("settings/import-markers.json")
+        try FileManager.default.createDirectory(
+            at: markerURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(contentsOf: combinedMarkerFixtureURL("phase6-import-markers.json"))
+            .write(to: markerURL)
+        let markers = HydrangeaImportMarkerStore(url: markerURL)
+        let phaseSixBytes = try FileMeshDispatchStore.canonicalBytes([record])
+        let phaseSixFingerprint = HydrangeaDispatchFingerprint.sha256Hex(phaseSixBytes)
+        let verifiedAt = Date(timeIntervalSince1970: 1_800_000_000)
+        let importer = MeshDispatchImporter(
+            legacy: legacy, node: node, markers: markers, now: { verifiedAt })
         let dual = DualWriteMeshDispatchStore(primary: node, legacy: legacy)
         let gated = StartupGatedMeshDispatchStore(store: dual)
 
         await #expect(throws: StartupGatedMeshDispatchStore.Error.startupIncomplete) {
             _ = try await gated.queuedMeshDispatches()
         }
-        #expect(await importer.importIfNeeded().completed)
-        #expect(await importer.reconcileParkedDispatches().completed)
-        await gated.enableServing()
+        let preparation: any HydrangeaPersistencePreparing = importer
+        let serving: any HydrangeaPersistenceServingGate = gated
+        #expect(await preparation.preparePersistence())
+        await serving.enablePersistenceServing()
         #expect(try await gated.queuedMeshDispatches() == [record])
+        let marker = try #require(
+            await markers.marker(for: MeshDispatchImporter.defaultSource))
+        #expect(marker.fingerprint == phaseSixFingerprint)
+        #expect(marker.destinationFingerprint == marker.fingerprint)
+        #expect(marker.byteCount == phaseSixBytes.count)
+        #expect(marker.completedAt == verifiedAt)
     }
 
     @Test("upgrade, downgrade mutation, and re-upgrade converge without resurrection")
@@ -75,5 +91,23 @@ struct MeshDispatchUpgradeRoundTripTests {
         #expect(try await node.canonicalRecordBytes() == before)
         #expect(markerAfter.fingerprint == markerBefore.fingerprint)
         #expect(markerAfter.recordCount == 4)
+    }
+
+    private func combinedMarkerFixtureURL(_ name: String) throws -> URL {
+        var directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let candidates = [
+            "Tests/HydrangeaNodeTests/Fixtures/Persistence",
+            "hydrangea/Tests/HydrangeaNodeTests/Fixtures/Persistence",
+            "Tests/NucleicHydrangeaTests/Node/Fixtures/Persistence",
+        ]
+        while directory.path != "/" {
+            for candidate in candidates {
+                let url = directory.appendingPathComponent(candidate)
+                    .appendingPathComponent(name)
+                if FileManager.default.fileExists(atPath: url.path) { return url }
+            }
+            directory.deleteLastPathComponent()
+        }
+        throw CocoaError(.fileNoSuchFile)
     }
 }

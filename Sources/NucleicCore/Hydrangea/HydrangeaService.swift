@@ -13,6 +13,10 @@ import NucleicProtocol
 /// preference (§17.6): shallow/partial/LFS repos surface `blocked(reason)` and are skipped.
 @MainActor
 public final class HydrangeaService {
+    private static let settingsRuntimeNotification = Notification.Name(
+        "org.hydrangea.node.settings-runtime-changed")
+    private static let settingsRuntimeRootKey = "durabilityStoreRoot"
+    private static let settingsRuntimeSnapshotSecondsKey = "snapshotSeconds"
     // MARK: - Inputs (resolved by the selected owner per pass)
 
     public struct ProjectInput: Codable, Sendable, Equatable {
@@ -81,6 +85,9 @@ public final class HydrangeaService {
 
     private var cadences: [String: HydrangeaCadence] = [:]
     private var lastTicked: [String: Date] = [:]
+    public private(set) var snapshotInterval: TimeInterval = HydrangeaCadence.baseInterval
+    private let settingsRuntimeRoot: String
+    private nonisolated(unsafe) var settingsObserver: NSObjectProtocol?
     private var enrollment: [UUID: Enrollment] = [:]
     /// The project-identity triple per enrolled project (§6.3 `project`), probed once —
     /// `normalizedRemote == nil` is what marks a project `localOnly` (D9).
@@ -113,9 +120,32 @@ public final class HydrangeaService {
         self.custody = custody
         self.git = git
         self.ownerDeviceID = ownerDeviceID
+        self.settingsRuntimeRoot = root.standardizedFileURL.path
         self.store = HydrangeaShardStore(root: root, keyProvider: { custody.key(for: $0) })
         self.snapshotter = HydrangeaSnapshotter(
             git: git, store: store, keyProvider: { custody.key(for: $0) })
+        let settingsRuntimeRootKey = Self.settingsRuntimeRootKey
+        let settingsRuntimeSnapshotSecondsKey = Self.settingsRuntimeSnapshotSecondsKey
+        self.settingsObserver = NotificationCenter.default.addObserver(
+            forName: Self.settingsRuntimeNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] notification in
+            guard let root = notification.userInfo?[settingsRuntimeRootKey] as? String,
+                  let seconds = notification.userInfo?[settingsRuntimeSnapshotSecondsKey]
+                    as? Int
+            else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.settingsRuntimeRoot == root else { return }
+                self.updateSnapshotInterval(TimeInterval(seconds))
+            }
+        }
+    }
+
+    deinit {
+        if let settingsObserver {
+            NotificationCenter.default.removeObserver(settingsObserver)
+        }
     }
 
     // MARK: - Enrollment (§3 gate; §17.6 honesty)
@@ -158,10 +188,26 @@ public final class HydrangeaService {
 
     // MARK: - Producer driving (§6.4 cadence, owner-side only)
 
+    /// Node-owned settings feed the dirty-session base cadence. The three persistence-only
+    /// settings deliberately do not acquire unbuilt policy behavior here.
+    public func updateSnapshotInterval(_ interval: TimeInterval) {
+        precondition(interval > 0)
+        snapshotInterval = interval
+        for sessionID in cadences.keys {
+            cadences[sessionID]?.reconfigure(baseInterval: interval)
+        }
+    }
+
+    private func cadence(for sessionID: String) -> HydrangeaCadence {
+        cadences[sessionID] ?? HydrangeaCadence(configuredBaseInterval: snapshotInterval)
+    }
+
     /// A turn boundary / user input / file event for `sessionID` — reset its cadence so the
     /// next `tick` captures immediately (D8: turn boundaries always snapshot).
     public func noteActivity(sessionID: String) {
-        cadences[sessionID, default: HydrangeaCadence()].recordActivity()
+        var cadence = cadence(for: sessionID)
+        cadence.recordActivity()
+        cadences[sessionID] = cadence
         lastTicked[sessionID] = nil
     }
 
@@ -201,7 +247,7 @@ public final class HydrangeaService {
             guard custodyKeyEnsured(for: session.project) else { continue }
             touchedProjects[session.project.uuid] = session.project
 
-            let cadence = cadences[session.sessionID, default: HydrangeaCadence()]
+            let cadence = cadence(for: session.sessionID)
             if let last = lastTicked[session.sessionID],
                 now.timeIntervalSince(last) < cadence.interval
             {
@@ -248,7 +294,7 @@ public final class HydrangeaService {
                 stream: .history, sessionID: session.sessionID, project: session.project.uuid)
         }
 
-        var cadence = cadences[session.sessionID, default: HydrangeaCadence()]
+        var cadence = cadence(for: session.sessionID)
         switch (try? await snapshotter.snapshotWorktree(context)) ?? .clean {
         case .snapshotted:
             cadence.recordSnapshot()

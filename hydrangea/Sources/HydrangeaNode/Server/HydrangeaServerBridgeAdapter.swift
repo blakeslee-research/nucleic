@@ -359,11 +359,11 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
             excluding: deviceID,
             generationID: generationID)
     }
-    func credentialTombstones() async -> [CredentialTombstone] {
+    func credentialTombstones() async -> [CredentialTombstone]? {
         guard await node?.clientGenerationIsNodeOwned(generationID) == true else {
             return await hostBridge.credentialTombstones()
         }
-        return await node?.hostCredentialTombstones(generationID: generationID) ?? []
+        return await node?.hostCredentialTombstones(generationID: generationID)
     }
     func runnerPoolCredential() async -> WireRunnerPoolCredential? {
         guard await node?.clientGenerationIsNodeOwned(generationID) == true else {
@@ -650,6 +650,19 @@ final class HydrangeaHostDelegateBridge: SyncHostBridge, @unchecked Sendable {
         else { return nil }
         return (batch.header, batch.revertEpoch, batch.events)
     }
+    func hydrangeaHeads(projectUUID: UUID?) async -> [HydrangeaHead] { [] }
+    func hydrangeaManifestBlob(id: String, projectUUID: UUID) async -> Data? { nil }
+    func hydrangeaShardBlob(id: String, projectUUID: UUID) async -> Data? { nil }
+    func hydrangeaLockWouldBlock(
+        _ request: HydrangeaLockRequest, from deviceID: String
+    ) async -> Bool { false }
+    func hydrangeaLockAcquire(
+        _ request: HydrangeaLockRequest, from deviceID: String
+    ) async -> HydrangeaLockDecisionMsg.Outcome { .cancelled }
+    func hydrangeaLockRelease(
+        _ request: HydrangeaLockRequest, from deviceID: String
+    ) async {}
+    func credentialTombstones() async -> [CredentialTombstone]? { [] }
     func broadcasts() async -> AsyncStream<HostBroadcast> {
         let source = await observation.hostEvents()
         return AsyncStream { continuation in

@@ -6,6 +6,8 @@ import NucleicProtocol
 
 @Suite("Mesh dispatch importer")
 struct MeshDispatchImporterTests {
+    private let markerDate = Date(timeIntervalSince1970: 1_800_000_000)
+
     @Test("initial import copies, verifies, fingerprints complete bytes, and is idempotent")
     func copyVerifyFingerprintAndRepeat() async throws {
         let root = meshDispatchTestRoot()
@@ -120,4 +122,98 @@ struct MeshDispatchImporterTests {
         #expect(await legacy.snapshot() == [two, three])
         #expect(try await node.deletionTombstone(id: one.id) != nil)
     }
+
+    @Test("Phase-6 markers decode with nil extensions and the five-field initializer survives")
+    func markerExtensionIsBackwardCompatible() async throws {
+        let root = meshDispatchTestRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("import-markers.json")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let old = PhaseSixMarker(
+            source: "old", version: 1, fingerprint: "source", recordCount: 2,
+            completedAt: markerDate)
+        try JSONEncoder().encode(PhaseSixMarkerEnvelope(version: 1, markers: ["old": old]))
+            .write(to: url, options: .atomic)
+
+        let store = HydrangeaImportMarkerStore(url: url)
+        let decoded = try #require(await store.marker(for: "old"))
+        #expect(decoded.destinationFingerprint == nil)
+        #expect(decoded.byteCount == nil)
+
+        let fiveField = HydrangeaImportMarker(
+            source: "five", version: 1, fingerprint: "five", recordCount: 5,
+            completedAt: markerDate)
+        #expect(fiveField.destinationFingerprint == nil)
+        #expect(fiveField.byteCount == nil)
+
+        let extended = HydrangeaImportMarker(
+            source: "extended", version: 1, fingerprint: "source", recordCount: 3,
+            completedAt: markerDate, destinationFingerprint: "destination", byteCount: 42)
+        let phaseSixView = try JSONDecoder().decode(
+            PhaseSixMarker.self, from: JSONEncoder().encode(extended))
+        #expect(phaseSixView.source == "extended")
+        #expect(phaseSixView.recordCount == 3)
+    }
+
+    @Test("corrupt and future envelopes self-repair to envelope version 1")
+    func markerStoreRepairsStickyLoadFailures() async throws {
+        for initial in [Data("not json".utf8), Data(#"{"markers":{},"version":99}"#.utf8)] {
+            let root = meshDispatchTestRoot()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let url = root.appendingPathComponent("import-markers.json")
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            try initial.write(to: url)
+
+            let store = HydrangeaImportMarkerStore(url: url)
+            #expect(await store.marker(for: "repaired") == nil)
+            let replacement = HydrangeaImportMarker(
+                source: "repaired", fingerprint: "verified", recordCount: 1,
+                completedAt: markerDate)
+            try await store.write(replacement)
+            #expect(await store.marker(for: "repaired") == replacement)
+
+            let fresh = HydrangeaImportMarkerStore(url: url)
+            #expect(await fresh.marker(for: "repaired") == replacement)
+            let envelope = try JSONDecoder().decode(
+                PhaseSixMarkerEnvelope.self, from: Data(contentsOf: url))
+            #expect(envelope.version == 1)
+            #expect(envelope.markers.keys.sorted() == ["repaired"])
+        }
+    }
+
+    @Test("multiple source markers are removed by one envelope replacement")
+    func removesMultipleMarkersAtomically() async throws {
+        let root = meshDispatchTestRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("import-markers.json")
+        let store = HydrangeaImportMarkerStore(url: url)
+        for source in ["identity", "pairings", "settings"] {
+            try await store.write(HydrangeaImportMarker(
+                source: source, fingerprint: source, recordCount: 1,
+                completedAt: markerDate))
+        }
+
+        try await store.remove(sourceIDs: ["identity", "pairings"])
+        #expect(await store.marker(for: "identity") == nil)
+        #expect(await store.marker(for: "pairings") == nil)
+        #expect(await store.marker(for: "settings") != nil)
+
+        let fresh = HydrangeaImportMarkerStore(url: url)
+        #expect(await fresh.marker(for: "identity") == nil)
+        #expect(await fresh.marker(for: "pairings") == nil)
+        #expect(await fresh.marker(for: "settings") != nil)
+    }
+}
+
+private struct PhaseSixMarker: Codable {
+    var source: String
+    var version: Int
+    var fingerprint: String
+    var recordCount: Int
+    var completedAt: Date
+}
+
+private struct PhaseSixMarkerEnvelope: Codable {
+    var version: Int
+    var markers: [String: PhaseSixMarker]
 }

@@ -347,13 +347,23 @@ The peer-side `chatStarted` / `projectCreated` outcome handlers at `AppStore.swi
 are correlation machinery and therefore node-internal; they are not delegate methods.
 
 **`HydrangeaCredentialDelegate`** — today's `setCredentialHandlers` quartet (manifest /
-seal-for-need / land-update / land-revocation, `AppStore.swift:15821–15838`) plus the separately
-installed runner-pool credential merge (`AppStore.swift:15814–15816`). It also owns the app-side
-vault questions now exposed through `SyncHostBridge`: credential need/provision, deleting the
-underlying vault material on revocation, provider-auth status, and begin/callback/cancel for
-remote agent login. Tombstone merge, persistence, snapshots and gossip move node-internal with
+seal-for-need / land-update / land-revocation, `AppStore.swift:15821–15838`). It also owns the
+app-side vault questions now exposed through `SyncHostBridge`: credential need/provision, deleting
+the underlying vault material on revocation, provider-auth status, and begin/callback/cancel for
+remote agent login. Tombstone merge, persistence, snapshots and gossip moved node-internal with
 `CredentialTombstoneStore`; manifest/seal calls carry the complete current tombstone batch so the
-delegate cannot re-offer a suppressed revision.
+delegate cannot re-offer a suppressed revision. The separately installed runner-pool credential
+merge/host methods remain byte-unchanged delegate callbacks: the
+`com.nucleic.host.runner-pool-credential` account and `RunnerPoolClient.swift` stay app-owned until
+the runner personality moves with `hydrangead` in §5.10 / Phase 11. Phase 7 deliberately created
+no persistence source ID, marker or node store for that account.
+
+*(As-built, 2026-08-18 — persistence is not another app delegate. A selector-less
+`HydrangeaPersistenceCoordinator` inside `HydrangeaNode` owns eight independently verified source
+gates and the node-facing attribution, mirror, tombstone, settings, identity, relay, pairing and
+dispatch facades. `HydrangeaVerifyingUserDefaults` and the strict legacy adapter are rollback-media
+ports supplied at composition; they are not a second settings authority. The lifecycle admits no
+server/client/producer or public persistence facade until the exact eight-source table verifies.)*
 
 **`HydrangeaIntelligenceExecutor`** — today's `setIntelligenceExecutor`
 (`AppStore.swift:15842–15846`): run a delegated intelligence job, or answer with an error result
@@ -466,8 +476,14 @@ relative to `hydrangea/Sources/HydrangeaContinuity/`, which is flat — the mono
 `CastTip` (`CastPersistence.swift:24` — promoted alongside them, not on the original list), and
 `MeshDispatchRecord` (`MeshDispatchQueue.swift:7`), whose conformance is now load-bearing
 rather than cosmetic: it is what lets §5.6's `queue.json` envelope be the queue's durable form.
-`HydrangeaService.ProjectInput`/`SessionInput`, `HydrangeaStoreSnapshot` and
-`SessionTransferLock` remain `Sendable`-only and are owed by a later phase.)*
+`HydrangeaService.ProjectInput`/`SessionInput` and `HydrangeaStoreSnapshot` are now `Codable`,
+`Sendable`, and `Equatable`, with explicit `CodingKeys` and exact-JSON round-trip pins in
+`HydrangeaNodeDTOCodingTests` (in both the package and monorepo twin suites); this debt is
+discharged. Phase 7 likewise shipped `HydrangeaSettingsSnapshot` and `HydrangeaSettingsPatch` as
+`Codable`, `Sendable`, `Equatable` SDK DTOs with explicit coding keys, frozen defaults and ranges,
+a monotonic snapshot revision, and an explicit reset set so `nil` never ambiguously means both
+“unchanged” and “restore the legacy default.” The five-key snapshot is now the node-owned settings
+vocabulary consumed by the app and durability cadence.)*
 
 ### 3.5 Diagnostics surface
 
@@ -523,19 +539,16 @@ read-only except for the two curated viewer actions, `removeQueuedDispatch` and 
 anything else that mutates state goes through the node proper. `MeshDiagnosticsLog` itself is a
 live app object, so the daemon-ready surface exposes snapshots rather than that object.
 
-*(As-built, 2026-08-16 — the sketch above is still the target; this records how far HEAD has
-travelled toward it, since Phase 6 was expected to close the dispatch rows and did not. The actor
-(`hydrangea/Sources/HydrangeaNode/HydrangeaNodeDiagnostics.swift:178`) exposes `serverSnapshot()`,
-`clientSnapshot()`, `durabilitySnapshot()`, `storeSnapshot()` and `lockFold(projectUUID:)` — so of
-the members above only `storeSnapshot()` and `lockFold(projectUUID:)` have landed under their
-sketched names. `dispatchQueue()`, `removeQueuedDispatch(id:)` and `sessionDiagnostics()` were
-planned for Phase 6 and **did not ship**: what changed instead is where their app-side
-implementations read from. `AppStore.queuedMeshDispatchRecords()` (`AppStore.swift:21662`),
-`removeQueuedMeshDispatch(id:)` (`:21668`) and `hydrangeaSessionDiagnostics()` (`:21681`) now go
-through the injected node-owned `hydrangeaDispatchStore` (`:1332`), so the Mesh Viewer's queue,
-removal and session-diagnostic panels are already node-backed data with an app-side accessor. The
-remaining work is moving the accessor, not the ownership; it is a facade-completion item for a
-later phase, and none of the three members should be cited as existing API in the interim.)*
+*(As-built, 2026-08-18 — the sketch above remains the target. The actor
+(`hydrangea/Sources/HydrangeaNode/HydrangeaNodeDiagnostics.swift:182`) exposes `serverSnapshot()`,
+`clientSnapshot()`, `durabilitySnapshot()`, `storeSnapshot()` and `lockFold(projectUUID:)`, and now
+also exposes `dispatchQueue()`, `removeQueuedDispatch(id:)` and `sessionDiagnostics()` under their
+sketched names. The queue methods use the dispatch delegate's injected node-owned durable store;
+session diagnostics use an optional host snapshot provider because neither host summaries nor
+durability inputs carry the complete viewer DTO. `AppStore.queuedMeshDispatchRecords()`,
+`removeQueuedMeshDispatch(id:)` and `hydrangeaSessionDiagnostics()` now route through the node's
+diagnostics actor, preserving the store's ordering, durable targeted removal and the viewer's
+title ordering. The Phase 6 facade-completion debt for these three members is discharged.)*
 
 ### 3.6 Review caveats
 
@@ -1058,12 +1071,11 @@ graph puts it, with a convergent monorepo twin under the gate; only its **fold**
 not dispatch. Nothing in this phase touched either. It remains unrelated to §5.5's transcript
 `HydrangeaMirror` despite the shared word.)*
 
-*(**Diagnostics divergence, recorded.** The plan for this phase proposed adding `dispatchQueue()`,
-`removeQueuedDispatch(id:)` and `sessionDiagnostics()` to the `HydrangeaDiagnostics` actor. That
-did **not** ship: the viewer's queue, removal and session-diagnostic reads stayed on `AppStore`
-(`AppStore.swift:21662`, `:21668`, `:21681`) and were re-pointed at the injected node-owned store
-instead, so the panels are node-backed without the facade growing. §3.5 records the as-built
-surface; the three members remain owed by a later phase.)*
+*(**Diagnostics divergence, resolved.** `dispatchQueue()`, `removeQueuedDispatch(id:)` and
+`sessionDiagnostics()` now exist on the `HydrangeaDiagnostics` actor. The viewer-facing
+`AppStore` accessors remain as compatibility entry points, but all three route through that node
+facade; queue reads and targeted removal still use the injected node-owned durable store. §3.5
+records the as-built surface.)*
 
 ### 5.7 Lock wiring (SDK-internal end-to-end)
 
@@ -1132,10 +1144,29 @@ be reached, on any route, because there are no routes.
 
 ### 5.8 Persistence import (§6 in full)
 
-The node takes ownership of its data directory; the initial importer lifts the GRDB rows,
-UserDefaults keys, pairing file and identity secret the SDK needs, with rollback-period startup
-reconciliation (§6.2). Ships with the migration tests; only after the downgrade floor does
-Nucleic's GRDB keep app-owned tables alone.
+The node takes ownership of its persistence subtree; the importer lifts the GRDB rows,
+UserDefaults keys, pairing file and identity/relay secrets the SDK needs, with rollback-period
+startup reconciliation (§6.2). Only after a separately approved downgrade floor may Nucleic's
+GRDB/defaults/files and the legacy secret accounts stop acting as writable rollback media.
+
+**Status (executed 2026-08-18).** Phase 7 landed across seven stage commits: `cab91cccf1` (7.1,
+inert substrate and envelope-v1-compatible marker evolution), `7c8e484cd3` (7.2, strict legacy
+adapters), `78938227af` (7.3, selector-less startup runtime and dispatch absorption), `54092db6cd`
+(7.4, identity/pairing/relay import), `6bbfe76343` (7.5, attribution/mirror/tombstone/settings gates),
+`44132c5421` (7.6, node-owned settings consumers), and **this landing commit** (7.7, the frozen-byte
+upgrade→downgrade→upgrade gate and real-GRDB gate).
+
+The as-built coordinator registers exactly eight frozen source IDs and accepts a complete runtime
+only when each is `verified`; `unused`, missing and extra rows fail the acceptance evidence. The
+gate is inside the node lifecycle rather than an app selector. Every startup freshly reads mutable
+legacy state even when marker fingerprints match. Non-secret live mutations durably stage a full
+document intent, write and verify the node primary first, write and verify the legacy rollback
+medium second, then clear the journal and refresh the marker. If the second leg fails, the call is
+not acknowledged; restart reads legacy first and either completes an observed intended write or
+lets independently changed legacy state win. Secret rows never enter the journal and both secret
+stores must freshly verify. This primary-first ordering is intentional as-built behavior, paired
+with legacy-authoritative recovery; rollback is data-level reconciliation and dual-write, never a
+resurrected code-path selector.
 
 ### 5.9 Cloud services
 
@@ -1204,21 +1235,30 @@ app (its own child repo, `nucleic-windows`) repoints its build at this package.
 
 ### 6.1 Node-owned store
 
-`HydrangeaNode` owns everything durable that Hydrangea needs, under
-`Configuration.dataDirectory`. On a Mac that directory is the existing app-support root that
-already holds the shard store — the node **adopts in place**, it does not relocate bytes:
+`HydrangeaNode.Configuration.durabilityStoreRoot` is the canonical root name. It is the existing
+`<Application Support>/carbon` directory itself, not Application Support and not a new sibling.
+The node adopts the old durability bytes in place and adds its documents below one nested
+`hydrangea/` subtree:
 
 ```
-<dataDirectory>/
-  carbon/                 # existing shard store + manifests + lock ledger — adopted verbatim;
-                          # directory name frozen (AppStore.swift:1235–1237) until §7
-  hydrangea/              # new, node-owned from day one
-    identity/             # host identity + paired devices (imported paired-devices.json, §5.2)
-    credentials/          # revocation memory + migration metadata; secrets remain in platform secret store
-    dispatch/             # durable parked-dispatch queue (was GRDB mesh_dispatch)
-    mirror/               # session-mirror + transcript-mirror state
-    settings/             # cadence policy, transport selection, migration markers
+<support>/carbon/                         # durabilityStoreRoot; frozen until Phase 9
+  hydrangea/
+    identity/paired-devices.json
+    credentials/tombstones.json
+    dispatch/queue.json
+    mirror/session-attribution.json
+    mirror/session-mirrors.json
+    settings/settings.json
+    settings/import-markers.json
+    settings/rollback-journal.json        # full non-secret intents only
 ```
+
+Identity and relay credential bytes remain in the injected platform secret store; the tree carries
+only their digests/counts in import markers. Because every new node document is inside the frozen
+`carbon/` root, Phase 9's eventual `carbon/` → `hydrangea/store/` work is a relocation and
+compatibility migration for the entire durability root, not only shard storage. Introducing
+`dataDirectory` again, nesting `carbon/carbon`, or creating a sibling `<support>/hydrangea` tree is
+a layout regression.
 
 Format: the SDK stays dependency-light and cross-platform, so node metadata uses the same
 patterns the package already proves — small JSON/CBOR documents written atomically (the
@@ -1234,19 +1274,39 @@ SDK-backed build:
 
 | Source (today) | Content | Destination |
 | --- | --- | --- |
-| GRDB `mesh_dispatch` table (`Sources/NucleicCore/Persistence/GRDBMetadataStore.swift:288`) | parked dispatch records | `hydrangea/dispatch/` |
-| GRDB `session.covalence_origin_device_id` column (renamed from `carbon_origin_device_id` in schema v30, `GRDBMetadataStore.swift:301–312`) | per-session origin-device attribution | node session-attribution map |
-| UserDefaults `nucleic.covalenceSessionMirror` | session-mirror state | `hydrangea/mirror/` |
-| UserDefaults `nucleic.carbon.storageMode`, `.diskCapGiB`, `.snapshotSeconds`, `.relayAllowed`, `.paranoidMode` (`HydrangeaStoreViewerWindow.swift:51–71`) | storage policy, cap, cadence, relay and paranoid settings | `hydrangea/settings/` |
-| UserDefaults `nucleic.credentialTombstones` (`CredentialTombstoneStore.swift:15`) | mesh credential-revocation memory | node credential state |
-| `paired-devices.json` (`AppStore.swift:14885–14887`) | paired-device pins | `hydrangea/identity/` |
+| GRDB `mesh_dispatch` table (`Sources/NucleicCore/Persistence/GRDBMetadataStore.swift:288`) | parked dispatch records | `hydrangea/dispatch/queue.json` |
+| GRDB `session.covalence_origin_device_id` column (renamed from `carbon_origin_device_id` in schema v30, `GRDBMetadataStore.swift:301–312`) | presence-bearing per-session origin attribution | `hydrangea/mirror/session-attribution.json` |
+| UserDefaults `nucleic.covalenceSessionMirror` | session-mirror state | `hydrangea/mirror/session-mirrors.json` |
+| UserDefaults `nucleic.carbon.storageMode`, `.diskCapGiB`, `.snapshotSeconds`, `.relayAllowed`, `.paranoidMode` (`HydrangeaStoreViewerWindow.swift:51–71`) | storage policy, cap, cadence, relay and paranoid settings | `hydrangea/settings/settings.json` |
+| UserDefaults `nucleic.credentialTombstones` (`CredentialTombstoneStore.swift:15`) | mesh credential-revocation memory | `hydrangea/credentials/tombstones.json` |
+| `paired-devices.json` (`AppStore.swift:14885–14887`) | paired-device pins and revocations | `hydrangea/identity/paired-devices.json` |
 | secret-store account `com.nucleic.host.identity` with `service: nil` (`HostIdentityStore.swift:9–19`) | long-term Noise device identity | node identity store, copied byte-for-byte |
 | secret-store account `com.nucleic.host.relay-credential` (`PushRelayClient.swift:75`) | relay enrollment credential | node transport state, copied byte-for-byte |
-| secret-store account `com.nucleic.host.runner-pool-credential` (`RunnerPoolClient.swift:341`) | runner-pool membership and endpoint | node/daemon credential state when the runner personality moves |
+| secret-store account `com.nucleic.host.runner-pool-credential` (`RunnerPoolClient.swift:341`) | runner-pool membership and endpoint | **Deferred explicitly to §5.10 / Phase 11**; app-owned and byte-unchanged in Phase 7, with no Phase-7 source ID or marker |
 
 Import rules: **copy, never move** — sources are left intact; **idempotent** — a versioned marker
 in `hydrangea/settings/` records the imported schema and per-source fingerprint; **verified** —
-the importer counts rows/keys in and records out, and refuses to mark complete on mismatch.
+the importer counts rows/keys in and records out, and refuses to mark complete on mismatch. The
+marker envelope stays at version 1. Every marker retains the Phase-6 fields `source: String`,
+`version: Int`, `fingerprint: String`, `recordCount: Int`, and `completedAt: Date`; Phase 7 adds
+optional `destinationFingerprint` and `byteCount`. Thus Phase-6 bytes decode under Phase 7, and a
+Phase-6 store can load and write the complete eight-marker Phase-7 envelope (unknown fields are
+discarded); the following upgrade performs full verification again. Both single-item secret rows
+always use `recordCount: 1`. Corrupt or unsupported marker envelopes claim no completion, but the
+next verified import atomically repairs them to envelope v1.
+
+The eight source IDs are `grdb.mesh_dispatch.v28`,
+`grdb.session.covalence_origin_device_id.v30`,
+`userdefaults.nucleic.covalenceSessionMirror.v1`,
+`userdefaults.nucleic.carbon.settings.v1`,
+`userdefaults.nucleic.credentialTombstones.v1`, `file.paired-devices.v1`,
+`secret.com.nucleic.host.identity.v1`, and
+`secret.com.nucleic.host.relay-credential.v1`. The GRDB origin column has one structural writer:
+ordinary `SessionRow` persistence omits it, while column-only attribution SQL and the two transfer
+activation transactions are the intentional writers. The five settings keys are now read through
+the verified node snapshot and changed through `HydrangeaNode.applySettings`; their frozen defaults
+keys remain rollback ABI, not application read authorities.
+
 During rollback support it is not a one-shot no-op: every startup reconciles each mutable legacy
 source before the node begins serving, treating that source as authoritative because a
 downgraded build may have changed or deleted records without touching the node store. Once the
@@ -1258,19 +1318,33 @@ retired by a separately reviewed migration.
 - The shard store, manifests, snapshots (git refs), lock ledger, and escrowed keys are never
   rewritten by this migration at all — adoption in place, byte-identical, spellings frozen
   until §7.
-- Because import copies rather than moves, downgrading to a pre-SDK build finds every source
-  exactly as it was.
+- Because import copies rather than moves, downgrading to a pre-SDK build finds every source and
+  every acknowledged Phase-7 mutation in its old location.
 - The one genuine window: state *written after* import (a new parked dispatch, a mirror
   update, origin attribution, pairing, identity reset, or setting change) would be invisible to
   a downgraded build. For the rollback-support window, the node **dual-writes every mutable
-  imported source** through to its legacy GRDB / defaults / file / secret-store location. Nucleic
-  retains the legacy table and columns for that entire window. The write-through is dropped only
-  after the declared downgrade floor, never merely because one release elapsed. (Same
-  philosophy as §7's dual-write, applied to local state.)
+  imported source** through to its legacy GRDB / defaults / file / secret-store location. For
+  non-secrets the full intended document is journaled, the node primary is written and verified,
+  the legacy rollback medium is written and verified second, and only then are the intent and
+  marker finalized. A failure is not acknowledged; startup reads mutable legacy first and lets an
+  independently changed downgraded representation win. Secret writes verify both stores without
+  ever journaling secret bytes. Nucleic retains the legacy table and columns for that entire
+  window. The write-through is dropped only after the declared downgrade floor, never merely
+  because one release elapsed. (Same philosophy as §7's dual-write, applied to local state.)
 - Acceptance gate for the phase: an upgrade→downgrade→upgrade round-trip on a seeded install
-  loses nothing, exercised as an automated test against a fixture data directory and test
-  secret store. The imported host key must preserve its fingerprint; generating a replacement
-  silently unpairs every device.
+  loses nothing, exercised by the package/root `HydrangeaPersistenceUpgradeRoundTripTests` against
+  a fixture data directory, two independent test secret stores, and the actual complete eight-row
+  marker file emitted after Upgrade 1. A Phase-6-shaped store with its old sticky-load-failure
+  write path must look up all eight rows and successfully rewrite that file; Phase 7 then reopens
+  the stripped envelope and fully verifies Upgrade 2. Darwin's
+  `HydrangeaPersistenceGRDBRoundTripTests` runs both GRDB legs against a reopened real database.
+  Both upgrade legs compare the imported host-key raw bytes and public-key fingerprint with the
+  current legacy source and require zero generator calls. Generating a replacement silently
+  unpairs every device.
+- Rollback is selector-less. The acceptance instrumentation enumerates the exact eight IDs and
+  requires every one `verified` — no `unused`, missing or extra source — before consumers are
+  admitted. The Phase-11 runner credential and unrelated `carbon/` bytes are hash/byte sentinels
+  and must remain unchanged across the round trip.
 
 ## 7. ABI rename-with-migration design
 
@@ -1382,11 +1456,13 @@ through. Under this design v1 decode is permanent, so v1 fixtures are permanent 
    crypto-version parsing, and dormant dual-read/dual-write code to the fleet, still emitting
    and writing v1. This is compatibility machinery, not the rename itself.
 2. **Cutover gate:** prove every release channel that may participate can decode both dialects;
-   complete and verify the §6 import; verify upgrade→downgrade→upgrade for files, GRDB,
-   UserDefaults and secret-store data.
+   require all eight §6 source IDs verified; pass the frozen envelope-v1 Phase-6-write/Phase-7-read
+   gate and upgrade→downgrade→upgrade for files, real GRDB, UserDefaults and secret-store data,
+   including host-key fingerprint preservation on both upgrade legs.
 3. **Repo + ABI cutover (§8):** in the same release, flip imports; activate negotiated v2
    discriminator emit; begin verified Keychain and git-ref dual-write; use the new scratch name;
-   and keep the §6 node/legacy dual-writes active. V1 connections continue emitting v1;
+   and keep the §6 selector-less node/legacy data dual-writes and legacy-authoritative recovery
+   active. V1 connections continue emitting v1;
    capability keys are dual-advertised and origin keys triple-emitted. Each activation has an
    independent kill switch.
 4. **Post-cutover verification:** continue all dual-writes and rollback tests; do not retire old
@@ -1472,6 +1548,11 @@ and `RunnerPoolClient.swift` (the latter three claimed by §5.10 at Phase 11). T
 gate at `tools/hydrangea-convergence/` encodes that file-level mapping and enforces it, so
 "which side owns this file" is checked by CI rather than remembered.
 
+Phase 7 does not narrow that carve-out: the runner-pool account remains a byte-pinned sentinel with
+no persistence source ID until Phase 11. The gate now maps 274 shared source/test/fixture pairs —
+including the complete round-trip source twin and both raw marker-fixture twins — with 10
+documented exclusions. Fixture pairs compare raw bytes; the normalizer never rewrites their JSON.
+
 This keeps the parallel period safe but not free — every moved-code change is applied twice.
 That cost is the schedule pressure for §5's phases: each phase permanently shrinks the
 double-maintenance surface.
@@ -1512,7 +1593,7 @@ releasable. Dependencies run downward unless noted.
 | 4 | Transfer engine (§5.4) | `HydrangeaTransfer`; payload delegate | 2 |
 | 5 | Mirroring (§5.5) | `HydrangeaMirror`; format ownership | 2 |
 | 6 | Dispatch/parked/rebalance scheduler (§5.6) | `HydrangeaContinuityTests` exists; dispatch via delegates | 2 |
-| 7 | Persistence import (§5.8, §6) | Node-owned data dir; round-trip upgrade test | 2 (uses 3–6 stores as they land) |
+| 7 | Persistence import (§5.8, §6) | Eight verified node-owned sources under `durabilityStoreRoot`; frozen envelope-v1 and real-GRDB upgrade→downgrade→upgrade gates | 2 (uses 3–6 stores as they land) |
 | 8 | **Repo + ABI cutover** (§7.4, §8.3) | Copies deleted; app path-depends on `hydrangea/`; negotiated v2 emit and safe local dual-writes activate | 3–7 + cutover gate |
 | 9 | Blocked ABI remainder (§7.1) | Store-path and v2-sealing renames after their safety designs are approved | 8 |
 | 10 | Cloud services move (§5.9) | `cloud/` in child; deploys from hydrangea repo | 8 |
@@ -1522,6 +1603,11 @@ releasable. Dependencies run downward unless noted.
 
 Phases 3–7 are parallelizable after 2; the facade is the critical path. Phases 10–13 are
 independent of each other.
+
+Phase 7's naming reconciliation is now explicit: `durabilityStoreRoot` means the existing
+`<support>/carbon` directory, while the new persistence documents live below its
+`hydrangea/` child. The runner-pool credential remains in Phase 11 with the runner personality;
+Phase 7 neither imports it nor treats it as an optional ninth gate.
 
 > REVIEW: Phase 2 is still too large to be a credible single shippable change: it simultaneously
 > replaces server lifecycle, ten client handlers, replication wiring and the producer, all with
@@ -1598,7 +1684,7 @@ from `390872e3c` to `52bb6ec91` (stage 1: `390872e3c`, `d6340a016`, `42d10b47a`,
   `DualWriteMeshDispatchStore` is still constructed (`AppStore.swift:2996`). See §6.3 and
   `docs/HYDRANGEA_QUEUE.md` §5.)*
 - **Convergence at the end state.** `tools/hydrangea-convergence/check.py` reports
-  `SUMMARY 255 PASS, 0 DRIFT, 255 checked (0 missing, 0 unmapped); 12 documented exclusions` —
+  `SUMMARY 274 PASS, 0 DRIFT, 274 checked (0 missing, 0 unmapped); 10 documented exclusions` —
   the §8 twinning invariant held across the entire retirement, and `check.py` itself is
   byte-unchanged since `cbd356c4b`.
 
@@ -1655,11 +1741,10 @@ originals and conclude the retirement is incomplete:
   above are re-scoped to `Sources Tests hydrangea/Sources hydrangea/Tests`.
 
 **Two open engineering notes for a selector-less world**, left by the adversarial verification and
-recorded here because neither is retirement work: (1) `SyncHostBridge`
-(`Sources/NucleicCore/Sync/SyncHostBridge.swift`) supplies defaulted implementations for all six
-hydrangea requirements (`[]`, `nil`, `nil`, `false`, `.cancelled`, `{}`), so with the selector gone
-a dropped conformance now degrades silently at run time instead of failing at compile time — a
-one-way door worth a future compile-time guard; and (2) the Orchestra
+recorded here because neither is retirement work: (1) **RESOLVED 2026-08-18:** the six
+`SyncHostBridge` hydrangea defaults were deleted and every conformer now supplies explicit live or
+inert witnesses, so dropping the app's node-backed implementations is a compile-time failure; and
+(2) the Orchestra
 `AppStoreTests.supervisorRow*` pair (`supervisorRowSignalsAttentionWhileItsWorkerIsBlocked()`,
 which hangs deterministically, and `supervisorRowRollsUpEveryWorkerAttentionState()`, which fails)
 is a **pre-existing defect unrelated to this work** — introduced 2026-08-07 by merge `76b8cd06d5`,

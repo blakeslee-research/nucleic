@@ -38,6 +38,7 @@ public actor HydrangeaNode {
         case headAdvanced(HydrangeaHead)
         case lockLedgerAdvanced(HydrangeaHead)
         case transferClaimsChanged(HydrangeaTransferClaimSnapshot)
+        case settingsChanged(HydrangeaSettingsSnapshot)
     }
 
     public nonisolated let diagnostics: HydrangeaDiagnostics
@@ -47,6 +48,7 @@ public actor HydrangeaNode {
     var configuration: Configuration
     let delegates: Delegates
     let serverDependencies: HydrangeaNodeServerDependencies
+    let persistenceCoordinator: HydrangeaPersistenceCoordinator
     let eventsContinuation: AsyncStream<Event>.Continuation
     let durabilityRuntimeBox: HydrangeaDurabilityRuntimeBox
     let durabilityAnnouncementIngress: HydrangeaDurabilityAnnouncementIngress
@@ -148,6 +150,12 @@ public actor HydrangeaNode {
         let durabilityRuntimeBox = HydrangeaDurabilityRuntimeBox()
         let durabilityAnnouncementIngress = HydrangeaDurabilityAnnouncementIngress()
         let transferClaimAuthority = HydrangeaTransferClaimAuthority()
+        let persistenceCoordinator = HydrangeaPersistenceCoordinator(
+            runtime: dependencies.persistenceRuntime,
+            settingsConsumer: { snapshot in
+                HydrangeaNodeSettings.publishRuntimeSnapshot(
+                    snapshot, durabilityStoreRoot: configuration.durabilityStoreRoot)
+            })
         let initialDiagnostics = HydrangeaServerDiagnostics(
             state: .off,
             enabledTransports: configuration.transports.enabled,
@@ -161,11 +169,16 @@ public actor HydrangeaNode {
         self.configuration = configuration
         self.delegates = delegates
         self.serverDependencies = dependencies
+        self.persistenceCoordinator = persistenceCoordinator
         self.diagnostics = HydrangeaDiagnostics(
             initialSnapshot: initialDiagnostics,
             initialClientSnapshot: initialClientDiagnostics,
             initialDurabilitySnapshot: initialDurabilityDiagnostics,
-            durabilityRuntimeBox: durabilityRuntimeBox)
+            durabilityRuntimeBox: durabilityRuntimeBox,
+            persistenceCoordinator: persistenceCoordinator,
+            dispatchStore: delegates.dispatch?.dispatchStore,
+            sessionDiagnosticsProvider:
+                delegates.dispatch as? any HydrangeaSessionDiagnosticsProviding)
         self.events = eventChannel.stream
         self.eventsContinuation = eventChannel.continuation
         self.durabilityRuntimeBox = durabilityRuntimeBox
@@ -193,22 +206,9 @@ public actor HydrangeaNode {
             desiredRunning = true
             desiredRevision &+= 1
         }
-        do {
-            _ = try await transferEngine.start()
-        } catch {
-            await publishDurabilityDiagnostics(
-                state: .off,
-                producerGenerationID: nil,
-                replicationGenerationID: nil,
-                lastTickAt: durabilityDiagnosticLastTickAt,
-                lastError: HydrangeaNodeFailure(
-                    code: .durabilityUnavailable,
-                    message: "Couldn't rebuild session-transfer claims: \(error.localizedDescription)"))
-            return
-        }
-        await startDurabilityProducerIfNeeded()
         guard committedServer == nil else { return }
         await reconcileServerIfNeeded()
+        try? await persistenceCoordinator.synchronizeSettingsConsumer()
     }
 
     /// Invalidates the active generation, closes pairing fail-closed, and drains its resources.
@@ -264,7 +264,10 @@ public actor HydrangeaNode {
         await revokeNodePairedDevice(id: id)
     }
 
-    public func resetIdentityAndPairings() async {
+    public func resetIdentityAndPairings() async throws {
+        guard await persistenceCoordinator.requireVerified(.hostIdentity, .pairedDevices) else {
+            throw HydrangeaPersistenceError.notPrepared([.hostIdentity, .pairedDevices])
+        }
         guard !serverResetInFlight else { return }
         desiredRevision &+= 1
         startingGenerationID = nil
@@ -275,11 +278,21 @@ public actor HydrangeaNode {
         let previousStore = committedServer?.store
         await tearDownCommittedServer(publishOff: false)
 
-        let store = previousStore ?? serverDependencies.pairedStoreFactory.makeStore(
-            serverDependencies.pairedStoreURL)
-        await serverDependencies.pairedStoreFactory.resetStore(
-            serverDependencies.pairedStoreURL, store)
-        await serverDependencies.identityLoader.reset()
+        do {
+            try await persistenceCoordinator.resetIdentityAndPairings()
+            if !serverDependencies.pairedStoreFactory.persistenceCoordinatorOwned {
+                let store = previousStore ?? serverDependencies.pairedStoreFactory.makeStore(
+                    serverDependencies.pairedStoreURL)
+                await serverDependencies.pairedStoreFactory.resetStore(
+                    serverDependencies.pairedStoreURL, store)
+            }
+            if !serverDependencies.identityLoader.persistenceCoordinatorOwned {
+                await serverDependencies.identityLoader.reset()
+            }
+        } catch {
+            serverResetInFlight = false
+            throw error
+        }
         pairedDeviceSnapshot = []
         await publishServerDiagnostics(
             state: .off,
@@ -294,21 +307,6 @@ public actor HydrangeaNode {
 
         serverResetInFlight = false
         if desiredRunning {
-            do {
-                let identity = try await serverDependencies.identityLoader.load()
-                serverDependencies.ownerDeviceIDProvider.install(identity.hostID)
-                prefetchedIdentity = identity
-                await startDurabilityProducerIfNeeded()
-            } catch {
-                await publishDurabilityDiagnostics(
-                    state: .off,
-                    producerGenerationID: nil,
-                    replicationGenerationID: nil,
-                    lastTickAt: durabilityDiagnosticLastTickAt,
-                    lastError: HydrangeaNodeFailure(
-                        code: .durabilityUnavailable,
-                        message: "Couldn't reload the Hydrangea owner identity: \(error.localizedDescription)"))
-            }
             await reconcileServerIfNeeded()
         }
     }

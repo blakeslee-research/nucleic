@@ -1,6 +1,39 @@
 import Foundation
 import NucleicProtocol
 
+/// Narrow node-owned settings facade. It exists so app consumers cannot accidentally regain a
+/// direct UserDefaults authority while the legacy mirror remains writable for rollback.
+public struct HydrangeaSettingsNodeStore: Sendable {
+    private let loadSnapshot: @Sendable () async throws -> HydrangeaSettingsSnapshot
+    private let applyPatch:
+        @Sendable (HydrangeaSettingsPatch) async throws -> HydrangeaSettingsSnapshot
+
+    init(node: HydrangeaNode) {
+        self.init(
+            loadSnapshot: { try await node.settings() },
+            applyPatch: { try await node.applySettings($0) })
+    }
+
+    init(
+        loadSnapshot: @escaping @Sendable () async throws -> HydrangeaSettingsSnapshot,
+        applyPatch: @escaping @Sendable (HydrangeaSettingsPatch) async throws
+            -> HydrangeaSettingsSnapshot
+    ) {
+        self.loadSnapshot = loadSnapshot
+        self.applyPatch = applyPatch
+    }
+
+    public func load() async throws -> HydrangeaSettingsSnapshot {
+        try await loadSnapshot()
+    }
+
+    public func apply(
+        _ patch: HydrangeaSettingsPatch
+    ) async throws -> HydrangeaSettingsSnapshot {
+        try await applyPatch(patch)
+    }
+}
+
 @MainActor
 extension AppStore {
     // Test seam: lifecycle matrix tests replace real node factories while production stays live.
@@ -62,14 +95,17 @@ extension AppStore {
         let durabilityRuntimeFactory = HydrangeaDurabilityRuntimeFactory.live
         let transfer = hydrangeaNodeTransferDependencies()
         let liveDependencies = HydrangeaNodeServerDependencies(
-            identityLoader: .live,
+            identityLoader: .live(
+                secretStore: hydrangeaPersistenceRuntime.identitySecretStore),
             pairedStoreFactory: .live,
-            pairedStoreURL: hydrangeaNodePairedStoreURL,
+            pairedStoreURL: hydrangeaPersistenceRuntime.pairedDevicesURL,
             listenerFactory: .live,
             tailnetFactory: .live,
-            relayFactory: .live,
+            relayFactory: .live(
+                secretStore: hydrangeaPersistenceRuntime.identitySecretStore),
             hostFactory: .live,
             clock: .continuous,
+            persistenceRuntime: hydrangeaPersistenceRuntime,
             hostBridge: self,
             migrationHook: self,
             supplementalListeners: additionalListeners,
@@ -107,6 +143,7 @@ extension AppStore {
             preconditionFailure("Hydrangea node configuration rejected: \(error)")
         }
         hydrangeaNode = node
+        hydrangeaSettingsNodeStore = HydrangeaSettingsNodeStore(node: node)
         hydrangeaDurabilityPort = node.durabilityPort
         hydrangeaNodeEventsTask = Task { [weak self, events = node.events] in
             for await event in events {
@@ -168,9 +205,9 @@ extension AppStore {
             case .peersChanged(let peers):
                 await foldHydrangeaPeerSnapshot(peers)
             case .runnerPresenceChanged(let hostID, let presence):
-                foldHydrangeaRunnerPresence(hostID: hostID, presence: presence)
+                await foldHydrangeaRunnerPresence(hostID: hostID, presence: presence)
             case .runnerPresenceRemoved(let hostID):
-                foldHydrangeaRunnerPresenceRemoval(hostID: hostID)
+                await foldHydrangeaRunnerPresenceRemoval(hostID: hostID)
             case .dispatchOutcome(let outcome):
                 // Diagnostics only: a matched outcome has already resumed the node-internal
                 // waiter that `startDispatchedChat`/`createRemoteProject` is suspended on, so
@@ -186,6 +223,8 @@ extension AppStore {
                 // The synchronous projection port installed the snapshot before this diagnostic
                 // event was yielded. There is deliberately no second asynchronous state write.
                 break
+            case .settingsChanged(let settings):
+                foldHydrangeaSettings(settings)
             }
         }
 
@@ -241,11 +280,56 @@ extension AppStore {
             }
         }
     }
+
+    /// Load after startup reconciliation, when the mutable legacy representation has already won
+    /// any downgrade conflict and the settings gate is verified.
+    func refreshHydrangeaSettings() async {
+        guard let hydrangeaSettingsNodeStore,
+              let snapshot = try? await hydrangeaSettingsNodeStore.load()
+        else { return }
+        foldHydrangeaSettings(snapshot)
+    }
+
+    public func applyHydrangeaSettings(
+        _ patch: HydrangeaSettingsPatch
+    ) async throws -> HydrangeaSettingsSnapshot {
+        let node = hydrangeaNode ?? hydrangeaNodeForStart(additionalListeners: [])
+        await node.start()
+        guard let hydrangeaSettingsNodeStore else {
+            throw HydrangeaPersistenceError.notPrepared([.settings])
+        }
+        let snapshot = try await hydrangeaSettingsNodeStore.apply(patch)
+        foldHydrangeaSettings(snapshot)
+        return snapshot
+    }
+
+    private func foldHydrangeaSettings(_ snapshot: HydrangeaSettingsSnapshot) {
+        guard snapshot.revision >= hydrangeaSettings.revision else { return }
+        guard snapshot != hydrangeaSettings else { return }
+        hydrangeaSettings = snapshot
+        hydrangeaFullStorageEnabled = snapshot.storageMode == .all
+        hydrangeaSettingsChangedHook?(snapshot)
+    }
+}
+
+extension AppStore {
+    public func hydrangeaHeads(projectUUID: UUID?) async -> [HydrangeaHead] { [] }
+    public func hydrangeaManifestBlob(id: String, projectUUID: UUID) async -> Data? { nil }
+    public func hydrangeaShardBlob(id: String, projectUUID: UUID) async -> Data? { nil }
+    public func hydrangeaLockWouldBlock(
+        _ request: HydrangeaLockRequest, from deviceID: String
+    ) async -> Bool { false }
+    public func hydrangeaLockAcquire(
+        _ request: HydrangeaLockRequest, from deviceID: String
+    ) async -> HydrangeaLockDecisionMsg.Outcome { .cancelled }
+    public func hydrangeaLockRelease(
+        _ request: HydrangeaLockRequest, from deviceID: String
+    ) async {}
 }
 
 // MARK: - Phase 6 dispatch host boundary
 
-extension AppStore: HydrangeaDispatchDelegate {
+extension AppStore: HydrangeaDispatchDelegate, HydrangeaSessionDiagnosticsProviding {
     public func runDispatchedChat(
         _ request: StartChatRequest,
         requestID: String
@@ -274,6 +358,10 @@ extension AppStore: HydrangeaDispatchDelegate {
         ackPending: Bool
     ) async {
         await recordNodeRebalance(id, to: hostID, ackPending: ackPending)
+    }
+
+    public func hydrangeaSessionDiagnosticsSnapshot() async -> [HydrangeaSessionDiagnostic] {
+        await hydrangeaSessionDiagnosticsSnapshotForNode()
     }
 }
 
@@ -322,7 +410,7 @@ extension AppStore {
         let peers = snapshot.peers.map(PeerClient.PeerPresence.init)
         recordMeshPeerChanges(from: meshPeers, to: peers)
         meshPeers = peers
-        refreshHydrangeaMirrors()
+        await refreshHydrangeaMirrors()
         trackCloudRunnerDisconnects(peers)
         // No transcript-sync reconcile here: the node's mirror policy is reconciled from this very
         // snapshot inside the client runtime, so folding it here too would run the reconcile twice
@@ -331,7 +419,7 @@ extension AppStore {
 
     /// Idempotent UI projection of node-owned runner cards. The app remains the rendering mirror;
     /// scheduler side effects stay entirely in the node on this route.
-    func foldHydrangeaRunnerPresence(hostID: String, presence: RunnerPresence) {
+    func foldHydrangeaRunnerPresence(hostID: String, presence: RunnerPresence) async {
         let previous = runnerPresenceByHost[hostID]
         guard previous != presence else { return }
         runnerPresenceByHost[hostID] = presence
@@ -341,12 +429,12 @@ extension AppStore {
             detail: "dispatch \(presence.acceptsMeshDispatch ? "on" : "off")"
                 + " · \(presence.projects.count) project(s)"
                 + (presence.canCreateProjects ? " · can clone" : ""))
-        refreshHydrangeaMirrors()
+        await refreshHydrangeaMirrors()
     }
 
-    func foldHydrangeaRunnerPresenceRemoval(hostID: String) {
+    func foldHydrangeaRunnerPresenceRemoval(hostID: String) async {
         guard runnerPresenceByHost.removeValue(forKey: hostID) != nil else { return }
-        refreshHydrangeaMirrors()
+        await refreshHydrangeaMirrors()
     }
 
     /// Diagnostics only. The node emits this *after* resuming the waiter the corresponding
@@ -608,7 +696,7 @@ extension AppStore: HydrangeaCredentialDelegate {
         let deviceID = credentialProviderDeviceID
         return await Task.detached(priority: .userInitiated) {
             // Keychain reads stay off the main actor (the Settings beach-ball lesson).
-            CredentialProvider(deviceID: deviceID).manifest()
+            CredentialProvider(deviceID: deviceID, tombstones: tombstones).manifest()
         }.value
     }
 
@@ -618,7 +706,8 @@ extension AppStore: HydrangeaCredentialDelegate {
     ) async -> SealedCredentialEnvelope? {
         let deviceID = credentialProviderDeviceID
         return await Task.detached(priority: .userInitiated) {
-            CredentialProvider(deviceID: deviceID).sealedEnvelope(for: need)
+            CredentialProvider(deviceID: deviceID, tombstones: tombstones)
+                .sealedEnvelope(for: need)
         }.value
     }
 
@@ -629,7 +718,8 @@ extension AppStore: HydrangeaCredentialDelegate {
     ) async -> HydrangeaCredentialLandingResult {
         let deviceID = credentialProviderDeviceID
         let landed = await Task.detached(priority: .userInitiated) {
-            CredentialProvider(deviceID: deviceID).landUpdate(envelope)
+            CredentialProvider(deviceID: deviceID, tombstones: tombstones)
+                .landUpdate(envelope)
         }.value
         if !landed.isEmpty { noteCredentialUpdateLanded(landed) }
         return HydrangeaCredentialLandingResult(landedKinds: landed)

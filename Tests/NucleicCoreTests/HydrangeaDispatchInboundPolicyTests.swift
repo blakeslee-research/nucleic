@@ -27,7 +27,9 @@ struct HydrangeaDispatchInboundPolicyTests {
                 emitter.emit(.runFinished(RunFinished(outcome: .completed)))
             }
         }
-        #expect(await store.prepareHydrangeaDispatchStore())
+        let node = store.hydrangeaNodeForStart(additionalListeners: [])
+        #expect(await node.persistenceCoordinator.prepareAndRequireVerified(.serverPrerequisites))
+        #expect((await node.diagnostics.persistenceStatus(for: .meshDispatch))?.state == .verified)
         let project = try #require(await store.addProject(
             name: "phone-direct",
             rootPath: repo.root,

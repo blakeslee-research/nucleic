@@ -88,8 +88,10 @@ struct HydrangeaRelayFactory: Sendable {
         @escaping @Sendable (String?) -> Void
     ) async -> HydrangeaRelayCandidate
 
-    static let live = HydrangeaRelayFactory { identity, baseURL, statusChanged in
-        let access = RelayAccess(identity: identity, baseURL: baseURL)
+    static func live(secretStore: any VerifiedSecretStore) -> HydrangeaRelayFactory {
+        HydrangeaRelayFactory { identity, baseURL, statusChanged in
+        let access = RelayAccess(
+            identity: identity, baseURL: baseURL, secretStore: secretStore)
         let hostDeviceID = identity.hostID
         let listener = RelayListener(dial: {
             let membership = try await access.mintMembership(
@@ -110,6 +112,7 @@ struct HydrangeaRelayFactory: Sendable {
                 access: access,
                 listener: listener,
                 initialFailure: "Relay: \(error.localizedDescription) Retrying…")
+        }
         }
     }
 }

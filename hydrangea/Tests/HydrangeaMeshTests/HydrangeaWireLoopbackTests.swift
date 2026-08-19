@@ -260,6 +260,19 @@ private actor TranscriptHoldingBridge: SyncHostBridge {
     func setSessionAuto(_ id: SessionID, _ auto: Bool) async throws {}
     func setSessionAutoShip(_ id: SessionID, _ autoShip: Bool) async throws {}
     func setSessionShipBranch(_ id: SessionID, _ branch: String?) async throws {}
+    func hydrangeaHeads(projectUUID: UUID?) async -> [HydrangeaHead] { [] }
+    func hydrangeaManifestBlob(id: String, projectUUID: UUID) async -> Data? { nil }
+    func hydrangeaShardBlob(id: String, projectUUID: UUID) async -> Data? { nil }
+    func credentialTombstones() async -> [CredentialTombstone]? { [] }
+    func hydrangeaLockWouldBlock(
+        _ request: HydrangeaLockRequest, from deviceID: String
+    ) async -> Bool { false }
+    func hydrangeaLockAcquire(
+        _ request: HydrangeaLockRequest, from deviceID: String
+    ) async -> HydrangeaLockDecisionMsg.Outcome { .cancelled }
+    func hydrangeaLockRelease(
+        _ request: HydrangeaLockRequest, from deviceID: String
+    ) async {}
     func broadcasts() -> AsyncStream<HostBroadcast> { AsyncStream { _ in } }
 }
 

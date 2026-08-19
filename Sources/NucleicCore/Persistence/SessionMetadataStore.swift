@@ -98,6 +98,15 @@ public protocol SessionMetadataStore: HydrangeaTransferPersistence, Sendable {
     func loadAllSessions() async throws -> [Session]
     func deleteSession(id: SessionID) async throws
 
+    /// Complete legacy attribution column, including rows whose origin is null. These are the
+    /// only mutation methods allowed to write `covalence_origin_device_id`; ordinary session
+    /// saves deliberately omit that column.
+    func hydrangeaSessionAttributions() async throws -> [HydrangeaLegacySessionAttribution]
+    func upsertHydrangeaSessionAttribution(
+        _ attribution: HydrangeaLegacySessionAttribution
+    ) async throws
+    func deleteHydrangeaSessionAttribution(sessionID: String) async throws
+
     /// The full dashboard activity cache, keyed by session id.
     func loadActivityCache() async throws -> [SessionID: ActivityCacheEntry]
     /// Insert-or-update one session's cached activity rollup.

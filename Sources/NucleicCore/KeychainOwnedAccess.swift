@@ -1,5 +1,5 @@
 // Darwin-only by nature: distribution builds use the data-protection Keychain. On Linux the
-// callers branch to the 0600-file `LinuxSecretStore` (LinuxSupport.swift) instead.
+// callers branch to the 0600-file `LinuxSecretStore` instead.
 #if canImport(Security)
 import Foundation
 import Security
@@ -86,6 +86,65 @@ enum KeychainOwnedAccess {
         return legacy
     }
 
+    /// Status-bearing owned-store read for verified persistence import. Unlike `copyData`, every
+    /// terminal Keychain or fallback-file error stays distinct from a genuinely absent item.
+    static func copyDataStatus(_ identity: [String: Any]) -> SecretStoreReadStatus {
+        if dataProtectionAvailable {
+            switch rawReadStatus(dataProtection(identity)) {
+            case .present(let data): return .present(data)
+            case .failure(let failure): return .failure(failure)
+            case .absent: break
+            }
+
+            switch FileStore.readStatus(identity) {
+            case .present(let data):
+                var add = identity
+                add[kSecValueData as String] = data
+                let status = setStatus(add)
+                guard status == errSecSuccess else {
+                    return keychainFailure(.write, status)
+                }
+                FileStore.remove(identity)
+                return .present(data)
+            case .failure(let failure): return .failure(failure)
+            case .absent: break
+            }
+
+            guard !FileStore.legacyHandled(identity) else { return .absent }
+            switch copyLegacyDataStatusWithoutUI(identity) {
+            case .present(let legacy):
+                var add = identity
+                add[kSecValueData as String] = legacy
+                let status = setStatus(add)
+                guard status == errSecSuccess else {
+                    return keychainFailure(.write, status)
+                }
+                return .present(legacy)
+            case .absent: return .absent
+            case .failure(let failure): return .failure(failure)
+            }
+        }
+
+        switch FileStore.readStatus(identity) {
+        case .present(let data): return .present(data)
+        case .failure(let failure): return .failure(failure)
+        case .absent: break
+        }
+        guard !FileStore.legacyHandled(identity) else { return .absent }
+        switch copyLegacyDataStatusWithoutUI(identity) {
+        case .present(let legacy):
+            var add = identity
+            add[kSecValueData as String] = legacy
+            let status = setStatus(add)
+            guard status == errSecSuccess else {
+                return keychainFailure(.write, status)
+            }
+            return .present(legacy)
+        case .absent: return .absent
+        case .failure(let failure): return .failure(failure)
+        }
+    }
+
     /// Reads a legacy login-Keychain item ONLY when this app is already trusted for it — never
     /// showing a password panel.
     ///
@@ -100,6 +159,24 @@ enum KeychainOwnedAccess {
     /// silently; anything else fails silently and Nucleic falls back to its own mediated credential.
     static func copyLegacyDataWithoutUI(_ identity: [String: Any]) -> Data? {
         withoutLegacyKeychainUI { rawRead(identity) }
+    }
+
+    private static func copyLegacyDataStatusWithoutUI(
+        _ identity: [String: Any]
+    ) -> SecretStoreReadStatus {
+        var previous = DarwinBoolean(true)
+        let getStatus = nucleic_SecKeychainGetUserInteractionAllowed(&previous)
+        guard getStatus == errSecSuccess else { return keychainFailure(.read, getStatus) }
+        let disableStatus = nucleic_SecKeychainSetUserInteractionAllowed(false)
+        guard disableStatus == errSecSuccess else {
+            return keychainFailure(.read, disableStatus)
+        }
+        let result = rawReadStatus(identity)
+        let restoreStatus = nucleic_SecKeychainSetUserInteractionAllowed(previous)
+        guard restoreStatus == errSecSuccess else {
+            return keychainFailure(.read, restoreStatus)
+        }
+        return result
     }
 
     /// Run `body` with the legacy Keychain's interactive authorization panel disabled, restoring the
@@ -118,6 +195,26 @@ enum KeychainOwnedAccess {
     /// Replaces the owned value. Neither backend is capable of presenting authorization UI.
     @discardableResult
     static func set(_ base: [String: Any], label _: String = "Nucleic") -> OSStatus {
+        let status = persistOwnedValue(base)
+        if status == errSecSuccess {
+            var identity = base
+            identity.removeValue(forKey: kSecValueData as String)
+            FileStore.markLegacyHandled(identity)
+        }
+        return status
+    }
+
+    /// Status-bearing form used by `VerifiedSecretStore`.
+    static func setStatus(_ base: [String: Any]) -> OSStatus {
+        let status = persistOwnedValue(base)
+        var identity = base
+        identity.removeValue(forKey: kSecValueData as String)
+        // Only suppress the legacy value once the replacement is safely stored.
+        if status == errSecSuccess, !FileStore.markLegacyHandled(identity) { return errSecIO }
+        return status
+    }
+
+    private static func persistOwnedValue(_ base: [String: Any]) -> OSStatus {
         var identity = base
         identity.removeValue(forKey: kSecValueData as String)
         guard let data = base[kSecValueData as String] as? Data else { return errSecParam }
@@ -138,8 +235,6 @@ enum KeychainOwnedAccess {
         } else {
             status = FileStore.write(identity, data: data) ? errSecSuccess : errSecIO
         }
-        // Only suppress the legacy value once the replacement is safely stored.
-        if status == errSecSuccess { FileStore.markLegacyHandled(identity) }
         return status
     }
 
@@ -149,6 +244,18 @@ enum KeychainOwnedAccess {
         SecItemDelete(dataProtection(identity) as CFDictionary)
         FileStore.remove(identity)
         FileStore.markLegacyHandled(identity)
+    }
+
+    /// Removes all owned representations and verifies the legacy-suppression marker write.
+    static func removeStatus(_ identity: [String: Any]) -> OSStatus {
+        if dataProtectionAvailable {
+            let status = SecItemDelete(dataProtection(identity) as CFDictionary)
+            guard status == errSecSuccess || status == errSecItemNotFound else { return status }
+        }
+        guard FileStore.removeStatus(identity), FileStore.markLegacyHandled(identity) else {
+            return errSecIO
+        }
+        return errSecSuccess
     }
 
     private static func dataProtection(_ query: [String: Any]) -> [String: Any] {
@@ -170,6 +277,25 @@ enum KeychainOwnedAccess {
         var item: CFTypeRef?
         guard SecItemCopyMatching(q as CFDictionary, &item) == errSecSuccess else { return nil }
         return item as? Data
+    }
+
+    private static func rawReadStatus(_ query: [String: Any]) -> SecretStoreReadStatus {
+        var q = query
+        q[kSecReturnData as String] = true
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(q as CFDictionary, &item)
+        if status == errSecItemNotFound { return .absent }
+        guard status == errSecSuccess else { return keychainFailure(.read, status) }
+        guard let data = item as? Data else { return keychainFailure(.read, errSecDecode) }
+        return .present(data)
+    }
+
+    private static func keychainFailure(
+        _ operation: SecretStoreOperation, _ status: OSStatus
+    ) -> SecretStoreReadStatus {
+        .failure(SecretStoreFailure(
+            operation: operation, code: Int(status), message: "Keychain operation failed"))
     }
 
     private enum FileStore {
@@ -200,6 +326,22 @@ enum KeychainOwnedAccess {
             try? Data(contentsOf: url(identity))
         }
 
+        static func readStatus(_ identity: [String: Any]) -> SecretStoreReadStatus {
+            do {
+                return .present(try Data(contentsOf: url(identity)))
+            } catch {
+                let nsError = error as NSError
+                if nsError.domain == NSCocoaErrorDomain,
+                    nsError.code == CocoaError.fileReadNoSuchFile.rawValue
+                {
+                    return .absent
+                }
+                return .failure(SecretStoreFailure(
+                    operation: .read, code: nsError.code,
+                    message: "Keychain fallback-file read failed"))
+            }
+        }
+
         static func write(_ identity: [String: Any], data: Data) -> Bool {
             do {
                 try FileManager.default.createDirectory(
@@ -219,17 +361,34 @@ enum KeychainOwnedAccess {
             try? FileManager.default.removeItem(at: url(identity))
         }
 
+        static func removeStatus(_ identity: [String: Any]) -> Bool {
+            do {
+                try FileManager.default.removeItem(at: url(identity))
+                return true
+            } catch {
+                let nsError = error as NSError
+                return nsError.domain == NSCocoaErrorDomain
+                    && nsError.code == CocoaError.fileNoSuchFile.rawValue
+            }
+        }
+
         static func legacyHandled(_ identity: [String: Any]) -> Bool {
             FileManager.default.fileExists(atPath: markerURL(identity).path)
         }
 
-        static func markLegacyHandled(_ identity: [String: Any]) {
-            try? FileManager.default.createDirectory(
-                at: directory, withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700])
-            _ = FileManager.default.createFile(
-                atPath: markerURL(identity).path,
-                contents: Data(), attributes: [.posixPermissions: 0o600])
+        @discardableResult
+        static func markLegacyHandled(_ identity: [String: Any]) -> Bool {
+            do {
+                try FileManager.default.createDirectory(
+                    at: directory, withIntermediateDirectories: true,
+                    attributes: [.posixPermissions: 0o700])
+                if FileManager.default.fileExists(atPath: markerURL(identity).path) { return true }
+                return FileManager.default.createFile(
+                    atPath: markerURL(identity).path,
+                    contents: Data(), attributes: [.posixPermissions: 0o600])
+            } catch {
+                return false
+            }
         }
     }
 }

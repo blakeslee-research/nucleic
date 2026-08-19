@@ -548,7 +548,8 @@ let crossPlatformTargets: [Target] = [
         // AND Linux (the frozen vectors pin CryptoKit and swift-crypto byte-for-byte).
         .testTarget(
             name: "NucleicHydrangeaTests",
-            dependencies: ["NucleicCore"]
+            dependencies: ["NucleicCore"],
+            exclude: ["Node/Fixtures"]
         ),
 ]
 

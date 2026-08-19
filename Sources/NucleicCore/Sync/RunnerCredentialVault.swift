@@ -32,7 +32,7 @@ public struct RunnerCredentialVault: Sendable {
     /// Mesh-wide deletions this runner knows: `land` refuses any record a recorded tombstone
     /// suppresses (a stale holder re-provisioning a deleted kind), and `remove` is the landing
     /// side of a deletion. Injectable so tests stay off the real defaults domain.
-    let tombstones: CredentialTombstoneStore
+    private let tombstoneReader: @Sendable () -> [CredentialTombstone]
 
     private static let sealingAccount = "com.nucleic.runner.credential-sealing"
 
@@ -62,11 +62,20 @@ public struct RunnerCredentialVault: Sendable {
 
     init(
         home: URL, sealingKeyBytes: Data,
-        tombstones: CredentialTombstoneStore = CredentialTombstoneStore()
+        tombstones: [CredentialTombstone] = []
     ) {
         self.home = home
         self.sealingKeyBytes = sealingKeyBytes
-        self.tombstones = tombstones
+        self.tombstoneReader = { tombstones }
+    }
+
+    init(
+        home: URL, sealingKeyBytes: Data,
+        tombstones: CredentialTombstoneStore
+    ) {
+        self.home = home
+        self.sealingKeyBytes = sealingKeyBytes
+        self.tombstoneReader = { tombstones.all() }
     }
 
     /// The public key devices seal credentials to (rides in `credentialNeeded`).
@@ -155,8 +164,12 @@ public struct RunnerCredentialVault: Sendable {
     /// different kind) and land the plaintext at its path, 0600 under a 0700 parent, exporting
     /// its env var when it has one. Returns the landed path for logging.
     @discardableResult
-    public func land(_ record: SealedCredentialRecord) throws -> String {
-        guard !tombstones.suppresses(kind: record.kind, updatedAt: record.updatedAt) else {
+    public func land(
+        _ record: SealedCredentialRecord,
+        tombstones: [CredentialTombstone]? = nil
+    ) throws -> String {
+        guard !(tombstones ?? tombstoneReader()).suppresses(
+            kind: record.kind, updatedAt: record.updatedAt) else {
             throw SuppressedByTombstone(
                 description: "credential kind \(record.kind.rawValue) was deleted mesh-wide; "
                     + "revision \(record.updatedAt) does not post-date the deletion")
@@ -291,6 +304,12 @@ public struct RunnerCredentialVault: Sendable {
             records.append(SealedCredentialRecord(kind: kind, updatedAt: updatedAt, box: box))
         }
         return records.isEmpty ? nil : SealedCredentialEnvelope(records: records)
+    }
+}
+
+private extension Array where Element == CredentialTombstone {
+    func suppresses(kind: CredentialKind, updatedAt: Date) -> Bool {
+        first { $0.kind == kind }?.suppresses(recordUpdatedAt: updatedAt) ?? false
     }
 }
 

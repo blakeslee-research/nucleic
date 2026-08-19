@@ -274,3 +274,73 @@ struct HydrangeaDispatchSeamTests {
             createdAt: Date(timeIntervalSince1970: 1_704_164_645))
     }
 }
+
+@Suite("HydrangeaDiagnostics dispatch facade")
+struct HydrangeaDiagnosticsDispatchTests {
+    @Test("dispatchQueue returns the durable store ordering")
+    func dispatchQueueReturnsStoreRows() async throws {
+        let store = InMemoryMeshDispatchStore()
+        let later = Self.record(id: "later", createdAt: Date(timeIntervalSince1970: 20))
+        let earlier = Self.record(id: "earlier", createdAt: Date(timeIntervalSince1970: 10))
+        try await store.enqueueMeshDispatch(later)
+        try await store.enqueueMeshDispatch(earlier)
+        let node = NodeTestRuntime(
+            dispatchDelegate: FakeDispatchDelegate(dispatchStore: store)
+        ).makeNode(enabled: [])
+
+        #expect(await node.diagnostics.dispatchQueue() == [earlier, later])
+    }
+
+    @Test("removeQueuedDispatch durably removes only the selected row")
+    func removeQueuedDispatchPersistsTargetedRemoval() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hydrangea-diagnostics-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("queue.json")
+        let store = FileMeshDispatchStore(url: url)
+        let first = Self.record(id: "first", createdAt: Date(timeIntervalSince1970: 10))
+        let target = Self.record(id: "target", createdAt: Date(timeIntervalSince1970: 20))
+        let last = Self.record(id: "last", createdAt: Date(timeIntervalSince1970: 30))
+        for record in [first, target, last] {
+            try await store.enqueueMeshDispatch(record)
+        }
+        let node = NodeTestRuntime(
+            dispatchDelegate: FakeDispatchDelegate(dispatchStore: store)
+        ).makeNode(enabled: [])
+
+        await node.diagnostics.removeQueuedDispatch(id: target.id)
+
+        let reopened = FileMeshDispatchStore(url: url)
+        #expect(try await reopened.queuedMeshDispatches() == [first, last])
+    }
+
+    @Test("sessionDiagnostics returns the injected host truth")
+    func sessionDiagnosticsMatchesProviderSnapshot() async {
+        let expected = [
+            HydrangeaSessionDiagnostic(
+                sessionID: SessionID(rawValue: "managed-session"),
+                title: "Managed session",
+                projectName: "Hydrangea",
+                originDeviceID: "origin-device",
+                status: .awaitingInput,
+                isRebalancing: true,
+                lastRebalanceAttempt: Date(timeIntervalSince1970: 40),
+                cooldownRemaining: 75),
+        ]
+        let delegate = FakeDispatchDelegate(sessionDiagnostics: expected)
+        let node = NodeTestRuntime(dispatchDelegate: delegate).makeNode(enabled: [])
+
+        #expect(await node.diagnostics.sessionDiagnostics() == expected)
+    }
+
+    private static func record(id: String, createdAt: Date) -> MeshDispatchRecord {
+        MeshDispatchRecord(
+            id: id,
+            projectID: ProjectID(rawValue: "diagnostics-project"),
+            message: "run diagnostics",
+            model: nil,
+            effort: nil,
+            auto: nil,
+            createdAt: createdAt)
+    }
+}

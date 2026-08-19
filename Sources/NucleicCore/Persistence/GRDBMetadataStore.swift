@@ -489,6 +489,46 @@ public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPer
         }
     }
 
+    public func hydrangeaSessionAttributions() async throws -> [HydrangeaLegacySessionAttribution] {
+        try await writer.read { db in
+            try Row.fetchAll(
+                db,
+                sql: """
+                    SELECT id, covalence_origin_device_id
+                    FROM session
+                    ORDER BY id ASC
+                    """)
+                .map {
+                    HydrangeaLegacySessionAttribution(
+                        sessionID: $0["id"], originDeviceID: $0["covalence_origin_device_id"])
+                }
+        }
+    }
+
+    public func upsertHydrangeaSessionAttribution(
+        _ attribution: HydrangeaLegacySessionAttribution
+    ) async throws {
+        try await writer.write { db in
+            try Self.writeHydrangeaSessionAttribution(attribution, in: db)
+        }
+    }
+
+    public func deleteHydrangeaSessionAttribution(sessionID: String) async throws {
+        try await writer.write { db in
+            try Self.writeHydrangeaSessionAttribution(
+                HydrangeaLegacySessionAttribution(sessionID: sessionID, originDeviceID: nil),
+                in: db)
+        }
+    }
+
+    private static func writeHydrangeaSessionAttribution(
+        _ attribution: HydrangeaLegacySessionAttribution, in db: Database
+    ) throws {
+        try db.execute(
+            sql: "UPDATE session SET covalence_origin_device_id = ? WHERE id = ?",
+            arguments: [attribution.originDeviceID, attribution.sessionID])
+    }
+
     // MARK: - Activity cache (derived dashboard rollup)
 
     public func loadActivityCache() async throws -> [SessionID: ActivityCacheEntry] {
@@ -717,6 +757,11 @@ public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPer
             // ensure the lock is terminal.
             if try SessionRow.fetchOne(db, key: session.id.rawValue) == nil {
                 try SessionRow(session).insert(db)
+                try Self.writeHydrangeaSessionAttribution(
+                    HydrangeaLegacySessionAttribution(
+                        sessionID: session.id.rawValue,
+                        originDeviceID: session.hydrangeaOriginDeviceID),
+                    in: db)
             }
             try db.execute(
                 sql: "UPDATE session_transfer SET state = ?, updated_at = ? WHERE transfer_id = ?",
@@ -729,6 +774,11 @@ public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPer
         try await writer.write { db in
             if try SessionRow.fetchOne(db, key: session.id.rawValue) == nil {
                 try SessionRow(session).insert(db)
+                try Self.writeHydrangeaSessionAttribution(
+                    HydrangeaLegacySessionAttribution(
+                        sessionID: session.id.rawValue,
+                        originDeviceID: session.hydrangeaOriginDeviceID),
+                    in: db)
             }
             try db.execute(
                 sql: "UPDATE session_transfer SET state = ?, updated_at = ? WHERE transfer_id = ?",
@@ -930,6 +980,66 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
     var last_user_message_at: Date?
     var created_at: Date
     var updated_at: Date
+
+    /// GRDB derives both INSERT columns and `DO UPDATE SET` from this container. Keeping the
+    /// legacy origin column out makes the column-only methods above its structural sole writer.
+    func encode(to container: inout PersistenceContainer) throws {
+        container["id"] = id
+        container["project_id"] = project_id
+        container["backend"] = backend
+        container["backend_session_id"] = backend_session_id
+        container["title"] = title
+        container["status"] = status
+        container["worktree_path"] = worktree_path
+        container["branch"] = branch
+        container["base_sha"] = base_sha
+        container["parent_ref"] = parent_ref
+        container["root_ref"] = root_ref
+        container["parent_session_id"] = parent_session_id
+        container["spawned_by_session_id"] = spawned_by_session_id
+        container["root_spawned_by_session_id"] = root_spawned_by_session_id
+        container["orchestra_sequence"] = orchestra_sequence
+        container["orchestra_batch"] = orchestra_batch
+        container["orchestra_task"] = orchestra_task
+        container["model"] = model
+        container["effort"] = effort
+        container["routed_purpose"] = routed_purpose
+        container["routed_level"] = routed_level
+        container["routed_reason"] = routed_reason
+        container["context_switch_muted"] = context_switch_muted
+        container["last_seq"] = last_seq
+        container["revert_epoch"] = revert_epoch
+        container["transcript_path"] = transcript_path
+        container["native_transcript_path"] = native_transcript_path
+        container["diff_files"] = diff_files
+        container["diff_added"] = diff_added
+        container["diff_removed"] = diff_removed
+        container["ahead"] = ahead
+        container["behind"] = behind
+        container["auto"] = auto
+        container["auto_ship"] = auto_ship
+        container["ship_branch"] = ship_branch
+        container["favorite"] = favorite
+        container["archived"] = archived
+        container["archived_at"] = archived_at
+        container["moved_to_device_id"] = moved_to_device_id
+        container["moved_at"] = moved_at
+        container["arrived_from_device_id"] = arrived_from_device_id
+        container["arrived_at"] = arrived_at
+        container["unseen_completion"] = unseen_completion
+        container["last_event_was_autoship"] = last_event_was_autoship
+        container["auto_ship_failed"] = auto_ship_failed
+        container["auto_ship_conflict"] = auto_ship_conflict
+        container["pull_request_url"] = pull_request_url
+        container["pull_request_number"] = pull_request_number
+        container["pull_request_base"] = pull_request_base
+        container["summary"] = summary
+        container["keywords"] = keywords
+        container["last_turn_disposition"] = last_turn_disposition
+        container["last_user_message_at"] = last_user_message_at
+        container["created_at"] = created_at
+        container["updated_at"] = updated_at
+    }
 
     init(_ s: Session) {
         id = s.id.rawValue

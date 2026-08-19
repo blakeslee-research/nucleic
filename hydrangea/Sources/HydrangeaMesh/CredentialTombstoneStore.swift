@@ -7,22 +7,17 @@ import HydrangeaProtocol
 /// so a replayed or stale revocation is a no-op and everyone converges on one stone per kind.
 ///
 /// Backed by `UserDefaults` — the same persistence tier the runner already trusts for the Git
-/// identity bundle, present on macOS and Linux alike — with an injectable suite so tests stay
-/// hermetic. Consulted before this host ever *offers* a kind (manifest/provision) or *lands*
+/// identity bundle, present on macOS and Linux alike — with an injected defaults instance so
+/// tests stay hermetic. Consulted before this host ever *offers* a kind (manifest/provision) or *lands*
 /// one (provision/update): a record stamped at-or-before the stone's `deletedAt` stays dead;
 /// only a strictly newer login resurrects the kind.
-public struct CredentialTombstoneStore: Sendable {
+public struct CredentialTombstoneStore: @unchecked Sendable {
     public static let defaultsKey = "nucleic.credentialTombstones"
 
-    private let suiteName: String?
+    private let defaults: UserDefaults
 
-    /// `suiteName` overrides the standard defaults domain (tests only).
-    public init(suiteName: String? = nil) {
-        self.suiteName = suiteName
-    }
-
-    private var defaults: UserDefaults {
-        suiteName.flatMap(UserDefaults.init(suiteName:)) ?? .standard
+    public init(defaults: UserDefaults) {
+        self.defaults = defaults
     }
 
     /// Every tombstone on file, one per kind.

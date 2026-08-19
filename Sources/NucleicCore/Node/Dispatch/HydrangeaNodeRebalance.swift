@@ -138,7 +138,30 @@ extension HydrangeaNode {
         guard let project = local.projects.first(where: {
             $0.projectID == candidate.projectID
         }) else { return }
-        let excluded: Set<String> = [selfDeviceID, candidate.originDeviceID]
+        let attribution: HydrangeaLegacySessionAttribution?
+        if await persistenceCoordinator.status(for: .sessionAttribution)?.state == .unused {
+            // Compatibility for intentionally partial pre-7.5 test runtimes only. Complete
+            // production runtimes activate this gate, and blocked/failed gates stay fail-closed.
+            attribution = nil
+        } else {
+            do {
+                attribution = try await persistenceCoordinator.sessionAttribution(
+                    sessionID: sessionID.rawValue)
+            } catch {
+                return
+            }
+        }
+        let originDeviceID: String
+        if let attribution {
+            guard let persistedOrigin = attribution.originDeviceID else { return }
+            originDeviceID = persistedOrigin
+        } else {
+            // A session created after startup may not have a row until its explicit origin hook
+            // lands. Retaining the supplied value only for that absent-row window keeps old test
+            // and compatibility delegates usable; any persisted row, including null, wins.
+            originDeviceID = candidate.originDeviceID
+        }
+        let excluded: Set<String> = [selfDeviceID, originDeviceID]
         guard let pick = MeshDispatchScorer.rebalanceTarget(
             current: local,
             candidates: dispatchCandidates(),

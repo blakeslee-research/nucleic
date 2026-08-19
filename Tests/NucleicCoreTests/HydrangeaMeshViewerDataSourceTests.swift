@@ -25,7 +25,8 @@ struct HydrangeaMeshViewerDataSourceTests {
                 emitter.emit(.runFinished(RunFinished(outcome: .completed)))
             }
         }
-        #expect(await store.prepareHydrangeaDispatchStore())
+        let node = store.hydrangeaNodeForStart(additionalListeners: [])
+        #expect(await node.persistenceCoordinator.prepareAndRequireVerified(.serverPrerequisites))
 
         let project = try #require(
             await store.addProject(name: "Viewer sentinel", rootPath: repo.root, defaultBranch: "main"))

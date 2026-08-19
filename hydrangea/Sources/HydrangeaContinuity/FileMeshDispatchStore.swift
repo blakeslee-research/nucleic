@@ -6,6 +6,14 @@ public enum FileMeshDispatchStoreError: Error, Sendable, Equatable {
     case unsupportedVersion(Int)
 }
 
+/// Generic serving control paired with `HydrangeaPersistencePreparing`. The coordinator closes
+/// the facade on any failed preparation and opens it only after verified reconciliation.
+public protocol HydrangeaPersistenceServingGate: Sendable {
+    func enablePersistenceServing() async
+    func disablePersistenceServing() async
+    func isPersistenceServingEnabled() async -> Bool
+}
+
 /// Codable disk representation kept private to the continuity layer until the public DTO coding
 /// pins land. This preserves `MeshDispatchRecord`'s Stage-B source shape while still giving the
 /// queue a deterministic on-disk format.
@@ -281,7 +289,9 @@ public actor FileMeshDispatchStore: MeshDispatchPersisting {
 /// A fail-closed serving boundary around the rollback-window store. Startup may replay, import,
 /// and reconcile the underlying stores directly, but no scheduler or inbound delegate can observe
 /// or mutate the queue until that complete sequence has verified successfully.
-public actor StartupGatedMeshDispatchStore: MeshDispatchPersisting {
+public actor StartupGatedMeshDispatchStore: MeshDispatchPersisting,
+    HydrangeaPersistenceServingGate
+{
     public enum Error: Swift.Error, Sendable, Equatable {
         case startupIncomplete
     }
@@ -299,6 +309,18 @@ public actor StartupGatedMeshDispatchStore: MeshDispatchPersisting {
 
     public func isServingEnabled() -> Bool {
         servingEnabled
+    }
+
+    public func enablePersistenceServing() {
+        enableServing()
+    }
+
+    public func disablePersistenceServing() {
+        servingEnabled = false
+    }
+
+    public func isPersistenceServingEnabled() -> Bool {
+        isServingEnabled()
     }
 
     public func enqueueMeshDispatch(_ record: MeshDispatchRecord) async throws {

@@ -262,7 +262,7 @@ public actor SyncHost {
         // tombstone table on connect so a device that was offline during a deletion clears its
         // copy and stops offering the kind. Empty on hosts that recorded none.
         Task { [weak handler, bridge] in
-            let tombstones = await bridge.credentialTombstones()
+            guard let tombstones = await bridge.credentialTombstones() else { return }
             guard !tombstones.isEmpty else { return }
             await handler?.deliverCredentialRevocation(tombstones)
         }

@@ -68,6 +68,36 @@ import HydrangeaProtocol
         #expect(await store.device("fresh") != nil)
     }
 
+    @Test func strictReaderRejectsCorruptionInsteadOfReturningEmpty() throws {
+        let url = tempURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("not json".utf8).write(to: url)
+
+        #expect(throws: FilePairedDeviceStoreStrictError.self) {
+            _ = try FilePairedDeviceStore.readDocument(from: url)
+        }
+    }
+
+    @Test func strictRollbackWriteStopsBeforePrimaryWhenLegacyMediumRejects() async throws {
+        let root = tempURL().deletingLastPathComponent()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let blocker = root.appendingPathComponent("not-a-directory")
+        try Data("blocker".utf8).write(to: blocker)
+        let primary = root.appendingPathComponent("primary/paired-devices.json")
+        let failures = FilePairedFailureCounter()
+        let store = FilePairedDeviceStore(
+            url: primary,
+            rollbackURL: blocker.appendingPathComponent("paired-devices.json"),
+            persistenceDidFail: { _ in await failures.record() })
+
+        await store.upsert(device("denied"))
+        #expect(await failures.value == 1)
+        #expect(!FileManager.default.fileExists(atPath: primary.path))
+    }
+
     /// Mesh P4: a store file written before `kind`/`capabilities` existed must load, defaulting
     /// to an iPhone with no capabilities — no migration, no data loss.
     @Test func preMeshPinDecodesWithDefaults() throws {
@@ -206,4 +236,9 @@ import HydrangeaProtocol
         #expect(loaded?.addresses?.lanHint == "192.168.1.20:52341")
         #expect(loaded?.addresses?.tailnet == "100.64.0.7")
     }
+}
+
+private actor FilePairedFailureCounter {
+    private(set) var value = 0
+    func record() { value += 1 }
 }

@@ -456,7 +456,6 @@ struct HydrangeaNodeClientDependencies: Sendable {
     var peerRuntimeFactory: HydrangeaPeerRuntimeFactory = .live
     var discoveryFactory: HydrangeaLANDiscoveryFactory = .live
     var pathMonitorFactory: HydrangeaPathMonitorFactory = .live
-    var credentialTombstones: CredentialTombstoneStore = CredentialTombstoneStore()
     var intelligenceProfile: IntelligenceWorkerProfile?
     var castMigrationPort: any HydrangeaNodeCastMigrationPort =
         HydrangeaNoopNodeCastMigrationPort()

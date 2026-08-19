@@ -2780,7 +2780,6 @@ private struct ChatSettingsTab: View {
     @AppStorage(ArchivedWorktreeCleanupPolicy.storageKey) private var worktreeCleanupRaw = ArchivedWorktreeCleanupPolicy.fallback.rawValue
     @AppStorage(SessionDataRetentionPolicy.storageKey) private var dataRetentionRaw = SessionDataRetentionPolicy.fallback.rawValue
     @AppStorage(EphemeralChatPolicy.savedByDefaultKey) private var scratchSavedByDefault = true
-    @AppStorage(HydrangeaSettings.storageModeKey) private var hydrangeaStorageModeRaw = HydrangeaStorageMode.optimize.rawValue
 
     private var submitMode: SubmitKeyMode { SubmitKeyMode(rawValue: submitKeyRaw) ?? .modifierSends }
     private var autoArchivePolicy: AutoArchivePolicy { AutoArchivePolicy(rawValue: autoArchiveRaw) ?? .fallback }
@@ -2791,7 +2790,7 @@ private struct ChatSettingsTab: View {
         SessionDataRetentionPolicy(rawValue: dataRetentionRaw) ?? .fallback
     }
     private var hydrangeaStorageMode: HydrangeaStorageMode {
-        HydrangeaStorageMode(rawValue: hydrangeaStorageModeRaw) ?? .optimize
+        store.hydrangeaSettings.storageMode
     }
 
     var body: some View {
@@ -2853,7 +2852,7 @@ private struct ChatSettingsTab: View {
         .onChange(of: autoArchiveRaw) { _, _ in pushDefaults() }
         .onChange(of: worktreeCleanupRaw) { _, _ in pushDefaults() }
         .onChange(of: dataRetentionRaw) { _, _ in pushDefaults() }
-        .onChange(of: hydrangeaStorageModeRaw) { _, _ in pushDefaults() }
+        .onChange(of: store.hydrangeaSettings.storageMode) { _, _ in pushDefaults() }
     }
 
     private func pushDefaults() {
@@ -3540,21 +3539,17 @@ private struct HydrangeaDiagnosticsSettingsTab: View {
 ///
 /// Hydrangea keeps encrypted, content-addressed **Copies** of each project's uncommitted work
 /// replicated across every machine you own, so a session survives a device dying — see
-/// `docs/HYDRANGEA_SHARDING.md`. The storage layer itself ships in a later update; this pane
-/// persists the user's intent (storage role, budget, cadence) to the spec's
-/// `nucleic.hydrangea.*` keys so it's live the moment the backend lands. It opens the Hydrangea
-/// section of the sidebar, so it also carries the technology's one-paragraph summary.
+/// `docs/HYDRANGEA_SHARDING.md`. This pane reads and patches the node-owned settings document.
+/// Snapshot cadence is live; disk-cap enforcement remains a typed persistence-only policy input.
 private struct HydrangeaStorageSettingsTab: View {
     @Environment(AppStore.self) private var store
-    @AppStorage(HydrangeaSettings.storageModeKey) private var storageModeRaw = HydrangeaStorageMode.optimize.rawValue
-    @AppStorage(HydrangeaSettings.diskCapGiBKey) private var diskCapGiB = HydrangeaSettings.diskCapGiBDefault
-    @AppStorage(HydrangeaSettings.snapshotSecondsKey) private var snapshotSeconds = HydrangeaSettings.snapshotSecondsDefault
     @AppStorage(SessionStorageCompressionPolicy.storageKey)
     private var compressionRaw = SessionStorageCompressionPolicy.fallback.rawValue
 
-    private var storageMode: HydrangeaStorageMode {
-        HydrangeaStorageMode(rawValue: storageModeRaw) ?? .optimize
-    }
+    private var settings: HydrangeaSettingsSnapshot { store.hydrangeaSettings }
+    private var storageMode: HydrangeaStorageMode { settings.storageMode }
+    private var diskCapGiB: Int { settings.diskCapGiB }
+    private var snapshotSeconds: Int { settings.snapshotSeconds }
 
     private var compressionPolicy: SessionStorageCompressionPolicy {
         SessionStorageCompressionPolicy(rawValue: compressionRaw) ?? .fallback
@@ -3578,7 +3573,7 @@ private struct HydrangeaStorageSettingsTab: View {
             Section("Storage on this Mac") {
                 Picker("This Mac keeps", selection: Binding(
                     get: { storageMode },
-                    set: { storageModeRaw = $0.rawValue }
+                    set: { apply(HydrangeaSettingsPatch(storageMode: $0)) }
                 )) {
                     Text("All Copies").tag(HydrangeaStorageMode.all)
                     Text("Optimized storage").tag(HydrangeaStorageMode.optimize)
@@ -3590,13 +3585,15 @@ private struct HydrangeaStorageSettingsTab: View {
                 if storageMode == .optimize {
                     Stepper(
                         "Disk budget: \(diskCapGiB) GB",
-                        value: $diskCapGiB,
+                        value: Binding(
+                            get: { diskCapGiB },
+                            set: { apply(HydrangeaSettingsPatch(diskCapGiB: $0)) }),
                         in: 1...512,
                         step: 1)
                     Text("The most disk Copies may use on this Mac. At the cap, Hydrangea "
-                        + "stops taking on new Copies for the least-needed projects and marks "
-                        + "them \u{201C}not protected\u{201D} rather than dropping data you might "
-                        + "still roll back to.")
+                        + "will stop taking on new Copies for the least-needed projects rather "
+                        + "than dropping rollback data. The limit is saved now; automatic "
+                        + "storage-GC enforcement is not active yet.")
                         .settingsCaption()
                 }
 
@@ -3621,7 +3618,9 @@ private struct HydrangeaStorageSettingsTab: View {
             Section {
                 Stepper(
                     "Capture every \(snapshotSeconds) seconds",
-                    value: $snapshotSeconds,
+                    value: Binding(
+                        get: { snapshotSeconds },
+                        set: { apply(HydrangeaSettingsPatch(snapshotSeconds: $0)) }),
                     in: HydrangeaSettings.snapshotSecondsRange,
                     step: 5)
                 Text("How often a live session's uncommitted state is captured while you work "
@@ -3633,21 +3632,24 @@ private struct HydrangeaStorageSettingsTab: View {
             } footer: {
                 Text("Hydrangea never copies files your project ignores via .gitignore, and its "
                     + "~\(snapshotSeconds)s snapshot window means your most recent edits may be "
-                    + "re-derived by the agent rather than byte-restored. Hydrangea storage "
-                    + "ships in a later update; these settings are saved and take effect when "
-                    + "it does.")
+                    + "re-derived by the agent rather than byte-restored. Cadence changes take "
+                    + "effect immediately for the live node.")
             }
         }
         .formStyle(.grouped)
         .onAppear { pushCompressionPolicy() }
-        .onChange(of: storageModeRaw) { _, _ in pushCompressionPolicy() }
+        .onChange(of: settings.storageMode) { _, _ in pushCompressionPolicy() }
         .onChange(of: compressionRaw) { _, _ in pushCompressionPolicy() }
+    }
+
+    private func apply(_ patch: HydrangeaSettingsPatch) {
+        Task { _ = try? await store.applyHydrangeaSettings(patch) }
     }
 
     /// Resolve the storage role into the store's live knobs — the `pushDefaults()` pattern the
     /// Chats tab uses, so flipping either the role or the age takes effect without a relaunch.
-    /// Unlike the other `nucleic.hydrangea.*` knobs (parked until the data layer lands), these are
-    /// live today: the role gates the idle-chat compression sweep and picks the retention
+    /// Unlike the persistence-only disk/relay/paranoid policy inputs, these are live today: the
+    /// role gates the idle-chat compression sweep and picks the retention
     /// sweep's compress-vs-delete branch (`AppStore.sweepExpiredSessionData`).
     private func pushCompressionPolicy() {
         store.sessionStorageCompressionInterval =
@@ -3662,22 +3664,40 @@ private struct HydrangeaStorageSettingsTab: View {
 /// the relay policy for Copies, the transport this Mac's devices connect over, and the Nucleic
 /// Edge services that ride the relay.
 private struct HydrangeaNetworkSettingsTab: View {
-    @AppStorage(HydrangeaSettings.relayAllowedKey) private var relayAllowed = HydrangeaSettings.relayAllowedDefault
-    @AppStorage(HydrangeaSettings.paranoidModeKey) private var paranoidMode = HydrangeaSettings.paranoidModeDefault
+    @Environment(AppStore.self) private var store
+
+    private var relayAllowed: Binding<Bool> {
+        Binding(
+            get: { store.hydrangeaSettings.relayAllowed },
+            set: { value in
+                Task {
+                    _ = try? await store.applyHydrangeaSettings(
+                        HydrangeaSettingsPatch(relayAllowed: value))
+                }
+            })
+    }
+
+    private var paranoidMode: Binding<Bool> {
+        Binding(
+            get: { store.hydrangeaSettings.paranoidMode },
+            set: { value in
+                Task {
+                    _ = try? await store.applyHydrangeaSettings(
+                        HydrangeaSettingsPatch(paranoidMode: value))
+                }
+            })
+    }
 
     var body: some View {
         Form {
             Section("Copies") {
-                Toggle("Sync Copies over the relay", isOn: $relayAllowed)
-                Text("When your devices can't reach each other directly, small Copy updates "
-                    + "(up to 4 MB) travel through Nucleic's encrypted relay. Turn off to keep "
-                    + "Copies on your local network / tailnet only — Copies still sync, just not "
-                    + "while devices are apart.")
+                Toggle("Sync Copies over the relay", isOn: relayAllowed)
+                Text("Saved as the node's relay-policy input. Copy routing does not consume this "
+                    + "policy yet, so changing it does not alter current connectivity.")
                     .settingsCaption()
-                Toggle("Paranoid mode (shard everything)", isOn: $paranoidMode)
-                Text("Copies every object needed to rebuild a project rather than trusting its "
-                    + "Git remote to still have the shared history. Maximum resilience, more "
-                    + "storage and bandwidth. Applies to newly enrolled projects.")
+                Toggle("Paranoid mode (shard everything)", isOn: paranoidMode)
+                Text("Saved as the future full-graph sharding policy. Current project enrollment "
+                    + "and sharding behavior are unchanged.")
                     .settingsCaption()
             }
 

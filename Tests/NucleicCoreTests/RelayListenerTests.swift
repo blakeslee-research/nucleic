@@ -4,11 +4,74 @@ import NucleicProtocol
 
 @testable import NucleicCore
 
+private final class RelayTestSecretStore: VerifiedSecretStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [String: Data]
+
+    init(values: [String: Data] = [:]) { self.values = values }
+
+    func readSecret(service: String?, account: String) -> SecretStoreReadStatus {
+        lock.lock()
+        defer { lock.unlock() }
+        return values[account].map(SecretStoreReadStatus.present) ?? .absent
+    }
+
+    func writeSecret(
+        service: String?, account: String, data: Data
+    ) -> SecretStoreMutationStatus {
+        lock.lock()
+        values[account] = data
+        lock.unlock()
+        return .success
+    }
+
+    func removeSecret(service: String?, account: String) -> SecretStoreMutationStatus {
+        lock.lock()
+        values[account] = nil
+        lock.unlock()
+        return .success
+    }
+
+    func get(service: String?, account: String) -> Data? {
+        guard case .present(let data) = readSecret(service: service, account: account) else {
+            return nil
+        }
+        return data
+    }
+
+    @discardableResult
+    func set(service: String?, account: String, data: Data) -> Bool {
+        writeSecret(service: service, account: account, data: data) == .success
+    }
+
+    func remove(service: String?, account: String) {
+        _ = removeSecret(service: service, account: account)
+    }
+}
+
 /// The host's room-socket demux (mesh P2): enveloped client frames become per-device
 /// virtual channels, host sends re-envelope for the addressed tag, presence reaps departed
 /// devices, and a dropped socket redials. Driven by an in-memory fake socket — the wire
 /// framing itself is pinned to the Worker in `RelayEnvelopeTests`.
 @Suite struct RelayListenerTests {
+    @Test func relayRoomCredentialUsesInjectedVerifiedStore() {
+        let store = RelayTestSecretStore(values: [
+            RelayRoomCredentialStore.account: Data("room-host.room-secret".utf8),
+        ])
+        let access = RelayAccess(identity: DeviceIdentity(), secretStore: store)
+        #expect(store.readSecret(
+            service: nil, account: RelayRoomCredentialStore.account)
+            == .present(Data("room-host.room-secret".utf8)))
+        do {
+            try RelayRoomCredentialStore.clear(from: store)
+        } catch {
+            Issue.record("injected room credential reset failed: \(error)")
+        }
+        #expect(store.readSecret(
+            service: nil, account: RelayRoomCredentialStore.account) == .absent)
+        _ = access
+    }
+
     final class FakeRoomSocket: RelayRoomSocket, @unchecked Sendable {
         private let lock = NSLock()
         private var sentMessages: [Data] = []

@@ -71,20 +71,52 @@ struct RelayHostCredential: Sendable {
 
 /// Keychain persistence for the relay credential (same pattern as `HostIdentityStore`);
 /// the 0600-file secret store on Linux.
-enum RelayCredentialStore {
-    private static let account = "com.nucleic.host.relay-credential"
+public enum RelayCredentialStore {
+    public static let account = "com.nucleic.host.relay-credential"
 
-    static func load() -> RelayHostCredential? {
-        guard let data = SecretStores.default.get(service: nil, account: account),
-              let joined = String(data: data, encoding: .utf8),
-              let dot = joined.firstIndex(of: ".")
+    enum Error: Swift.Error {
+        case readFailed(SecretStoreFailure)
+        case invalidMaterial
+        case writeFailed(SecretStoreFailure)
+    }
+
+    static func load(from store: any VerifiedSecretStore) throws -> RelayHostCredential? {
+        switch store.readSecret(service: nil, account: account) {
+        case .absent:
+            return nil
+        case .failure(let failure):
+            throw Error.readFailed(failure)
+        case .present(let data):
+            guard let credential = decode(data) else { throw Error.invalidMaterial }
+            return credential
+        }
+    }
+
+    static func save(
+        _ credential: RelayHostCredential, to store: any VerifiedSecretStore
+    ) throws {
+        switch store.writeSecret(
+            service: nil, account: account, data: Data(credential.bearer.utf8))
+        {
+        case .success:
+            return
+        case .failure(let failure):
+            throw Error.writeFailed(failure)
+        }
+    }
+
+    public static func isValidEncoding(_ data: Data) -> Bool {
+        decode(data) != nil
+    }
+
+    private static func decode(_ data: Data) -> RelayHostCredential? {
+        guard let joined = String(data: data, encoding: .utf8),
+              let dot = joined.firstIndex(of: "."),
+              dot != joined.startIndex,
+              joined.index(after: dot) != joined.endIndex
         else { return nil }
         return RelayHostCredential(
             hostID: String(joined[..<dot]), secret: String(joined[joined.index(after: dot)...]))
-    }
-
-    static func save(_ credential: RelayHostCredential) {
-        SecretStores.default.set(service: nil, account: account, data: Data(credential.bearer.utf8))
     }
 }
 
@@ -94,6 +126,7 @@ enum RelayCredentialStore {
 public actor PushRelayClient {
     private let config: PushRelayConfig
     private let session: URLSession
+    private let secretStore: any VerifiedSecretStore
     private var credential: RelayHostCredential?
     private var lastWake: [String: Date] = [:]
     /// Per-device throttle for the Live Activity "adopt" wake — separate from `lastWake` so an
@@ -111,10 +144,15 @@ public actor PushRelayClient {
     private static let wakeInterval: TimeInterval = 30
     private static let enrollRetryInterval: TimeInterval = 60
 
-    public init(config: PushRelayConfig, session: URLSession = .shared) {
+    public init(
+        config: PushRelayConfig,
+        secretStore: any VerifiedSecretStore,
+        session: URLSession = .shared
+    ) throws {
         self.config = config
         self.session = session
-        self.credential = RelayCredentialStore.load()
+        self.secretStore = secretStore
+        self.credential = try RelayCredentialStore.load(from: secretStore)
     }
 
     /// Upload a phone's APNS token after its sync Hello, tagged with its APNs `topic` (the phone's
@@ -345,7 +383,8 @@ public actor PushRelayClient {
               let hostID = json["hostId"], let secret = json["hostSecret"]
         else { return nil }
         let fresh = RelayHostCredential(hostID: hostID, secret: secret)
-        RelayCredentialStore.save(fresh)
+        do { try RelayCredentialStore.save(fresh, to: secretStore) }
+        catch { return nil }
         credential = fresh
         registered.removeAll()  // a new identity owns nothing yet; re-upload on next Hello
         return fresh

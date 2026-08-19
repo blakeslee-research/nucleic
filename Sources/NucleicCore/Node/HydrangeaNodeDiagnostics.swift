@@ -1,4 +1,65 @@
 import Foundation
+import NucleicProtocol
+
+public extension HydrangeaNode {
+    func sessionAttributions() async throws -> [HydrangeaLegacySessionAttribution] {
+        try await persistenceCoordinator.sessionAttributions()
+    }
+
+    func sessionAttribution(
+        sessionID: SessionID
+    ) async throws -> HydrangeaLegacySessionAttribution? {
+        try await persistenceCoordinator.sessionAttribution(sessionID: sessionID.rawValue)
+    }
+
+    func setSessionAttribution(
+        sessionID: SessionID, originDeviceID: String?
+    ) async throws {
+        try await persistenceCoordinator.setSessionAttribution(
+            sessionID: sessionID.rawValue, originDeviceID: originDeviceID)
+    }
+
+    func removeSessionAttribution(sessionID: SessionID) async throws {
+        try await persistenceCoordinator.removeSessionAttribution(
+            sessionID: sessionID.rawValue)
+    }
+
+    func sessionMirrors() async throws -> [HydrangeaSessionMirror] {
+        try await persistenceCoordinator.sessionMirrors()
+    }
+
+    func replaceSessionMirrors(_ mirrors: [HydrangeaSessionMirror]) async throws {
+        try await persistenceCoordinator.replaceSessionMirrors(mirrors)
+    }
+
+    func upsertSessionMirror(_ mirror: HydrangeaSessionMirror) async throws {
+        try await persistenceCoordinator.upsertSessionMirror(mirror)
+    }
+
+    func persistedCredentialTombstones() async throws -> [CredentialTombstone] {
+        try await persistenceCoordinator.credentialTombstones()
+    }
+
+    @discardableResult
+    func recordCredentialTombstones(
+        _ tombstones: [CredentialTombstone]
+    ) async throws -> [CredentialTombstone] {
+        try await persistenceCoordinator.recordCredentialTombstones(tombstones)
+    }
+
+    func settings() async throws -> HydrangeaSettingsSnapshot {
+        try await persistenceCoordinator.settingsSnapshot()
+    }
+
+    @discardableResult
+    func applySettings(
+        _ patch: HydrangeaSettingsPatch
+    ) async throws -> HydrangeaSettingsSnapshot {
+        let snapshot = try await persistenceCoordinator.applySettings(patch)
+        eventsContinuation.yield(.settingsChanged(snapshot))
+        return snapshot
+    }
+}
 
 public enum HydrangeaServerState: String, Codable, Sendable, Equatable, CaseIterable {
     case off
@@ -172,6 +233,11 @@ public struct HydrangeaServerDiagnostics: Codable, Sendable, Equatable {
     }
 }
 
+/// Optional host enrichment for session rows whose complete viewer facts do not live in the node.
+public protocol HydrangeaSessionDiagnosticsProviding: Sendable {
+    func hydrangeaSessionDiagnosticsSnapshot() async -> [HydrangeaSessionDiagnostic]
+}
+
 /// Actor-backed read-only diagnostics facade for independently observable server, client, and
 /// durability lifecycles plus operation-shaped store reads.
 public actor HydrangeaDiagnostics {
@@ -180,17 +246,26 @@ public actor HydrangeaDiagnostics {
     private var durability: HydrangeaDurabilityDiagnostics
     private var durabilityPeers: [String] = []
     private let durabilityRuntimeBox: HydrangeaDurabilityRuntimeBox
+    private let persistenceCoordinator: HydrangeaPersistenceCoordinator
+    private let dispatchStore: (any MeshDispatchPersisting)?
+    private let sessionDiagnosticsProvider: (any HydrangeaSessionDiagnosticsProviding)?
 
     init(
         initialSnapshot: HydrangeaServerDiagnostics,
         initialClientSnapshot: HydrangeaClientDiagnostics,
         initialDurabilitySnapshot: HydrangeaDurabilityDiagnostics,
-        durabilityRuntimeBox: HydrangeaDurabilityRuntimeBox
+        durabilityRuntimeBox: HydrangeaDurabilityRuntimeBox,
+        persistenceCoordinator: HydrangeaPersistenceCoordinator,
+        dispatchStore: (any MeshDispatchPersisting)?,
+        sessionDiagnosticsProvider: (any HydrangeaSessionDiagnosticsProviding)?
     ) {
         self.server = initialSnapshot
         self.client = initialClientSnapshot
         self.durability = initialDurabilitySnapshot
         self.durabilityRuntimeBox = durabilityRuntimeBox
+        self.persistenceCoordinator = persistenceCoordinator
+        self.dispatchStore = dispatchStore
+        self.sessionDiagnosticsProvider = sessionDiagnosticsProvider
     }
 
     public func serverSnapshot() -> HydrangeaServerDiagnostics {
@@ -203,6 +278,32 @@ public actor HydrangeaDiagnostics {
 
     public func durabilitySnapshot() -> HydrangeaDurabilityDiagnostics { durability }
 
+    public func persistenceStatuses() async -> [HydrangeaPersistenceGateSnapshot] {
+        await persistenceCoordinator.statuses()
+    }
+
+    public func persistenceStatus(
+        for source: HydrangeaPersistenceSourceID
+    ) async -> HydrangeaPersistenceGateSnapshot? {
+        await persistenceCoordinator.status(for: source)
+    }
+
+    public func sessionAttributions() async throws -> [HydrangeaLegacySessionAttribution] {
+        try await persistenceCoordinator.sessionAttributions()
+    }
+
+    public func sessionMirrors() async throws -> [HydrangeaSessionMirror] {
+        try await persistenceCoordinator.sessionMirrors()
+    }
+
+    public func settingsSnapshot() async throws -> HydrangeaSettingsSnapshot {
+        try await persistenceCoordinator.settingsSnapshot()
+    }
+
+    public func credentialTombstones() async throws -> [CredentialTombstone] {
+        try await persistenceCoordinator.credentialTombstones()
+    }
+
     public func storeSnapshot() async -> HydrangeaStoreSnapshot {
         let peers = durabilityPeers
         return await durabilityRuntimeBox.withRuntime { runtime in
@@ -214,6 +315,20 @@ public actor HydrangeaDiagnostics {
         await durabilityRuntimeBox.withRuntime { runtime in
             await runtime.lockFold(projectUUID: projectUUID)
         } ?? nil
+    }
+
+    public func dispatchQueue() async -> [MeshDispatchRecord] {
+        guard let dispatchStore else { return [] }
+        return (try? await dispatchStore.queuedMeshDispatches()) ?? []
+    }
+
+    public func removeQueuedDispatch(id: String) async {
+        guard let dispatchStore else { return }
+        try? await dispatchStore.removeMeshDispatch(id: id)
+    }
+
+    public func sessionDiagnostics() async -> [HydrangeaSessionDiagnostic] {
+        await sessionDiagnosticsProvider?.hydrangeaSessionDiagnosticsSnapshot() ?? []
     }
 
     func replaceServerSnapshot(_ snapshot: HydrangeaServerDiagnostics) {

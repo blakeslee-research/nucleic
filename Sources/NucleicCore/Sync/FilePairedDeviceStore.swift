@@ -1,6 +1,23 @@
 import Foundation
 import NucleicProtocol
 
+public struct FilePairedDeviceDocument: Codable, Sendable, Equatable {
+    public var devices: [PairedDevice]
+    public var tombstones: [MeshTombstone]
+
+    public init(devices: [PairedDevice], tombstones: [MeshTombstone]) {
+        self.devices = devices.sorted { $0.deviceID < $1.deviceID }
+        self.tombstones = tombstones.sorted { $0.deviceID < $1.deviceID }
+    }
+}
+
+public enum FilePairedDeviceStoreStrictError: Error, Sendable, Equatable {
+    case unreadable(String)
+    case duplicateDevice(String)
+    case duplicateTombstone(String)
+    case readBackMismatch
+}
+
 /// A `PairedDeviceStore` that persists its pins to a JSON file on disk, so paired-device
 /// records survive a host restart — including the frequent relaunches a canary build does when
 /// it auto-updates.
@@ -22,11 +39,27 @@ import NucleicProtocol
 /// user simply re-pairs.
 public actor FilePairedDeviceStore: PairedDeviceStore {
     private let url: URL
+    private let rollbackURL: URL?
+    private let persistenceWillWrite: @Sendable (FilePairedDeviceDocument) async throws -> Void
+    private let persistenceDidVerify: @Sendable (FilePairedDeviceDocument) async -> Void
+    private let persistenceDidFail: @Sendable (String) async -> Void
     private var devices: [String: PairedDevice]
     private var deadTombstones: [String: MeshTombstone]
 
-    public init(url: URL) {
+    public init(
+        url: URL,
+        rollbackURL: URL? = nil,
+        persistenceWillWrite: @escaping @Sendable (
+            FilePairedDeviceDocument
+        ) async throws -> Void = { _ in },
+        persistenceDidVerify: @escaping @Sendable (FilePairedDeviceDocument) async -> Void = { _ in },
+        persistenceDidFail: @escaping @Sendable (String) async -> Void = { _ in }
+    ) {
         self.url = url
+        self.rollbackURL = rollbackURL
+        self.persistenceWillWrite = persistenceWillWrite
+        self.persistenceDidVerify = persistenceDidVerify
+        self.persistenceDidFail = persistenceDidFail
         let loaded = Self.load(from: url)
         self.devices = loaded.devices
         self.deadTombstones = loaded.tombstones
@@ -42,12 +75,12 @@ public actor FilePairedDeviceStore: PairedDeviceStore {
             deadTombstones[device.deviceID] = nil
         }
         devices[device.deviceID] = device
-        persist()
+        await persist()
     }
 
     public func remove(_ id: String) async {
         devices[id] = nil
-        persist()
+        await persist()
     }
 
     // MARK: - Tombstones (mesh "join" group-wide revocation)
@@ -58,18 +91,18 @@ public actor FilePairedDeviceStore: PairedDeviceStore {
         // A re-pair after the revocation wins — ignore the now-stale death.
         if let dev = devices[t.deviceID], dev.pairedAt > t.revokedAt { return }
         if let existing = deadTombstones[t.deviceID], existing.revokedAt >= t.revokedAt {
-            if devices[t.deviceID] != nil { devices[t.deviceID] = nil; persist() }
+            if devices[t.deviceID] != nil { devices[t.deviceID] = nil; await persist() }
             return
         }
         deadTombstones[t.deviceID] = t
         devices[t.deviceID] = nil
-        persist()
+        await persist()
     }
 
     public func removeTombstone(_ id: String) async {
         guard deadTombstones[id] != nil else { return }
         deadTombstones[id] = nil
-        persist()
+        await persist()
     }
 
     public func isTombstoned(_ id: String) async -> Bool { deadTombstones[id] != nil }
@@ -79,16 +112,11 @@ public actor FilePairedDeviceStore: PairedDeviceStore {
     /// On-disk shape: an envelope `{devices, tombstones}`. A store written before tombstones
     /// existed is a bare `[PairedDevice]` JSON array — decoded via the fallback as
     /// `{devices, tombstones: []}`, so old pins load unchanged.
-    private struct Envelope: Codable {
-        var devices: [PairedDevice]
-        var tombstones: [MeshTombstone]
-    }
-
     private static func load(
         from url: URL
     ) -> (devices: [String: PairedDevice], tombstones: [String: MeshTombstone]) {
         guard let data = try? Data(contentsOf: url) else { return ([:], [:]) }
-        if let env = try? JSONDecoder().decode(Envelope.self, from: data) {
+        if let env = try? JSONDecoder().decode(FilePairedDeviceDocument.self, from: data) {
             return (
                 Dictionary(env.devices.map { ($0.deviceID, $0) }, uniquingKeysWith: { _, b in b }),
                 Dictionary(env.tombstones.map { ($0.deviceID, $0) }, uniquingKeysWith: { _, b in b }))
@@ -100,13 +128,106 @@ public actor FilePairedDeviceStore: PairedDeviceStore {
         return ([:], [:])
     }
 
-    private func persist() {
+    /// Strict raw-medium codec used by import and rollback verification. Unlike the live store's
+    /// compatibility load, corruption and I/O denial are never converted to an empty roster.
+    public static func readDocument(from url: URL) throws -> FilePairedDeviceDocument? {
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch {
+            let cocoa = error as NSError
+            if cocoa.domain == NSCocoaErrorDomain,
+               cocoa.code == CocoaError.fileReadNoSuchFile.rawValue
+            {
+                return nil
+            }
+            throw FilePairedDeviceStoreStrictError.unreadable(String(describing: error))
+        }
+        return try decodeDocument(data)
+    }
+
+    public static func decodeDocument(_ data: Data) throws -> FilePairedDeviceDocument {
+        do {
+            if let envelope = try? JSONDecoder().decode(FilePairedDeviceDocument.self, from: data) {
+                return try validated(envelope)
+            }
+            return try validated(FilePairedDeviceDocument(
+                devices: JSONDecoder().decode([PairedDevice].self, from: data),
+                tombstones: []))
+        } catch let error as FilePairedDeviceStoreStrictError {
+            throw error
+        } catch {
+            throw FilePairedDeviceStoreStrictError.unreadable(String(describing: error))
+        }
+    }
+
+    public static func canonicalBytes(_ document: FilePairedDeviceDocument) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return try encoder.encode(validated(document))
+    }
+
+    public static func writeDocument(
+        _ document: FilePairedDeviceDocument, to url: URL
+    ) throws {
+        let expected = try validated(document)
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try canonicalBytes(expected).write(to: url, options: .atomic)
+        guard try readDocument(from: url) == expected else {
+            throw FilePairedDeviceStoreStrictError.readBackMismatch
+        }
+    }
+
+    public static func removeDocument(at url: URL) throws {
+        do {
+            try FileManager.default.removeItem(at: url)
+        } catch {
+            let cocoa = error as NSError
+            guard cocoa.domain == NSCocoaErrorDomain,
+                  cocoa.code == CocoaError.fileNoSuchFile.rawValue
+            else { throw error }
+        }
+        guard try readDocument(from: url) == nil else {
+            throw FilePairedDeviceStoreStrictError.readBackMismatch
+        }
+    }
+
+    private static func validated(
+        _ document: FilePairedDeviceDocument
+    ) throws -> FilePairedDeviceDocument {
+        var deviceIDs: Set<String> = []
+        for device in document.devices where !deviceIDs.insert(device.deviceID).inserted {
+            throw FilePairedDeviceStoreStrictError.duplicateDevice(device.deviceID)
+        }
+        var tombstoneIDs: Set<String> = []
+        for tombstone in document.tombstones
+            where !tombstoneIDs.insert(tombstone.deviceID).inserted
+        {
+            throw FilePairedDeviceStoreStrictError.duplicateTombstone(tombstone.deviceID)
+        }
+        return FilePairedDeviceDocument(
+            devices: document.devices, tombstones: document.tombstones)
+    }
+
+    private func persist() async {
+        let document = FilePairedDeviceDocument(
+            devices: Array(devices.values), tombstones: Array(deadTombstones.values))
+        if let rollbackURL {
+            do {
+                try await persistenceWillWrite(document)
+                try Self.writeDocument(document, to: rollbackURL)
+                try Self.writeDocument(document, to: url)
+                await persistenceDidVerify(document)
+            } catch {
+                await persistenceDidFail(String(describing: error))
+            }
+            return
+        }
         do {
             try FileManager.default.createDirectory(
                 at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let env = Envelope(
-                devices: Array(devices.values), tombstones: Array(deadTombstones.values))
-            let data = try JSONEncoder().encode(env)
+            let data = try Self.canonicalBytes(document)
             try data.write(to: url, options: .atomic)
         } catch {
             // Best-effort: a write failure (disk full, permissions) leaves the in-memory set

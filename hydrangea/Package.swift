@@ -112,7 +112,8 @@ let hydrangeaNodeTestsTarget: Target = .testTarget(
     dependencies: [
         "HydrangeaNode", "HydrangeaProtocol", "HydrangeaCore", "HydrangeaTransfer",
         "HydrangeaMirror",
-    ])
+    ],
+    exclude: ["Fixtures"])
 
 let hydrangeaMirrorTestsTarget: Target = .testTarget(
     name: "HydrangeaMirrorTests",

@@ -209,6 +209,18 @@ struct NucleicApp: App {
             // them back until they foreground the app. Same blocked-and-unviewed edge as the
             // alarm; `DockBounce` owns the one-minute delay and the on-by-default switch.
             store.chatDockBounceHook = { DockBounce.shared.setPending($0) }
+            let projectHydrangeaSettings: @MainActor (HydrangeaSettingsSnapshot) -> Void = {
+                [weak store] settings in
+                guard let store else { return }
+                store.sessionStorageCompressionInterval =
+                    SessionStorageCompressionPolicy.resolvedInterval(
+                        mode: settings.storageMode)
+                store.sessionRuntimePruneInterval =
+                    SessionStorageCompressionPolicy.runtimePruneInterval
+                store.hydrangeaFullStorageEnabled = settings.storageMode == .all
+            }
+            store.hydrangeaSettingsChangedHook = projectHydrangeaSettings
+            projectHydrangeaSettings(store.hydrangeaSettings)
             store.defaultModel = ModelCatalog.storedDefaultModel
             store.defaultEffort = ModelCatalog.storedDefaultEffort
             // Normalized through `storedSupervisorChoice` so a supervisor stored before the list was
@@ -230,18 +242,9 @@ struct NucleicApp: App {
             store.toolSummaryScope = TranscriptDisplay.storedToolSummaryScope
             store.autoArchiveIdleInterval = AutoArchivePolicy.stored.interval
             store.archivedWorktreeCleanupInterval = ArchivedWorktreeCleanupPolicy.stored.interval
-            // Idle-chat storage compression runs only on a Mac holding All Copies —
-            // the role that concentrates the mesh's storage burden (Settings ▸ Hydrangea).
-            store.sessionStorageCompressionInterval =
-                SessionStorageCompressionPolicy.resolvedInterval(mode: HydrangeaSettings.storedStorageMode)
-            // Regenerable Codex runtime caches are safe to prune on Optimized-storage Macs too;
-            // native thread data and the rest of claude-home remain intact.
-            store.sessionRuntimePruneInterval =
-                SessionStorageCompressionPolicy.runtimePruneInterval
             // Archived-chat retention (opt-in, "Never" default): deletes on an Optimized-storage
             // Mac, compresses on an All-Copies one — the role rides along for that branch.
             store.sessionDataRetentionInterval = SessionDataRetentionPolicy.stored.interval
-            store.hydrangeaFullStorageEnabled = HydrangeaSettings.storedStorageMode == .all
             store.setEnabledStatusProviders(StatusIndicatorSettings.storedEnabledProviders)
             // Hand the sync host the account-aware model/effort catalog so paired phones render
             // the same picker (including Sol's Pro-only level) as this Mac.
