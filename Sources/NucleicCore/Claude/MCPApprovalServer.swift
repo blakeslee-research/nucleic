@@ -855,18 +855,23 @@ public actor MCPApprovalServer {
         public let wsProtocols: [String]
         /// Short human label shown in each delivered event and the transcript note.
         public let description: String
+        /// Run the `command` inside this agent-created `linux_container` box instead of the session's
+        /// own sandbox. Resolved against the backend's private container map, so it can only name a
+        /// box THIS session created. Nil / empty keeps the default (the agent's Bash environment).
+        public let container: String?
         /// Kill the watch after this deadline (ignored when `persistent`). Clamped host-side.
         public let timeoutMs: Int?
         /// Run for the session's lifetime (no timeout).
         public let persistent: Bool
         public init(
             command: String, wsURL: String? = nil, wsProtocols: [String] = [],
-            description: String, timeoutMs: Int?, persistent: Bool
+            description: String, container: String? = nil, timeoutMs: Int?, persistent: Bool
         ) {
             self.command = command
             self.wsURL = wsURL
             self.wsProtocols = wsProtocols
             self.description = description
+            self.container = container
             self.timeoutMs = timeoutMs
             self.persistent = persistent
         }
@@ -3140,7 +3145,11 @@ public actor MCPApprovalServer {
                                 + "`grep -E --line-buffered 'PASSED|FAILED|Error'`), and every pipe "
                                 + "stage must flush per line (`grep --line-buffered`, `awk` "
                                 + "`fflush()`; never `| head`); prefer `ws` over "
-                                + "`command: 'websocat …'` when a WebSocket feed exists. Pass "
+                                + "`command: 'websocat …'` when a WebSocket feed exists. To watch "
+                                + "work running in a throwaway box you made with `linux_container`, "
+                                + "pass its name as `container` — the command then runs INSIDE that "
+                                + "box and the box is kept running for as long as the watch is "
+                                + "armed. Pass "
                                 + "`persistent: true` for a session-length watch, or `timeout_ms` to "
                                 + "auto-stop a bounded one (default 300000, max 3600000). "
                                 + "`timeout_ms` is the EARLIEST the watch may auto-stop, not a hard "
@@ -3183,6 +3192,15 @@ public actor MCPApprovalServer {
                                     "description": .string(
                                         "Short label for what you're watching (shown on every "
                                             + "delivered event)."),
+                                ]),
+                                "container": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "Run `command` inside a throwaway box you created with "
+                                            + "`linux_container` (its name), instead of your own "
+                                            + "sandbox. The box is held running for as long as the "
+                                            + "watch is armed, so a build you backgrounded in it "
+                                            + "isn't idle-stopped while you wait."),
                                 ]),
                                 "timeout_ms": .object([
                                     "type": .string("integer"),
@@ -4002,6 +4020,7 @@ public actor MCPApprovalServer {
                     wsURL: ws?["url"]?.stringValue,
                     wsProtocols: ws?["protocols"]?.arrayValue?.compactMap(\.stringValue) ?? [],
                     description: arguments?["description"]?.stringValue ?? "",
+                    container: arguments?["container"]?.stringValue,
                     timeoutMs: arguments?["timeout_ms"]?.intValue,
                     persistent: arguments?["persistent"]?.boolValue ?? false)
                 return toolResult(id: id, text: await monitorHandler(call))

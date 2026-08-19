@@ -132,6 +132,10 @@ public actor ContainerManager {
         "nucleic-\(session.short.lowercased())\(channelSuffix)"
     }
 
+    public nonisolated static func agentContainerPrefix(for session: SessionID) -> String {
+        "nucleic-scr-\(session.short.lowercased())-"
+    }
+
     public static let sharedControlContainerName = "nucleic-control" + channelSuffix
     public static let claudeControlContainerName = "nucleic-control-claude" + channelSuffix
     public static let codexControlContainerName = "nucleic-control-codex" + channelSuffix

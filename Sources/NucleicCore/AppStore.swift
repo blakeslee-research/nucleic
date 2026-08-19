@@ -9018,7 +9018,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 Self.sessionAgentIsRunning(session.status))
             sessionByContainerName[ContainerManager.containerName(for: session.id)] = containerOwner
             scratchContainerOwners.append((
-                prefix: "nucleic-scr-\(session.id.short.lowercased())-", owner: containerOwner))
+                prefix: ContainerManager.agentContainerPrefix(for: session.id),
+                owner: containerOwner))
             guard controlProjectIDs.contains(session.projectID), !session.archived else { continue }
             activeSessions += 1
             if sharedBoxProjectIDs.contains(session.projectID) {

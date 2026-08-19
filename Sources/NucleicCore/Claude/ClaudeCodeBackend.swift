@@ -835,6 +835,37 @@ public actor ClaudeCodeBackend: AgentBackend {
         let uid: Int?
         let gid: Int?
     }
+    /// Where one armed monitor's command actually runs. Defaults to the session's Bash environment
+    /// (``MonitorSpawnContext``) and is redirected to an agent-created `linux_container` box when the
+    /// call names one — the box the work being watched is running in, which the watch must therefore
+    /// also hold alive.
+    private struct MonitorTarget: Sendable {
+        /// Logical container name, or nil to spawn on the host worktree.
+        let containerName: String?
+        /// Spec for the activity ref that keeps this container off its idle timer for the watch's life.
+        let cspec: ContainerSpec?
+        let workdir: String
+        let env: [String: String]
+        let uid: Int?
+        let gid: Int?
+        init(
+            containerName: String?, cspec: ContainerSpec?, workdir: String, env: [String: String],
+            uid: Int?, gid: Int?
+        ) {
+            self.containerName = containerName
+            self.cspec = cspec
+            self.workdir = workdir
+            self.env = env
+            self.uid = uid
+            self.gid = gid
+        }
+        /// The session's own environment — the default target.
+        init(ctx: MonitorSpawnContext) {
+            self.init(
+                containerName: ctx.containerName, cspec: ctx.cspec, workdir: ctx.workdir,
+                env: ctx.env, uid: ctx.uid, gid: ctx.gid)
+        }
+    }
     /// A monitor's event source: a spawned process (its stdout lines) or a WebSocket (its inbound
     /// text frames). The WebSocket case is Darwin-only — NucleicCore also builds for the Linux
     /// runner, where `URLSessionWebSocketTask` rides libcurl's absent experimental WS (the mesh uses
@@ -2796,18 +2827,41 @@ public actor ClaudeCodeBackend: AgentBackend {
             let d = call.description.trimmingCharacters(in: .whitespacesAndNewlines)
             return d.isEmpty ? Self.hostCommandLabel(command) : d
         }()
-        // Hold an activity ref on the session container so it doesn't idle-stop after the arming turn
-        // ends and kill the watch's exec'd process. Balanced once when the monitor stops. Host runs
-        // need no pin (the process is a direct child of this app).
+        // Where the watch runs: by default the agent's own Bash environment, or — when `container`
+        // names one — a throwaway box this session created with `linux_container`, so a watch can see
+        // a build's output inside the box that is actually running it.
+        var target = MonitorTarget(ctx: ctx)
+        var targetedContainer: String? = nil
+        if let requested = call.container?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !requested.isEmpty
+        {
+            // Same ownership boundary as `linux_container exec`: only names in this backend session's
+            // private map resolve, so `container` can't address the enclosing sandbox, a shared
+            // control box, or another session's container.
+            guard let spec = agentContainerSpecs[requested] else {
+                return "Unknown container '\(requested)'. Create one with linux_container first, or "
+                    + "check `list` for the name."
+            }
+            // A scratch box has no agent shell wiring of its own, so the watch runs with a bare
+            // environment in the box's workdir — as `linux_container exec` does.
+            target = MonitorTarget(
+                containerName: requested, cspec: spec, workdir: spec.workdir, env: [:],
+                uid: nil, gid: nil)
+            targetedContainer = requested
+        }
+        // Hold an activity ref on the container the watch runs in so it doesn't idle-stop after the
+        // arming turn ends and kill the watch's exec'd process — and, for a scratch box, the work the
+        // watch was armed to observe. Balanced once when the monitor stops. Host runs need no pin (the
+        // process is a direct child of this app).
         var pinnedContainerName: String? = nil
-        if let cspec = ctx.cspec, let cm = containerManager,
+        if let cspec = target.cspec, let cm = containerManager,
             let result = try? await cm.ensureRunning(cspec)
         {
             pinnedContainerName = result.name
         }
         let handle: any ProcessHandle
         do {
-            handle = try await spawnMonitorProcess(command: command, ctx: ctx)
+            handle = try await spawnMonitorProcess(command: command, target: target)
         } catch {
             if let name = pinnedContainerName { await containerManager?.finished(name: name) }
             return "Couldn't start the monitor: \(error)"
@@ -2825,9 +2879,10 @@ public actor ClaudeCodeBackend: AgentBackend {
             : "It runs until the command exits, the session ends, or — at the earliest once past the "
                 + "timeout — the command goes idle with near-zero CPU and disk I/O (a command that is "
                 + "still working past the timeout keeps running)"
-        return "Monitor armed (\(id)): watching \"\(description)\". Each batch of output arrives as a "
-            + "new turn in this chat — you don't need to wait, just end your turn and you'll be "
-            + "re-invoked when it fires. \(bound)."
+        let whereRun = targetedContainer.map { " in container \($0)" } ?? ""
+        return "Monitor armed (\(id)): watching \"\(description)\"\(whereRun). Each batch of output "
+            + "arrives as a new turn in this chat — you don't need to wait, just end your turn and "
+            + "you'll be re-invoked when it fires. \(bound)."
     }
 
     /// Arm a WebSocket-source monitor: open the socket and stream each inbound text frame as an
@@ -2881,22 +2936,22 @@ public actor ClaudeCodeBackend: AgentBackend {
         await containerManager?.finished(name: name)
     }
 
-    /// Spawn a monitor command as a login-shell child, in the session container (over the same vsock
+    /// Spawn a monitor command as a login-shell child, in the target container (over the same vsock
     /// exec path the agent uses) or on the host worktree. The returned handle streams stdout the pump
     /// consumes; the process is a child of this app (not the ephemeral CLI), so it survives the turn.
-    private func spawnMonitorProcess(command: String, ctx: MonitorSpawnContext) async throws
+    private func spawnMonitorProcess(command: String, target: MonitorTarget) async throws
         -> any ProcessHandle
     {
-        if let name = ctx.containerName, let containerManager {
+        if let name = target.containerName, let containerManager {
             return try await containerManager.exec(
-                name: name, workdir: ctx.workdir, env: ctx.env,
-                argv: CommandInterceptor.agentShellArgv(command), uid: ctx.uid, gid: ctx.gid)
+                name: name, workdir: target.workdir, env: target.env,
+                argv: CommandInterceptor.agentShellArgv(command), uid: target.uid, gid: target.gid)
         }
         // The host twin of the container branch's `agentShellArgv` (docs/HYDRASHELL.md §7.7.1): same
         // helper as `runOnHost`, so the two monitor arms stay symmetric. Observation env rides
         // along only when hydrashell is actually picked (zsh would ignore it).
         let argv = CommandInterceptor.hostShellArgv(command)
-        var env = ctx.env
+        var env = target.env
         if argv[0] != "/bin/zsh", let sid = sessionID {
             if let endpoint = hostControlEndpoint {
                 env.merge(
@@ -2918,7 +2973,7 @@ public actor ClaudeCodeBackend: AgentBackend {
         let spec = ProcessSpec(
             executable: argv[0],
             args: Array(argv.dropFirst()),
-            cwd: ctx.workdir,
+            cwd: target.workdir,
             env: env,
             stdinMode: .closed,
             removeFromEnvironment: ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY"])
@@ -4516,8 +4571,12 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// A session-scoped logical name for an agent-created container. `label` (if given) is sanitized to
     /// `[a-z0-9-]`; otherwise a `scratch-N` name is generated. Carries the build-channel suffix so
     /// launch-time disk GC (`ContainerManager.ownsContainer`) reaps only this channel's clones.
+    ///
+    /// The session-scoped prefix is `ContainerManager`'s, because the manager reads it back: a chat in
+    /// a background wait has its scratch boxes pinned alive by that same prefix test, so the two must
+    /// not drift.
     private func agentContainerName(for sid: SessionID, label: String?) -> String {
-        let base = "nucleic-scr-\(sid.short.lowercased())"
+        let base = String(ContainerManager.agentContainerPrefix(for: sid).dropLast())  // no trailing "-"
         let suffix = ContainerManager.channelSuffix
         if let label, !label.isEmpty {
             let cleaned = label.lowercased().map { $0.isLetter || $0.isNumber ? $0 : Character("-") }
