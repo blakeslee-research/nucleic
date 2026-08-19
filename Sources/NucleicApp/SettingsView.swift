@@ -64,11 +64,18 @@ struct SettingsView: View {
             // Keep the window compact even for the large infrastructure panes. `Form` does not
             // supply a scroll container of its own on macOS, so put every detail pane in this one
             // shared scroller rather than relying on each tab author to remember to add one.
-            ScrollView(.vertical) {
-                detailPane
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
+            // The app's detail surface belongs to this fixed container, never to the scrolling
+            // content. That keeps the color stationary while scrolling and lets Settings use the
+            // same `DetailSurface` (including Full Glass) as the main window.
+            VStack(spacing: 0) {
+                ScrollView(.vertical) {
+                    detailPane
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .scrollContentBackground(.hidden)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .background { DetailSurface().ignoresSafeArea() }
         }
         .navigationSplitViewStyle(.balanced)
         // Fixed overall width so the settings window can't be resized narrow (which is what
