@@ -1,0 +1,10 @@
+# Paths exempt from the githooks/pre-commit size limits. One glob per line, matched
+# against the repo-relative path with bash pattern matching (`*` crosses `/`).
+#
+# Keep this list short and specific. If you are about to add a directory-wide glob,
+# the file probably belongs in .gitignore instead — everything that has ever blown up
+# this repo was regenerable build output that simply should not be tracked.
+
+# Core ML weights for the on-device purpose classifier. Ships in the app bundle;
+# the training inputs and interpreter do not (see ml/purpose-classifier/ in .gitignore).
+Sources/NucleicApp/Resources/PurposeClassifier/*.mlmodelc/weights/*
