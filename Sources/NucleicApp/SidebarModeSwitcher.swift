@@ -17,6 +17,10 @@ enum SidebarMode: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
+    /// Left-to-right position in the switcher. The column's swap animation slides toward the
+    /// segment you tapped, so it needs to know which side of the current tab the new one sits on.
+    var order: Int { Self.allCases.firstIndex(of: self) ?? 0 }
+
     var title: String {
         switch self {
         case .sessions: "Sessions"
