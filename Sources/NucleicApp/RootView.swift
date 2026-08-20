@@ -76,26 +76,10 @@ struct RootView: View {
     /// Driven by `SidebarModeSwitcher` and persisted, so the column comes back where it was left.
     /// Stored as the raw string; `sidebarMode` below tolerates a value this build doesn't know.
     @AppStorage("nucleic.sidebar.mode") private var sidebarModeRaw = SidebarMode.sessions.rawValue
-    /// Which tab's rows are *currently drawn* in the list. It lags `sidebarMode` for the length of
-    /// a swap: the outgoing tab slides off before this catches up and the new one slides on. `nil`
-    /// means "whatever is selected" — the steady state, and what every launch starts in.
-    @State private var renderedSidebarMode: SidebarMode?
-    /// The tab content's horizontal travel, animated by `selectMode` to slide the column, and its
-    /// paired fade. Plain `@State` on purpose: these animate as ordinary value changes, which a
-    /// `.sidebar` List honors on its rows (row insertion/removal *transitions* it largely ignores).
-    @State private var tabSlideOffset: CGFloat = 0
-    @State private var tabSlideOpacity: Double = 1
-    /// The in-flight swap, cancelled when a second tab is tapped mid-slide so the two runs can't
-    /// interleave and strand the column offset or half-faded.
-    @State private var tabSwapTask: Task<Void, Never>?
 
     /// The selected tab, falling back to Sessions for an unrecognized stored value (a mode this
     /// build has dropped, or one written by a newer build).
     private var sidebarMode: SidebarMode { SidebarMode(rawValue: sidebarModeRaw) ?? .sessions }
-
-    /// The tab whose rows the list actually shows this frame — the selected one except while a
-    /// swap is sliding the previous tab out.
-    private var visibleSidebarMode: SidebarMode { renderedSidebarMode ?? sidebarMode }
 
     private var appearance: AppAppearance { AppAppearance(rawValue: appearanceRaw) ?? .dark }
     private var textSize: AppTextSize { AppTextSize(rawValue: textSizeRaw) ?? .medium }
@@ -170,13 +154,11 @@ struct RootView: View {
                 // found an update (invisible otherwise). Stays put while the list scrolls so it
                 // can't be missed; click to update and relaunch. See `UpdateSidebarBanner`.
                 UpdateSidebarBanner()
-                // The tab switcher leads the sidebar list (Sessions / Version / Control) as its
-                // first row, so it scrolls away with the content rather than staying pinned
-                // above it. It used to sit here in the VStack, outside the List's scroll.
-                // The omnisearch bar rides just above the switcher as the list's very first
-                // row, so it shares the switcher's exact layout context (the list's
-                // `safeAreaPadding` + the 8pt row inset) and lines up flush to the same width.
-                sidebarList
+                // The omnisearch bar and the tab switcher (Sessions / Version / Control) are
+                // pinned here, above the tabs' own scrolling lists — see `sidebarHeader` for why
+                // they can't ride inside them.
+                sidebarHeader
+                sidebarCarousel
             }
             // Back the column with Safari's sidebar material (see `WindowGlassBackground`).
             // Extends through the safe area so the title-bar region above the list is
@@ -500,87 +482,18 @@ struct RootView: View {
         }
     }
 
-    /// Switch the sidebar column to `newMode`, sliding everything beneath the switcher sideways in
-    /// the direction of the tab you tapped: the outgoing content leaves toward the tab you came
-    /// from, then the new content enters from the side its own segment sits on. The swap reads as
-    /// paging across the switcher rather than as content popping in place. (A vertical
-    /// `.move(edge:.top)` was an earlier try and read as the list scrolling, since a tab owns the
-    /// whole column.) Honors Reduce Motion by swapping outright.
-    ///
-    /// The motion is an animated **offset**, not a row transition, and the two halves are two
-    /// explicit steps rather than one insertion/removal. Both are forced by where this content
-    /// lives: a `.sidebar` List, whose rows ignore `.transition` in practice, and whose selected
-    /// tab hangs off `@AppStorage` — a defaults write republishes outside whatever transaction
-    /// `withAnimation` opened, so an animation wrapped around it is simply dropped. Offsets on
-    /// `@State` sidestep both. `renderedSidebarMode` is what holds the old rows on screen for the
-    /// first half, since `sidebarModeRaw` has to change immediately to keep the switcher's pill,
-    /// the search placeholder, and the Control tab's poll gate in step with the tap.
-    ///
-    /// The three steps below (out → park → in) must each land in their *own* render pass. Two of
-    /// them in one pass get coalesced, and a coalesced park+in is exactly the stutter this is
-    /// shaped to avoid: the column fades halfway out and the new tab snaps in at rest.
+    /// Select `newMode`. Just the assignment: the column's slide to that tab is driven entirely by
+    /// `sidebarCarousel`, which animates its offset off this value changing. Nothing to sequence
+    /// here, and nothing to undo if a second tab is tapped mid-slide — the offset simply retargets.
     private func selectMode(_ newMode: SidebarMode) {
         guard newMode != sidebarMode else { return }
-        guard !reduceMotion else {
-            tabSwapTask?.cancel()
-            renderedSidebarMode = nil
-            tabSlideOffset = 0
-            tabSlideOpacity = 1
-            sidebarModeRaw = newMode.rawValue
-            return
-        }
-        // Both of these read `visibleSidebarMode`, not `sidebarMode`: on a second tap that lands
-        // mid-slide the selected tab has already moved on, and holding *it* would pop the column
-        // to a tab that never finished arriving. What's on screen is what slides out.
-        let forward = newMode.order > visibleSidebarMode.order
-        // Hold the outgoing tab's rows while `sidebarModeRaw` moves on ahead of them.
-        renderedSidebarMode = visibleSidebarMode
         sidebarModeRaw = newMode.rawValue
-
-        tabSwapTask?.cancel()
-        tabSwapTask = Task { @MainActor in
-            // Out: the tab on screen leaves toward the segment we came from.
-            withAnimation(.easeIn(duration: Self.tabSlideOutDuration)) {
-                tabSlideOffset = forward ? -Self.tabSlideTravel : Self.tabSlideTravel
-                tabSlideOpacity = 0
-            }
-            try? await Task.sleep(for: .seconds(Self.tabSlideOutDuration))
-            guard !Task.isCancelled else { return }
-            // Park: exchange the rows with the column sitting off the *far* edge, fully faded, and
-            // animations suppressed — the swap itself must not be something you can see.
-            var instant = Transaction()
-            instant.disablesAnimations = true
-            withTransaction(instant) {
-                renderedSidebarMode = nil
-                tabSlideOffset = forward ? Self.tabSlideTravel : -Self.tabSlideTravel
-            }
-            // Let the parked frame actually render before animating out of it. Without this hop
-            // the park and the slide-in land in one pass, SwiftUI coalesces them, and the new tab
-            // resolves straight to its final position — the fade-out then pop this replaced. The
-            // wait is generous because the swap rebuilds every row in the List, and starting the
-            // slide before that lands is what made the exchange read as a stutter. Nothing is
-            // visible during it: the column is parked at zero opacity.
-            try? await Task.sleep(for: .milliseconds(48))
-            guard !Task.isCancelled else { return }
-            // In: the new tab arrives from the side its own segment sits on.
-            withAnimation(.easeOut(duration: 0.20)) {
-                tabSlideOffset = 0
-                tabSlideOpacity = 1
-            }
-        }
     }
-
-    /// How far the column travels on a tab swap. Far enough to read as movement, short enough that
-    /// the rows don't visibly strand themselves against the column edge before the fade covers it.
-    private static let tabSlideTravel: CGFloat = 34
-    /// The outgoing half's duration, shared by the animation and the wait that follows it so the
-    /// park can't land while the slide-out is still mid-flight.
-    private static let tabSlideOutDuration: TimeInterval = 0.11
 
     /// The **Sessions** tab: a collapsible cross-project Recent pseudo-project, then the
     /// per-project chat tree.
-    /// Rows flow straight into `sidebarList`'s List — no wrapper view, no nested scroll — so they
-    /// keep their swipe actions and the flush-edge `.sidebar` layout.
+    /// Rows flow straight into this tab's `tabList(_:)` List — no wrapper view, no nested scroll —
+    /// so they keep their swipe actions and the flush-edge `.sidebar` layout.
     @ViewBuilder
     private var sessionsTab: some View {
         let query = SearchQuery(searchText)
@@ -647,61 +560,81 @@ struct RootView: View {
         VersionPanelView(query: searchText)
     }
 
-    /// The sidebar's one and only List. The search field and the tab switcher lead it; everything
-    /// below is supplied by whichever tab is selected. Pulled out of `body` so it stays legible.
-    @ViewBuilder
-    private var sidebarList: some View {
-        // We drive selection manually (tap sets `openSessionID`) and draw our own
-        // gray highlight via `.listRowBackground` below, rather than binding
-        // `List(selection:)`. On macOS the built-in sidebar selection paints a
-        // capsule in the *system* accent color (a saturated blue), which `.tint`
-        // cannot override and which drowns out each row's status dot and icons.
-        List {
-            // The omnisearch bar leads the list, directly above the mode switcher. It takes no
-            // horizontal row inset of its own, so (sitting inside the same list, inheriting the
-            // list's `safeAreaPadding`) it spans the full row width — exactly as wide as the
-            // section divider lines below and the mode switcher. Typing here filters whichever
-            // tab is showing, so the placeholder names what *this* tab searches.
+    /// The omnisearch bar and the tab switcher, pinned above the carousel.
+    ///
+    /// These used to ride as the shared List's first two rows, so they scrolled away with the
+    /// content. They can't anymore: each tab now owns its own List (see `sidebarCarousel`), and a
+    /// switcher living inside those would slide off-screen during its own transition — the
+    /// control you just clicked would be the thing that leaves. So it stays put above them.
+    ///
+    /// The horizontal inset is applied by hand here. Inside the List these inherited it from the
+    /// list's `safeAreaPadding`, which is what lined their edges up with the row content, the
+    /// section dividers, and each other; without it the header would sit proud of every row below.
+    private var sidebarHeader: some View {
+        VStack(spacing: 0) {
+            // Typing here filters whichever tab is showing, so the placeholder names what *that*
+            // tab searches.
             SearchField(text: $searchText, placeholder: sidebarMode.searchPlaceholder)
                 .padding(.top, 8).padding(.bottom, 8)
-                .sidebarPlainRow()
-            // The mode switcher rides as a list row (rather than pinned in the VStack above) so
-            // it scrolls away with the content. Like the search bar, it takes no horizontal row
-            // inset of its own, so its edges span the full row width and line up with the
-            // divider lines below.
             SidebarModeSwitcher(
                 mode: sidebarMode,
                 deadlocked: !store.deadlockedSessions.isEmpty,
                 needsReview: store.needsYourReviewBadgeCount
             ) { selectMode($0) }
                 .padding(.top, 2).padding(.bottom, 8)
-                .sidebarPlainRow()
-            // Everything below the switcher belongs to the selected tab — the tabs own the whole
-            // column, not just a block at the top. All three feed this one List: that's what keeps
-            // their rows on the flush-edge `.sidebar` layout and keeps `.swipeActions` working
-            // (those bind only to direct List rows). A tab NEVER wraps its body in a ScrollView.
-            // A `Group` so the swap's offset/fade reaches every row the selected tab emits — the
-            // modifiers propagate into each child rather than wrapping them in a container, so
-            // the rows stay direct List rows (swipe actions and `.sidebar` insets depend on it)
-            // and the whole column travels as one.
-            Group {
-                switch visibleSidebarMode {
-                case .sessions:
-                    sessionsTab
-                case .version:
-                    versionTab
-                case .control:
-                    SidebarControlPanel(query: searchText)
+        }
+        .padding(.horizontal, SidebarRowMetrics.listSafeAreaInset)
+    }
+
+    /// The three tabs laid out side by side, with one animated offset sliding the column across
+    /// them — a carousel, and the whole point of the per-tab Lists.
+    ///
+    /// The offset is the *only* thing that moves: all three tabs stay mounted, so a swap builds
+    /// and destroys nothing and there's no relayout to hitch on. Earlier attempts kept every tab
+    /// in one shared List, which left only one tab in existence at a time — a "slide" there could
+    /// only be fade out → tear the list down → rebuild → fade in, and the rebuild was the stutter.
+    ///
+    /// `.animation(_:value:)` rather than `withAnimation`: it compares `sidebarMode` across
+    /// renders, so it animates even though that value derives from `@AppStorage`, whose defaults
+    /// write republishes outside any transaction `withAnimation` could open. Keying it to
+    /// `sidebarMode` alone also leaves column *resizes* unanimated, which is what you want — the
+    /// offset must track a drag exactly, not chase it.
+    private var sidebarCarousel: some View {
+        GeometryReader { geo in
+            HStack(spacing: 0) {
+                ForEach(SidebarMode.allCases) { mode in
+                    tabList(mode).frame(width: geo.size.width)
                 }
             }
-            .offset(x: tabSlideOffset)
-            .opacity(tabSlideOpacity)
+            .offset(x: -CGFloat(sidebarMode.order) * geo.size.width)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.28), value: sidebarMode)
         }
-        // Rows leaving toward a column edge would otherwise be drawn outside the sidebar and over
-        // the detail pane for the length of the slide.
+        // The two tabs either side of the visible one would otherwise paint across the detail pane.
         .clipped()
+    }
+
+    /// One tab's List. Every tab emits its rows directly into its own list here — never into a
+    /// nested ScrollView — which is what keeps `.swipeActions` bound and the flush-edge `.sidebar`
+    /// layout intact.
+    @ViewBuilder
+    private func tabList(_ mode: SidebarMode) -> some View {
+        // We drive selection manually (tap sets `openSessionID`) and draw our own
+        // gray highlight via `.listRowBackground` below, rather than binding
+        // `List(selection:)`. On macOS the built-in sidebar selection paints a
+        // capsule in the *system* accent color (a saturated blue), which `.tint`
+        // cannot override and which drowns out each row's status dot and icons.
+        List {
+            switch mode {
+            case .sessions:
+                sessionsTab
+            case .version:
+                versionTab
+            case .control:
+                SidebarControlPanel(query: searchText)
+            }
+        }
         // Pin the sidebar list style: the List used to be the split view's column root
-        // (which applied `.sidebar` automatically), but nesting it under the mode switcher
+        // (which applied `.sidebar` automatically), but nesting it under the header
         // would otherwise drop it to the default inset style and break the flush-edge,
         // flat-row layout the comments below depend on.
         .listStyle(.sidebar)
@@ -713,12 +646,13 @@ struct RootView: View {
         // Kill the list's elastic overscroll: the top rubber-band bounce is a relayout that
         // makes the unified toolbar's Liquid Glass momentarily re-sample the BuildBanner beneath
         // it, flashing the toolbar buttons the banner tint on scroll-up (see the configurator).
+        // One of these per tab now — the configurator handles all three scroll views.
         .background { SidebarScrollElasticityConfigurator() }
     }
 
     /// The Sessions tab's per-project chat tree, below its Recents block: every project on the
-    /// mesh with its live chats, then the archived projects. Rows flow into `sidebarList`'s List
-    /// exactly as before — this is a `@ViewBuilder` split for legibility, not a container.
+    /// mesh with its live chats, then the archived projects. Rows flow into the Sessions tab's
+    /// List exactly as before — this is a `@ViewBuilder` split for legibility, not a container.
     @ViewBuilder
     private var projectTree: some View {
         if store.sidebarProjects.isEmpty {

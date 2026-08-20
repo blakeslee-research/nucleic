@@ -3,8 +3,8 @@ import NucleicCore
 
 /// The sidebar's **Control** tab (see `SidebarMode`): the machine and the Nucleic Control
 /// subsystem, in one column. It owns the whole sidebar below the switcher while selected, so it
-/// emits ordinary full-height List rows into `RootView.sidebarList` — never its own ScrollView —
-/// and never caps its height. Sections, in order:
+/// emits ordinary full-height List rows into its own carousel list (`RootView.tabList(_:)`) —
+/// never its own ScrollView — and never caps its height. Sections, in order:
 ///
 ///  1. **Hydrangea** — reach, held work, and the machines the mesh reaches (`SidebarHydrangeaSection`).
 ///  2. **Virtual Machines** — one row per live guest, with Observe/Stop and tap-to-open meters.

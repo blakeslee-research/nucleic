@@ -20,9 +20,9 @@ import NucleicCore
 //     the interesting half testable without a `GitHubPullRequest` (which is `Decodable`-only and
 //     has no public memberwise init) and lets `RootView` reuse the same rule for the tab badge.
 //
-// Like the other tabs, this one owns the whole column and emits ordinary List rows into
-// `RootView.sidebarList` — never its own ScrollView — and prefixes every row identity with
-// `version` so nothing collides with the Sessions or Control rows sharing that List.
+// Like the other tabs, this one owns the whole column and emits ordinary List rows into its own
+// carousel list (`RootView.tabList(_:)`) — never its own ScrollView — and prefixes every row
+// identity with `version` so nothing collides with the Sessions or Control rows beside it.
 
 // MARK: - Grouping model (pure)
 
