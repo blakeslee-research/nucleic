@@ -682,7 +682,7 @@ struct RootView: View {
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
                 if sessions.isEmpty && !searching {
-                    Text("No chats yet").font(.caption).foregroundStyle(AppTheme.softText)
+                    Text("No active chats").font(.caption).foregroundStyle(AppTheme.softText)
                 }
                 // Collapsed projects show only their top few chats — plus any chat whose agent
                 // is mid-turn, which the fold never hides (see `sidebarCollapsedRows`). The
