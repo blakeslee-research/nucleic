@@ -1,3 +1,4 @@
+import Dispatch
 import SwiftUI
 
 // Shared section chrome for the sidebar's three tabs — Sessions, Version, and Control — so they
@@ -13,6 +14,24 @@ import SwiftUI
 // eight session cards with a bottom fade, from when the modes only swapped a block at the top of
 // the column. The tabs own the whole column now, so nothing is capped and nothing nests a scroll
 // view — that type, its `SidebarPanePlaceholder`, and its `BottomFadeMask` are gone with it.
+
+/// Runs a state change that opens an alert/sheet/dialog *after* the context menu that asked for it
+/// has finished tearing down.
+///
+/// Flipping the presentation state straight from a `contextMenu` button lands while AppKit is
+/// still dismissing the NSMenu, and a window-modal presentation begun against that window is
+/// silently dropped. The binding stays true, so nothing appears until some *other* presentation
+/// churns this window's presentation machinery and flushes the pending one: right-click →
+/// "Rename" does nothing, then the chat header's "Rename" opens its own alert, and dismissing that
+/// finally surfaces the sidebar's. One main-loop hop puts the mutation after the menu is gone, so
+/// the popup shows on the first ask.
+///
+/// Shared by every sidebar tab (Sessions' rename/delete, Version's branch delete) — the gotcha is
+/// the same wherever a right-click opens a dialog.
+@MainActor
+func afterContextMenuDismissal(_ mutate: @escaping @MainActor () -> Void) {
+    DispatchQueue.main.async { MainActor.assumeIsolated(mutate) }
+}
 
 /// Strips a sidebar List row down to bare content: no row insets (the tab's own 8pt content
 /// inset lines rows up with the session rows), no row fill, no separator. The one place this

@@ -4,7 +4,8 @@ import NucleicCore
 
 // The sidebar's **Version** tab (see `SidebarMode`): every project's git picture in one column —
 // what's waiting on you, what came back to you, what's ready to land, and what's merely in flight,
-// over the plain local branch list underneath.
+// over the local branch list underneath — folded to the default branch plus the five most recently
+// changed, and opened on request (`VersionBranchFold`).
 //
 // Two rules shape the whole file:
 //
@@ -247,6 +248,8 @@ struct VersionSessionLink: Equatable, Sendable {
 /// The per-project facts that only git and the session store know — loaded asynchronously, unlike
 /// the GitHub snapshot the store polls for us.
 struct VersionProjectLocalState: Equatable, Sendable {
+    /// Local branch names, most recently committed-to first (`AppStore.branchesByRecency(in:)`).
+    /// The order matters: it's what `VersionBranchFold` folds against.
     var branches: [String] = []
     /// Sessions with a branch, keyed by branch name; the most recently updated session wins a
     /// branch two chats share.
@@ -295,6 +298,8 @@ struct VersionPRRow: Identifiable {
 /// One local-branch row. Present for every checkout, GitHub or not — this is the tab's floor.
 struct VersionBranchRow: Identifiable {
     var root: String
+    /// The project this branch lives in — what the row's Delete action needs to reach git.
+    var projectID: ProjectID
     var name: String
     var isDefault: Bool
     var session: VersionSessionLink?
@@ -303,6 +308,26 @@ struct VersionBranchRow: Identifiable {
 
     func matches(_ query: SearchQuery) -> Bool {
         query.isEmpty || query.matches(name) || query.matches(session?.title ?? "")
+    }
+}
+
+/// How the branch list folds. Pure, like the grouping rules above, so the collapsed head can be
+/// checked without a checkout.
+///
+/// A long-lived repo accumulates dozens of branches nobody is thinking about, and the tab's whole
+/// job is to show what's live — so the list arrives collapsed and opens on request.
+enum VersionBranchFold {
+    /// Rows a collapsed list shows: the default branch plus the five branches under it.
+    static let collapsedLimit = 6
+
+    /// Default branch first, then git's recency order untouched.
+    ///
+    /// The default is lifted out of the list rather than sorted against it: it anchors the section
+    /// (it's what every new worktree branches from), and on a repo where all the work happens on
+    /// side branches its own commit date would otherwise bury it past the fold.
+    static func order(_ recencyOrdered: [String], defaultBranch: String) -> [String] {
+        guard recencyOrdered.contains(defaultBranch) else { return recencyOrdered }
+        return [defaultBranch] + recencyOrdered.filter { $0 != defaultBranch }
     }
 }
 
@@ -326,6 +351,9 @@ struct VersionPanelView: View {
     /// `localState` is assigned — same guard `ProjectPullRequestsView.load()` uses, so a slow join
     /// that's already been superseded by a newer one can never clobber it landing second.
     @State private var loadGeneration = 0
+    /// Roots whose branch list the user has opened past `VersionBranchFold.collapsedLimit`.
+    /// Absent means collapsed, so every project starts folded and nothing ever folds itself back.
+    @State private var expandedBranches: Set<String> = []
 
     var body: some View {
         headerRow
@@ -439,10 +467,19 @@ struct VersionPanelView: View {
                 }
             }
             if !branches.isEmpty {
+                // A search overrides the fold entirely, the same way the Sessions tab's per-project
+                // collapse does: a query is a request to see the matches, not a subset of them.
+                let collapsed = q.isEmpty && !expandedBranches.contains(root)
+                let shown = collapsed
+                    ? Array(branches.prefix(VersionBranchFold.collapsedLimit)) : branches
                 groupTitle(
                     root: root, id: "branches", title: "Local branches", count: branches.count,
-                    help: "Every branch in this checkout, default first")
-                ForEach(branches) { branchRow($0) }
+                    help: "Every branch in this checkout, default first then most recently changed")
+                ForEach(shown) { branchRow($0) }
+                if q.isEmpty, branches.count > VersionBranchFold.collapsedLimit {
+                    branchFoldToggle(
+                        root: root, hidden: branches.count - shown.count, collapsed: collapsed)
+                }
             }
             if q.isEmpty, prs.isEmpty, branches.isEmpty {
                 note(
@@ -503,26 +540,24 @@ struct VersionPanelView: View {
         return state.numberLinks[pull.number]
     }
 
-    /// Local branches, default first then alphabetical. The floor of the tab: available from git
-    /// alone, so a checkout with no forge at all still has something true to show.
+    /// Local branches, default first then most recently changed (`VersionBranchFold.order`). The
+    /// floor of the tab: available from git alone, so a checkout with no forge at all still has
+    /// something true to show.
     ///
-    /// Deliberately no ahead/behind counts — `AppStore.branches(in:)` reads names only, and a
-    /// per-branch upstream walk is not something to run on every sidebar render. An "Unpushed"
-    /// group would be a claim this data can't support.
+    /// Deliberately no ahead/behind counts — `AppStore.branchesByRecency(in:)` reads names and
+    /// commit dates only, and a per-branch upstream walk is not something to run on every sidebar
+    /// render. An "Unpushed" group would be a claim this data can't support.
     private func branchRows(
         root: String, project: Project, state: VersionProjectLocalState?
     ) -> [VersionBranchRow] {
         guard let state, !state.branches.isEmpty else { return [] }
         let fallback = project.defaultBranch.value
         let defaultBranch = state.defaultBranch.isEmpty ? fallback : state.defaultBranch
-        return state.branches
-            .sorted { lhs, rhs in
-                if (lhs == defaultBranch) != (rhs == defaultBranch) { return lhs == defaultBranch }
-                return lhs.localizedStandardCompare(rhs) == .orderedAscending
-            }
+        return VersionBranchFold.order(state.branches, defaultBranch: defaultBranch)
             .map {
                 VersionBranchRow(
-                    root: root, name: $0, isDefault: $0 == defaultBranch, session: state.links[$0])
+                    root: root, projectID: project.id, name: $0, isDefault: $0 == defaultBranch,
+                    session: state.links[$0])
             }
     }
 
@@ -651,7 +686,9 @@ struct VersionPanelView: View {
             if let url = item.pull.htmlURL.flatMap(URL.init(string:)) {
                 Button("Open in Browser", systemImage: "safari") { NSWorkspace.shared.open(url) }
             }
-            Button("Copy Branch Name", systemImage: "doc.on.doc") { copy(item.pull.head.ref) }
+            Button("Copy Branch Name", systemImage: "doc.on.doc") {
+                copyToPasteboard(item.pull.head.ref)
+            }
             if let session = item.session {
                 Button("Open Chat", systemImage: "bubble.left.and.bubble.right") {
                     store.openSessionID = session.sessionID
@@ -667,35 +704,40 @@ struct VersionPanelView: View {
     }
 
     private func branchRow(_ item: VersionBranchRow) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: "arrow.triangle.branch")
-                .font(.caption).foregroundStyle(AppTheme.softText)
-            VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: 4) {
-                    Text(item.name)
-                        .font(.callout).lineLimit(1).truncationMode(.middle)
-                    if item.isDefault { GitHubPill(text: "default") }
-                    Spacer(minLength: 0)
-                }
-                if let session = item.session {
-                    Text(session.title)
-                        .font(.caption2).foregroundStyle(AppTheme.softText).lineLimit(1)
-                }
+        VersionBranchRowView(item: item, onDeleted: { reloadToken += 1 })
+            .sidebarPlainRow()
+            .id(item.id)
+    }
+
+    /// Footer disclosure that opens a project's branch list past the fold (and closes it again).
+    /// Mirrors the Sessions tab's `collapseToggle` chevron-and-caption styling — same gesture, same
+    /// wording — so the two tabs' folds read as one idea.
+    private func branchFoldToggle(root: String, hidden: Int, collapsed: Bool) -> some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.22)) {
+                if collapsed { expandedBranches.insert(root) } else { expandedBranches.remove(root) }
             }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(AppTheme.softText)
+                    .rotationEffect(.degrees(collapsed ? 0 : 90))
+                    .frame(width: 8, alignment: .leading)
+                Text(collapsed ? "Show \(hidden) more" : "Show less")
+                    .font(.caption)
+                    .foregroundStyle(AppTheme.softText)
+                Spacer(minLength: 0)
+            }
+            .contentShape(Rectangle())
         }
-        .padding(.vertical, 4).padding(.horizontal, 6)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            // A branch with a chat on it opens that chat; a bare branch has nothing to open, so
-            // the tap does nothing rather than navigating somewhere arbitrary.
-            if let session = item.session { store.openSessionID = session.sessionID }
-        }
-        .contextMenu {
-            Button("Copy Branch Name", systemImage: "doc.on.doc") { copy(item.name) }
-        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 8).padding(.vertical, 4)
+        .help(collapsed
+            ? "Show every local branch in this checkout"
+            : "Keep only the default branch and the five most recently changed")
         .sidebarPlainRow()
-        .id(item.id)
+        .id("version.branches.more.\(root)")
     }
 
     private func helpText(_ item: VersionPRRow) -> String {
@@ -779,7 +821,7 @@ struct VersionPanelView: View {
         var next: [ProjectID: VersionProjectLocalState] = [:]
         for summary in store.sidebarProjects where !summary.isRemote {
             guard let project = store.project(summary.id) else { continue }
-            let branches = await store.branches(in: project)
+            let branches = await store.branchesByRecency(in: project)
             let sessions = await store.sessions(for: project.id)
             let forgeID = await store.forgeRepoID(root: project.rootPath)
             if Task.isCancelled { return }
@@ -847,9 +889,115 @@ struct VersionPanelView: View {
         return total
     }
 
-    private func copy(_ string: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(string, forType: .string)
+}
+
+/// Shared by the tab's PR rows and its branch rows, which are separate views.
+private func copyToPasteboard(_ string: String) {
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(string, forType: .string)
+}
+
+/// One local-branch row.
+///
+/// Its own view rather than another builder on the tab because the delete confirmation is per-row
+/// state: a single dialog hoisted onto `VersionPanelView` would be evaluated by every branch row at
+/// once, and hanging it on the header row instead would put it on a row the sidebar List is free to
+/// recycle away the moment the user scrolls to the branch they right-clicked.
+private struct VersionBranchRowView: View {
+    let item: VersionBranchRow
+    /// Bumps the tab's reload token so the list re-reads git after a branch goes.
+    let onDeleted: @MainActor () -> Void
+
+    @Environment(AppStore.self) private var store
+
+    /// Which question is on screen. Two steps rather than one: `git branch -d` refuses a branch
+    /// whose commits aren't merged anywhere, and only then is the user asked to force it — so
+    /// nobody is offered "this destroys commits" for the ordinary case where it doesn't.
+    private enum Confirmation { case delete, force }
+
+    @State private var confirming: Confirmation?
+    @State private var deleting = false
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "arrow.triangle.branch")
+                .font(.caption).foregroundStyle(AppTheme.softText)
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 4) {
+                    Text(item.name)
+                        .font(.callout).lineLimit(1).truncationMode(.middle)
+                    if item.isDefault { GitHubPill(text: "default") }
+                    Spacer(minLength: 0)
+                }
+                if let session = item.session {
+                    Text(session.title)
+                        .font(.caption2).foregroundStyle(AppTheme.softText).lineLimit(1)
+                }
+            }
+        }
+        .padding(.vertical, 4).padding(.horizontal, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            // A branch with a chat on it opens that chat; a bare branch has nothing to open, so
+            // the tap does nothing rather than navigating somewhere arbitrary.
+            if let session = item.session { store.openSessionID = session.sessionID }
+        }
+        .contextMenu {
+            Button("Copy Branch Name", systemImage: "doc.on.doc") { copyToPasteboard(item.name) }
+            if !item.isDefault {
+                Divider()
+                Button(role: .destructive) {
+                    // Straight from the menu the dialog would never appear — see
+                    // `afterContextMenuDismissal`.
+                    afterContextMenuDismissal { confirming = .delete }
+                } label: {
+                    Label("Delete Branch…", systemImage: "trash")
+                }
+                .disabled(deleting)
+            }
+        }
+        .confirmationDialog(
+            confirming == .force
+                ? "“\(item.name)” isn't fully merged. Delete it anyway?"
+                : "Delete branch “\(item.name)”?",
+            isPresented: .init(
+                get: { confirming != nil }, set: { if !$0 { confirming = nil } }),
+            titleVisibility: .visible
+        ) {
+            let force = confirming == .force
+            Button(force ? "Delete Anyway" : "Delete Branch", role: .destructive) {
+                confirming = nil
+                delete(force: force)
+            }
+            Button("Cancel", role: .cancel) { confirming = nil }
+        } message: {
+            if confirming == .force {
+                Text("Its commits aren't on any other branch, so deleting it drops them.")
+            } else if let session = item.session {
+                Text("Deletes the local branch only — the remote copy is untouched. “\(session.title)” is on this branch, so git refuses while its worktree is checked out.")
+            } else {
+                Text("Deletes the local branch from this checkout. The remote copy, if there is one, is untouched.")
+            }
+        }
+    }
+
+    private func delete(force: Bool) {
+        guard !deleting, let project = store.project(item.projectID) else { return }
+        deleting = true
+        Task {
+            switch await store.deleteLocalBranch(item.name, in: project, force: force) {
+            case .deleted:
+                onDeleted()
+            case .notMerged:
+                // Ask again with the honest stakes. The dialog re-presents cleanly here because
+                // this lands a turn after the first one closed, not inside its dismissal.
+                confirming = .force
+            case .failed(let message):
+                store.lastError = message
+            }
+            deleting = false
+        }
     }
 }
 

@@ -5721,12 +5721,64 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// Local branches in a project's repo, for the new-chat base-branch selector.
     /// Falls back to the project's default branch on any error.
     public func branches(in project: Project) async -> [String] {
-        let result = try? await GitRunner().run(
-            ["for-each-ref", "--format=%(refname:short)", "refs/heads"], in: project.rootPath)
+        await branchNames(in: project, sort: nil)
+    }
+
+    /// Local branches with the most recently committed-to first — the order the Version tab's
+    /// branch list folds against, so the handful it keeps while collapsed is "what I've been
+    /// working on" rather than whatever happens to sort first by name.
+    public func branchesByRecency(in project: Project) async -> [String] {
+        await branchNames(in: project, sort: "-committerdate")
+    }
+
+    private func branchNames(in project: Project, sort: String?) async -> [String] {
+        var args = ["for-each-ref", "--format=%(refname:short)"]
+        if let sort { args.append("--sort=\(sort)") }
+        args.append("refs/heads")
+        let result = try? await GitRunner().run(args, in: project.rootPath)
         let names = (result?.stdout ?? "")
             .split(whereSeparator: \.isNewline).map(String.init)
             .filter { !$0.isEmpty }
         return names.isEmpty ? [project.defaultBranch.value] : names
+    }
+
+    /// What became of a `deleteLocalBranch` attempt.
+    public enum LocalBranchDeleteOutcome: Sendable, Equatable {
+        /// The branch is gone.
+        case deleted
+        /// `git branch -d` refused because the branch's commits aren't merged anywhere. Only a
+        /// forced delete takes it, and that drops those commits — so the caller has to ask again.
+        case notMerged
+        /// Git refused for another reason — typically the branch is checked out in a worktree,
+        /// which is exactly the case forcing would *not* fix. Carries git's own words.
+        case failed(String)
+    }
+
+    /// Delete one local branch from a project's checkout — the Version tab's branch context menu.
+    ///
+    /// `force` is `git branch -D` rather than `-d`: it deletes the branch whether or not its
+    /// commits landed anywhere. It is only ever passed after a plain delete came back
+    /// `.notMerged`, so the user is told what they're dropping before it happens.
+    ///
+    /// The project's default branch is refused outright: every worktree this project creates
+    /// branches from it, and nothing in the app puts it back.
+    public func deleteLocalBranch(
+        _ name: String, in project: Project, force: Bool = false
+    ) async -> LocalBranchDeleteOutcome {
+        let branch = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !branch.isEmpty else { return .failed("No branch name.") }
+        guard branch != project.defaultBranch.value else {
+            return .failed("“\(branch)” is this project's default branch.")
+        }
+        guard let result = try? await GitRunner().run(
+            ["branch", force ? "-D" : "-d", branch], in: project.rootPath)
+        else { return .failed("Couldn't run git in \(project.rootPath).") }
+        if result.ok { return .deleted }
+        let stderr = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        // git's wording for the unmerged refusal — the one failure a forced delete resolves.
+        if !force, stderr.localizedCaseInsensitiveContains("not fully merged") { return .notMerged }
+        return .failed(stderr.isEmpty
+            ? "git branch -\(force ? "D" : "d") \(branch) failed." : stderr)
     }
 
     /// The project whose full pull-request browser the detail pane is showing, or `nil`. Identity
