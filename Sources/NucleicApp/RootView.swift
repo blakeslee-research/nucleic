@@ -1891,7 +1891,8 @@ extension SessionStatus {
     }
 }
 
-private struct WindowToolbarSurface: ViewModifier {
+/// Shared window-toolbar treatment for the main and Settings windows.
+struct WindowToolbarSurface: ViewModifier {
     let fullGlass: Bool
 
     @ViewBuilder
@@ -1911,7 +1912,7 @@ private struct WindowToolbarSurface: ViewModifier {
 /// detail pane joins it only in Full Glass mode (see `DetailSurface`), and otherwise keeps
 /// an opaque `AppTheme.background` fill of its own. Matches the Settings window, which is
 /// non-opaque for the same reason.
-private struct WindowTranslucencyConfigurator: NSViewRepresentable {
+struct WindowTranslucencyConfigurator: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView { NSView() }
 
     func updateNSView(_ nsView: NSView, context: Context) {

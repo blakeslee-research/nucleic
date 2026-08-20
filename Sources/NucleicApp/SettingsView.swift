@@ -13,6 +13,7 @@ struct SettingsView: View {
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.dark.rawValue
     @AppStorage(HighContrast.enabledKey) private var highContrast = false
     @AppStorage(AppTextSize.storageKey) private var textSizeRaw = AppTextSize.medium.rawValue
+    @AppStorage(UltraGlass.enabledKey) private var ultraGlass = false
     /// Persists the last-open pane so reopening Settings returns you where you left off.
     @AppStorage("nucleic.settings.selectedPane") private var storedPane = SettingsPane.general.rawValue
 
@@ -59,6 +60,15 @@ struct SettingsView: View {
             // Settings should always show its sidebar: drop the manual collapse control, and pin the
             // AppKit split-view item open so a narrow window can't auto-collapse it either.
             .toolbar(removing: .sidebarToggle)
+            // Match the main window's sidebar: a behind-window material, gently washed with the
+            // app's sidebar tone, rather than the system's opaque source-list color.
+            .background {
+                ZStack {
+                    WindowGlassBackground()
+                    AppTheme.sidebar.opacity(0.55)
+                }
+                .ignoresSafeArea()
+            }
             .background { SidebarColumnConfigurator(controller: sidebarColumn) }
         } detail: {
             // Keep the window compact even for the large infrastructure panes. `Form` does not
@@ -70,6 +80,9 @@ struct SettingsView: View {
             VStack(spacing: 0) {
                 ScrollView(.vertical) {
                     detailPane
+                        // `Form` is scrollable on macOS too. Hide its system-colored canvas so
+                        // it reveals the stationary root detail surface behind it.
+                        .scrollContentBackground(.hidden)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .scrollContentBackground(.hidden)
@@ -78,6 +91,9 @@ struct SettingsView: View {
             .background { DetailSurface().ignoresSafeArea() }
         }
         .navigationSplitViewStyle(.balanced)
+        .modifier(WindowToolbarSurface(fullGlass: ultraGlass))
+        .background { ToolbarGlassKeeper() }
+        .background { WindowTranslucencyConfigurator() }
         // Fixed overall width so the settings window can't be resized narrow (which is what
         // drove the sidebar's auto-collapse). Its height is set from the visible screen in
         // `SettingsWindowConfigurator`, so it never grows beyond the available workspace.
