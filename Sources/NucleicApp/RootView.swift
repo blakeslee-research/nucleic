@@ -76,17 +76,26 @@ struct RootView: View {
     /// Driven by `SidebarModeSwitcher` and persisted, so the column comes back where it was left.
     /// Stored as the raw string; `sidebarMode` below tolerates a value this build doesn't know.
     @AppStorage("nucleic.sidebar.mode") private var sidebarModeRaw = SidebarMode.sessions.rawValue
-    /// Which way the column slides on the next tab swap: `true` when the tab tapped sits to the
-    /// right of the current one, so the incoming content enters from the trailing edge.
-    @State private var sidebarSlideForward = true
-    /// True only for the duration of a tab swap. Rows that carry their own transition for a
-    /// *within-tab* change (Recent's expand/collapse) consult this so they slide with the column
-    /// during a swap instead of fading out of step with their neighbors.
-    @State private var switchingSidebarMode = false
+    /// Which tab's rows are *currently drawn* in the list. It lags `sidebarMode` for the length of
+    /// a swap: the outgoing tab slides off before this catches up and the new one slides on. `nil`
+    /// means "whatever is selected" — the steady state, and what every launch starts in.
+    @State private var renderedSidebarMode: SidebarMode?
+    /// The tab content's horizontal travel, animated by `selectMode` to slide the column, and its
+    /// paired fade. Plain `@State` on purpose: these animate as ordinary value changes, which a
+    /// `.sidebar` List honors on its rows (row insertion/removal *transitions* it largely ignores).
+    @State private var tabSlideOffset: CGFloat = 0
+    @State private var tabSlideOpacity: Double = 1
+    /// The in-flight swap, cancelled when a second tab is tapped mid-slide so the two runs can't
+    /// interleave and strand the column offset or half-faded.
+    @State private var tabSwapTask: Task<Void, Never>?
 
     /// The selected tab, falling back to Sessions for an unrecognized stored value (a mode this
     /// build has dropped, or one written by a newer build).
     private var sidebarMode: SidebarMode { SidebarMode(rawValue: sidebarModeRaw) ?? .sessions }
+
+    /// The tab whose rows the list actually shows this frame — the selected one except while a
+    /// swap is sliding the previous tab out.
+    private var visibleSidebarMode: SidebarMode { renderedSidebarMode ?? sidebarMode }
 
     private var appearance: AppAppearance { AppAppearance(rawValue: appearanceRaw) ?? .dark }
     private var textSize: AppTextSize { AppTextSize(rawValue: textSizeRaw) ?? .medium }
@@ -491,44 +500,65 @@ struct RootView: View {
         }
     }
 
-    /// Switch the sidebar column to `newMode`, animating the switcher's pill and the swap of
-    /// everything beneath it. The column slides *sideways*, in the direction of the tab you
-    /// tapped: the outgoing content leaves toward the tab you came from and the new content
-    /// enters from the side its segment sits on, so the swap reads as paging across the switcher
-    /// rather than as content popping in place. (A vertical `.move(edge:.top)` was the earlier
-    /// try and read as the list scrolling, since a tab owns the whole column.) Honors Reduce
-    /// Motion by swapping outright.
+    /// Switch the sidebar column to `newMode`, sliding everything beneath the switcher sideways in
+    /// the direction of the tab you tapped: the outgoing content leaves toward the tab you came
+    /// from, then the new content enters from the side its own segment sits on. The swap reads as
+    /// paging across the switcher rather than as content popping in place. (A vertical
+    /// `.move(edge:.top)` was an earlier try and read as the list scrolling, since a tab owns the
+    /// whole column.) Honors Reduce Motion by swapping outright.
+    ///
+    /// The motion is an animated **offset**, not a row transition, and the two halves are two
+    /// explicit steps rather than one insertion/removal. Both are forced by where this content
+    /// lives: a `.sidebar` List, whose rows ignore `.transition` in practice, and whose selected
+    /// tab hangs off `@AppStorage` — a defaults write republishes outside whatever transaction
+    /// `withAnimation` opened, so an animation wrapped around it is simply dropped. Offsets on
+    /// `@State` sidestep both. `renderedSidebarMode` is what holds the old rows on screen for the
+    /// first half, since `sidebarModeRaw` has to change immediately to keep the switcher's pill,
+    /// the search placeholder, and the Control tab's poll gate in step with the tap.
     private func selectMode(_ newMode: SidebarMode) {
         guard newMode != sidebarMode else { return }
-        if reduceMotion {
+        guard !reduceMotion else {
+            tabSwapTask?.cancel()
+            renderedSidebarMode = nil
+            tabSlideOffset = 0
+            tabSlideOpacity = 1
             sidebarModeRaw = newMode.rawValue
-        } else {
-            sidebarSlideForward = newMode.order > sidebarMode.order
-            switchingSidebarMode = true
-            withAnimation(.easeInOut(duration: 0.24)) {
-                sidebarModeRaw = newMode.rawValue
+            return
+        }
+        // Both of these read `visibleSidebarMode`, not `sidebarMode`: on a second tap that lands
+        // mid-slide the selected tab has already moved on, and holding *it* would pop the column
+        // to a tab that never finished arriving. What's on screen is what slides out.
+        let forward = newMode.order > visibleSidebarMode.order
+        // Hold the outgoing tab's rows while `sidebarModeRaw` moves on ahead of them.
+        renderedSidebarMode = visibleSidebarMode
+        sidebarModeRaw = newMode.rawValue
+
+        tabSwapTask?.cancel()
+        tabSwapTask = Task { @MainActor in
+            withAnimation(.easeIn(duration: 0.12)) {
+                tabSlideOffset = forward ? -Self.tabSlideTravel : Self.tabSlideTravel
+                tabSlideOpacity = 0
             }
-            // Release the flag once the swap's transitions have run, so Recent's expand/collapse
-            // goes back to its own crossfade. Slightly past the animation so a row that starts
-            // late still resolves the slide.
-            Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(300))
-                switchingSidebarMode = false
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled else { return }
+            // Swap the rows with the column parked off the *far* edge and animations suppressed,
+            // so the exchange itself is invisible and only the travel reads.
+            var instant = Transaction()
+            instant.disablesAnimations = true
+            withTransaction(instant) {
+                renderedSidebarMode = nil
+                tabSlideOffset = forward ? Self.tabSlideTravel : -Self.tabSlideTravel
+            }
+            withAnimation(.easeOut(duration: 0.18)) {
+                tabSlideOffset = 0
+                tabSlideOpacity = 1
             }
         }
     }
 
-    /// The transition each row of the selected tab carries during a swap: a sideways slide paired
-    /// with a fade, asymmetric so both halves travel the same direction. `.identity` under Reduce
-    /// Motion, which leaves the swap instant.
-    private var sidebarModeTransition: AnyTransition {
-        guard !reduceMotion else { return .identity }
-        let incoming: Edge = sidebarSlideForward ? .trailing : .leading
-        let outgoing: Edge = sidebarSlideForward ? .leading : .trailing
-        return .asymmetric(
-            insertion: .move(edge: incoming).combined(with: .opacity),
-            removal: .move(edge: outgoing).combined(with: .opacity))
-    }
+    /// How far the column travels on a tab swap. Far enough to read as movement, short enough that
+    /// the rows don't visibly strand themselves against the column edge before the fade covers it.
+    private static let tabSlideTravel: CGFloat = 26
 
     /// The **Sessions** tab: a collapsible cross-project Recent pseudo-project, then the
     /// per-project chat tree.
@@ -579,10 +609,7 @@ struct RootView: View {
             // would make SwiftUI recycle the wrong row.
             ForEach(recents, id: \.recentsRowID) { summary in
                 recentsRow(summary)
-                    // A crossfade for the disclosure's own expand/collapse, but the column's
-                    // slide during a tab swap: an inner transition wins over the outer one, so
-                    // without this these rows would fade while every row around them slid.
-                    .transition(switchingSidebarMode ? sidebarModeTransition : .opacity)
+                    .transition(.opacity)
             }
         }
         Rectangle()
@@ -636,12 +663,12 @@ struct RootView: View {
             // column, not just a block at the top. All three feed this one List: that's what keeps
             // their rows on the flush-edge `.sidebar` layout and keeps `.swipeActions` working
             // (those bind only to direct List rows). A tab NEVER wraps its body in a ScrollView.
-            // A `Group` so the one `.transition` reaches every row the selected tab emits — the
-            // modifier propagates into each child rather than wrapping them in a container, so
+            // A `Group` so the swap's offset/fade reaches every row the selected tab emits — the
+            // modifiers propagate into each child rather than wrapping them in a container, so
             // the rows stay direct List rows (swipe actions and `.sidebar` insets depend on it)
-            // and the whole column slides as one.
+            // and the whole column travels as one.
             Group {
-                switch sidebarMode {
+                switch visibleSidebarMode {
                 case .sessions:
                     sessionsTab
                 case .version:
@@ -650,7 +677,8 @@ struct RootView: View {
                     SidebarControlPanel(query: searchText)
                 }
             }
-            .transition(sidebarModeTransition)
+            .offset(x: tabSlideOffset)
+            .opacity(tabSlideOpacity)
         }
         // Rows leaving toward a column edge would otherwise be drawn outside the sidebar and over
         // the detail pane for the length of the slide.
