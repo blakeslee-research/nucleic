@@ -469,14 +469,21 @@ struct VersionPanelView: View {
             if !branches.isEmpty {
                 // A search overrides the fold entirely, the same way the Sessions tab's per-project
                 // collapse does: a query is a request to see the matches, not a subset of them.
+                let foldable = q.isEmpty && branches.count > VersionBranchFold.collapsedLimit
                 let collapsed = q.isEmpty && !expandedBranches.contains(root)
                 let shown = collapsed
                     ? Array(branches.prefix(VersionBranchFold.collapsedLimit)) : branches
                 groupTitle(
                     root: root, id: "branches", title: "Local branches", count: branches.count,
-                    help: "Every branch in this checkout, default first then most recently changed")
+                    help: "Every branch in this checkout, default first then most recently changed"
+                ) {
+                    // An opened list can run past a screenful, which puts the footer's "Show less"
+                    // below the fold it would undo. The header is the one row that stays in view,
+                    // so it carries the way back — and only while there is something to close.
+                    if foldable, !collapsed { branchCollapseButton(root: root) }
+                }
                 ForEach(shown) { branchRow($0) }
-                if q.isEmpty, branches.count > VersionBranchFold.collapsedLimit {
+                if foldable {
                     branchFoldToggle(
                         root: root, hidden: branches.count - shown.count, collapsed: collapsed)
                 }
@@ -709,6 +716,25 @@ struct VersionPanelView: View {
             .id(item.id)
     }
 
+    /// The header's counterpart to `branchFoldToggle`'s "Show less": it only ever closes the list,
+    /// so it is a plain up-chevron caption rather than a rotating disclosure — nothing about it
+    /// should suggest it toggles.
+    private func branchCollapseButton(root: String) -> some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.22)) { expandedBranches.remove(root) }
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: "chevron.up")
+                    .font(.system(size: 8, weight: .semibold))
+                Text("Collapse").font(.caption2)
+            }
+            .foregroundStyle(AppTheme.softText)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Keep only the default branch and the five most recently changed")
+    }
+
     /// Footer disclosure that opens a project's branch list past the fold (and closes it again).
     /// Mirrors the Sessions tab's `collapseToggle` chevron-and-caption styling — same gesture, same
     /// wording — so the two tabs' folds read as one idea.
@@ -760,12 +786,22 @@ struct VersionPanelView: View {
     private func groupTitle(
         root: String, id: String, title: String, count: Int, help: String
     ) -> some View {
+        groupTitle(root: root, id: id, title: title, count: count, help: help) { EmptyView() }
+    }
+
+    /// A group's `TITLE n` line, with an optional control parked at its right edge — the same shape
+    /// `SidebarPaneHeader` uses for its own trailing slot. Only the branch list fills it today.
+    private func groupTitle<Trailing: View>(
+        root: String, id: String, title: String, count: Int, help: String,
+        @ViewBuilder trailing: () -> Trailing
+    ) -> some View {
         HStack(spacing: 4) {
             Text(title.uppercased())
                 .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
             Text("\(count)")
                 .font(.caption2).foregroundStyle(AppTheme.softTextDim)
-            Spacer(minLength: 0)
+            Spacer(minLength: 4)
+            trailing()
         }
         .padding(.horizontal, 8)
         .padding(.top, 10).padding(.bottom, 1)
