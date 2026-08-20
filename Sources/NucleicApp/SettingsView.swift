@@ -305,7 +305,7 @@ private struct SettingsWindowConfigurator: NSViewRepresentable {
         /// Settings should leave enough of the desktop visible to keep its parent context clear,
         /// while its shared detail scroller exposes every control below the fold.
         private static let maximumWindowHeightRatio: CGFloat = 0.8
-        private static let preferredMinimumWindowHeight: CGFloat = 672
+        private static let preferredMinimumWindowHeight: CGFloat = 705.6
         private static let fixedWindowWidth: CGFloat = 840
 
         func adopt(_ window: NSWindow) {
