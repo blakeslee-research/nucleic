@@ -567,9 +567,9 @@ struct RootView: View {
     /// switcher living inside those would slide off-screen during its own transition — the
     /// control you just clicked would be the thing that leaves. So it stays put above them.
     ///
-    /// The horizontal inset is applied by hand here. Inside the List these inherited it from the
-    /// list's `safeAreaPadding`, which is what lined their edges up with the row content, the
-    /// section dividers, and each other; without it the header would sit proud of every row below.
+    /// The horizontal inset is applied by hand here (`SidebarRowMetrics.headerInset`). Inside the
+    /// List these inherited `safeAreaPadding`, *plus* the `.sidebar` style's own row inset —
+    /// matching only the former leaves the header visibly wider than every row below it.
     private var sidebarHeader: some View {
         VStack(spacing: 0) {
             // Typing here filters whichever tab is showing, so the placeholder names what *that*
@@ -583,7 +583,7 @@ struct RootView: View {
             ) { selectMode($0) }
                 .padding(.top, 2).padding(.bottom, 8)
         }
-        .padding(.horizontal, SidebarRowMetrics.listSafeAreaInset)
+        .padding(.horizontal, SidebarRowMetrics.headerInset)
     }
 
     /// The three tabs laid out side by side, with one animated offset sliding the column across
@@ -1591,6 +1591,12 @@ enum SidebarRowMetrics {
     static let rowGap: CGFloat = 1
     /// Matches the corner AppKit rounds the context-menu ring to.
     static let highlightCornerRadius: CGFloat = 8
+    /// The pinned header's horizontal inset (see `RootView.sidebarHeader`). The header sits
+    /// *outside* the tab Lists, so it gets none of the `.sidebar` style's own row inset — with
+    /// only `listSafeAreaInset` it renders wider than every row beneath it. This lines its search
+    /// field and switcher up with the left edge of a selected row's highlight, which is the
+    /// strongest vertical edge in the column.
+    static let headerInset: CGFloat = 8
 
     /// Grows a row-sized highlight out to the cell rect the context-menu ring traces.
     /// `verticalGap` is the row's own outer padding — 0 for a row that adds none.

@@ -72,8 +72,12 @@ struct SidebarModeSwitcher: View {
         HStack(spacing: 2) {
             ForEach(SidebarMode.allCases) { segment($0) }
         }
-        .frame(maxWidth: .infinity)
+        // `.frame(maxWidth: .infinity)` goes *after* the padding, not before it. Before it, the
+        // frame takes the full offered width and then `.padding(3)` grows the box 3pt beyond it on
+        // each side — a bleed the enclosing List row used to clip away, and which paints over the
+        // column's edges now that the switcher is pinned above the lists instead of inside one.
         .padding(3)
+        .frame(maxWidth: .infinity)
         .background(AppTheme.surface, in: .rect(cornerRadius: 9))
         .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(AppTheme.hairline, lineWidth: 1))
     }
@@ -88,14 +92,20 @@ struct SidebarModeSwitcher: View {
                 // land on sub-pixel stem widths once a non-Retina external display scales them,
                 // which reads as a soft blur. A point larger puts them back on a weight the
                 // rasterizer can render crisply, and still sits below the row titles below.
+                // Truncating, not `.fixedSize()`: three labels share a column that narrows to
+                // whatever the user drags it to, and a label that refuses to compress doesn't
+                // shrink the bar — it makes the bar wider than the column it sits in.
                 Text(m.title)
                     .font(.subheadline.weight(.semibold))
                     .lineLimit(1)
-                    .fixedSize()
+                    .truncationMode(.tail)
                 badge(m)
             }
             .padding(.vertical, 5)
-            .padding(.horizontal, 10)
+            // Deliberately tighter than the vertical padding: at a comfortable column width the
+            // segment's `maxWidth: .infinity` frame swallows it and it's invisible, so all it
+            // really sets is how narrow the column can get before the labels start truncating.
+            .padding(.horizontal, 6)
             // Each segment takes an equal share so the bar spans the column, lining its
             // edges up with the session-row members below it.
             .frame(maxWidth: .infinity)
