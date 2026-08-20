@@ -5724,11 +5724,40 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         await branchNames(in: project, sort: nil)
     }
 
-    /// Local branches with the most recently committed-to first — the order the Version tab's
-    /// branch list folds against, so the handful it keeps while collapsed is "what I've been
-    /// working on" rather than whatever happens to sort first by name.
-    public func branchesByRecency(in project: Project) async -> [String] {
-        await branchNames(in: project, sort: "-committerdate")
+    /// One local branch and when its tip commit landed.
+    public struct LocalBranchTip: Sendable, Equatable {
+        public var name: String
+        /// The tip's committer date, or `nil` when the fallback branch is standing in for a
+        /// checkout git couldn't read. Never a guess: absent means unknown, not old.
+        public var committedAt: Date?
+
+        public init(name: String, committedAt: Date? = nil) {
+            self.name = name
+            self.committedAt = committedAt
+        }
+    }
+
+    /// Local branches, newest tip first, each carrying its commit date. The Version tab's fold
+    /// needs the dates as well as the order: it keeps branches touched in the last day rather than
+    /// a fixed count, so a repo where nothing has moved shows only the default branch.
+    public func branchTips(in project: Project) async -> [LocalBranchTip] {
+        // Tab-separated because a ref name can hold neither a tab nor a newline
+        // (`git check-ref-format` rejects every ASCII control character).
+        let result = try? await GitRunner().run(
+            ["for-each-ref", "--format=%(refname:short)%09%(committerdate:unix)",
+             "--sort=-committerdate", "refs/heads"],
+            in: project.rootPath)
+        let tips = (result?.stdout ?? "")
+            .split(whereSeparator: \.isNewline)
+            .compactMap { line -> LocalBranchTip? in
+                let parts = line.split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false)
+                guard let name = parts.first, !name.isEmpty else { return nil }
+                let seconds = parts.count > 1 ? TimeInterval(parts[1]) : nil
+                return LocalBranchTip(
+                    name: String(name),
+                    committedAt: seconds.map { Date(timeIntervalSince1970: $0) })
+            }
+        return tips.isEmpty ? [LocalBranchTip(name: project.defaultBranch.value)] : tips
     }
 
     private func branchNames(in project: Project, sort: String?) async -> [String] {

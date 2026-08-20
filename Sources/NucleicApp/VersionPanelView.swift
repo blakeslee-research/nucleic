@@ -4,8 +4,8 @@ import NucleicCore
 
 // The sidebar's **Version** tab (see `SidebarMode`): every project's git picture in one column —
 // what's waiting on you, what came back to you, what's ready to land, and what's merely in flight,
-// over the local branch list underneath — folded to the default branch plus the five most recently
-// changed, and opened on request (`VersionBranchFold`).
+// over the local branch list underneath — folded to the default branch plus whatever has been
+// worked on in the last day, and opened on request (`VersionBranchFold`).
 //
 // Two rules shape the whole file:
 //
@@ -248,9 +248,13 @@ struct VersionSessionLink: Equatable, Sendable {
 /// The per-project facts that only git and the session store know — loaded asynchronously, unlike
 /// the GitHub snapshot the store polls for us.
 struct VersionProjectLocalState: Equatable, Sendable {
-    /// Local branch names, most recently committed-to first (`AppStore.branchesByRecency(in:)`).
+    /// Local branch names, most recently committed-to first (`AppStore.branchTips(in:)`).
     /// The order matters: it's what `VersionBranchFold` folds against.
     var branches: [String] = []
+    /// When each branch's tip commit landed, from the same read. Half of the fold's activity
+    /// signal (pull-request updates are the other half, and come from the GitHub snapshot);
+    /// a branch missing here is one whose date git didn't give us.
+    var lastCommits: [String: Date] = [:]
     /// Sessions with a branch, keyed by branch name; the most recently updated session wins a
     /// branch two chats share.
     var links: [String: VersionSessionLink] = [:]
@@ -317,8 +321,12 @@ struct VersionBranchRow: Identifiable {
 /// A long-lived repo accumulates dozens of branches nobody is thinking about, and the tab's whole
 /// job is to show what's live — so the list arrives collapsed and opens on request.
 enum VersionBranchFold {
-    /// Rows a collapsed list shows: the default branch plus the five branches under it.
+    /// Rows a collapsed list shows at most: the default branch plus five recently-active branches.
     static let collapsedLimit = 6
+
+    /// How recent a branch's last activity has to be to survive the fold. A day is the span the
+    /// list is trying to answer for — "what am I working on" — and it forgives an overnight gap.
+    static let activityWindow: TimeInterval = 24 * 60 * 60
 
     /// Default branch first, then git's recency order untouched.
     ///
@@ -328,6 +336,41 @@ enum VersionBranchFold {
     static func order(_ recencyOrdered: [String], defaultBranch: String) -> [String] {
         guard recencyOrdered.contains(defaultBranch) else { return recencyOrdered }
         return [defaultBranch] + recencyOrdered.filter { $0 != defaultBranch }
+    }
+}
+
+extension VersionBranchFold {
+    /// What a collapsed list shows, given each branch's last activity: the default branch, which is
+    /// always the section's anchor however stale it is, then every branch touched inside
+    /// `activityWindow` in the order handed in, capped at `collapsedLimit`.
+    ///
+    /// A count alone was the wrong rule. "The five most recent" is five branches whether or not
+    /// anyone has touched the repo this month, so a checkout left alone for a week still opened on
+    /// a list of branches presented as live work. Keying on recency instead means a quiet repo
+    /// collapses to its default branch and nothing else, and a busy one still stops at six rows.
+    ///
+    /// `lastActivity` is a branch name → the newest of its tip commit and any pull-request update on
+    /// it; a branch missing from it has no activity we can date, which is never "recent".
+    static func collapsedHead(
+        _ ordered: [String],
+        defaultBranch: String,
+        lastActivity: [String: Date],
+        now: Date
+    ) -> [String] {
+        let cutoff = now.addingTimeInterval(-activityWindow)
+        var head: [String] = []
+        for name in ordered {
+            guard head.count < collapsedLimit else { break }
+            if name == defaultBranch {
+                head.append(name)
+            } else if let at = lastActivity[name], at >= cutoff {
+                head.append(name)
+            }
+        }
+        // A checkout that doesn't have its default branch and hasn't been touched today would
+        // otherwise collapse to nothing under a header counting branches — keep its newest.
+        if head.isEmpty, let newest = ordered.first { head = [newest] }
+        return head
     }
 }
 
@@ -469,10 +512,17 @@ struct VersionPanelView: View {
             if !branches.isEmpty {
                 // A search overrides the fold entirely, the same way the Sessions tab's per-project
                 // collapse does: a query is a request to see the matches, not a subset of them.
-                let foldable = q.isEmpty && branches.count > VersionBranchFold.collapsedLimit
+                let head = q.isEmpty
+                    ? Set(VersionBranchFold.collapsedHead(
+                        branches.map(\.name),
+                        defaultBranch: branches.first(where: \.isDefault)?.name ?? "",
+                        lastActivity: branchActivity(state: state, snapshot: snapshot),
+                        now: Date()))
+                    : []
+                // `collapsedHead` walks `branches` in order, so filtering by it keeps that order.
                 let collapsed = q.isEmpty && !expandedBranches.contains(root)
-                let shown = collapsed
-                    ? Array(branches.prefix(VersionBranchFold.collapsedLimit)) : branches
+                let shown = collapsed ? branches.filter { head.contains($0.name) } : branches
+                let foldable = q.isEmpty && head.count < branches.count
                 groupTitle(
                     root: root, id: "branches", title: "Local branches", count: branches.count,
                     help: "Every branch in this checkout, default first then most recently changed"
@@ -551,8 +601,8 @@ struct VersionPanelView: View {
     /// floor of the tab: available from git alone, so a checkout with no forge at all still has
     /// something true to show.
     ///
-    /// Deliberately no ahead/behind counts — `AppStore.branchesByRecency(in:)` reads names and
-    /// commit dates only, and a per-branch upstream walk is not something to run on every sidebar
+    /// Deliberately no ahead/behind counts — `AppStore.branchTips(in:)` reads names and commit
+    /// dates only, and a per-branch upstream walk is not something to run on every sidebar
     /// render. An "Unpushed" group would be a claim this data can't support.
     private func branchRows(
         root: String, project: Project, state: VersionProjectLocalState?
@@ -566,6 +616,25 @@ struct VersionPanelView: View {
                     root: root, projectID: project.id, name: $0, isDefault: $0 == defaultBranch,
                     session: state.links[$0])
             }
+    }
+
+    /// When each branch was last touched, for `VersionBranchFold.collapsedHead`: the newer of its
+    /// tip commit and the last update to an open pull request whose head is that branch.
+    ///
+    /// A PR counts because review traffic is work on a branch as much as a push is — a branch
+    /// someone re-reviewed this morning is live even if nobody has committed to it since. Only the
+    /// snapshot's *open* PRs are available here, which is the right set anyway: activity on a
+    /// merged or closed PR isn't a reason to keep its branch in front of you.
+    private func branchActivity(
+        state: VersionProjectLocalState?, snapshot: GitHubProjectSnapshot?
+    ) -> [String: Date] {
+        var activity = state?.lastCommits ?? [:]
+        for pull in snapshot?.openPullRequests ?? [] {
+            guard let updated = pull.updatedAt else { continue }
+            if let known = activity[pull.head.ref], known >= updated { continue }
+            activity[pull.head.ref] = updated
+        }
+        return activity
     }
 
     // MARK: Rows
@@ -732,7 +801,7 @@ struct VersionPanelView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help("Keep only the default branch and the five most recently changed")
+        .help("Keep only the default branch and what's been worked on in the last day")
     }
 
     /// Footer disclosure that opens a project's branch list past the fold (and closes it again).
@@ -761,7 +830,7 @@ struct VersionPanelView: View {
         .padding(.horizontal, 8).padding(.vertical, 4)
         .help(collapsed
             ? "Show every local branch in this checkout"
-            : "Keep only the default branch and the five most recently changed")
+            : "Keep only the default branch and what's been worked on in the last day")
         .sidebarPlainRow()
         .id("version.branches.more.\(root)")
     }
@@ -857,7 +926,7 @@ struct VersionPanelView: View {
         var next: [ProjectID: VersionProjectLocalState] = [:]
         for summary in store.sidebarProjects where !summary.isRemote {
             guard let project = store.project(summary.id) else { continue }
-            let branches = await store.branchesByRecency(in: project)
+            let tips = await store.branchTips(in: project)
             let sessions = await store.sessions(for: project.id)
             let forgeID = await store.forgeRepoID(root: project.rootPath)
             if Task.isCancelled { return }
@@ -875,8 +944,11 @@ struct VersionPanelView: View {
                     numberLinks[number] = link
                 }
             }
+            var lastCommits: [String: Date] = [:]
+            for tip in tips { lastCommits[tip.name] = tip.committedAt }
             next[summary.id] = VersionProjectLocalState(
-                branches: branches, links: links, numberLinks: numberLinks,
+                branches: tips.map(\.name), lastCommits: lastCommits,
+                links: links, numberLinks: numberLinks,
                 defaultBranch: project.defaultBranch.value, forgeRepoID: forgeID)
         }
         guard generation == loadGeneration else { return }
