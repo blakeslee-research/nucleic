@@ -22,27 +22,63 @@ import FoundationNetworking
 
 // MARK: - Repo identity
 
-/// An `owner/name` pair on github.com — the address every ``GitHubAPIClient`` call takes.
+/// The forge family a parsed git remote belongs to.
+///
+/// Only ``github`` has a rich API client today. Keeping the host on ``unknown(host:)`` makes the
+/// unsupported case useful to UI now, while leaving one explicit switch for future Gitea, GitLab,
+/// and GitHub Enterprise endpoint implementations.
+public enum ForgeKind: Sendable, Equatable, Hashable, Codable {
+    case github
+    case unknown(host: String)
+
+    /// Whether Nucleic's current ``GitHubAPIClient`` can address this forge.
+    public var supportsGitHubAPI: Bool {
+        if case .github = self { return true }
+        return false
+    }
+}
+
+/// A forge host plus its `owner/name` repository path.
 ///
 /// Parsing lives in ``from(remoteURL:)`` rather than at each call site so a project's stored git
 /// remote (https, scp-style, or ssh) resolves to the same identity regardless of how it was cloned.
 public struct GitHubRepoID: Sendable, Equatable, Hashable, Codable {
+    /// Canonical lowercase host. `www.github.com` is normalized to `github.com` so existing GitHub
+    /// identities remain equal regardless of which spelling appeared in the remote.
+    public let host: String
+    /// A port explicitly present in a URL-style remote. SCP-style remotes have no port syntax.
+    public let port: Int?
     public let owner: String
     public let name: String
 
-    public init(owner: String, name: String) {
+    /// Source-compatible with the original GitHub-only identity initializer.
+    public init(owner: String, name: String, host: String = "github.com", port: Int? = nil) {
+        let normalizedHost = host.lowercased()
+        self.host = normalizedHost == "www.github.com" ? "github.com" : normalizedHost
+        self.port = port
         self.owner = owner
         self.name = name
+    }
+
+    /// Rich GitHub support is intentionally narrower than remote recognition.
+    public var kind: ForgeKind {
+        host == "github.com" ? .github : .unknown(host: host)
     }
 
     /// `owner/name`, the form GitHub's API paths and error messages use.
     public var fullName: String { "\(owner)/\(name)" }
 
-    /// The repo's web URL — the thing to hand to `NSWorkspace.open` when the API hasn't been called
-    /// yet (a fetched ``GitHubRepository`` carries GitHub's own `html_url`).
-    public var htmlURL: URL? { URL(string: "https://github.com/\(owner)/\(name)") }
+    /// The repo's web URL, derived from the remote's host rather than assuming github.com.
+    public var htmlURL: URL? {
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = host
+        components.port = port
+        components.path = "/\(owner)/\(name)"
+        return components.url
+    }
 
-    /// Resolve a git remote URL to a GitHub repo identity, or `nil` when it isn't one.
+    /// Resolve a git remote URL to a forge repo identity, or `nil` when it has no host/owner/repo.
     ///
     /// Accepts every form a `git remote -v` can hold for github.com:
     ///
@@ -55,40 +91,72 @@ public struct GitHubRepoID: Sendable, Equatable, Hashable, Codable {
     /// **owner and repo case are preserved**. `normalizeRemote` lowercases so two clones of one repo
     /// compare equal, which is right for identity comparison but wrong here: these strings go back
     /// out in API paths and user-visible labels, and GitHub echoes the canonical casing. Only the
-    /// *host* is compared case-insensitively; a non-github.com host (an enterprise instance, GitLab)
-    /// returns `nil` rather than being addressed against api.github.com.
+    /// *host* is normalized case-insensitively. Non-GitHub hosts remain recognized identities, but
+    /// their ``kind`` prevents them from being addressed against api.github.com.
     public static func from(remoteURL: String) -> GitHubRepoID? {
-        var s = remoteURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !s.isEmpty else { return nil }
+        let remote = remoteURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !remote.isEmpty else { return nil }
 
-        // scp-like syntax: git@host:path → host/path. Guarded on the `@` preceding the `:` so a
-        // real URL's `https:` isn't mistaken for the scp separator.
-        if !s.contains("://"), let colon = s.firstIndex(of: ":"),
-           let at = s.firstIndex(of: "@"), at < colon {
-            let host = s[s.index(after: at)..<colon]
-            let path = s[s.index(after: colon)...]
-            s = "\(host)/\(path)"
+        let host: String
+        let port: Int?
+        var path: String
+
+        // scp-like syntax: git@host:path. Guard on `@` preceding `:` so a URL scheme is never
+        // mistaken for the separator. A port belongs in ssh://git@host:2222/owner/repo instead.
+        if !remote.contains("://"), let colon = remote.firstIndex(of: ":"),
+           let at = remote.firstIndex(of: "@"), at < colon {
+            host = String(remote[remote.index(after: at)..<colon])
+            port = nil
+            path = String(remote[remote.index(after: colon)...])
+        } else if remote.contains("://") {
+            guard let components = URLComponents(string: remote),
+                  let parsedHost = components.host, !parsedHost.isEmpty
+            else { return nil }
+            host = parsedHost
+            port = components.port
+            path = components.path
         } else {
-            if let range = s.range(of: "://") { s = String(s[range.upperBound...]) }
-            if let at = s.firstIndex(of: "@") { s = String(s[s.index(after: at)...]) }
+            // Normalized remotes from TransferGitProbe arrive as host/owner/repo with no scheme.
+            var bare = remote
+            if let hash = bare.firstIndex(of: "#") { bare = String(bare[..<hash]) }
+            if let query = bare.firstIndex(of: "?") { bare = String(bare[..<query]) }
+            guard let slash = bare.firstIndex(of: "/") else { return nil }
+            let authority = String(bare[..<slash])
+            path = String(bare[bare.index(after: slash)...])
+            if let colon = authority.lastIndex(of: ":"),
+               let parsedPort = Int(authority[authority.index(after: colon)...]) {
+                host = String(authority[..<colon])
+                port = parsedPort
+            } else {
+                host = authority
+                port = nil
+            }
         }
-        // Drop any query/fragment a pasted browser URL might carry.
-        if let hash = s.firstIndex(of: "#") { s = String(s[s.startIndex..<hash]) }
-        if let query = s.firstIndex(of: "?") { s = String(s[s.startIndex..<query]) }
-        if s.hasSuffix(".git") { s = String(s.dropLast(4)) }
-        while s.hasSuffix("/") { s = String(s.dropLast()) }
 
-        let parts = s.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
-        guard parts.count == 3 else { return nil }
-        // Accept `www.github.com` alongside the canonical host; reject everything else, including
-        // GitHub Enterprise (whose API lives at a different base URL entirely).
-        let host = parts[0].lowercased()
-        guard host == "github.com" || host == "www.github.com" else { return nil }
-        let owner = parts[1], name = parts[2]
+        while path.hasPrefix("/") { path.removeFirst() }
+        while path.hasSuffix("/") { path.removeLast() }
+        if path.hasSuffix(".git") { path.removeLast(4) }
+        let parts = path.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard parts.count == 2, !host.isEmpty else { return nil }
+        let owner = parts[0], name = parts[1]
         guard !owner.isEmpty, !name.isEmpty else { return nil }
-        return GitHubRepoID(owner: owner, name: name)
+        return GitHubRepoID(owner: owner, name: name, host: host, port: port)
+    }
+
+    private enum CodingKeys: String, CodingKey { case host, port, owner, name }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            owner: try values.decode(String.self, forKey: .owner),
+            name: try values.decode(String.self, forKey: .name),
+            host: try values.decodeIfPresent(String.self, forKey: .host) ?? "github.com",
+            port: try values.decodeIfPresent(Int.self, forKey: .port))
     }
 }
+
+/// Additive forge-neutral spelling for new call sites; existing GitHub APIs keep their stable name.
+public typealias ForgeRepoID = GitHubRepoID
 
 // MARK: - Errors
 
@@ -459,6 +527,146 @@ public struct GitHubReviewComment: Decodable, Sendable, Equatable {
         case createdAt = "created_at"
         case inReplyToID = "in_reply_to_id"
         case htmlURL = "html_url"
+    }
+}
+
+/// Which side of a split pull-request diff a review comment addresses.
+public enum GitHubReviewCommentSide: String, Codable, Sendable, Equatable {
+    case left = "LEFT"
+    case right = "RIGHT"
+}
+
+/// The payload for posting one immediately-visible inline review comment.
+///
+/// `line` is the last line in the range. A single-line comment leaves `startLine` and
+/// `startSide` nil; a multi-line comment supplies both.
+public struct GitHubReviewCommentCreation: Sendable, Equatable {
+    public let body: String
+    public let commitID: String
+    public let path: String
+    public let line: Int
+    public let side: GitHubReviewCommentSide
+    public let startLine: Int?
+    public let startSide: GitHubReviewCommentSide?
+
+    public init(
+        body: String,
+        commitID: String,
+        path: String,
+        line: Int,
+        side: GitHubReviewCommentSide,
+        startLine: Int? = nil,
+        startSide: GitHubReviewCommentSide? = nil
+    ) {
+        self.body = body
+        self.commitID = commitID
+        self.path = path
+        self.line = line
+        self.side = side
+        self.startLine = startLine
+        self.startSide = startSide
+    }
+}
+
+/// One locally-drafted inline comment submitted as part of a single review.
+///
+/// New callers should use the line/side initializer. The position initializer remains available
+/// because GitHub's review endpoint still accepts legacy diff positions and existing drafts may
+/// have been captured that way.
+public struct GitHubReviewCommentInput: Sendable, Equatable {
+    public let body: String
+    public let path: String
+    public let line: Int?
+    public let side: GitHubReviewCommentSide?
+    public let startLine: Int?
+    public let startSide: GitHubReviewCommentSide?
+    public let position: Int?
+
+    public init(
+        body: String,
+        path: String,
+        line: Int,
+        side: GitHubReviewCommentSide,
+        startLine: Int? = nil,
+        startSide: GitHubReviewCommentSide? = nil
+    ) {
+        self.body = body
+        self.path = path
+        self.line = line
+        self.side = side
+        self.startLine = startLine
+        self.startSide = startSide
+        self.position = nil
+    }
+
+    public init(body: String, path: String, position: Int) {
+        self.body = body
+        self.path = path
+        self.line = nil
+        self.side = nil
+        self.startLine = nil
+        self.startSide = nil
+        self.position = position
+    }
+}
+
+/// The GraphQL identity pair for a comment inside a review thread. The REST comment list uses
+/// `databaseID`; `nodeID` is what GraphQL mutations address.
+public struct GitHubReviewThreadComment: Decodable, Sendable, Equatable, Identifiable {
+    public let nodeID: String
+    public let databaseID: Int64?
+
+    public var id: String { nodeID }
+
+    enum CodingKeys: String, CodingKey {
+        case nodeID = "id"
+        case databaseID = "databaseId"
+    }
+}
+
+/// One pull-request review conversation with its server-side resolution state.
+///
+/// Full bodies/authors live in ``GitHubReviewComment``. Join those REST models to `comments` by
+/// `GitHubReviewComment.id == GitHubReviewThreadComment.databaseID`.
+public struct GitHubReviewThread: Decodable, Sendable, Equatable, Identifiable {
+    public let nodeID: String
+    public let isResolved: Bool
+    public let isOutdated: Bool
+    public let path: String
+    public let line: Int?
+    public let comments: [GitHubReviewThreadComment]
+
+    public var id: String { nodeID }
+
+    enum CodingKeys: String, CodingKey {
+        case nodeID = "id"
+        case isResolved, isOutdated, path, line, comments
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        nodeID = try values.decode(String.self, forKey: .nodeID)
+        isResolved = try values.decode(Bool.self, forKey: .isResolved)
+        isOutdated = try values.decode(Bool.self, forKey: .isOutdated)
+        path = try values.decode(String.self, forKey: .path)
+        line = try values.decodeIfPresent(Int.self, forKey: .line)
+        let connection = try values.decode(CommentConnection.self, forKey: .comments)
+        comments = connection.nodes.compactMap { $0 }
+    }
+
+    private struct CommentConnection: Decodable {
+        let nodes: [GitHubReviewThreadComment?]
+    }
+}
+
+/// The thread state returned from `resolveReviewThread` / `unresolveReviewThread`.
+public struct GitHubReviewThreadResolution: Decodable, Sendable, Equatable {
+    public let nodeID: String
+    public let isResolved: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case nodeID = "id"
+        case isResolved
     }
 }
 

@@ -281,6 +281,73 @@ struct GRDBMetadataStoreTests {
         #expect(try await store.loadSessions(projectID: project.id).count == 1)
     }
 
+    @Test func ordinarySessionSaveCannotRewriteHydrangeaOriginColumn() async throws {
+        let store = try GRDBMetadataStore(path: nil)
+        let project = makeProject()
+        try await store.saveProject(project)
+        var session = makeSession(projectID: project.id)
+        try await store.saveSession(session)
+        try await store.upsertHydrangeaSessionAttribution(
+            HydrangeaLegacySessionAttribution(
+                sessionID: session.id.rawValue, originDeviceID: "origin-authoritative"))
+
+        session.hydrangeaOriginDeviceID = nil
+        try await store.saveSession(session)
+        #expect(try await store.loadSession(id: session.id)?.hydrangeaOriginDeviceID
+            == "origin-authoritative")
+
+        session.hydrangeaOriginDeviceID = "origin-stale-cache"
+        try await store.saveSession(session)
+        #expect(try await store.loadSession(id: session.id)?.hydrangeaOriginDeviceID
+            == "origin-authoritative")
+    }
+
+    @Test func ordinarySessionSaveCannotChangeReconciledAttributionDocument() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hydrangea-origin-pin-\(UUID().uuidString)",
+                isDirectory: true)
+        let suite = "hydrangea-origin-pin-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defaults.set("keep-domain", forKey: "fixture-sentinel")
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let store = try GRDBMetadataStore(path: nil)
+        let project = makeProject()
+        try await store.saveProject(project)
+        var session = makeSession(projectID: project.id)
+        try await store.saveSession(session)
+        try await store.upsertHydrangeaSessionAttribution(
+            HydrangeaLegacySessionAttribution(
+                sessionID: session.id.rawValue, originDeviceID: "origin-authoritative"))
+        let adapter = HydrangeaLegacyPersistenceAdapter(
+            database: store,
+            verifyingDefaults: HydrangeaVerifyingUserDefaults(
+                defaults: defaults, persistentDomainName: suite),
+            pairedDevicesURL: root.appendingPathComponent("paired-devices.json"))
+        let nodeDocument = FileHydrangeaDocumentStore<[HydrangeaLegacySessionAttribution]>(
+            url: root.appendingPathComponent("session-attribution.json"))
+
+        func reconcile() async throws {
+            let bytes = try #require(await adapter.readDocument(for: .sessionAttribution))
+            try await nodeDocument.write(JSONDecoder().decode(
+                [HydrangeaLegacySessionAttribution].self, from: bytes))
+        }
+
+        try await reconcile()
+        let expected = try #require(await nodeDocument.read())
+        session.hydrangeaOriginDeviceID = nil
+        try await store.saveSession(session)
+        try await reconcile()
+        #expect(try await nodeDocument.read() == expected)
+
+        session.hydrangeaOriginDeviceID = "origin-stale-cache"
+        try await store.saveSession(session)
+        try await reconcile()
+        #expect(try await nodeDocument.read() == expected)
+    }
+
     @Test func sessionsScopedToProjectAndDeletable() async throws {
         let store = try GRDBMetadataStore(path: nil)
         let p1 = makeProject()
@@ -575,7 +642,8 @@ struct GRDBMetadataStoreTests {
         let store = try GRDBMetadataStore(path: nil)
         let project = makeProject()
         try await store.saveProject(project)
-        let session = makeSession(projectID: project.id)
+        var session = makeSession(projectID: project.id)
+        session.hydrangeaOriginDeviceID = "origin-transfer"
         let sid = session.id
         try await store.beginTransfer(SessionTransferLock(
             transferID: "x", sessionID: sid, direction: .inbound, peerDeviceID: "A",
@@ -584,11 +652,70 @@ struct GRDBMetadataStoreTests {
         // Activate: inserts the session row AND flips the lock to activated, atomically.
         try await store.activateTransferredSession(session, transferID: "x")
         #expect(try await store.loadSession(id: sid) != nil)
+        #expect(try await store.loadSession(id: sid)?.hydrangeaOriginDeviceID == "origin-transfer")
         #expect(try await store.transfer(transferID: "x")?.state == .activated)
         #expect(try await store.activeTransfer(sessionID: sid) == nil)  // no longer active
 
         // A re-delivered commit is a no-op that still succeeds (idempotent).
         try await store.activateTransferredSession(session, transferID: "x")
         #expect(try await store.loadSessions(projectID: project.id).count == 1)
+    }
+
+    @Test func ordinarySessionSavesCannotOverwriteHydrangeaAttribution() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "grdb-hydrangea-attribution-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try GRDBMetadataStore(path: root.appendingPathComponent("db.sqlite").path)
+        let project = makeProject()
+        try await store.saveProject(project)
+        var session = makeSession(projectID: project.id)
+        try await store.saveSession(session)
+        let authoritative = HydrangeaLegacySessionAttribution(
+            sessionID: session.id.rawValue, originDeviceID: "origin-authoritative")
+        try await store.upsertHydrangeaSessionAttribution(authoritative)
+
+        let suite = "grdb-hydrangea-attribution-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        let paths = HydrangeaPersistencePaths(
+            durabilityStoreRoot: root.appendingPathComponent("carbon", isDirectory: true))
+        let runtime = HydrangeaPersistenceRuntime(
+            verifyingDefaults: HydrangeaVerifyingUserDefaults(
+                defaults: defaults, domainName: suite),
+            legacyPortFactory: { verifyingDefaults in
+                HydrangeaLegacyPersistenceAdapter(
+                    database: store,
+                    verifyingDefaults: verifyingDefaults,
+                    pairedDevicesURL: root.appendingPathComponent("paired-devices.json"))
+            },
+            legacySecretStore: SecretStores.default,
+            nodeSecretStore: SecretStores.default,
+            persistencePaths: paths,
+            legacyPairedDevicesURL: root.appendingPathComponent("paired-devices.json"),
+            importMarkers: HydrangeaImportMarkerStore(url: paths.importMarkers),
+            dispatchPreparation: HydrangeaPersistencePreparation(prepare: { true }),
+            dispatchServingGate: HydrangeaPersistenceServingControl(
+                enable: {}, disable: {}, isEnabled: { true }))
+
+        func reconcile() async throws -> [HydrangeaLegacySessionAttribution] {
+            let coordinator = HydrangeaPersistenceCoordinator(runtime: runtime)
+            #expect(await coordinator.prepareAndRequireVerified(.serverPrerequisites))
+            return try await coordinator.sessionAttributions()
+        }
+
+        #expect(try await reconcile() == [authoritative])
+        session.hydrangeaOriginDeviceID = nil
+        session.title = "ordinary nil save"
+        try await store.saveSession(session)
+        #expect(try await store.hydrangeaSessionAttributions() == [authoritative])
+        #expect(try await reconcile() == [authoritative])
+
+        session.hydrangeaOriginDeviceID = "origin-stale-object"
+        session.title = "ordinary stale save"
+        try await store.saveSession(session)
+        #expect(try await store.hydrangeaSessionAttributions() == [authoritative])
+        #expect(try await reconcile() == [authoritative])
+        #expect(try await FileHydrangeaDocumentStore<
+            [HydrangeaLegacySessionAttribution]>(
+                url: paths.sessionAttribution).read() == [authoritative])
     }
 }

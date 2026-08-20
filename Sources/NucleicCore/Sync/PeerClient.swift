@@ -246,15 +246,10 @@ public actor PeerClient {
         case disconnected
     }
 
-    /// One reply in a full-transcript fetch's stream (mesh sync). The coordinator drains this to
-    /// write a mirror: `chunk`s carry events, `complete` is terminal-success (with the tip seq
-    /// and, on a full fetch, the header), `unavailable`/`disconnected` are terminal-failure.
-    public enum TranscriptFetchUpdate: Sendable {
-        case chunk(TranscriptChunk)
-        case complete(TranscriptFetchComplete)
-        case unavailable(TranscriptUnavailable)
-        case disconnected
-    }
+    /// Re-export of the protocol layer's ``TranscriptFetchUpdate`` (§5.5 moved the declaration
+    /// there so `HydrangeaMirror` need not depend on this module). Kept so the 25 call sites
+    /// across 13 files keep their `PeerClient.TranscriptFetchUpdate` spelling.
+    public typealias TranscriptFetchUpdate = NucleicProtocol.TranscriptFetchUpdate
 
     private let identity: DeviceIdentity
     private let store: any PairedDeviceStore

@@ -16,8 +16,8 @@ extension ContainerEngine {
     private var rootfsDir: URL { storageRoot.appendingPathComponent("rootfs", isDirectory: true) }
     private var instancesDir: URL { storageRoot.appendingPathComponent("instances", isDirectory: true) }
 
-    /// A filesystem-safe form of an image reference (e.g. `ghcr.io/abkslm/nucleic-sandbox:v3` →
-    /// `ghcr.io_abkslm_nucleic-sandbox_v3`), used as the cache filename stem.
+    /// A filesystem-safe form of an image reference (e.g. `ghcr.io/blakeslee-research/nucleic-sandbox:v3` →
+    /// `ghcr.io_blakeslee-research_nucleic-sandbox_v3`), used as the cache filename stem.
     static func sanitizeRef(_ ref: String) -> String {
         String(ref.map { ($0 == "/" || $0 == ":") ? "_" : $0 })
     }
@@ -170,7 +170,7 @@ extension ContainerEngine {
 
     /// Download + unpack the default sandbox image ahead of any session, so a fresh install has the
     /// Nucleic Control sandbox ready instead of making the user's first chat wait out a multi-GB
-    /// pull. Called once per launch (``AppStore/prefetchSandboxImage()``).
+    /// pull. Called once per launch (``AppStore/prefetchSandboxImageIfNeeded()``).
     ///
     /// Strictly a *first*-install fetch: an already-cached rootfs returns immediately without so
     /// much as a digest check, so launch never spends bandwidth re-pulling — refreshing a superseded

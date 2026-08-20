@@ -46,7 +46,7 @@ public actor TranscriptSyncCoordinator {
 
     private let mirrorStore: TranscriptMirrorStore
     private let fetch: @Sendable (SessionID, UInt64, String) async
-        -> AsyncStream<PeerClient.TranscriptFetchUpdate>
+        -> AsyncStream<TranscriptFetchUpdate>
     private let maxConcurrent: Int
     /// Sessions with a backfill in flight — the single-fetch-per-session guard. A `sessionUpdated`
     /// that advances the tip mid-fetch is harmless: the next reconcile tick sees the residual gap
@@ -71,7 +71,7 @@ public actor TranscriptSyncCoordinator {
         mirrorStore: TranscriptMirrorStore,
         maxConcurrent: Int = 3,
         fetch: @escaping @Sendable (SessionID, UInt64, String) async
-            -> AsyncStream<PeerClient.TranscriptFetchUpdate>
+            -> AsyncStream<TranscriptFetchUpdate>
     ) {
         self.mirrorStore = mirrorStore
         self.maxConcurrent = maxConcurrent

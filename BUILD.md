@@ -43,6 +43,22 @@ The banner also shows the **commit the binary was built from** (embedded at buil
 by the `EmbedGitCommit` prebuild plugin), so even a beta/rc/stable build reports its
 exact source revision.
 
+### First-time setup — install the hooks
+
+```sh
+./scripts/install-git-hooks.sh   # once per clone; idempotent
+```
+
+This points `core.hooksPath` at the tracked [`githooks/`](githooks/) directory, which installs a
+`pre-commit` backstop that refuses any commit carrying a blob over 5 MB, totalling over 50 MB, or
+spanning more than 2000 files. Four separate incidents (`.build-host`, `.swiftpm-cache-*`,
+`out/`+`repositories/`, `.cache-review-api`) put ~4.5 GB of SwiftPM scratch into history the same
+way each time: a scratch path `.gitignore` had not anticipated, plus `git add -A`. `.gitignore` now
+denies root dot-directories by default, but a size check is the part that does not need to know the
+name in advance. Legitimate large deliverables go in
+[`githooks/large-file-allowlist`](githooks/large-file-allowlist); a genuine one-off is
+`git commit --no-verify`.
+
 ### Building
 
 ```sh
@@ -255,7 +271,7 @@ Apple's `container` CLI is built on) — in-process, no external CLI or daemon. 
     `ProjectSandbox.kernelImage`, then run the **Publish sandbox kernel** workflow (Actions tab) with
     the matching tag; on the first publish set the package's visibility (Public for anonymous pulls).
     `scripts/fetch-kernel.sh` + bundling remain *optional* (offline/dev fast-path only).
-  - **vminitd initfs**: pulled from `ghcr.io/abkslm/vminit` — our **custom** guest image
+  - **vminitd initfs**: pulled from `ghcr.io/blakeslee-research/vminit` — our **custom** guest image
     (`ContainerEngine.vminitReference`, currently `0.34.0-nucleic5`: `0.34.0` is the upstream vminit
     version it replaces, `-nucleicN` our guest-patch revision), built locally with
     `make vminit-image` and pushed with `make vminit-image-push`. The upstream version prefix MUST

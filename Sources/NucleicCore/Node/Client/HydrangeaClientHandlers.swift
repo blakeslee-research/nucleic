@@ -14,7 +14,7 @@ extension HydrangeaNode {
         guard currentCommittedClient(expectedGenerationID: generationID) != nil,
               let delegate = delegates.credentials
         else { return nil }
-        let tombstones = credentialTombstones()
+        guard let tombstones = await credentialTombstones() else { return nil }
         guard let manifest = await delegate.credentialManifest(tombstones: tombstones),
               currentCommittedClient(expectedGenerationID: generationID) != nil
         else { return nil }
@@ -34,7 +34,7 @@ extension HydrangeaNode {
         guard currentCommittedClient(expectedGenerationID: generationID) != nil,
               let delegate = delegates.credentials
         else { return nil }
-        let tombstones = credentialTombstones()
+        guard let tombstones = await credentialTombstones() else { return nil }
         guard let envelope = await delegate.sealCredentials(
             for: need,
             tombstones: tombstones),
@@ -53,7 +53,7 @@ extension HydrangeaNode {
         guard currentCommittedClient(expectedGenerationID: generationID) != nil,
               let delegate = delegates.credentials
         else { return }
-        let tombstones = credentialTombstones()
+        guard let tombstones = await credentialTombstones() else { return }
         let filtered = SealedCredentialEnvelope(records: envelope.records.filter { record in
             !tombstones.suppresses(kind: record.kind, updatedAt: record.updatedAt)
         })
@@ -76,7 +76,7 @@ extension HydrangeaNode {
         guard currentCommittedServer(expectedGenerationID: generationID) != nil,
               let delegate = delegates.credentials
         else { return nil }
-        let tombstones = credentialTombstones()
+        guard let tombstones = await credentialTombstones() else { return nil }
         let need = await delegate.credentialNeed(tombstones: tombstones)
         guard currentCommittedServer(expectedGenerationID: generationID) != nil else {
             return nil
@@ -91,11 +91,11 @@ extension HydrangeaNode {
         return await delegates.credentials?.runnerPoolCredential()
     }
 
-    func hostCredentialTombstones(generationID: UInt64) -> [CredentialTombstone] {
+    func hostCredentialTombstones(generationID: UInt64) async -> [CredentialTombstone]? {
         guard currentCommittedServer(expectedGenerationID: generationID) != nil else {
-            return []
+            return nil
         }
-        return credentialTombstones()
+        return await credentialTombstones()
     }
 
     func hostBeginAgentLogin(
@@ -137,7 +137,7 @@ extension HydrangeaNode {
         guard currentCommittedServer(expectedGenerationID: generationID) != nil,
               let delegate = delegates.credentials
         else { return }
-        let tombstones = credentialTombstones()
+        guard let tombstones = await credentialTombstones() else { return }
         let filtered = SealedCredentialEnvelope(records: envelope.records.filter { record in
             !tombstones.suppresses(kind: record.kind, updatedAt: record.updatedAt)
         })
@@ -165,7 +165,13 @@ extension HydrangeaNode {
         let absorbed = incoming.map { stone in
             freshness[stone.kind].map(stone.absorbing(freshness:)) ?? stone
         }
-        let fresh = serverDependencies.clientDependencies.credentialTombstones.record(absorbed)
+        let fresh: [CredentialTombstone]
+        do {
+            fresh = try await persistenceCoordinator.recordCredentialTombstones(absorbed)
+        } catch {
+            // The coordinator reports the failed gate and completes live-failure teardown.
+            return
+        }
         guard !fresh.isEmpty else { return }
         await delegates.credentials?.deleteCredentialMaterial(
             HydrangeaCredentialDeletionBatch(tombstones: fresh))
@@ -176,9 +182,10 @@ extension HydrangeaNode {
         }
     }
 
-    func credentialTombstones() -> [CredentialTombstone] {
-        serverDependencies.clientDependencies.credentialTombstones.all()
-            .sorted {
+    func credentialTombstones() async -> [CredentialTombstone]? {
+        guard let tombstones = try? await persistenceCoordinator.credentialTombstones()
+        else { return nil }
+        return tombstones.sorted {
                 if $0.kind.rawValue != $1.kind.rawValue {
                     return $0.kind.rawValue < $1.kind.rawValue
                 }
@@ -225,9 +232,14 @@ extension HydrangeaNode {
         generationID: UInt64
     ) async {
         guard currentCommittedClient(expectedGenerationID: generationID) != nil else { return }
+        let presenceChanged = ingestRunnerPresence(event)
         await serverDependencies.clientDependencies.castMigrationPort.ingest(
             event,
             from: deviceID)
+        if presenceChanged {
+            requestDispatchDrain()
+            scheduleRebalanceSweep()
+        }
     }
 
     func clientApplyRevert(

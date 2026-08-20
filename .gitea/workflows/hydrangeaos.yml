@@ -7,6 +7,9 @@ name: Build hydrangeaOS
 # this residential-IP Gitea instance cannot be grey-clouded, and its Cloudflare
 # ~100 MB request-body cap is confirmed; docker-imported whole-rootfs layers exceed it.
 #
+# GHCR namespace: `ghcr.io/blakeslee-research/…` — the org, matching hydrashell.yml. The
+# GHCR_USER/GHCR_TOKEN pair below must be a PAT with `write:packages` on that org.
+#
 # Channels: pushes to dev build `edge`; the weekly cron refreshes `edge` with a new
 # snapshot date implicitly only when SNAPSHOT is bumped (snapshot stays pinned in-tree —
 # reproducibility over freshness); `stable` is cut via workflow_dispatch. Images push
@@ -138,9 +141,10 @@ jobs:
     name: debs → Gitea Debian registry + signed apt repo → R2
     needs: binaries
     # Arch-agnostic work (dpkg-deb/apt-ftparchive package both arches from prebuilt binaries),
-    # but the label still has to name one: pinned to amd64 because the rclone download below is
-    # the linux-amd64 archive and its SHA256.
-    runs-on: linux-amd64
+    # but the label still has to name one: arm64, which is the faster runner. The only
+    # arch-specific thing in here is the rclone download below, pinned to the linux-arm64
+    # archive and its SHA256 to match.
+    runs-on: linux-arm64
     env:
       # The secrets context is not usable in step `if:` expressions — lower presence
       # checks into env flags here (allowed) and test the flags below.
@@ -148,7 +152,7 @@ jobs:
       HAS_R2: ${{ secrets.R2_ACCOUNT_ID != '' && secrets.R2_ACCESS_KEY_ID != '' && secrets.R2_SECRET_ACCESS_KEY != '' }}
       HAS_GITEA: ${{ secrets.BR_PACKAGES_USER != '' && secrets.BR_PACKAGES_TOKEN != '' }}
       HYDRANGEAOS_RCLONE_VERSION: 1.74.2
-      HYDRANGEAOS_RCLONE_LINUX_AMD64_SHA256: 72a806370072015ccbe4d81bcd348cc5eaf3beca6c65ba693fd43fb31fcca5b1
+      HYDRANGEAOS_RCLONE_LINUX_ARM64_SHA256: bc2b2eb8269b743ed7bcea869f3782cfb4931e41efa53fc8befc6dc8308b7a50
     steps:
       - uses: actions/checkout@v4
       # Two explicit downloads avoid relying on the fork's unproven pattern/merge behavior.
@@ -252,15 +256,15 @@ jobs:
         if: ${{ github.event_name != 'pull_request' && env.HAS_R2 == 'true' }}
         run: |
           set -euo pipefail
-          archive="rclone-v${HYDRANGEAOS_RCLONE_VERSION}-linux-amd64.zip"
+          archive="rclone-v${HYDRANGEAOS_RCLONE_VERSION}-linux-arm64.zip"
           curl --fail --location --retry 5 --retry-all-errors \
             --output "$RUNNER_TEMP/$archive" \
             "https://downloads.rclone.org/v${HYDRANGEAOS_RCLONE_VERSION}/$archive"
-          echo "$HYDRANGEAOS_RCLONE_LINUX_AMD64_SHA256  $RUNNER_TEMP/$archive" | sha256sum --check --strict
+          echo "$HYDRANGEAOS_RCLONE_LINUX_ARM64_SHA256  $RUNNER_TEMP/$archive" | sha256sum --check --strict
           unzip -q "$RUNNER_TEMP/$archive" -d "$RUNNER_TEMP"
           mkdir -p "$RUNNER_TEMP/bin"
           install -m 0755 \
-            "$RUNNER_TEMP/rclone-v${HYDRANGEAOS_RCLONE_VERSION}-linux-amd64/rclone" \
+            "$RUNNER_TEMP/rclone-v${HYDRANGEAOS_RCLONE_VERSION}-linux-arm64/rclone" \
             "$RUNNER_TEMP/bin/rclone"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/bin/rclone" version
@@ -391,12 +395,13 @@ jobs:
       # anything on v7's PATH or npm-global set must exist here or be allowlisted.
       - name: Parity sweep vs nucleic-sandbox:v7
         run: |
-          reference="ghcr.io/abkslm/nucleic-sandbox:v7"
+          reference="ghcr.io/blakeslee-research/nucleic-sandbox:v7"
           if ! docker pull --platform "linux/${{ matrix.arch }}" "$reference"; then
             if [ "$HAS_GHCR" = '0' ] || [ "$HAS_GHCR" = 'false' ]; then
               echo "WARNING: PARITY SWEEP SKIPPED — anonymous pull of $reference is unavailable" >&2
               exit 0
             fi
+            echo "::error::$reference could not be pulled. GHCR has no rename, so the org move (abkslm → blakeslee-research) leaves the reference image behind until it is re-pushed: oras copy ghcr.io/abkslm/nucleic-sandbox:v7 $reference" >&2
             exit 1
           fi
           os/tests/parity-sweep.sh hydrangeaos-agent-test "$reference"
@@ -405,8 +410,8 @@ jobs:
         if: ${{ github.event_name != 'pull_request' && env.HAS_GHCR == 'true' }}
         run: |
           VER="$(cat os/VERSION)"
-          base="ghcr.io/abkslm/hydrangeaos-base:${VER}-${{ matrix.arch }}"
-          agent="ghcr.io/abkslm/hydrangeaos-agent:${VER}-${{ matrix.arch }}"
+          base="ghcr.io/blakeslee-research/hydrangeaos-base:${VER}-${{ matrix.arch }}"
+          agent="ghcr.io/blakeslee-research/hydrangeaos-agent:${VER}-${{ matrix.arch }}"
           docker tag hydrangeaos-test "$base"
           docker tag hydrangeaos-agent-test "$agent"
           docker push "$base"
@@ -416,9 +421,10 @@ jobs:
     name: publish multi-arch index (base + agent)
     needs: rootfs
     if: ${{ github.event_name != 'pull_request' }}
-    # Manifest-list assembly only — no arch-specific work, so either runner would do; amd64
-    # is named because it is the larger pool.
-    runs-on: linux-amd64
+    # Manifest-list assembly only — no arch-specific work, so either runner would do; arm64
+    # is named because it is the faster pool. Both per-arch tags already exist in GHCR, so
+    # imagetools just reads and writes descriptors.
+    runs-on: linux-arm64
     env:
       HAS_GHCR: ${{ secrets.GHCR_USER != '' && secrets.GHCR_TOKEN != '' }}
     steps:
@@ -435,7 +441,7 @@ jobs:
         run: |
           VER="$(cat os/VERSION)"
           for tier in base agent; do
-            img="ghcr.io/abkslm/hydrangeaos-${tier}"
+            img="ghcr.io/blakeslee-research/hydrangeaos-${tier}"
             docker buildx imagetools create -t "$img:$VER" -t "$img:$CHANNEL" \
               "$img:$VER-amd64" "$img:$VER-arm64"
           done

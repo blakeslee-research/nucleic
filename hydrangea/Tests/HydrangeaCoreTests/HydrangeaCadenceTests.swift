@@ -29,4 +29,21 @@ struct HydrangeaCadenceTests {
         cadence.recordActivity()
         #expect(cadence.interval == 20)
     }
+
+    @Test func configuredBaseFeedsResetsWithoutShrinkingAboveTheHistoricalCap() {
+        var cadence = HydrangeaCadence(configuredBaseInterval: 45)
+        #expect(cadence.interval == 45)
+        cadence.recordNoOp()
+        #expect(cadence.interval == 90)
+        cadence.recordNoOp()
+        #expect(cadence.interval == 120)
+        cadence.recordSnapshot()
+        #expect(cadence.interval == 45)
+
+        cadence.reconfigure(baseInterval: 300)
+        cadence.recordNoOp()
+        #expect(cadence.interval == 300)
+        cadence.recordActivity()
+        #expect(cadence.interval == 300)
+    }
 }

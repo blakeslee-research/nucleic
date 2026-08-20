@@ -1,21 +1,25 @@
 import Foundation
 import NucleicProtocol
 
-/// The host-side Hydrangea orchestrator `AppStore` owns (docs/HYDRANGEA_SHARDING.md §15 phase 3):
-/// one store + key custody + producer + (when the mesh is up) a sync coordinator, behind a
-/// small surface so `AppStore`'s own footprint stays glue-sized. Hydrangea is **mandatory**
+/// The host-side Hydrangea orchestrator owned by the complete node
+/// (docs/HYDRANGEA_SHARDING.md §15 phase 3). It contains
+/// one store + key custody + producer + (when the mesh is up) a sync coordinator. Hydrangea is **mandatory**
 /// (D17): the producer runs whenever the app runs — a mesh of one still snapshots locally
 /// (that alone powers the restore browser); replication activates when peers exist.
 ///
-/// `AppStore` resolves *what* to snapshot (live sessions, their projects) each pass and hands
+/// The selected owner's data-source adapter resolves *what* to snapshot each pass and hands
 /// it in as plain inputs; this service owns cadence, enrollment gating, key custody, and the
 /// produce → head-advance pipeline. Enrollment is per-repo-shape *inability*, never a
 /// preference (§17.6): shallow/partial/LFS repos surface `blocked(reason)` and are skipped.
 @MainActor
 public final class HydrangeaService {
-    // MARK: - Inputs (resolved by AppStore per pass)
+    private static let settingsRuntimeNotification = Notification.Name(
+        "org.hydrangea.node.settings-runtime-changed")
+    private static let settingsRuntimeRootKey = "durabilityStoreRoot"
+    private static let settingsRuntimeSnapshotSecondsKey = "snapshotSeconds"
+    // MARK: - Inputs (resolved by the selected owner per pass)
 
-    public struct ProjectInput: Sendable {
+    public struct ProjectInput: Codable, Sendable, Equatable {
         public let uuid: UUID
         public let rootPath: String
         public let defaultBranch: String
@@ -25,9 +29,13 @@ public final class HydrangeaService {
             self.rootPath = rootPath
             self.defaultBranch = defaultBranch
         }
+
+        private enum CodingKeys: String, CodingKey {
+            case uuid, rootPath, defaultBranch
+        }
     }
 
-    public struct SessionInput: Sendable {
+    public struct SessionInput: Codable, Sendable, Equatable {
         public let sessionID: String
         public let worktreePath: String
         public let branch: String
@@ -51,6 +59,11 @@ public final class HydrangeaService {
             self.nativeTranscriptURL = nativeTranscriptURL
             self.backendSessionID = backendSessionID
         }
+
+        private enum CodingKeys: String, CodingKey {
+            case sessionID, worktreePath, branch, baseSHA, project
+            case nativeTranscriptURL, backendSessionID
+        }
     }
 
     public enum Enrollment: Sendable, Equatable {
@@ -72,17 +85,20 @@ public final class HydrangeaService {
 
     private var cadences: [String: HydrangeaCadence] = [:]
     private var lastTicked: [String: Date] = [:]
+    public private(set) var snapshotInterval: TimeInterval = HydrangeaCadence.baseInterval
+    private let settingsRuntimeRoot: String
+    private nonisolated(unsafe) var settingsObserver: NSObjectProtocol?
     private var enrollment: [UUID: Enrollment] = [:]
     /// The project-identity triple per enrolled project (§6.3 `project`), probed once —
     /// `normalizedRemote == nil` is what marks a project `localOnly` (D9).
     private var projectRefs: [UUID: HydrangeaManifest.ProjectRef] = [:]
     /// The mesh replication half — non-nil only while the peer client is up.
     private(set) var coordinator: HydrangeaSyncCoordinator?
-    /// Fired on every locally produced manifest so `AppStore` can push `hydrangeaHeadAdvanced`
-    /// to connected mirrors (§8.2 step 1).
+    /// Fired on every locally produced manifest so the node can push
+    /// `hydrangeaHeadAdvanced` to connected mirrors (§8.2 step 1).
     public var onHeadAdvanced: (@MainActor (HydrangeaHead) -> Void)?
-    /// Fired on every lock-ledger append so `AppStore` can push `hydrangeaLockLedgerAdvanced`
-    /// to connected mirrors (§17.5).
+    /// Fired on every lock-ledger append so the node can push
+    /// `hydrangeaLockLedgerAdvanced` to connected mirrors (§17.5).
     public var onLockLedgerAdvanced: (@MainActor (HydrangeaHead) -> Void)?
     /// The per-project lock ledger (§17.2) — this host appends as lock authority (§17.3).
     public private(set) lazy var lockLedger = HydrangeaLockLedger(
@@ -104,9 +120,32 @@ public final class HydrangeaService {
         self.custody = custody
         self.git = git
         self.ownerDeviceID = ownerDeviceID
+        self.settingsRuntimeRoot = root.standardizedFileURL.path
         self.store = HydrangeaShardStore(root: root, keyProvider: { custody.key(for: $0) })
         self.snapshotter = HydrangeaSnapshotter(
             git: git, store: store, keyProvider: { custody.key(for: $0) })
+        let settingsRuntimeRootKey = Self.settingsRuntimeRootKey
+        let settingsRuntimeSnapshotSecondsKey = Self.settingsRuntimeSnapshotSecondsKey
+        self.settingsObserver = NotificationCenter.default.addObserver(
+            forName: Self.settingsRuntimeNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] notification in
+            guard let root = notification.userInfo?[settingsRuntimeRootKey] as? String,
+                  let seconds = notification.userInfo?[settingsRuntimeSnapshotSecondsKey]
+                    as? Int
+            else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.settingsRuntimeRoot == root else { return }
+                self.updateSnapshotInterval(TimeInterval(seconds))
+            }
+        }
+    }
+
+    deinit {
+        if let settingsObserver {
+            NotificationCenter.default.removeObserver(settingsObserver)
+        }
     }
 
     // MARK: - Enrollment (§3 gate; §17.6 honesty)
@@ -149,10 +188,26 @@ public final class HydrangeaService {
 
     // MARK: - Producer driving (§6.4 cadence, owner-side only)
 
+    /// Node-owned settings feed the dirty-session base cadence. The three persistence-only
+    /// settings deliberately do not acquire unbuilt policy behavior here.
+    public func updateSnapshotInterval(_ interval: TimeInterval) {
+        precondition(interval > 0)
+        snapshotInterval = interval
+        for sessionID in cadences.keys {
+            cadences[sessionID]?.reconfigure(baseInterval: interval)
+        }
+    }
+
+    private func cadence(for sessionID: String) -> HydrangeaCadence {
+        cadences[sessionID] ?? HydrangeaCadence(configuredBaseInterval: snapshotInterval)
+    }
+
     /// A turn boundary / user input / file event for `sessionID` — reset its cadence so the
     /// next `tick` captures immediately (D8: turn boundaries always snapshot).
     public func noteActivity(sessionID: String) {
-        cadences[sessionID, default: HydrangeaCadence()].recordActivity()
+        var cadence = cadence(for: sessionID)
+        cadence.recordActivity()
+        cadences[sessionID] = cadence
         lastTicked[sessionID] = nil
     }
 
@@ -161,13 +216,38 @@ public final class HydrangeaService {
     /// its ticker and after turn boundaries; sessions mid-transfer/integrate are excluded by
     /// the caller (§6 quiesce). Enrollment-blocked projects are skipped (honestly, cached).
     public func tick(sessions: [SessionInput], now: Date = Date()) async {
+        var projects: [UUID: ProjectInput] = [:]
+        for session in sessions { projects[session.project.uuid] = session.project }
+        await tick(sessions: sessions, projects: Array(projects.values), now: now)
+    }
+
+    /// Batch producer entry used by the node-owned data-source boundary. Project identity is
+    /// canonicalized from the separately captured project batch; a session whose project is no
+    /// longer live is omitted rather than producing from its duplicated nested value.
+    public func tick(
+        sessions: [SessionInput],
+        projects: [ProjectInput],
+        now: Date = Date()
+    ) async {
+        let canonicalProjects = Dictionary(
+            projects.map { ($0.uuid, $0) },
+            uniquingKeysWith: { _, newest in newest })
         var touchedProjects: [UUID: ProjectInput] = [:]
         for session in sessions {
+            guard let project = canonicalProjects[session.project.uuid] else { continue }
+            let session = SessionInput(
+                sessionID: session.sessionID,
+                worktreePath: session.worktreePath,
+                branch: session.branch,
+                baseSHA: session.baseSHA,
+                project: project,
+                nativeTranscriptURL: session.nativeTranscriptURL,
+                backendSessionID: session.backendSessionID)
             guard await enrollmentState(for: session.project) == .enrolled else { continue }
             guard custodyKeyEnsured(for: session.project) else { continue }
             touchedProjects[session.project.uuid] = session.project
 
-            let cadence = cadences[session.sessionID, default: HydrangeaCadence()]
+            let cadence = cadence(for: session.sessionID)
             if let last = lastTicked[session.sessionID],
                 now.timeIntervalSince(last) < cadence.interval
             {
@@ -214,7 +294,7 @@ public final class HydrangeaService {
                 stream: .history, sessionID: session.sessionID, project: session.project.uuid)
         }
 
-        var cadence = cadences[session.sessionID, default: HydrangeaCadence()]
+        var cadence = cadence(for: session.sessionID)
         switch (try? await snapshotter.snapshotWorktree(context)) ?? .clean {
         case .snapshotted:
             cadence.recordSnapshot()
@@ -492,9 +572,9 @@ public final class HydrangeaService {
 /// Top-level rather than nested in ``HydrangeaService`` so these stay outside the service's
 /// `@MainActor` isolation: `Identifiable`'s `id` is a nonisolated requirement, which a
 /// global-actor-inferred property can't satisfy.
-public struct HydrangeaStoreSnapshot: Sendable {
+public struct HydrangeaStoreSnapshot: Codable, Sendable, Equatable {
     /// One project's holdings on this member.
-    public struct ProjectHoldings: Sendable, Identifiable {
+    public struct ProjectHoldings: Codable, Sendable, Equatable, Identifiable {
         public let uuid: UUID
         public let usage: HydrangeaStoreUsage
         /// This member's head per stream, ordered by stream then session for stable rows.
@@ -510,11 +590,13 @@ public struct HydrangeaStoreSnapshot: Sendable {
         /// not restore. Surfaced rather than silently shown as healthy.
         public var keyMissing: Bool { heads.contains(where: \.keyMissing) }
         public var id: UUID { uuid }
+
+        private enum CodingKeys: String, CodingKey { case uuid, usage, heads }
     }
 
     /// A project Hydrangea can't protect because of its repo shape (§17.6) — never an opt-out,
     /// always an honest inability, so the viewer explains the absence instead of hiding it.
-    public struct BlockedProject: Sendable, Identifiable {
+    public struct BlockedProject: Codable, Sendable, Equatable, Identifiable {
         public let uuid: UUID
         public let reason: String
 
@@ -524,11 +606,13 @@ public struct HydrangeaStoreSnapshot: Sendable {
         }
 
         public var id: UUID { uuid }
+
+        private enum CodingKeys: String, CodingKey { case uuid, reason }
     }
 
     /// One mesh member's holdings *as gossip reports them* (§8.2: heads are state). A member
     /// that has never gossiped reports nothing here — "unknown", not "holds nothing".
-    public struct PeerHoldings: Sendable, Identifiable {
+    public struct PeerHoldings: Codable, Sendable, Equatable, Identifiable {
         public let deviceID: String
         /// Whether this peer has gossiped *any* head to us. False means we know nothing about
         /// its holdings — which is not the same as knowing it holds nothing, and must not be
@@ -547,6 +631,10 @@ public struct HydrangeaStoreSnapshot: Sendable {
         }
 
         public var id: String { deviceID }
+
+        private enum CodingKeys: String, CodingKey {
+            case deviceID, reported, caughtUp, behind
+        }
     }
 
     public let projects: [ProjectHoldings]
@@ -560,6 +648,8 @@ public struct HydrangeaStoreSnapshot: Sendable {
         self.blocked = blocked
         self.peers = peers
     }
+
+    private enum CodingKeys: String, CodingKey { case projects, blocked, peers }
 
     public var totalShards: Int { projects.reduce(0) { $0 + $1.usage.shardCount } }
     public var totalManifests: Int { projects.reduce(0) { $0 + $1.usage.manifestCount } }

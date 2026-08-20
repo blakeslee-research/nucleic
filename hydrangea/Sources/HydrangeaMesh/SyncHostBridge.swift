@@ -1,5 +1,6 @@
 import Foundation
 import HydrangeaProtocol
+import HydrangeaCore
 
 /// The authority seam between the sync server and the running host (RUNTIME §1; the phone is
 /// "another renderer of the same authority"). `SyncHost` depends only on this, so it's
@@ -105,9 +106,9 @@ public protocol SyncHostBridge: Sendable {
 
     // Hydrangea shard replication serving (docs/HYDRANGEA_SHARDING.md §8.1) — this device's
     // `HydrangeaShardStore`, read-only. Blobs are ciphertext, verified by the store before being
-    // served (§7.2: a rotted blob answers as absent, never poisons the mesh). All three
-    // defaulted so bridges without a Hydrangea store keep compiling — they just shouldn't
-    // advertise `canServeHydrangea`.
+    // served (§7.2: a rotted blob answers as absent, never poisons the mesh). Bridges without a
+    // Hydrangea store must provide explicit inert answers and must not advertise
+    // `canServeHydrangea`.
     /// This member's Hydrangea head state (`nil` project = all enrolled projects).
     func hydrangeaHeads(projectUUID: UUID?) async -> [HydrangeaHead]
     /// A held manifest ciphertext, or nil (⇒ `hydrangeaManifestUnavailable(notHeld)`).
@@ -116,8 +117,8 @@ public protocol SyncHostBridge: Sendable {
     func hydrangeaShardBlob(id: String, projectUUID: UUID) async -> Data?
 
     // Hydrangea lock arbitration (HYDRANGEA_SHARDING §17.5) — served only by the domain's lock
-    // authority (the host running the project's control container, §17.3). Both defaulted so
-    // bridges without a lock authority keep compiling; a non-authority answers `cancelled`.
+    // authority (the host running the project's control container, §17.3). Bridges without a lock
+    // authority must provide explicit inert answers; a non-authority answers `cancelled`.
     /// Whether a `hydrangeaLockAcquire` would park (⇒ send an interim `queued` decision first).
     func hydrangeaLockWouldBlock(_ request: HydrangeaLockRequest, from deviceID: String) async -> Bool
     /// Arbitrate a remote session's acquire. Suspends until granted/cancelled — the caller
@@ -249,8 +250,8 @@ public protocol SyncHostBridge: Sendable {
 
     /// Every credential tombstone this host has recorded, pushed post-hello
     /// (`HostMsg.credentialRevoked`) so a device that was offline during a deletion converges
-    /// on connect. Defaulted empty.
-    func credentialTombstones() async -> [CredentialTombstone]
+    /// on connect. Nil means the source cannot provide a verified answer.
+    func credentialTombstones() async -> [CredentialTombstone]?
 
     /// The runner-pool credential this device holds (HYDRANGEA_RUNNER §0.2 item 4), pushed
     /// post-hello to control-scope peers the way relay memberships are — so every trusted mesh
@@ -348,14 +349,6 @@ extension SyncHostBridge {
     public func sessionDiff(_ id: SessionID) async -> WireSessionDiff? { nil }
     public func transcriptEvents(_ id: SessionID, afterSeq: UInt64) async
         -> (header: SessionHeader?, revertEpoch: UInt64?, events: [AgentEvent])? { nil }
-    public func hydrangeaHeads(projectUUID: UUID?) async -> [HydrangeaHead] { [] }
-    public func hydrangeaManifestBlob(id: String, projectUUID: UUID) async -> Data? { nil }
-    public func hydrangeaShardBlob(id: String, projectUUID: UUID) async -> Data? { nil }
-    public func hydrangeaLockWouldBlock(_ request: HydrangeaLockRequest, from deviceID: String) async -> Bool { false }
-    public func hydrangeaLockAcquire(_ request: HydrangeaLockRequest, from deviceID: String) async
-        -> HydrangeaLockDecisionMsg.Outcome
-    { .cancelled }
-    public func hydrangeaLockRelease(_ request: HydrangeaLockRequest, from deviceID: String) async {}
     public func peerSummaries() async -> [PeerSummary] { [] }
     /// Default: no declared channel, so the channel gate is a no-op (test/minimal hosts).
     public var releaseChannel: ReleaseChannel? { get async { nil } }
@@ -405,8 +398,6 @@ extension SyncHostBridge {
     public func receiveCredentialRevocation(
         _ tombstones: [CredentialTombstone], from deviceID: String
     ) async {}
-
-    public func credentialTombstones() async -> [CredentialTombstone] { [] }
 
     public func createProject(_ request: WireCreateProjectRequest) async throws -> WireProjectCreated {
         throw WireError(code: .unsupported, message: "This host can't create projects.")

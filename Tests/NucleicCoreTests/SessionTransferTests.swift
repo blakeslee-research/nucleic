@@ -4,770 +4,948 @@ import NucleicProtocol
 
 @testable import NucleicCore
 
-/// Mesh P5 — full session-transfer round-trip: a source `SessionTransferCoordinator` drives a
-/// destination `SessionTransferImporter` over an in-memory loopback channel, moving a real git
-/// branch (bundle) + transcript between two temp repos, with real GRDB stores on each side.
 @Suite struct SessionTransferTests {
     let now = Date(timeIntervalSince1970: 1_700_000_000)
 
-    /// An in-memory channel wiring a coordinator's `ClientMsg` sends straight into an importer and
-    /// feeding the importer's `HostMsg` replies back as `TransferReply`s — the loopback the two
-    /// real sync endpoints would otherwise bridge.
-    final class LoopbackChannel: TransferChannel, @unchecked Sendable {
-        private let importer: SessionTransferImporter
-        private let sourceDeviceID: String
-        private let stream: AsyncStream<TransferReply>
-        private let continuation: AsyncStream<TransferReply>.Continuation
-        /// Set true to drop the channel after N sends (simulate the peer going away).
-        var dropAfterSends: Int?
-        /// Drop the connection exactly when the source sends `transferCommit` — modelling a crash
-        /// after the source tombstones but before it hears the destination's committed ack.
-        var dropOnCommit = false
-        /// Drop `transferCommit` *before* the destination processes it — modelling the DESTINATION
-        /// crashing right as commit arrives, so it stays stranded at `.ready` (staged, not activated).
-        var swallowCommit = false
-        /// How many transcript chunks the source actually streamed — 0 when the destination
-        /// adopted its mesh mirror (`alreadyHaveItems`) and the coordinator skipped the item.
-        private(set) var transcriptChunkSends = 0
-        private var sendCount = 0
+    actor Persistence: HydrangeaTransferPersistence {
+        private var locks: [String: SessionTransferLock] = [:]
+        private var clearFailuresRemaining: Int
+        private let recoveryFacts: TransferSourceRecoveryFacts?
+        private(set) var activations: [TransferDestinationActivation] = []
+        private(set) var sourceStates: [SessionTransferState] = []
 
-        init(importer: SessionTransferImporter, sourceDeviceID: String) {
+        init(
+            clearFailures: Int = 0,
+            recoveryFacts: TransferSourceRecoveryFacts? = nil
+        ) {
+            self.clearFailuresRemaining = clearFailures
+            self.recoveryFacts = recoveryFacts
+        }
+
+        func beginTransfer(_ lock: SessionTransferLock) async throws {
+            if locks.values.contains(where: { $0.sessionID == lock.sessionID && $0.state.isActive }) {
+                throw SessionTransferConflict(sessionID: lock.sessionID)
+            }
+            locks[lock.transferID] = lock
+        }
+        func updateTransferState(
+            transferID: String, to state: SessionTransferState, at: Date
+        ) async throws {
+            guard var lock = locks[transferID] else { return }
+            lock.state = state; lock.updatedAt = at; locks[transferID] = lock
+            if lock.direction == .outbound { sourceStates.append(state) }
+        }
+        func tombstoneSource(_ request: TransferSourceTombstoneRequest) async throws {
+            try await updateTransferState(
+                transferID: request.transferID, to: .tombstoned, at: request.tombstonedAt)
+        }
+        func activateDestination(_ activation: TransferDestinationActivation) async throws {
+            activations.append(activation)
+            try await updateTransferState(
+                transferID: activation.manifest.transferID, to: .activated,
+                at: activation.activatedAt)
+        }
+        func clearTransfer(transferID: String) async throws {
+            if clearFailuresRemaining > 0 {
+                clearFailuresRemaining -= 1
+                throw SessionTransferError.unavailable("clear failed")
+            }
+            locks[transferID] = nil
+        }
+        func transfer(transferID: String) async throws -> SessionTransferLock? { locks[transferID] }
+        func activeTransfer(sessionID: SessionID) async throws -> SessionTransferLock? {
+            locks.values.first { $0.sessionID == sessionID && $0.state.isActive }
+        }
+        func allActiveTransfers() async throws -> [SessionTransferLock] {
+            locks.values.filter(\.state.isActive)
+        }
+        func sourceRecoveryFacts(transferID: String) async throws -> TransferSourceRecoveryFacts? {
+            guard locks[transferID]?.state == .tombstoned,
+                  recoveryFacts?.transferID == transferID else { return nil }
+            return recoveryFacts
+        }
+    }
+
+    actor Repository: HydrangeaTransferRepository {
+        let failDiscard: Bool
+        private(set) var discards = 0
+
+        init(failDiscard: Bool = false) { self.failDiscard = failDiscard }
+
+        func createBundle(_ request: TransferBundleRequest) async throws -> URL {
+            try FileManager.default.createDirectory(
+                at: request.destinationURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true)
+            try Data("portable bundle".utf8).write(to: request.destinationURL)
+            return request.destinationURL
+        }
+        func destinationFacts(
+            _ request: TransferDestinationRepositoryRequest
+        ) async -> TransferDestinationRepositoryFacts {
+            TransferDestinationRepositoryFacts(
+                branchExists: false, presentSHAs: request.availableBaseSHAs)
+        }
+        func stageWorktree(
+            _ request: TransferStageWorktreeRequest
+        ) async throws -> TransferStagedWorktree {
+            try FileManager.default.createDirectory(
+                at: request.destinationURL, withIntermediateDirectories: true)
+            return TransferStagedWorktree(
+                path: request.destinationURL, branch: request.branch, baseSHA: request.baseSHA)
+        }
+        func discardWorktree(_ request: TransferDiscardWorktreeRequest) async throws {
+            discards += 1
+            if failDiscard { throw SessionTransferError.unavailable("discard failed") }
+            try? FileManager.default.removeItem(at: request.worktree.path)
+        }
+    }
+
+    actor Delegate: HydrangeaTransferPayloadDelegate {
+        let lease: TransferSourceLease?
+        let project: TransferDestinationProject?
+        let destinations: [String: URL]
+        let skipped: Set<String>
+        private(set) var releases: [TransferSourceLeaseRelease] = []
+        private(set) var activations: [TransferDestinationActivation] = []
+        private(set) var discards: [TransferDestinationDiscard] = []
+        private(set) var recoveredFinalizations: [TransferSourceRecoveryFinalize] = []
+        private(set) var batchCalls = 0
+
+        init(
+            lease: TransferSourceLease? = nil, project: TransferDestinationProject? = nil,
+            destinations: [String: URL] = [:], skipped: Set<String> = []
+        ) {
+            self.lease = lease; self.project = project
+            self.destinations = destinations; self.skipped = skipped
+        }
+        func acquireTransferSourceLease(
+            _ request: TransferSourceLeaseRequest
+        ) async -> TransferSourceLeaseAcquisition {
+            guard let lease else {
+                return TransferSourceLeaseAcquisition(
+                    eligibility: .unavailable, message: "No source payload delegate.")
+            }
+            return TransferSourceLeaseAcquisition(eligibility: .eligible, lease: lease)
+        }
+        func releaseTransferSourceLease(_ release: TransferSourceLeaseRelease) async {
+            releases.append(release)
+        }
+        func finalizeRecoveredTransfer(_ recovery: TransferSourceRecoveryFinalize) async {
+            recoveredFinalizations.append(recovery)
+        }
+        func resolveTransferDestinationProject(
+            _ request: TransferDestinationProjectRequest
+        ) async -> TransferDestinationProjectResolution {
+            project.map(TransferDestinationProjectResolution.resolved) ?? .projectNotFound
+        }
+        func resolveTransferPayloadDestinations(
+            _ request: TransferPayloadDestinationBatchRequest
+        ) async -> TransferPayloadDestinationBatchResult {
+            batchCalls += 1
+            return TransferPayloadDestinationBatchResult(decisions: request.items.compactMap { item in
+                if skipped.contains(item.itemID) {
+                    return TransferPayloadDestinationDecision(
+                        itemID: item.itemID, disposition: .skip, message: "skipped")
+                }
+                guard let url = destinations[item.itemID] else { return nil }
+                return TransferPayloadDestinationDecision(
+                    itemID: item.itemID, disposition: .receive, destinationURL: url)
+            })
+        }
+        func activateTransferredSession(_ activation: TransferDestinationActivation) async {
+            activations.append(activation)
+        }
+        func discardTransferredSession(_ discard: TransferDestinationDiscard) async throws {
+            discards.append(discard)
+        }
+    }
+
+    final class Loopback: TransferChannel, @unchecked Sendable {
+        let importer: SessionTransferImporter
+        let stream: AsyncStream<TransferReply>
+        let continuation: AsyncStream<TransferReply>.Continuation
+        var disconnectOnCommit = false
+        private(set) var offer: TransferOffer?
+        private(set) var opaqueIDs: [String] = []
+
+        init(_ importer: SessionTransferImporter) {
             self.importer = importer
-            self.sourceDeviceID = sourceDeviceID
             (stream, continuation) = AsyncStream.makeStream()
         }
-
-        func send(_ msg: ClientMsg) async {
-            sendCount += 1
-            if case .transferChunk(let chunk) = msg, chunk.kind == .transcript {
-                transcriptChunkSends += 1
-            }
-            if swallowCommit, case .transferCommit = msg {
-                // The destination never processes the commit (it crashed) — stranded at `.ready`.
-                continuation.yield(.disconnected("peer offline"))
-                return
-            }
-            if dropOnCommit, case .transferCommit = msg {
-                // The importer still commits (it received the verb) but the source never hears back.
-                _ = await importer.receiveCommit({ if case .transferCommit(let id) = msg { return id }; return "" }())
-                continuation.yield(.disconnected("peer offline"))
-                return
-            }
-            if let drop = dropAfterSends, sendCount > drop {
-                continuation.yield(.disconnected("peer offline"))
-                return
-            }
-            let replies: [HostMsg]
-            switch msg {
-            case .transferOffer(let offer):
-                replies = await importer.receiveOffer(offer, from: sourceDeviceID)
-            case .transferChunk(let chunk):
-                replies = await importer.receiveChunk(chunk)
-            case .transferCommit(let id):
-                replies = await importer.receiveCommit(id)
-            case .transferCancel(let id):
-                await importer.receiveCancel(id); replies = []
+        func send(_ message: ClientMsg) async {
+            if case .transferOffer(let value) = message { offer = value }
+            if case .transferChunk(let value) = message, value.kind == .backendPayload,
+               let itemID = value.itemID { opaqueIDs.append(itemID) }
+            let host: [HostMsg]
+            switch message {
+            case .transferOffer(let value):
+                host = await importer.receiveOffer(value, from: "host-A")
+            case .transferChunk(let value):
+                host = await importer.receiveChunk(value)
+            case .transferCommit(let transferID):
+                host = await importer.receiveCommit(transferID)
+                if disconnectOnCommit {
+                    continuation.yield(.disconnected("peer offline"))
+                    return
+                }
+            case .transferCancel(let transferID):
+                await importer.receiveCancel(transferID); host = []
             default:
-                replies = []
+                host = []
             }
-            for reply in replies { continuation.yield(map(reply)) }
+            for message in host { continuation.yield(Self.reply(message)) }
         }
-
         func replies() -> AsyncStream<TransferReply> { stream }
-
-        private func map(_ msg: HostMsg) -> TransferReply {
-            switch msg {
-            case .transferAccept(let a): .accept(a)
-            case .transferReject(let r): .reject(r)
-            case .transferReady(let id): .ready(id)
-            case .transferCommitted(let id): .committed(id)
-            case .transferChunkAck(let ack): .chunkAck(ack)
+        static func reply(_ message: HostMsg) -> TransferReply {
+            switch message {
+            case .transferAccept(let value): .accept(value)
+            case .transferReject(let value): .reject(value)
+            case .transferReady(let value): .ready(value)
+            case .transferCommitted(let value): .committed(value)
+            case .transferChunkAck(let value): .chunkAck(value)
             default: .disconnected("unexpected")
             }
         }
     }
 
-    /// A destination environment backed by a single resolvable project + a temp transcripts dir.
-    struct FakeImportEnvironment: TransferImportEnvironment {
-        let project: Project?
-        let transcriptsDir: URL
-        let nativeRoot: URL?
-        let onActivate: @Sendable (Session) async -> Void
-        /// When set, the destination "holds a current mesh mirror" of any offered transcript.
-        var mirrorURL: URL? = nil
-
-        func resolveProject(_ descriptor: ProjectDescriptor) async -> Project? { project }
-        func nativeTranscriptDestination(
-            session: Session, project: Project, worktreePath: String, backendSessionID: String
-        ) -> URL? {
-            nativeRoot?.appendingPathComponent("\(backendSessionID).jsonl")
+    final class RejectChannel: TransferChannel, @unchecked Sendable {
+        let stream: AsyncStream<TransferReply>
+        let continuation: AsyncStream<TransferReply>.Continuation
+        init() { (stream, continuation) = AsyncStream.makeStream() }
+        func send(_ message: ClientMsg) async {
+            guard case .transferOffer(let offer) = message else { return }
+            continuation.yield(.reject(TransferReject(
+                transferID: offer.transferID, reason: .unsupportedFormat,
+                message: "Unsupported session transfer format.")))
         }
-        func didActivateTransferredSession(_ session: Session) async { await onActivate(session) }
-        func mirroredTranscript(
-            sessionID: SessionID, from deviceID: String, minSeq: UInt64
-        ) async -> URL? { mirrorURL }
+        func replies() -> AsyncStream<TransferReply> { stream }
     }
 
-    /// Build a source repo with a session worktree that has committed + uncommitted work, plus a
-    /// transcript file, returning everything the coordinator needs.
-    private func makeSource() async throws -> (
-        repo: GitTestRepo, wm: GitWorktreeManager, project: Project, worktree: Worktree,
-        session: Session, transcript: URL, tip: String, store: GRDBMetadataStore, stagingRoot: URL
-    ) {
-        let repo = try await GitTestRepo()
-        let wm = GitWorktreeManager()
-        let project = repo.project()
-        let wt = try await wm.create(for: SessionID(rawValue: "s1"), in: project, base: "main", slug: "feature")
-        try repo.write("code.txt", "committed work\n", in: wt.path)
-        try await repo.run(["add", "-A"], in: wt.path)
-        try await repo.run(["commit", "-m", "work"], in: wt.path)
-        try await wm.finalize(wt, commit: .auto(message: "nucleic: transfer snapshot"), onCommit: nil)
-        let tip = try await repo.revParse("HEAD", in: wt.path)
-
-        // A transcript file with a header + a couple events.
-        let transcript = URL(fileURLWithPath: repo.container)
-            .appendingPathComponent("transcript.jsonl")
-        let header = SessionHeader(
-            sessionID: SessionID(rawValue: "s1"), backend: .claudeCode,
-            backendSessionID: "native-1", worktree: wt.path, model: "claude-opus-4-8",
-            createdAt: now)
-        let writer = try TranscriptWriter(url: transcript, header: header)
-        try await writer.append(AgentEvent(
-            sessionID: SessionID(rawValue: "s1"), seq: 0, at: now, backend: .claudeCode,
-            nativeType: nil, kind: .assistantText(TextChunk(messageID: "m", text: "hello", isPartial: false))))
-        try await writer.close()
-
-        let session = Session(
-            id: SessionID(rawValue: "s1"), projectID: project.id, backend: .claudeCode,
-            backendSessionID: "native-1", title: "feature work", status: .awaitingInput,
-            worktreePath: wt.path, branch: wt.branch, baseSHA: wt.baseSHA,
-            model: "claude-opus-4-8", effort: "high", lastSeq: 1,
-            transcriptPath: transcript.path, createdAt: now, updatedAt: now)
-
-        let store = try GRDBMetadataStore(path: nil)
-        try await store.saveProject(project)
-        try await store.saveSession(session)
-
-        let stagingRoot = URL(fileURLWithPath: repo.container).appendingPathComponent("xfer-src")
-        return (repo, wm, project, wt, session, transcript, tip, store, stagingRoot)
-    }
-
-    /// Build a destination: a clone of the source repo (taken before the branch) + its own store.
-    private func makeDest(cloning sourceRoot: String) async throws -> (
-        project: Project, wm: GitWorktreeManager, store: GRDBMetadataStore,
-        transcriptsDir: URL, stagingRoot: URL, container: String
-    ) {
-        let container = (NSTemporaryDirectory() as NSString)
-            .appendingPathComponent("nucleic-dest-\(UUID().uuidString)")
-        let destRoot = (container as NSString).appendingPathComponent("repo")
-        try FileManager.default.createDirectory(atPath: container, withIntermediateDirectories: true)
-        try await GitRunner().checked(["clone", sourceRoot, destRoot], in: container)
-        let project = Project(id: .generate(), name: "dest", rootPath: destRoot, defaultBranch: "main", createdAt: now)
-        let store = try GRDBMetadataStore(path: nil)
-        try await store.saveProject(project)
-        return (
-            project, GitWorktreeManager(), store,
-            URL(fileURLWithPath: container).appendingPathComponent("sessions"),
-            URL(fileURLWithPath: container).appendingPathComponent("xfer-dest"),
-            container)
-    }
-
-    private func descriptor(for project: Project, rootCommit: String) -> ProjectDescriptor {
-        ProjectDescriptor(projectID: project.id, name: project.name,
-                          rootCommitSHA: rootCommit, normalizedRemote: nil,
-                          defaultBranch: project.defaultBranch.value)
-    }
-
-    @Test func happyPathMovesTheSessionAndTombstonesTheSource() async throws {
-        let src = try await makeSource()
-        defer { src.repo.cleanup() }
-        let rootCommit = try await src.repo.revParse("HEAD")  // base = root commit for a fresh repo
-
-        // NOTE: the destination clone must be taken BEFORE the feature branch — makeSource already
-        // committed the branch, so re-clone from a pristine mirror. Instead, model the realistic
-        // case with a prerequisite-free bundle by cloning now and letting haveSHAs negotiate.
-        let dest = try await makeDest(cloning: src.repo.root)
-        defer { try? FileManager.default.removeItem(atPath: dest.container) }
-
-        let activated = ActivatedBox()
-        let env = FakeImportEnvironment(
-            project: dest.project, transcriptsDir: dest.transcriptsDir, nativeRoot: nil,
-            onActivate: { await activated.set($0) })
-        let importer = SessionTransferImporter(
-            store: dest.store, worktrees: dest.wm, environment: env,
-            stagingRoot: dest.stagingRoot, now: { self.now })
-
-        let package = try SessionHydrangeaCopy.prepare(
-            transferID: "xfer-1", session: src.session, project: src.project,
-            projectDescriptor: descriptor(for: src.project, rootCommit: rootCommit),
-            worktree: src.worktree, transcriptURL: src.transcript, nativeTranscriptURL: nil,
-            branchTipSHA: src.tip, transcriptHeaderVersion: SessionHeader.currentVersion,
-            stagingRoot: src.stagingRoot, worktrees: src.wm)
-
-        let channel = LoopbackChannel(importer: importer, sourceDeviceID: "host-A")
-        let coordinator = SessionTransferCoordinator(
-            session: src.session, project: src.project, worktree: src.worktree,
-            destinationDeviceID: "host-B", package: package, channel: channel,
-            store: src.store, worktrees: src.wm)
-
-        try await coordinator.run(now: now)
-
-        // Source: tombstoned (archived + moved), worktree discarded, transfer lock committed.
-        let sourceSession = try await src.store.loadSession(id: src.session.id)
-        #expect(sourceSession?.archived == true)
-        #expect(sourceSession?.movedToDeviceID == "host-B")
-        #expect(sourceSession?.movedAt == now)
-        #expect(!FileManager.default.fileExists(atPath: src.worktree.path))  // discarded
-        #expect(try await src.store.activeTransfer(sessionID: src.session.id) == nil)
-
-        // Destination: the session is live, at the destination worktree, with the branch checked out.
-        let destSession = try await dest.store.loadSession(id: src.session.id)
-        #expect(destSession != nil)
-        #expect(destSession?.archived != true)
-        #expect(destSession?.projectID == dest.project.id)
-        #expect(destSession?.branch == "nucleic/feature")
-        // No native transcript was sent, so memory-carry doesn't claim it: fresh context.
-        #expect(destSession?.backendSessionID == nil)
-        // Provenance (mesh P5): the imported session records where it arrived from (real GRDB v24
-        // round-trip), so the destination can show "Arrived from <Mac>".
-        #expect(destSession?.arrivedFromDeviceID == "host-A")
-        #expect(destSession?.arrivedAt == now)
-        let activatedSession = await activated.value
-        #expect(activatedSession?.id == src.session.id)
-        // The imported worktree exists with the committed file.
-        if let wtPath = destSession?.worktreePath {
-            #expect(FileManager.default.fileExists(atPath: (wtPath as NSString).appendingPathComponent("code.txt")))
-        } else { Issue.record("no dest worktree path") }
-        // The transcript was placed + its header repointed at the destination worktree.
-        if let tPath = destSession?.transcriptPath {
-            let (header, events) = try TranscriptReader(url: URL(fileURLWithPath: tPath)).read()
-            #expect(header.worktree == destSession?.worktreePath)
-            #expect(events.count == 1)
-        } else { Issue.record("no dest transcript") }
-    }
-
-    /// Hydrangea: the management marker (`hydrangeaOriginDeviceID`) rides the transfer record and lands
-    /// on the destination session, so the new owner keeps rebalancing the chat between turns.
-    @Test func hydrangeaManagementRidesTheTransfer() async throws {
-        let src = try await makeSource()
-        defer { src.repo.cleanup() }
-        let rootCommit = try await src.repo.revParse("HEAD")
-        var session = src.session
-        session.hydrangeaOriginDeviceID = "origin-phone"
-        try await src.store.saveSession(session)
-
-        let dest = try await makeDest(cloning: src.repo.root)
-        defer { try? FileManager.default.removeItem(atPath: dest.container) }
-        let activated = ActivatedBox()
-        let env = FakeImportEnvironment(
-            project: dest.project, transcriptsDir: dest.transcriptsDir, nativeRoot: nil,
-            onActivate: { await activated.set($0) })
-        let importer = SessionTransferImporter(
-            store: dest.store, worktrees: dest.wm, environment: env,
-            stagingRoot: dest.stagingRoot, now: { self.now })
-        let package = try SessionHydrangeaCopy.prepare(
-            transferID: "xfer-hydrangea", session: session, project: src.project,
-            projectDescriptor: descriptor(for: src.project, rootCommit: rootCommit),
-            worktree: src.worktree, transcriptURL: src.transcript, nativeTranscriptURL: nil,
-            branchTipSHA: src.tip, transcriptHeaderVersion: SessionHeader.currentVersion,
-            stagingRoot: src.stagingRoot, worktrees: src.wm)
-        let channel = LoopbackChannel(importer: importer, sourceDeviceID: "host-A")
-        let coordinator = SessionTransferCoordinator(
-            session: session, project: src.project, worktree: src.worktree,
-            destinationDeviceID: "host-B", package: package, channel: channel,
-            store: src.store, worktrees: src.wm)
-        try await coordinator.run(now: now)
-
-        let destSession = try await dest.store.loadSession(id: session.id)
-        #expect(destSession?.hydrangeaOriginDeviceID == "origin-phone")
-    }
-
-    /// Mesh-mirror fast path: a destination holding a current transcript mirror adopts it —
-    /// the accept claims the item, the source streams ZERO transcript chunks, and the imported
-    /// session still lands with its transcript placed + header repointed.
-    @Test func mirrorAdoptionSkipsTranscriptStreaming() async throws {
-        let src = try await makeSource()
-        defer { src.repo.cleanup() }
-        let rootCommit = try await src.repo.revParse("HEAD")
-
-        let dest = try await makeDest(cloning: src.repo.root)
-        defer { try? FileManager.default.removeItem(atPath: dest.container) }
-        // The destination's "mesh mirror" of the session — same content the source would stream.
-        let mirror = URL(fileURLWithPath: dest.container).appendingPathComponent("mirror.jsonl")
-        try FileManager.default.copyItem(at: src.transcript, to: mirror)
-
-        let activated = ActivatedBox()
-        let env = FakeImportEnvironment(
-            project: dest.project, transcriptsDir: dest.transcriptsDir, nativeRoot: nil,
-            onActivate: { await activated.set($0) }, mirrorURL: mirror)
-        let importer = SessionTransferImporter(
-            store: dest.store, worktrees: dest.wm, environment: env,
-            stagingRoot: dest.stagingRoot, now: { self.now })
-        let package = try SessionHydrangeaCopy.prepare(
-            transferID: "xfer-mirror", session: src.session, project: src.project,
-            projectDescriptor: descriptor(for: src.project, rootCommit: rootCommit),
-            worktree: src.worktree, transcriptURL: src.transcript, nativeTranscriptURL: nil,
-            branchTipSHA: src.tip, transcriptHeaderVersion: SessionHeader.currentVersion,
-            stagingRoot: src.stagingRoot, worktrees: src.wm)
-        let channel = LoopbackChannel(importer: importer, sourceDeviceID: "host-A")
-        let coordinator = SessionTransferCoordinator(
-            session: src.session, project: src.project, worktree: src.worktree,
-            destinationDeviceID: "host-B", package: package, channel: channel,
-            store: src.store, worktrees: src.wm)
-        try await coordinator.run(now: now)
-
-        // The transcript never crossed the channel…
-        #expect(channel.transcriptChunkSends == 0)
-        // …yet the destination session landed complete, transcript placed + header repointed.
-        let destSession = try await dest.store.loadSession(id: src.session.id)
-        #expect(destSession != nil)
-        if let tPath = destSession?.transcriptPath {
-            let (header, events) = try TranscriptReader(url: URL(fileURLWithPath: tPath)).read()
-            #expect(header.worktree == destSession?.worktreePath)
-            #expect(events.count == 1)
-        } else { Issue.record("no dest transcript") }
-    }
-
-    @Test func projectNotFoundRejectsAndLeavesSourceIntact() async throws {
-        let src = try await makeSource()
-        defer { src.repo.cleanup() }
-        let rootCommit = try await src.repo.revParse("HEAD")
-        let dest = try await makeDest(cloning: src.repo.root)
-        defer { try? FileManager.default.removeItem(atPath: dest.container) }
-
-        // Destination resolves NO project.
-        let env = FakeImportEnvironment(
-            project: nil, transcriptsDir: dest.transcriptsDir, nativeRoot: nil, onActivate: { _ in })
-        let importer = SessionTransferImporter(
-            store: dest.store, worktrees: dest.wm, environment: env, stagingRoot: dest.stagingRoot, now: { self.now })
-        let package = try SessionHydrangeaCopy.prepare(
-            transferID: "x", session: src.session, project: src.project,
-            projectDescriptor: descriptor(for: src.project, rootCommit: rootCommit),
-            worktree: src.worktree, transcriptURL: src.transcript, nativeTranscriptURL: nil,
-            branchTipSHA: src.tip, transcriptHeaderVersion: SessionHeader.currentVersion,
-            stagingRoot: src.stagingRoot, worktrees: src.wm)
-        let channel = LoopbackChannel(importer: importer, sourceDeviceID: "host-A")
-        let coordinator = SessionTransferCoordinator(
-            session: src.session, project: src.project, worktree: src.worktree,
-            destinationDeviceID: "host-B", package: package, channel: channel,
-            store: src.store, worktrees: src.wm)
-
-        await #expect(throws: SessionTransferError.rejected(.projectNotFound, message: TransferRejectReason.projectNotFound.message)) {
-            try await coordinator.run(now: now)
+    final class CommitChannel: TransferChannel, @unchecked Sendable {
+        let stream: AsyncStream<TransferReply>
+        let continuation: AsyncStream<TransferReply>.Continuation
+        init() { (stream, continuation) = AsyncStream.makeStream() }
+        func send(_ message: ClientMsg) async {
+            guard case .transferCommit(let transferID) = message else { return }
+            continuation.yield(.committed(transferID))
         }
-        // Source untouched: not archived, worktree present, lock cleared for a retry.
-        let sourceSession = try await src.store.loadSession(id: src.session.id)
-        #expect(sourceSession?.archived != true)
-        #expect(sourceSession?.movedToDeviceID == nil)
-        #expect(FileManager.default.fileExists(atPath: src.worktree.path))
-        #expect(try await src.store.activeTransfer(sessionID: src.session.id) == nil)
+        func replies() -> AsyncStream<TransferReply> { stream }
     }
 
-    @Test func versionMismatchRejects() async throws {
-        let src = try await makeSource()
-        defer { src.repo.cleanup() }
-        let rootCommit = try await src.repo.revParse("HEAD")
-        let dest = try await makeDest(cloning: src.repo.root)
-        defer { try? FileManager.default.removeItem(atPath: dest.container) }
-        let env = FakeImportEnvironment(
-            project: dest.project, transcriptsDir: dest.transcriptsDir, nativeRoot: nil, onActivate: { _ in })
-        let importer = SessionTransferImporter(
-            store: dest.store, worktrees: dest.wm, environment: env, stagingRoot: dest.stagingRoot, now: { self.now })
-        // A transcript header version beyond what the destination supports.
-        let package = try SessionHydrangeaCopy.prepare(
-            transferID: "x", session: src.session, project: src.project,
-            projectDescriptor: descriptor(for: src.project, rootCommit: rootCommit),
-            worktree: src.worktree, transcriptURL: src.transcript, nativeTranscriptURL: nil,
-            branchTipSHA: src.tip, transcriptHeaderVersion: SessionHeader.maxSupported + 1,
-            stagingRoot: src.stagingRoot, worktrees: src.wm)
-        let channel = LoopbackChannel(importer: importer, sourceDeviceID: "host-A")
-        let coordinator = SessionTransferCoordinator(
-            session: src.session, project: src.project, worktree: src.worktree,
-            destinationDeviceID: "host-B", package: package, channel: channel,
-            store: src.store, worktrees: src.wm)
-        await #expect(throws: SessionTransferError.rejected(.versionMismatch, message: TransferRejectReason.versionMismatch.message)) {
-            try await coordinator.run(now: now)
+    actor CommitTransport: HydrangeaTransferTransport {
+        private(set) var opens = 0
+        private(set) var closes = 0
+        func openChannel(to deviceID: String) async -> (any TransferChannel)? {
+            opens += 1
+            return CommitChannel()
         }
-        #expect(try await dest.store.loadSession(id: src.session.id) == nil)  // nothing staged/inserted
+        func closeTransferChannel(to deviceID: String) async { closes += 1 }
+    }
+
+    actor Projection: HydrangeaTransferClaimProjection {
+        private(set) var snapshots: [HydrangeaTransferClaimSnapshot] = []
+        func publishTransferClaims(_ snapshot: HydrangeaTransferClaimSnapshot) async {
+            snapshots.append(snapshot)
+        }
+    }
+
+    final class DuplicateResumeChannel: TransferChannel, @unchecked Sendable {
+        let stream: AsyncStream<TransferReply>
+        let continuation: AsyncStream<TransferReply>.Continuation
+        init() { (stream, continuation) = AsyncStream.makeStream() }
+        func send(_ message: ClientMsg) async {
+            guard case .transferOffer(let offer) = message else { return }
+            continuation.yield(.accept(TransferAccept(
+                transferID: offer.transferID, resolvedProjectID: offer.project.projectID,
+                haveSHAs: [], backendPayloadResume: [
+                    TransferBackendPayloadResume(itemID: "duplicate", nextChunkIndex: 0),
+                    TransferBackendPayloadResume(itemID: "duplicate", nextChunkIndex: 1),
+                ])))
+        }
+        func replies() -> AsyncStream<TransferReply> { stream }
+    }
+
+    struct Header: Codable {
+        let version: Int
+        let sessionID: SessionID
+        let backend: BackendID
+        let backendSessionID: String?
+        let worktree: WorktreePath
+        let model: String?
+        let nativeTranscriptPath: String?
+        let createdAt: Date
+        let revertEpoch: UInt64?
+    }
+
+    struct Fixture {
+        let root: URL
+        let transcript: URL
+        let sourceWorktree: URL
+        let sourceStaging: URL
+        let project: TransferDestinationProject
+        let destinationStaging: URL
+        func cleanup() { try? FileManager.default.removeItem(at: root) }
+    }
+
+    private func fixture() throws -> Fixture {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hydrangea-transfer-loopback-\(UUID().uuidString)")
+        let transcript = root.appendingPathComponent("source/transcript.jsonl")
+        let worktree = root.appendingPathComponent("source/worktree")
+        let destinationRoot = root.appendingPathComponent("destination/repository")
+        try FileManager.default.createDirectory(
+            at: transcript.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: worktree, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(
+            at: destinationRoot, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        encoder.dateEncodingStrategy = .iso8601
+        var data = try encoder.encode(Header(
+            version: 1, sessionID: SessionID(rawValue: "s1"), backend: .claudeCode,
+            backendSessionID: "native-1", worktree: worktree.path, model: "claude-opus",
+            nativeTranscriptPath: nil, createdAt: now, revertEpoch: 4))
+        data.append(0x0A)
+        data.append(Data(#"{"seq":0,"kind":"assistant"}"#.utf8))
+        data.append(0x0A)
+        try data.write(to: transcript)
+        return Fixture(
+            root: root, transcript: transcript, sourceWorktree: worktree,
+            sourceStaging: root.appendingPathComponent("source/staging"),
+            project: TransferDestinationProject(
+                projectID: .generate(), root: destinationRoot, defaultBranch: "main",
+                worktreeBase: root.appendingPathComponent("destination/worktrees"),
+                transcriptsRoot: root.appendingPathComponent("destination/sessions")),
+            destinationStaging: root.appendingPathComponent("destination/staging"))
+    }
+
+    private func lease(
+        _ fixture: Fixture, _ transferID: String,
+        payloads: [TransferBackendPayloadSource] = []
+    ) -> TransferSourceLease {
+        let leaseID = UUID()
+        return TransferSourceLease(
+            leaseID: leaseID, transferID: transferID,
+            record: SessionTransferRecord(
+                sessionID: SessionID(rawValue: "s1"), backend: .claudeCode,
+                backendSessionID: "native-1", title: "Portable transfer",
+                branch: "nucleic/portable-transfer", baseSHA: "base", model: "claude-opus",
+                effort: "high", lastSeq: 1, createdAt: now,
+                hydrangeaOriginDeviceID: "origin-phone"),
+            project: ProjectDescriptor(
+                projectID: fixture.project.projectID, name: "portable", rootCommitSHA: nil,
+                normalizedRemote: nil, defaultBranch: "main"),
+            worktree: TransferSourceWorktreeFacts(
+                projectRoot: fixture.root.appendingPathComponent("source/repository"),
+                worktree: fixture.sourceWorktree, branch: "nucleic/portable-transfer",
+                baseSHA: "base", branchTipSHA: "tip", availableBaseSHAs: ["base", "tip"]),
+            payloads: TransferPayloadInventory(
+                transcript: TransferTranscriptSource(
+                    sourceURL: fixture.transcript, headerVersion: 1),
+                backendPayloads: payloads),
+            stagingRoot: fixture.sourceStaging,
+            quiesce: TransferSourceQuiesceProof(
+                leaseID: leaseID, sessionID: SessionID(rawValue: "s1"),
+                reservedAt: now, detachedAt: now, committedAt: now,
+                committedHeadSHA: "tip", disposition: .committedWithoutMerge))
+    }
+
+    private func importer(
+        _ f: Fixture, _ persistence: Persistence, _ repository: Repository,
+        _ delegate: Delegate?, mirror: (any HydrangeaTransferMirrorSource)? = nil
+    ) -> SessionTransferImporter {
+        SessionTransferImporter(
+            persistence: persistence, repository: repository, payloadDelegate: delegate,
+            mirrorSource: mirror ?? EmptyHydrangeaTransferMirrorSource(),
+            stagingRoot: f.destinationStaging, now: { self.now })
+    }
+
+    private func stageReady(
+        _ value: TransferSourceLease, into target: SessionTransferImporter,
+        repository: Repository
+    ) async throws {
+        let copy = try SessionHydrangeaCopy.prepare(lease: value, repository: repository)
+        defer { copy.cleanup() }
+        let replies = await target.receiveOffer(copy.offer, from: "host-A")
+        guard case .transferAccept(let accept) = replies.first else {
+            Issue.record("expected accept"); return
+        }
+        _ = try await copy.buildBundle(haveSHAs: accept.haveSHAs)
+        for identity in copy.streamOrder {
+            guard let item = copy.item(identity) else { continue }
+            let data = try Data(contentsOf: item.url)
+            for index in 0..<item.chunkCount {
+                let lower = index * TransferChunk.maxDataBytes
+                let upper = min(lower + TransferChunk.maxDataBytes, data.count)
+                _ = await target.receiveChunk(TransferChunk(
+                    transferID: value.transferID, kind: identity.kind, chunkIndex: index,
+                    chunkCount: item.chunkCount, sha256: item.sha256,
+                    data: data.subdata(in: lower..<upper), itemID: identity.itemID))
+            }
+        }
+    }
+
+    private func coordinator(
+        _ lease: TransferSourceLease, _ channel: any TransferChannel,
+        _ persistence: Persistence, _ repository: Repository, _ delegate: Delegate
+    ) -> SessionTransferCoordinator {
+        SessionTransferCoordinator(
+            request: TransferRequest(
+                sessionID: lease.record.sessionID, destinationDeviceID: "host-B"),
+            transferID: lease.transferID, payloadDelegate: delegate, channel: channel,
+            persistence: persistence, repository: repository)
+    }
+
+    @Test func happyPathMovesAndActivates() async throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let sourcePersistence = Persistence()
+        let destinationPersistence = Persistence()
+        let destinationDelegate = Delegate(project: f.project)
+        let value = lease(f, "happy")
+        let sourceDelegate = Delegate(lease: value)
+        let sourceRepository = Repository()
+        let channel = Loopback(importer(f, destinationPersistence, Repository(), destinationDelegate))
+        let result = try await coordinator(
+            value, channel, sourcePersistence, sourceRepository, sourceDelegate).run(now: now)
+        guard case .committed(let completion) = result else {
+            Issue.record("expected committed"); return
+        }
+        #expect(completion.transferID == "happy")
+        #expect(channel.offer?.formatVersion == 2)
+        #expect(channel.offer?.record.hydrangeaOriginDeviceID == "origin-phone")
+        let activation = try #require(await destinationPersistence.activations.first)
+        #expect(activation.manifest.project.projectID == f.project.projectID)
+        #expect(activation.manifest.effectiveBackendSessionID == nil)
+        #expect(activation.manifest.sourceDeviceID == "host-A")
+        #expect(await destinationDelegate.activations.count == 1)
+        #expect((await sourcePersistence.sourceStates).contains(.tombstoned))
+        #expect(!(await sourcePersistence.sourceStates).contains(.committed))
+        #expect(await sourceRepository.discards == 1)
+        guard let release = await sourceDelegate.releases.first,
+              case .finalize = release.outcome else { Issue.record("expected finalize"); return }
+    }
+
+    @Test func multipleOpaqueItemsRoundTripByItemID() async throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let a = f.root.appendingPathComponent("a.payload")
+        let b = f.root.appendingPathComponent("b.payload")
+        try Data("a".utf8).write(to: a); try Data("b".utf8).write(to: b)
+        let outA = f.root.appendingPathComponent("placed/a")
+        let outB = f.root.appendingPathComponent("placed/b")
+        let value = lease(f, "opaque", payloads: [
+            TransferBackendPayloadSource(
+                itemID: "a", backendID: .claudeCode, payloadVersion: 1,
+                metadata: Data(), restoresBackendSession: false, sourceURL: a),
+            TransferBackendPayloadSource(
+                itemID: "b", backendID: .claudeCode, payloadVersion: 1,
+                metadata: Data(), restoresBackendSession: true, sourceURL: b),
+        ])
+        let destination = Delegate(
+            project: f.project, destinations: ["a": outA, "b": outB])
+        let channel = Loopback(importer(f, Persistence(), Repository(), destination))
+        _ = try await coordinator(
+            value, channel, Persistence(), Repository(), Delegate(lease: value)).run(now: now)
+        #expect(channel.offer?.backendPayloadItems.map(\.itemID) == ["a", "b"])
+        #expect(Set(channel.opaqueIDs) == ["a", "b"])
+        #expect(try Data(contentsOf: outA) == Data("a".utf8))
+        #expect(try Data(contentsOf: outB) == Data("b".utf8))
+        #expect(await destination.batchCalls == 1)
+        #expect(await destination.activations.first?.manifest.effectiveBackendSessionID == "native-1")
+    }
+
+    @Test func skippedOpaqueItemSucceedsWithFreshContext() async throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let payload = f.root.appendingPathComponent("memory")
+        try Data("memory".utf8).write(to: payload)
+        let value = lease(f, "skip", payloads: [TransferBackendPayloadSource(
+            itemID: "memory", backendID: .claudeCode, payloadVersion: 1, metadata: Data(),
+            restoresBackendSession: true, sourceURL: payload)])
+        let destination = Delegate(project: f.project, skipped: ["memory"])
+        let channel = Loopback(importer(f, Persistence(), Repository(), destination))
+        _ = try await coordinator(
+            value, channel, Persistence(), Repository(), Delegate(lease: value)).run(now: now)
+        #expect(channel.opaqueIDs.isEmpty)
+        #expect(await destination.activations.first?.manifest.effectiveBackendSessionID == nil)
+    }
+
+    @Test func missingDestinationDecisionFailsClosedToSkip() async throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let payload = f.root.appendingPathComponent("missing")
+        try Data("missing".utf8).write(to: payload)
+        let value = lease(f, "missing", payloads: [TransferBackendPayloadSource(
+            itemID: "missing", backendID: .claudeCode, payloadVersion: 1, metadata: Data(),
+            restoresBackendSession: true, sourceURL: payload)])
+        let destination = Delegate(project: f.project)
+        let channel = Loopback(importer(f, Persistence(), Repository(), destination))
+        _ = try await coordinator(
+            value, channel, Persistence(), Repository(), Delegate(lease: value)).run(now: now)
+        #expect(channel.opaqueIDs.isEmpty)
+        #expect(await destination.batchCalls == 1)
+    }
+
+    @Test func invalidOpaqueDescriptorRejectsBeforeBatch() async throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let destination = Delegate(project: f.project)
+        let target = importer(f, Persistence(), Repository(), destination)
+        let value = lease(f, "bad")
+        let offer = TransferOffer(
+            transferID: "bad", record: value.record, project: value.project,
+            transcriptHeaderVersion: 1, availableBaseSHAs: [], knownItems: [],
+            backendPayloadItems: [TransferBackendPayloadDescriptor(
+                itemID: "../bad", backendID: .claudeCode, payloadVersion: 1, metadata: Data(),
+                restoresBackendSession: true, byteCount: 1,
+                sha256: String(repeating: "0", count: 64), chunkCount: 1)])
+        guard case .transferReject(let rejection) =
+                await target.receiveOffer(offer, from: "host-A").first else {
+            Issue.record("expected reject"); return
+        }
+        #expect(rejection.reason == .verificationFailed)
+        #expect(await destination.batchCalls == 0)
+    }
+
+    @Test func descriptorChunkMismatchRejects() async throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let target = importer(f, Persistence(), Repository(), Delegate(project: f.project))
+        let value = lease(f, "mismatch")
+        let descriptor = TransferBackendPayloadDescriptor(
+            itemID: "opaque", backendID: .claudeCode, payloadVersion: 1, metadata: Data(),
+            restoresBackendSession: false, byteCount: 1,
+            sha256: String(repeating: "0", count: 64), chunkCount: 1)
+        let offer = TransferOffer(
+            transferID: "mismatch", record: value.record, project: value.project,
+            transcriptHeaderVersion: 1, availableBaseSHAs: [], knownItems: [],
+            backendPayloadItems: [descriptor])
+        guard case .transferAccept = await target.receiveOffer(offer, from: "host-A").first else {
+            Issue.record("expected accept"); return
+        }
+        let replies = await target.receiveChunk(TransferChunk(
+            transferID: "mismatch", kind: .backendPayload, chunkIndex: 0, chunkCount: 2,
+            sha256: descriptor.sha256, data: Data("x".utf8), itemID: "opaque"))
+        guard case .transferReject(let rejection) = replies.first else {
+            Issue.record("expected reject"); return
+        }
+        #expect(rejection.reason == .verificationFailed)
+    }
+
+    @Test func hardV2SourceNeverEmitsV1() async throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let value = lease(f, "v2")
+        let channel = Loopback(importer(f, Persistence(), Repository(), Delegate(project: f.project)))
+        _ = try await coordinator(
+            value, channel, Persistence(), Repository(), Delegate(lease: value)).run(now: now)
+        #expect(channel.offer?.formatVersion == SessionTransferFormat.version)
+    }
+
+    @Test func oldDestinationUpgradeMessageRestores() async throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let value = lease(f, "old")
+        let source = Delegate(lease: value)
+        await #expect(throws: SessionTransferError.rejected(
+            .unsupportedFormat, message: TransferRejectReason.unsupportedFormatSourceMessage)) {
+            _ = try await coordinator(
+                value, RejectChannel(), Persistence(), Repository(), source).run(now: now)
+        }
+        guard let release = await source.releases.first,
+              case .restore = release.outcome else { Issue.record("expected restore"); return }
+    }
+
+    @Test func v1OfferKeepsLegacyReplyDialect() async throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let value = lease(f, "legacy")
+        let targetDelegate = Delegate(project: f.project)
+        let target = importer(f, Persistence(), Repository(), targetDelegate)
+        let sha = String(repeating: "0", count: 64)
+        let offer = TransferOffer(
+            transferID: "legacy", formatVersion: 1, record: value.record,
+            project: value.project, transcriptHeaderVersion: 1,
+            availableBaseSHAs: [], knownItems: [
+                TransferItemDescriptor(
+                    kind: .transcript, byteCount: 1, sha256: sha, chunkCount: 1),
+                TransferItemDescriptor(
+                    kind: .nativeTranscript, byteCount: 1, sha256: sha, chunkCount: 1),
+            ])
+        guard case .transferAccept(let accept) =
+                await target.receiveOffer(offer, from: "host-A").first else {
+            Issue.record("expected accept"); return
+        }
+        #expect(accept.alreadyHaveItems.contains(.nativeTranscript))
+        #expect(accept.backendPayloadResume.isEmpty)
+        #expect(accept.skippedBackendPayloadItemIDs.isEmpty)
+        #expect(await targetDelegate.batchCalls == 1)
+    }
+
+    @Test func v1OfferReceivingNativeUsesLegacyResume() async throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let value = lease(f, "legacy-receive")
+        let nativeDestination = f.root.appendingPathComponent("destination/native.jsonl")
+        let targetDelegate = Delegate(
+            project: f.project, destinations: ["nativeTranscript": nativeDestination])
+        let target = importer(f, Persistence(), Repository(), targetDelegate)
+        let sha = String(repeating: "0", count: 64)
+        let offer = TransferOffer(
+            transferID: "legacy-receive", formatVersion: 1, record: value.record,
+            project: value.project, transcriptHeaderVersion: 1,
+            availableBaseSHAs: [], knownItems: [
+                TransferItemDescriptor(
+                    kind: .transcript, byteCount: 1, sha256: sha, chunkCount: 1),
+                TransferItemDescriptor(
+                    kind: .nativeTranscript, byteCount: 1, sha256: sha, chunkCount: 1),
+            ])
+        guard case .transferAccept(let accept) =
+                await target.receiveOffer(offer, from: "host-A").first else {
+            Issue.record("expected accept"); return
+        }
+        #expect(accept.resumeFrom[.nativeTranscript] == 0)
+        #expect(accept.backendPayloadResume.isEmpty)
+        #expect(accept.skippedBackendPayloadItemIDs.isEmpty)
+        #expect(await targetDelegate.batchCalls == 1)
+    }
+
+    @Test func nilDelegateDegradesInboundAndSource() async throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let value = lease(f, "nil")
+        let target = importer(f, Persistence(), Repository(), nil)
+        let offer = TransferOffer(
+            transferID: "nil", record: value.record, project: value.project,
+            transcriptHeaderVersion: 1, availableBaseSHAs: [], knownItems: [])
+        guard case .transferReject(let rejection) =
+                await target.receiveOffer(offer, from: "host-A").first else {
+            Issue.record("expected reject"); return
+        }
+        #expect(rejection.reason == .transferUnavailable)
+        let coordinator = SessionTransferCoordinator(
+            request: TransferRequest(
+                sessionID: value.record.sessionID, destinationDeviceID: "host-B"),
+            transferID: "nil-source", payloadDelegate: nil, channel: RejectChannel(),
+            persistence: Persistence(), repository: Repository())
+        await #expect(throws: SessionTransferError.unavailable(
+            "Session transfer is unavailable on this device.")) {
+            _ = try await coordinator.run(now: now)
+        }
+    }
+
+    @Test func duplicateLockRejectsBeforeAcquisition() async throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let value = lease(f, "second")
+        let persistence = Persistence()
+        try await persistence.beginTransfer(SessionTransferLock(
+            transferID: "first", sessionID: value.record.sessionID, direction: .outbound,
+            peerDeviceID: "other", state: .offering, createdAt: now, updatedAt: now))
+        await #expect(throws: SessionTransferError.alreadyTransferring(value.record.sessionID)) {
+            _ = try await coordinator(
+                value, RejectChannel(), persistence, Repository(),
+                Delegate(lease: value)).run(now: now)
+        }
+    }
+
+    @Test func committedButUnconfirmedRetainsJournalAndReleaseKind() async throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let value = lease(f, "unconfirmed")
+        let persistence = Persistence()
+        let source = Delegate(lease: value)
+        let channel = Loopback(importer(f, Persistence(), Repository(), Delegate(project: f.project)))
+        channel.disconnectOnCommit = true
+        await #expect(throws: SessionTransferError.committedButUnconfirmed) {
+            _ = try await coordinator(
+                value, channel, persistence, Repository(), source).run(now: now)
+        }
+        #expect(try await persistence.transfer(transferID: "unconfirmed")?.state == .tombstoned)
+        guard let release = await source.releases.first,
+              case .committedButUnconfirmed = release.outcome else {
+            Issue.record("expected committed-but-unconfirmed"); return
+        }
     }
 
     @Test func commitIsIdempotent() async throws {
-        let src = try await makeSource()
-        defer { src.repo.cleanup() }
-        let rootCommit = try await src.repo.revParse("HEAD")
-        let dest = try await makeDest(cloning: src.repo.root)
-        defer { try? FileManager.default.removeItem(atPath: dest.container) }
-        let env = FakeImportEnvironment(
-            project: dest.project, transcriptsDir: dest.transcriptsDir, nativeRoot: nil, onActivate: { _ in })
-        let importer = SessionTransferImporter(
-            store: dest.store, worktrees: dest.wm, environment: env, stagingRoot: dest.stagingRoot, now: { self.now })
-        let package = try SessionHydrangeaCopy.prepare(
-            transferID: "x", session: src.session, project: src.project,
-            projectDescriptor: descriptor(for: src.project, rootCommit: rootCommit),
-            worktree: src.worktree, transcriptURL: src.transcript, nativeTranscriptURL: nil,
-            branchTipSHA: src.tip, transcriptHeaderVersion: SessionHeader.currentVersion,
-            stagingRoot: src.stagingRoot, worktrees: src.wm)
-        let channel = LoopbackChannel(importer: importer, sourceDeviceID: "host-A")
-        let coordinator = SessionTransferCoordinator(
-            session: src.session, project: src.project, worktree: src.worktree,
-            destinationDeviceID: "host-B", package: package, channel: channel,
-            store: src.store, worktrees: src.wm)
-        try await coordinator.run(now: now)
-
-        // A re-delivered commit (idempotency key = transferID) just re-acks; no duplicate row.
-        let secondCommit = await importer.receiveCommit("x")
-        #expect(secondCommit == [.transferCommitted("x")])
-        #expect(try await dest.store.loadSessions(projectID: dest.project.id).count == 1)
+        let f = try fixture(); defer { f.cleanup() }
+        let destination = Delegate(project: f.project)
+        let target = importer(f, Persistence(), Repository(), destination)
+        let value = lease(f, "idempotent")
+        _ = try await coordinator(
+            value, Loopback(target), Persistence(), Repository(), Delegate(lease: value)).run(now: now)
+        #expect(await target.receiveCommit("idempotent") == [.transferCommitted("idempotent")])
+        #expect(await destination.activations.count == 1)
     }
 
-    @Test func doubleTransferOfSameSessionIsRejectedByTheLock() async throws {
-        let src = try await makeSource()
-        defer { src.repo.cleanup() }
-        // Claim an active transfer for the session first.
-        try await src.store.beginTransfer(SessionTransferLock(
-            transferID: "already", sessionID: src.session.id, direction: .outbound,
-            peerDeviceID: "host-B", state: .streaming, createdAt: now, updatedAt: now))
+    @Test func projectNotFoundRestoresSource() async throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let value = lease(f, "missing-project")
+        let source = Delegate(lease: value)
+        let channel = Loopback(importer(f, Persistence(), Repository(), Delegate()))
+        await #expect(throws: SessionTransferError.rejected(
+            .projectNotFound, message: TransferRejectReason.projectNotFound.message)) {
+            _ = try await coordinator(
+                value, channel, Persistence(), Repository(), source).run(now: now)
+        }
+        guard let release = await source.releases.first,
+              case .restore = release.outcome else { Issue.record("expected restore"); return }
+    }
 
-        let dest = try await makeDest(cloning: src.repo.root)
-        defer { try? FileManager.default.removeItem(atPath: dest.container) }
-        let rootCommit = try await src.repo.revParse("HEAD")
-        let env = FakeImportEnvironment(
-            project: dest.project, transcriptsDir: dest.transcriptsDir, nativeRoot: nil, onActivate: { _ in })
-        let importer = SessionTransferImporter(
-            store: dest.store, worktrees: dest.wm, environment: env, stagingRoot: dest.stagingRoot, now: { self.now })
-        let package = try SessionHydrangeaCopy.prepare(
-            transferID: "xfer-2", session: src.session, project: src.project,
-            projectDescriptor: descriptor(for: src.project, rootCommit: rootCommit),
-            worktree: src.worktree, transcriptURL: src.transcript, nativeTranscriptURL: nil,
-            branchTipSHA: src.tip, transcriptHeaderVersion: SessionHeader.currentVersion,
-            stagingRoot: src.stagingRoot, worktrees: src.wm)
-        let channel = LoopbackChannel(importer: importer, sourceDeviceID: "host-A")
+    @Test func transcriptVersionMismatchRejects() async throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let value = lease(f, "version")
+        let target = importer(f, Persistence(), Repository(), Delegate(project: f.project))
+        let offer = TransferOffer(
+            transferID: "version", record: value.record, project: value.project,
+            transcriptHeaderVersion: 2, availableBaseSHAs: [], knownItems: [])
+        guard case .transferReject(let rejection) =
+                await target.receiveOffer(offer, from: "host-A").first else {
+            Issue.record("expected reject"); return
+        }
+        #expect(rejection.reason == .versionMismatch)
+    }
+
+    @Test func pathTraversalRejectsBeforeResolution() async throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let destination = Delegate(project: f.project)
+        let value = lease(f, "safe")
+        let target = importer(f, Persistence(), Repository(), destination)
+        let offer = TransferOffer(
+            transferID: "../escape", record: value.record, project: value.project,
+            transcriptHeaderVersion: 1, availableBaseSHAs: [], knownItems: [])
+        guard case .transferReject(let rejection) =
+                await target.receiveOffer(offer, from: "host-A").first else {
+            Issue.record("expected reject"); return
+        }
+        #expect(rejection.reason == .verificationFailed)
+        #expect(await destination.batchCalls == 0)
+    }
+
+    @Test func mismatchedLeaseIsRestoredFailClosed() async throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let wrong = lease(f, "wrong")
+        let source = Delegate(lease: wrong)
         let coordinator = SessionTransferCoordinator(
-            session: src.session, project: src.project, worktree: src.worktree,
-            destinationDeviceID: "host-B", package: package, channel: channel,
-            store: src.store, worktrees: src.wm)
-        await #expect(throws: SessionTransferError.alreadyTransferring(src.session.id)) {
-            try await coordinator.run(now: now)
+            request: TransferRequest(
+                sessionID: wrong.record.sessionID, destinationDeviceID: "host-B"),
+            transferID: "expected", payloadDelegate: source, channel: RejectChannel(),
+            persistence: Persistence(), repository: Repository())
+        await #expect(throws: SessionTransferError.rejected(
+            .internalError, message: TransferRejectReason.internalError.message)) {
+            _ = try await coordinator.run(now: now)
+        }
+        guard let release = await source.releases.first,
+              case .restore(let restore) = release.outcome else {
+            Issue.record("expected fail-closed restore"); return
+        }
+        #expect(restore.failureCode == "invalidLease")
+    }
+
+    @Test func mirroredTranscriptIsAdoptedWithoutStreaming() async throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let mirrored = f.root.appendingPathComponent("mirror/transcript.jsonl")
+        try FileManager.default.createDirectory(
+            at: mirrored.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: f.transcript, to: mirrored)
+        let target = importer(
+            f, Persistence(), Repository(), Delegate(project: f.project),
+            mirror: ClosureHydrangeaTransferMirrorSource { _, _, _ in mirrored })
+        let value = lease(f, "mirror")
+        let copy = try SessionHydrangeaCopy.prepare(lease: value, repository: Repository())
+        defer { copy.cleanup() }
+        guard case .transferAccept(let accept) =
+                await target.receiveOffer(copy.offer, from: "host-A").first else {
+            Issue.record("expected accept"); return
+        }
+        #expect(accept.alreadyHaveItems == [.transcript])
+    }
+
+    @Test func strandedReadyTransferActivatesExactlyOnce() async throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let persistence = Persistence()
+        let destination = Delegate(project: f.project)
+        let repository = Repository()
+        let target = importer(f, persistence, repository, destination)
+        let value = lease(f, "recover-activate")
+        try await stageReady(value, into: target, repository: repository)
+        #expect(await target.recoverableInboundTransfers().map(\.transferID) == [value.transferID])
+        #expect(try await target.activateRecoveredTransfer(value.transferID) != nil)
+        #expect(try await target.activateRecoveredTransfer(value.transferID) == nil)
+        #expect(await destination.activations.count == 1)
+    }
+
+    @Test func strandedReadyTransferDiscardsExactlyOnce() async throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let persistence = Persistence()
+        let destination = Delegate(project: f.project)
+        let repository = Repository()
+        let target = importer(f, persistence, repository, destination)
+        let value = lease(f, "recover-discard")
+        try await stageReady(value, into: target, repository: repository)
+        try await target.discardRecoveredTransfer(value.transferID)
+        try await target.discardRecoveredTransfer(value.transferID)
+        #expect(await destination.discards.count == 1)
+        #expect(try await persistence.transfer(transferID: value.transferID) == nil)
+    }
+
+    @Test func recoveredDiscardKeepsWriterWhenJournalClearFailsAndRetriesIdempotently() async throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let persistence = Persistence(clearFailures: 1)
+        let destination = Delegate(project: f.project)
+        let repository = Repository()
+        let value = lease(f, "recover-discard-retry")
+        try await stageReady(
+            value, into: importer(f, persistence, repository, destination),
+            repository: repository)
+        let authority = HydrangeaTransferClaimAuthority()
+        let engine = HydrangeaTransferEngine(dependencies: .init(
+            payloadDelegate: destination, persistence: persistence, repository: repository,
+            transport: CommitTransport(), mirrorSource: EmptyHydrangeaTransferMirrorSource(),
+            claimAuthority: authority, claimProjection: Projection(),
+            stagingRoot: f.destinationStaging, now: { self.now }))
+
+        _ = try await engine.start()
+        await #expect(throws: SessionTransferError.unavailable("clear failed")) {
+            try await engine.discardRecoveredTransfer(value.transferID)
+        }
+        #expect((await authority.snapshot()).sessionIDs == [value.record.sessionID])
+        #expect(try await persistence.transfer(transferID: value.transferID)?.state == .ready)
+
+        try await engine.discardRecoveredTransfer(value.transferID)
+        #expect((await authority.snapshot()).sessionIDs.isEmpty)
+        #expect(try await persistence.transfer(transferID: value.transferID) == nil)
+        #expect(await destination.discards.count == 1)
+    }
+
+    @Test func tombstonedRecoveryConfirmsDiscardsAndClears() async throws {
+        let persistence = Persistence()
+        let repository = Repository()
+        let lock = SessionTransferLock(
+            transferID: "recover-source", sessionID: SessionID(rawValue: "s1"),
+            direction: .outbound, peerDeviceID: "host-B", state: .tombstoned,
+            createdAt: now, updatedAt: now)
+        try await persistence.beginTransfer(lock)
+        let discarded = TransferDiscardWorktreeRequest(
+            transferID: lock.transferID, sessionID: lock.sessionID,
+            projectRoot: FileManager.default.temporaryDirectory,
+            worktree: TransferStagedWorktree(
+                path: FileManager.default.temporaryDirectory.appendingPathComponent("discard-me"),
+                branch: "nucleic/recovery", baseSHA: "base"))
+        #expect(await SessionTransferCoordinator.recoverTombstoned(
+            lock: lock, sourceWorktree: discarded, channel: CommitChannel(),
+            persistence: persistence, repository: repository, now: now,
+            timeout: .seconds(1)))
+        #expect(await repository.discards == 1)
+        #expect(try await persistence.transfer(transferID: lock.transferID) == nil)
+    }
+
+    @Test func tombstonedRecoveryRetainsJournalWhenDiscardFails() async throws {
+        let persistence = Persistence()
+        let repository = Repository(failDiscard: true)
+        let lock = SessionTransferLock(
+            transferID: "recover-retry", sessionID: SessionID(rawValue: "s1"),
+            direction: .outbound, peerDeviceID: "host-B", state: .tombstoned,
+            createdAt: now, updatedAt: now)
+        try await persistence.beginTransfer(lock)
+        let discarded = TransferDiscardWorktreeRequest(
+            transferID: lock.transferID, sessionID: lock.sessionID,
+            projectRoot: FileManager.default.temporaryDirectory,
+            worktree: TransferStagedWorktree(
+                path: FileManager.default.temporaryDirectory.appendingPathComponent("retry-me"),
+                branch: "nucleic/recovery", baseSHA: "base"))
+        #expect(await !SessionTransferCoordinator.recoverTombstoned(
+            lock: lock, sourceWorktree: discarded, channel: CommitChannel(),
+            persistence: persistence, repository: repository, now: now,
+            timeout: .seconds(1)))
+        #expect(try await persistence.transfer(transferID: lock.transferID)?.state == .tombstoned)
+    }
+
+    @Test func tombstonedRecoveryRetriesInProcessAndKeepsWriterUntilClearSucceeds() async throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let sessionID = SessionID(rawValue: "recovery-session")
+        let lock = SessionTransferLock(
+            transferID: "recovery-retry", sessionID: sessionID, direction: .outbound,
+            peerDeviceID: "host-B", state: .tombstoned, createdAt: now, updatedAt: now)
+        let recovery = TransferSourceRecoveryFacts(
+            transferID: lock.transferID, sessionID: sessionID,
+            destinationDeviceID: lock.peerDeviceID, originProjectID: f.project.projectID,
+            projectRoot: f.root,
+            worktree: TransferStagedWorktree(
+                path: f.sourceWorktree, branch: "nucleic/recovery", baseSHA: "base"),
+            tombstonedAt: now)
+        let persistence = Persistence(clearFailures: 1, recoveryFacts: recovery)
+        try await persistence.beginTransfer(lock)
+        let repository = Repository()
+        let delegate = Delegate()
+        let transport = CommitTransport()
+        let authority = HydrangeaTransferClaimAuthority()
+        let projection = Projection()
+        let engine = HydrangeaTransferEngine(dependencies: .init(
+            payloadDelegate: delegate, persistence: persistence, repository: repository,
+            transport: transport, mirrorSource: EmptyHydrangeaTransferMirrorSource(),
+            claimAuthority: authority, claimProjection: projection,
+            stagingRoot: f.destinationStaging, now: { self.now }))
+
+        _ = try await engine.start()
+        _ = await engine.recoverInterruptedTransfers()
+        #expect(try await persistence.transfer(transferID: lock.transferID)?.state == .tombstoned)
+        #expect((await authority.snapshot()).sessionIDs == [sessionID])
+        #expect(await delegate.recoveredFinalizations.count == 1)
+
+        _ = await engine.recoverInterruptedTransfers()
+        #expect(try await persistence.transfer(transferID: lock.transferID) == nil)
+        #expect((await authority.snapshot()).sessionIDs.isEmpty)
+        let finalizations = await delegate.recoveredFinalizations
+        #expect(finalizations.count == 2)
+        #expect(finalizations.first == finalizations.last)
+        #expect(await repository.discards == 2)
+        #expect(await transport.opens == 2)
+        #expect(await transport.closes == 2)
+    }
+
+    @Test func staleJournalCleanupFailureKeepsInboundAndOutboundWritersUntilRetry() async throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let cases: [(TransferDirection, SessionTransferState)] = [
+            (.outbound, .offering),
+            (.inbound, .staging),
+        ]
+        for (index, value) in cases.enumerated() {
+            let sessionID = SessionID(rawValue: "stale-\(index)")
+            let lock = SessionTransferLock(
+                transferID: "stale-\(index)", sessionID: sessionID, direction: value.0,
+                peerDeviceID: "host-B", state: value.1, createdAt: now, updatedAt: now)
+            let persistence = Persistence(clearFailures: 1)
+            try await persistence.beginTransfer(lock)
+            let authority = HydrangeaTransferClaimAuthority()
+            let engine = HydrangeaTransferEngine(dependencies: .init(
+                payloadDelegate: nil, persistence: persistence, repository: Repository(),
+                transport: CommitTransport(), mirrorSource: EmptyHydrangeaTransferMirrorSource(),
+                claimAuthority: authority, claimProjection: Projection(),
+                stagingRoot: f.destinationStaging, now: { self.now }))
+
+            _ = try await engine.start()
+            _ = await engine.recoverInterruptedTransfers()
+            #expect(try await persistence.transfer(transferID: lock.transferID)?.state == value.1)
+            #expect((await authority.snapshot()).sessionIDs == [sessionID])
+
+            _ = await engine.recoverInterruptedTransfers()
+            #expect(try await persistence.transfer(transferID: lock.transferID) == nil)
+            #expect((await authority.snapshot()).sessionIDs.isEmpty)
         }
     }
 
-    @Test func committedButUnconfirmedKeepsSourceMovedAndLockHeld() async throws {
-        let src = try await makeSource()
-        defer { src.repo.cleanup() }
-        let rootCommit = try await src.repo.revParse("HEAD")
-        let dest = try await makeDest(cloning: src.repo.root)
-        defer { try? FileManager.default.removeItem(atPath: dest.container) }
-        let env = FakeImportEnvironment(
-            project: dest.project, transcriptsDir: dest.transcriptsDir, nativeRoot: nil, onActivate: { _ in })
-        let importer = SessionTransferImporter(
-            store: dest.store, worktrees: dest.wm, environment: env, stagingRoot: dest.stagingRoot, now: { self.now })
-        let package = try SessionHydrangeaCopy.prepare(
-            transferID: "x", session: src.session, project: src.project,
-            projectDescriptor: descriptor(for: src.project, rootCommit: rootCommit),
-            worktree: src.worktree, transcriptURL: src.transcript, nativeTranscriptURL: nil,
-            branchTipSHA: src.tip, transcriptHeaderVersion: SessionHeader.currentVersion,
-            stagingRoot: src.stagingRoot, worktrees: src.wm)
-        let channel = LoopbackChannel(importer: importer, sourceDeviceID: "host-A")
-        channel.dropOnCommit = true  // the source tombstones + sends commit, then the link drops
-        let coordinator = SessionTransferCoordinator(
-            session: src.session, project: src.project, worktree: src.worktree,
-            destinationDeviceID: "host-B", package: package, channel: channel,
-            store: src.store, worktrees: src.wm)
-
-        await #expect(throws: SessionTransferError.committedButUnconfirmed) {
-            try await coordinator.run(now: now)
+    @Test func duplicateOpaqueResumeCursorRestoresInsteadOfTrapping() async throws {
+        let f = try fixture(); defer { f.cleanup() }
+        let value = lease(f, "duplicate-resume")
+        let source = Delegate(lease: value)
+        await #expect(throws: SessionTransferError.unexpectedReply) {
+            _ = try await coordinator(
+                value, DuplicateResumeChannel(), Persistence(), Repository(), source).run(now: now)
         }
-        // Source is durably moved (never revived) and the lock stays at .tombstoned for recovery —
-        // NOT cleared. The worktree is NOT discarded (recovery may need it).
-        let sourceSession = try await src.store.loadSession(id: src.session.id)
-        #expect(sourceSession?.archived == true)
-        #expect(sourceSession?.movedToDeviceID == "host-B")
-        #expect(try await src.store.transfer(transferID: "x")?.state == .tombstoned)
-        #expect(FileManager.default.fileExists(atPath: src.worktree.path))
-        // The destination did activate on the commit it received.
-        #expect(try await dest.store.loadSession(id: src.session.id) != nil)
-    }
-
-    /// Relaunch recovery (mesh P5): a source left at `.tombstoned` by a lost commit ack finishes
-    /// the 2-phase commit when the destination is reachable again — the re-sent commit is idempotent
-    /// (the destination already activated), so the source discards its worktree and clears the lock.
-    @Test func recoverTombstonedCompletesTheCommitOnReconnect() async throws {
-        let src = try await makeSource()
-        defer { src.repo.cleanup() }
-        let rootCommit = try await src.repo.revParse("HEAD")
-        let dest = try await makeDest(cloning: src.repo.root)
-        defer { try? FileManager.default.removeItem(atPath: dest.container) }
-        let env = FakeImportEnvironment(
-            project: dest.project, transcriptsDir: dest.transcriptsDir, nativeRoot: nil, onActivate: { _ in })
-        let importer = SessionTransferImporter(
-            store: dest.store, worktrees: dest.wm, environment: env, stagingRoot: dest.stagingRoot, now: { self.now })
-        let package = try SessionHydrangeaCopy.prepare(
-            transferID: "x", session: src.session, project: src.project,
-            projectDescriptor: descriptor(for: src.project, rootCommit: rootCommit),
-            worktree: src.worktree, transcriptURL: src.transcript, nativeTranscriptURL: nil,
-            branchTipSHA: src.tip, transcriptHeaderVersion: SessionHeader.currentVersion,
-            stagingRoot: src.stagingRoot, worktrees: src.wm)
-        let channel = LoopbackChannel(importer: importer, sourceDeviceID: "host-A")
-        channel.dropOnCommit = true  // tombstone, commit sent + applied, but the ack never lands
-        let coordinator = SessionTransferCoordinator(
-            session: src.session, project: src.project, worktree: src.worktree,
-            destinationDeviceID: "host-B", package: package, channel: channel,
-            store: src.store, worktrees: src.wm)
-        await #expect(throws: SessionTransferError.committedButUnconfirmed) {
-            try await coordinator.run(now: now)
+        guard let release = await source.releases.first,
+              case .restore = release.outcome else {
+            Issue.record("expected fail-closed restore"); return
         }
-        // Precondition for recovery: lock held at .tombstoned, worktree preserved, dest activated.
-        #expect(try await src.store.transfer(transferID: "x")?.state == .tombstoned)
-        #expect(FileManager.default.fileExists(atPath: src.worktree.path))
-
-        // Reconnect: a fresh channel to the same (already-activated) importer re-sends the commit.
-        let reconnect = LoopbackChannel(importer: importer, sourceDeviceID: "host-A")
-        let lock = try #require(await src.store.transfer(transferID: "x"))
-        let session = try await src.store.loadSession(id: src.session.id)
-        let done = await SessionTransferCoordinator.recoverTombstoned(
-            lock: lock, session: session, project: src.project, channel: reconnect,
-            store: src.store, worktrees: src.wm, now: now)
-        #expect(done)
-        // The transfer is complete: lock cleared, source worktree discarded.
-        #expect(try await src.store.transfer(transferID: "x") == nil)
-        #expect(!FileManager.default.fileExists(atPath: src.worktree.path))
     }
 
-    /// If the destination *also* relaunched (losing its in-memory staging) before the source's
-    /// recovery commit, the re-send is rejected — recovery reports "not done" and leaves the lock at
-    /// `.tombstoned` (and the worktree intact) for a later attempt, never reviving the source.
-    @Test func recoverTombstonedLeavesLockWhenDestinationLostStaging() async throws {
-        let src = try await makeSource()
-        defer { src.repo.cleanup() }
-        let rootCommit = try await src.repo.revParse("HEAD")
-        let dest = try await makeDest(cloning: src.repo.root)
-        defer { try? FileManager.default.removeItem(atPath: dest.container) }
-        let env = FakeImportEnvironment(
-            project: dest.project, transcriptsDir: dest.transcriptsDir, nativeRoot: nil, onActivate: { _ in })
-        let importer = SessionTransferImporter(
-            store: dest.store, worktrees: dest.wm, environment: env, stagingRoot: dest.stagingRoot, now: { self.now })
-        let package = try SessionHydrangeaCopy.prepare(
-            transferID: "x", session: src.session, project: src.project,
-            projectDescriptor: descriptor(for: src.project, rootCommit: rootCommit),
-            worktree: src.worktree, transcriptURL: src.transcript, nativeTranscriptURL: nil,
-            branchTipSHA: src.tip, transcriptHeaderVersion: SessionHeader.currentVersion,
-            stagingRoot: src.stagingRoot, worktrees: src.wm)
-        let channel = LoopbackChannel(importer: importer, sourceDeviceID: "host-A")
-        channel.dropOnCommit = true
-        let coordinator = SessionTransferCoordinator(
-            session: src.session, project: src.project, worktree: src.worktree,
-            destinationDeviceID: "host-B", package: package, channel: channel,
-            store: src.store, worktrees: src.wm)
-        await #expect(throws: SessionTransferError.committedButUnconfirmed) {
-            try await coordinator.run(now: now)
-        }
-
-        // Model a destination that relaunched: a brand-new importer over a fresh store has no staging
-        // and no activated lock, so it rejects the recovery commit ("nothing staged to activate").
-        let dest2 = try await makeDest(cloning: src.repo.root)
-        defer { try? FileManager.default.removeItem(atPath: dest2.container) }
-        let env2 = FakeImportEnvironment(
-            project: dest2.project, transcriptsDir: dest2.transcriptsDir, nativeRoot: nil, onActivate: { _ in })
-        let importer2 = SessionTransferImporter(
-            store: dest2.store, worktrees: dest2.wm, environment: env2, stagingRoot: dest2.stagingRoot, now: { self.now })
-        let reconnect = LoopbackChannel(importer: importer2, sourceDeviceID: "host-A")
-        let lock = try #require(await src.store.transfer(transferID: "x"))
-        let session = try await src.store.loadSession(id: src.session.id)
-        let done = await SessionTransferCoordinator.recoverTombstoned(
-            lock: lock, session: session, project: src.project, channel: reconnect,
-            store: src.store, worktrees: src.wm, now: now)
-        #expect(!done)
-        // Nothing lost: lock still tombstoned, worktree preserved, source still inert (never revived).
-        #expect(try await src.store.transfer(transferID: "x")?.state == .tombstoned)
-        #expect(FileManager.default.fileExists(atPath: src.worktree.path))
-        #expect(try await src.store.loadSession(id: src.session.id)?.movedToDeviceID == "host-B")
+    @Test func credentialLikeFilesNeverEnterOffer() throws {
+        let f = try fixture(); defer { f.cleanup() }
+        try Data(#"{"token":"secret"}"#.utf8).write(
+            to: f.root.appendingPathComponent("source/auth.json"))
+        let value = lease(f, "credentials")
+        let copy = try SessionHydrangeaCopy.prepare(lease: value, repository: Repository())
+        defer { copy.cleanup() }
+        #expect(copy.offer.backendPayloadItems.isEmpty)
+        #expect(!String(describing: copy.offer).contains("secret"))
     }
-
-    /// Drive a transfer to the destination's `.ready` state (staged + verified on disk) but never
-    /// let it commit — modelling the destination crashing right as commit arrives. The source, past
-    /// its tombstone, ends `committedButUnconfirmed`. Returns the destination context + transferID so
-    /// a "relaunched" importer can recover the stranded staging.
-    private func strandInboundAtReady(transferID: String) async throws -> (
-        src: (repo: GitTestRepo, wm: GitWorktreeManager, project: Project, worktree: Worktree,
-              session: Session, transcript: URL, tip: String, store: GRDBMetadataStore, stagingRoot: URL),
-        dest: (project: Project, wm: GitWorktreeManager, store: GRDBMetadataStore,
-               transcriptsDir: URL, stagingRoot: URL, container: String)
-    ) {
-        let src = try await makeSource()
-        let rootCommit = try await src.repo.revParse("HEAD")
-        let dest = try await makeDest(cloning: src.repo.root)
-        let env = FakeImportEnvironment(
-            project: dest.project, transcriptsDir: dest.transcriptsDir, nativeRoot: nil, onActivate: { _ in })
-        let importer = SessionTransferImporter(
-            store: dest.store, worktrees: dest.wm, environment: env, stagingRoot: dest.stagingRoot, now: { self.now })
-        let package = try SessionHydrangeaCopy.prepare(
-            transferID: transferID, session: src.session, project: src.project,
-            projectDescriptor: descriptor(for: src.project, rootCommit: rootCommit),
-            worktree: src.worktree, transcriptURL: src.transcript, nativeTranscriptURL: nil,
-            branchTipSHA: src.tip, transcriptHeaderVersion: SessionHeader.currentVersion,
-            stagingRoot: src.stagingRoot, worktrees: src.wm)
-        let channel = LoopbackChannel(importer: importer, sourceDeviceID: "host-A")
-        channel.swallowCommit = true  // the destination "crashes" as commit arrives
-        let coordinator = SessionTransferCoordinator(
-            session: src.session, project: src.project, worktree: src.worktree,
-            destinationDeviceID: "host-B", package: package, channel: channel,
-            store: src.store, worktrees: src.wm)
-        await #expect(throws: SessionTransferError.committedButUnconfirmed) {
-            try await coordinator.run(now: now)
-        }
-        // The destination staged + verified but never activated: no session row, lock at `.ready`.
-        #expect(try await dest.store.loadSession(id: src.session.id) == nil)
-        #expect(try await dest.store.transfer(transferID: transferID)?.state == .ready)
-        return (src, dest)
-    }
-
-    @Test func recoverAndActivateStrandedInboundAfterDestRelaunch() async throws {
-        let (src, dest) = try await strandInboundAtReady(transferID: "x")
-        defer { src.repo.cleanup(); try? FileManager.default.removeItem(atPath: dest.container) }
-
-        // Relaunch: a fresh importer over the same store + stagingRoot (the in-memory staging is gone,
-        // but the manifest + imported worktree survive on disk).
-        let activated = ActivatedBox()
-        let env2 = FakeImportEnvironment(
-            project: dest.project, transcriptsDir: dest.transcriptsDir, nativeRoot: nil,
-            onActivate: { await activated.set($0) })
-        let importer2 = SessionTransferImporter(
-            store: dest.store, worktrees: dest.wm, environment: env2, stagingRoot: dest.stagingRoot, now: { self.now })
-
-        // The stranded transfer is recoverable, rebuilt from the manifest.
-        let recoverable = await importer2.recoverableInboundTransfers()
-        #expect(recoverable.count == 1)
-        #expect(recoverable.first?.session.id == src.session.id)
-        #expect(recoverable.first?.sourceDeviceID == "host-A")
-        #expect(recoverable.first?.session.arrivedFromDeviceID == "host-A")
-
-        // Activate anyway: the session goes live, provenance intact, lock terminal, staging gone.
-        let activatedSession = try await importer2.activateRecoveredTransfer("x")
-        #expect(activatedSession?.id == src.session.id)
-        let destSession = try await dest.store.loadSession(id: src.session.id)
-        #expect(destSession != nil)
-        #expect(destSession?.arrivedFromDeviceID == "host-A")
-        #expect(destSession?.branch == "nucleic/feature")
-        #expect(await activated.value?.id == src.session.id)
-        #expect(try await dest.store.transfer(transferID: "x")?.state == .activated)
-        #expect(await importer2.recoverableInboundTransfers().isEmpty)
-    }
-
-    @Test func discardStrandedInboundClearsStagingAndLock() async throws {
-        let (src, dest) = try await strandInboundAtReady(transferID: "y")
-        defer { src.repo.cleanup(); try? FileManager.default.removeItem(atPath: dest.container) }
-
-        let env2 = FakeImportEnvironment(
-            project: dest.project, transcriptsDir: dest.transcriptsDir, nativeRoot: nil, onActivate: { _ in })
-        let importer2 = SessionTransferImporter(
-            store: dest.store, worktrees: dest.wm, environment: env2, stagingRoot: dest.stagingRoot, now: { self.now })
-        #expect(await importer2.recoverableInboundTransfers().count == 1)
-
-        // Discard clears the importer's staging dir + the lock; no session is ever inserted.
-        await importer2.clearInboundStaging("y")
-        #expect(try await dest.store.transfer(transferID: "y") == nil)
-        #expect(try await dest.store.loadSession(id: src.session.id) == nil)
-        #expect(await importer2.recoverableInboundTransfers().isEmpty)
-        #expect(!FileManager.default.fileExists(
-            atPath: dest.stagingRoot.appendingPathComponent("y").path))
-    }
-
-    @Test func importerRejectsPathTraversalIdentifiers() async throws {
-        let src = try await makeSource()
-        defer { src.repo.cleanup() }
-        let rootCommit = try await src.repo.revParse("HEAD")
-        let dest = try await makeDest(cloning: src.repo.root)
-        defer { try? FileManager.default.removeItem(atPath: dest.container) }
-        let env = FakeImportEnvironment(
-            project: dest.project, transcriptsDir: dest.transcriptsDir, nativeRoot: nil, onActivate: { _ in })
-        let importer = SessionTransferImporter(
-            store: dest.store, worktrees: dest.wm, environment: env, stagingRoot: dest.stagingRoot, now: { self.now })
-
-        func offer(sessionID: String, branch: String, transferID: String = "x", backendSessionID: String? = nil) -> TransferOffer {
-            TransferOffer(
-                transferID: transferID,
-                record: SessionTransferRecord(
-                    sessionID: SessionID(rawValue: sessionID), backend: .claudeCode, backendSessionID: backendSessionID,
-                    title: "t", branch: branch, baseSHA: rootCommit, model: nil, effort: nil,
-                    lastSeq: 0, createdAt: now),
-                project: descriptor(for: src.project, rootCommit: rootCommit),
-                transcriptHeaderVersion: SessionHeader.currentVersion,
-                availableBaseSHAs: [rootCommit], knownItems: [])
-        }
-        // A traversal sessionID, a non-nucleic branch, a traversal transferID, and a traversal
-        // backendSessionID are all rejected BEFORE any filesystem work or lock claim.
-        for bad in [
-            offer(sessionID: "../../etc/evil", branch: "nucleic/ok"),
-            offer(sessionID: "s1", branch: "../../evil"),
-            offer(sessionID: "s1", branch: "refs/heads/main"),
-            offer(sessionID: "s1", branch: "nucleic/ok", transferID: "../../x"),
-            offer(sessionID: "s1", branch: "nucleic/ok", backendSessionID: "../../../../evil"),
-        ] {
-            let replies = await importer.receiveOffer(bad, from: "host-A")
-            guard case .transferReject(let reject) = replies.first else {
-                Issue.record("expected reject for \(bad.record.sessionID)/\(bad.record.branch)"); continue
-            }
-            #expect(reject.reason == .verificationFailed)
-        }
-        // No lock was claimed and no staging dir created for the rejected offers.
-        #expect(try await dest.store.allActiveTransfers().isEmpty)
-        let stagedEntries = (try? FileManager.default.contentsOfDirectory(atPath: dest.stagingRoot.path)) ?? []
-        #expect(stagedEntries.isEmpty)
-    }
-
-    @Test func safePathComponentRules() {
-        #expect(SessionTransferImporter.isSafePathComponent("s-abc123_DEF"))
-        #expect(!SessionTransferImporter.isSafePathComponent(""))
-        #expect(!SessionTransferImporter.isSafePathComponent(".."))
-        #expect(!SessionTransferImporter.isSafePathComponent("../x"))
-        #expect(!SessionTransferImporter.isSafePathComponent("a/b"))
-        #expect(!SessionTransferImporter.isSafePathComponent(".hidden"))
-        #expect(!SessionTransferImporter.isSafePathComponent("-flag"))
-        #expect(SessionTransferImporter.isSafeBranch("nucleic/feature-1"))
-        #expect(!SessionTransferImporter.isSafeBranch("feature"))
-        #expect(!SessionTransferImporter.isSafeBranch("nucleic/../evil"))
-    }
-
-    @Test func memoryCarryPlacesNativeTranscriptWhenSupported() async throws {
-        let src = try await makeSource()
-        defer { src.repo.cleanup() }
-        let rootCommit = try await src.repo.revParse("HEAD")
-        let dest = try await makeDest(cloning: src.repo.root)
-        defer { try? FileManager.default.removeItem(atPath: dest.container) }
-
-        // Provide a source native transcript file to carry.
-        let nativeSrc = URL(fileURLWithPath: src.repo.container).appendingPathComponent("native.jsonl")
-        try #"{"type":"session","id":"native-1"}"#.write(to: nativeSrc, atomically: true, encoding: .utf8)
-        let nativeRoot = URL(fileURLWithPath: dest.container).appendingPathComponent("claude-home-native")
-
-        let env = FakeImportEnvironment(
-            project: dest.project, transcriptsDir: dest.transcriptsDir, nativeRoot: nativeRoot,
-            onActivate: { _ in })
-        let importer = SessionTransferImporter(
-            store: dest.store, worktrees: dest.wm, environment: env, stagingRoot: dest.stagingRoot, now: { self.now })
-        let package = try SessionHydrangeaCopy.prepare(
-            transferID: "x", session: src.session, project: src.project,
-            projectDescriptor: descriptor(for: src.project, rootCommit: rootCommit),
-            worktree: src.worktree, transcriptURL: src.transcript, nativeTranscriptURL: nativeSrc,
-            branchTipSHA: src.tip, transcriptHeaderVersion: SessionHeader.currentVersion,
-            stagingRoot: src.stagingRoot, worktrees: src.wm)
-        let channel = LoopbackChannel(importer: importer, sourceDeviceID: "host-A")
-        let coordinator = SessionTransferCoordinator(
-            session: src.session, project: src.project, worktree: src.worktree,
-            destinationDeviceID: "host-B", package: package, channel: channel,
-            store: src.store, worktrees: src.wm)
-        try await coordinator.run(now: now)
-
-        let destSession = try await dest.store.loadSession(id: src.session.id)
-        // Memory carried: backendSessionID kept and the native file placed at the dest path.
-        #expect(destSession?.backendSessionID == "native-1")
-        let expectedNative = nativeRoot.appendingPathComponent("native-1.jsonl")
-        #expect(FileManager.default.fileExists(atPath: expectedNative.path))
-    }
-}
-
-/// Records the activated session across an actor boundary.
-actor ActivatedBox {
-    private(set) var value: Session?
-    func set(_ s: Session) { value = s }
 }

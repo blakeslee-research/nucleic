@@ -1,154 +1,143 @@
 import Foundation
 import NucleicProtocol
 
-/// One staged transfer item on disk: the file to stream plus its manifest descriptor.
-struct StagedTransferItem: Sendable {
-    let kind: TransferItemKind
-    let url: URL
-    let descriptor: TransferItemDescriptor
+enum TransferItemIdentity: Hashable, Sendable {
+    case legacy(TransferItemKind)
+    case backendPayload(String)
+
+    var kind: TransferItemKind {
+        switch self {
+        case .legacy(let kind): kind
+        case .backendPayload: .backendPayload
+        }
+    }
+    var itemID: String? {
+        if case .backendPayload(let itemID) = self { itemID } else { nil }
+    }
 }
 
-/// The **Copy** of a session — the source-side replica the Hydrangea mesh streams to a
-/// destination host (mesh P5). This is the Hydrangea (data) layer's unit of replication: it gathers
-/// the session's data (transcript, optional native transcript, and — after the destination reports
-/// `haveSHAs` — the git bundle), hashes each item, and builds the `TransferOffer`. Everything is
-/// staged under a per-transfer temp directory so a chunk stream can be re-read on resume and
-/// cleaned up on completion. (The *transport* that carries it is Hydrangea; the copied *data* is
-/// Hydrangea.)
+/// One staged transfer item on disk. The source copy owns only DTO identities and file URLs.
+struct StagedTransferItem: Sendable {
+    let identity: TransferItemIdentity
+    let url: URL
+    let byteCount: Int
+    let sha256: String
+    let chunkCount: Int
+
+    var legacyDescriptor: TransferItemDescriptor {
+        TransferItemDescriptor(
+            kind: identity.kind, byteCount: byteCount, sha256: sha256, chunkCount: chunkCount)
+    }
+}
+
+/// A source-side staged copy. No live app session/project/worktree/manager crosses this boundary;
+/// all app state was frozen into `TransferSourceLease` before construction.
 public final class SessionHydrangeaCopy: @unchecked Sendable {
     public let transferID: String
     public let offer: TransferOffer
     let stagingDir: URL
-    /// Items known at offer time (transcript, optional native). The bundle is added post-accept.
-    /// Mutated only within the owning `SessionTransferCoordinator` actor.
-    private var stagedItems: [TransferItemKind: StagedTransferItem]
-
-    private let worktree: Worktree
-    private let project: Project
-    private let worktrees: any WorktreeManaging
+    let lease: TransferSourceLease
+    private let repository: any HydrangeaTransferRepository
+    private var stagedItems: [TransferItemIdentity: StagedTransferItem]
 
     private init(
-        transferID: String, offer: TransferOffer, stagingDir: URL,
-        stagedItems: [TransferItemKind: StagedTransferItem],
-        worktree: Worktree, project: Project, worktrees: any WorktreeManaging
+        lease: TransferSourceLease, offer: TransferOffer, stagingDir: URL,
+        stagedItems: [TransferItemIdentity: StagedTransferItem],
+        repository: any HydrangeaTransferRepository
     ) {
-        self.transferID = transferID
-        self.offer = offer
-        self.stagingDir = stagingDir
-        self.stagedItems = stagedItems
-        self.worktree = worktree
-        self.project = project
-        self.worktrees = worktrees
+        transferID = lease.transferID; self.lease = lease; self.offer = offer
+        self.stagingDir = stagingDir; self.stagedItems = stagedItems; self.repository = repository
     }
 
-    /// Prepare the transcript + native items and the offer. The git bundle is deferred to
-    /// `buildBundle(haveSHAs:)` because it depends on what the destination already has.
-    ///
-    /// - Parameters:
-    ///   - transcriptURL: our JSONL transcript file for the session.
-    ///   - nativeTranscriptURL: the native agent transcript, if present (best-effort memory carry).
-    ///     When nil, `record.backendSessionID` is forced nil so the destination starts fresh.
-    ///   - stagingRoot: a scratch dir (e.g. `…/Nucleic/transfers`); a `<transferID>` subdir is made.
     public static func prepare(
-        transferID: String,
-        session: Session,
-        project: Project,
-        projectDescriptor: ProjectDescriptor,
-        worktree: Worktree,
-        transcriptURL: URL,
-        nativeTranscriptURL: URL?,
-        branchTipSHA: String,
-        transcriptHeaderVersion: Int,
-        stagingRoot: URL,
-        worktrees: any WorktreeManaging
+        lease: TransferSourceLease, repository: any HydrangeaTransferRepository
     ) throws -> SessionHydrangeaCopy {
-        let stagingDir = stagingRoot.appendingPathComponent(transferID, isDirectory: true)
+        let stagingDir = lease.stagingRoot.appendingPathComponent(lease.transferID, isDirectory: true)
         try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
 
-        var items: [TransferItemKind: StagedTransferItem] = [:]
-        var known: [TransferItemDescriptor] = []
+        var items: [TransferItemIdentity: StagedTransferItem] = [:]
+        let transcriptURL = stagingDir.appendingPathComponent("transcript.jsonl")
+        try copyItem(from: lease.payloads.transcript.sourceURL, to: transcriptURL)
+        let transcript = try makeItem(identity: .legacy(.transcript), url: transcriptURL)
+        items[transcript.identity] = transcript
 
-        // Transcript (always present, the UI truth).
-        let transcriptStaged = stagingDir.appendingPathComponent("transcript.jsonl")
-        try copyItem(from: transcriptURL, to: transcriptStaged)
-        let tItem = try makeItem(kind: .transcript, url: transcriptStaged)
-        items[.transcript] = tItem
-        known.append(tItem.descriptor)
-
-        // Native transcript — best effort. Only claim memory-carry (a non-nil backendSessionID in
-        // the record) if we actually have the native file to send.
-        var carryBackendSessionID: String? = nil
-        if let nativeTranscriptURL, FileManager.default.fileExists(atPath: nativeTranscriptURL.path),
-           let backendSessionID = session.backendSessionID {
-            let nativeStaged = stagingDir.appendingPathComponent("native.jsonl")
-            try copyItem(from: nativeTranscriptURL, to: nativeStaged)
-            let nItem = try makeItem(kind: .nativeTranscript, url: nativeStaged)
-            items[.nativeTranscript] = nItem
-            known.append(nItem.descriptor)
-            carryBackendSessionID = backendSessionID
+        var descriptors: [TransferBackendPayloadDescriptor] = []
+        var restoresBackendSession = false
+        for source in lease.payloads.backendPayloads.sorted(by: { $0.itemID < $1.itemID }) {
+            guard SessionTransferImporter.isSafeOpaqueItemID(source.itemID),
+                  source.payloadVersion > 0, source.metadata.count <= 64 * 1024,
+                  FileManager.default.fileExists(atPath: source.sourceURL.path)
+            else { continue }
+            let destination = stagingDir.appendingPathComponent("backend-\(source.itemID).payload")
+            guard (try? copyItem(from: source.sourceURL, to: destination)) != nil,
+                  let item = try? makeItem(identity: .backendPayload(source.itemID), url: destination)
+            else { continue }
+            items[item.identity] = item
+            descriptors.append(TransferBackendPayloadDescriptor(
+                itemID: source.itemID, backendID: source.backendID,
+                payloadVersion: source.payloadVersion, metadata: source.metadata,
+                restoresBackendSession: source.restoresBackendSession,
+                byteCount: item.byteCount, sha256: item.sha256, chunkCount: item.chunkCount))
+            restoresBackendSession = restoresBackendSession || source.restoresBackendSession
         }
 
+        let sourceRecord = lease.record
         let record = SessionTransferRecord(
-            sessionID: session.id, backend: session.backend,
-            backendSessionID: carryBackendSessionID, title: session.title,
-            branch: worktree.branch, baseSHA: worktree.baseSHA,
-            model: session.model, effort: session.effort, lastSeq: session.lastSeq,
-            createdAt: session.createdAt,
-            hydrangeaOriginDeviceID: session.hydrangeaOriginDeviceID)
-
+            sessionID: sourceRecord.sessionID, backend: sourceRecord.backend,
+            backendSessionID: restoresBackendSession ? sourceRecord.backendSessionID : nil,
+            title: sourceRecord.title, branch: sourceRecord.branch, baseSHA: sourceRecord.baseSHA,
+            model: sourceRecord.model, effort: sourceRecord.effort, lastSeq: sourceRecord.lastSeq,
+            createdAt: sourceRecord.createdAt,
+            hydrangeaOriginDeviceID: sourceRecord.hydrangeaOriginDeviceID)
         let offer = TransferOffer(
-            transferID: transferID, record: record, project: projectDescriptor,
-            transcriptHeaderVersion: transcriptHeaderVersion,
-            availableBaseSHAs: [worktree.baseSHA, branchTipSHA].filter { !$0.isEmpty },
-            knownItems: known)
-
+            transferID: lease.transferID, record: record, project: lease.project,
+            transcriptHeaderVersion: lease.payloads.transcript.headerVersion,
+            availableBaseSHAs: lease.worktree.availableBaseSHAs,
+            knownItems: [transcript.legacyDescriptor], backendPayloadItems: descriptors)
         return SessionHydrangeaCopy(
-            transferID: transferID, offer: offer, stagingDir: stagingDir,
-            stagedItems: items, worktree: worktree, project: project, worktrees: worktrees)
+            lease: lease, offer: offer, stagingDir: stagingDir,
+            stagedItems: items, repository: repository)
     }
 
-    // (initializer above)
-
-    /// Build the git bundle against the destination's `haveSHAs`, stage it, and return its
-    /// descriptor — added to the item set so it can be streamed. Idempotent (re-buildable on resume).
     @discardableResult
     public func buildBundle(haveSHAs: [String]) async throws -> TransferItemDescriptor {
         let bundleURL = stagingDir.appendingPathComponent("session.bundle")
-        try await worktrees.createTransferBundle(worktree, in: project, haveSHAs: haveSHAs, to: bundleURL)
-        let item = try Self.makeItem(kind: .bundle, url: bundleURL)
-        stagedItems[.bundle] = item
-        return item.descriptor
+        _ = try await repository.createBundle(TransferBundleRequest(
+            transferID: transferID, projectRoot: lease.worktree.projectRoot,
+            worktree: lease.worktree.worktree, branch: lease.worktree.branch,
+            haveSHAs: haveSHAs, destinationURL: bundleURL))
+        let item = try Self.makeItem(identity: .legacy(.bundle), url: bundleURL)
+        stagedItems[item.identity] = item
+        return item.legacyDescriptor
     }
 
-    /// The staged item for a kind (for streaming), if prepared.
-    func item(_ kind: TransferItemKind) -> StagedTransferItem? { stagedItems[kind] }
+    func item(_ identity: TransferItemIdentity) -> StagedTransferItem? { stagedItems[identity] }
 
-    /// The order items are streamed in: bundle first (largest, verified first), then transcript,
-    /// then native.
-    var streamOrder: [TransferItemKind] {
-        [.bundle, .transcript, .nativeTranscript].filter { stagedItems[$0] != nil }
+    var streamOrder: [TransferItemIdentity] {
+        var result: [TransferItemIdentity] = [.legacy(.bundle), .legacy(.transcript)]
+            .filter { stagedItems[$0] != nil }
+        result += stagedItems.keys.compactMap { identity -> String? in
+            if case .backendPayload(let itemID) = identity { itemID } else { nil }
+        }.sorted().map(TransferItemIdentity.backendPayload)
+        return result
     }
 
-    /// Remove the staging directory once the transfer completes (or is abandoned).
-    public func cleanup() {
-        try? FileManager.default.removeItem(at: stagingDir)
+    public func cleanup() { try? FileManager.default.removeItem(at: stagingDir) }
+
+    private static func copyItem(from source: URL, to destination: URL) throws {
+        try? FileManager.default.removeItem(at: destination)
+        try FileManager.default.copyItem(at: source, to: destination)
     }
 
-    // MARK: - Helpers
-
-    private static func copyItem(from source: URL, to dest: URL) throws {
-        try? FileManager.default.removeItem(at: dest)
-        try FileManager.default.copyItem(at: source, to: dest)
-    }
-
-    private static func makeItem(kind: TransferItemKind, url: URL) throws -> StagedTransferItem {
+    private static func makeItem(
+        identity: TransferItemIdentity, url: URL
+    ) throws -> StagedTransferItem {
         let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
-        let byteCount = (attrs[.size] as? Int) ?? 0
-        let sha = try TransferHash.sha256Hex(ofFileAt: url)
-        let chunkCount = max(1, Int((Double(byteCount) / Double(TransferChunk.maxDataBytes)).rounded(.up)))
+        let byteCount = (attrs[.size] as? NSNumber)?.intValue ?? 0
+        let sha256 = try TransferHash.sha256Hex(ofFileAt: url)
+        let chunkCount = max(1, (byteCount + TransferChunk.maxDataBytes - 1) / TransferChunk.maxDataBytes)
         return StagedTransferItem(
-            kind: kind, url: url,
-            descriptor: TransferItemDescriptor(
-                kind: kind, byteCount: byteCount, sha256: sha, chunkCount: chunkCount))
+            identity: identity, url: url, byteCount: byteCount,
+            sha256: sha256, chunkCount: chunkCount)
     }
 }

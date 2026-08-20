@@ -77,6 +77,65 @@ private final class InterruptParkingBackend: AgentBackend, @unchecked Sendable {
     func shutdown() async { await gate.open() }
 }
 
+/// Reports an interrupted terminal outcome but deliberately keeps its transport stream open. This
+/// models harnesses whose process/stdio teardown lags the already-canonical turn result: Orchestra
+/// must settle the worker from that result instead of treating transport lifetime as work lifetime.
+private final class LingeringInterruptedBackend: AgentBackend, @unchecked Sendable {
+    static let id = BackendID.claudeCode
+
+    let capabilities = InterruptParkingBackend().capabilities
+    private let interruptGate = SlotTestGate()
+    private let streamCloseGate = SlotTestGate()
+    let emittedTerminal = LockedBox(false)
+
+    func start(_ run: RunSpec) -> AsyncThrowingStream<AgentEvent, Error> {
+        stream(sessionID: run.sessionID, cwd: run.worktree)
+    }
+
+    func resume(_ resume: ResumeSpec) -> AsyncThrowingStream<AgentEvent, Error> {
+        stream(sessionID: resume.sessionID, cwd: resume.worktree)
+    }
+
+    private func stream(sessionID: SessionID, cwd: String) -> AsyncThrowingStream<AgentEvent, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                continuation.yield(AgentEvent(
+                    sessionID: sessionID, seq: 1,
+                    at: Date(timeIntervalSince1970: 1_700_000_000), backend: Self.id,
+                    nativeType: nil,
+                    kind: .sessionStarted(SessionStarted(
+                        backendSessionID: "be-lingering", model: "m", cwd: cwd, toolNames: []))))
+                await interruptGate.wait()
+                continuation.yield(AgentEvent(
+                    sessionID: sessionID, seq: 2,
+                    at: Date(timeIntervalSince1970: 1_700_000_001), backend: Self.id,
+                    nativeType: nil,
+                    kind: .runFinished(RunFinished(outcome: .interrupted))))
+                emittedTerminal.set(true)
+                // Transport cleanup arriving after the terminal outcome must not resurrect this
+                // chat as Running while the stream lingers.
+                continuation.yield(AgentEvent(
+                    sessionID: sessionID, seq: 3,
+                    at: Date(timeIntervalSince1970: 1_700_000_002), backend: Self.id,
+                    nativeType: "transport_cleanup",
+                    kind: .raw(Raw(native: .string("stdio closing")))))
+                await streamCloseGate.wait()
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    func send(_ input: AgentInput) async throws {}
+    func respond(to approvalID: ApprovalID, _ decision: Decision, by responder: String) async throws {}
+    func interrupt() async { await interruptGate.open() }
+    func shutdown() async {
+        await interruptGate.open()
+        await streamCloseGate.open()
+    }
+    func closeStream() async { await streamCloseGate.open() }
+}
+
 @MainActor
 // Serialized + isolated settings for the same reasons as AppStoreTests: @MainActor timing
 // assertions, and controlled-project registration touching the container-service settings.
@@ -250,6 +309,60 @@ struct OrchestraWorkerSlotTests {
         #expect(worker.interrupted.get())  // the worker was actively stopped, not abandoned
         await waitFor { store.orchestraWorkersRunning == 0 }
         #expect(store.orchestraWorkersRunning == 0)  // the slot came back
+    }
+
+    /// An interrupted terminal event is decisive even when the backend stream lingers afterward.
+    /// The coordinator reports the failure and frees the slot, so `nucleic_supervise` cannot wait
+    /// forever on transport teardown for a chat the system already knows is no longer in progress.
+    @Test func interruptedWorkerSettlesBeforeItsBackendStreamCloses() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let backends = LockedBox([LingeringInterruptedBackend]())
+        let store = makeStore(repo: repo) { _ in
+            let backend = LingeringInterruptedBackend()
+            backends.set(backends.get() + [backend])
+            return backend
+        }
+
+        let project = try #require(
+            await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let parentID = try await store.createSession(in: project, title: "supervisor", prompt: "")
+        let parent = try #require(await store.liveSnapshot(parentID)).session
+        let spawn = await store.spawnOrchestraWorker(
+            OrchestraWorkerRequest(task: "interrupt me", prompt: "keep working"),
+            parent: parent, project: project)
+        guard case .spawned(let workerID, _, _) = spawn else {
+            Issue.record("expected .spawned, got \(spawn)")
+            return
+        }
+
+        await waitFor { store.orchestraWorkersRunning == 1 }
+        let backend = try #require(backends.get().last)
+        await store.interruptSession(workerID)
+        await waitFor { backend.emittedTerminal.get() }
+        #expect(backend.emittedTerminal.get())
+        // The stream is intentionally still open here. The terminal event alone must retire every
+        // Orchestra notion of liveness and make supervision return a failed event.
+        await waitFor {
+            store.orchestraWorkersRunning == 0 && !store.hasLiveOrchestraWorkers(parentID)
+        }
+        guard store.orchestraWorkersRunning == 0 else {
+            Issue.record("interrupted worker kept its Orchestra slot while transport lingered")
+            await backend.closeStream()
+            await store.teardownOrchestra(supervisor: parentID)
+            return
+        }
+        #expect(!store.hasLiveOrchestraWorkers(parentID))
+        let supervised = await store.superviseOrchestra(supervisor: parentID)
+        #expect(supervised.remainingRunning == 0)
+        #expect(supervised.events.contains { event in
+            if case .failed(let id, _, _, _) = event { return id == workerID }
+            return false
+        })
+        #expect(store.summaries.first { $0.id == workerID }?.status.hasTurnInFlight == false)
+
+        await backend.closeStream()
+        await store.teardownOrchestra(supervisor: parentID)
     }
 
     // MARK: - Worker model selection (Intelligent)

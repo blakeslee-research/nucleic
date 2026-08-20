@@ -83,7 +83,7 @@ public struct ToolSummaryCacheEntry: Sendable, Equatable {
 ///
 /// SessionController depends on this protocol, not on GRDB directly, so the event
 /// pipeline stays storage-agnostic and tests can use an in-memory fake.
-public protocol SessionMetadataStore: Sendable {
+public protocol SessionMetadataStore: HydrangeaTransferPersistence, Sendable {
     func saveProject(_ project: Project) async throws
     func loadProjects() async throws -> [Project]
     func deleteProject(id: ProjectID) async throws
@@ -97,6 +97,15 @@ public protocol SessionMetadataStore: Sendable {
     /// so the sidebar and dashboard load without a per-project round-trip.
     func loadAllSessions() async throws -> [Session]
     func deleteSession(id: SessionID) async throws
+
+    /// Complete legacy attribution column, including rows whose origin is null. These are the
+    /// only mutation methods allowed to write `covalence_origin_device_id`; ordinary session
+    /// saves deliberately omit that column.
+    func hydrangeaSessionAttributions() async throws -> [HydrangeaLegacySessionAttribution]
+    func upsertHydrangeaSessionAttribution(
+        _ attribution: HydrangeaLegacySessionAttribution
+    ) async throws
+    func deleteHydrangeaSessionAttribution(sessionID: String) async throws
 
     /// The full dashboard activity cache, keyed by session id.
     func loadActivityCache() async throws -> [SessionID: ActivityCacheEntry]
@@ -140,12 +149,24 @@ public protocol SessionMetadataStore: Sendable {
     /// Every active transfer — the relaunch-recovery scan.
     func allActiveTransfers() async throws -> [SessionTransferLock]
 
+    /// Pure persisted facts needed to finish a tombstoned source after relaunch. Returns nil for
+    /// every non-outbound/non-tombstoned row or when the archived source facts are incomplete.
+    func sourceRecoveryFacts(transferID: String) async throws -> TransferSourceRecoveryFacts?
+
     /// Tombstone a moved session (source side) in one write: `archived = true` + `archived_at`
     /// + the moved-to columns. Reuses the existing archived read/sweep path.
     func tombstoneSession(id: SessionID, movedToDeviceID: String, at: Date) async throws
+
+    /// DTO-only source edge: tombstone the session and advance its transfer row to `.tombstoned`
+    /// in the same database writer transaction.
+    func tombstoneSource(_ request: TransferSourceTombstoneRequest) async throws
 
     /// Activate a staged transferred session (destination side) atomically: insert the session
     /// row AND advance the transfer lock to `.activated`, in one transaction. Idempotent — a
     /// re-commit of an already-activated transfer is a no-op that still reports success.
     func activateTransferredSession(_ session: Session, transferID: String) async throws
+
+    /// DTO-only destination edge: map and insert the staged session and advance its transfer row
+    /// to `.activated` in the same database writer transaction.
+    func activateDestination(_ activation: TransferDestinationActivation) async throws
 }

@@ -1634,6 +1634,34 @@ import UniformTypeIdentifiers
         // (and then a real shader compile) as the publication authority.
         #expect(script.contains("-showComponent metalToolchain"))
         #expect(script.contains("METAL_RESOLVE_ATTEMPTS"))
+        // xcrun is a system shim selected with DEVELOPER_DIR, not a binary inside Xcode.app.
+        // The old invented Contents/Developer/usr/bin/xcrun path made every probe fail even after
+        // beta 5 had downloaded and mounted a healthy Metal cryptex.
+        #expect(script.contains(
+            #"DEVELOPER_DIR="$XCODE_DEVDIR" /usr/bin/xcrun --find metal"#))
+        #expect(script.contains(
+            #"/usr/bin/env DEVELOPER_DIR="$XCODE_DEVDIR" /usr/bin/xcrun -sdk macosx metal"#))
+        #expect(script.contains(
+            #"/usr/bin/env DEVELOPER_DIR="$XCODE_DEVDIR" /usr/bin/xcrun -sdk macosx swiftc"#))
+        #expect(!script.contains(#"$XCODE_DEVDIR/usr/bin/xcrun"#))
+    }
+
+    @Test func macOSGuestProvisionerDiagnosesRetiredXcode27Beta4MetalCatalog() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let script = try String(
+            contentsOf: repoRoot.appendingPathComponent("scripts/provision-macos-guest.sh"),
+            encoding: .utf8)
+
+        // Xcode itself is Apple-Account-gated and is copied from the host. When Apple's component
+        // service retires a beta's exact Metal catalog, identify the affected build and send the
+        // operator to the current host-side beta instead of reporting only an opaque timeout.
+        #expect(script.contains(#"[ "$XCODE_BUILD" = "27A5228h" ]"#))
+        #expect(script.contains("Nucleic copies Xcode-beta.app from the host"))
+        #expect(script.contains(
+            "https://developer.apple.com/services-account/download?path=/Developer_Tools/"
+                + "Xcode_27_beta_5/Xcode_27_beta_5.xip"))
+        #expect(script.contains("then rebuild the macOS base image"))
     }
 
     @Test func macOSGuestProvisionerRequiresAUsableXcodeAndSwiftUIFrontend() throws {

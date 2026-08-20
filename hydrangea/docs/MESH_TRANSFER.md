@@ -27,6 +27,35 @@
 > 3 design passes + adversarial critique; full working notes in the session plan
 > `lively-puzzling-cloud.md`.
 
+> **Superseded in part (2026-08-15) — transfer ownership moved to the Hydrangea node.** The
+> transfer architecture below is written as **`AppStore`-owned**. In SDK Phase 4 the engine, 2PC
+> coordinator, importer, transfer claim and crash recovery moved into the Hydrangea SDK's
+> `HydrangeaTransfer` target and are hosted by `HydrangeaNode` under the
+> `HydrangeaNodeRollout.replicationProducer` selector (HYDRANGEA_SDK_DESIGN.md §5.4). **The
+> protocol, locked invariants, state machine, 2PC ordering and recovery semantics below remain
+> normative** — this work moved them, it did not redesign them. **The ownership map does not:**
+> where this document says `AppStore` owns or drives a transfer step, read "the transfer engine —
+> hosted by the node on the `.replicationProducer` route, and by `AppStore`'s byte-equivalent
+> compatibility route on `.legacy`/`.server`/`.client`". Two file facts quoted below are now stale:
+> `SessionTransferLock` moved from `Sources/NucleicCore/Persistence/SessionTransferLock.swift` to
+> `Sources/NucleicCore/Transfer/SessionTransferLock.swift` (SDK twin
+> `hydrangea/Sources/HydrangeaTransfer/SessionTransferLock.swift`), and the
+> `transferringSessions` set was replaced by a node-mediated writer/read-lease claim read through
+> `AppStore.sessionIsTransferClaimed(_:)`. The wire went to a **hard v2** in the same phase: a v1
+> destination rejects a v2 offer with `unsupportedFormat` and there is no downgrade path.
+>
+> **Amended 2026-08-18 — the selector is gone.** `HydrangeaNodeRollout`, its `.replicationProducer`
+> value and the `.legacy`/`.server`/`.client` compatibility route were all deleted at selector
+> retirement (HYDRANGEA_SDK_DESIGN.md §9.1). Read the two selector mentions above accordingly: the
+> transfer engine is hosted by `HydrangeaNode` **unconditionally**, and `AppStore`'s byte-equivalent
+> compatibility transfer route — `compatibilityTransferEngine()` and
+> `routedPeerOpenTransferIfCapable(_:)` — no longer exists. There is no runtime way to select the
+> old ownership map. Everything else in this note stands.
+>
+> **Phase numbers collide between documents.** This document's mesh phases P1–P5 are unrelated to
+> the SDK migration phases of HYDRANGEA_SDK_DESIGN.md §5. Session transfer is **mesh Phase 5**
+> here and **SDK Phase 4** there. Neither numbering implies anything about the other.
+
 ## Goal
 
 Any Nucleic device (Mac, iPhone, future cloud `nucleicd`) connects to any other over the
@@ -45,6 +74,8 @@ laptop to work → hand sessions to a Mac that stays home). A stepping stone tow
    throws on unknown tags → a client must not send a new verb unless the host advertised the
    matching `WireCapabilities` flag. New `HostMsg` tags are safe (`.unknown` fallback). New struct
    fields use `decodeIfPresent` defaults (the `canFetchDiff` pattern).
+   (Superseded by HYDRANGEA_SDK_DESIGN.md §7.2: version bumps to 2 with supported-version
+   negotiation at the `hydrangea*` wire cutover.)
 3. **`HostID` = full SHA-256 hex of the host static key** (`DeviceIdentity.hostID`), never the
    display name. Multi-host clients key all state by `(hostID, sessionID)`; the wire stays
    unqualified (one connection = one host). The relay `roomId` is the same string.
@@ -306,7 +337,7 @@ through one abstraction layer rather than a separate mesh section:
   branch/worktree/attachments/ship in the composer, and the worktree-rooted chrome
   (panels, Build/Run, git ops).
 
-### ◐ Phase 5 — Session transfer Mac→Mac — ENGINE + DESTINATION DONE; source-driver + UI pending
+### ◐ Phase 5 — Session transfer Mac→Mac — ENGINE + DESTINATION + SOURCE-DRIVER + UI DONE; live two-Mac validation pending
 
 **Engine (done + tested):** the full 2-phase-commit transfer engine, proven end-to-end by a
 loopback test (real temp git repos + real GRDB + in-memory channel):

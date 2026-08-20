@@ -41,7 +41,10 @@ struct PaneledChatView: View {
 
     /// Thickness of an empty region's drop rail, and of a resize handle.
     private let railThickness: CGFloat = 12
-    private let handleThickness: CGFloat = 7
+    /// Shared with `PanelWidthPolicy`, which subtracts these dividers when it works out how much
+    /// of the row is left for the columns — a second copy here would let the two drift apart and
+    /// the arithmetic would quietly stop adding up.
+    private let handleThickness: CGFloat = PanelWidthPolicy.handleThickness
     /// Thickness of the insertion bar drawn at the pending drop position.
     private let insertionBarThickness: CGFloat = 3
 
@@ -172,11 +175,13 @@ struct PaneledChatView: View {
             edgeRail(.left)
                 .transition(.opacity)
         } else {
+            let widths = resolvedWidths(container)
             panelStack(.left, axis: .vertical)
-                .frame(width: clampWidth(layout.leftWidth, container: container))
+                .frame(width: widths.left ?? PanelWidthPolicy.panelMinimumWidth)
                 .transition(PanelMotion.region(.left, reduceMotion))
             ResizeHandle(axis: .horizontal, sign: 1, value: layout.leftWidth,
-                         range: widthRange(container),
+                         range: PanelWidthPolicy.widthRange(
+                            container: container.width, oppositeWidth: widths.right),
                          onChange: { panels.setWidth($0, for: .left) },
                          onCommit: { panels.commitSizes() })
                 .frame(width: handleThickness)
@@ -190,14 +195,16 @@ struct PaneledChatView: View {
             edgeRail(.right)
                 .transition(.opacity)
         } else {
+            let widths = resolvedWidths(container)
             ResizeHandle(axis: .horizontal, sign: -1, value: layout.rightWidth,
-                         range: widthRange(container),
+                         range: PanelWidthPolicy.widthRange(
+                            container: container.width, oppositeWidth: widths.left),
                          onChange: { panels.setWidth($0, for: .right) },
                          onCommit: { panels.commitSizes() })
                 .frame(width: handleThickness)
                 .transition(.opacity)
             panelStack(.right, axis: .vertical)
-                .frame(width: clampWidth(layout.rightWidth, container: container))
+                .frame(width: widths.right ?? PanelWidthPolicy.panelMinimumWidth)
                 .transition(PanelMotion.region(.right, reduceMotion))
         }
     }
@@ -419,14 +426,22 @@ struct PaneledChatView: View {
         axis == .vertical ? 92 : 180
     }
 
-    private func widthRange(_ container: CGSize) -> ClosedRange<CGFloat> {
-        160 ... max(200, container.width * 0.5)
+    /// Both side columns' widths, resolved together against the space this container actually
+    /// has. Resolving them as a pair is what keeps the two sides honest about each other: the
+    /// width each one renders at, and the range its divider may be dragged through, are read
+    /// off the same answer, so the two can't between them claim more of the row than there is.
+    ///
+    /// See `PanelWidthPolicy` for why this is bounded here at all — an `HStack` won't squeeze
+    /// the chat in the middle, it lets the columns overdraw it.
+    private func resolvedWidths(_ container: CGSize) -> (left: CGFloat?, right: CGFloat?) {
+        PanelWidthPolicy.columnWidths(
+            container: container.width,
+            left: layout.left.isEmpty ? nil : layout.leftWidth,
+            right: layout.right.isEmpty ? nil : layout.rightWidth)
     }
+
     private func heightRange(_ container: CGSize) -> ClosedRange<CGFloat> {
         120 ... max(160, container.height * 0.6)
-    }
-    private func clampWidth(_ value: CGFloat, container: CGSize) -> CGFloat {
-        value.clamped(to: widthRange(container))
     }
     private func clampHeight(_ value: CGFloat, container: CGSize) -> CGFloat {
         value.clamped(to: heightRange(container))

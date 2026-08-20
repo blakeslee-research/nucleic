@@ -171,13 +171,23 @@ struct GitHubAPITests {
         #expect(id.htmlURL?.absoluteString == "https://github.com/AbkSLM/Nucleic")
     }
 
-    @Test func repoIDRejectsNonGitHubRemotes() {
+    @Test func repoIDRecognizesNonGitHubRemotesWithoutEnablingGitHubAPI() throws {
+        for (remote, host) in [
+            ("https://gitlab.com/abkslm/nucleic.git", "gitlab.com"),
+            ("git@bitbucket.org:abkslm/nucleic.git", "bitbucket.org"),
+            ("https://github.example.com/abkslm/nucleic", "github.example.com"),
+        ] {
+            let id = try #require(GitHubRepoID.from(remoteURL: remote))
+            #expect(id.host == host)
+            #expect(id.owner == "abkslm")
+            #expect(id.name == "nucleic")
+            #expect(id.kind == .unknown(host: host))
+            #expect(throws: GitHubAPIError.invalidRepoRemote("\(host)/abkslm/nucleic")) {
+                _ = try GitHubAPIClient.apiBaseURL(for: id)
+            }
+        }
+
         for remote in [
-            "https://gitlab.com/abkslm/nucleic.git",
-            "git@bitbucket.org:abkslm/nucleic.git",
-            // GitHub Enterprise lives at a different API base entirely — addressing it against
-            // api.github.com would silently query the wrong server.
-            "https://github.example.com/abkslm/nucleic",
             "https://github.com/abkslm",
             "https://github.com/abkslm/nucleic/tree/main",
             "https://github.com//nucleic",

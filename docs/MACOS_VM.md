@@ -549,8 +549,11 @@ This is what gives a guest a `metal` compiler, and there is no alternative:
 `-downloadComponent metalToolchain` as the logged-in `agent` (not through `sudo`). Metal is delivered as
 a MobileAsset-backed cryptex: downloading as root can report success while leaving the agent unable to
 resolve it. The provisioner asks Xcode to register/remount the component, gives cryptexd a bounded resolve
-window, and finally **verifies** it through `xcrun` by compiling a probe kernel; `-showComponent` alone is
-not proof because it can report an installed but unmounted asset.
+window, and finally **verifies** it through the macOS system shim `/usr/bin/xcrun`, pinned to the copied
+Xcode with `DEVELOPER_DIR`, by compiling a probe kernel. (`xcrun` does not live under
+`Xcode.app/Contents/Developer`; treating it as an Xcode-bundled binary makes every probe fail even when
+the cryptex is mounted.) `-showComponent` alone is not proof because it can report an installed but
+unmounted asset.
 
 The license step matters as much as the download: a *copied* Xcode refuses build/first-launch commands
 with *"You have not agreed to the Xcode license agreements"* until root records the agreement, and an
@@ -563,6 +566,15 @@ probe: Xcode 27 prints its version and exits successfully while its license is s
 `-license accept` can exit 0 having recorded nothing. The provisioner also runs
 `DevToolsSecurity -enable` and adds the agent to the `_developer` group, so the first debug/test run in
 a clone doesn't pop the "Developer Tools Access needs to take control" authentication panel.
+
+Apple removes the MobileAsset catalog for superseded Xcode betas. In particular, Xcode 27 beta 4
+(`27A5228h`) fails the Metal step with *"Failed fetching catalog … RequestedBuild = 27A5228h"* after
+beta 5 replaces it. Nucleic cannot repair that from inside the guest: it copies the host's Xcode and
+Apple Account authentication prevents an unattended Xcode download. Install
+[Xcode 27 beta 5](https://developer.apple.com/services-account/download?path=/Developer_Tools/Xcode_27_beta_5/Xcode_27_beta_5.xip)
+as `/Applications/Xcode-beta.app` on the host, then rebuild the macOS base image. The provisioner
+recognizes beta 4's build number and prints this recovery path in the failure tail.
+
 Xcode is a base-publication invariant, not a best-effort extra. Host-side staging errors propagate;
 the guest unpacks the staged `Xcode*.app.tar` with `install_app_archive` (see the virtiofs note
 below), and §7⅞ aborts

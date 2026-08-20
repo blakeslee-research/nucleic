@@ -5,7 +5,7 @@ import NucleicCore
 import NucleicProtocol
 
 /// App settings. A source-list sidebar groups the panes into sections — Interface, Agents & AI,
-/// Environments, Connectivity — so the panel stays legible and keeps scaling as areas mature. It
+/// Environments, Connectivity, Hydrangea — so the panel stays legible and keeps scaling as areas mature. It
 /// replaces the original horizontal tab bar, which had run out of room at nine tabs (and dated from
 /// when there were only a few). Each pane is a self-contained `Form`; the sidebar just picks which
 /// one the detail column shows, and the choice is remembered across launches.
@@ -13,6 +13,7 @@ struct SettingsView: View {
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.dark.rawValue
     @AppStorage(HighContrast.enabledKey) private var highContrast = false
     @AppStorage(AppTextSize.storageKey) private var textSizeRaw = AppTextSize.medium.rawValue
+    @AppStorage(UltraGlass.enabledKey) private var ultraGlass = false
     /// Persists the last-open pane so reopening Settings returns you where you left off.
     @AppStorage("nucleic.settings.selectedPane") private var storedPane = SettingsPane.general.rawValue
 
@@ -47,7 +48,7 @@ struct SettingsView: View {
                 sidebarSection(.agents)
                 sidebarSection(.environments)
                 sidebarSection(.connectivity)
-                sidebarSection(.core)
+                sidebarSection(.hydrangea)
             }
             // Fixed sidebar width: 30% narrower than the main-app sidebar. Equal min/ideal/max sets the
             // SwiftUI hint; the hard pin (non-draggable divider) is enforced in AppKit via
@@ -59,23 +60,44 @@ struct SettingsView: View {
             // Settings should always show its sidebar: drop the manual collapse control, and pin the
             // AppKit split-view item open so a narrow window can't auto-collapse it either.
             .toolbar(removing: .sidebarToggle)
+            // Match the main window's sidebar: a behind-window material, gently washed with the
+            // app's sidebar tone, rather than the system's opaque source-list color.
+            .background {
+                ZStack {
+                    WindowGlassBackground()
+                    AppTheme.sidebar.opacity(0.55)
+                }
+                .ignoresSafeArea()
+            }
             .background { SidebarColumnConfigurator(controller: sidebarColumn) }
         } detail: {
-            detailPane
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                // Match the main window's detail surface. Each pane is a grouped `Form`, whose
-                // default scroll background is the system window gray (a warmer, lighter tone than
-                // our theme). Hide that and paint the app's own `AppTheme.background` so the Settings
-                // pane reads identically to the normal window's detail column (RootView paints the
-                // same fill there).
+            // Keep the window compact even for the large infrastructure panes. `Form` does not
+            // supply a scroll container of its own on macOS, so put every detail pane in this one
+            // shared scroller rather than relying on each tab author to remember to add one.
+            // The app's detail surface belongs to this fixed container, never to the scrolling
+            // content. That keeps the color stationary while scrolling and lets Settings use the
+            // same `DetailSurface` (including Full Glass) as the main window.
+            VStack(spacing: 0) {
+                ScrollView(.vertical) {
+                    detailPane
+                        // `Form` is scrollable on macOS too. Hide its system-colored canvas so
+                        // it reveals the stationary root detail surface behind it.
+                        .scrollContentBackground(.hidden)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
                 .scrollContentBackground(.hidden)
-                .background(AppTheme.background)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .background { DetailSurface().ignoresSafeArea() }
         }
         .navigationSplitViewStyle(.balanced)
+        .modifier(WindowToolbarSurface(fullGlass: ultraGlass))
+        .background { ToolbarGlassKeeper() }
+        .background { WindowTranslucencyConfigurator() }
         // Fixed overall width so the settings window can't be resized narrow (which is what
-        // drove the sidebar's auto-collapse). The narrower sidebar leaves more room for detail. Height stays
-        // flexible.
-        .frame(minWidth: 840, idealWidth: 840, maxWidth: 840, minHeight: 560, maxHeight: .infinity)
+        // drove the sidebar's auto-collapse). Its height is set from the visible screen in
+        // `SettingsWindowConfigurator`, so it never grows beyond the available workspace.
+        .frame(minWidth: 840, idealWidth: 840, maxWidth: 840)
         .preferredColorScheme(appearance.colorScheme)
         // Re-key on High Contrast the same way the main window does. This window used to get only
         // the theme, so flipping the toggle recolored the main window while the pane the toggle
@@ -124,7 +146,10 @@ struct SettingsView: View {
         case .virtualMachines: MacVMSettingsTab()
         case .control: ControlSettingsTab()
         case .git: GitSettingsTab()
-        case .hydrangea: HydrangeaSettingsTab()
+        case .hydrangeaStorage: HydrangeaStorageSettingsTab()
+        case .hydrangeaNetwork: HydrangeaNetworkSettingsTab()
+        case .hydrangeaDevices: HydrangeaDevicesSettingsTab()
+        case .hydrangeaDiagnostics: HydrangeaDiagnosticsSettingsTab()
         }
     }
 }
@@ -142,11 +167,17 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
     case virtualMachines = 7
     case control = 8
     case git = 9
-    case hydrangea = 10
+    /// 10 was the single "Hydrangea" pane before it was split into the four below. It stays with
+    /// Storage — the successor that carries the old pane's opening summary — so an install that
+    /// last closed Settings there reopens somewhere recognizable.
+    case hydrangeaStorage = 10
     case usage = 11
     // 12 was a second pane back when Hydrangea's storage and its mesh were separate tabs. Retired
     // rather than reused: an install that last closed Settings on 12 still has 12 persisted, and
     // handing that number to an unrelated pane would drop those users somewhere arbitrary.
+    case hydrangeaNetwork = 13
+    case hydrangeaDevices = 14
+    case hydrangeaDiagnostics = 15
 
     var id: Int { rawValue }
 
@@ -162,7 +193,10 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
         case .virtualMachines: "Virtual Machines"
         case .control: "Control"
         case .git: "Git"
-        case .hydrangea: "Hydrangea"
+        case .hydrangeaStorage: "Storage"
+        case .hydrangeaNetwork: "Network"
+        case .hydrangeaDevices: "Devices"
+        case .hydrangeaDiagnostics: "Diagnostics"
         case .usage: "Usage"
         }
     }
@@ -179,7 +213,10 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
         case .virtualMachines: "desktopcomputer"
         case .control: "lock.shield"
         case .git: "arrow.triangle.branch"
-        case .hydrangea: "circle.dotted.and.circle"
+        case .hydrangeaStorage: "circle.dotted.and.circle"
+        case .hydrangeaNetwork: "network"
+        case .hydrangeaDevices: "laptopcomputer.and.iphone"
+        case .hydrangeaDiagnostics: "stethoscope"
         case .usage: "gauge.with.dots.needle.67percent"
         }
     }
@@ -192,7 +229,7 @@ private enum SettingsGroup: Int, Identifiable, CaseIterable {
     case agents
     case environments
     case connectivity
-    case core
+    case hydrangea
 
     var id: Int { rawValue }
 
@@ -202,7 +239,7 @@ private enum SettingsGroup: Int, Identifiable, CaseIterable {
         case .agents: "Agents & AI"
         case .environments: "Environments"
         case .connectivity: "Connectivity"
-        case .core: "Core"
+        case .hydrangea: "Hydrangea"
         }
     }
 
@@ -212,8 +249,12 @@ private enum SettingsGroup: Int, Identifiable, CaseIterable {
         case .agents: [.agents, .usage, .intelligence]
         case .environments: [.sandbox, .virtualMachines]
         case .connectivity: [.git]
-        // Hydrangea is what everything else in Nucleic stands on, and Control is who may reach it.
-        case .core: [.hydrangea, .control]
+        // Hydrangea is what everything else in Nucleic stands on — one pane per facet (what this
+        // Mac keeps, how it reaches your other machines, which machines those are, and how to
+        // diagnose it) — and Control, which is who may reach it, sits with them.
+        case .hydrangea: [
+            .hydrangeaStorage, .hydrangeaNetwork, .hydrangeaDevices, .hydrangeaDiagnostics, .control,
+        ]
         }
     }
 }
@@ -259,22 +300,39 @@ private struct SettingsWindowConfigurator: NSViewRepresentable {
     @MainActor final class Coordinator {
         private weak var window: NSWindow?
         private var focusObservers: [NSObjectProtocol] = []
+        private var hasAppliedInitialSize = false
+
+        /// Settings should leave enough of the desktop visible to keep its parent context clear,
+        /// while its shared detail scroller exposes every control below the fold.
+        private static let maximumWindowHeightRatio: CGFloat = 0.8
+        private static let preferredMinimumWindowHeight: CGFloat = 705.6
+        private static let fixedWindowWidth: CGFloat = 840
 
         func adopt(_ window: NSWindow) {
             window.title = "Nucleic Settings"
             window.styleMask.insert(.resizable)
             // SwiftUI reuses one window across close/reopen, so only wire the observers once.
-            if self.window !== window {
+            let isNewWindow = self.window !== window
+            if isNewWindow {
                 stopTrackingFocus()
                 self.window = window
-                for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
+                for name in [
+                    NSWindow.didBecomeKeyNotification,
+                    NSWindow.didResignKeyNotification,
+                    NSWindow.didChangeScreenNotification,
+                ] {
                     focusObservers.append(NotificationCenter.default.addObserver(
                         forName: name, object: window, queue: .main
                     ) { [weak self] _ in
-                        MainActor.assumeIsolated { self?.applyLevel() }
+                        MainActor.assumeIsolated {
+                            self?.applyLevel()
+                            self?.applySizeConstraints(centerVertically: false)
+                        }
                     })
                 }
             }
+            applySizeConstraints(centerVertically: isNewWindow || !hasAppliedInitialSize)
+            hasAppliedInitialSize = true
             applyLevel()
         }
 
@@ -284,6 +342,29 @@ private struct SettingsWindowConfigurator: NSViewRepresentable {
             guard let window else { return }
             let level: NSWindow.Level = window.isKeyWindow ? .floating : .normal
             if window.level != level { window.level = level }
+        }
+
+        /// Caps the physical window (not just its content) to 80% of the screen's usable height.
+        /// Using `visibleFrame` keeps the panel clear of the menu bar and Dock. When first shown,
+        /// center it vertically; later updates preserve a position the user has chosen.
+        private func applySizeConstraints(centerVertically: Bool) {
+            guard let window, let screen = window.screen ?? NSScreen.main else { return }
+
+            let visibleFrame = screen.visibleFrame
+            let maximumHeight = floor(visibleFrame.height * Self.maximumWindowHeightRatio)
+            let minimumHeight = min(Self.preferredMinimumWindowHeight, maximumHeight)
+            window.minSize = NSSize(width: Self.fixedWindowWidth, height: minimumHeight)
+            window.maxSize = NSSize(width: Self.fixedWindowWidth, height: maximumHeight)
+
+            var frame = window.frame
+            frame.size.width = Self.fixedWindowWidth
+            frame.size.height = min(max(frame.height, minimumHeight), maximumHeight)
+            if centerVertically {
+                frame.origin.y = visibleFrame.midY - frame.height / 2
+            }
+            if frame != window.frame {
+                window.setFrame(frame, display: true)
+            }
         }
 
         func stopTrackingFocus() {
@@ -364,6 +445,8 @@ private struct NotificationSettingsTab: View {
     @AppStorage(ChatStatusSounds.playOnBlockedKey) private var playBlockedSound = true
     @AppStorage(ChatStatusSounds.escalatingAlarmKey) private var escalatingAlarm = false
     @AppStorage(DockBounce.enabledKey) private var bounceDock = true
+    @AppStorage(NotificationDoNotDisturb.remoteNotificationsKey) private var suppressRemoteNotifications = false
+    @State private var quietHours: [NotificationDoNotDisturb.TimeRange] = []
 
     var body: some View {
         Form {
@@ -378,6 +461,34 @@ private struct NotificationSettingsTab: View {
                     }
             }
 
+            Section("Do Not Disturb") {
+                if quietHours.isEmpty {
+                    Text("No quiet hours scheduled.")
+                        .foregroundStyle(.secondary)
+                }
+
+                ForEach(quietHours.indices, id: \.self) { index in
+                    HStack {
+                        DatePicker("From", selection: timeBinding($quietHours[index], keyPath: \.startMinutes), displayedComponents: .hourAndMinute)
+                        DatePicker("To", selection: timeBinding($quietHours[index], keyPath: \.endMinutes), displayedComponents: .hourAndMinute)
+                        Button("Remove", systemImage: "minus.circle") {
+                            quietHours.remove(at: index)
+                        }
+                        .labelStyle(.iconOnly)
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Remove quiet-hours range")
+                    }
+                }
+
+                Button("Add time range", systemImage: "plus") {
+                    quietHours.append(.init(startMinutes: 22 * 60, endMinutes: 7 * 60))
+                }
+
+                Toggle("Apply Do Not Disturb to remote notifications", isOn: $suppressRemoteNotifications)
+                Text("During these hours, Nucleic silences local sounds and alarms. When enabled, it also silences alerting notifications sent to paired devices; background updates continue.")
+                    .settingsCaption()
+            }
+
             Section("Dock") {
                 Toggle("Bounce the Dock icon until you return", isOn: $bounceDock)
                     .onChange(of: bounceDock) { _, isOn in
@@ -386,6 +497,26 @@ private struct NotificationSettingsTab: View {
             }
         }
         .formStyle(.grouped)
+        .onAppear { quietHours = NotificationDoNotDisturb.ranges() }
+        .onChange(of: quietHours) { _, ranges in NotificationDoNotDisturb.save(ranges) }
+    }
+
+    private func timeBinding(
+        _ range: Binding<NotificationDoNotDisturb.TimeRange>,
+        keyPath: WritableKeyPath<NotificationDoNotDisturb.TimeRange, Int>
+    ) -> Binding<Date> {
+        Binding(
+            get: {
+                let calendar = Calendar.current
+                var components = calendar.dateComponents([.year, .month, .day], from: .now)
+                components.hour = range.wrappedValue[keyPath: keyPath] / 60
+                components.minute = range.wrappedValue[keyPath: keyPath] % 60
+                return calendar.date(from: components) ?? .now
+            },
+            set: { date in
+                let components = Calendar.current.dateComponents([.hour, .minute], from: date)
+                range.wrappedValue[keyPath: keyPath] = (components.hour ?? 0) * 60 + (components.minute ?? 0)
+            })
     }
 }
 
@@ -1459,8 +1590,8 @@ private struct MacVMSettingsTab: View {
         IPSWChoice(
             id: "macos27-devbeta",
             label: "macOS 27 Developer Beta",
-            url: "https://updates.cdn-apple.com/2026SummerSeed/fullrestores/140-55718/"
-                + "5809AFC6-1923-4590-AAFC-904A0283E659/UniversalMac_27.0_26A5388g_Restore.ipsw"),
+            url: "https://updates.cdn-apple.com/2026SummerSeed/"
+                + "7b1c2bd9-7617-426d-92e5-ef204407ffaa/UniversalMac_27.0_26A5416b_Restore.ipsw"),
         IPSWChoice(id: "macos27-publicbeta", label: "macOS 27 Public Beta", url: ""),
     ]
 
@@ -1712,6 +1843,9 @@ private struct GitHubSignInSection: View {
     /// defaults rather than local state so `GitHubAccessSection` above — which renders the same
     /// Keychain slot — stays in step the instant this changes.
     @AppStorage(GitHubOAuth.signedInKey) private var signedIn = false
+    /// The effective token owner. Unlike `signedIn`, this also represents the ephemeral `gh` CLI
+    /// fallback and never implies that Nucleic owns or stores that token.
+    @State private var tokenSource = GitHubTokenSource.none
 
     private enum Phase: Equatable {
         case idle
@@ -1732,6 +1866,7 @@ private struct GitHubSignInSection: View {
 
     var body: some View {
         Section("GitHub") {
+            tokenSourceRow
             if signedIn {
                 signedInRow
             } else {
@@ -1748,7 +1883,24 @@ private struct GitHubSignInSection: View {
         // Reconcile the flag against the store: a token cleared from under it (an applied credential
         // bundle, a Keychain reset) must not leave this claiming an account that isn't there.
         .onAppear { signedIn = GitHubOAuth.isSignedIn }
-        .task { if signedIn { await store.refreshGitHubViewer() } }
+        .task {
+            tokenSource = await GitHubCredentialStore.resolveToken().source
+            if signedIn { await store.refreshGitHubViewer() }
+        }
+    }
+
+    @ViewBuilder private var tokenSourceRow: some View {
+        switch tokenSource {
+        case .stored:
+            Label("Signed in via GitHub", systemImage: "checkmark.seal.fill")
+                .foregroundStyle(.green)
+        case .ghCLI:
+            Label("Using GitHub token from gh CLI", systemImage: "terminal.fill")
+                .foregroundStyle(.green)
+        case .none:
+            Label("Not signed in", systemImage: "person.crop.circle.badge.exclamationmark")
+                .foregroundStyle(.secondary)
+        }
     }
 
     @ViewBuilder private var signedInRow: some View {
@@ -1851,12 +2003,13 @@ private struct GitHubSignInSection: View {
     private func finishSignIn(token: String) {
         GitHubCredentialStore.saveToken(token)
         store.githubCredentialsDidChange()
-        if GitHubAuthMode(rawValue: modeRaw) ?? .none == .none {
+        if (GitHubAuthMode(rawValue: modeRaw) ?? GitHubAuthMode.none) == GitHubAuthMode.none {
             modeRaw = GitHubAuthMode.token.rawValue
         }
         phase = .idle
         error = nil
         signedIn = true
+        tokenSource = .stored
     }
 
     private func signOut() {
@@ -1865,6 +2018,8 @@ private struct GitHubSignInSection: View {
         store.githubCredentialsDidChange()
         signedIn = false
         error = nil
+        tokenSource = .none
+        Task { tokenSource = await GitHubCredentialStore.resolveToken().source }
     }
 
     private func cancelSignIn() {
@@ -2639,9 +2794,9 @@ private struct ChatSettingsTab: View {
     @AppStorage(SubmitKeyMode.storageKey) private var submitKeyRaw = SubmitKeyMode.modifierSends.rawValue
     @AppStorage(AutoArchivePolicy.storageKey) private var autoArchiveRaw = AutoArchivePolicy.fallback.rawValue
     @AppStorage(ArchivedWorktreeCleanupPolicy.storageKey) private var worktreeCleanupRaw = ArchivedWorktreeCleanupPolicy.fallback.rawValue
+    @AppStorage(ArchivedWorktreeCleanupPolicy.deletesBranchKey) private var worktreeCleanupDeletesBranch = ArchivedWorktreeCleanupPolicy.deletesBranchFallback
     @AppStorage(SessionDataRetentionPolicy.storageKey) private var dataRetentionRaw = SessionDataRetentionPolicy.fallback.rawValue
     @AppStorage(EphemeralChatPolicy.savedByDefaultKey) private var scratchSavedByDefault = true
-    @AppStorage(HydrangeaSettings.storageModeKey) private var hydrangeaStorageModeRaw = HydrangeaStorageMode.optimize.rawValue
 
     private var submitMode: SubmitKeyMode { SubmitKeyMode(rawValue: submitKeyRaw) ?? .modifierSends }
     private var autoArchivePolicy: AutoArchivePolicy { AutoArchivePolicy(rawValue: autoArchiveRaw) ?? .fallback }
@@ -2652,7 +2807,7 @@ private struct ChatSettingsTab: View {
         SessionDataRetentionPolicy(rawValue: dataRetentionRaw) ?? .fallback
     }
     private var hydrangeaStorageMode: HydrangeaStorageMode {
-        HydrangeaStorageMode(rawValue: hydrangeaStorageModeRaw) ?? .optimize
+        store.hydrangeaSettings.storageMode
     }
 
     var body: some View {
@@ -2682,6 +2837,16 @@ private struct ChatSettingsTab: View {
                         + "mid-conversation keeps its worktree; either way the branch (with any "
                         + "uncommitted work saved first) is kept, so unarchiving restores the "
                         + "chat exactly.")
+                        .settingsCaption()
+
+                    Toggle("Delete the chat's branch too", isOn: $worktreeCleanupDeletesBranch)
+                    Text(worktreeCleanupDeletesBranch
+                        ? "The branch is deleted with the worktree, whether or not its commits "
+                            + "were merged or pushed anywhere. Work that never landed is gone for "
+                            + "good, and unarchiving the chat gives you an empty worktree at the "
+                            + "commit it started from."
+                        : "Only the checkout is removed \u{2014} the branch stays, so unarchiving "
+                            + "the chat brings its work back.")
                         .settingsCaption()
                 }
 
@@ -2713,13 +2878,18 @@ private struct ChatSettingsTab: View {
         .onAppear { pushDefaults() }
         .onChange(of: autoArchiveRaw) { _, _ in pushDefaults() }
         .onChange(of: worktreeCleanupRaw) { _, _ in pushDefaults() }
+        .onChange(of: worktreeCleanupDeletesBranch) { _, _ in pushDefaults() }
         .onChange(of: dataRetentionRaw) { _, _ in pushDefaults() }
-        .onChange(of: hydrangeaStorageModeRaw) { _, _ in pushDefaults() }
+        .onChange(of: store.hydrangeaSettings.storageMode) { _, _ in pushDefaults() }
     }
 
     private func pushDefaults() {
         store.autoArchiveIdleInterval = autoArchivePolicy.interval
         store.archivedWorktreeCleanupInterval = worktreeCleanupPolicy.interval
+        // Never-means-never: with no cleanup timer there's nothing for the branch toggle to
+        // ride on, so it resolves false rather than arming a delete the picker just disabled.
+        store.archivedWorktreeCleanupDeletesBranch =
+            worktreeCleanupPolicy != .never && worktreeCleanupDeletesBranch
         store.sessionDataRetentionInterval = dataRetentionPolicy.interval
         store.hydrangeaFullStorageEnabled = hydrangeaStorageMode == .all
     }
@@ -3168,18 +3338,16 @@ private struct AgentsSettingsTab: View {
 /// Not a `Form`: the pane shows the dashboard cards verbatim so the two views stay identical.
 private struct UsageSettingsTab: View {
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                Text("The same account-wide subscription limits shown on the home dashboard.")
-                    .settingsCaption()
+        VStack(alignment: .leading, spacing: 20) {
+            Text("The same account-wide subscription limits shown on the home dashboard.")
+                .settingsCaption()
 
-                QuotaCard(title: "Claude")
-                CodexUsageCard()
-                GrokUsageCard()
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(20)
+            QuotaCard(title: "Claude")
+            CodexUsageCard()
+            GrokUsageCard()
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(20)
     }
 }
 
@@ -3252,34 +3420,28 @@ private struct IntelligenceSettingsTab: View {
     }
 }
 
-/// The mesh half of the Hydrangea pane: which work this Mac accepts from the rest of the mesh,
-/// how it's reachable, and the diagnostics for when the mesh misbehaves. Sections rather than a
-/// tab of its own — Hydrangea is one thing, so its storage and its reach are one pane.
-private struct HydrangeaMeshSections: View {
+/// The **Hydrangea ▸ Devices** pane — the machines this Mac meshes with and the work it takes
+/// from them: which chats it accepts, the paired phones and sibling Macs, and the runner pool.
+private struct HydrangeaDevicesSettingsTab: View {
     @Environment(AppStore.self) private var store
     // Mesh participation knobs — moved here from the Agents tab so every cloud/mesh setting
-    // lives on the Hydrangea pane.
+    // lives under Hydrangea.
     @AppStorage(MeshDispatchSettings.acceptsKey) private var acceptsMeshDispatch = true
     @AppStorage(MeshMessagingSettings.enabledKey) private var meshMessagingEnabled = false
-    @AppStorage(MeshDebugLog.enabledKey) private var meshDebugLogging = false
-    @State private var confirmReset = false
-    @State private var exportingLogs = false
 
     var body: some View {
-        Group {
+        Form {
             Section("Dispatch") {
                 Toggle("Accept Hydrangea-dispatched chats", isOn: $acceptsMeshDispatch)
                 Text("Lets the composer's \"Hydrangea\" destination on your other devices "
                     + "auto-route new chats here when this host is the best fit — and lets "
                     + "idle Hydrangea chats move here between turns when this host frees up.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .settingsCaption()
                 Toggle("Agent messaging across the mesh", isOn: $meshMessagingEnabled)
                 Text("Lets agents send short messages to sessions on this Mac and your other "
                     + "meshed Macs/runners (`nucleic_send_message`). Deliveries land as visible "
                     + "user turns in the target chat. Applies to chats started after toggling.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .settingsCaption()
             }
             .onChange(of: acceptsMeshDispatch) {
                 // The presence card carries this flag — re-announce it mesh-wide.
@@ -3287,10 +3449,22 @@ private struct HydrangeaMeshSections: View {
             }
 
             RemoteAccessSection()
+        }
+        .formStyle(.grouped)
+    }
+}
 
-            // The escape hatch for when the mesh is stuck or Hydrangea won't come back up on its
-            // own. The viewers sit with it for the same reason: diagnosing a stuck mesh is exactly
-            // when you need them.
+/// The **Hydrangea ▸ Diagnostics** pane — the viewers, logs, and escape hatch for when the mesh
+/// is stuck or Hydrangea won't come back up on its own. The viewers sit with the reset for the
+/// same reason: diagnosing a stuck mesh is exactly when you need them.
+private struct HydrangeaDiagnosticsSettingsTab: View {
+    @Environment(AppStore.self) private var store
+    @AppStorage(MeshDebugLog.enabledKey) private var meshDebugLogging = false
+    @State private var confirmReset = false
+    @State private var exportingLogs = false
+
+    var body: some View {
+        Form {
             Section {
                 Button {
                     HydrangeaViewerWindowController.shared.open(store: store)
@@ -3364,6 +3538,7 @@ private struct HydrangeaMeshSections: View {
                     + "else on this Mac is affected. You'll need to re-pair devices afterward.")
             }
         }
+        .formStyle(.grouped)
     }
 
     /// Gather the mesh + cloud diagnostics report (async — it fetches the relay room log
@@ -3391,28 +3566,22 @@ private struct HydrangeaMeshSections: View {
     }
 }
 
-/// The **Hydrangea** pane — one pane for the one technology Nucleic stands on: what this Mac
-/// keeps, what it accepts from your other machines, and how the two reach each other.
+/// The **Hydrangea ▸ Storage** pane — what this Mac keeps of your Copies, and how often it
+/// captures them.
 ///
 /// Hydrangea keeps encrypted, content-addressed **Copies** of each project's uncommitted work
 /// replicated across every machine you own, so a session survives a device dying — see
-/// `docs/HYDRANGEA_SHARDING.md`. The storage layer itself ships in a later update; this pane
-/// persists the user's intent (storage role, budget, cadence, network policy) to the spec's
-/// `nucleic.hydrangea.*` keys so it's live the moment the backend lands. Mesh reach and
-/// diagnostics come from `HydrangeaMeshSections`.
-private struct HydrangeaSettingsTab: View {
+/// `docs/HYDRANGEA_SHARDING.md`. This pane reads and patches the node-owned settings document.
+/// Snapshot cadence is live; disk-cap enforcement remains a typed persistence-only policy input.
+private struct HydrangeaStorageSettingsTab: View {
     @Environment(AppStore.self) private var store
-    @AppStorage(HydrangeaSettings.storageModeKey) private var storageModeRaw = HydrangeaStorageMode.optimize.rawValue
-    @AppStorage(HydrangeaSettings.diskCapGiBKey) private var diskCapGiB = HydrangeaSettings.diskCapGiBDefault
-    @AppStorage(HydrangeaSettings.snapshotSecondsKey) private var snapshotSeconds = HydrangeaSettings.snapshotSecondsDefault
-    @AppStorage(HydrangeaSettings.relayAllowedKey) private var relayAllowed = HydrangeaSettings.relayAllowedDefault
-    @AppStorage(HydrangeaSettings.paranoidModeKey) private var paranoidMode = HydrangeaSettings.paranoidModeDefault
     @AppStorage(SessionStorageCompressionPolicy.storageKey)
     private var compressionRaw = SessionStorageCompressionPolicy.fallback.rawValue
 
-    private var storageMode: HydrangeaStorageMode {
-        HydrangeaStorageMode(rawValue: storageModeRaw) ?? .optimize
-    }
+    private var settings: HydrangeaSettingsSnapshot { store.hydrangeaSettings }
+    private var storageMode: HydrangeaStorageMode { settings.storageMode }
+    private var diskCapGiB: Int { settings.diskCapGiB }
+    private var snapshotSeconds: Int { settings.snapshotSeconds }
 
     private var compressionPolicy: SessionStorageCompressionPolicy {
         SessionStorageCompressionPolicy(rawValue: compressionRaw) ?? .fallback
@@ -3433,97 +3602,86 @@ private struct HydrangeaSettingsTab: View {
                     .settingsCaption()
             }
 
-            Group {
-                Section("Storage on this Mac") {
-                    Picker("This Mac keeps", selection: Binding(
-                        get: { storageMode },
-                        set: { storageModeRaw = $0.rawValue }
-                    )) {
-                        Text("All Copies").tag(HydrangeaStorageMode.all)
-                        Text("Optimized storage").tag(HydrangeaStorageMode.optimize)
-                    }
-                    .pickerStyle(.segmented)
-                    Text(storageMode.explanation)
-                        .settingsCaption()
-
-                    if storageMode == .optimize {
-                        Stepper(
-                            "Disk budget: \(diskCapGiB) GB",
-                            value: $diskCapGiB,
-                            in: 1...512,
-                            step: 1)
-                        Text("The most disk Copies may use on this Mac. At the cap, Hydrangea "
-                            + "stops taking on new Copies for the least-needed projects and marks "
-                            + "them \u{201C}not protected\u{201D} rather than dropping data you might "
-                            + "still roll back to.")
-                            .settingsCaption()
-                    }
-
-                    if storageMode == .all {
-                        Picker("Compress idle chat storage", selection: $compressionRaw) {
-                            ForEach(SessionStorageCompressionPolicy.allCases) {
-                                Text($0.label).tag($0.rawValue)
-                            }
-                        }
-                        Text(compressionPolicy == .never
-                            ? "Every chat keeps its full session data — transcript and agent "
-                                + "state — uncompressed on disk. With hundreds of chats that can "
-                                + "run to many gigabytes on an All-Copies Mac."
-                            : "A chat idle longer than \(compressionPolicy.durationPhrase) has "
-                                + "its session data — transcript and agent state — compressed on "
-                                + "disk (roughly a tenth the size). Opening the chat, or serving "
-                                + "it to your mesh, unpacks it seamlessly.")
-                            .settingsCaption()
-                    }
+            Section("Storage on this Mac") {
+                Picker("This Mac keeps", selection: Binding(
+                    get: { storageMode },
+                    set: { apply(HydrangeaSettingsPatch(storageMode: $0)) }
+                )) {
+                    Text("All Copies").tag(HydrangeaStorageMode.all)
+                    Text("Optimized storage").tag(HydrangeaStorageMode.optimize)
                 }
+                .pickerStyle(.segmented)
+                Text(storageMode.explanation)
+                    .settingsCaption()
 
-                Section("Snapshots") {
+                if storageMode == .optimize {
                     Stepper(
-                        "Capture every \(snapshotSeconds) seconds",
-                        value: $snapshotSeconds,
-                        in: HydrangeaSettings.snapshotSecondsRange,
-                        step: 5)
-                    Text("How often a live session's uncommitted state is captured while you work "
-                        + "(also always at the end of every turn). More frequent means less can be "
-                        + "lost if a device dies — at most this interval — but a little more churn.")
+                        "Disk budget: \(diskCapGiB) GB",
+                        value: Binding(
+                            get: { diskCapGiB },
+                            set: { apply(HydrangeaSettingsPatch(diskCapGiB: $0)) }),
+                        in: 1...512,
+                        step: 1)
+                    Text("The most disk Copies may use on this Mac. At the cap, Hydrangea "
+                        + "will stop taking on new Copies for the least-needed projects rather "
+                        + "than dropping rollback data. The limit is saved now; automatic "
+                        + "storage-GC enforcement is not active yet.")
                         .settingsCaption()
                 }
 
-                Section {
-                    Toggle("Sync Copies over the relay", isOn: $relayAllowed)
-                    Text("When your devices can't reach each other directly, small Copy updates "
-                        + "(up to 4 MB) travel through Nucleic's encrypted relay. Turn off to keep "
-                        + "Copies on your local network / tailnet only — Copies still sync, just not "
-                        + "while devices are apart.")
+                if storageMode == .all {
+                    Picker("Compress idle chat storage", selection: $compressionRaw) {
+                        ForEach(SessionStorageCompressionPolicy.allCases) {
+                            Text($0.label).tag($0.rawValue)
+                        }
+                    }
+                    Text(compressionPolicy == .never
+                        ? "Every chat keeps its full session data — transcript and agent "
+                            + "state — uncompressed on disk. With hundreds of chats that can "
+                            + "run to many gigabytes on an All-Copies Mac."
+                        : "A chat idle longer than \(compressionPolicy.durationPhrase) has "
+                            + "its session data — transcript and agent state — compressed on "
+                            + "disk (roughly a tenth the size). Opening the chat, or serving "
+                            + "it to your mesh, unpacks it seamlessly.")
                         .settingsCaption()
-                    Toggle("Paranoid mode (shard everything)", isOn: $paranoidMode)
-                    Text("Copies every object needed to rebuild a project rather than trusting its "
-                        + "Git remote to still have the shared history. Maximum resilience, more "
-                        + "storage and bandwidth. Applies to newly enrolled projects.")
-                        .settingsCaption()
-                } header: {
-                    Text("Network")
-                } footer: {
-                    Text("Hydrangea never copies files your project ignores via .gitignore, and its "
-                        + "~\(snapshotSeconds)s snapshot window means your most recent edits may be "
-                        + "re-derived by the agent rather than byte-restored. Hydrangea storage "
-                        + "ships in a later update; these settings are saved and take effect when "
-                        + "it does.")
                 }
             }
 
-            HydrangeaMeshSections()
+            Section {
+                Stepper(
+                    "Capture every \(snapshotSeconds) seconds",
+                    value: Binding(
+                        get: { snapshotSeconds },
+                        set: { apply(HydrangeaSettingsPatch(snapshotSeconds: $0)) }),
+                    in: HydrangeaSettings.snapshotSecondsRange,
+                    step: 5)
+                Text("How often a live session's uncommitted state is captured while you work "
+                    + "(also always at the end of every turn). More frequent means less can be "
+                    + "lost if a device dies — at most this interval — but a little more churn.")
+                    .settingsCaption()
+            } header: {
+                Text("Snapshots")
+            } footer: {
+                Text("Hydrangea never copies files your project ignores via .gitignore, and its "
+                    + "~\(snapshotSeconds)s snapshot window means your most recent edits may be "
+                    + "re-derived by the agent rather than byte-restored. Cadence changes take "
+                    + "effect immediately for the live node.")
+            }
         }
         .formStyle(.grouped)
         .onAppear { pushCompressionPolicy() }
-        .onChange(of: storageModeRaw) { _, _ in pushCompressionPolicy() }
+        .onChange(of: settings.storageMode) { _, _ in pushCompressionPolicy() }
         .onChange(of: compressionRaw) { _, _ in pushCompressionPolicy() }
+    }
+
+    private func apply(_ patch: HydrangeaSettingsPatch) {
+        Task { _ = try? await store.applyHydrangeaSettings(patch) }
     }
 
     /// Resolve the storage role into the store's live knobs — the `pushDefaults()` pattern the
     /// Chats tab uses, so flipping either the role or the age takes effect without a relaunch.
-    /// Unlike the other `nucleic.hydrangea.*` knobs (parked until the data layer lands), these are
-    /// live today: the role gates the idle-chat compression sweep and picks the retention
+    /// Unlike the persistence-only disk/relay/paranoid policy inputs, these are live today: the
+    /// role gates the idle-chat compression sweep and picks the retention
     /// sweep's compress-vs-delete branch (`AppStore.sweepExpiredSessionData`).
     private func pushCompressionPolicy() {
         store.sessionStorageCompressionInterval =
@@ -3531,6 +3689,53 @@ private struct HydrangeaSettingsTab: View {
         store.sessionRuntimePruneInterval =
             SessionStorageCompressionPolicy.runtimePruneInterval
         store.hydrangeaFullStorageEnabled = storageMode == .all
+    }
+}
+
+/// The **Hydrangea ▸ Network** pane — how Copies and mesh traffic travel between your machines:
+/// the relay policy for Copies, the transport this Mac's devices connect over, and the Nucleic
+/// Edge services that ride the relay.
+private struct HydrangeaNetworkSettingsTab: View {
+    @Environment(AppStore.self) private var store
+
+    private var relayAllowed: Binding<Bool> {
+        Binding(
+            get: { store.hydrangeaSettings.relayAllowed },
+            set: { value in
+                Task {
+                    _ = try? await store.applyHydrangeaSettings(
+                        HydrangeaSettingsPatch(relayAllowed: value))
+                }
+            })
+    }
+
+    private var paranoidMode: Binding<Bool> {
+        Binding(
+            get: { store.hydrangeaSettings.paranoidMode },
+            set: { value in
+                Task {
+                    _ = try? await store.applyHydrangeaSettings(
+                        HydrangeaSettingsPatch(paranoidMode: value))
+                }
+            })
+    }
+
+    var body: some View {
+        Form {
+            Section("Copies") {
+                Toggle("Sync Copies over the relay", isOn: relayAllowed)
+                Text("Saved as the node's relay-policy input. Copy routing does not consume this "
+                    + "policy yet, so changing it does not alter current connectivity.")
+                    .settingsCaption()
+                Toggle("Paranoid mode (shard everything)", isOn: paranoidMode)
+                Text("Saved as the future full-graph sharding policy. Current project enrollment "
+                    + "and sharding behavior are unchanged.")
+                    .settingsCaption()
+            }
+
+            HydrangeaConnectionSections()
+        }
+        .formStyle(.grouped)
     }
 }
 

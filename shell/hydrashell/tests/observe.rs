@@ -610,8 +610,17 @@ fn standalone_command_carries_no_pipeline_slot() {
 /// what produced the piped bytes.
 #[test]
 fn command_substitution_does_not_claim_its_stage() {
+    // Own the haystack: `/etc/hostname` is Linux-only, and on macOS `grep` would error out instead
+    // of reading a file — masked here by the pipeline taking its status from the trailing `cat`.
+    let dir = scratch_dir("hydrashell-cmdsub");
+    let haystack = dir.join("haystack.txt");
+    std::fs::write(&haystack, "a\n").unwrap();
+
     let sink = Sink::start();
-    let status = run_hydrashell(&sink, "grep \"$(printf a)\" /etc/hostname | cat > /dev/null");
+    let status = run_hydrashell(
+        &sink,
+        &format!("grep \"$(printf a)\" {} | cat > /dev/null", haystack.display()),
+    );
     assert_eq!(status.code(), Some(0));
 
     let events = sink.events_until(|evs| {
@@ -737,11 +746,20 @@ fn stage_text_redacts_a_secret_split_by_the_cap() {
 /// link of every pipeline.
 #[test]
 fn stage_text_is_single_line_and_capped() {
+    // Own the input file: `/etc/hostname` is Linux-only, so redirecting from it fails the whole
+    // script on macOS runners before any pipe event is emitted.
+    let dir = scratch_dir("hydrashell-stagetext");
+    let input = dir.join("lines.txt");
+    std::fs::write(&input, "one\ntwo\n").unwrap();
+
     let sink = Sink::start();
     let long = "x".repeat(400);
     let status = run_hydrashell(
         &sink,
-        &format!("while read l; do echo \"$l{long}\"; done < /etc/hostname | cat > /dev/null"),
+        &format!(
+            "while read l; do echo \"$l{long}\"; done < {} | cat > /dev/null",
+            input.display()
+        ),
     );
     assert_eq!(status.code(), Some(0));
 

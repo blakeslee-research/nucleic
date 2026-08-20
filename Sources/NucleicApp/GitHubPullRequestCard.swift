@@ -9,11 +9,26 @@ struct GitHubPullRequestCard: View {
     let root: String
     let snapshot: GitHubProjectSnapshot
 
+    @Environment(AppStore.self) private var store
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Pull requests")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                Text("Pull requests")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 8)
+                // This card is the *open* snapshot the poll keeps. "View all" is the way to the
+                // full history — closed and merged included — which nothing on this page carries.
+                // Hidden when no project record owns this root: a control that can't resolve a
+                // destination is worse than no control.
+                if let projectID = store.projects.first(where: { $0.rootPath == root })?.id {
+                    Button("View all") { store.openProjectPullRequests(projectID) }
+                        .buttonStyle(.borderless)
+                        .font(.caption)
+                        .help("Every pull request on this repo — open, closed, and merged")
+                }
+            }
             if snapshot.openPullRequests.isEmpty {
                 Text("No open pull requests.")
                     .font(.callout).foregroundStyle(.secondary)
@@ -320,9 +335,9 @@ extension GitHubMergeMethod {
     /// The verb GitHub's own merge menu uses.
     var actionTitle: String {
         switch self {
-        case .squash: "Squash and Merge"
-        case .merge: "Create a Merge Commit"
-        case .rebase: "Rebase and Merge"
+        case .squash: "Squash and merge"
+        case .merge: "Create a merge commit"
+        case .rebase: "Rebase and merge"
         }
     }
 }

@@ -4,7 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>How agent sandboxing works — Nucleic Support</title>
-<meta name="description" content="Nucleic runs every sandboxed coding session in its own lightweight Linux VM — isolated from your Mac and from every other session." />
+<meta name="description" content="Nucleic runs every sandboxed coding session in its own lightweight Linux VM — isolated from your own machine and from every other session." />
 <meta property="og:type" content="website" />
 <meta property="og:url" content="https://nucleic.blakeslee.xyz/support/sandboxes" />
 <meta property="og:site_name" content="Nucleic" />
@@ -185,7 +185,7 @@
   <div class="wrap">
     <div class="kicker">Sandboxes</div>
     <h1>How agent <span class="em">sandboxing</span> works</h1>
-    <p class="lede">Every sandboxed session gets its own lightweight Linux VM. Isolated from your Mac. Isolated from every other session.</p>
+    <p class="lede">Every sandboxed session gets its own lightweight Linux VM. Isolated from your own machine. Isolated from every other session.</p>
   </div>
 </section>
 
@@ -220,9 +220,9 @@
     <ul>
       <li><strong>Files.</strong> Every session sees its own worktree and nothing else. Concurrent sessions get separate mounts, so they can't corrupt each other's files.</li>
       <li><strong>Network.</strong> The sandbox can reach out to the internet — enough for <code>git</code>, <code>npm</code>, and agent-provider API calls — but <strong>nothing on your network can reach into it</strong>.</li>
-      <li><strong>The host.</strong> The parts of Nucleic the agent talks to are reached without ever touching the network, so there are <strong>no macOS firewall prompts</strong> to click through and no open ports.</li>
+      <li><strong>The host.</strong> The parts of Nucleic the agent talks to are reached without ever touching the network, so there are <strong>no firewall prompts</strong> to click through and no open ports.</li>
     </ul>
-    <p>The result: a sandboxed agent can do its work and reach the services it legitimately needs, while staying isolated from your Mac and from every other running session.</p>
+    <p>The result: a sandboxed agent can do its work and reach the services it legitimately needs, while staying isolated from your own machine and from every other running session.</p>
   </section>
 
   <section id="enable">
@@ -261,7 +261,7 @@
         </tr>
         <tr>
           <td>Host exec</td>
-          <td>Allow the approval-gated <code>host_exec</code> tool, which lets the sandboxed agent run a command on the host Mac. It's <strong>never auto-approved</strong> — every call waits for your explicit approval.</td>
+          <td>Allow the approval-gated <code>host_exec</code> tool, which lets the sandboxed agent run a command on the host machine. It's <strong>never auto-approved</strong> — every call waits for your explicit approval.</td>
         </tr>
         <tr>
           <td>Setup script</td>

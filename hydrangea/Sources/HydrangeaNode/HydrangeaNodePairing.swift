@@ -231,8 +231,11 @@ extension HydrangeaNode {
                     requestID: pending.request.requestID,
                     generationID: pending.generationID)
             }
-            Task { [host = delegates.host] in
-                await host.inboundPairingConfirmationRequested(request)
+            // Control scope: an observation-only host is never handed the trust decision.
+            if let control = delegates.hostControl {
+                Task { [control] in
+                    await control.inboundPairingConfirmationRequested(request)
+                }
             }
         }
     }
@@ -268,7 +271,7 @@ extension HydrangeaNode {
         eventsContinuation.yield(.inboundPairingClosed(
             requestID: pending.request.requestID,
             reason: reason))
-        await delegates.host.inboundPairingConfirmationClosed(
+        await delegates.hostControl?.inboundPairingConfirmationClosed(
             requestID: pending.request.requestID,
             reason: reason)
     }
@@ -291,7 +294,7 @@ extension HydrangeaNode {
             eventsContinuation.yield(.inboundPairingClosed(
                 requestID: pending.request.requestID,
                 reason: reason))
-            await delegates.host.inboundPairingConfirmationClosed(
+            await delegates.hostControl?.inboundPairingConfirmationClosed(
                 requestID: pending.request.requestID,
                 reason: reason)
         }
@@ -332,13 +335,8 @@ extension HydrangeaNode {
         else { return [] }
         async let inbound = committedServer.host.connectedDeviceIDs()
         let onlineInbound = await inbound
-        let outboundOnline: Set<String>
-        if clientOwnership == .nodeOwned {
-            outboundOnline = Set(peerSnapshot?.peers.filter(\.connected).map(\.deviceID) ?? [])
-        } else {
-            outboundOnline = Set(await serverDependencies.compatibilityBridge.peerSummaries()
-                .filter(\.online).map(\.deviceID))
-        }
+        let outboundOnline = Set(
+            peerSnapshot?.peers.filter(\.connected).map(\.deviceID) ?? [])
         return (await committedServer.store.all())
             .sorted { $0.pairedAt < $1.pairedAt }
             .map { device in

@@ -3,6 +3,13 @@ import Foundation
 /// The knowledge graph canvas's **live** layout: nodes as like-poled magnets that shove each other
 /// apart, relations as springs with a rest length that pulls them back to a readable distance.
 ///
+/// The picture is organized around **clusters** — the graph's connected components. Gravity acts on
+/// a cluster's centroid rather than on each of its nodes, and each node is held near the middle of
+/// its own cluster; between clusters there is nothing but repulsion. So a connected group is placed
+/// as a whole and drifts away from the others, instead of every node being drawn to one central pit
+/// where unrelated groups interleave into a hairball. Entities nothing relates to belong to no
+/// cluster at all, and are parked on a shell outside whatever the clusters occupy.
+///
 /// `KnowledgeGraphLayout` next door answers "where does this graph go?" in one shot, deterministically,
 /// and it stays the seed for this — a canvas that started from random noise and settled somewhere new
 /// on every window open would be unreadable. What it cannot do is *respond*: dragging a node, adding
@@ -21,16 +28,29 @@ public struct KnowledgeGraphSimulation: Sendable {
     /// are — a constant that suits nine nodes leaves five hundred in a hairball.
     public struct Tuning: Sendable {
         /// Where a related pair wants to sit. Shrinks with the node count so a big graph still fits
-        /// the disc, floored so a huge one stays legible under zoom rather than collapsing.
+        /// the disc, and deliberately *short* compared to that disc: a cluster only reads as one
+        /// thing if a relation is small next to the whole picture, which is what leaves room between
+        /// clusters for the eye to separate them.
         public var restLength: Double
         /// Magnetic repulsion, as the acceleration two nodes exert on each other at `restLength`.
         public var repulsion: Double
-        /// Spring stiffness — acceleration per unit of stretch beyond `restLength`.
+        /// Spring stiffness — acceleration per unit of stretch beyond `restLength`. Scaled as
+        /// `1/restLength` so a spring stretched by one rest length always pulls about as hard as
+        /// repulsion pushes at that distance, whatever the graph's size. A fixed number would make
+        /// relations nearly weightless in a big graph, where every length is small.
         public var stiffness: Double
-        /// Pull toward the origin. Repulsion alone has no upper bound on how far a sparse graph can
-        /// spread, so this is what decides the layout's overall size; it scales with the node count
-        /// because the outward push a rim node feels is the sum over every other node.
+        /// Pull toward the origin, applied to a **cluster's centroid** rather than to each of its
+        /// nodes — the difference between "everything gravitates to the middle" and "each connected
+        /// group is positioned as a whole". Repulsion alone has no upper bound on how far a sparse
+        /// graph can spread, so this is what decides the layout's overall size; it scales with the
+        /// node count because the outward push a rim node feels is the sum over every other node.
         public var gravity: Double
+        /// Pull toward the middle of a node's own cluster — what holds a connected group together
+        /// against the repulsion of every other node in the graph, now that gravity no longer does.
+        /// Read it through ``clusterCohesion(size:)``, which scales it to the cluster.
+        public var cohesion: Double
+        /// How firmly a node with no relations is held on the shell outside the clusters.
+        public var shellStiffness: Double
         /// Velocity retained per second of simulated time — the inertia that makes a dragged
         /// cluster swing rather than snap.
         public var damping: Double
@@ -38,18 +58,37 @@ public struct KnowledgeGraphSimulation: Sendable {
         /// enormous step and fling itself off the canvas.
         public var speedLimit: Double
 
+        /// How tightly a cluster packs: a component of `m` nodes settles into a disc of radius
+        /// `clusterPacking * restLength * sqrt(m)`, which holds the area per node constant however
+        /// big the component is.
+        static let clusterPacking = 0.8
+
+        /// Cohesion for one cluster. Weaker for a bigger one: `m` nodes contain `m` times the
+        /// repulsion of a single node, so a constant pull would crush a large cluster into a dot and
+        /// let a small one drift apart.
+        public func clusterCohesion(size: Int) -> Double {
+            cohesion / Double(max(size, 1)).squareRoot()
+        }
+
         /// Constants scaled for a graph of `nodeCount` nodes.
         public static func forNodeCount(_ nodeCount: Int) -> Tuning {
             let count = Double(max(nodeCount, 1))
-            let rest = max(0.16, min(0.62, 1.7 / count.squareRoot()))
+            // No floor: legibility comes from zooming, and a rest length large enough to read at
+            // full extent is large enough to smear every cluster across the whole disc.
+            let rest = min(0.5, 0.62 / count.squareRoot())
             let repulsion = 2.6 * rest * rest
+            let gravity = 1.9 * repulsion * count
             return Tuning(
                 restLength: rest,
                 repulsion: repulsion,
-                stiffness: 5.5,
+                stiffness: 3.2 / rest,
                 // Balances the summed repulsion at roughly unit radius, so the picture stays about
                 // the size of the disc the view is built around whatever the graph's size.
-                gravity: 1.9 * repulsion * count,
+                gravity: gravity,
+                // Balances a cluster's own repulsion at `clusterPacking * rest * sqrt(size)` once
+                // divided by that square root — see `clusterCohesion(size:)`.
+                cohesion: repulsion / pow(clusterPacking * rest, 3),
+                shellStiffness: 3 * gravity,
                 damping: 0.015,
                 speedLimit: 4)
         }
@@ -83,6 +122,15 @@ public struct KnowledgeGraphSimulation: Sendable {
     /// them. Index-based, remapped by `sync` when the node set changes.
     private var pinned: Set<Int> = []
     private var springs: [(a: Int, b: Int)] = []
+    /// Which cluster each node belongs to — the connected components of the relation graph, which
+    /// are what the layout keeps apart. Recomputed by `sync`, since one added or removed relation
+    /// can merge two clusters or split one.
+    private var clusters: [Int] = []
+    /// Node count per cluster, indexed by cluster id.
+    private var clusterSizes: [Int] = []
+    /// `tuning.clusterCohesion(size:)` per cluster, precomputed so the hot loop doesn't take a
+    /// square root per node per frame.
+    private var clusterCohesion: [Double] = []
     private var tuning = Tuning.forNodeCount(0)
 
     /// Total kinetic energy of the last step. Not the settling test — that is `alpha` — but a
@@ -188,14 +236,16 @@ public struct KnowledgeGraphSimulation: Sendable {
         }
         pinned = Set(previousPinned.compactMap { index[$0] })
 
-        // Sorted for the same reason `KnowledgeGraphLayout` sorts its springs: floating-point
-        // addition is not associative, so a reordered edge list would otherwise nudge the result.
-        springs = snapshot.edges.compactMap { edge in
-            guard let a = index[edge.from], let b = index[edge.to], a != b else { return nil }
-            return (a, b)
-        }.sorted { $0.a == $1.a ? $0.b < $1.b : $0.a < $1.a }
+        // Shared with the one-shot layout, which sorts them: floating-point addition is not
+        // associative, so a reordered edge list would otherwise nudge the result.
+        springs = KnowledgeGraphLayout.springIndices(snapshot.edges, index: index)
 
         tuning = Tuning.forNodeCount(names.count)
+        clusters = KnowledgeGraphLayout.clusterIDs(count: names.count, springs: springs)
+        clusterSizes = [Int](repeating: 0, count: (clusters.max() ?? -1) + 1)
+        for id in clusters { clusterSizes[id] += 1 }
+        clusterCohesion = clusterSizes.map { tuning.clusterCohesion(size: $0) }
+
         // A poll that changed nothing structural must not restart the animation, or the canvas
         // would breathe every two seconds; only genuinely new nodes are worth re-settling for.
         if hasNewNodes || previousNames.count != names.count {
@@ -241,6 +291,7 @@ public struct KnowledgeGraphSimulation: Sendable {
         names = []
         index = [:]
         xs = []; ys = []; vxs = []; vys = []; charges = []
+        clusters = []; clusterSizes = []; clusterCohesion = []
         pinned = []
         sync(with: snapshot, seed: seed)
         alpha = 1
@@ -310,10 +361,66 @@ public struct KnowledgeGraphSimulation: Sendable {
             ax[b] -= ux * force; ay[b] -= uy * force
         }
 
-        // Gravity, weakening toward the middle so the center isn't a pit everything piles into.
+        // Where each cluster currently is. Gravity is applied to these rather than to the nodes
+        // themselves, which is what makes a connected group a *thing* the layout positions: pulling
+        // every node toward the origin instead would smear each cluster along its own radius and
+        // pile the clusters into one another at the middle.
+        let clusterCount = clusterSizes.count
+        var clusterX = [Double](repeating: 0, count: clusterCount)
+        var clusterY = [Double](repeating: 0, count: clusterCount)
         for i in 0..<count {
-            ax[i] -= xs[i] * tuning.gravity
-            ay[i] -= ys[i] * tuning.gravity
+            clusterX[clusters[i]] += xs[i]
+            clusterY[clusters[i]] += ys[i]
+        }
+        for c in 0..<clusterCount {
+            let size = Double(clusterSizes[c])
+            clusterX[c] /= size
+            clusterY[c] /= size
+        }
+
+        // How far the connected part of the graph reaches, so the unrelated entities can be parked
+        // clear of it. Capped, so dragging one node to the edge doesn't drag the whole ring with it.
+        var clusterExtent = 0.0
+        for i in 0..<count where clusterSizes[clusters[i]] > 1 {
+            clusterExtent = max(clusterExtent, (xs[i] * xs[i] + ys[i] * ys[i]).squareRoot())
+        }
+        let shellRadius = max(0.72, min(1.35, clusterExtent + 2.5 * tuning.restLength))
+
+        for i in 0..<count {
+            let cluster = clusters[i]
+            guard clusterSizes[cluster] > 1 else {
+                // A node nothing relates to is a cluster of one, and a cluster of one has no shape
+                // to hold: park it on a shell outside the clusters, where repulsion spreads the
+                // loose entities along the border instead of letting them drift through the middle
+                // of groups they have nothing to do with. The same reading the one-shot layout's
+                // outer ring gives a young graph.
+                let radius = (xs[i] * xs[i] + ys[i] * ys[i]).squareRoot()
+                var dirX = 1.0, dirY = 0.0
+                if radius > 1e-9 {
+                    dirX = xs[i] / radius
+                    dirY = ys[i] / radius
+                } else {
+                    // Sitting exactly on the origin there is no outward direction; take a fixed one
+                    // from the node's place in the canonical order.
+                    let angle = 2 * Double.pi * Double(i) / Double(count)
+                    dirX = cos(angle)
+                    dirY = sin(angle)
+                }
+                let pull = tuning.shellStiffness * (radius - shellRadius)
+                ax[i] -= dirX * pull
+                ay[i] -= dirY * pull
+                continue
+            }
+            // Cohesion: toward the middle of this node's own cluster. This is what balances the
+            // repulsion of the rest of the graph, and it is *local* — a distant cluster growing
+            // does not tighten this one.
+            let strength = clusterCohesion[cluster]
+            ax[i] -= (xs[i] - clusterX[cluster]) * strength
+            ay[i] -= (ys[i] - clusterY[cluster]) * strength
+            // Gravity on the cluster as a whole: every node of it feels the same pull, so the
+            // cluster translates toward the origin without being squashed against it.
+            ax[i] -= clusterX[cluster] * tuning.gravity
+            ay[i] -= clusterY[cluster] * tuning.gravity
         }
 
         // Cool first, so a step always advances the schedule even if the graph is at equilibrium.

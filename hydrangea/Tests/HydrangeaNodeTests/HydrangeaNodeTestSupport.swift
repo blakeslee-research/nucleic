@@ -1,7 +1,385 @@
 import Foundation
 import HydrangeaProtocol
 import HydrangeaMesh
+import HydrangeaCore
+import HydrangeaTransfer
+import HydrangeaContinuity
 @testable import HydrangeaNode
+
+private struct NodeTestUnavailableLegacyPort: HydrangeaLegacyPersistencePort {
+    func readDocument(for source: HydrangeaPersistenceSourceID) async throws -> Data? { nil }
+    func replaceDocument(
+        _ document: Data?, for source: HydrangeaPersistenceSourceID
+    ) async throws {}
+}
+
+actor NodeTestPersistenceLegacyPort: HydrangeaLegacyPersistencePort {
+    private var documents: [HydrangeaPersistenceSourceID: Data]
+    private var failingReplacements: Set<HydrangeaPersistenceSourceID> = []
+    private var replacementOrder: [HydrangeaPersistenceSourceID] = []
+
+    init(documents: [HydrangeaPersistenceSourceID: Data] = [:]) {
+        self.documents = documents
+    }
+
+    func readDocument(for source: HydrangeaPersistenceSourceID) async throws -> Data? {
+        documents[source]
+    }
+
+    func replaceDocument(
+        _ document: Data?, for source: HydrangeaPersistenceSourceID
+    ) async throws {
+        replacementOrder.append(source)
+        guard !failingReplacements.contains(source) else {
+            throw NodeTestPersistenceLegacyPortError.injectedReplacementFailure(source)
+        }
+        documents[source] = document
+    }
+
+    func document(for source: HydrangeaPersistenceSourceID) -> Data? {
+        documents[source]
+    }
+
+    func replaceExternally(
+        _ document: Data?, for source: HydrangeaPersistenceSourceID
+    ) {
+        documents[source] = document
+    }
+
+    func failReplacements(for source: HydrangeaPersistenceSourceID) {
+        failingReplacements.insert(source)
+    }
+
+    func allowReplacements(for source: HydrangeaPersistenceSourceID) {
+        failingReplacements.remove(source)
+    }
+
+    func recordedReplacementOrder() -> [HydrangeaPersistenceSourceID] {
+        replacementOrder
+    }
+}
+
+enum NodeTestPersistenceLegacyPortError: Error {
+    case injectedReplacementFailure(HydrangeaPersistenceSourceID)
+}
+
+struct NodeTestPersistenceImportFixture {
+    let root: URL
+    let paths: HydrangeaPersistencePaths
+    let legacyPort: NodeTestPersistenceLegacyPort
+    let runtime: HydrangeaPersistenceRuntime
+    let coordinator: HydrangeaPersistenceCoordinator
+    let markers: HydrangeaImportMarkerStore
+
+    func remove() {
+        try? FileManager.default.removeItem(at: root)
+    }
+}
+
+func makeNodeTestPersistenceImportFixture(
+    documents: [HydrangeaPersistenceSourceID: Data] = [:]
+) throws -> NodeTestPersistenceImportFixture {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "hydrangea-document-import-\(UUID().uuidString)", isDirectory: true)
+    let paths = HydrangeaPersistencePaths(
+        durabilityStoreRoot: root.appendingPathComponent("carbon", isDirectory: true))
+    let legacyPort = NodeTestPersistenceLegacyPort(documents: documents)
+    let legacySecrets = NodeTestVerifiedSecretStore(values: [
+        HostIdentityStore.account: DeviceIdentity().exportRaw(),
+    ])
+    let suite = "hydrangea-document-import-\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    let markers = HydrangeaImportMarkerStore(url: paths.importMarkers)
+    let runtime = HydrangeaPersistenceRuntime(
+        verifyingDefaults: HydrangeaVerifyingUserDefaults(
+            defaults: defaults, domainName: suite),
+        legacyPortFactory: { _ in legacyPort },
+        legacySecretStore: legacySecrets,
+        nodeSecretStore: NodeTestVerifiedSecretStore(),
+        persistencePaths: paths,
+        legacyPairedDevicesURL: root.appendingPathComponent("paired-devices.json"),
+        importMarkers: markers,
+        identityGenerator: { DeviceIdentity() },
+        dispatchPreparation: HydrangeaPersistencePreparation(prepare: { true }),
+        dispatchServingGate: HydrangeaPersistenceServingControl(
+            enable: {}, disable: {}, isEnabled: { true }))
+    return NodeTestPersistenceImportFixture(
+        root: root,
+        paths: paths,
+        legacyPort: legacyPort,
+        runtime: runtime,
+        coordinator: HydrangeaPersistenceCoordinator(runtime: runtime),
+        markers: markers)
+}
+
+extension HydrangeaPersistenceRuntime {
+    static var nodeTest: HydrangeaPersistenceRuntime {
+        let suite = "hydrangea-node-tests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        return HydrangeaPersistenceRuntime(
+            verifyingDefaults: HydrangeaVerifyingUserDefaults(
+                defaults: defaults, domainName: suite),
+            legacyPortFactory: { _ in NodeTestUnavailableLegacyPort() },
+            dispatchPreparation: HydrangeaPersistencePreparation(prepare: { true }),
+            dispatchServingGate: HydrangeaPersistenceServingControl(
+                enable: {}, disable: {}, isEnabled: { true }))
+    }
+}
+
+final class NodeTestVerifiedSecretStore: VerifiedSecretStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [String: Data]
+    private var failingReads: Set<String>
+    private var failingWrites: Set<String>
+    private var failingRemovals: Set<String>
+
+    init(
+        values: [String: Data] = [:],
+        failingReads: Set<String> = [],
+        failingWrites: Set<String> = [],
+        failingRemovals: Set<String> = []
+    ) {
+        self.values = values
+        self.failingReads = failingReads
+        self.failingWrites = failingWrites
+        self.failingRemovals = failingRemovals
+    }
+
+    func readSecret(service: String?, account: String) -> SecretStoreReadStatus {
+        lock.lock()
+        defer { lock.unlock() }
+        if failingReads.contains(account) {
+            return .failure(SecretStoreFailure(
+                operation: .read, message: "injected read denial"))
+        }
+        return values[account].map(SecretStoreReadStatus.present) ?? .absent
+    }
+
+    func writeSecret(
+        service: String?, account: String, data: Data
+    ) -> SecretStoreMutationStatus {
+        lock.lock()
+        if failingWrites.contains(account) {
+            lock.unlock()
+            return .failure(SecretStoreFailure(
+                operation: .write, message: "injected write denial"))
+        }
+        values[account] = data
+        lock.unlock()
+        return .success
+    }
+
+    func removeSecret(service: String?, account: String) -> SecretStoreMutationStatus {
+        lock.lock()
+        if failingRemovals.contains(account) {
+            lock.unlock()
+            return .failure(SecretStoreFailure(
+                operation: .remove, message: "injected removal denial"))
+        }
+        values[account] = nil
+        lock.unlock()
+        return .success
+    }
+
+    func get(service: String?, account: String) -> Data? {
+        guard case .present(let data) = readSecret(service: service, account: account) else {
+            return nil
+        }
+        return data
+    }
+
+    @discardableResult
+    func set(service: String?, account: String, data: Data) -> Bool {
+        writeSecret(service: service, account: account, data: data) == .success
+    }
+
+    func remove(service: String?, account: String) {
+        _ = removeSecret(service: service, account: account)
+    }
+
+    func stored(account: String) -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        return values[account]
+    }
+
+    func failWrites(for account: String) {
+        lock.lock()
+        failingWrites.insert(account)
+        lock.unlock()
+    }
+}
+
+actor InMemoryMeshDispatchStore: MeshDispatchPersisting {
+    private var records: [String: MeshDispatchRecord] = [:]
+    private var reads = 0
+    private let readGate: NodeTestSuspensionGate?
+
+    init(readGate: NodeTestSuspensionGate? = nil) {
+        self.readGate = readGate
+    }
+
+    func enqueueMeshDispatch(_ record: MeshDispatchRecord) async throws {
+        records[record.id] = record
+    }
+
+    func queuedMeshDispatches() async throws -> [MeshDispatchRecord] {
+        reads += 1
+        if let readGate { await readGate.wait() }
+        return records.values.sorted {
+            if $0.createdAt != $1.createdAt { return $0.createdAt < $1.createdAt }
+            return $0.id < $1.id
+        }
+    }
+
+    func removeMeshDispatch(id: String) async throws { records[id] = nil }
+
+    func removeMeshDispatches(projectID: ProjectID) async throws {
+        records = records.filter { $0.value.projectID != projectID }
+    }
+
+    func snapshot() -> [MeshDispatchRecord] {
+        records.values.sorted { $0.id < $1.id }
+    }
+
+    func readCount() -> Int { reads }
+}
+
+actor FakeDispatchDelegate: HydrangeaDispatchDelegate, HydrangeaSessionDiagnosticsProviding {
+    nonisolated let dispatchStore: any MeshDispatchPersisting
+    private var card: RunnerPresence
+    private var runResult: WireChatStarted
+    private var runCalls: [(StartChatRequest, String)] = []
+    private var createCalls: [WireCreateProjectRequest] = []
+    private var candidates: [HydrangeaRebalanceCandidate]
+    private var sessionDiagnosticRows: [HydrangeaSessionDiagnostic]
+    private var candidateReads = 0
+    private var rebalanceCalls: [(SessionID, String, Bool)] = []
+    private let rebalanceGate: NodeTestSuspensionGate?
+
+    init(
+        dispatchStore: any MeshDispatchPersisting = InMemoryMeshDispatchStore(),
+        runResult: WireChatStarted = WireChatStarted(
+            requestID: "not-scripted", error: "not scripted"),
+        card: RunnerPresence = RunnerPresence(
+            hostName: "Node Test Host", kind: .mac, canRunAgents: true,
+            acceptsMeshDispatch: true, activeSessionCount: 0, maxConcurrent: nil,
+            backends: [], projects: [], canCreateProjects: true,
+            updatedAt: Date(timeIntervalSince1970: 1_704_164_645)),
+        candidates: [HydrangeaRebalanceCandidate] = [],
+        sessionDiagnostics: [HydrangeaSessionDiagnostic] = [],
+        rebalanceGate: NodeTestSuspensionGate? = nil
+    ) {
+        self.dispatchStore = dispatchStore
+        self.runResult = runResult
+        self.card = card
+        self.candidates = candidates
+        self.sessionDiagnosticRows = sessionDiagnostics
+        self.rebalanceGate = rebalanceGate
+    }
+
+    func runDispatchedChat(
+        _ request: StartChatRequest,
+        requestID: String
+    ) async -> WireChatStarted {
+        runCalls.append((request, requestID))
+        return WireChatStarted(
+            requestID: requestID,
+            sessionID: runResult.sessionID,
+            error: runResult.error)
+    }
+
+    func createProject(
+        _ request: WireCreateProjectRequest
+    ) async throws -> WireProjectCreated {
+        createCalls.append(request)
+        return WireProjectCreated(requestID: request.requestID, error: "not scripted")
+    }
+
+    func presenceCard() async -> RunnerPresence { card }
+
+    func rebalanceCandidates() async -> [HydrangeaRebalanceCandidate] {
+        candidateReads += 1
+        if let rebalanceGate { await rebalanceGate.wait() }
+        return candidates
+    }
+
+    func hydrangeaSessionDiagnosticsSnapshot() async -> [HydrangeaSessionDiagnostic] {
+        sessionDiagnosticRows
+    }
+
+    func didRebalanceSession(
+        _ id: SessionID,
+        to hostID: String,
+        ackPending: Bool
+    ) async {
+        rebalanceCalls.append((id, hostID, ackPending))
+    }
+
+    func setCard(_ value: RunnerPresence) { card = value }
+    func setRebalanceCandidates(_ value: [HydrangeaRebalanceCandidate]) {
+        candidates = value
+    }
+
+    func recordedRunCallCount() -> Int { runCalls.count }
+    func recordedRunRequestIDs() -> [String] { runCalls.map(\.1) }
+    func recordedCreateCallCount() -> Int { createCalls.count }
+    func recordedRebalanceCalls() -> [(SessionID, String, Bool)] { rebalanceCalls }
+    func recordedRebalanceCandidateReads() -> Int { candidateReads }
+}
+
+actor NodeTestCastMigrationPort: HydrangeaNodeCastMigrationPort {
+    private var seededPresence: [String: RunnerPresence]
+    private var publishedPresence: [RunnerPresence] = []
+    private var contexts: [HydrangeaQueuedDispatchContext]
+    private var resolutions: [[HydrangeaQueuedDispatchResolution]] = []
+    private var ingestedEvents = 0
+
+    init(
+        seededPresence: [String: RunnerPresence] = [:],
+        contexts: [HydrangeaQueuedDispatchContext] = []
+    ) {
+        self.seededPresence = seededPresence
+        self.contexts = contexts
+    }
+
+    func subscriptionCursors() async -> [CastCursor] { [] }
+    func runnerPresenceSnapshot() async -> [String: RunnerPresence] { seededPresence }
+    func publishRunnerPresence(_ presence: RunnerPresence) async {
+        publishedPresence.append(presence)
+    }
+    func queuedDispatchContexts() async -> [HydrangeaQueuedDispatchContext] { contexts }
+    func didResolveQueuedDispatches(
+        _ values: [HydrangeaQueuedDispatchResolution]
+    ) async { resolutions.append(values) }
+    func ingest(_ event: PeerClient.PeerCastEvent, from deviceID: String) async {
+        _ = event
+        _ = deviceID
+        ingestedEvents += 1
+    }
+
+    func setContexts(_ values: [HydrangeaQueuedDispatchContext]) { contexts = values }
+    func published() -> [RunnerPresence] { publishedPresence }
+    func resolutionBatches() -> [[HydrangeaQueuedDispatchResolution]] { resolutions }
+    func ingestCount() -> Int { ingestedEvents }
+}
+
+struct NodeTestEmptyDurabilityDataSource: HydrangeaDurabilityDataSource {
+    func capturableSessions() async -> [HydrangeaService.SessionInput] { [] }
+    func projectInputs() async -> [HydrangeaService.ProjectInput] { [] }
+
+    func lockContexts() async -> [HydrangeaLockContext] { [] }
+
+    /// Fail-closed like a host that cannot prepare: every item comes back `.failed`, never `.clean`.
+    func prepareWorktreesForLockGrant(
+        _ batch: HydrangeaLockPreparationBatch
+    ) async -> HydrangeaLockPreparationBatchResult {
+        HydrangeaLockPreparationBatchResult(items: batch.items.map {
+            HydrangeaLockPreparationBatchResult.Item(
+                sessionID: $0.sessionID, outcome: .failed(reason: "no data source"))
+        })
+    }
+}
 
 enum NodeTestSuspension: CaseIterable, Sendable {
     case tailnetLogin
@@ -10,6 +388,8 @@ enum NodeTestSuspension: CaseIterable, Sendable {
     case clientStart
     case outboundPairing
     case leaveMeshTombstone
+    case identityLoad
+    case hydrangeaHeadFetch
 
     // The pre-2b server gate intentionally ranges only over its original suspension points.
     // Client and pairing gates enumerate their own relevant cases explicitly.
@@ -74,7 +454,11 @@ actor NodeTestClockProbe {
     private var started = 0
     private var cancelled = 0
     private var completed = 0
-    private var sleepers: [UUID: CheckedContinuation<Void, Error>] = [:]
+    private struct Sleeper {
+        let duration: Duration
+        let continuation: CheckedContinuation<Void, Error>
+    }
+    private var sleepers: [UUID: Sleeper] = [:]
     private var arrivalWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
     private var cancellationWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
 
@@ -84,7 +468,7 @@ actor NodeTestClockProbe {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 started += 1
-                sleepers[id] = continuation
+                sleepers[id] = Sleeper(duration: duration, continuation: continuation)
                 let ready = arrivalWaiters.filter { started >= $0.0 }
                 arrivalWaiters.removeAll { started >= $0.0 }
                 for (_, waiter) in ready { waiter.resume() }
@@ -105,17 +489,26 @@ actor NodeTestClockProbe {
     }
 
     func releaseOne() {
-        guard let (id, continuation) = sleepers.first else { return }
+        guard let (id, sleeper) = sleepers.first else { return }
         sleepers[id] = nil
         completed += 1
-        continuation.resume()
+        sleeper.continuation.resume()
+    }
+
+    func releaseOne(duration: Duration) {
+        guard let (id, sleeper) = sleepers.first(where: { $0.value.duration == duration }) else {
+            return
+        }
+        sleepers[id] = nil
+        completed += 1
+        sleeper.continuation.resume()
     }
 
     func releaseAll() {
         let pending = sleepers
         sleepers.removeAll()
         completed += pending.count
-        for continuation in pending.values { continuation.resume() }
+        for sleeper in pending.values { sleeper.continuation.resume() }
     }
 
     func snapshot() -> Snapshot {
@@ -127,9 +520,9 @@ actor NodeTestClockProbe {
     }
 
     private func cancel(_ id: UUID) {
-        guard let continuation = sleepers.removeValue(forKey: id) else { return }
+        guard let sleeper = sleepers.removeValue(forKey: id) else { return }
         cancelled += 1
-        continuation.resume(throwing: CancellationError())
+        sleeper.continuation.resume(throwing: CancellationError())
         let ready = cancellationWaiters.filter { cancelled >= $0.0 }
         cancellationWaiters.removeAll { cancelled >= $0.0 }
         for (_, waiter) in ready { waiter.resume() }
@@ -139,6 +532,15 @@ actor NodeTestClockProbe {
 private struct NodeTestFailure: LocalizedError, Sendable {
     let message: String
     var errorDescription: String? { message }
+}
+
+extension HydrangeaDurabilityRuntimeFactory {
+    /// Fails construction so `startDurabilityProducerIfNeeded()` bails before it starts the
+    /// producer's periodic tick. Suites that model a different seam with a clock probe use this
+    /// to keep that tick off the probe.
+    static let nodeTestInert = HydrangeaDurabilityRuntimeFactory { _, _, _ in
+        throw NodeTestFailure(message: "Durability runtime intentionally unavailable")
+    }
 }
 
 final class NodeTestListener: SyncListener, @unchecked Sendable {
@@ -332,10 +734,13 @@ final class NodeTestPeerClientRuntime: HydrangeaPeerClientRuntime, @unchecked Se
         let sentCommands: [NodeTestSentCommand]
         let localAddressUpdates: [PeerAddresses?]
         let pathChanges: Int
+        let headObserverInstallCalls: Int
+        let hydrangeaHeadFetchCalls: Int
     }
 
     let generationID: UInt64
     let storeIdentity: ObjectIdentifier
+    let hydrangeaHeadFetchSignal = NodeTestCounterSignal()
 
     private let store: any PairedDeviceStore
     private let suspension: NodeTestSuspension?
@@ -367,7 +772,13 @@ final class NodeTestPeerClientRuntime: HydrangeaPeerClientRuntime, @unchecked Se
     private var sentCommands: [NodeTestSentCommand] = []
     private var localAddressUpdates: [PeerAddresses?] = []
     private var pathChanges = 0
+    private var headObserverInstallCalls = 0
+    private var hydrangeaHeadFetchCalls = 0
+    private var hydrangeaHeadObserver:
+        (@Sendable (HydrangeaHead, String) async -> Void)?
     private var meshRosterHandler: (@Sendable (MeshRosterPush, String) async -> Void)?
+    private var castIngestHandler:
+        (@Sendable (PeerClient.PeerCastEvent, String) async -> Void)?
     private var chatStartedHandler: (@Sendable (WireChatStarted, String) async -> Void)?
     private var projectCreatedHandler: (@Sendable (WireProjectCreated, String) async -> Void)?
 
@@ -444,7 +855,7 @@ final class NodeTestPeerClientRuntime: HydrangeaPeerClientRuntime, @unchecked Se
         ingest: @escaping @Sendable (PeerClient.PeerCastEvent, String) async -> Void
     ) async {
         _ = cursors
-        _ = ingest
+        lock.nodeTestWithLock { castIngestHandler = ingest }
         enterAndCompleteHandler(.cast)
     }
 
@@ -585,20 +996,33 @@ final class NodeTestPeerClientRuntime: HydrangeaPeerClientRuntime, @unchecked Se
         }
     }
 
-    func openCompatibilityTransferChannel(to deviceID: String) async -> (any TransferChannel)? {
+    func canTransfer(to deviceID: String) async -> Bool {
+        _ = deviceID
+        return false
+    }
+
+    func openTransferChannel(to deviceID: String) async -> (any TransferChannel)? {
         _ = deviceID
         return nil
     }
     func closeTransferChannel(to deviceID: String) async { _ = deviceID }
     func setHydrangeaHeadObserver(
         _ observer: @escaping @Sendable (HydrangeaHead, String) async -> Void
-    ) async { _ = observer }
+    ) async {
+        lock.nodeTestWithLock {
+            headObserverInstallCalls += 1
+            hydrangeaHeadObserver = observer
+        }
+    }
     func fetchHydrangeaHeads(
         projectUUID: UUID?,
         from deviceID: String
     ) async -> [HydrangeaHead]? {
         _ = projectUUID
         _ = deviceID
+        lock.nodeTestWithLock { hydrangeaHeadFetchCalls += 1 }
+        await hydrangeaHeadFetchSignal.record()
+        if suspension == .hydrangeaHeadFetch, generationID == 1 { await gate.wait() }
         return nil
     }
     func fetchHydrangeaManifests(
@@ -672,6 +1096,16 @@ final class NodeTestPeerClientRuntime: HydrangeaPeerClientRuntime, @unchecked Se
         await handler?(outcome, deviceID)
     }
 
+    func emitCast(_ event: PeerClient.PeerCastEvent, from deviceID: String) async {
+        let handler = lock.nodeTestWithLock { castIngestHandler }
+        await handler?(event, deviceID)
+    }
+
+    func emitHydrangeaHead(_ head: HydrangeaHead, from deviceID: String) async {
+        let observer = lock.nodeTestWithLock { hydrangeaHeadObserver }
+        await observer?(head, deviceID)
+    }
+
     func markPublished() { lock.nodeTestWithLock { published = true } }
 
     func snapshot() -> Snapshot {
@@ -696,7 +1130,9 @@ final class NodeTestPeerClientRuntime: HydrangeaPeerClientRuntime, @unchecked Se
                 reconcileCalls: reconcileCalls,
                 sentCommands: sentCommands,
                 localAddressUpdates: localAddressUpdates,
-                pathChanges: pathChanges)
+                pathChanges: pathChanges,
+                headObserverInstallCalls: headObserverInstallCalls,
+                hydrangeaHeadFetchCalls: hydrangeaHeadFetchCalls)
         }
     }
 
@@ -817,6 +1253,15 @@ actor NodeTestHostDelegate: HydrangeaHostDelegate {
 
     private var pairingRequests: [HydrangeaInboundPairingRequest] = []
     private var pairingClosures: [Closure] = []
+    private var directStartRequests: [StartChatRequest] = []
+    private let advertisedCapabilities: WireCapabilities
+
+    init(advertisedCapabilities: WireCapabilities = WireCapabilities(
+        canModifyToolInput: true,
+        allowAlwaysScopes: []
+    )) {
+        self.advertisedCapabilities = advertisedCapabilities
+    }
 
     func inboundPairingConfirmationRequested(_ request: HydrangeaInboundPairingRequest) async {
         pairingRequests.append(request)
@@ -831,14 +1276,13 @@ actor NodeTestHostDelegate: HydrangeaHostDelegate {
 
     func requests() -> [HydrangeaInboundPairingRequest] { pairingRequests }
     func closures() -> [Closure] { pairingClosures }
+    func directStarts() -> [StartChatRequest] { directStartRequests }
 
     func hostSnapshot() async -> HydrangeaHostSnapshot {
         HydrangeaHostSnapshot(
             hostInfo: HostInfo(hostID: "node-test-host", hostName: "Node Test Host"),
             hostKind: .mac,
-            capabilities: WireCapabilities(
-                canModifyToolInput: true,
-                allowAlwaysScopes: []),
+            capabilities: advertisedCapabilities,
             modelCatalog: .empty,
             intelligenceCatalog: .empty)
     }
@@ -853,7 +1297,9 @@ actor NodeTestHostDelegate: HydrangeaHostDelegate {
     func cancelQueuedMessage(_ id: SessionID, _ messageID: UUID) async throws {}
     func resolveProcessStall(_ id: SessionID, stallID: String, kill: Bool) async throws {}
     func dashboardSnapshot() async -> DashboardSnapshot { .empty }
-    func startChat(_ request: StartChatRequest) async throws {}
+    func startChat(_ request: StartChatRequest) async throws {
+        directStartRequests.append(request)
+    }
     func captureTodo(_ request: CaptureTodoRequest) async throws {}
     func dispatchTodo(_ id: TodoID, in projectID: ProjectID) async throws {}
     func remoteSetTodoStatus(_ id: TodoID, _ status: TodoStatus) async throws {}
@@ -892,7 +1338,7 @@ actor NodeTestHostDelegate: HydrangeaHostDelegate {
     }
 }
 
-final class NodeTestRuntime: HydrangeaNode2aMigrationHook, @unchecked Sendable {
+final class NodeTestRuntime: HydrangeaNodeMigrationHook, @unchecked Sendable {
     struct HostSnapshot: Sendable, Equatable {
         let generation: Int
         let startCalls: Int
@@ -930,15 +1376,29 @@ final class NodeTestRuntime: HydrangeaNode2aMigrationHook, @unchecked Sendable {
     let sendSignal = NodeTestCounterSignal()
     let clientCommitSignal = NodeTestCounterSignal()
     let timeoutClock: NodeTestClockProbe?
+    /// When set, only sleeps of these durations reach `timeoutClock`; every other node timer
+    /// stays on the real clock. A probe that models one seam needs this so the node's
+    /// background maintenance timers can't be mistaken for the sleeper it is waiting on.
+    private let probedSleepDurations: Set<Duration>?
+    let castMigrationPort: NodeTestCastMigrationPort
     private let suspension: NodeTestSuspension?
     private let listenerModes: [ListenerTransport: NodeTestListener.Mode]
     private let pairedStoreURL: URL?
     private let relayInitialFailure: String?
-    private let clientOwnership: HydrangeaNodeClientOwnership
+    private let durabilityDataSource: any HydrangeaDurabilityDataSource
+    private let durabilityRuntimeFactory: HydrangeaDurabilityRuntimeFactory
+    private let persistenceRuntime: HydrangeaPersistenceRuntime
+    private let hostBridge: (any SyncHostBridge)?
+    private let dispatchDelegate: (any HydrangeaDispatchDelegate)?
+    let ownerDeviceIDProvider: HydrangeaOwnerDeviceIDProvider
+    /// The engine the harness injects and the tests assert against — the SAME instance, which is
+    /// what lets a test check reference identity with `===` after the node has started.
+    let lockEngine: HydrangeaLockManager
     private let pairingRace: NodeTestPairingRace
     private let pairingDevice: PairedDevice
     private let lock = NSLock()
     private let identity = DeviceIdentity()
+    private let secretStore = NodeTestVerifiedSecretStore()
     private weak var node: HydrangeaNode?
     private var hosts: [HostRecord] = []
     private var listeners: [NodeTestListener] = []
@@ -958,26 +1418,46 @@ final class NodeTestRuntime: HydrangeaNode2aMigrationHook, @unchecked Sendable {
         listenerModes: [ListenerTransport: NodeTestListener.Mode] = [:],
         pairedStoreURL: URL? = nil,
         relayInitialFailure: String? = nil,
-        clientOwnership: HydrangeaNodeClientOwnership = .compatibilityHook,
+        durabilityDataSource: any HydrangeaDurabilityDataSource =
+            NodeTestEmptyDurabilityDataSource(),
+        durabilityRuntimeFactory: HydrangeaDurabilityRuntimeFactory = .live,
+        persistenceRuntime: HydrangeaPersistenceRuntime = .nodeTest,
+        ownerDeviceIDProvider: HydrangeaOwnerDeviceIDProvider =
+            HydrangeaOwnerDeviceIDProvider(),
+        lockEngine: HydrangeaLockManager = HydrangeaLockManager(),
+        hostBridge: (any SyncHostBridge)? = nil,
         pairingRace: NodeTestPairingRace = .cancellationWins,
         pairingDevice: PairedDevice = nodeTestDevice(id: "node-test-paired-device"),
-        timeoutClock: NodeTestClockProbe? = nil
+        timeoutClock: NodeTestClockProbe? = nil,
+        probedSleepDurations: Set<Duration>? = nil,
+        castMigrationPort: NodeTestCastMigrationPort = NodeTestCastMigrationPort(),
+        dispatchDelegate: (any HydrangeaDispatchDelegate)? = nil
     ) {
         self.suspension = suspension
         self.listenerModes = listenerModes
         self.pairedStoreURL = pairedStoreURL
         self.relayInitialFailure = relayInitialFailure
-        self.clientOwnership = clientOwnership
+        self.durabilityDataSource = durabilityDataSource
+        self.durabilityRuntimeFactory = durabilityRuntimeFactory
+        self.persistenceRuntime = persistenceRuntime
+        self.ownerDeviceIDProvider = ownerDeviceIDProvider
+        self.lockEngine = lockEngine
+        self.hostBridge = hostBridge
         self.pairingRace = pairingRace
         self.pairingDevice = pairingDevice
         self.timeoutClock = timeoutClock
+        self.probedSleepDurations = probedSleepDurations
+        self.castMigrationPort = castMigrationPort
+        self.dispatchDelegate = dispatchDelegate
     }
 
     func makeNode(enabled: Set<ListenerTransport>) -> HydrangeaNode {
         let dependencies = HydrangeaNodeServerDependencies(
             identityLoader: HydrangeaNodeIdentityLoader(
-                load: { [identity] in identity },
-                reset: {}),
+                load: { [self, identity] in
+                    if suspension == .identityLoad { await gate.wait() }
+                    return identity
+                }),
             pairedStoreFactory: HydrangeaPairedStoreFactory(
                 makeStore: { [self] url in makeStore(url: url) },
                 resetStore: { _, store in
@@ -1016,14 +1496,18 @@ final class NodeTestRuntime: HydrangeaNode2aMigrationHook, @unchecked Sendable {
                 stopHost: { [self] host in recordHostStop(host) }),
             clock: HydrangeaNodeClock(
                 now: { Date(timeIntervalSince1970: 1_704_164_645) },
-                sleep: { [timeoutClock] duration in
-                    if let timeoutClock { try await timeoutClock.sleep(duration) }
-                    else { try await Task.sleep(for: duration) }
+                sleep: { [timeoutClock, probedSleepDurations] duration in
+                    if let timeoutClock, probedSleepDurations?.contains(duration) ?? true {
+                        try await timeoutClock.sleep(duration)
+                    } else {
+                        try await Task.sleep(for: duration)
+                    }
                 }),
-            compatibilityBridge: HydrangeaHostDelegateBridge(delegate: delegate),
+            persistenceRuntime: persistenceRuntime,
+            hostBridge: hostBridge
+                ?? HydrangeaHostDelegateBridge(delegate: delegate),
             migrationHook: self,
             supplementalListeners: [],
-            clientOwnership: clientOwnership,
             clientDependencies: HydrangeaNodeClientDependencies(
                 peerRuntimeFactory: HydrangeaPeerRuntimeFactory { [self] generationID, _, store, _, _ in
                     try await makePeerRuntime(generationID: generationID, store: store)
@@ -1033,10 +1517,25 @@ final class NodeTestRuntime: HydrangeaNode2aMigrationHook, @unchecked Sendable {
                 },
                 pathMonitorFactory: HydrangeaPathMonitorFactory { [self] generationID, onChange in
                     makePathMonitor(generationID: generationID, onChange: onChange)
-                }))
+                },
+                castMigrationPort: castMigrationPort),
+            durabilityRuntimeFactory: durabilityRuntimeFactory,
+            durabilityEscrow: .none,
+            ownerDeviceIDProvider: ownerDeviceIDProvider,
+            transferPersistence: UnavailableHydrangeaTransferPersistence(),
+            transferRepository: UnavailableHydrangeaTransferRepository(),
+            transferMirrorSource: EmptyHydrangeaTransferMirrorSource(),
+            transferClaimProjection: NoopHydrangeaTransferClaimProjection(),
+            transferTransport: HydrangeaNodeTransferTransport(),
+            transferStagingRoot: FileManager.default.temporaryDirectory
+                .appendingPathComponent("hydrangea-node-test-transfers", isDirectory: true),
+            lockEngine: lockEngine)
         let node = HydrangeaNode(
             configuration: Self.configuration(enabled: enabled),
-            delegates: HydrangeaNode.Delegates(host: delegate),
+            delegates: HydrangeaNode.Delegates(
+                host: delegate,
+                durability: durabilityDataSource,
+                dispatch: dispatchDelegate),
             serverDependencies: dependencies)
         lock.nodeTestWithLock { self.node = node }
         return node
@@ -1051,7 +1550,10 @@ final class NodeTestRuntime: HydrangeaNode2aMigrationHook, @unchecked Sendable {
             hostName: "Node Test Host",
             selfKind: .mac,
             transports: selection(enabled),
-            inboundPairingPolicy: .requireApproval)
+            inboundPairingPolicy: .requireApproval,
+            durabilityStoreRoot: FileManager.default.temporaryDirectory
+                .appendingPathComponent("hydrangea-node-tests", isDirectory: true),
+            profile: .headless)
     }
 
     func snapshot() -> Snapshot {
@@ -1118,6 +1620,10 @@ final class NodeTestRuntime: HydrangeaNode2aMigrationHook, @unchecked Sendable {
         lock.nodeTestWithLock { hosts[generation - 1].bridge }
     }
 
+    func nodeBroadcastCount(generation: Int) -> Int {
+        bridge(generation: generation).recordedNodeBroadcastCount()
+    }
+
     func store(generation: Int) -> NodeTestCountingPairedStore {
         lock.nodeTestWithLock { hosts[generation - 1].store }
     }
@@ -1138,7 +1644,7 @@ final class NodeTestRuntime: HydrangeaNode2aMigrationHook, @unchecked Sendable {
         lock.nodeTestWithLock { committedGenerationIDs.append(lease.generationID) }
     }
 
-    func nodeClientDidCommit(_ lease: HydrangeaNodeClientCompatibilityLease) async {
+    func nodeClientDidCommit(_ lease: HydrangeaNodeClientLease) async {
         let client = lock.nodeTestWithLock { () -> NodeTestPeerClientRuntime? in
             committedClientGenerationIDs.append(lease.generationID)
             lifecycle.append("client-published:\(lease.generationID)")
@@ -1148,14 +1654,12 @@ final class NodeTestRuntime: HydrangeaNode2aMigrationHook, @unchecked Sendable {
         await clientCommitSignal.record()
     }
 
-    func nodeServerWillStop(generationID: UInt64) async {}
-
     func nodePairedDevicesChanged(_ devices: [HydrangeaPairedDevice]) async {
         lock.nodeTestWithLock { pairedDevicePublications.append(devices) }
     }
 
     private func makeStore(url: URL?) -> any PairedDeviceStore {
-        let base: any PairedDeviceStore = url.map(FilePairedDeviceStore.init(url:))
+        let base: any PairedDeviceStore = url.map { FilePairedDeviceStore(url: $0) }
             ?? InMemoryPairedDeviceStore()
         let store = NodeTestCountingPairedStore(
             base: base,
@@ -1255,7 +1759,8 @@ final class NodeTestRuntime: HydrangeaNode2aMigrationHook, @unchecked Sendable {
             retryDelay: { _ in .seconds(3_600) },
             watchdogInterval: .seconds(3_600))
         return HydrangeaRelayCandidate(
-            access: RelayAccess(identity: identity, baseURL: baseURL),
+            access: RelayAccess(
+                identity: identity, baseURL: baseURL, secretStore: secretStore),
             listener: listener,
             initialFailure: relayInitialFailure)
     }
@@ -1319,7 +1824,7 @@ final class NodeTestRuntime: HydrangeaNode2aMigrationHook, @unchecked Sendable {
     }
 }
 
-final class NodeTestRealSyncHostRuntime: HydrangeaNode2aMigrationHook, @unchecked Sendable {
+final class NodeTestRealSyncHostRuntime: HydrangeaNodeMigrationHook, @unchecked Sendable {
     struct Snapshot: Sendable, Equatable {
         let commitCalls: Int
         let lanStartCalls: Int
@@ -1332,6 +1837,7 @@ final class NodeTestRealSyncHostRuntime: HydrangeaNode2aMigrationHook, @unchecke
     }
 
     private let identity = DeviceIdentity()
+    private let secretStore = NodeTestVerifiedSecretStore()
     private let delegate = NodeTestHostDelegate()
     private let lock = NSLock()
     private let relaySocket = NodeTestRelayRoomSocket()
@@ -1346,8 +1852,7 @@ final class NodeTestRealSyncHostRuntime: HydrangeaNode2aMigrationHook, @unchecke
     func makeNode() -> HydrangeaNode {
         let dependencies = HydrangeaNodeServerDependencies(
             identityLoader: HydrangeaNodeIdentityLoader(
-                load: { [identity] in identity },
-                reset: {}),
+                load: { [identity] in identity }),
             pairedStoreFactory: HydrangeaPairedStoreFactory(
                 makeStore: { _ in InMemoryPairedDeviceStore() },
                 resetStore: { _, _ in }),
@@ -1384,7 +1889,8 @@ final class NodeTestRealSyncHostRuntime: HydrangeaNode2aMigrationHook, @unchecke
                 try! await listener.connect()
                 lock.nodeTestWithLock { relayListener = listener }
                 return HydrangeaRelayCandidate(
-                    access: RelayAccess(identity: identity, baseURL: baseURL),
+                    access: RelayAccess(
+                        identity: identity, baseURL: baseURL, secretStore: secretStore),
                     listener: listener,
                     initialFailure: nil)
             },
@@ -1392,12 +1898,27 @@ final class NodeTestRealSyncHostRuntime: HydrangeaNode2aMigrationHook, @unchecke
             clock: HydrangeaNodeClock(
                 now: { Date(timeIntervalSince1970: 1_704_164_645) },
                 sleep: { duration in try await Task.sleep(for: duration) }),
-            compatibilityBridge: HydrangeaHostDelegateBridge(delegate: delegate),
+            persistenceRuntime: .live,
+            hostBridge: HydrangeaHostDelegateBridge(delegate: delegate),
             migrationHook: self,
-            supplementalListeners: [supplementalListener])
+            supplementalListeners: [supplementalListener],
+            durabilityRuntimeFactory: .live,
+            durabilityEscrow: .none,
+            ownerDeviceIDProvider: HydrangeaOwnerDeviceIDProvider(),
+            transferPersistence: UnavailableHydrangeaTransferPersistence(),
+            transferRepository: UnavailableHydrangeaTransferRepository(),
+            transferMirrorSource: EmptyHydrangeaTransferMirrorSource(),
+            transferClaimProjection: NoopHydrangeaTransferClaimProjection(),
+            transferTransport: HydrangeaNodeTransferTransport(),
+            transferStagingRoot: FileManager.default.temporaryDirectory
+                .appendingPathComponent("hydrangea-node-real-host-transfers", isDirectory: true),
+            lockEngine: HydrangeaLockManager())
         return HydrangeaNode(
             configuration: NodeTestRuntime.configuration(enabled: [.lan, .relay]),
-            delegates: HydrangeaNode.Delegates(host: delegate),
+            delegates: HydrangeaNode.Delegates(
+                host: delegate,
+                durability: NodeTestEmptyDurabilityDataSource(),
+                dispatch: nil),
             serverDependencies: dependencies)
     }
 
@@ -1421,16 +1942,523 @@ final class NodeTestRealSyncHostRuntime: HydrangeaNode2aMigrationHook, @unchecke
         lock.nodeTestWithLock { commitCalls += 1 }
     }
 
-    func nodeServerWillStop(generationID: UInt64) async {}
     func nodePairedDevicesChanged(_ devices: [HydrangeaPairedDevice]) async {}
+}
+
+actor NodeTestDurabilityDataSource: HydrangeaDurabilityDataSource {
+    struct Snapshot: Sendable, Equatable {
+        let sessionCalls: Int
+        let projectCalls: Int
+    }
+
+    struct LockSnapshot: Sendable, Equatable {
+        let lockContextCalls: Int
+        let preparedBatches: [HydrangeaLockPreparationBatch]
+    }
+
+    private var sessions: [HydrangeaService.SessionInput]
+    private var projects: [HydrangeaService.ProjectInput]
+    private let sessionGate: NodeTestSuspensionGate?
+    private let projectGate: NodeTestSuspensionGate?
+    private var sessionCalls = 0
+    private var projectCalls = 0
+    private var contexts: [HydrangeaLockContext] = []
+    private var preparationOutcomes: [String: HydrangeaLockPreparationBatchResult.Outcome] = [:]
+    private var preparedBatches: [HydrangeaLockPreparationBatch] = []
+    private var lockContextCalls = 0
+
+    init(
+        sessions: [HydrangeaService.SessionInput] = [],
+        projects: [HydrangeaService.ProjectInput] = [],
+        sessionGate: NodeTestSuspensionGate? = nil,
+        projectGate: NodeTestSuspensionGate? = nil
+    ) {
+        self.sessions = sessions
+        self.projects = projects
+        self.sessionGate = sessionGate
+        self.projectGate = projectGate
+    }
+
+    func capturableSessions() async -> [HydrangeaService.SessionInput] {
+        sessionCalls += 1
+        let captured = sessions
+        if let sessionGate { await sessionGate.wait() }
+        return captured
+    }
+
+    func projectInputs() async -> [HydrangeaService.ProjectInput] {
+        projectCalls += 1
+        let captured = projects
+        if let projectGate { await projectGate.wait() }
+        return captured
+    }
+
+    func lockContexts() async -> [HydrangeaLockContext] {
+        lockContextCalls += 1
+        return contexts
+    }
+
+    /// Replays whatever `stage(preparationOutcomes:)` staged, keyed by session id; an unstaged item
+    /// comes back `.failed` rather than `.clean`, so a test that forgets to stage one cannot
+    /// accidentally assert a granted lock.
+    func prepareWorktreesForLockGrant(
+        _ batch: HydrangeaLockPreparationBatch
+    ) async -> HydrangeaLockPreparationBatchResult {
+        preparedBatches.append(batch)
+        return HydrangeaLockPreparationBatchResult(items: batch.items.map { item in
+            HydrangeaLockPreparationBatchResult.Item(
+                sessionID: item.sessionID,
+                outcome: preparationOutcomes[item.sessionID] ?? .failed(reason: "not staged"))
+        })
+    }
+
+    func stage(
+        sessions: [HydrangeaService.SessionInput],
+        projects: [HydrangeaService.ProjectInput]
+    ) {
+        self.sessions = sessions
+        self.projects = projects
+    }
+
+    func stage(lockContexts: [HydrangeaLockContext]) {
+        contexts = lockContexts
+    }
+
+    func stage(preparationOutcomes: [String: HydrangeaLockPreparationBatchResult.Outcome]) {
+        self.preparationOutcomes = preparationOutcomes
+    }
+
+    func snapshot() -> Snapshot {
+        Snapshot(sessionCalls: sessionCalls, projectCalls: projectCalls)
+    }
+
+    func lockSnapshot() -> LockSnapshot {
+        LockSnapshot(lockContextCalls: lockContextCalls, preparedBatches: preparedBatches)
+    }
+}
+
+@MainActor
+final class NodeTestDurabilityRuntime: HydrangeaDurabilityRuntime, @unchecked Sendable {
+    struct Snapshot: Sendable, Equatable {
+        let ticks: Int
+        let tickSessions: [[HydrangeaService.SessionInput]]
+        let tickProjects: [[HydrangeaService.ProjectInput]]
+        let tickOwnerDeviceIDs: [String?]
+        let maximumConcurrentProducingOperations: Int
+        let activations: Int
+        let deactivations: Int
+        let maximumActiveReplicationTransports: Int
+        let reconciles: [[String]]
+        let observations: Int
+        let headCallbacks: Int
+        let lockCallbacks: Int
+        let headsServed: Int
+        let manifestsServed: Int
+        let shardsServed: Int
+        let baseProductions: Int
+    }
+
+    var onHeadAdvanced: (@MainActor (HydrangeaHead) -> Void)?
+    var onLockLedgerAdvanced: (@MainActor (HydrangeaHead) -> Void)?
+
+    let tickEntered = NodeTestCounterSignal()
+    let reconcileEntered = NodeTestCounterSignal()
+    let observeEntered = NodeTestCounterSignal()
+    let baseProduceEntered = NodeTestCounterSignal()
+    private let ownerDeviceID: HydrangeaOwnerDeviceIDProvider
+    private let tickGate: NodeTestSuspensionGate?
+    private let observeGate: NodeTestSuspensionGate?
+    private let baseProduceGate: NodeTestSuspensionGate?
+    private let emittedHead: HydrangeaHead?
+    private var ticks = 0
+    private var tickSessions: [[HydrangeaService.SessionInput]] = []
+    private var tickProjects: [[HydrangeaService.ProjectInput]] = []
+    private var tickOwnerDeviceIDs: [String?] = []
+    private var producingOperations = 0
+    private var maximumConcurrentProducingOperations = 0
+    private var activations = 0
+    private var deactivations = 0
+    private var activeReplicationTransports = 0
+    private var maximumActiveReplicationTransports = 0
+    private var replicationTransport: HydrangeaSyncCoordinator.PeerTransport?
+    private var reconciles: [[String]] = []
+    private var observations = 0
+    private var headCallbacks = 0
+    private var lockCallbacks = 0
+    private var headsServed = 0
+    private var manifestsServed = 0
+    private var shardsServed = 0
+    private var baseProductions = 0
+
+    init(
+        ownerDeviceID: HydrangeaOwnerDeviceIDProvider,
+        tickGate: NodeTestSuspensionGate? = nil,
+        observeGate: NodeTestSuspensionGate? = nil,
+        baseProduceGate: NodeTestSuspensionGate? = nil,
+        emittedHead: HydrangeaHead? = nil
+    ) {
+        self.ownerDeviceID = ownerDeviceID
+        self.tickGate = tickGate
+        self.observeGate = observeGate
+        self.baseProduceGate = baseProduceGate
+        self.emittedHead = emittedHead
+    }
+
+    func tick(
+        sessions: [HydrangeaService.SessionInput],
+        projects: [HydrangeaService.ProjectInput],
+        now: Date
+    ) async {
+        _ = now
+        beginProducing()
+        defer { endProducing() }
+        ticks += 1
+        tickSessions.append(sessions)
+        tickProjects.append(projects)
+        tickOwnerDeviceIDs.append(ownerDeviceID.value())
+        await tickEntered.record()
+        if let tickGate { await tickGate.wait() }
+        if let emittedHead {
+            headCallbacks += 1
+            onHeadAdvanced?(emittedHead)
+        }
+    }
+
+    func tickSession(_ session: HydrangeaService.SessionInput) async {
+        beginProducing()
+        defer { endProducing() }
+        tickSessions.append([session])
+    }
+
+    func activateReplication(transport: HydrangeaSyncCoordinator.PeerTransport) {
+        replicationTransport = transport
+        activations += 1
+        activeReplicationTransports += 1
+        maximumActiveReplicationTransports = max(
+            maximumActiveReplicationTransports,
+            activeReplicationTransports)
+    }
+
+    func deactivateReplication() {
+        replicationTransport = nil
+        deactivations += 1
+        activeReplicationTransports = max(0, activeReplicationTransports - 1)
+    }
+
+    func reconcile(peers: [String]) async {
+        reconciles.append(peers)
+        await reconcileEntered.record()
+        guard let replicationTransport else { return }
+        for peer in peers {
+            _ = await replicationTransport.fetchHeads(peer, nil)
+        }
+    }
+
+    func observePeerHead(
+        _ head: HydrangeaHead, from deviceID: String, candidates: [String]
+    ) async {
+        _ = head
+        _ = deviceID
+        _ = candidates
+        await observeEntered.record()
+        if let observeGate { await observeGate.wait() }
+        observations += 1
+    }
+
+    func headsSnapshot(projectUUID: UUID?) async -> [HydrangeaHead] {
+        _ = projectUUID
+        headsServed += 1
+        return emittedHead.map { [$0] } ?? []
+    }
+
+    func manifestBlob(id: String, projectUUID: UUID) async -> Data? {
+        _ = id
+        _ = projectUUID
+        manifestsServed += 1
+        return Data("node-manifest".utf8)
+    }
+
+    func shardBlob(id: String, projectUUID: UUID) async -> Data? {
+        _ = id
+        _ = projectUUID
+        shardsServed += 1
+        return Data("node-shard".utf8)
+    }
+
+    func appendLockEvent(
+        _ record: HydrangeaLockLedgerRecord,
+        project: HydrangeaService.ProjectInput,
+        sessionDeviceID: String?
+    ) async {
+        _ = record
+        _ = project
+        _ = sessionDeviceID
+        beginProducing()
+        defer { endProducing() }
+        if let emittedHead {
+            lockCallbacks += 1
+            onLockLedgerAdvanced?(emittedHead)
+        }
+    }
+
+    func remoteLockAuthority(projectUUID: UUID, localDeviceID: String?) async -> String? {
+        _ = projectUUID
+        _ = localDeviceID
+        return "remote-authority"
+    }
+
+    func lockFenceSatisfied(
+        _ heads: [HydrangeaHead], projectRoots: [UUID: String]
+    ) async -> Bool {
+        _ = heads
+        _ = projectRoots
+        return true
+    }
+
+    func produceSessionHistoryNow(
+        _ session: HydrangeaService.SessionInput
+    ) async -> HydrangeaHead? {
+        _ = session
+        beginProducing()
+        defer { endProducing() }
+        return emittedHead
+    }
+
+    func produceBaseHistoryNow(
+        _ project: HydrangeaService.ProjectInput, branch: String?
+    ) async -> HydrangeaHead? {
+        _ = project
+        _ = branch
+        beginProducing()
+        defer { endProducing() }
+        baseProductions += 1
+        await baseProduceEntered.record()
+        if let baseProduceGate { await baseProduceGate.wait() }
+        if let emittedHead {
+            headCallbacks += 1
+            onHeadAdvanced?(emittedHead)
+        }
+        return emittedHead
+    }
+
+    func lockFold(projectUUID: UUID) async -> HydrangeaLockFold? {
+        _ = projectUUID
+        return nil
+    }
+
+    func storeSnapshot(peers: [String]) async -> HydrangeaStoreSnapshot {
+        HydrangeaStoreSnapshot(
+            projects: [],
+            blocked: [],
+            peers: peers.map {
+                HydrangeaStoreSnapshot.PeerHoldings(
+                    deviceID: $0,
+                    reported: false,
+                    caughtUp: 0,
+                    behind: 0)
+            })
+    }
+
+    func snapshot() -> Snapshot {
+        Snapshot(
+            ticks: ticks,
+            tickSessions: tickSessions,
+            tickProjects: tickProjects,
+            tickOwnerDeviceIDs: tickOwnerDeviceIDs,
+            maximumConcurrentProducingOperations: maximumConcurrentProducingOperations,
+            activations: activations,
+            deactivations: deactivations,
+            maximumActiveReplicationTransports: maximumActiveReplicationTransports,
+            reconciles: reconciles,
+            observations: observations,
+            headCallbacks: headCallbacks,
+            lockCallbacks: lockCallbacks,
+            headsServed: headsServed,
+            manifestsServed: manifestsServed,
+            shardsServed: shardsServed,
+            baseProductions: baseProductions)
+    }
+
+    private func beginProducing() {
+        producingOperations += 1
+        maximumConcurrentProducingOperations = max(
+            maximumConcurrentProducingOperations,
+            producingOperations)
+    }
+
+    private func endProducing() { producingOperations -= 1 }
+}
+
+final class NodeTestDurabilityFactoryProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private let runtime: NodeTestDurabilityRuntime
+    private var makes = 0
+
+    init(runtime: NodeTestDurabilityRuntime) { self.runtime = runtime }
+
+    var factory: HydrangeaDurabilityRuntimeFactory {
+        HydrangeaDurabilityRuntimeFactory { [self] _, _, _ in
+            lock.nodeTestWithLock { makes += 1 }
+            return runtime
+        }
+    }
+
+    func makeCount() -> Int { lock.nodeTestWithLock { makes } }
+}
+
+final class NodeTestHostBridge: SyncHostBridge, @unchecked Sendable {
+    struct Snapshot: Sendable, Equatable {
+        let heads: Int
+        let manifests: Int
+        let shards: Int
+        let lockWouldBlock: Int
+        let lockAcquire: Int
+        let lockRelease: Int
+    }
+
+    private let base: any SyncHostBridge
+    private let lock = NSLock()
+    private var heads = 0
+    private var manifests = 0
+    private var shards = 0
+    private var lockWouldBlock = 0
+    private var lockAcquire = 0
+    private var lockRelease = 0
+
+    init(base: any SyncHostBridge) { self.base = base }
+
+    var hostInfo: HostInfo { get async { await base.hostInfo } }
+    var capabilities: WireCapabilities { get async { await base.capabilities } }
+    var hostKind: PeerKind { get async { await base.hostKind } }
+    var modelCatalog: WireModelCatalog { get async { await base.modelCatalog } }
+    var intelligenceCatalog: WireIntelligenceCatalog {
+        get async { await base.intelligenceCatalog }
+    }
+    var releaseChannel: ReleaseChannel? { get async { await base.releaseChannel } }
+    func sessionSummaries() async -> [WireSessionSummary] { await base.sessionSummaries() }
+    func snapshot(_ id: SessionID, sinceSeq: UInt64?) async -> SessionSnapshot? {
+        await base.snapshot(id, sinceSeq: sinceSeq)
+    }
+    func respondToApproval(
+        _ id: ApprovalID, _ decision: Decision, by responder: String
+    ) async throws { try await base.respondToApproval(id, decision, by: responder) }
+    func sendInput(_ id: SessionID, _ input: AgentInput) async throws {
+        try await base.sendInput(id, input)
+    }
+    func interrupt(_ id: SessionID) async throws { try await base.interrupt(id) }
+    func cancelQueuedMessage(_ id: SessionID, _ messageID: UUID) async throws {
+        try await base.cancelQueuedMessage(id, messageID)
+    }
+    func dashboardSnapshot() async -> DashboardSnapshot { await base.dashboardSnapshot() }
+    func startChat(_ request: StartChatRequest) async throws { try await base.startChat(request) }
+    func captureTodo(_ request: CaptureTodoRequest) async throws {
+        try await base.captureTodo(request)
+    }
+    func dispatchTodo(_ id: TodoID, in projectID: ProjectID) async throws {
+        try await base.dispatchTodo(id, in: projectID)
+    }
+    func remoteSetTodoStatus(_ id: TodoID, _ status: TodoStatus) async throws {
+        try await base.remoteSetTodoStatus(id, status)
+    }
+    func remoteDeleteTodo(_ id: TodoID) async throws { try await base.remoteDeleteTodo(id) }
+    func renameSession(_ id: SessionID, to title: String) async throws {
+        try await base.renameSession(id, to: title)
+    }
+    func setFavorite(_ id: SessionID, _ favorite: Bool) async throws {
+        try await base.setFavorite(id, favorite)
+    }
+    func setArchived(_ id: SessionID, _ archived: Bool) async throws {
+        try await base.setArchived(id, archived)
+    }
+    func deleteSessionRemote(_ id: SessionID) async throws {
+        try await base.deleteSessionRemote(id)
+    }
+    func integrate(_ id: SessionID, _ mode: IntegrationMode) async throws {
+        try await base.integrate(id, mode)
+    }
+    func discard(_ id: SessionID) async throws { try await base.discard(id) }
+    func setSessionModel(_ id: SessionID, _ model: String?) async throws {
+        try await base.setSessionModel(id, model)
+    }
+    func setSessionEffort(_ id: SessionID, _ effort: String?) async throws {
+        try await base.setSessionEffort(id, effort)
+    }
+    func setSessionAuto(_ id: SessionID, _ auto: Bool) async throws {
+        try await base.setSessionAuto(id, auto)
+    }
+    func setSessionAutoShip(_ id: SessionID, _ autoShip: Bool) async throws {
+        try await base.setSessionAutoShip(id, autoShip)
+    }
+    func setSessionShipBranch(_ id: SessionID, _ branch: String?) async throws {
+        try await base.setSessionShipBranch(id, branch)
+    }
+    func broadcasts() async -> AsyncStream<HostBroadcast> { await base.broadcasts() }
+
+    func hydrangeaHeads(projectUUID: UUID?) async -> [HydrangeaHead] {
+        _ = projectUUID
+        lock.nodeTestWithLock { heads += 1 }
+        return []
+    }
+    func hydrangeaManifestBlob(id: String, projectUUID: UUID) async -> Data? {
+        _ = id
+        _ = projectUUID
+        lock.nodeTestWithLock { manifests += 1 }
+        return Data("bridge-manifest".utf8)
+    }
+    func hydrangeaShardBlob(id: String, projectUUID: UUID) async -> Data? {
+        _ = id
+        _ = projectUUID
+        lock.nodeTestWithLock { shards += 1 }
+        return Data("bridge-shard".utf8)
+    }
+    func credentialTombstones() async -> [CredentialTombstone]? {
+        await base.credentialTombstones()
+    }
+    func hydrangeaLockWouldBlock(
+        _ request: HydrangeaLockRequest, from deviceID: String
+    ) async -> Bool {
+        _ = request
+        _ = deviceID
+        lock.nodeTestWithLock { lockWouldBlock += 1 }
+        return false
+    }
+    func hydrangeaLockAcquire(
+        _ request: HydrangeaLockRequest, from deviceID: String
+    ) async -> HydrangeaLockDecisionMsg.Outcome {
+        _ = request
+        _ = deviceID
+        lock.nodeTestWithLock { lockAcquire += 1 }
+        return .cancelled
+    }
+    func hydrangeaLockRelease(
+        _ request: HydrangeaLockRequest, from deviceID: String
+    ) async {
+        _ = request
+        _ = deviceID
+        lock.nodeTestWithLock { lockRelease += 1 }
+    }
+
+    func snapshot() -> Snapshot {
+        lock.nodeTestWithLock {
+            Snapshot(
+                heads: heads,
+                manifests: manifests,
+                shards: shards,
+                lockWouldBlock: lockWouldBlock,
+                lockAcquire: lockAcquire,
+                lockRelease: lockRelease)
+        }
+    }
 }
 
 actor NodeTestEventLog {
     private var events: [HydrangeaNode.Event] = []
     private var peerSnapshotCount = 0
     private var dispatchOutcomeCount = 0
+    private var durabilityHeadCount = 0
     private var peerWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
     private var outcomeWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
+    private var durabilityHeadWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
     private var deviceWaiters: [(String, CheckedContinuation<Void, Never>)] = []
 
     func record(_ event: HydrangeaNode.Event) {
@@ -1453,6 +2481,11 @@ actor NodeTestEventLog {
             let ready = outcomeWaiters.filter { dispatchOutcomeCount >= $0.0 }
             outcomeWaiters.removeAll { dispatchOutcomeCount >= $0.0 }
             for (_, continuation) in ready { continuation.resume() }
+        case .headAdvanced:
+            durabilityHeadCount += 1
+            let ready = durabilityHeadWaiters.filter { durabilityHeadCount >= $0.0 }
+            durabilityHeadWaiters.removeAll { durabilityHeadCount >= $0.0 }
+            for (_, continuation) in ready { continuation.resume() }
         default:
             break
         }
@@ -1462,6 +2495,13 @@ actor NodeTestEventLog {
         guard peerSnapshotCount < count else { return }
         await withCheckedContinuation { peerWaiters.append((count, $0)) }
     }
+
+    func waitForDurabilityHeads(_ count: Int) async {
+        guard durabilityHeadCount < count else { return }
+        await withCheckedContinuation { durabilityHeadWaiters.append((count, $0)) }
+    }
+
+    func recordedDurabilityHeadCount() -> Int { durabilityHeadCount }
 
     func waitForDispatchOutcomes(_ count: Int) async {
         guard dispatchOutcomeCount < count else { return }

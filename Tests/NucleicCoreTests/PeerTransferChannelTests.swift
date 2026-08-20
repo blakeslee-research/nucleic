@@ -43,6 +43,19 @@ import NucleicProtocol
         func setSessionAuto(_ id: SessionID, _ auto: Bool) async throws {}
         func setSessionAutoShip(_ id: SessionID, _ autoShip: Bool) async throws {}
         func setSessionShipBranch(_ id: SessionID, _ branch: String?) async throws {}
+        func hydrangeaHeads(projectUUID: UUID?) async -> [HydrangeaHead] { [] }
+        func hydrangeaManifestBlob(id: String, projectUUID: UUID) async -> Data? { nil }
+        func hydrangeaShardBlob(id: String, projectUUID: UUID) async -> Data? { nil }
+        func credentialTombstones() async -> [CredentialTombstone]? { [] }
+        func hydrangeaLockWouldBlock(
+            _ request: HydrangeaLockRequest, from deviceID: String
+        ) async -> Bool { false }
+        func hydrangeaLockAcquire(
+            _ request: HydrangeaLockRequest, from deviceID: String
+        ) async -> HydrangeaLockDecisionMsg.Outcome { .cancelled }
+        func hydrangeaLockRelease(
+            _ request: HydrangeaLockRequest, from deviceID: String
+        ) async {}
         func broadcasts() -> AsyncStream<HostBroadcast> { AsyncStream { _ in } }
 
         func receiveTransferOffer(_ offer: TransferOffer, from deviceID: String) async -> [HostMsg] {
@@ -55,6 +68,50 @@ import NucleicProtocol
             await importer.receiveCommit(transferID)
         }
         func receiveTransferCancel(_ transferID: String) async { await importer.receiveCancel(transferID) }
+    }
+
+    actor PayloadDelegate: HydrangeaTransferPayloadDelegate {
+        let sourceLease: TransferSourceLease?
+        let destinationProject: TransferDestinationProject?
+
+        init(
+            sourceLease: TransferSourceLease? = nil,
+            destinationProject: TransferDestinationProject? = nil
+        ) {
+            self.sourceLease = sourceLease
+            self.destinationProject = destinationProject
+        }
+
+        func acquireTransferSourceLease(
+            _ request: TransferSourceLeaseRequest
+        ) async -> TransferSourceLeaseAcquisition {
+            guard let sourceLease else {
+                return TransferSourceLeaseAcquisition(
+                    eligibility: .unavailable, message: "No source payload delegate.")
+            }
+            return TransferSourceLeaseAcquisition(eligibility: .eligible, lease: sourceLease)
+        }
+
+        func releaseTransferSourceLease(_ release: TransferSourceLeaseRelease) async {}
+        func finalizeRecoveredTransfer(_ recovery: TransferSourceRecoveryFinalize) async {}
+
+        func resolveTransferDestinationProject(
+            _ request: TransferDestinationProjectRequest
+        ) async -> TransferDestinationProjectResolution {
+            destinationProject.map(TransferDestinationProjectResolution.resolved) ?? .projectNotFound
+        }
+
+        func resolveTransferPayloadDestinations(
+            _ request: TransferPayloadDestinationBatchRequest
+        ) async -> TransferPayloadDestinationBatchResult {
+            TransferPayloadDestinationBatchResult(decisions: request.items.map { item in
+                TransferPayloadDestinationDecision(
+                    itemID: item.itemID, disposition: .skip, message: "unsupported")
+            })
+        }
+
+        func activateTransferredSession(_ activation: TransferDestinationActivation) async {}
+        func discardTransferredSession(_ discard: TransferDestinationDiscard) async throws {}
     }
 
     @Test func endToEndTransferOverAPeerClientChannel() async throws {
@@ -96,12 +153,17 @@ import NucleicProtocol
         let destProject = Project(id: .generate(), name: "dest", rootPath: destRoot, defaultBranch: "main", createdAt: now)
         let destStore = try GRDBMetadataStore(path: nil)
         try await destStore.saveProject(destProject)
-        let env = SessionTransferTests.FakeImportEnvironment(
-            project: destProject,
-            transcriptsDir: URL(fileURLWithPath: destContainer).appendingPathComponent("sessions"),
-            nativeRoot: nil, onActivate: { _ in })
+        let transcriptsRoot = URL(fileURLWithPath: destContainer).appendingPathComponent("sessions")
+        let destinationDelegate = PayloadDelegate(
+            destinationProject: TransferDestinationProject(
+                projectID: destProject.id, root: URL(fileURLWithPath: destProject.rootPath),
+                defaultBranch: destProject.defaultBranch.value,
+                worktreeBase: URL(fileURLWithPath: destProject.resolvedWorktreeBase),
+                transcriptsRoot: transcriptsRoot))
         let importer = SessionTransferImporter(
-            store: destStore, worktrees: GitWorktreeManager(), environment: env,
+            persistence: SessionMetadataTransferPersistence(destStore),
+            repository: WorktreeTransferRepository(GitWorktreeManager()),
+            payloadDelegate: destinationDelegate,
             stagingRoot: URL(fileURLWithPath: destContainer).appendingPathComponent("xfer-dest"),
             now: { self.now })
         let bridge = ImporterBridge(importer: importer)
@@ -134,19 +196,37 @@ import NucleicProtocol
 
         // Drive the transfer through the real PeerClient channel.
         let channel = try #require(await peerClient.openTransferChannel(to: destDeviceID))
-        let package = try SessionHydrangeaCopy.prepare(
-            transferID: "xfer-1", session: session, project: project,
-            projectDescriptor: ProjectDescriptor(
+        let leaseID = UUID()
+        let sourceDelegate = PayloadDelegate(sourceLease: TransferSourceLease(
+            leaseID: leaseID, transferID: "xfer-1",
+            record: SessionTransferRecord(
+                sessionID: session.id, backend: session.backend, backendSessionID: nil,
+                title: session.title, branch: wt.branch, baseSHA: wt.baseSHA,
+                model: session.model, effort: session.effort, lastSeq: session.lastSeq,
+                createdAt: session.createdAt),
+            project: ProjectDescriptor(
                 projectID: project.id, name: project.name, rootCommitSHA: nil,
                 normalizedRemote: nil, defaultBranch: "main"),
-            worktree: wt, transcriptURL: transcript, nativeTranscriptURL: nil,
-            branchTipSHA: tip, transcriptHeaderVersion: SessionHeader.currentVersion,
+            worktree: TransferSourceWorktreeFacts(
+                projectRoot: URL(fileURLWithPath: project.rootPath),
+                worktree: URL(fileURLWithPath: wt.path), branch: wt.branch,
+                baseSHA: wt.baseSHA, branchTipSHA: tip,
+                availableBaseSHAs: [wt.baseSHA, tip]),
+            payloads: TransferPayloadInventory(
+                transcript: TransferTranscriptSource(
+                    sourceURL: transcript, headerVersion: SessionHeader.currentVersion),
+                backendPayloads: []),
             stagingRoot: URL(fileURLWithPath: repo.container).appendingPathComponent("xfer-src"),
-            worktrees: wm)
+            quiesce: TransferSourceQuiesceProof(
+                leaseID: leaseID, sessionID: session.id, reservedAt: now,
+                detachedAt: now, committedAt: now, committedHeadSHA: tip,
+                disposition: .committedWithoutMerge)))
         let coordinator = SessionTransferCoordinator(
-            session: session, project: project, worktree: wt, destinationDeviceID: destDeviceID,
-            package: package, channel: channel, store: srcStore, worktrees: wm)
-        try await coordinator.run(now: now)
+            request: TransferRequest(sessionID: session.id, destinationDeviceID: destDeviceID),
+            transferID: "xfer-1", payloadDelegate: sourceDelegate, channel: channel,
+            persistence: SessionMetadataTransferPersistence(srcStore),
+            repository: WorktreeTransferRepository(wm))
+        _ = try await coordinator.run(now: now)
         await peerClient.closeTransferChannel(to: destDeviceID)
 
         // Source tombstoned; destination has the live session.

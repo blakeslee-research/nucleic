@@ -60,6 +60,10 @@ struct HydrangeaNodeCorrelationRaceTests {
             await fixture.clock.waitUntilCancelled()
             await fixture.clock.releaseAll()
             #expect(await task.value == .success(outcome(kind: kind, requestID: requestID)))
+            // The log is filled by the `node.events` consumer task, so the request can return
+            // before the outcome is recorded. Wait for it the way `reusedIDAfterRestart` does —
+            // the count still fails on a duplicate, only the absence race is removed.
+            await fixture.eventLog.waitForDispatchOutcomes(1)
             #expect(await fixture.eventLog.dispatchOutcomes().count == 1)
             #expect(await fixture.clock.snapshot().cancelled == 1)
         case .timeoutFirst:
@@ -167,6 +171,7 @@ struct HydrangeaNodeCorrelationRaceTests {
             runtime: fixture.runtime.client(generation: 2))
         #expect(await newTask.value == .success(outcome(kind: kind, requestID: requestID)))
         #expect(await newCompletion.count() == 1)
+        await fixture.eventLog.waitForDispatchOutcomes(1)
         let outcomes = await fixture.eventLog.dispatchOutcomes()
         #expect(outcomes.count == 1)
         #expect(outcomeGeneration(outcomes.first) == 2)
@@ -340,6 +345,8 @@ struct HydrangeaNodeCorrelationRaceTests {
         #expect(await retryCompletion.count() == 1)
         #expect(fixture.runtime.client(generation: 1).snapshot().sentCommands.count == 2)
         #expect(waiterCount(await fixture.runtime.snapshotWithNodeState(), kind: kind) == 0)
+        // Same consumer-task lag as the reply-first case above.
+        await fixture.eventLog.waitForDispatchOutcomes(1)
         #expect(await fixture.eventLog.dispatchOutcomes().count == 1)
         await fixture.node.stop()
     }
@@ -347,8 +354,11 @@ struct HydrangeaNodeCorrelationRaceTests {
     private func makeFixture() async -> Fixture {
         let clock = NodeTestClockProbe()
         let runtime = NodeTestRuntime(
-            clientOwnership: .nodeOwned,
-            timeoutClock: clock)
+            timeoutClock: clock,
+            // The probe models the correlation deadline only — see `request(node:…)`'s
+            // `HydrangeaRequestOptions(timeoutSeconds: 3_600)`. The node's background
+            // maintenance timers stay on the real clock.
+            probedSleepDurations: [.seconds(3_600)])
         let node = runtime.makeNode(enabled: [.tailnet])
         let eventLog = NodeTestEventLog()
         let events = Task {

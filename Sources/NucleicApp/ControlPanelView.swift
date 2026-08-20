@@ -1,72 +1,92 @@
 import SwiftUI
 import NucleicCore
 
-/// The sidebar "Control" mode (see `SidebarMode`): a cross-session view of the whole Nucleic
-/// Control subsystem, gathered from `AppStore.controlSnapshot()`. Stacked sections —
+/// The sidebar's **Control** tab (see `SidebarMode`): the machine and the Nucleic Control
+/// subsystem, in one column. It owns the whole sidebar below the switcher while selected, so it
+/// emits ordinary full-height List rows into its own carousel list (`RootView.tabList(_:)`) —
+/// never its own ScrollView — and never caps its height. Sections, in order:
 ///
-///  1. **Container** — health of the shared `nucleic-control` sandbox (running/stopped, resources,
-///     how many Control sessions and projects it serves).
-///  2. **Autoship** — each Control session's merge-queue state (armed → queued → merging →
+///  1. **Hydrangea** — reach, held work, and the machines the mesh reaches (`SidebarHydrangeaSection`).
+///  2. **Virtual Machines** — one row per live guest, with Observe/Stop and tap-to-open meters.
+///  3. **Containers** — every materialized shared/per-session sandbox: health, agent tally, and
+///     tap-to-open CPU/RAM meters, over the first-run image download bar.
+///  4. **Autoship** — each Control session's merge-queue state (armed → queued → merging →
 ///     shipped / failed).
-///  3. **File locks** — which sessions hold a lock on each file and which are queued behind them
+///  5. **File locks** — which sessions hold a lock on each file and which are queued behind them
 ///     (with the deadlock banner + release controls), exactly as the old Interlock pane.
-///  4. **Activity** — the git-interceptor feed: the merges/commits/rebases the in-container shim
+///  6. **Activity** — the git-interceptor feed: the merges/commits/rebases the in-container shim
 ///     observed with certainty, newest-first.
+///  7. **Commands** — the command-interceptor feed, same shape.
 ///
-/// These are Control-adjacent by design (locking, autoship, the container, and the interceptor are
-/// one bundle), so this panel is the single place that surfaces them. It polls while shown — the
-/// runtime probes and lock footprints aren't observable — and the loop cancels on a mode switch.
+/// Reads the snapshot `AppStore.startSystemsPolling` keeps fresh (`systemsControlSnapshot`) rather
+/// than polling itself: one 2s poll now feeds this tab, so the column has data the instant it's
+/// selected instead of showing a spinner for a tick on every switch.
 struct SidebarControlPanel: View {
-    /// Cap for the card list — eight session cards, matching the Recents section. The pane
-    /// shrinks to fit fewer cards and scrolls within this when there are more (see `SidebarPane`).
-    let bodyHeight: CGFloat
-    /// The sidebar omnisearch query. When non-empty, the pane is filtered in place to the
-    /// entries (autoship, locks, activity, commands) tied to matching chats; the
-    /// session-less container section is hidden. Empty = show everything.
+    /// The sidebar omnisearch query. When non-empty, the tab is filtered in place to entries tied
+    /// to matching chats (VMs, autoship, locks, activity, commands) or matching containers by
+    /// name; the machine-wide Hydrangea section and the download bar are hidden, since neither
+    /// belongs to a chat. Empty = show everything.
     var query: String = ""
     @Environment(AppStore.self) private var store
+    @Environment(PanelLayoutStore.self) private var panels
     @Environment(\.appPalette) private var palette
 
-    @State private var snapshot: ControlSnapshot?
     @State private var confirmingReleaseAll = false
+    /// Containers whose resource meters the user has tapped open, keyed by `ControlContainerEntry.id`.
+    @State private var expandedContainerIDs: Set<String> = []
 
     var body: some View {
-        SidebarPane(icon: "lock.shield", summary: summary, maxBodyHeight: bodyHeight) {
-            releaseAllButton
-        } content: {
-            content
-        }
-        .task { await poll() }
-        .confirmationDialog(
-            "Release all file locks?",
-            isPresented: $confirmingReleaseAll, titleVisibility: .visible
-        ) {
-            Button("Release All Locks", role: .destructive) { releaseAll() }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Clears every session's hold on its changed files so all queued agents "
-                + "can proceed. Each lock re-arms once that session merges or edits again.")
-        }
-    }
-
-    // Poll the aggregate snapshot while the pane is open. Cancels automatically on dismiss.
-    // Written only on change so a quiet pane doesn't re-render its whole card list every tick.
-    private func poll() async {
-        while !Task.isCancelled {
-            let fresh = await store.controlSnapshot()
-            if snapshot != fresh { snapshot = fresh }
-            try? await Task.sleep(for: .seconds(2))
+        headerRow
+        if let snapshot = store.systemsControlSnapshot {
+            sections(snapshot)
+        } else {
+            row("loading") {
+                HStack {
+                    Spacer(minLength: 0)
+                    ProgressView().controlSize(.small)
+                    Spacer(minLength: 0)
+                }
+                .padding(.vertical, 20)
+            }
         }
     }
 
     // MARK: - Header
 
-    /// One-line health rollup for the pane header: container state plus any live lock/ship counts.
+    private var headerRow: some View {
+        SidebarPaneHeader(icon: "lock.shield", summary: summary) { releaseAllButton }
+            .sidebarPlainRow()
+            .id("control.header")
+            // Attached to the header row alone — hung on the section group instead, every child
+            // row would carry its own copy of the dialog.
+            .confirmationDialog(
+                "Release all file locks?",
+                isPresented: $confirmingReleaseAll, titleVisibility: .visible
+            ) {
+                Button("Release All Locks", role: .destructive) { releaseAll() }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Clears every session's hold on its changed files so all queued agents "
+                    + "can proceed. Each lock re-arms once that session merges or edits again.")
+            }
+    }
+
+    /// One-line rollup for the tab header: what's running on this machine, plus any live
+    /// lock/ship counts.
     private var summary: String {
-        guard let snapshot else { return "Loading…" }
+        guard let snapshot = store.systemsControlSnapshot else { return "Loading…" }
         let c = snapshot.container
         if !c.serviceEnabled { return "Container service off" }
-        var bits = [c.running ? "Container running" : (c.exists ? "Container stopped" : "No container")]
+        // With no materialized container there's no count to give, so fall back to the plain
+        // lifecycle word for the sandbox itself.
+        var bits: [String] = c.entries.isEmpty
+            ? [c.running ? "Container running" : (c.exists ? "Container stopped" : "No container")]
+            : ["\(c.entries.count) container\(c.entries.count == 1 ? "" : "s")"]
+        if !snapshot.vms.isEmpty {
+            bits.append("\(snapshot.vms.count) VM\(snapshot.vms.count == 1 ? "" : "s")")
+        }
+        let peers = store.hydrangeaConnectedPeerCount
+        if peers > 0 { bits.append("\(peers) peer\(peers == 1 ? "" : "s")") }
         let holders = holderIDs(snapshot).count
         if holders > 0 {
             let n = snapshot.locks.files.count
@@ -88,7 +108,7 @@ struct SidebarControlPanel: View {
     /// Force-releases every session's locks at once. Shown only while some session is holding one.
     @ViewBuilder
     private var releaseAllButton: some View {
-        if let snapshot, !holderIDs(snapshot).isEmpty {
+        if let snapshot = store.systemsControlSnapshot, !holderIDs(snapshot).isEmpty {
             Button("Release All", systemImage: "lock.open") {
                 confirmingReleaseAll = true
             }
@@ -100,38 +120,43 @@ struct SidebarControlPanel: View {
     // MARK: - Body
 
     @ViewBuilder
-    private var content: some View {
-        if let snapshot {
-            let q = SearchQuery(query)
-            let searching = !q.isEmpty
-            // Filter each session-bearing section to the search when active; the container
-            // section has no session, so it's hidden entirely under a query.
-            let autoship = searching ? snapshot.autoship.filter { matchesQuery(q, sessionID: $0.id, title: $0.title) } : snapshot.autoship
-            let activity = searching ? snapshot.activity.filter { matchesQuery(q, sessionID: $0.sessionID, title: $0.sessionTitle) } : snapshot.activity
-            let commands = searching ? snapshot.commands.filter { matchesQuery(q, sessionID: $0.sessionID, title: $0.sessionTitle) } : snapshot.commands
-            let locks = searching ? filteredLocks(snapshot.locks, q) : snapshot.locks
-            let nothingMatches = searching && locks.isEmpty
-                && autoship.isEmpty && activity.isEmpty && commands.isEmpty
-            VStack(alignment: .leading, spacing: 16) {
-                if !searching { containerSection(snapshot.container) }
-                // Locks stay always-shown when not searching (as before); under a search only
-                // when some file's holder/waiter matches.
-                if !searching || !locks.isEmpty { locksSection(locks) }
-                if !autoship.isEmpty { autoshipSection(autoship) }
-                if !activity.isEmpty { activitySection(activity) }
-                if !commands.isEmpty { commandsSection(commands) }
-                if nothingMatches {
-                    Text("No Control activity matches your search.")
-                        .font(.caption).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true).padding(.top, 2)
-                } else if !searching && isQuiet(snapshot) {
-                    quietNote
-                }
+    private func sections(_ snapshot: ControlSnapshot) -> some View {
+        let q = SearchQuery(query)
+        let searching = !q.isEmpty
+        // Filter each session-bearing section to the search when active. Hydrangea is machine-wide
+        // with nothing chat-shaped to match, so it drops out entirely under a query; containers
+        // match on their own type/name instead of a session.
+        let vms = searching
+            ? snapshot.vms.filter { vm in
+                guard let sessionID = vm.sessionID else { return q.matches(vm.title) }
+                return store.sessionMatches(sessionID, q) || q.matches(vm.title)
             }
-            // No top inset — the header provides the standard gap below the divider.
-            .padding(.bottom, 12).padding(.horizontal, 8)
-        } else {
-            SidebarPanePlaceholder { ProgressView() }
+            : snapshot.vms
+        let containers = searching
+            ? snapshot.container.entries.filter { q.matches($0.typeLabel) || q.matches($0.name) }
+            : snapshot.container.entries
+        let autoship = searching ? snapshot.autoship.filter { matchesQuery(q, sessionID: $0.id, title: $0.title) } : snapshot.autoship
+        let activity = searching ? snapshot.activity.filter { matchesQuery(q, sessionID: $0.sessionID, title: $0.sessionTitle) } : snapshot.activity
+        let commands = searching ? snapshot.commands.filter { matchesQuery(q, sessionID: $0.sessionID, title: $0.sessionTitle) } : snapshot.commands
+        let locks = searching ? filteredLocks(snapshot.locks, q) : snapshot.locks
+        let nothingMatches = searching && locks.isEmpty && vms.isEmpty && containers.isEmpty
+            && autoship.isEmpty && activity.isEmpty && commands.isEmpty
+        if !searching {
+            sectionTitle("hydrangea", "Hydrangea", topPadding: 2)
+            row("hydrangea") { SidebarHydrangeaSection() }
+        }
+        vmSection(vms, searching: searching, allEmpty: snapshot.vms.isEmpty)
+        containerSection(snapshot.container, entries: containers, searching: searching)
+        if !autoship.isEmpty { autoshipSection(autoship) }
+        // Locks stay always-shown when not searching (as before); under a search only when some
+        // file's holder/waiter matches.
+        if !searching || !locks.isEmpty { locksSection(locks) }
+        if !activity.isEmpty { activitySection(activity) }
+        if !commands.isEmpty { commandsSection(commands) }
+        if nothingMatches {
+            note("nomatch", "No Control activity matches your search.")
+        } else if !searching, isQuiet(snapshot) {
+            note("quiet", "No autoship, file locks, or command activity yet.")
         }
     }
 
@@ -162,100 +187,174 @@ struct SidebarControlPanel: View {
             && store.deadlockedSessions.isEmpty
     }
 
-    private var quietNote: some View {
-        Text("No autoship, file locks, or command activity yet.")
-            .font(.caption).foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.top, 2)
-    }
-
-    // MARK: - Container
+    // MARK: - Virtual Machines
 
     @ViewBuilder
-    private func containerSection(_ c: ControlContainerInfo) -> some View {
-        section("Container") {
-            VStack(alignment: .leading, spacing: 6) {
-                // First-run acquisition: while the engine is pulling the kernel / runtime / sandbox
-                // image (the usual cause of a slow first session), show a labeled progress bar above
-                // the identity rows. Reads the shared observable the panel poll keeps fresh.
-                if let download = store.containerDownload {
-                    DownloadBar(progress: download)
-                }
-                // Identity: friendly type as the heading, the opaque (randomized) container name as
-                // subtext. One row per live control container; a generic row when none exists yet.
-                if c.entries.isEmpty {
-                    HStack(spacing: 6) {
-                        Circle().fill(containerColor(c)).frame(width: 8, height: 8)
-                        Text("Control container").font(.callout).lineLimit(1)
-                        Spacer(minLength: 8)
-                        Text(containerStatusText(c)).font(.caption2).foregroundStyle(.secondary)
-                    }
-                } else {
-                    // One block per container: identity row, then that box's OWN meters. With Agent
-                    // Lifecycle Protection on there are several sandboxes with independent loads, so
-                    // the meters have to ride each row rather than the section — a single pair under
-                    // the list could only ever describe one of them.
-                    ForEach(c.entries) { entry in
-                        let reading = store.controlContainerUsageReadings[entry.logicalName]
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 6) {
-                                Circle().fill(entry.running ? palette.success : palette.attention)
-                                    .frame(width: 8, height: 8)
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(entry.typeLabel).font(.callout).lineLimit(1)
-                                    Text(entry.name).font(.caption2).foregroundStyle(.secondary)
-                                        .lineLimit(1).truncationMode(.middle)
-                                }
-                                Spacer(minLength: 8)
-                                Text(Self.statusText(for: entry))
-                                    .font(.caption2).foregroundStyle(.secondary)
-                                    .help(Self.statusDetail(for: entry))
-                            }
-                            // CPU count and RAM allocation are intentionally not shown: nucleic-control
-                            // containers auto-manage resources (allocated at the host maximum), so those
-                            // figures are constant and uninformative. The live agent count rides the row
-                            // above instead (see `statusText(for:)`); this real-time load meter remains,
-                            // since it reflects actual usage rather than the fixed ceiling.
-                            //
-                            // Resource monitor: CPU + RAM of THIS container, color-coded by load
-                            // (green < 70%, amber 70–89%, red 90%+). A retained reading is explicitly
-                            // marked stale instead of silently appearing live; no reading becomes a
-                            // placeholder rather than zero-valued meters.
-                            if entry.running {
-                                Self.resourceReading(reading)
-                            }
-                        }
-                        .padding(.vertical, 2)
-                        // The reading arrives a beat after the row (the usage probe is async and
-                        // non-blocking), so fade it in rather than letting it pop the row taller.
-                        .animation(.easeInOut(duration: 0.28), value: reading)
-                    }
-                }
-                if !c.serviceEnabled {
-                    Text("The container service isn't available on this machine, so Nucleic "
-                        + "Control sessions can't run here.")
-                        .font(.caption2).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+    private func vmSection(
+        _ vms: [ControlVMEntry], searching: Bool, allEmpty: Bool
+    ) -> some View {
+        sectionTitle("vms", "Virtual Machines")
+        if vms.isEmpty {
+            row("vms.empty") {
+                emptyRow(
+                    symbol: "desktopcomputer",
+                    title: searching && !allEmpty ? "No VMs match this search" : "No VMs running")
+            }
+        } else {
+            ForEach(vms) { vm in
+                row("vm.\(vm.id)") {
+                    MacVMRow(vm: vm, onObserve: { observe(vm) }, onStop: { stop(vm) })
+                        .padding(.vertical, 3)
                 }
             }
-            .padding(.vertical, 4)
         }
     }
 
-    private func containerColor(_ c: ControlContainerInfo) -> Color {
-        if !c.serviceEnabled { return .secondary }
-        if c.running { return palette.success }
-        if c.exists { return palette.attention }
-        return .secondary
+    private func observe(_ vm: ControlVMEntry) {
+        guard let sessionID = vm.sessionID else { return }
+        store.openSessionID = sessionID
+        panels.revealVMMonitor()
     }
 
-    /// Trailing status for the generic placeholder row — the only case with no container to describe,
-    /// so it stays a plain lifecycle word.
-    private func containerStatusText(_ c: ControlContainerInfo) -> String {
-        if !c.serviceEnabled { return "Service off" }
-        if c.running { return "Running" }
-        if c.exists { return "Stopped" }
-        return "Not created"
+    private func stop(_ vm: ControlVMEntry) {
+        Task {
+            await store.stopControlVM(name: vm.name)
+            await store.refreshSystemsSnapshots()
+        }
+    }
+
+    // MARK: - Containers
+
+    @ViewBuilder
+    private func containerSection(
+        _ c: ControlContainerInfo, entries: [ControlContainerEntry], searching: Bool
+    ) -> some View {
+        sectionTitle("containers", "Containers")
+        // First-run acquisition: while the engine is pulling the kernel / runtime / sandbox image
+        // (the usual cause of a slow first session), show a labeled progress bar above the identity
+        // rows. Hidden under a search, where the column is answering a different question.
+        if !searching, let download = store.containerDownload {
+            row("containers.download") { DownloadBar(progress: download) }
+        }
+        if entries.isEmpty {
+            row("containers.empty") {
+                emptyRow(symbol: "shippingbox", title: emptyContainerTitle(c, searching: searching))
+            }
+        } else {
+            // One row per container: identity, then that box's OWN meters. With Agent Lifecycle
+            // Protection on there are several sandboxes with independent loads, so the meters have
+            // to ride each row rather than the section — a single pair under the list could only
+            // ever describe one of them.
+            ForEach(entries) { entry in
+                row("container.\(entry.id)") { containerRow(entry) }
+            }
+        }
+        if !c.serviceEnabled {
+            row("containers.unavailable") {
+                Text("The container service isn't available on this machine, so Nucleic "
+                    + "Control sessions can't run here.")
+                    .font(.caption2).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.bottom, 4)
+            }
+        }
+    }
+
+    /// The containers section's placeholder line — a search that matched nothing reads differently
+    /// from a machine with no sandbox materialized yet, and the latter still carries the sandbox's
+    /// own lifecycle word.
+    private func emptyContainerTitle(_ c: ControlContainerInfo, searching: Bool) -> String {
+        if !c.serviceEnabled { return "Container service off" }
+        if searching, !c.entries.isEmpty { return "No containers match this search" }
+        if c.exists { return "Control container stopped" }
+        return "No containers running"
+    }
+
+    /// One container: a status dot, its friendly type over the opaque (randomized) name, and the
+    /// per-box agent tally. Tapping reveals that box's CPU/RAM meters — a deliberate disclosure
+    /// rather than always-on chrome, since a Control machine can hold several sandboxes at once.
+    private func containerRow(_ entry: ControlContainerEntry) -> some View {
+        let reading = store.controlContainerUsageReadings[entry.logicalName]
+        let usage = Self.usageSample(from: reading)
+        let isStale = reading?.state == .stale
+        let isExpanded = expandedContainerIDs.contains(entry.id)
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Circle().fill(entry.running ? palette.success : palette.attention)
+                    .frame(width: 8, height: 8)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(entry.typeLabel).font(.callout).lineLimit(1)
+                    Text(entry.name).font(.caption2).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle)
+                }
+                Spacer(minLength: 8)
+                if usage != nil {
+                    Image(systemName: "chevron.right")
+                        .font(.caption2).foregroundStyle(.tertiary)
+                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                }
+                Text(Self.statusText(for: entry))
+                    .font(.caption2).foregroundStyle(.secondary)
+                    .help(Self.statusDetail(for: entry))
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                guard usage != nil else { return }
+                if isExpanded {
+                    expandedContainerIDs.remove(entry.id)
+                } else {
+                    expandedContainerIDs.insert(entry.id)
+                }
+            }
+            // CPU count and RAM allocation are intentionally not shown: nucleic-control containers
+            // auto-manage resources (allocated at the host maximum), so those figures are constant
+            // and uninformative. The live agent count rides the row above instead (see
+            // `statusText(for:)`); this real-time load meter remains, since it reflects actual
+            // usage rather than the fixed ceiling. Color-coded by load (green < 70%, amber 70–89%,
+            // red 90%+); a retained reading keeps its real values but is visibly dimmed and dated
+            // rather than silently reading as live.
+            if isExpanded, let usage {
+                VStack(alignment: .leading, spacing: 3) {
+                    VStack(spacing: 4) {
+                        ResourceMeter(label: "CPU", percent: usage.cpuPercent)
+                        ResourceMeter(
+                            label: "RAM", percent: usage.memoryPercent,
+                            detail: Self.memoryDetail(usage))
+                    }
+                    if isStale {
+                        Text(reading?.sampledAt.map { "Stale · \(Self.relative($0))" } ?? "Stale")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.leading, 14)
+                .opacity(isStale ? 0.55 : 1)
+                // A plain fade, not a move: sliding from the top edge draws the meters over the
+                // name row on the way in and out. The row's clip below turns the animated height
+                // change into a downward wipe, so the meters only ever paint inside the space the
+                // row has actually grown into.
+                .transition(.opacity)
+            } else if entry.running, usage == nil {
+                // No probe has landed (or the probe failed) — say so rather than offering a
+                // disclosure chevron that would open onto zero-valued meters.
+                Self.usageUnavailable
+            }
+        }
+        .padding(.vertical, 5)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .clipped()
+        .animation(.easeInOut(duration: 0.28), value: isExpanded)
+        // The reading arrives a beat after the row (the usage probe is async and non-blocking), so
+        // fade it in rather than letting it pop the row taller.
+        .animation(.easeInOut(duration: 0.28), value: reading)
+    }
+
+    private static func usageSample(
+        from reading: AppStore.ControlContainerUsageReading?
+    ) -> ContainerResourceSample? {
+        switch reading?.state {
+        case .some(.live), .some(.stale): reading?.sample
+        case .some(.unavailable), .none: nil
+        }
     }
 
     /// Trailing status for one container row, scoped to **that** box. "N active" counts the agent
@@ -284,61 +383,21 @@ struct SidebarControlPanel: View {
         return "\(gb(u.memoryUsedBytes)) / \(gb(u.memoryTotalBytes)) GB"
     }
 
-    @ViewBuilder
-    private static func resourceReading(_ reading: AppStore.ControlContainerUsageReading?) -> some View {
-        switch reading?.state {
-        case .some(.live):
-            if let usage = reading?.sample {
-                resourceMeters(usage)
-            } else {
-                usageUnavailable
-            }
-        case .some(.stale):
-            if let usage = reading?.sample {
-                resourceMeters(usage, isStale: true, sampledAt: reading?.sampledAt)
-            } else {
-                usageUnavailable
-            }
-        case .some(.unavailable), .none:
-            usageUnavailable
-        }
-    }
-
-    @ViewBuilder
-    private static func resourceMeters(
-        _ usage: ContainerResourceSample, isStale: Bool = false, sampledAt: Date? = nil
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            VStack(spacing: 4) {
-                ResourceMeter(label: "CPU", percent: usage.cpuPercent)
-                ResourceMeter(
-                    label: "RAM", percent: usage.memoryPercent,
-                    detail: Self.memoryDetail(usage))
-            }
-            if isStale {
-                Text(sampledAt.map { "Stale · \(Self.relative($0))" } ?? "Stale")
-                    .font(.caption2).foregroundStyle(.secondary)
-            }
-        }
-        .padding(.leading, 14)
-        .opacity(isStale ? 0.55 : 1)
-        .transition(.opacity.combined(with: .move(edge: .top)))
-    }
-
     private static var usageUnavailable: some View {
         Text("Usage unavailable")
             .font(.caption2).foregroundStyle(.secondary)
             .padding(.leading, 14)
-            .transition(.opacity.combined(with: .move(edge: .top)))
+            .transition(.opacity)
     }
 
     // MARK: - Autoship
 
     @ViewBuilder
     private func autoshipSection(_ entries: [AutoshipEntry]) -> some View {
-        section("Autoship") {
-            ForEach(entries) { e in
-                let v = autoshipVisual(e)
+        sectionTitle("autoship", "Autoship")
+        ForEach(entries) { e in
+            let v = autoshipVisual(e)
+            row("autoship.\(e.id)") {
                 ControlInfoRow(
                     symbol: v.symbol, tint: v.tint, title: e.title, subtitle: v.line,
                     onOpen: { open(e.id) })
@@ -385,15 +444,19 @@ struct SidebarControlPanel: View {
     @ViewBuilder
     private func locksSection(_ locks: LockQueueSnapshot) -> some View {
         if !store.deadlockedSessions.isEmpty {
+            // Already full-bleed with its own insets, so it goes in as a bare row.
             deadlockBanner
+                .sidebarPlainRow()
+                .id("control.locks.deadlock")
         }
         if !locks.files.isEmpty {
             // Files with sessions queued behind them are the ones that need attention, so
             // float them to the top; everything else keeps the snapshot's own order.
             let queued = locks.files.filter { !$0.waiters.isEmpty }
             let quiet = locks.files.filter { $0.waiters.isEmpty }
-            section("File locks") {
-                ForEach(queued + quiet) { lock in
+            sectionTitle("locks", "File locks")
+            ForEach(queued + quiet) { lock in
+                row("lock.\(lock.id)") {
                     FileLockCard(lock: lock, onOpen: open, onRelease: release)
                 }
             }
@@ -401,8 +464,9 @@ struct SidebarControlPanel: View {
         // Waiters with no predicted files won't appear under any file above; surface them here.
         let unfiled = locks.waiters.filter { $0.wantedFiles.isEmpty }
         if !unfiled.isEmpty {
-            section("Queued (no specific file)") {
-                ForEach(unfiled) { waiter in
+            sectionTitle("waiters", "Queued (no specific file)")
+            ForEach(unfiled) { waiter in
+                row("waiter.\(waiter.id)") {
                     WaiterCard(waiter: waiter, onOpen: open)
                 }
             }
@@ -429,9 +493,10 @@ struct SidebarControlPanel: View {
 
     @ViewBuilder
     private func activitySection(_ events: [GitInterceptorEvent]) -> some View {
-        section("Activity") {
-            ForEach(events) { e in
-                let failed = !e.succeeded
+        sectionTitle("activity", "Activity")
+        ForEach(events) { e in
+            let failed = !e.succeeded
+            row("activity.\(e.id)") {
                 ControlInfoRow(
                     symbol: failed ? "exclamationmark.triangle" : e.symbol,
                     tint: failed ? palette.attention : .secondary,
@@ -447,9 +512,10 @@ struct SidebarControlPanel: View {
 
     @ViewBuilder
     private func commandsSection(_ events: [CommandInterceptorEvent]) -> some View {
-        section("Commands") {
-            ForEach(events) { e in
-                let failed = !e.succeeded
+        sectionTitle("commands", "Commands")
+        ForEach(events) { e in
+            let failed = !e.succeeded
+            row("command.\(e.id)") {
                 ControlInfoRow(
                     symbol: failed ? "exclamationmark.triangle" : e.symbol,
                     tint: failed ? palette.attention : (e.isMutating ? palette.accent : .secondary),
@@ -487,13 +553,55 @@ struct SidebarControlPanel: View {
 
     // MARK: - Shared chrome + actions
 
-    @ViewBuilder
-    private func section(_ title: String, @ViewBuilder _ body: () -> some View) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title.uppercased())
-                .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
-            body()
+    // Every section is a run of ordinary List rows — a title row followed by its entries — rather
+    // than one tall row holding a VStack. The macOS sidebar List caches a row's intrinsic height
+    // and won't re-measure it, so a single row whose content grows (a section that starts empty and
+    // fills in on the next poll) would freeze at the height it was first measured at. Small rows
+    // that appear and disappear as whole rows never hit that.
+
+    /// A section's uppercase caption row. `topPadding` opens the gap between sections; the first
+    /// section passes a small value, since the header's divider already provides one.
+    private func sectionTitle(
+        _ id: String, _ title: String, topPadding: CGFloat = 12
+    ) -> some View {
+        Text(title.uppercased())
+            .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+            // Aligned with the session rows' content inset, like `SidebarPaneHeader`.
+            .padding(.horizontal, 8)
+            .padding(.top, topPadding).padding(.bottom, 1)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .sidebarPlainRow()
+            .id("control.section.\(id)")
+    }
+
+    /// One content row: the tab's 8pt content inset, stripped List chrome, and a Control-prefixed
+    /// identity so no row can collide with the Sessions tab's (all three tabs share one List).
+    private func row(_ id: String, @ViewBuilder _ content: () -> some View) -> some View {
+        content()
+            .padding(.horizontal, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .sidebarPlainRow()
+            .id("control.\(id)")
+    }
+
+    /// A quiet explanatory line — the empty-search and nothing-happening notes.
+    private func note(_ id: String, _ text: String) -> some View {
+        row(id) {
+            Text(text)
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 4).padding(.bottom, 8)
         }
+    }
+
+    /// A section's "nothing here" line, shaped like its entries so the column doesn't jump when
+    /// the first one arrives.
+    private func emptyRow(symbol: String, title: String) -> some View {
+        Label(title, systemImage: symbol)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func open(_ sessionID: SessionID) {
@@ -503,16 +611,18 @@ struct SidebarControlPanel: View {
     private func release(_ sessionID: SessionID) {
         Task {
             await store.forceReleaseLocks(sessionID)
-            snapshot = await store.controlSnapshot()
+            // Refresh the store-owned snapshot rather than a local copy, so the released lock
+            // disappears on this frame instead of on the polling loop's next tick.
+            await store.refreshSystemsSnapshots()
         }
     }
 
     private func releaseAll() {
-        guard let snapshot else { return }
+        guard let snapshot = store.systemsControlSnapshot else { return }
         let ids = holderIDs(snapshot)
         Task {
             for id in ids { await store.forceReleaseLocks(id) }
-            self.snapshot = await store.controlSnapshot()
+            await store.refreshSystemsSnapshots()
         }
     }
 }

@@ -4,8 +4,8 @@ import HydrangeaProtocol
 /// One parked mesh dispatch (mesh dispatch, durable queue): a chat the user asked to run on the
 /// mesh that couldn't be placed on any eligible runner right now, held on the dispatching host
 /// and retried when a runner comes online. Persists across relaunch.
-public struct MeshDispatchRecord: Sendable, Equatable {
-    /// The dispatch/row id (also the `requestID` of the eventual `startChat`).
+public struct MeshDispatchRecord: Codable, Sendable, Equatable {
+    /// Stable parked-work identity. It is never sent as the per-attempt `startChat` requestID.
     public let id: String
     /// This host's own project id for the chat's repo.
     public let projectID: ProjectID
@@ -29,9 +29,9 @@ public struct MeshDispatchRecord: Sendable, Equatable {
     }
 }
 
-/// Durable storage for the mesh-dispatch queue (the `mesh_dispatch` table, GRDB v28). A seam like
-/// `CastPersisting` so tests run it on the in-memory queue; accessed via `database as?
-/// MeshDispatchPersisting` so a store that doesn't implement it simply disables the offline queue.
+/// Durable storage for the mesh-dispatch queue. The node-owned file store is injected as a
+/// required dependency; the legacy GRDB implementation remains only as the verified rollback
+/// mirror during the migration window.
 public protocol MeshDispatchPersisting: Sendable {
     func enqueueMeshDispatch(_ record: MeshDispatchRecord) async throws
     func queuedMeshDispatches() async throws -> [MeshDispatchRecord]

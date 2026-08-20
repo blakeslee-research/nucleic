@@ -194,10 +194,10 @@ public sealed class BrokerServiceTests
     public async Task ImagePull_EmitsProgressNotificationsBeforeResult()
     {
         var lines = await RoundTrip(
-            """{"jsonrpc":"2.0","id":3,"method":"image.pull","params":{"ref":"ghcr.io/abkslm/hydrangeaos-agent:26.07"}}""");
+            """{"jsonrpc":"2.0","id":3,"method":"image.pull","params":{"ref":"ghcr.io/blakeslee-research/hydrangeaos-agent:26.07"}}""");
         Assert.Equal(3, lines.Count);
         Assert.Equal("image.pullProgress", lines[0].GetProperty("method").GetString());
-        Assert.Equal("ghcr.io/abkslm/hydrangeaos-agent:26.07",
+        Assert.Equal("ghcr.io/blakeslee-research/hydrangeaos-agent:26.07",
             lines[0].GetProperty("params").GetProperty("ref").GetString());
         Assert.Equal("done", lines[1].GetProperty("params").GetProperty("status").GetString());
         Result(lines[2]);  // the pull's own success response arrives after its progress

@@ -9,14 +9,7 @@ import NucleicProtocol
 /// disk cap and a rendezvous-hashed replica set (`docs/HYDRANGEA_SHARDING.md` §5, §7.3); at the user's
 /// altitude that reduces to a single role choice — "hold everything" for a storage-rich desktop, or
 /// "hold my share within a budget" for a laptop/phone.
-enum HydrangeaStorageMode: String, CaseIterable, Identifiable {
-    /// Keep a full set of the mesh's Copies on this Mac (desktop with ample storage).
-    case all
-    /// Keep only this Mac's assigned share, bounded by the disk budget (laptop/phone).
-    case optimize
-
-    var id: String { rawValue }
-
+extension HydrangeaStorageMode {
     var label: String {
         switch self {
         case .all: "All Copies"
@@ -49,14 +42,6 @@ enum HydrangeaSettings {
     // can't sit behind a feature flag, so there is nothing to read.
 
     static let storageModeKey = "nucleic.carbon.storageMode"
-
-    /// The persisted storage role, resolved with the same `.optimize` fallback the panes use —
-    /// one accessor so launch seeding (`NucleicApp`) and the Settings pane's pushes agree on
-    /// what "unset" means (it gates `SessionStorageCompressionPolicy.resolvedInterval`).
-    static var storedStorageMode: HydrangeaStorageMode {
-        HydrangeaStorageMode(
-            rawValue: UserDefaults.standard.string(forKey: storageModeKey) ?? "") ?? .optimize
-    }
 
     static let diskCapGiBKey = "nucleic.carbon.diskCapGiB"
     static let diskCapGiBDefault = 2
@@ -123,8 +108,6 @@ final class HydrangeaViewerWindowController: NSObject, NSWindowDelegate {
 
 struct HydrangeaViewerView: View {
     @Environment(AppStore.self) private var store
-    @AppStorage(HydrangeaSettings.storageModeKey) private var storageModeRaw = HydrangeaStorageMode.optimize.rawValue
-    @AppStorage(HydrangeaSettings.diskCapGiBKey) private var diskCapGiB = HydrangeaSettings.diskCapGiBDefault
 
     /// The live store snapshot, polled rather than observed: it comes from an actor
     /// (`HydrangeaShardStore`) plus the sync coordinator's gossip, neither of which is observable
@@ -133,8 +116,10 @@ struct HydrangeaViewerView: View {
     @State private var snapshot: HydrangeaStoreSnapshot?
 
     private var storageMode: HydrangeaStorageMode {
-        HydrangeaStorageMode(rawValue: storageModeRaw) ?? .optimize
+        store.hydrangeaSettings.storageMode
     }
+
+    private var diskCapGiB: Int { store.hydrangeaSettings.diskCapGiB }
 
     /// Other mesh members that can hold Copies — Macs and runners only, never phones
     /// (spec §2: phones are never Hydrangea members). Same filter `hydrangeaStoreSnapshot` uses, so

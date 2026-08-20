@@ -1,11 +1,58 @@
 import Foundation
 import NucleicProtocol
 
-/// Internal ownership choice, snapshotted when the node is constructed. The app integration
-/// derives this once from its launch-snapshotted rollout selector.
-enum HydrangeaNodeClientOwnership: Sendable, Equatable {
-    case compatibilityHook
-    case nodeOwned
+/// Permanent transfer transport. It binds directly to the currently committed node client and
+/// never calls through the legacy selector helper.
+actor HydrangeaNodeTransferTransport: HydrangeaTransferTransport {
+    private struct Generation {
+        let id: UInt64
+        let runtime: any HydrangeaPeerClientRuntime
+    }
+
+    private var generation: Generation?
+    private var openGenerations: [String: Generation] = [:]
+
+    func install(runtime: any HydrangeaPeerClientRuntime, generationID: UInt64) {
+        generation = Generation(id: generationID, runtime: runtime)
+    }
+
+    func retire(generationID: UInt64) async {
+        guard generation?.id == generationID else { return }
+        generation = nil
+        let retiring = openGenerations.filter { $0.value.id == generationID }
+        for (deviceID, generation) in retiring {
+            openGenerations[deviceID] = nil
+            await generation.runtime.closeTransferChannel(to: deviceID)
+        }
+    }
+
+    func openChannel(to deviceID: String) async -> (any TransferChannel)? {
+        if let stale = openGenerations.removeValue(forKey: deviceID) {
+            await stale.runtime.closeTransferChannel(to: deviceID)
+        }
+        guard let current = generation else { return nil }
+        let peers = await current.runtime.presences()
+        guard generation?.id == current.id,
+              let peer = peers.first(where: { $0.deviceID == deviceID }),
+              peer.connected,
+              peer.kind.canOwnSessions,
+              peer.canReceiveSessionTransfer,
+              await current.runtime.canTransfer(to: deviceID),
+              generation?.id == current.id
+        else { return nil }
+        let channel = await current.runtime.openTransferChannel(to: deviceID)
+        guard generation?.id == current.id else {
+            if channel != nil { await current.runtime.closeTransferChannel(to: deviceID) }
+            return nil
+        }
+        if channel != nil { openGenerations[deviceID] = current }
+        return channel
+    }
+
+    func closeTransferChannel(to deviceID: String) async {
+        guard let opened = openGenerations.removeValue(forKey: deviceID) else { return }
+        await opened.runtime.closeTransferChannel(to: deviceID)
+    }
 }
 
 /// The node-facing subset of `PeerClient`. Keeping the concrete actor behind this seam lets the
@@ -73,7 +120,8 @@ protocol HydrangeaPeerClientRuntime: Sendable {
         afterSeq: UInt64,
         from deviceID: String
     ) async -> AsyncStream<PeerClient.TranscriptFetchUpdate>
-    func openCompatibilityTransferChannel(
+    func canTransfer(to deviceID: String) async -> Bool
+    func openTransferChannel(
         to deviceID: String
     ) async -> (any TransferChannel)?
     func closeTransferChannel(to deviceID: String) async
@@ -202,7 +250,10 @@ private struct HydrangeaLivePeerClientRuntime: HydrangeaPeerClientRuntime {
     ) async -> AsyncStream<PeerClient.TranscriptFetchUpdate> {
         await client.fetchTranscript(sessionID, afterSeq: afterSeq, from: deviceID)
     }
-    func openCompatibilityTransferChannel(
+    func canTransfer(to deviceID: String) async -> Bool {
+        await client.canTransfer(to: deviceID)
+    }
+    func openTransferChannel(
         to deviceID: String
     ) async -> (any TransferChannel)? {
         await client.openTransferChannel(to: deviceID)
@@ -363,6 +414,12 @@ struct HydrangeaPathMonitorFactory: Sendable {
 /// Private app migration ports for data ownership that intentionally remains outside 2b.
 protocol HydrangeaNodeCastMigrationPort: Sendable {
     func subscriptionCursors() async -> [CastCursor]
+    func runnerPresenceSnapshot() async -> [String: RunnerPresence]
+    func publishRunnerPresence(_ presence: RunnerPresence) async
+    func queuedDispatchContexts() async -> [HydrangeaQueuedDispatchContext]
+    func didResolveQueuedDispatches(
+        _ resolutions: [HydrangeaQueuedDispatchResolution]
+    ) async
     func ingest(_ event: PeerClient.PeerCastEvent, from deviceID: String) async
 }
 
@@ -377,6 +434,12 @@ protocol HydrangeaNodeRevertMigrationPort: Sendable {
 
 private struct HydrangeaNoopNodeCastMigrationPort: HydrangeaNodeCastMigrationPort {
     func subscriptionCursors() async -> [CastCursor] { [] }
+    func runnerPresenceSnapshot() async -> [String: RunnerPresence] { [:] }
+    func publishRunnerPresence(_ presence: RunnerPresence) async {}
+    func queuedDispatchContexts() async -> [HydrangeaQueuedDispatchContext] { [] }
+    func didResolveQueuedDispatches(
+        _ resolutions: [HydrangeaQueuedDispatchResolution]
+    ) async {}
     func ingest(_ event: PeerClient.PeerCastEvent, from deviceID: String) async {}
 }
 
@@ -393,12 +456,16 @@ struct HydrangeaNodeClientDependencies: Sendable {
     var peerRuntimeFactory: HydrangeaPeerRuntimeFactory = .live
     var discoveryFactory: HydrangeaLANDiscoveryFactory = .live
     var pathMonitorFactory: HydrangeaPathMonitorFactory = .live
-    var credentialTombstones: CredentialTombstoneStore = CredentialTombstoneStore()
     var intelligenceProfile: IntelligenceWorkerProfile?
     var castMigrationPort: any HydrangeaNodeCastMigrationPort =
         HydrangeaNoopNodeCastMigrationPort()
     var revertMigrationPort: any HydrangeaNodeRevertMigrationPort =
         HydrangeaNoopNodeRevertMigrationPort()
+    /// Borrowed, never constructed (HYDRANGEA_SDK_DESIGN §3.2): the app owns the single
+    /// `TranscriptMirrorStore` for the process lifetime and hands it in only when the node is to
+    /// own mirroring. `nil` — the default — means no mirror policy is constructed for the
+    /// generation at all, so mirroring stays exactly where it is.
+    var mirrorStore: TranscriptMirrorStore?
 
     static let live = HydrangeaNodeClientDependencies()
 }

@@ -14,18 +14,35 @@ import Foundation
 /// The transfer protocol has its own format version, independent of `SyncProtocol.version`
 /// (which stays 1): the destination rejects an offer whose `formatVersion` it can't handle.
 public enum SessionTransferFormat {
-    public static let version = 1
+    public static let version = 2
 }
 
 /// Which piece of a transfer a chunk stream carries. Each item is streamed as `chunkCount`
 /// ordered `transferChunk`s and verified whole against its `sha256` at the destination.
-public enum TransferItemKind: String, Sendable, Codable, CaseIterable {
+public struct TransferItemKind: RawRepresentable, Sendable, Codable, Equatable, Hashable, CaseIterable {
+    public let rawValue: String
+
+    public init(rawValue: String) { self.rawValue = rawValue }
+
     /// The git bundle for the session's branch (`git bundle create … <branch> ^<haveSHAs>`).
-    case bundle
+    public static let bundle = Self(rawValue: "bundle")
     /// Our append-only JSONL transcript (the UI's source of truth).
-    case transcript
+    public static let transcript = Self(rawValue: "transcript")
     /// The native agent transcript (`claude --resume` history) — best-effort memory carry.
-    case nativeTranscript
+    public static let nativeTranscript = Self(rawValue: "nativeTranscript")
+    /// An opaque, backend-versioned payload identified by `TransferChunk.itemID`.
+    public static let backendPayload = Self(rawValue: "backendPayload")
+
+    public static let allCases: [Self] = [.bundle, .transcript, .nativeTranscript, .backendPayload]
+
+    public init(from decoder: Decoder) throws {
+        rawValue = try decoder.singleValueContainer().decode(String.self)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
 }
 
 /// Why a session can't be transferred, shared by the source-side classifier (which shows the
@@ -62,12 +79,17 @@ public struct TransferRejectReason: RawRepresentable, Sendable, Codable, Equatab
     public static let versionMismatch = TransferRejectReason(rawValue: "versionMismatch")
     /// The destination doesn't support this transfer format version.
     public static let unsupportedFormat = TransferRejectReason(rawValue: "unsupportedFormat")
+    /// Transfer support is unavailable for the destination's current runtime profile.
+    public static let transferUnavailable = TransferRejectReason(rawValue: "transferUnavailable")
     /// A transfer for this session is already in progress on the destination.
     public static let alreadyTransferring = TransferRejectReason(rawValue: "alreadyTransferring")
     /// A hash check failed or a git operation errored during staging.
     public static let verificationFailed = TransferRejectReason(rawValue: "verificationFailed")
     /// The destination hit an unexpected internal error.
     public static let internalError = TransferRejectReason(rawValue: "internalError")
+
+    public static let unsupportedFormatSourceMessage =
+        "Update Nucleic on the destination Mac, then try the transfer again."
 
     /// User-facing text.
     public var message: String {
@@ -89,6 +111,54 @@ public struct TransferRejectReason: RawRepresentable, Sendable, Codable, Equatab
         case .internalError: "The other Mac hit an error importing the session."
         default: "This session can't be transferred (\(rawValue))."
         }
+    }
+}
+
+/// One backend-owned payload advertised outside `TransferOffer.knownItems`, so a v1 peer can
+/// decode the complete v2 offer before rejecting its format version.
+public struct TransferBackendPayloadDescriptor: Sendable, Codable, Equatable {
+    public let itemID: String
+    public let backendID: BackendID
+    public let payloadVersion: Int
+    public let metadata: Data
+    public let restoresBackendSession: Bool
+    public let byteCount: Int
+    public let sha256: String
+    public let chunkCount: Int
+
+    public init(
+        itemID: String, backendID: BackendID, payloadVersion: Int, metadata: Data,
+        restoresBackendSession: Bool, byteCount: Int, sha256: String, chunkCount: Int
+    ) {
+        self.itemID = itemID
+        self.backendID = backendID
+        self.payloadVersion = payloadVersion
+        self.metadata = metadata
+        self.restoresBackendSession = restoresBackendSession
+        self.byteCount = byteCount
+        self.sha256 = sha256
+        self.chunkCount = chunkCount
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case itemID, backendID, payloadVersion, metadata, restoresBackendSession
+        case byteCount, sha256, chunkCount
+    }
+}
+
+/// Resume cursor for one opaque backend payload. `nextChunkIndex == chunkCount` means the
+/// destination already holds and verified the complete payload.
+public struct TransferBackendPayloadResume: Sendable, Codable, Equatable {
+    public let itemID: String
+    public let nextChunkIndex: Int
+
+    public init(itemID: String, nextChunkIndex: Int) {
+        self.itemID = itemID
+        self.nextChunkIndex = nextChunkIndex
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case itemID, nextChunkIndex
     }
 }
 
@@ -246,12 +316,16 @@ public struct TransferOffer: Sendable, Codable, Equatable {
     /// Descriptors known at offer time (transcript, optional native transcript). The bundle's is
     /// finalized post-accept and travels with its chunks.
     public let knownItems: [TransferItemDescriptor]
+    /// Opaque v2 payload descriptors. Kept outside `knownItems` so a v1 enum decoder never sees
+    /// `.backendPayload` while eagerly decoding an offer it will reject at the format gate.
+    public let backendPayloadItems: [TransferBackendPayloadDescriptor]
 
     public init(
         transferID: String, formatVersion: Int = SessionTransferFormat.version,
         record: SessionTransferRecord, project: ProjectDescriptor,
         transcriptHeaderVersion: Int, availableBaseSHAs: [String],
-        knownItems: [TransferItemDescriptor]
+        knownItems: [TransferItemDescriptor],
+        backendPayloadItems: [TransferBackendPayloadDescriptor] = []
     ) {
         self.transferID = transferID
         self.formatVersion = formatVersion
@@ -260,6 +334,39 @@ public struct TransferOffer: Sendable, Codable, Equatable {
         self.transcriptHeaderVersion = transcriptHeaderVersion
         self.availableBaseSHAs = availableBaseSHAs
         self.knownItems = knownItems
+        self.backendPayloadItems = backendPayloadItems
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case transferID, formatVersion, record, project, transcriptHeaderVersion
+        case availableBaseSHAs, knownItems, backendPayloadItems
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        transferID = try c.decode(String.self, forKey: .transferID)
+        formatVersion = try c.decode(Int.self, forKey: .formatVersion)
+        record = try c.decode(SessionTransferRecord.self, forKey: .record)
+        project = try c.decode(ProjectDescriptor.self, forKey: .project)
+        transcriptHeaderVersion = try c.decode(Int.self, forKey: .transcriptHeaderVersion)
+        availableBaseSHAs = try c.decode([String].self, forKey: .availableBaseSHAs)
+        knownItems = try c.decode([TransferItemDescriptor].self, forKey: .knownItems)
+        backendPayloadItems =
+            try c.decodeIfPresent([TransferBackendPayloadDescriptor].self, forKey: .backendPayloadItems) ?? []
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(transferID, forKey: .transferID)
+        try c.encode(formatVersion, forKey: .formatVersion)
+        try c.encode(record, forKey: .record)
+        try c.encode(project, forKey: .project)
+        try c.encode(transcriptHeaderVersion, forKey: .transcriptHeaderVersion)
+        try c.encode(availableBaseSHAs, forKey: .availableBaseSHAs)
+        try c.encode(knownItems, forKey: .knownItems)
+        if !backendPayloadItems.isEmpty {
+            try c.encode(backendPayloadItems, forKey: .backendPayloadItems)
+        }
     }
 }
 
@@ -280,21 +387,30 @@ public struct TransferAccept: Sendable, Codable, Equatable {
     /// an older destination never claims one; an older source ignores the field and streams
     /// everything (the destination's chunk path tolerates the redundant item).
     public let alreadyHaveItems: [TransferItemKind]
+    /// Per-item cursors for opaque payloads, separate from the frozen legacy dictionary shape.
+    public let backendPayloadResume: [TransferBackendPayloadResume]
+    /// Opaque items the destination deliberately will not host.
+    public let skippedBackendPayloadItemIDs: [String]
 
     public init(
         transferID: String, resolvedProjectID: ProjectID,
         haveSHAs: [String], resumeFrom: [TransferItemKind: Int] = [:],
-        alreadyHaveItems: [TransferItemKind] = []
+        alreadyHaveItems: [TransferItemKind] = [],
+        backendPayloadResume: [TransferBackendPayloadResume] = [],
+        skippedBackendPayloadItemIDs: [String] = []
     ) {
         self.transferID = transferID
         self.resolvedProjectID = resolvedProjectID
         self.haveSHAs = haveSHAs
         self.resumeFrom = resumeFrom
         self.alreadyHaveItems = alreadyHaveItems
+        self.backendPayloadResume = backendPayloadResume.sorted { $0.itemID < $1.itemID }
+        self.skippedBackendPayloadItemIDs = skippedBackendPayloadItemIDs
     }
 
     private enum CodingKeys: String, CodingKey {
         case transferID, resolvedProjectID, haveSHAs, resumeFrom, alreadyHaveItems
+        case backendPayloadResume, skippedBackendPayloadItemIDs
     }
 
     public init(from decoder: Decoder) throws {
@@ -306,6 +422,27 @@ public struct TransferAccept: Sendable, Codable, Equatable {
         // Additive (mirror adoption) — absent from an older destination's accept.
         alreadyHaveItems =
             try c.decodeIfPresent([TransferItemKind].self, forKey: .alreadyHaveItems) ?? []
+        backendPayloadResume = try c.decodeIfPresent(
+            [TransferBackendPayloadResume].self, forKey: .backendPayloadResume)?.sorted {
+                $0.itemID < $1.itemID
+            } ?? []
+        skippedBackendPayloadItemIDs =
+            try c.decodeIfPresent([String].self, forKey: .skippedBackendPayloadItemIDs) ?? []
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(transferID, forKey: .transferID)
+        try c.encode(resolvedProjectID, forKey: .resolvedProjectID)
+        try c.encode(haveSHAs, forKey: .haveSHAs)
+        try c.encode(resumeFrom, forKey: .resumeFrom)
+        try c.encode(alreadyHaveItems, forKey: .alreadyHaveItems)
+        if !backendPayloadResume.isEmpty {
+            try c.encode(backendPayloadResume, forKey: .backendPayloadResume)
+        }
+        if !skippedBackendPayloadItemIDs.isEmpty {
+            try c.encode(skippedBackendPayloadItemIDs, forKey: .skippedBackendPayloadItemIDs)
+        }
     }
 }
 
@@ -336,10 +473,12 @@ public struct TransferChunk: Sendable, Codable, Equatable {
     public let chunkCount: Int
     public let sha256: String
     public let data: Data
+    /// Required for `.backendPayload`; omitted for every legacy item kind.
+    public let itemID: String?
 
     public init(
         transferID: String, kind: TransferItemKind, chunkIndex: Int,
-        chunkCount: Int, sha256: String, data: Data
+        chunkCount: Int, sha256: String, data: Data, itemID: String? = nil
     ) {
         self.transferID = transferID
         self.kind = kind
@@ -347,6 +486,33 @@ public struct TransferChunk: Sendable, Codable, Equatable {
         self.chunkCount = chunkCount
         self.sha256 = sha256
         self.data = data
+        self.itemID = itemID
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case transferID, kind, chunkIndex, chunkCount, sha256, data, itemID
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        transferID = try c.decode(String.self, forKey: .transferID)
+        kind = try c.decode(TransferItemKind.self, forKey: .kind)
+        chunkIndex = try c.decode(Int.self, forKey: .chunkIndex)
+        chunkCount = try c.decode(Int.self, forKey: .chunkCount)
+        sha256 = try c.decode(String.self, forKey: .sha256)
+        data = try c.decode(Data.self, forKey: .data)
+        itemID = try c.decodeIfPresent(String.self, forKey: .itemID)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(transferID, forKey: .transferID)
+        try c.encode(kind, forKey: .kind)
+        try c.encode(chunkIndex, forKey: .chunkIndex)
+        try c.encode(chunkCount, forKey: .chunkCount)
+        try c.encode(sha256, forKey: .sha256)
+        try c.encode(data, forKey: .data)
+        try c.encodeIfPresent(itemID, forKey: .itemID)
     }
 }
 
@@ -356,10 +522,35 @@ public struct TransferChunkAck: Sendable, Codable, Equatable {
     public let transferID: String
     public let kind: TransferItemKind
     public let chunkIndex: Int
+    /// Echoes the opaque descriptor ID; omitted for every legacy item kind.
+    public let itemID: String?
 
-    public init(transferID: String, kind: TransferItemKind, chunkIndex: Int) {
+    public init(
+        transferID: String, kind: TransferItemKind, chunkIndex: Int, itemID: String? = nil
+    ) {
         self.transferID = transferID
         self.kind = kind
         self.chunkIndex = chunkIndex
+        self.itemID = itemID
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case transferID, kind, chunkIndex, itemID
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        transferID = try c.decode(String.self, forKey: .transferID)
+        kind = try c.decode(TransferItemKind.self, forKey: .kind)
+        chunkIndex = try c.decode(Int.self, forKey: .chunkIndex)
+        itemID = try c.decodeIfPresent(String.self, forKey: .itemID)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(transferID, forKey: .transferID)
+        try c.encode(kind, forKey: .kind)
+        try c.encode(chunkIndex, forKey: .chunkIndex)
+        try c.encodeIfPresent(itemID, forKey: .itemID)
     }
 }

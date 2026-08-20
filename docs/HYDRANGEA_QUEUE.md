@@ -4,6 +4,8 @@
 > (`MeshDispatchScorer` / `RunnerPresence` casts / the durable `mesh_dispatch` queue) and the
 > session-transfer engine (mesh P5). All wire changes are **field-additive** — no new
 > `ClientMsg`/`HostMsg` tags, no new capability flags, `SyncProtocol.version` stays 1.
+> (Superseded by HYDRANGEA_SDK_DESIGN.md §7.2: version bumps to 2 with supported-version
+> negotiation at the `hydrangea*` wire cutover.)
 > Builds green: macOS (`NucleicApp`, `nucleicd`), iOS (xcodebuild), Linux (`nucleicd` +
 > `NucleicProtocolTests` in a `swift:6.3-bookworm` container). Suites: `MeshDispatchScorerTests`
 > (rebalance contracts), `WireMessageTests` (Hydrangea wire + legacy tolerance),
@@ -43,6 +45,32 @@ currently available on the user's Hydrangea mesh, under two invariants:
   device. The target persists it on the session (`session.covalence_origin_device_id`, GRDB v29)
   — non-nil is what makes a session **Hydrangea-managed**.
 
+**Dispatch is a node surface (amended 2026-08-16, Hydrangea Phase 6).** On a Mac the acknowledged
+arm above no longer terminates in `AppStore`: the inbound frame is re-pointed at the node, which
+owns ranking, parking, the drain and the presence republish, and calls back into the app through a
+dispatch delegate for the actual chat start and the presence card. `AppStore.dispatchChatToMesh`
+and the legacy drain remained reachable as the rollback arm, chosen by the node-rollout selector.
+Both arms emitted the same feed events and shared the same idempotency window, so everything
+described above still reads true from the outside. *(Amended 2026-08-18: past tense. Selector
+retirement deleted the node-rollout selector and this app-side rollback arm together —
+`AppStore.dispatchChatToMesh` and the legacy drain are gone and the node path is unconditional, so
+there is only one arm now. There is no runtime dispatch rollback; rollback is `git revert` of the
+retirement commits. The GRDB `mesh_dispatch` arm in §5 is a different, surviving mechanism. See
+HYDRANGEA_SDK_DESIGN.md §9.1.)*
+
+**The "Accept Hydrangea-dispatched chats" toggle gates mesh dispatch only.** It is consulted on the
+acknowledged (requestID-bearing) path and nowhere else. A chat-start frame *without* a requestID is
+the phone/peer **remote-control** feature — "start a chat on that Mac" — which is a different
+bridge method, a different delegate, and is deliberately **not** gated by this toggle. Turning
+dispatch off does not stop you starting a chat on your own Mac from your phone.
+
+**Record id ≠ requestID.** A parked row's record id is the *queue record's* identity — minted when
+the job parks, used for viewer removal and for dedupe inside the queue. The dispatch `requestID` is
+the *correlation* identity carried on the wire and matched against the target's 600 s idempotency
+window. They are independent by design: a retry of a parked job **reuses the original requestID**,
+so a target that already ran it answers from its cache instead of starting a second chat, while the
+record id stays constant across every retry attempt.
+
 ## 3. Between-turn rebalancing (the queue's scheduler)
 
 The session's current **owner** is the scheduler (only it holds the controller, so there is no
@@ -70,6 +98,17 @@ The move is `AppStore.moveSession` — the existing transfer engine (quiesce, gi
 `haveSHAs`, 2PC, tombstone-before-commit, relaunch recovery). `SessionTransferRecord.
 hydrangeaOriginDeviceID` (additive) rides the offer, so the **new owner inherits the management
 duty** and keeps rebalancing/excluding the origin.
+
+**A committed-but-unconfirmed transfer counts as MOVED, not failed.** The 2PC transfer can commit
+on the destination and then lose the acknowledgement on the way back. The scheduler treats that
+outcome as a **successful move with the ack pending**: the session is recorded as gone to the
+picked host, the transcript says so, and the origin does not retry it. Retrying is the dangerous
+reading — the destination is already running the session, so a second move would either fight the
+single-writer invariant or resurrect a session that has moved on. Relatedly, the per-session 120 s
+cooldown is stamped **before** the transfer is attempted, not after it returns, so a crash anywhere
+inside the transfer still leaves the cooldown on disk and the sweep cannot re-attack the same
+session the moment the app relaunches. Both behaviors are pinned by test on the app arm and the
+node arm alike.
 
 ## 4. Casting keeps the transcript everywhere (cheap moves)
 
@@ -102,6 +141,34 @@ on every Mac. Hydrangea leverages that at transfer time — the transcript analo
 No exhaustive-switch churn anywhere (no new envelope tags), which is what kept this change
 compact.
 
+**Persistence delta, amended 2026-08-16 (Hydrangea Phase 6).** The parked queue's durable home
+moved out of GRDB and into the node's own store: `<durability store root>/hydrangea/dispatch/
+queue.json`, a single small JSON envelope (`version`, `records`, `deletionTombstones`,
+`pendingLegacyOperations`, format **version 1**) replaced atomically on every mutation. Nothing on
+the *wire* changed with it — every row of the table above still holds, no envelope tag or
+capability flag was added, and this is not what bumps `SyncProtocol.version`.
+
+**Schema note.** The GRDB `mesh_dispatch` table (migration **v28**, cited in §2) is **neither
+dropped nor migrated**: it is left intact and readable as the rollback arm, and kept current by a
+verified dual-write. *(Amended 2026-08-18: this sentence used to bound the dual-write "for as long
+as the rollout selector can still choose the legacy arm". That bound is void — the
+`HydrangeaNodeRollout` selector was deleted at selector retirement (HYDRANGEA_SDK_DESIGN.md §9.1) —
+but the table and the dual-write are **not**. They are Phase 7's **data**-rollback arm, a different
+mechanism from the selector's deleted code-rollback arms, and they survive untouched:
+`DualWriteMeshDispatchStore` is still constructed at `AppStore.swift:2996`.)* The other
+GRDB versions this document cites are unaffected — v29 added `covalence_origin_device_id` (the
+`Session.hydrangeaOriginDeviceID` row above) and v30 only renamed that column's family; neither
+concerns the queue table. Moving the existing parked rows into `queue.json` is a **copy, never a
+move**: it is idempotent under a persisted marker and refuses to mark itself complete, or to serve
+reads, on any row-count or content mismatch.
+
+**The queue is an insert/delete set — it never updates a record in place.** A parked job is
+inserted once; a retry does not rewrite it; the only ways out are landing and viewer removal, both
+deletions. Deletions leave tombstones, so a re-import or a stale legacy row cannot resurrect a job
+that already ran. That discipline is what lets the whole queue be one rewritten file instead of a
+table with a mutation history, and it is why the record type needed only a `Codable` promotion to
+become its own durable format.
+
 ## 6. Honesty notes / limits
 
 - **Load signal is coarse**: `RunnerPresence.activeSessionCount / maxConcurrent` (Macs report
@@ -116,6 +183,13 @@ compact.
   chat (ignores the origin field); an old destination just receives the full transcript
   stream; an old source streams a transcript the destination already adopted (harmlessly
   acked as duplicates).
+- **A crash mid-drain can duplicate one dispatch.** The drain deletes a parked record only after
+  the target acknowledges the start, so a crash in the window between "target started the chat"
+  and "record deleted" leaves the job parked and it is retried on relaunch. The retry reuses the
+  original requestID, so a target still inside its 600 s idempotency window answers from cache and
+  no second chat appears — but a target that has passed that window, or has itself restarted, will
+  start the chat twice. The window is narrow and the failure is visible rather than silent, so it
+  is an accepted limit rather than something closed with a second commit protocol over the queue.
 - The queued (parked) dispatch is durable on Macs only; a phone with zero reachable hosts
   reports "No Hydrangea host can take this chat" rather than parking (its host connections are
   the queue's substrate — a follow-up could park in `CastCache`-style local storage).
@@ -178,6 +252,13 @@ How it relates to the queue's rules — deliberately different on each point:
   *clear purpose only* — an active or pending lease whose co-location gain crosses the
   path-quality threshold (reducing virtualization/container latency), never the ordinary
   load margin — under every §3 gate, with the move surfaced in the transcript.
+
+*(Amended 2026-08-16: §6's "durable on Macs only" limit was a GRDB dependency, and Phase 6 removed
+it — the parked queue is now a JSON file under the node's durability root, so any member with a
+writable store can park and drain, including the headless and non-app members this section
+contemplates as environment servers. The phone's behavior is unchanged for now — it still reports
+"No Hydrangea host can take this chat" rather than parking — because it does not keep a durability
+root, not because the queue needs a database.)*
 
 Full design — broker seam, lease shape, the mesh file service, computer-use in v1, honesty
 notes — lives in [HYDRANGEA_RUNNER.md](HYDRANGEA_RUNNER.md) §4.1 (work-queue item §0.2/9).

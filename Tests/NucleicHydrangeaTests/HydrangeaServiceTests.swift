@@ -113,6 +113,29 @@ struct HydrangeaServiceTests {
     }
 
     @MainActor
+    @Test func nodeSettingsReconfigureTheLiveSnapshotCadence() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let service = makeService(f)
+        let session = try await makeSession(f)
+        let startedAt = Date(timeIntervalSince1970: 1_800_000_000)
+
+        await service.tick(sessions: [session], now: startedAt)
+        let key = HydrangeaStreamKey(
+            projectUUID: projectUUID, stream: .worktreeSnapshot, sessionID: "svc-1")
+        let first = await service.store.heads(projectUUID: projectUUID)[key]
+
+        service.updateSnapshotInterval(45)
+        #expect(service.snapshotInterval == 45)
+        try f.write("work.txt", "settings-driven cadence\n", in: f.sessionWT)
+        await service.tick(sessions: [session], now: startedAt.addingTimeInterval(30))
+        #expect(await service.store.heads(projectUUID: projectUUID)[key] == first)
+
+        await service.tick(sessions: [session], now: startedAt.addingTimeInterval(46))
+        #expect(await service.store.heads(projectUUID: projectUUID)[key] != first)
+    }
+
+    @MainActor
     @Test func localOnlyProjectDetectedAndProducesWholeGraphChain() async throws {
         let f = try await makeFixture()  // no origin remote ⇒ localOnly (D9)
         defer { try? FileManager.default.removeItem(at: f.root) }

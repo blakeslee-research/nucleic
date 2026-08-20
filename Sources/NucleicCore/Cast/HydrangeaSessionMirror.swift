@@ -82,22 +82,17 @@ public struct PendingHydrangeaDispatch: Sendable, Identifiable, Equatable {
 
 /// `UserDefaults`-backed table of `HydrangeaSessionMirror` records — the same persistence tier the
 /// mesh already trusts for the credential tombstones and Git identity bundle, present on macOS and
-/// Linux alike, with an injectable suite so tests stay hermetic.
-public struct HydrangeaSessionMirrorStore: Sendable {
+/// Linux alike, with an injected defaults instance so tests stay hermetic.
+public struct HydrangeaSessionMirrorStore: @unchecked Sendable {
     public static let defaultsKey = "nucleic.covalenceSessionMirror"
     /// A cached row this stale is dropped even if its runner never reconnects to correct it — long
     /// enough to survive an overnight quit, short enough that a reaped runner's ghosts don't linger.
     public static let staleTTL: TimeInterval = 7 * 24 * 60 * 60
 
-    private let suiteName: String?
+    private let defaults: UserDefaults
 
-    /// `suiteName` overrides the standard defaults domain (tests only).
-    public init(suiteName: String? = nil) {
-        self.suiteName = suiteName
-    }
-
-    private var defaults: UserDefaults {
-        suiteName.flatMap(UserDefaults.init(suiteName:)) ?? .standard
+    public init(defaults: UserDefaults) {
+        self.defaults = defaults
     }
 
     /// Every mirrored row on file.

@@ -66,6 +66,83 @@ struct KnowledgeGraphSimulationTests {
         return sim
     }
 
+    /// Three unrelated groups plus two loose entities, the shape a real project's graph has.
+    private func clustered() -> KnowledgeGraphSnapshot {
+        var nodes: [KnowledgeGraphSnapshot.Node] = []
+        var edges: [KnowledgeGraphSnapshot.Edge] = []
+        for group in ["alpha", "beta", "gamma"] {
+            nodes.append(node("\(group)-hub", relations: 5))
+            for i in 0..<5 {
+                nodes.append(node("\(group)-\(i)", relations: i == 4 ? 2 : 1))
+                edges.append(edge("\(group)-hub", "\(group)-\(i)"))
+            }
+            edges.append(edge("\(group)-4", "\(group)-0", "leans_on"))
+        }
+        nodes.append(node("Loose"))
+        nodes.append(node("AlsoLoose"))
+        return snapshot(nodes, edges)
+    }
+
+    private func disc(
+        _ prefix: String, in positions: [String: KnowledgeGraphPoint]
+    ) -> (center: KnowledgeGraphPoint, radius: Double) {
+        let members = positions.filter { $0.key.hasPrefix(prefix) }.map(\.value)
+        #expect(members.count == 6)
+        let center = KnowledgeGraphPoint(
+            x: members.reduce(0) { $0 + $1.x } / Double(max(members.count, 1)),
+            y: members.reduce(0) { $0 + $1.y } / Double(max(members.count, 1)))
+        return (center, members.reduce(0.0) { max($0, distance($1, center)) })
+    }
+
+    private func distance(_ a: KnowledgeGraphPoint, _ b: KnowledgeGraphPoint) -> Double {
+        ((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y)).squareRoot()
+    }
+
+    // MARK: - Clusters
+
+    /// Gravity pulls each *group's* middle toward the center, not each node — so groups that share
+    /// no relation drift apart instead of being stacked into one pit where they interleave. This is
+    /// the property that makes a hundred-entity graph legible at all.
+    @Test func unrelatedGroupsSettleIntoSeparatePatches() {
+        let positions = settled(clustered()).positions
+        let discs = ["alpha", "beta", "gamma"].map { disc($0, in: positions) }
+        for (i, one) in discs.enumerated() {
+            for other in discs[(i + 1)...] {
+                let gap = distance(one.center, other.center) - one.radius - other.radius
+                #expect(gap > 0, "two unrelated groups settled on top of each other")
+            }
+        }
+    }
+
+    /// A group holds together: every member is nearer its own group's middle than any other's, so
+    /// no node ends up filed under the wrong cluster.
+    @Test func everyNodeStaysWithItsOwnGroup() {
+        let positions = settled(clustered()).positions
+        let groups = ["alpha", "beta", "gamma"]
+        let discs = groups.map { disc($0, in: positions) }
+        for (name, point) in positions {
+            guard let own = groups.firstIndex(where: { name.hasPrefix($0) }) else { continue }
+            for (index, other) in discs.enumerated() where index != own {
+                #expect(
+                    distance(point, discs[own].center) < distance(point, other.center),
+                    "\(name) settled closer to \(groups[index]) than to its own group")
+            }
+        }
+    }
+
+    /// Entities nothing relates to belong to no group, so they are parked outside whatever the
+    /// groups occupy rather than shoved into the middle of one.
+    @Test func looseEntitiesSitOutsideTheGroups() throws {
+        let positions = settled(clustered()).positions
+        let clustersExtent = positions
+            .filter { !$0.key.hasPrefix("Loose") && !$0.key.hasPrefix("AlsoLoose") }
+            .reduce(0.0) { max($0, $1.value.radius) }
+        for name in ["Loose", "AlsoLoose"] {
+            let point = try #require(positions[name])
+            #expect(point.radius > clustersExtent, "\(name) was pulled in among the groups")
+        }
+    }
+
     @Test func everyNodeGetsAPosition() {
         let sim = settled(sample(), seconds: 1)
         #expect(sim.nodeCount == 9)

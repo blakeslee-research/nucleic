@@ -361,6 +361,15 @@ public actor ContainerManager {
         "nucleic-\(session.short.lowercased())\(channelSuffix)"
     }
 
+    /// The logical-name prefix every throwaway box a session creates with `linux_container` carries
+    /// (`ClaudeCodeBackend.agentContainerName`). Session-scoped by construction, so a name test is
+    /// enough to tell which chat owns a scratch box — used by the Systems inventory's attribution and
+    /// by ``holdForBackgroundWait(_:)``, which has to cover a chat's scratch boxes as well as its own
+    /// sandbox. The per-channel suffix rides on the *end* of the composed name, so it isn't here.
+    public nonisolated static func agentContainerPrefix(for session: SessionID) -> String {
+        "nucleic-scr-\(session.short.lowercased())-"
+    }
+
     /// The single **primary** container shared by all Nucleic Control projects that haven't
     /// opted into per-session containers. Deliberately not of the `nucleic-<8 hex>` shape, so
     /// the reconcile/list parser never mistakes it for a per-session container (and so a
@@ -779,22 +788,45 @@ public actor ContainerManager {
             "activity_lease resumed container=\(key.containerName, privacy: .public) generation=\(key.generation.generation, privacy: .public) run=\(registration.id.uuidString, privacy: .public)")
     }
 
-    /// Keep the session's container alive across a **background wait** — it armed a `nucleic_monitor`
-    /// and ended the turn to be re-invoked when the watch fires. Pins the container name so the
+    /// Keep the session's containers alive across a **background wait** — it armed a `nucleic_monitor`
+    /// and ended the turn to be re-invoked when the watch fires. Pins each container name so the
     /// idle-stop timer is suppressed (and cancels any already-armed one) until ``releaseBackgroundWait(_:)``.
     /// Idempotent; does not start a container. Pair with the release.
+    ///
+    /// Covers the chat's own sandbox AND every throwaway box it created with `linux_container`: the
+    /// canonical shape of this wait is "start a scratch container, kick off a build in it, arm a watch
+    /// on its log, end the turn", and pinning only the sandbox left that scratch box on its ordinary
+    /// idle timer — so it was stopped mid-wait and took the very work being watched down with it.
     public func holdForBackgroundWait(_ session: SessionID) {
-        let name = Self.containerName(for: session)
-        pinned.insert(name)
-        cancelIdleTimer(name)
+        for name in backgroundWaitNames(for: session) {
+            pinned.insert(name)
+            cancelIdleTimer(name)
+        }
     }
 
-    /// Drop a background-wait pin (the monitor ended, or the session did other work). Re-arms the
-    /// normal idle timer if the container is now idle. A no-op for a session that wasn't pinned.
+    /// Drop a session's background-wait pins (the monitor ended, or the session did other work).
+    /// Re-arms the normal idle timer for each container that's now idle. A no-op for a session that
+    /// wasn't pinned.
     public func releaseBackgroundWait(_ session: SessionID) {
-        let name = Self.containerName(for: session)
-        guard pinned.remove(name) != nil else { return }
-        if (active[name] ?? 0) == 0 { armIdleTimer(name) }
+        for name in backgroundWaitNames(for: session) {
+            guard pinned.remove(name) != nil else { continue }
+            if (active[name] ?? 0) == 0 { armIdleTimer(name) }
+        }
+    }
+
+    /// Every container whose life is tied to `session`'s background wait: its own per-session sandbox
+    /// plus each `linux_container` scratch box it has materialized. Scratch names are discovered from
+    /// this actor's own bookkeeping rather than passed in, so the guarantee holds for boxes created in
+    /// any earlier turn and can't drift from what the backend happens to still have in scope.
+    ///
+    /// A control-project chat runs in a *shared* box that this list deliberately omits: it is
+    /// ref-counted across every chat in it, and one waiting chat must not suppress its idle-stop. A
+    /// command monitor holds its own `ensureRunning` ref on whatever box it spawned in, which is what
+    /// keeps the shared case alive for exactly as long as the watch actually needs it.
+    private func backgroundWaitNames(for session: SessionID) -> [String] {
+        let prefix = Self.agentContainerPrefix(for: session)
+        return [Self.containerName(for: session)]
+            + physicalNames.keys.filter { $0.hasPrefix(prefix) }
     }
 
     /// Whether the named container is currently **live** (running) in this process, as opposed to
@@ -809,6 +841,10 @@ public actor ContainerManager {
     /// a later `exec` can restart it). Clears its activity bookkeeping so no idle timer lingers.
     public func stopAgentContainer(name: String) async {
         cancelIdleTimer(name)
+        // The agent asked for this stop, so any background-wait pin on the box is spent — drop it
+        // (as `teardown` does) rather than leave a pin that would suppress the idle timer of whatever
+        // a later `exec` restarts under the same logical name.
+        pinned.remove(name)
         active[name] = nil
         idleTimeouts[name] = nil
         await engine.stop(name: physical(name))
@@ -819,6 +855,7 @@ public actor ContainerManager {
     @discardableResult
     public func removeAgentContainer(name: String) async -> Bool {
         cancelIdleTimer(name)
+        pinned.remove(name)  // as `stopAgentContainer` — the box is going away, so is its pin
         active[name] = nil
         idleTimeouts[name] = nil
         let removed = await engine.remove(name: physical(name))

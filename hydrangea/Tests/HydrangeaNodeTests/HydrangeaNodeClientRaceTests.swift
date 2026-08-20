@@ -13,9 +13,7 @@ struct HydrangeaNodeClientRaceTests {
             NodeTestSuspension.clientStart,
         ])
     func supersededClientStart(suspension: NodeTestSuspension) async throws {
-        let runtime = NodeTestRuntime(
-            suspension: suspension,
-            clientOwnership: .nodeOwned)
+        let runtime = NodeTestRuntime(suspension: suspension)
         let node = runtime.makeNode(enabled: [.lan])
         let eventLog = NodeTestEventLog()
         let eventTask = Task {
@@ -27,7 +25,7 @@ struct HydrangeaNodeClientRaceTests {
         await runtime.gate.waitUntilReached()
 
         let stop = Task { await node.stop() }
-        while await node.desiredRunning { await Task.yield() }
+        while await node.serverTeardownInFlight == false { await Task.yield() }
         await node.restartTransports(TransportSelection(
             enabled: [.lan],
             directPathEnabled: true))

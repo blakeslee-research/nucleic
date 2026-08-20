@@ -568,7 +568,8 @@ enum AutoArchivePolicy: Int, CaseIterable, Identifiable {
 /// to free disk. Only chats whose work finished (the sidebar's "Done") are reclaimed — one
 /// archived mid-conversation (asking a question, errored, interrupted) keeps its checkout. The
 /// branch — and any uncommitted work, committed as a WIP commit first — is kept, so
-/// unarchiving the chat re-creates the worktree exactly. Persisted as the raw seconds value;
+/// unarchiving the chat re-creates the worktree exactly, unless the separate `deletesBranchKey`
+/// toggle is on (see `storedDeletesBranch`). Persisted as the raw seconds value;
 /// `.never` (0) turns cleanup off. Like `AutoArchivePolicy`, the `AppStore` only ever sees the
 /// resolved `interval`, keeping the core unaware of the UI's specific choices.
 enum ArchivedWorktreeCleanupPolicy: Int, CaseIterable, Identifiable {
@@ -617,6 +618,21 @@ enum ArchivedWorktreeCleanupPolicy: Int, CaseIterable, Identifiable {
         guard UserDefaults.standard.object(forKey: storageKey) != nil else { return fallback }
         return ArchivedWorktreeCleanupPolicy(
             rawValue: UserDefaults.standard.integer(forKey: storageKey)) ?? fallback
+    }
+
+    /// Whether cleanup also deletes the chat's branch, not just its checkout — the Settings
+    /// toggle behind this timer. Off by default and deliberately separate from the interval:
+    /// reclaiming a checkout is reversible, deleting the branch destroys any commits that never
+    /// landed, so it's an explicit opt-in the way `SessionDataRetentionPolicy` is.
+    static let deletesBranchKey = "nucleic.archivedWorktreeCleanupDeletesBranch"
+    static let deletesBranchFallback = false
+
+    /// The value pushed to `AppStore.archivedWorktreeCleanupDeletesBranch`. Resolves the
+    /// interval gate in one place so launch (`NucleicApp`) and the Settings pane's `.onChange`
+    /// pushes can't drift: with the timer set to "Never" nothing is ever reclaimed, so the
+    /// toggle has nothing to act on.
+    static var storedDeletesBranch: Bool {
+        stored != .never && UserDefaults.standard.bool(forKey: deletesBranchKey)
     }
 }
 

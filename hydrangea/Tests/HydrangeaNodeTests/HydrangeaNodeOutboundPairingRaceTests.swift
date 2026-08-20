@@ -127,7 +127,6 @@ struct HydrangeaNodeOutboundPairingRaceTests {
         let runtime = NodeTestRuntime(
             suspension: .outboundPairing,
             pairedStoreURL: storeURL,
-            clientOwnership: .nodeOwned,
             pairingRace: race,
             pairingDevice: peer)
         let node = runtime.makeNode(enabled: [.tailnet])

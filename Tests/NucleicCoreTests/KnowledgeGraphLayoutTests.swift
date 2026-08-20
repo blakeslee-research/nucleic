@@ -45,6 +45,71 @@ struct KnowledgeGraphLayoutTests {
             totalEntities: 9, totalRelations: 5, totalObservations: 9)
     }
 
+    /// Three unrelated groups plus two loose entities — the shape a real project's graph has, where
+    /// the interesting question is whether the groups read as groups.
+    private func clustered() -> KnowledgeGraphSnapshot {
+        var nodes: [KnowledgeGraphSnapshot.Node] = []
+        var edges: [KnowledgeGraphSnapshot.Edge] = []
+        for group in ["alpha", "beta", "gamma"] {
+            nodes.append(node("\(group)-hub", relations: 5))
+            for i in 0..<5 {
+                nodes.append(node("\(group)-\(i)", relations: i == 4 ? 2 : 1))
+                edges.append(edge("\(group)-hub", "\(group)-\(i)"))
+            }
+            edges.append(edge("\(group)-4", "\(group)-0", "leans_on"))
+        }
+        nodes.append(node("Loose"))
+        nodes.append(node("AlsoLoose"))
+        return KnowledgeGraphSnapshot(
+            nodes: nodes, edges: edges, totalEntities: nodes.count, totalRelations: edges.count,
+            totalObservations: nodes.count)
+    }
+
+    /// The middle of a group and how far its outermost member sits from it — the disc the group
+    /// occupies on the canvas.
+    private func disc(
+        _ prefix: String, in positions: [String: KnowledgeGraphPoint]
+    ) -> (center: KnowledgeGraphPoint, radius: Double) {
+        let members = positions.filter { $0.key.hasPrefix(prefix) }.map(\.value)
+        #expect(members.count == 6)
+        let center = KnowledgeGraphPoint(
+            x: members.reduce(0) { $0 + $1.x } / Double(max(members.count, 1)),
+            y: members.reduce(0) { $0 + $1.y } / Double(max(members.count, 1)))
+        let radius = members.reduce(0.0) { max($0, Self.distance($1, center)) }
+        return (center, radius)
+    }
+
+    static func distance(_ a: KnowledgeGraphPoint, _ b: KnowledgeGraphPoint) -> Double {
+        ((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y)).squareRoot()
+    }
+
+    /// The point of laying out per component: two groups that share no relation must occupy separate
+    /// patches of canvas. Packed side by side they read as the distinct things they are; relaxed
+    /// together around one center they interleave, and the picture says everything is related to
+    /// everything.
+    @Test func separateGroupsGetSeparatePatchesOfCanvas() {
+        let positions = KnowledgeGraphLayout.positions(for: clustered())
+        let discs = ["alpha", "beta", "gamma"].map { disc($0, in: positions) }
+        for (i, one) in discs.enumerated() {
+            for other in discs[(i + 1)...] {
+                let gap = Self.distance(one.center, other.center) - one.radius - other.radius
+                #expect(gap > 0, "two unrelated groups overlap on the canvas")
+            }
+        }
+    }
+
+    /// Each group is laid out at its own scale before being packed, so a group is tight compared to
+    /// the space between groups however many of them there are.
+    @Test func aGroupIsTighterThanTheGapToTheNextOne() {
+        let positions = KnowledgeGraphLayout.positions(for: clustered())
+        let discs = ["alpha", "beta", "gamma"].map { disc($0, in: positions) }
+        for (i, one) in discs.enumerated() {
+            for other in discs[(i + 1)...] {
+                #expect(Self.distance(one.center, other.center) > max(one.radius, other.radius))
+            }
+        }
+    }
+
     @Test func everyNodeGetsAPosition() {
         let positions = KnowledgeGraphLayout.positions(for: sample())
         #expect(positions.count == 9)

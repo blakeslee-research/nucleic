@@ -6,6 +6,8 @@ import NucleicCore
 /// from UX_MACOS.
 struct RootView: View {
     @Environment(AppStore.self) private var store
+    /// Suppresses the sidebar tab crossfade when the user has asked the system for less motion.
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showingAddProject = false
     /// Whether the open chat's VM is up, derived by `applyAutoVMMonitor`. Cached so docked-monitor
     /// triggers can re-decide immediately instead of waiting for the next registry event.
@@ -23,18 +25,10 @@ struct RootView: View {
     /// to on hover. Resolved from `AppStore.pictureInPictureVMSessionIDs` each derivation pass and cached
     /// so the event-driven `syncPictureInPictureMonitor` calls can reuse it without re-resolving.
     @State private var pictureInPictureVMCandidates: [Session] = []
-    /// Which of the three things the sidebar's top region shows — recent chats (default),
-    /// system health, or the Control activity panel. Driven by `SidebarModeSwitcher`.
-    @State private var sidebarMode: SidebarMode = .recents
-    /// The sidebar omnisearch text. When non-empty it filters, in place, the per-project
-    /// session rows, the Recents rows, and the active Systems/Control pane's entries (all by
-    /// their associated session), and surfaces a "To-dos" results group. Empty = no filtering.
+    /// The sidebar omnisearch text. When non-empty it filters, in place, whatever the selected
+    /// sidebar tab shows — the Sessions tab's recents/project rows (plus a "To-dos" results
+    /// group), or the Control tab's VMs, containers, locks, and activity. Empty = no filtering.
     @State private var searchText = ""
-    /// Measured height of one recent-session row, sampled from a hidden row (see
-    /// `cardHeightSampler`). The swappable top region (recents / overview panels) is capped at
-    /// eight of these so it never crowds out the project tree below. Seeded with a sensible
-    /// default for the brief moment before the sample lands (or when there are no recents).
-    @State private var sessionCardHeight: CGFloat = 44
     @State private var renamingProject: Project?
     @State private var renameProjectDraft = ""
     @State private var deletingProject: Project?
@@ -44,8 +38,10 @@ struct RootView: View {
     /// The project whose "Convert to Nucleic Control…" sheet is open (nil = none).
     @State private var convertingProject: Project?
     /// Global panel-layout state (left/right/bottom panels around the chat), shared
-    /// by every open chat. Created here so it outlives navigation between sessions.
-    @State private var panels = PanelLayoutStore()
+    /// by every open chat. Owned one level up, by the scene, because the window's own
+    /// minimum width depends on which side columns are docked (see `PanelWidthPolicy`)
+    /// and `.frame(minWidth:)` has to be applied outside this view to reach the window.
+    @Environment(PanelLayoutStore.self) private var panels
     /// Shared "open file" selection, written by Files panels and read by Editor
     /// panels so clicking a file opens it in the editor.
     @State private var fileSelection = FileSelectionStore()
@@ -61,6 +57,8 @@ struct RootView: View {
     /// Projects whose "Archived" group is expanded. Tracked here (rather than a
     /// `DisclosureGroup`) so the chevron aligns with the session rows' leading edge.
     @State private var expandedArchive: Set<Project.ID> = []
+    /// Whether the cross-project Recent pseudo-project is expanded in the Sessions tab.
+    @State private var recentsExpanded = true
     /// Whether the "Archived Projects" group at the bottom of the sidebar is expanded.
     @State private var archivedProjectsExpanded = false
     /// Projects collapsed down to their top `collapsedSessionLimit` chats (favorites +
@@ -74,6 +72,14 @@ struct RootView: View {
     @AppStorage(UltraGlass.enabledKey) private var ultraGlass = false
     @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.dark.rawValue
     @AppStorage(HighContrast.enabledKey) private var highContrast = false
+    /// Which of the three tabs owns the sidebar column — Sessions (default), Version, or Control.
+    /// Driven by `SidebarModeSwitcher` and persisted, so the column comes back where it was left.
+    /// Stored as the raw string; `sidebarMode` below tolerates a value this build doesn't know.
+    @AppStorage("nucleic.sidebar.mode") private var sidebarModeRaw = SidebarMode.sessions.rawValue
+
+    /// The selected tab, falling back to Sessions for an unrecognized stored value (a mode this
+    /// build has dropped, or one written by a newer build).
+    private var sidebarMode: SidebarMode { SidebarMode(rawValue: sidebarModeRaw) ?? .sessions }
 
     private var appearance: AppAppearance { AppAppearance(rawValue: appearanceRaw) ?? .dark }
     private var textSize: AppTextSize { AppTextSize(rawValue: textSizeRaw) ?? .medium }
@@ -95,20 +101,6 @@ struct RootView: View {
     private func palette(for project: ProjectSummary) -> AppPalette {
         AppPalette.make(ColorVisionMode(rawValue: colorVisionRaw) ?? .standard,
                         controlled: project.isNucleicControlled)
-    }
-
-    /// Runs a state change that opens an alert/sheet/dialog *after* the context menu that asked
-    /// for it has finished tearing down.
-    ///
-    /// Flipping the presentation state straight from a `contextMenu` button lands while AppKit is
-    /// still dismissing the NSMenu, and a window-modal presentation begun against that window is
-    /// silently dropped. The binding stays true, so nothing appears until some *other*
-    /// presentation churns this window's presentation machinery and flushes the pending one:
-    /// right-click → "Rename" does nothing, then the chat header's "Rename" opens its own alert,
-    /// and dismissing that finally surfaces the sidebar's. One main-loop hop puts the mutation
-    /// after the menu is gone, so the popup shows on the first ask.
-    private func afterContextMenuDismissal(_ mutate: @escaping @MainActor () -> Void) {
-        DispatchQueue.main.async { MainActor.assumeIsolated(mutate) }
     }
 
     /// How long AppKit takes to slide a swiped row closed once its action has fired. Generous
@@ -148,13 +140,11 @@ struct RootView: View {
                 // found an update (invisible otherwise). Stays put while the list scrolls so it
                 // can't be missed; click to update and relaunch. See `UpdateSidebarBanner`.
                 UpdateSidebarBanner()
-                // The mode switcher leads the sidebar list (recents / AI / Control) as its
-                // first row, so it scrolls away with the content rather than staying pinned
-                // above it. It used to sit here in the VStack, outside the List's scroll.
-                // The omnisearch bar rides just above the switcher as the list's very first
-                // row, so it shares the switcher's exact layout context (the list's
-                // `safeAreaPadding` + the 8pt row inset) and lines up flush to the same width.
-                sidebarList
+                // The omnisearch bar and the tab switcher (Sessions / Version / Control) are
+                // pinned here, above the tabs' own scrolling lists — see `sidebarHeader` for why
+                // they can't ride inside them.
+                sidebarHeader
+                sidebarCarousel
             }
             // Back the column with Safari's sidebar material (see `WindowGlassBackground`).
             // Extends through the safe area so the title-bar region above the list is
@@ -170,9 +160,6 @@ struct RootView: View {
                 }
                 .ignoresSafeArea()
             }
-            // Sample one recent-row's height (hidden) so the swappable section can cap
-            // itself at eight cards regardless of the user's text-size setting.
-            .background(alignment: .top) { cardHeightSampler }
             .background { SidebarColumnConfigurator(controller: sidebarColumn) }
             .navigationTitle("Nucleic")
             .frame(minWidth: 320)
@@ -248,6 +235,23 @@ struct RootView: View {
                         // A project on a peer Mac (mesh session sync): the same overview page,
                         // driven by the mirrored summaries instead of local records.
                         RemoteProjectView(project: summary)
+                    } else if let projectID = store.openProjectPullRequests,
+                              let project = store.project(projectID) {
+                        // Every pull request on one project's repo — open, closed, and merged.
+                        // Ranked above the single-PR page because drilling into a row clears this
+                        // selection (`openPullRequestDetail(root:number:)`), so the two are never
+                        // both meaningfully set; a project that has since been removed falls
+                        // through to whatever else is selected rather than stranding the pane.
+                        ProjectPullRequestsView(project: project)
+                    } else if let pull = store.openPullRequestDetail {
+                        // A pull request opened from the Version tab, as a page rather than the
+                        // sheet the in-chat chip puts up. Deliberately the *last* branch before
+                        // home: `openPullRequestDetail(root:number:)` clears the chat and project
+                        // selections when it runs, so the only way both are set is a chat/project
+                        // opened afterwards — and that newer selection should win. Ranking the PR
+                        // here means the stale value simply stops being consulted, which saves
+                        // hanging a second observer off `openSessionID`'s already-heavy `didSet`.
+                        PullRequestDetailView(selection: pull, chrome: .pane)
                     } else {
                         HomeView()
                     }
@@ -343,6 +347,12 @@ struct RootView: View {
         .onChange(of: store.openSessionHasWorkers, initial: true) { _, hasWorkers in
             panels.syncWorkers(hasWorkers: hasWorkers)
         }
+        // The Control tab's systems poll only needs to run while that tab is actually on screen —
+        // gate it on the persisted sidebar mode, firing once at appear too so a launch straight
+        // into Control starts the poll immediately rather than waiting for the next tab switch.
+        .onChange(of: sidebarModeRaw, initial: true) { _, newValue in
+            store.setSystemsObserved(SidebarMode(rawValue: newValue) == .control)
+        }
         .modifier(WindowToolbarSurface(fullGlass: ultraGlass))
         // …and re-render the glass when it goes dormant on occlusion / app idle, which
         // pinning the background alone doesn't prevent (see `ToolbarGlassKeeper`).
@@ -385,7 +395,6 @@ struct RootView: View {
         .foregroundStyle(AppTheme.defaultText)
         .dynamicTypeSize(textSize.dynamicTypeSize)
         .tint(palette.accent)
-        .environment(panels)
         .environment(fileSelection)
         .environment(terminalCommands)
         .environment(editor)
@@ -459,236 +468,161 @@ struct RootView: View {
         }
     }
 
-    /// Switch the sidebar's top region to `newMode`, animating both the switcher's pill and
-    /// the swap of the rows beneath it. The swappable rows carry the same
-    /// `.move(edge:.top)`+opacity transition the archived rows in this List use (which the
-    /// macOS list animates reliably), so the new area glides in from the top.
+    /// Select `newMode`. Just the assignment: the column's slide to that tab is driven entirely by
+    /// `sidebarCarousel`, which animates its offset off this value changing. Nothing to sequence
+    /// here, and nothing to undo if a second tab is tapped mid-slide — the offset simply retargets.
     private func selectMode(_ newMode: SidebarMode) {
         guard newMode != sidebarMode else { return }
-        withAnimation(.easeInOut(duration: 0.28)) {
-            sidebarMode = newMode
-        }
+        sidebarModeRaw = newMode.rawValue
     }
 
-    /// The mode-dependent leading region of `sidebarList` — the "Recents area" the switcher
-    /// drives. Only this swaps between modes; the project tree below is unaffected. Each
-    /// branch is a top-level List row (not nested in a `Section`) to keep the flush-edge
-    /// layout, and the two overview panels render embedded so they scroll with the list.
+    /// The **Sessions** tab: a collapsible cross-project Recent pseudo-project, then the
+    /// per-project chat tree.
+    /// Rows flow straight into this tab's `tabList(_:)` List — no wrapper view, no nested scroll —
+    /// so they keep their swipe actions and the flush-edge `.sidebar` layout.
     @ViewBuilder
-    private var topModeSection: some View {
+    private var sessionsTab: some View {
         let query = SearchQuery(searchText)
-        switch sidebarMode {
-        case .recents:
-            // Lead with a status header, the way the Systems and Control panels open with
-            // their own one-line summary (running/idle, lock counts) and a divider. Here
-            // it's a glanceable rollup of the recent chats — how many there are, how many
-            // are working, how many are waiting on you — so the space above the list
-            // carries information instead of sitting blank.
-            let allRecents = store.recentSummaries()
-            // Filter the Recents rows to search matches (title/keywords/project); the header
-            // rollup still reflects the full recent set.
-            let recents = query.isEmpty ? allRecents
-                : allRecents.filter { store.sessionMatches($0, query) }
-            recentsHeader(allRecents)
-                // The queue panes carry the divider's lower gap inside their single row; the
-                // Recents header is its own list row, so its divider reads tighter against the
-                // first session below. Add the matching gap explicitly.
-                .padding(.bottom, 8)
-                .listRowInsets(EdgeInsets())
-                .listRowBackground(Color.clear)
-                .listRowSeparator(.hidden)
-            // "Recents" pins the most-recently-active chats across every project, each
-            // tagged with its project name (see `recentsRow`), so the user lands back on
-            // what they were doing without hunting per-project.
-            // Key these rows by a Recents-specific identity, NOT the raw `SessionID`.
-            // A recent session also appears under its own project further down this
-            // same `List`, so sharing `id` across both rows is a duplicate-ID bug:
-            // SwiftUI reuses one row's content for the other, which is why the
-            // project-name subtext would drop out of Recents or bleed onto the
-            // in-project row. The distinct id keeps the two rows independent.
+        let allRecents = store.recentSummaries()
+        let recents = query.isEmpty ? allRecents
+            : allRecents.filter { store.sessionMatches($0, query) }
+        // A search forces Recent open, matching the per-project archived disclosure: matching
+        // chats must remain visible even if the user previously collapsed the group.
+        let showingRecents = recentsExpanded || !query.isEmpty
+        Button {
+            withAnimation(.easeInOut(duration: 0.22)) {
+                recentsExpanded.toggle()
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 4) {
+                    Text("Recent")
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .textCase(nil)
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(AppTheme.softTextDim)
+                        .rotationEffect(.degrees(showingRecents ? 90 : 0))
+                    Spacer(minLength: 0)
+                }
+                Text(recentsSummary(allRecents))
+                    .font(.caption)
+                    .foregroundStyle(AppTheme.softText)
+                    .lineLimit(1)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.top, 6)
+        .padding(.bottom, 6)
+        .sidebarPlainRow()
+        .id("recents.header")
+        if showingRecents {
+            // "Recent" pins the most-recently-active chats across every project, each tagged
+            // with its project name (see `recentsRow`). Key them by a Recent-specific identity:
+            // the same session appears again under its project in this List, and raw SessionIDs
+            // would make SwiftUI recycle the wrong row.
             ForEach(recents, id: \.recentsRowID) { summary in
                 recentsRow(summary)
-                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .transition(.opacity)
             }
-        case .systems:
-            SidebarSystemsPanel(bodyHeight: sectionMaxHeight, query: searchText)
-                .listRowInsets(EdgeInsets())
-                .listRowBackground(Color.clear)
-                .listRowSeparator(.hidden)
-                .transition(.move(edge: .top).combined(with: .opacity))
-        case .control:
-            SidebarControlPanel(bodyHeight: sectionMaxHeight, query: searchText)
-                .listRowInsets(EdgeInsets())
-                .listRowBackground(Color.clear)
-                .listRowSeparator(.hidden)
-                .transition(.move(edge: .top).combined(with: .opacity))
         }
+        Rectangle()
+            .fill(AppTheme.hairline)
+            .frame(height: 1)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .sidebarPlainRow()
+            .id("recents.divider")
+        projectTree
     }
 
-    /// The sidebar's main List: a swappable "Recents area" at the top (driven by the mode
-    /// switcher) sitting above the always-present per-project session tree. Both share one
-    /// scroll so the column reads as a single list. Pulled out of `body` so it stays legible.
+    /// The **Version** tab: each project's pull requests grouped by what they want from you, over
+    /// its local branches. Lives in `VersionPanelView` (like the Control tab's panel), which emits
+    /// its rows straight into this List.
     @ViewBuilder
-    private var sidebarList: some View {
+    private var versionTab: some View {
+        VersionPanelView(query: searchText)
+    }
+
+    /// The omnisearch bar and the tab switcher, pinned above the carousel.
+    ///
+    /// These used to ride as the shared List's first two rows, so they scrolled away with the
+    /// content. They can't anymore: each tab now owns its own List (see `sidebarCarousel`), and a
+    /// switcher living inside those would slide off-screen during its own transition — the
+    /// control you just clicked would be the thing that leaves. So it stays put above them.
+    ///
+    /// The horizontal inset is applied by hand here (`SidebarRowMetrics.headerInset`). Inside the
+    /// List these inherited `safeAreaPadding`, *plus* the `.sidebar` style's own row inset —
+    /// matching only the former leaves the header visibly wider than every row below it.
+    private var sidebarHeader: some View {
+        VStack(spacing: 0) {
+            // Typing here filters whichever tab is showing, so the placeholder names what *that*
+            // tab searches.
+            SearchField(text: $searchText, placeholder: sidebarMode.searchPlaceholder)
+                .padding(.top, 8).padding(.bottom, 8)
+            SidebarModeSwitcher(
+                mode: sidebarMode,
+                deadlocked: !store.deadlockedSessions.isEmpty,
+                needsReview: store.needsYourReviewBadgeCount
+            ) { selectMode($0) }
+                .padding(.top, 2).padding(.bottom, 8)
+        }
+        .padding(.horizontal, SidebarRowMetrics.headerInset)
+    }
+
+    /// The three tabs laid out side by side, with one animated offset sliding the column across
+    /// them — a carousel, and the whole point of the per-tab Lists.
+    ///
+    /// The offset is the *only* thing that moves: all three tabs stay mounted, so a swap builds
+    /// and destroys nothing and there's no relayout to hitch on. Earlier attempts kept every tab
+    /// in one shared List, which left only one tab in existence at a time — a "slide" there could
+    /// only be fade out → tear the list down → rebuild → fade in, and the rebuild was the stutter.
+    ///
+    /// `.animation(_:value:)` rather than `withAnimation`: it compares `sidebarMode` across
+    /// renders, so it animates even though that value derives from `@AppStorage`, whose defaults
+    /// write republishes outside any transaction `withAnimation` could open. Keying it to
+    /// `sidebarMode` alone also leaves column *resizes* unanimated, which is what you want — the
+    /// offset must track a drag exactly, not chase it.
+    private var sidebarCarousel: some View {
+        GeometryReader { geo in
+            HStack(spacing: 0) {
+                ForEach(SidebarMode.allCases) { mode in
+                    tabList(mode).frame(width: geo.size.width)
+                }
+            }
+            .offset(x: -CGFloat(sidebarMode.order) * geo.size.width)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.28), value: sidebarMode)
+        }
+        // The two tabs either side of the visible one would otherwise paint across the detail pane.
+        .clipped()
+    }
+
+    /// One tab's List. Every tab emits its rows directly into its own list here — never into a
+    /// nested ScrollView — which is what keeps `.swipeActions` bound and the flush-edge `.sidebar`
+    /// layout intact.
+    @ViewBuilder
+    private func tabList(_ mode: SidebarMode) -> some View {
         // We drive selection manually (tap sets `openSessionID`) and draw our own
         // gray highlight via `.listRowBackground` below, rather than binding
         // `List(selection:)`. On macOS the built-in sidebar selection paints a
         // capsule in the *system* accent color (a saturated blue), which `.tint`
         // cannot override and which drowns out each row's status dot and icons.
         List {
-            // The omnisearch bar leads the list, directly above the mode switcher. It takes no
-            // horizontal row inset of its own, so (sitting inside the same list, inheriting the
-            // list's `safeAreaPadding`) it spans the full row width — exactly as wide as the
-            // pane divider lines below and the mode switcher. Typing here filters the session
-            // rows, the active Recents/Systems/Control pane, and surfaces matching to-dos.
-            SearchField(text: $searchText, placeholder: "Search chats & to-dos")
-                .padding(.top, 8).padding(.bottom, 8)
-                .listRowInsets(EdgeInsets())
-                .listRowBackground(Color.clear)
-                .listRowSeparator(.hidden)
-            // The mode switcher rides as a list row (rather than pinned in the VStack above) so
-            // it scrolls away with the content. Like the search bar, it takes no horizontal row
-            // inset of its own, so its edges span the full row width and line up with the pane
-            // divider lines below.
-            SidebarModeSwitcher(
-                mode: sidebarMode,
-                deadlocked: !store.deadlockedSessions.isEmpty
-            ) { selectMode($0) }
-                .padding(.top, 2).padding(.bottom, 8)
-                .listRowInsets(EdgeInsets())
-                .listRowBackground(Color.clear)
-                .listRowSeparator(.hidden)
-            // Only this leading region changes with the mode; everything below is constant.
-            // No dedicated spacer below the pane area — a separate list row added the list's own
-            // inter-row spacing above and below it, which (with the project header's top inset)
-            // read far too tall. The first project header's top inset carries the separation.
-            topModeSection
-            if store.sidebarProjects.isEmpty {
-                Text("Add a project to begin").foregroundStyle(AppTheme.softText)
-            }
-            // Flat rows rather than `Section { } header: { }`: the macOS `.sidebar`
-            // list style indents everything nested inside a Section (to reserve room
-            // for a section collapse triangle), which pushes session titles right
-            // until they clip. Rendering the header as a top-level row and the
-            // sessions as its siblings keeps them flush to the column edge.
-            //
-            // One tree for the whole mesh (mesh session sync): `sidebarProjects` interleaves
-            // every connected peer Mac's projects with this Mac's, sorted by name, and
-            // `summaries(for:)` serves both origins — so a remote project renders through
-            // exactly these rows, differentiated only by its header's globe badge. Rows are
-            // keyed origin-qualified (`rowID` / `sidebarRowID`): a moved session's local
-            // tombstone and its live twin mirrored back from its new owner share a raw ID,
-            // and duplicate `ForEach` IDs make SwiftUI bleed one row's content into the other.
-            // A live omnisearch query filters the whole tree: each project shows only its
-            // matching chats, and a project with no match at all drops out entirely.
-            let query = SearchQuery(searchText)
-            let searching = !query.isEmpty
-            ForEach(store.sidebarProjects, id: \.rowID) { project in
-                // While the project's repo is relocating, lock the whole block: its
-                // sessions gray out and stop responding to taps/swipes.
-                let isMoving = store.moveProgress(of: project.id) != nil
-                // Each project's rows carry their own accent (lavender only for Control
-                // projects) rather than inheriting the globally-active project's palette, so a
-                // non-control project's icons stay teal even while a Control project is open.
-                let pal = palette(for: project)
-                let allSessions = store.summaries(for: project)
-                let allArchived = store.archivedSummaries(for: project)
-                // Under a search, filter both live and archived chats to matches; the project
-                // header only renders when at least one of either matches.
-                let sessions = searching ? allSessions.filter { store.sessionMatches($0, query) } : allSessions
-                let archived = searching ? allArchived.filter { store.sessionMatches($0, query) } : allArchived
-                if !searching || !sessions.isEmpty || !archived.isEmpty {
-                    projectHeader(project)
-                        .environment(\.appPalette, pal)
-                        .listRowInsets(EdgeInsets())
-                        .listRowBackground(Color.clear)
-                        .listRowSeparator(.hidden)
-                    if sessions.isEmpty && !searching {
-                        Text("No chats yet").font(.caption).foregroundStyle(AppTheme.softText)
-                    }
-                    // Collapsed projects show only their top few chats; the footer below toggles
-                    // it. A search overrides the collapse so every match is visible.
-                    let isCollapsed = !searching && collapsedProjects.contains(project.id)
-                    let visibleSessions = isCollapsed ? Array(sessions.prefix(collapsedSessionLimit))
-                                                      : sessions
-                    ForEach(visibleSessions, id: \.sidebarRowID) { summary in
-                        sessionRow(summary)
-                            .environment(\.appPalette, pal)
-                            .opacity(isMoving ? 0.45 : 1)
-                            .disabled(isMoving)
-                    }
-                    // Hydrangea chats dispatched from this project that are still waiting for a
-                    // runner (item 5) — a provisioning row until the real session lands.
-                    ForEach(store.pendingHydrangeaDispatches.filter { $0.projectID == project.id }) { pending in
-                        pendingHydrangeaRow(pending, pal: pal)
-                            .environment(\.appPalette, pal)
-                            .listRowInsets(EdgeInsets())
-                            .listRowBackground(Color.clear)
-                            .listRowSeparator(.hidden)
-                    }
-                    // Only worth offering the collapse once there's something hidden by it (and
-                    // never while searching, when the collapse is overridden).
-                    if !searching && sessions.count > collapsedSessionLimit {
-                        collapseToggle(for: project, total: sessions.count, collapsed: isCollapsed)
-                            .listRowInsets(EdgeInsets())
-                            .listRowBackground(Color.clear)
-                            .listRowSeparator(.hidden)
-                    }
-                    if !archived.isEmpty {
-                        archivedHeader(for: project, count: archived.count)
-                            .listRowInsets(EdgeInsets())
-                            .listRowBackground(Color.clear)
-                            .listRowSeparator(.hidden)
-                        // A search forces the archived group open so matching archived chats show.
-                        if searching || expandedArchive.contains(project.id) {
-                            ForEach(archived, id: \.sidebarRowID) { summary in
-                                sessionRow(summary)
-                                    .environment(\.appPalette, pal)
-                                    .opacity(isMoving ? 0.45 : 0.7)
-                                    .disabled(isMoving)
-                                    .transition(.move(edge: .top).combined(with: .opacity))
-                            }
-                        }
-                    }
-                }
-            }
-            // The omnisearch "To-dos" results group: matching ideas across every project,
-            // shown only while searching (the separate to-do index — text + summary).
-            if searching {
-                let matchingTodos = store.searchTodos(query)
-                if !matchingTodos.isEmpty {
-                    todoResultsHeader(count: matchingTodos.count)
-                        .listRowInsets(EdgeInsets())
-                        .listRowBackground(Color.clear)
-                        .listRowSeparator(.hidden)
-                    ForEach(matchingTodos) { todo in
-                        todoResultRow(todo)
-                            .listRowInsets(EdgeInsets())
-                            .listRowBackground(Color.clear)
-                            .listRowSeparator(.hidden)
-                    }
-                }
-            }
-            if !store.archivedProjects.isEmpty {
-                archivedProjectsHeader(count: store.archivedProjects.count)
-                    .listRowInsets(EdgeInsets())
-                    .listRowBackground(Color.clear)
-                    .listRowSeparator(.hidden)
-                if archivedProjectsExpanded {
-                    ForEach(store.archivedProjects) { project in
-                        archivedProjectRow(project)
-                            .listRowInsets(EdgeInsets())
-                            .listRowBackground(Color.clear)
-                            .listRowSeparator(.hidden)
-                            .transition(.move(edge: .top).combined(with: .opacity))
-                    }
-                }
+            switch mode {
+            case .sessions:
+                sessionsTab
+            case .version:
+                versionTab
+            case .control:
+                SidebarControlPanel(query: searchText)
             }
         }
         // Pin the sidebar list style: the List used to be the split view's column root
-        // (which applied `.sidebar` automatically), but nesting it under the mode switcher
+        // (which applied `.sidebar` automatically), but nesting it under the header
         // would otherwise drop it to the default inset style and break the flush-edge,
-        // flat-row layout the comments above depend on.
+        // flat-row layout the comments below depend on.
         .listStyle(.sidebar)
         // Inset the row content from the column edges so text/icons aren't flush
         // against the sides. Applied before `.background` so the sidebar fill stays
@@ -698,33 +632,143 @@ struct RootView: View {
         // Kill the list's elastic overscroll: the top rubber-band bounce is a relayout that
         // makes the unified toolbar's Liquid Glass momentarily re-sample the BuildBanner beneath
         // it, flashing the toolbar buttons the banner tint on scroll-up (see the configurator).
+        // One of these per tab now — the configurator handles all three scroll views.
         .background { SidebarScrollElasticityConfigurator() }
     }
 
-    /// A hidden, non-interactive recent-session row used only to measure one card's height
-    /// into `sessionCardHeight` (rendered outside the List so its geometry reads cleanly).
-    /// Falls back silently to the seeded default when there are no recents to sample.
+    /// The Sessions tab's per-project chat tree, below its Recents block: every project on the
+    /// mesh with its live chats, then the archived projects. Rows flow into the Sessions tab's
+    /// List exactly as before — this is a `@ViewBuilder` split for legibility, not a container.
     @ViewBuilder
-    private var cardHeightSampler: some View {
-        if let sample = store.recentSummaries().first {
-            SessionRow(summary: sample, projectName: store.projectSummary(sample.projectID)?.name,
-                       isOrchestraActive: store.orchestraActive(sample))
-                .fixedSize(horizontal: false, vertical: true)
-                .opacity(0)
-                .allowsHitTesting(false)
-                .background {
-                    GeometryReader { geo in
-                        Color.clear
-                            .onAppear { sessionCardHeight = geo.size.height }
-                            .onChange(of: geo.size.height) { _, h in sessionCardHeight = h }
+    private var projectTree: some View {
+        if store.sidebarProjects.isEmpty {
+            Text("Add a project to begin").foregroundStyle(AppTheme.softText)
+        }
+        // Flat rows rather than `Section { } header: { }`: the macOS `.sidebar`
+        // list style indents everything nested inside a Section (to reserve room
+        // for a section collapse triangle), which pushes session titles right
+        // until they clip. Rendering the header as a top-level row and the
+        // sessions as its siblings keeps them flush to the column edge.
+        //
+        // One tree for the whole mesh (mesh session sync): `sidebarProjects` interleaves
+        // every connected peer Mac's projects with this Mac's, sorted by name, and
+        // `summaries(for:)` serves both origins — so a remote project renders through
+        // exactly these rows, differentiated only by its header's globe badge. Rows are
+        // keyed origin-qualified (`rowID` / `sidebarRowID`): a moved session's local
+        // tombstone and its live twin mirrored back from its new owner share a raw ID,
+        // and duplicate `ForEach` IDs make SwiftUI bleed one row's content into the other.
+        // A live omnisearch query filters the whole tree: each project shows only its
+        // matching chats, and a project with no match at all drops out entirely.
+        let query = SearchQuery(searchText)
+        let searching = !query.isEmpty
+        ForEach(store.sidebarProjects, id: \.rowID) { project in
+            // While the project's repo is relocating, lock the whole block: its
+            // sessions gray out and stop responding to taps/swipes.
+            let isMoving = store.moveProgress(of: project.id) != nil
+            // Each project's rows carry their own accent (lavender only for Control
+            // projects) rather than inheriting the globally-active project's palette, so a
+            // non-control project's icons stay teal even while a Control project is open.
+            let pal = palette(for: project)
+            let allSessions = store.summaries(for: project)
+            let allArchived = store.archivedSummaries(for: project)
+            // Under a search, filter both live and archived chats to matches; the project
+            // header only renders when at least one of either matches.
+            let sessions = searching ? allSessions.filter { store.sessionMatches($0, query) } : allSessions
+            let archived = searching ? allArchived.filter { store.sessionMatches($0, query) } : allArchived
+            if !searching || !sessions.isEmpty || !archived.isEmpty {
+                projectHeader(project)
+                    .environment(\.appPalette, pal)
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                if sessions.isEmpty && !searching {
+                    Text("No active chats").font(.caption).foregroundStyle(AppTheme.softText)
+                }
+                // Collapsed projects show only their top few chats — plus any chat whose agent
+                // is mid-turn, which the fold never hides (see `sidebarCollapsedRows`). The
+                // footer below toggles it, and a search overrides it so every match is visible.
+                let isCollapsed = !searching && collapsedProjects.contains(project.id)
+                let visibleSessions = isCollapsed
+                    ? AppStore.sidebarCollapsedRows(sessions, limit: collapsedSessionLimit)
+                    : sessions
+                ForEach(visibleSessions, id: \.sidebarRowID) { summary in
+                    sessionRow(summary)
+                        .environment(\.appPalette, pal)
+                        .opacity(isMoving ? 0.45 : 1)
+                        .disabled(isMoving)
+                }
+                // Hydrangea chats dispatched from this project that are still waiting for a
+                // runner (item 5) — a provisioning row until the real session lands.
+                ForEach(store.pendingHydrangeaDispatches.filter { $0.projectID == project.id }) { pending in
+                    pendingHydrangeaRow(pending, pal: pal)
+                        .environment(\.appPalette, pal)
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                }
+                // Only worth offering the collapse once there's something hidden by it (and
+                // never while searching, when the collapse is overridden). While collapsed
+                // that means the *actual* hidden count, which working chats can drive to zero
+                // — then there's nothing left to reveal and the footer goes away with it.
+                let hiddenSessions = sessions.count - visibleSessions.count
+                if !searching && sessions.count > collapsedSessionLimit
+                    && (!isCollapsed || hiddenSessions > 0) {
+                    collapseToggle(for: project, hidden: hiddenSessions, collapsed: isCollapsed)
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                }
+                if !archived.isEmpty {
+                    archivedHeader(for: project, count: archived.count)
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                    // A search forces the archived group open so matching archived chats show.
+                    if searching || expandedArchive.contains(project.id) {
+                        ForEach(archived, id: \.sidebarRowID) { summary in
+                            sessionRow(summary)
+                                .environment(\.appPalette, pal)
+                                .opacity(isMoving ? 0.45 : 0.7)
+                                .disabled(isMoving)
+                                .transition(.move(edge: .top).combined(with: .opacity))
+                        }
                     }
                 }
+            }
+        }
+        // The omnisearch "To-dos" results group: matching ideas across every project,
+        // shown only while searching (the separate to-do index — text + summary).
+        if searching {
+            let matchingTodos = store.searchTodos(query)
+            if !matchingTodos.isEmpty {
+                todoResultsHeader(count: matchingTodos.count)
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                ForEach(matchingTodos) { todo in
+                    todoResultRow(todo)
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                }
+            }
+        }
+        if !store.archivedProjects.isEmpty {
+            archivedProjectsHeader(count: store.archivedProjects.count)
+                .listRowInsets(EdgeInsets())
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+            if archivedProjectsExpanded {
+                ForEach(store.archivedProjects) { project in
+                    archivedProjectRow(project)
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+            }
         }
     }
-
-    /// Maximum height for the swappable top region — eight recent-session cards' worth.
-    /// Recents already cap at eight, so this mainly bounds the overview panels.
-    private var sectionMaxHeight: CGFloat { sessionCardHeight * 8 }
 
     /// Window title: the app name on the dashboard, the project name once a chat is
     /// open within a project. Resolved through `projectSummary` so a chat on a peer Mac
@@ -867,7 +911,8 @@ struct RootView: View {
     private let moveStallSeconds: TimeInterval = 45
 
     /// When a project is collapsed, this many of its top chats (favorites + most-recent, the
-    /// order `summaries(for:)` returns) stay visible above the "Show N more" footer.
+    /// order `summaries(for:)` returns) stay visible above the "Show N more" footer — alongside
+    /// any working chat, which `AppStore.sidebarCollapsedRows` keeps visible at any rank.
     private let collapsedSessionLimit = 3
 
     @ViewBuilder
@@ -1111,11 +1156,12 @@ struct RootView: View {
     }
 
     /// Footer disclosure that collapses a busy project down to its top `collapsedSessionLimit`
-    /// chats (and back). Shown only when there are more chats than that. Mirrors `archivedHeader`'s
+    /// chats (and back). Shown only when there are more chats than that, and — while collapsed —
+    /// only while `hidden` chats are actually folded away. Mirrors `archivedHeader`'s
     /// chevron-and-caption styling so it lines up with the session rows above it; the chevron
     /// points down while expanded, right while collapsed.
     @ViewBuilder
-    private func collapseToggle(for project: ProjectSummary, total: Int, collapsed: Bool) -> some View {
+    private func collapseToggle(for project: ProjectSummary, hidden: Int, collapsed: Bool) -> some View {
         Button {
             withAnimation(.easeInOut(duration: 0.22)) {
                 if collapsed { collapsedProjects.remove(project.id) }
@@ -1128,7 +1174,7 @@ struct RootView: View {
                     .foregroundStyle(AppTheme.softText)
                     .rotationEffect(.degrees(collapsed ? 0 : 90))
                     .frame(width: 8, alignment: .leading)
-                Text(collapsed ? "Show \(total - collapsedSessionLimit) more" : "Show less")
+                Text(collapsed ? "Show \(hidden) more" : "Show less")
                     .font(.caption)
                     .foregroundStyle(AppTheme.softText)
                 Spacer(minLength: 0)
@@ -1244,7 +1290,7 @@ struct RootView: View {
     /// so the header reads apart from the rows beneath it.
     @ViewBuilder
     private func recentsHeader(_ recents: [SessionSummary]) -> some View {
-        // Same header chrome as the AI / Control panes (see `SidebarPane`); Recents has no
+        // Same header chrome as the AI / Control panes (see `SidebarPaneHeader`); Recents has no
         // trailing control, and its rows flow into the list below rather than into a scroll.
         SidebarPaneHeader(icon: "clock", summary: recentsSummary(recents))
     }
@@ -1261,7 +1307,7 @@ struct RootView: View {
                 || ($0.status == .awaitingInput && $0.disposition == .awaitingInput)
                 // A supervisor whose worker is blocked reads as working, but the answer has to
                 // come from the user here — count it with the rest of the "needs you" rollup.
-                || $0.workerApprovalCount > 0
+                || $0.workerAttentionCount > 0
         }.count
         // The count is every unarchived chat touched in the last 24h — not the (eight-row)
         // listed set — so it reflects the day's real activity, not just what's on screen.
@@ -1526,11 +1572,22 @@ private extension SessionSummary {
 /// blue box rather than as a smaller, squarer rectangle floating in it.
 enum SidebarRowMetrics {
     /// The List's horizontal safe-area inset — row content is inset by it, the cell is not.
-    static let listSafeAreaInset: CGFloat = 5
+    ///
+    /// It stacks on top of the ~8pt inset the `.sidebar` list style already gives row content, so
+    /// what it really sets is the gap between a row's highlight and the text inside it. Kept
+    /// deliberately small: the pinned header above sits at `headerInset` with no such stacking, so
+    /// anything larger here leaves the rows looking narrow beside the search field and switcher.
+    static let listSafeAreaInset: CGFloat = 3
     /// Half the gap between rows; the cell spans it, the row content doesn't.
     static let rowGap: CGFloat = 1
     /// Matches the corner AppKit rounds the context-menu ring to.
     static let highlightCornerRadius: CGFloat = 8
+    /// The pinned header's horizontal inset (see `RootView.sidebarHeader`). The header sits
+    /// *outside* the tab Lists, so it gets none of the `.sidebar` style's own row inset — with
+    /// only `listSafeAreaInset` it renders wider than every row beneath it. This lines its search
+    /// field and switcher up with the left edge of a selected row's highlight, which is the
+    /// strongest vertical edge in the column.
+    static let headerInset: CGFloat = 8
 
     /// Grows a row-sized highlight out to the cell rect the context-menu ring traces.
     /// `verticalGap` is the row's own outer padding — 0 for a row that adds none.
@@ -1810,7 +1867,8 @@ extension SessionStatus {
     }
 }
 
-private struct WindowToolbarSurface: ViewModifier {
+/// Shared window-toolbar treatment for the main and Settings windows.
+struct WindowToolbarSurface: ViewModifier {
     let fullGlass: Bool
 
     @ViewBuilder
@@ -1830,7 +1888,7 @@ private struct WindowToolbarSurface: ViewModifier {
 /// detail pane joins it only in Full Glass mode (see `DetailSurface`), and otherwise keeps
 /// an opaque `AppTheme.background` fill of its own. Matches the Settings window, which is
 /// non-opaque for the same reason.
-private struct WindowTranslucencyConfigurator: NSViewRepresentable {
+struct WindowTranslucencyConfigurator: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView { NSView() }
 
     func updateNSView(_ nsView: NSView, context: Context) {
@@ -1841,6 +1899,50 @@ private struct WindowTranslucencyConfigurator: NSViewRepresentable {
             guard let window = nsView.window else { return }
             window.isOpaque = false
             window.backgroundColor = .clear
+        }
+    }
+}
+
+/// Widens the host window when the layout's minimum width grows past what the window currently
+/// has — docking a side panel into an empty column, most often (see `PanelWidthPolicy`).
+///
+/// The scene's `.frame(minWidth:)` is what publishes that minimum to AppKit as the window's
+/// `contentMinSize`, and it stops the *user* dragging the window under it. What it does not do is
+/// move a window that was already narrower when the minimum rose: `contentMinSize` bounds the
+/// resize, it isn't retroactive. Without this the freshly docked panel would have to come out of
+/// the chat's own width, which is the overlap this whole policy exists to prevent — so the window
+/// makes room for it instead.
+struct WindowMinimumWidthConfigurator: NSViewRepresentable {
+    let minimumWidth: CGFloat
+
+    func makeNSView(context: Context) -> NSView { NSView() }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        let minimumWidth = minimumWidth
+        // Deferred for the same reason as the configurators above: `nsView.window` isn't
+        // resolved until the view is in the hierarchy.
+        DispatchQueue.main.async {
+            guard let window = nsView.window, let content = window.contentView else { return }
+            // Never during a live resize — the user's own drag is already bounded by
+            // `contentMinSize`, and pushing back mid-gesture fights the cursor.
+            guard !window.inLiveResize else { return }
+            let deficit = minimumWidth - content.frame.width
+            guard deficit > 0.5 else { return }
+
+            var frame = window.frame
+            frame.size.width += deficit
+            // Growing rightwards can run off the display, so cap at the visible frame and slide
+            // the window back left to keep the added width on screen. A screen narrower than the
+            // minimum simply gets the full width it has; the layout degrades from there, which is
+            // better than a window whose right edge is somewhere off the side of the display.
+            if let visible = window.screen?.visibleFrame {
+                frame.size.width = min(frame.size.width, visible.width)
+                if frame.maxX > visible.maxX {
+                    frame.origin.x = max(visible.minX, visible.maxX - frame.width)
+                }
+            }
+            guard frame != window.frame else { return }
+            window.setFrame(frame, display: true, animate: false)
         }
     }
 }

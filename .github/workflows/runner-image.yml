@@ -21,8 +21,11 @@ name: Build runner image + roll out
 # self-hosted arm64 box runs `nucleicd` natively instead (no container needed).
 #
 # The hydrangeaos-agent FROM base still lives on GHCR, but it's pulled only at BUILD time here (by
-# Docker, authed with the workflow's GITHUB_TOKEN — permissions: packages: read), never by
-# Cloudflare. The runner image Cloudflare pulls is fully self-contained in the managed registry.
+# Docker), never by Cloudflare. The runner image Cloudflare pulls is fully self-contained in the
+# managed registry. That base sits in the `blakeslee-research` ORG, not this repo's owner, so the
+# namespace is hardcoded rather than derived from `github.repository_owner` and the read uses the
+# GHCR_USER/GHCR_TOKEN PAT — the ambient GITHUB_TOKEN's `packages: read` only reaches packages in
+# the repo owner's own namespace. Nothing is pushed to GHCR.
 #
 # Sequencing (HYDRANGEAOS.md N2 caution, inherited by N3): the FROM tag
 # `hydrangeaos-agent:<os/VERSION>` exists only after hydrangeaos.yml has run green and pushed the
@@ -63,6 +66,8 @@ env:
   # Cloudflare account that owns the managed registry + the nucleic-runner Worker. NOT secret —
   # already committed in cloud/nucleic-runner/wrangler.jsonc's image reference; keep in sync.
   CLOUDFLARE_ACCOUNT_ID: c0b8e2a01e80cd7106e0e98e96f5415f
+  # GHCR org that owns the hydrangeaos-agent FROM base. Keep in sync with hydrangeaos.yml.
+  GHCR_OWNER: blakeslee-research
 
 jobs:
   build-push:
@@ -70,7 +75,6 @@ jobs:
     runs-on: ubuntu-latest  # amd64 — the static cross-build works from any arch, native here
     permissions:
       contents: read
-      packages: read   # pull the nucleic-sandbox FROM base from GHCR at build time (below)
     outputs:
       # The manifest digest of the image this run pushed — the deploy job below pins the
       # Worker's containers block to it, which is what actually rolls the new image out.
@@ -89,14 +93,13 @@ jobs:
 
       - name: Log in to GHCR (to pull the hydrangeaos-agent FROM base only)
         # Read-only: the base image lives on GHCR and may be private. This authenticates the
-        # preflight inspect below and the `FROM ghcr.io/…/hydrangeaos-agent` pull in the docker build.
-        # The GITHUB_TOKEN with packages: read can pull same-owner packages. Nothing is pushed
-        # to GHCR.
+        # preflight inspect below and the `FROM ghcr.io/…/hydrangeaos-agent` pull in the docker
+        # build. Nothing is pushed to GHCR.
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          username: ${{ secrets.GHCR_USER }}
+          password: ${{ secrets.GHCR_TOKEN }}
 
       - name: Preflight the hydrangeaOS base (lockstep + availability)
         # Fail fast — before the (slow) Swift cross-build — when either half of the hydrangeaOS
@@ -113,8 +116,7 @@ jobs:
             echo "::error::containers/nucleic-runner/Dockerfile pins HYDRANGEAOS_VERSION=${pinned:-<missing>} but os/VERSION is ${ver} — bump the Dockerfile ARG in lockstep (HYDRANGEAOS.md §8)"
             exit 1
           fi
-          owner="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
-          base="ghcr.io/${owner}/hydrangeaos-agent:${ver}"
+          base="ghcr.io/${GHCR_OWNER}/hydrangeaos-agent:${ver}"
           if ! docker manifest inspect "$base" > /tmp/base-manifest.json 2>/tmp/base-manifest.err; then
             cat /tmp/base-manifest.err
             echo "::error::hydrangeaOS base ${base} is not published — hydrangeaos.yml must run green (pushing the multi-arch index) before this workflow can build the runner. Rerun once it has (HYDRANGEAOS.md N2 sequencing caution)."

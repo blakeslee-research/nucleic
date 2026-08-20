@@ -15,11 +15,12 @@ import AppKit
 /// list still scrolls normally, it just stops at its content edges instead of springing past
 /// them.
 ///
-/// Reaches the list's `NSScrollView` the way `SidebarColumnConfigurator` reaches the split view:
+/// Reaches the lists' `NSScrollView`s the way `SidebarColumnConfigurator` reaches the split view:
 /// an invisible host in the sidebar walks up to the enclosing `NSSplitView`, then down into its
-/// sidebar column (`arrangedSubviews[0]`) to the outermost scroll view — the main list's. The
-/// nested `SidebarPane` scroll views sit deeper, inside the list's rows, so they're left with
-/// their own bounce.
+/// sidebar column (`arrangedSubviews[0]`) to the outermost scroll views. There is one per tab —
+/// Sessions, Version and Control each own a `List`, laid out side by side in the carousel (see
+/// `RootView.tabList(_:)`) — and all of them are configured, not just the first found. A single
+/// instance of this view suffices, but each tab hosts one anyway, and the work is idempotent.
 struct SidebarScrollElasticityConfigurator: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView {
         let view = NSView(frame: .zero)
@@ -40,10 +41,10 @@ struct SidebarScrollElasticityConfigurator: NSViewRepresentable {
               // arrangedSubviews[0] is the sidebar column (arrangedSubviews[1] is the detail
               // pane); the split view lays out with `arrangesAllSubviews="no"`, so plain
               // `subviews.first` isn't reliably the sidebar.
-              let sidebar = splitView.arrangedSubviews.first ?? splitView.subviews.first,
-              let scrollView = listScrollView(in: sidebar)
+              let sidebar = splitView.arrangedSubviews.first ?? splitView.subviews.first
         else { return }
-        if scrollView.verticalScrollElasticity != .none {
+        for scrollView in listScrollViews(in: sidebar)
+        where scrollView.verticalScrollElasticity != .none {
             scrollView.verticalScrollElasticity = .none
         }
     }
@@ -57,19 +58,26 @@ struct SidebarScrollElasticityConfigurator: NSViewRepresentable {
         return nil
     }
 
-    /// Breadth-first search for the sidebar list's own scroll view: the shallowest `NSScrollView`
-    /// in the sidebar column. On macOS 26 a `.sidebar`-style `List` is backed by a SwiftUI view
-    /// (its `documentView` is a plain `NSView`, not an `NSTableView`), so identity comes from
-    /// position in the tree, not the document type. The nested `SidebarPane` scroll views live
-    /// deeper — inside this list's rows — so BFS reaches the outer list first and leaves the
-    /// pane scroll views (and their own bounce) untouched.
-    private func listScrollView(in root: NSView) -> NSScrollView? {
+    /// Breadth-first search for the sidebar lists' scroll views: the shallowest `NSScrollView` on
+    /// each branch of the sidebar column. On macOS 26 a `.sidebar`-style `List` is backed by a
+    /// SwiftUI view (its `documentView` is a plain `NSView`, not an `NSTableView`), so identity
+    /// comes from position in the tree, not the document type.
+    ///
+    /// There are *three* of these — one per tab, laid out side by side in the carousel — and every
+    /// one needs the fix, or the two tabs that aren't first in the tree keep their rubber band.
+    /// Recursion stops at each scroll view it finds: no tab wraps its rows in a nested
+    /// `ScrollView`, so anything below one belongs to that list's content, not to another tab.
+    private func listScrollViews(in root: NSView) -> [NSScrollView] {
+        var found: [NSScrollView] = []
         var queue = [root]
         while !queue.isEmpty {
             let next = queue.removeFirst()
-            if let scroll = next as? NSScrollView { return scroll }
+            if let scroll = next as? NSScrollView {
+                found.append(scroll)
+                continue
+            }
             queue.append(contentsOf: next.subviews)
         }
-        return nil
+        return found
     }
 }

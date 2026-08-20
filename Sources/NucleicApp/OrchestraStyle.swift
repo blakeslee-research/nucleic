@@ -19,17 +19,19 @@ enum OrchestraStyle {
     }
 }
 
-/// A bright golden halo that throbs around a view while orchestra is the active effort.
-/// Mirrors `StreakBadge`'s idiom — a single `@State` flag toggled to kick off an
-/// `easeInOut(...).repeatForever(autoreverses:)` pulse — so the animation feels native to the
-/// app: a bold, high-amplitude swell on a slow beat, with a long pause between pulses (the
-/// ease lingers at the baseline) so each one lands deliberately rather than strobing. The halo
+/// A bright golden halo that throbs around a view while orchestra is the active effort: a
+/// bold, high-amplitude swell on a slow beat, with a long pause between pulses (the ease
+/// lingers at the baseline) so each one lands deliberately rather than strobing. The halo
 /// crests bright and never collapses to nothing, so even at the trough it reads as "orchestra
 /// is on", not a flicker. Honors Reduce Motion: the glow still shows, it just holds steady
 /// instead of pulsing.
+///
+/// The halo is *locked* to the box it surrounds: it is always drawn at exactly the frame it
+/// was handed, whatever the layout does. Nothing inside it is animated — see `OrchestraHalo`
+/// for why that matters — so the ring cannot drift away from the text field it belongs to.
 struct OrchestraGlow: ViewModifier {
     /// Whether orchestra is the selected effort. When false the modifier is inert (no glow,
-    /// no animation), so a plain chat composer is untouched.
+    /// no motion), so a plain chat composer is untouched.
     var active: Bool
     var cornerRadius: CGFloat = 8
     /// How bright the halo is allowed to get at the crest of a pulse, as a fraction of the
@@ -39,55 +41,148 @@ struct OrchestraGlow: ViewModifier {
     var peakBrightness: Double = 1.0
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    /// Toggled once the view is on screen (and whenever `active` flips), which starts —
-    /// or, under Reduce Motion, simply settles — the repeating pulse.
-    @State private var pulsing = false
-    /// Set one runloop after the first layout so neither the fade nor the pulse can animate the
-    /// glow *into place*. When a window is restored onto an orchestra session the composer's
-    /// frame is still settling on the first render (the window resizes from a default frame into
-    /// its saved one); kicking off the pulse synchronously in that same pass lets the overlay's
-    /// animation transaction sweep up that geometry, so the halo visibly slides down from the
-    /// centre of the window into position. Holding both animations inert until we've laid out
-    /// once lets the glow simply appear where it belongs and only then begin to throb.
-    @State private var settled = false
 
     func body(content: Content) -> some View {
-        // Animate only while orchestra is on, the pulse has been kicked off, and the user
-        // hasn't asked to reduce motion; otherwise the halo holds at a calm mid intensity.
-        let animating = active && pulsing && !reduceMotion
+        content.overlay {
+            OrchestraHalo(
+                active: active, cornerRadius: cornerRadius, peakBrightness: peakBrightness,
+                reduceMotion: reduceMotion)
+        }
+    }
+}
+
+/// The golden ring itself, drawn from a clock rather than from an animation.
+///
+/// Both the pulse and the fade in/out are computed per frame from `TimelineView`'s date, and
+/// the view refuses any animation arriving from an ancestor, so *no* animatable attribute
+/// exists anywhere in this subtree. That is the whole point: a `repeatForever` pulse driven by
+/// `.animation(_:value:)` stays in flight forever, and an in-flight animation attaches to every
+/// animatable property below it — including the overlay's own position and size. Any composer
+/// resize while it ran (the field growing a line as you type, an attachment or remote-typing bar
+/// appearing, the window resizing) was swept into the pulse and interpolated, and because the
+/// pulse autoreverses, the ring slid off the field and then oscillated between the old and the
+/// new frame forever. Off the clock there is nothing to interpolate: the ring simply redraws.
+private struct OrchestraHalo: View {
+    var active: Bool
+    var cornerRadius: CGFloat
+    var peakBrightness: Double
+    /// Under Reduce Motion the glow still shows — it just holds at its resting brightness.
+    var reduceMotion: Bool
+
+    /// One full swell and back, matching the 2.6s ease the pulse used to be animated with.
+    private static let period: TimeInterval = 5.2
+    /// How long the ring takes to fade in when orchestra turns on, and out when it turns off.
+    private static let fadeDuration: TimeInterval = 0.3
+
+    /// Whether the ring is on screen, as far as the drawing is concerned. Tracks `active`, but
+    /// through the crossfade rather than instantly, so the rendered state and the fade anchors
+    /// below always change together — reading `active` directly would drop the ring for the
+    /// frame between the flag flipping and the fade being armed.
+    @State private var shown: Bool
+    /// When the pulse started, so each swell begins from the resting baseline as orchestra is
+    /// switched on rather than cutting in wherever the wall clock happens to be.
+    @State private var armed = Date()
+    /// Start of the current fade, and the opacity it started from (a fade can be reversed
+    /// mid-flight by toggling orchestra straight back). `distantPast` means "settled": the first
+    /// render of an already-orchestra composer shows the ring outright instead of fading it in.
+    @State private var fadeStart = Date.distantPast
+    @State private var fadeFrom: Double = 0
+    /// True while a fade is in flight, so the clock keeps ticking long enough to finish it even
+    /// when the pulse itself is stopped (orchestra off, or Reduce Motion).
+    @State private var fading = false
+
+    init(active: Bool, cornerRadius: CGFloat, peakBrightness: Double, reduceMotion: Bool) {
+        self.active = active
+        self.cornerRadius = cornerRadius
+        self.peakBrightness = peakBrightness
+        self.reduceMotion = reduceMotion
+        // A composer that mounts already in orchestra wears the ring from its first frame.
+        _shown = State(initialValue: active)
+    }
+
+    var body: some View {
+        let pulsing = shown && !reduceMotion
+        TimelineView(.animation(minimumInterval: 1 / 30, paused: !(pulsing || fading))) { context in
+            // Slow ambient light, not direct manipulation: 30fps reads as continuous (the same
+            // reasoning as the Intelligence rail's shimmer) at half the timeline wakeups.
+            let opacity = opacity(at: context.date)
+            if opacity > 0 {
+                halo(swell: pulsing ? swell(at: context.date) : 0).opacity(opacity)
+            } else {
+                // Orchestra is off and the fade has run out: an inert composer pays for an
+                // empty overlay rather than a hidden ring with two shadows behind it.
+                Color.clear
+            }
+        }
+        .allowsHitTesting(false)  // purely decorative — never eats composer taps
+        // Refuse animations inherited from an ancestor transaction: a `withAnimation` elsewhere
+        // in the composer must not be able to interpolate this ring's geometry either.
+        .transaction { $0.animation = nil }
+        .onChange(of: active) { _, now in beginFade(to: now) }
+        // Runs the clock for the length of a fade, so a fade-out still finishes after the pulse
+        // that was driving the timeline has stopped. Restarted (and the old one cancelled) by
+        // each new fade, since `fadeStart` is its identity.
+        .task(id: fadeStart) {
+            guard fading else { return }
+            try? await Task.sleep(for: .seconds(Self.fadeDuration))
+            guard !Task.isCancelled else { return }
+            fading = false
+        }
+    }
+
+    /// The ring at a given point in its swell — 0 is the calm resting halo, 1 the crest.
+    private func halo(swell: Double) -> some View {
         // Crest values ease back toward the resting baseline as `peakBrightness` drops, so a
         // lower cap dims the whole swell without touching the calm resting halo.
         func crest(_ rest: Double, _ peak: Double) -> Double { rest + (peak - rest) * peakBrightness }
-        let intensity = animating ? crest(0.5, 1.0) : 0.5
-        return content
-            .overlay {
-                if active {
-                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .strokeBorder(OrchestraStyle.strokeGradient(intensity: intensity),
-                                      lineWidth: animating ? 2.4 : 1.4)
-                        .shadow(color: AppTheme.orchestra.opacity(animating ? crest(0.28, 0.8) : 0.28),
-                                radius: animating ? 14 : 5)
-                        // A wider outer bloom reads as ambient light around the box; it swells
-                        // hard on the pulse so the glow throbs rather than merely breathing.
-                        .shadow(color: AppTheme.orchestra.opacity(animating ? crest(0.08, 0.5) : 0.08),
-                                radius: animating ? 26 : 6)
-                        .animation(
-                            reduceMotion
-                                ? .default
-                                : .easeInOut(duration: 2.6).repeatForever(autoreverses: true),
-                            value: pulsing)
-                        .allowsHitTesting(false)  // purely decorative — never eats composer taps
-                        .transition(.opacity)
-                }
-            }
-            // Inert until `settled`, so flipping `active` while the window is still settling on
-            // its first restore-time layout can't fade/slide the glow into place (see `settled`).
-            .animation(settled ? .easeInOut(duration: 0.3) : nil, value: active)
-            // Defer to the next runloop so the pulse starts only after the composer has laid out
-            // in its final position — otherwise restoring onto an orchestra session makes the
-            // halo drift in from the centre of the window.
-            .onAppear { DispatchQueue.main.async { settled = true; pulsing = active } }
-            .onChange(of: active) { _, now in pulsing = now }
+        // Interpolate a property between its resting and crest value at the current swell —
+        // the job the animation curve used to do, now plain arithmetic.
+        func at(_ rest: Double, _ peak: Double) -> Double { rest + (peak - rest) * swell }
+        return RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            .strokeBorder(
+                OrchestraStyle.strokeGradient(intensity: at(0.5, crest(0.5, 1.0))),
+                lineWidth: at(1.4, 2.4))
+            .shadow(
+                color: AppTheme.orchestra.opacity(at(0.28, crest(0.28, 0.8))),
+                radius: at(5, 14))
+            // A wider outer bloom reads as ambient light around the box; it swells hard on the
+            // pulse so the glow throbs rather than merely breathing.
+            .shadow(
+                color: AppTheme.orchestra.opacity(at(0.08, crest(0.08, 0.5))),
+                radius: at(6, 26))
+    }
+
+    /// Position in the pulse: 0 at the resting baseline, 1 at the crest. A smoothstep triangle,
+    /// which eases into and out of both ends and so lingers at the baseline between pulses the
+    /// way `easeInOut(...).repeatForever(autoreverses:)` did.
+    private func swell(at date: Date) -> Double {
+        let elapsed = max(0, date.timeIntervalSince(armed))
+        let phase = elapsed.truncatingRemainder(dividingBy: Self.period) / Self.period
+        let triangle = phase < 0.5 ? phase * 2 : (1 - phase) * 2
+        return triangle * triangle * (3 - 2 * triangle)
+    }
+
+    /// The fade envelope, eased the same way the 0.3s crossfade used to be.
+    private func opacity(at date: Date) -> Double {
+        let target: Double = shown ? 1 : 0
+        let elapsed = date.timeIntervalSince(fadeStart)
+        guard elapsed < Self.fadeDuration else { return target }
+        let progress = max(0, elapsed / Self.fadeDuration)
+        let eased = progress * progress * (3 - 2 * progress)
+        return fadeFrom + (target - fadeFrom) * eased
+    }
+
+    /// Start (or reverse) the crossfade, and restart the pulse from its baseline when the glow
+    /// is arriving. Anchoring the fade to where it is *now* means toggling orchestra back mid-fade
+    /// turns the ring around from its current brightness instead of snapping.
+    private func beginFade(to nowActive: Bool) {
+        guard nowActive != shown else { return }
+        let now = Date()
+        fadeFrom = opacity(at: now)
+        shown = nowActive
+        fadeStart = now
+        fading = true
+        if nowActive { armed = now }
     }
 }
 

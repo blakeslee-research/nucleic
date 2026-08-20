@@ -1,30 +1,52 @@
+import Dispatch
 import SwiftUI
 
-// Shared design pattern for the three swappable sidebar panes — Recents, Systems, and Control —
-// so they read and render identically. Each pane opens with a
-// one-line summary header (an accent glyph, a terse status line, and an optional trailing
-// control) over a divider, then a body of cards.
+// Shared section chrome for the sidebar's three tabs — Sessions, Version, and Control — so they
+// read and render identically. Each section opens with a one-line summary header (an accent
+// glyph, a terse status line, and an optional trailing control) over a divider, then its rows.
 //
-// Recents flows its session rows directly into the sidebar List's own scroll (so they keep
-// their swipe actions and selection) and is hard-capped at eight rows in the data layer
-// (`recentSummaries(limit:)`); it never scrolls on its own, since every session is also listed
-// in the project tree just below. It therefore uses only `SidebarPaneHeader`.
+// Every tab flows its rows directly into the sidebar List's own scroll, so they keep their swipe
+// actions, selection, and flush-edge `.sidebar` styling: a tab is a set of ordinary List rows,
+// never a nested ScrollView. `SidebarPaneHeader` (plus `sidebarPlainRow()` below) is all the
+// chrome that takes.
 //
-// The overview panes are each a single List row built from `SidebarPane`: a header over a body
-// that shrinks to fit its content and scrolls within an eight-card cap when there's more (their
-// contents aren't shown anywhere else). The cap is eight session-card heights, matching Recents.
+// There used to be a `SidebarPane` here too: a single self-scrolling List row, height-capped to
+// eight session cards with a bottom fade, from when the modes only swapped a block at the top of
+// the column. The tabs own the whole column now, so nothing is capped and nothing nests a scroll
+// view — that type, its `SidebarPanePlaceholder`, and its `BottomFadeMask` are gone with it.
 
-/// Carries the body's natural (unclipped) height up so `SidebarPane` can size to it.
-private struct SidebarPaneBodyHeightKey: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = max(value, nextValue())
+/// Runs a state change that opens an alert/sheet/dialog *after* the context menu that asked for it
+/// has finished tearing down.
+///
+/// Flipping the presentation state straight from a `contextMenu` button lands while AppKit is
+/// still dismissing the NSMenu, and a window-modal presentation begun against that window is
+/// silently dropped. The binding stays true, so nothing appears until some *other* presentation
+/// churns this window's presentation machinery and flushes the pending one: right-click →
+/// "Rename" does nothing, then the chat header's "Rename" opens its own alert, and dismissing that
+/// finally surfaces the sidebar's. One main-loop hop puts the mutation after the menu is gone, so
+/// the popup shows on the first ask.
+///
+/// Shared by every sidebar tab (Sessions' rename/delete, Version's branch delete) — the gotcha is
+/// the same wherever a right-click opens a dialog.
+@MainActor
+func afterContextMenuDismissal(_ mutate: @escaping @MainActor () -> Void) {
+    DispatchQueue.main.async { MainActor.assumeIsolated(mutate) }
+}
+
+/// Strips a sidebar List row down to bare content: no row insets (the tab's own 8pt content
+/// inset lines rows up with the session rows), no row fill, no separator. The one place this
+/// chrome is spelled out, so every tab's rows match.
+extension View {
+    func sidebarPlainRow() -> some View {
+        listRowInsets(EdgeInsets())
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
     }
 }
 
-/// The summary header shared by every pane: accent glyph, status line, optional trailing
-/// control, and a divider beneath. Recents uses this on its own; the queue panes get it via
-/// `SidebarPane`.
+/// The summary header shared by every tab and section: accent glyph, status line, optional
+/// trailing control, and a divider beneath. Sessions, Version, and Control each render it as
+/// their own List row (see `sidebarPlainRow()`).
 struct SidebarPaneHeader<Trailing: View>: View {
     @Environment(\.appPalette) private var palette
     let icon: String
@@ -57,82 +79,5 @@ struct SidebarPaneHeader<Trailing: View>: View {
 extension SidebarPaneHeader where Trailing == EmptyView {
     init(icon: String, summary: String) {
         self.init(icon: icon, summary: summary, trailing: { EmptyView() })
-    }
-}
-
-/// An overview pane (Systems, Control): the shared header over a body that **shrinks to fit**
-/// its content and scrolls within `maxBodyHeight` (eight session-card heights, matching Recents)
-/// once the content is taller. Idle/few-card panes stay compact; busy ones cap and scroll, with
-/// a bottom fade.
-///
-/// Height is driven by an explicit `.frame(height:)` set from the body's measured natural height
-/// — NOT the row's intrinsic size. That matters inside the macOS sidebar List, which caches a
-/// row's intrinsic height and won't re-measure it (a plain self-sizing row froze at its
-/// loading/low-row height — the "opens at one entry" bug). The List does follow an explicit
-/// frame, so we measure the body inside the ScrollView (its true height, no feedback) and feed
-/// that back. `measured` starts at 0 → the first frame is the full cap, so the pane can only
-/// ever *shrink* to the real height, never open clipped to a single row.
-struct SidebarPane<Trailing: View, Content: View>: View {
-    let icon: String
-    let summary: String
-    /// Cap — eight session-card heights, matching the Recents section.
-    let maxBodyHeight: CGFloat
-    @ViewBuilder var trailing: () -> Trailing
-    @ViewBuilder var content: () -> Content
-
-    /// Measured natural height of the body; 0 until the first measurement (renders at full cap).
-    @State private var measured: CGFloat = 0
-
-    private var bodyHeight: CGFloat {
-        measured > 0 ? min(measured, maxBodyHeight) : maxBodyHeight
-    }
-    private var scrollable: Bool { measured > maxBodyHeight + 0.5 }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            SidebarPaneHeader(icon: icon, summary: summary, trailing: trailing)
-            ScrollView {
-                content()
-                    .background(GeometryReader { geo in
-                        Color.clear.preference(key: SidebarPaneBodyHeightKey.self,
-                                               value: geo.size.height)
-                    })
-            }
-            .frame(height: bodyHeight)
-            .scrollBounceBehavior(.basedOnSize)
-            // Fade the bottom edge only while the list actually overflows the cap.
-            .mask(BottomFadeMask(clipped: scrollable))
-            .onPreferenceChange(SidebarPaneBodyHeightKey.self) { measured = $0 }
-        }
-    }
-}
-
-/// An idle/loading placeholder for the overview panes — sized to its content (so the pane shrinks
-/// to fit it), centered horizontally with a little breathing room.
-struct SidebarPanePlaceholder<Content: View>: View {
-    @ViewBuilder var content: () -> Content
-
-    var body: some View {
-        content()
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 20).padding(.horizontal, 16)
-    }
-}
-
-/// Bottom fade for the overview panes' scrollable body: opaque over the list, fading to clear
-/// across the last `fade` points so a row that doesn't fully fit trails off instead of shearing
-/// at the frame edge. `clipped` is false to stay fully opaque when nothing can scroll.
-struct BottomFadeMask: View {
-    var clipped: Bool
-    var fade: CGFloat = 22
-
-    var body: some View {
-        VStack(spacing: 0) {
-            Color.black
-            if clipped {
-                LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
-                    .frame(height: fade)
-            }
-        }
     }
 }

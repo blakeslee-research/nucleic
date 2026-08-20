@@ -80,19 +80,36 @@ ref_or_empty() {
 make_helpers() {
   API_STUB="$ROOT/gitea-api-stub"
   GIT_WRAPPER="$ROOT/git-wrapper"
-  local system_git_exec subtree_shell
+  local system_git_exec
   system_git_exec=$($REAL_GIT --exec-path)
 
-  # Some repository test images intentionally install hydrashell as /bin/sh. Git's
-  # contrib subtree script requires standard dot/PATH behavior, so run that
-  # one script with Bash while retaining Git's own support-file directory.
+  # Preserve git-subtree's system /bin/sh shebang. reconcile.sh must explicitly
+  # select Bash itself; rewriting the test fixture's shebang would mask the
+  # runner's dash recursion-limit regression. The one-time probe reproduces
+  # dash's 1,000-call failure before handing control to the real git-subtree.
   mkdir -p "$ROOT/git-exec"
-  subtree_shell=$(command -v bash)
-  [[ -x /usr/bin/bash.real ]] && subtree_shell=/usr/bin/bash.real
-  sed "1s|^.*$|#!$subtree_shell|" "$system_git_exec/git-subtree" >"$ROOT/git-exec/git-subtree"
+  {
+    printf '%s\n' '#!/bin/sh'
+    printf '%s\n' \
+      'subtree_recursion_probe () {' \
+      '  test "$1" -eq 0 && return' \
+      '  subtree_recursion_probe "$(($1 - 1))"' \
+      '}' \
+      'if test ! -e "$NUCLEIC_SUBTREE_RECURSION_PROBE"' \
+      'then' \
+      '  subtree_recursion_probe 1001' \
+      '  : >"$NUCLEIC_SUBTREE_RECURSION_PROBE"' \
+      'fi'
+    sed -n '2,$p' "$system_git_exec/git-subtree"
+  } >"$ROOT/git-exec/git-subtree"
   chmod +x "$ROOT/git-exec/git-subtree"
   ln -s "$system_git_exec/git-sh-setup" "$ROOT/git-exec/git-sh-setup"
+  ln -s "$system_git_exec/git-sh-i18n" "$ROOT/git-exec/git-sh-i18n"
   export GIT_EXEC_PATH="$ROOT/git-exec"
+  BASH_BIN=$(command -v bash)
+  [[ -x /usr/bin/bash.real ]] && BASH_BIN=/usr/bin/bash.real
+  export BASH_BIN
+  export NUCLEIC_SUBTREE_RECURSION_PROBE="$ROOT/subtree-recursion-probed"
 
   # A curl-compatible subset: record method/URL, persist one open PR, and
   # write the response body to curl's -o path.

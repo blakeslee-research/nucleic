@@ -14,12 +14,18 @@ import SwiftUI
 /// they have no session of ours to look at — but Working / Done / Failed is the same three-state
 /// question about them, and one word per state across both card kinds is the point.
 enum WorkerRunState: Equatable {
-    case running, done, failed
+    case waiting, running, done, failed
 
-    /// A worker session's lifecycle mapped onto the three states. Workers run one turn: once
+    /// A worker session's lifecycle mapped onto the states. Workers run one turn: once
     /// that turn stops at `.awaitingInput`, the worker is done rather than an interactive chat
     /// waiting for another prompt.
-    init(summary: SessionSummary) {
+    ///
+    /// `isQueued` is the store's answer to "has this worker's turn actually begun?"
+    /// (`AppStore.orchestraQueuedWorkers`) and outranks the session's own status, because a
+    /// prepared worker is stamped `.running` from creation — a sequence step gated on its
+    /// predecessor and a spawn parked on the concurrency cap both look mid-turn otherwise.
+    init(summary: SessionSummary, isQueued: Bool = false) {
+        if isQueued { self = .waiting; return }
         switch summary.status {
         case .error, .interrupted: self = .failed
         case .finished, .awaitingInput: self = .done
@@ -29,6 +35,7 @@ enum WorkerRunState: Equatable {
 
     var label: String {
         switch self {
+        case .waiting: "Waiting"
         case .running: "Working"
         case .done: "Done"
         case .failed: "Failed"
@@ -37,10 +44,24 @@ enum WorkerRunState: Equatable {
 
     var isRunning: Bool { if case .running = self { true } else { false } }
 
+    /// Queued: the worker exists and is going to run, but nothing of it is moving yet.
+    var isWaiting: Bool { if case .waiting = self { true } else { false } }
+
+    /// Whether the worker has reported back, either way — the counterpart to `isRunning` that a
+    /// progress count wants, since a waiting worker is neither running nor settled.
+    var isSettled: Bool {
+        switch self {
+        case .done, .failed: true
+        case .waiting, .running: false
+        }
+    }
+
     /// Status tint: done/failed reuse the shared palette so they match the rest of the app;
-    /// a still-running worker glows in the orchestra gold.
+    /// a still-running worker glows in the orchestra gold, and a queued one is muted — it is
+    /// the one state where nothing is happening yet.
     func color(_ palette: AppPalette) -> Color {
         switch self {
+        case .waiting: AppTheme.softText
         case .running: AppTheme.orchestra
         case .done: palette.success
         case .failed: palette.danger
@@ -48,8 +69,8 @@ enum WorkerRunState: Equatable {
     }
 }
 
-/// A small leading status glyph for a worker — a gold spinner while it works, a green
-/// check or red cross once it settles.
+/// A small leading status glyph for a worker — a muted hourglass while it waits its turn, a
+/// gold spinner while it works, a green check or red cross once it settles.
 struct WorkerStatusGlyph: View {
     @Environment(\.appPalette) private var palette
     let state: WorkerRunState
@@ -57,6 +78,7 @@ struct WorkerStatusGlyph: View {
     var body: some View {
         Group {
             switch state {
+            case .waiting: Image(systemName: "hourglass").foregroundStyle(AppTheme.softText)
             case .running: ProgressView().controlSize(.mini).tint(AppTheme.orchestra)
             case .done: Image(systemName: "checkmark.circle.fill").foregroundStyle(palette.success)
             case .failed: Image(systemName: "xmark.octagon.fill").foregroundStyle(palette.danger)
@@ -90,6 +112,10 @@ struct WorkerStatusChip: View {
 /// `Sendable`/`Equatable` so it can drive a SwiftUI `.animation(_:value:)` without re-deriving.
 struct WorkerProgress: Equatable, Sendable {
     var running = 0
+    /// Workers that exist but haven't begun — a sequence step still gated on its predecessor, or
+    /// a spawn parked on the concurrency cap. Kept apart from `running` because conflating the
+    /// two is what made a chain of five with one step live report six workers in parallel.
+    var waiting = 0
     var done = 0
     var failed = 0
     /// Workers blocked on the *user* — a pending approval or an unanswered question. They're
@@ -97,10 +123,11 @@ struct WorkerProgress: Equatable, Sendable {
     /// until someone looks at them, which is the one thing worth interrupting for.
     var blocked = 0
 
-    var total: Int { running + done + failed }
+    var total: Int { running + waiting + done + failed }
     var settled: Int { done + failed }
-    /// Whether anything is still in flight — the composer bar's whole reason to exist.
-    var isActive: Bool { running > 0 }
+    /// Whether anything is still in flight — the composer bar's whole reason to exist. A wave
+    /// whose only un-settled workers are queued is still in flight: the turn is blocked on them.
+    var isActive: Bool { running > 0 || waiting > 0 }
 
     /// Completion as a 0…1 fraction for a determinate bar. Nil when there's nothing to report,
     /// so the caller shows a spinner rather than an empty bar.
@@ -109,24 +136,27 @@ struct WorkerProgress: Equatable, Sendable {
         return Double(settled) / Double(total)
     }
 
-    /// "3 working · 2 done" — only the non-zero parts, so a settled wave doesn't claim workers
-    /// it doesn't have.
+    /// "3 working · 1 waiting · 2 done" — only the non-zero parts, so a settled wave doesn't
+    /// claim workers it doesn't have.
     var summary: String {
         var parts: [String] = []
         if running > 0 { parts.append("\(running) working") }
+        if waiting > 0 { parts.append("\(waiting) waiting") }
         if done > 0 { parts.append("\(done) done") }
         if failed > 0 { parts.append("\(failed) failed") }
         if parts.isEmpty { parts.append("no workers") }
         return parts.joined(separator: " · ")
     }
 
-    /// Every worker in the list, whenever it ran.
-    init(_ summaries: [SessionSummary]) {
+    /// Every worker in the list, whenever it ran. `queued` is `AppStore.orchestraQueuedWorkers` —
+    /// the workers whose turn hasn't started yet, which their session status alone can't reveal.
+    init(_ summaries: [SessionSummary], queued: Set<SessionID> = []) {
         for summary in summaries {
-            switch WorkerRunState(summary: summary) {
+            switch WorkerRunState(summary: summary, isQueued: queued.contains(summary.id)) {
             case .running:
                 running += 1
                 if summary.needsAttention { blocked += 1 }
+            case .waiting: waiting += 1
             case .done: done += 1
             case .failed: failed += 1
             }
@@ -149,10 +179,18 @@ struct WorkerProgress: Equatable, Sendable {
     /// Chaining on temporal proximity instead keeps a finished sibling in the wave as long as
     /// nothing went quiet before the next one picked up.
     ///
-    /// Returns an all-zero (inactive) progress when nothing is running.
-    static func currentWave(_ summaries: [SessionSummary]) -> WorkerProgress {
+    /// Returns an all-zero (inactive) progress when nothing is running or queued.
+    static func currentWave(_ summaries: [SessionSummary], queued: Set<SessionID> = [])
+        -> WorkerProgress
+    {
         let sorted = summaries.sorted { $0.createdAt < $1.createdAt }
-        guard !sorted.isEmpty, sorted.contains(where: { WorkerRunState(summary: $0).isRunning })
+        // A queued worker keeps the wave alive as much as a running one: a chain whose live step
+        // has just reported, with the next not yet started, is still a wave in flight.
+        guard !sorted.isEmpty,
+            sorted.contains(where: {
+                let state = WorkerRunState(summary: $0, isQueued: queued.contains($0.id))
+                return state.isRunning || state.isWaiting
+            })
         else { return WorkerProgress() }
 
         // A worker starts a new wave once its launch trails every worker seen so far by more than
@@ -171,7 +209,7 @@ struct WorkerProgress: Equatable, Sendable {
                 waveEnd = max(waveEnd, worker.updatedAt)
             }
         }
-        return WorkerProgress(Array(sorted[waveStart...]))
+        return WorkerProgress(Array(sorted[waveStart...]), queued: queued)
     }
 }
 

@@ -39,6 +39,11 @@ public actor ClaudeTokenProxy {
         public var headers: [(name: String, value: String)]
         public var body: Data
         private var streamingBody: StreamingRequestBody?
+        /// Whether the *client* framed a body at all (RFC 9112 §6). On the live transport a
+        /// streaming body is always constructed — even for a bodyless `GET`/`HEAD` — so the
+        /// presence of `streamingBody` says nothing about whether an upload should be sent
+        /// upstream; this does.
+        private var hasDeclaredBody: Bool
 
         public init(
             method: String, path: String, headers: [(name: String, value: String)], body: Data
@@ -48,17 +53,19 @@ public actor ClaudeTokenProxy {
             self.headers = headers
             self.body = body
             self.streamingBody = nil
+            self.hasDeclaredBody = !body.isEmpty
         }
 
         fileprivate init(
             method: String, path: String, headers: [(name: String, value: String)],
-            streamingBody: StreamingRequestBody
+            streamingBody: StreamingRequestBody, hasDeclaredBody: Bool
         ) {
             self.method = method
             self.path = path
             self.headers = headers
             self.body = Data()
             self.streamingBody = streamingBody
+            self.hasDeclaredBody = hasDeclaredBody
         }
 
         /// Internal transport seam used by tests and the URLSession upload bridge. A live request
@@ -81,8 +88,12 @@ public actor ClaudeTokenProxy {
             return collected
         }
 
+        /// An upload pump exists only when the client actually framed a body. Handing URLSession an
+        /// `httpBodyStream` for a bodyless request makes it submit a chunked upload on a method
+        /// that has no body, which api.anthropic.com's edge answers by resetting the connection.
         fileprivate func makeUploadPump() -> BoundPairUploadPump? {
-            streamingBody.map(BoundPairUploadPump.init)
+            guard hasDeclaredBody, let streamingBody else { return nil }
+            return BoundPairUploadPump(streamingBody)
         }
 
         fileprivate func cancelStreamingBody() {
@@ -228,13 +239,19 @@ public actor ClaudeTokenProxy {
             await writer.finish(close: true)
             return
         }
+        // A request carries a body only when it frames one — `Content-Length` greater than zero or
+        // a `Transfer-Encoding` (RFC 9112 §6). This single signal both sizes the input reservation
+        // and decides whether an upload is forwarded upstream at all; deriving it twice is what let
+        // bodyless requests acquire a chunked upload and 502 (see `makeUploadPump`).
+        let chunkedUpload = incoming.headers["transfer-encoding"] != nil
+        let hasDeclaredBody = (declaredBodyBytes ?? 0) > 0 || chunkedUpload
         let reservationBytes: Int
-        if let declaredBodyBytes {
-            reservationBytes = declaredBodyBytes
-        } else if incoming.headers["transfer-encoding"] != nil {
-            reservationBytes = limitPolicy.maximumRequestBodyBytes
-        } else {
+        if !hasDeclaredBody {
             reservationBytes = 0
+        } else if let declaredBodyBytes {
+            reservationBytes = declaredBodyBytes
+        } else {
+            reservationBytes = limitPolicy.maximumRequestBodyBytes
         }
         guard let inputLease = Self.bufferedInputBudget.reserve(
             reservationBytes, limit: limitPolicy.maximumBufferedInputBytes)
@@ -265,7 +282,7 @@ public actor ClaudeTokenProxy {
         }
         let forwarded = UpstreamRequest(
             method: incoming.method, path: incoming.path, headers: headers,
-            streamingBody: streamingBody)
+            streamingBody: streamingBody, hasDeclaredBody: hasDeclaredBody)
 
         let response: UpstreamResponse
         defer { forwarded.cancelStreamingBody() }

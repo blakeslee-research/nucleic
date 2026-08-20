@@ -38,16 +38,30 @@ public actor RelayAccess {
 
     private let identity: DeviceIdentity
     private let session: URLSession
+    private let secretStore: any VerifiedSecretStore
     private var credential: RelayRoomCredential?
+    private var credentialLoadFailure: String?
     /// Enrollment backoff so an unreachable relay isn't hammered by every mint attempt.
     private var lastEnrollAttempt: Date?
     private static let enrollRetryInterval: TimeInterval = 60
 
-    public init(identity: DeviceIdentity, baseURL: URL? = nil, session: URLSession = .shared) {
+    public init(
+        identity: DeviceIdentity,
+        baseURL: URL? = nil,
+        secretStore: any VerifiedSecretStore,
+        session: URLSession = .shared
+    ) {
         self.identity = identity
         self.baseURL = baseURL ?? Self.resolveBaseURL()
+        self.secretStore = secretStore
         self.session = session
-        self.credential = RelayRoomCredentialStore.load()
+        do {
+            self.credential = try RelayRoomCredentialStore.load(from: secretStore)
+            self.credentialLoadFailure = nil
+        } catch {
+            self.credential = nil
+            self.credentialLoadFailure = String(describing: error)
+        }
     }
 
     public enum Error: Swift.Error, LocalizedError {
@@ -102,6 +116,9 @@ public actor RelayAccess {
     // MARK: - Enrollment (PoP)
 
     private func ensureEnrolled() async throws -> RelayRoomCredential {
+        if let credentialLoadFailure {
+            throw Error.enrollFailed("credential store unavailable: \(credentialLoadFailure)")
+        }
         if let credential { return credential }
         return try await enroll()
     }
@@ -135,7 +152,8 @@ public actor RelayAccess {
         else { throw Error.enrollFailed("malformed enrollment response") }
 
         let fresh = RelayRoomCredential(hostID: hostID, secret: secret)
-        RelayRoomCredentialStore.save(fresh)
+        do { try RelayRoomCredentialStore.save(fresh, to: secretStore) }
+        catch { throw Error.enrollFailed("credential store write failed: \(error)") }
         credential = fresh
         lastEnrollAttempt = nil
         return fresh
@@ -213,24 +231,54 @@ struct RelayRoomCredential: Sendable {
     var bearer: String { "\(hostID).\(secret)" }
 }
 
-enum RelayRoomCredentialStore {
-    private static let account = "com.nucleic.host.relay-room-credential"
+public enum RelayRoomCredentialStore {
+    public static let account = "com.nucleic.host.relay-room-credential"
 
-    static func load() -> RelayRoomCredential? {
-        guard let data = SecretStores.default.get(service: nil, account: account),
-              let joined = String(data: data, encoding: .utf8),
-              let dot = joined.firstIndex(of: ".")
-        else { return nil }
-        return RelayRoomCredential(
-            hostID: String(joined[..<dot]), secret: String(joined[joined.index(after: dot)...]))
+    public enum Error: Swift.Error, Sendable, Equatable {
+        case readFailed(SecretStoreFailure)
+        case invalidMaterial
+        case writeFailed(SecretStoreFailure)
+        case removeFailed(SecretStoreFailure)
     }
 
-    static func save(_ credential: RelayRoomCredential) {
-        SecretStores.default.set(service: nil, account: account, data: Data(credential.bearer.utf8))
+    static func load(from store: any VerifiedSecretStore) throws -> RelayRoomCredential? {
+        switch store.readSecret(service: nil, account: account) {
+        case .absent:
+            return nil
+        case .failure(let failure):
+            throw Error.readFailed(failure)
+        case .present(let data):
+            guard let joined = String(data: data, encoding: .utf8),
+                  let dot = joined.firstIndex(of: "."),
+                  dot != joined.startIndex,
+                  joined.index(after: dot) != joined.endIndex
+            else { throw Error.invalidMaterial }
+            return RelayRoomCredential(
+                hostID: String(joined[..<dot]),
+                secret: String(joined[joined.index(after: dot)...]))
+        }
     }
 
-    static func clear() {
-        SecretStores.default.remove(service: nil, account: account)
+    static func save(
+        _ credential: RelayRoomCredential, to store: any VerifiedSecretStore
+    ) throws {
+        switch store.writeSecret(
+            service: nil, account: account, data: Data(credential.bearer.utf8))
+        {
+        case .success:
+            return
+        case .failure(let failure):
+            throw Error.writeFailed(failure)
+        }
+    }
+
+    public static func clear(from store: any VerifiedSecretStore) throws {
+        switch store.removeSecret(service: nil, account: account) {
+        case .success:
+            return
+        case .failure(let failure):
+            throw Error.removeFailed(failure)
+        }
     }
 }
 

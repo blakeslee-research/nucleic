@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 import HydrangeaProtocol
+import HydrangeaCore
 @testable import HydrangeaNode
 
 @Suite("HydrangeaNode DTO coding")
@@ -15,6 +16,9 @@ struct HydrangeaNodeDTOCodingTests {
         try expectCoding(
             ListenerTransport.relay,
             pinned: #""relay""#)
+        try expectCoding(
+            HydrangeaNode.Profile.headless,
+            pinned: #""headless""#)
 
         let push = PushRelayConfiguration(
             baseURL: URL(string: "https://push.example.test/v1")!,
@@ -38,8 +42,25 @@ struct HydrangeaNodeDTOCodingTests {
                 selfKind: .mac,
                 releaseChannel: .beta,
                 transports: transports,
-                inboundPairingPolicy: .requireApproval),
-            pinned: #"{"hostName":"Studio","inboundPairingPolicy":"requireApproval","releaseChannel":"beta","selfKind":"mac","transports":{"directPathEnabled":true,"enabled":["lan","relay"],"pushRelay":{"apnsEnvironment":"sandbox","baseURL":"https://push.example.test/v1"},"relayBaseURL":"https://relay.example.test"}}"#)
+                inboundPairingPolicy: .requireApproval,
+                durabilityStoreRoot: URL(fileURLWithPath: "/tmp/carbon", isDirectory: true)),
+            pinned: #"{"durabilityStoreRoot":"file:///tmp/carbon/","hostName":"Studio","inboundPairingPolicy":"requireApproval","profile":"full","releaseChannel":"beta","selfKind":"mac","transports":{"directPathEnabled":true,"enabled":["lan","relay"],"pushRelay":{"apnsEnvironment":"sandbox","baseURL":"https://push.example.test/v1"},"relayBaseURL":"https://relay.example.test"}}"#)
+
+        try expectCoding(
+            HydrangeaNode.Configuration(
+                hostName: "Runner",
+                selfKind: .cloud,
+                transports: transports,
+                inboundPairingPolicy: .autoApprove,
+                durabilityStoreRoot: URL(fileURLWithPath: "/tmp/runner", isDirectory: true),
+                profile: .headless),
+            pinned: #"{"durabilityStoreRoot":"file:///tmp/runner/","hostName":"Runner","inboundPairingPolicy":"autoApprove","profile":"headless","selfKind":"cloud","transports":{"directPathEnabled":true,"enabled":["lan","relay"],"pushRelay":{"apnsEnvironment":"sandbox","baseURL":"https://push.example.test/v1"},"relayBaseURL":"https://relay.example.test"}}"#)
+
+        let preProfileJSON = #"{"durabilityStoreRoot":"file:///tmp/carbon/","hostName":"Studio","inboundPairingPolicy":"requireApproval","releaseChannel":"beta","selfKind":"mac","transports":{"directPathEnabled":true,"enabled":["lan","relay"],"pushRelay":{"apnsEnvironment":"sandbox","baseURL":"https://push.example.test/v1"},"relayBaseURL":"https://relay.example.test"}}"#
+        let decoder = JSONDecoder()
+        let decoded = try decoder.decode(
+            HydrangeaNode.Configuration.self, from: Data(preProfileJSON.utf8))
+        #expect(decoded.profile == .full)
     }
 
     @Test func pairingDTOsHavePinnedStableJSON() throws {
@@ -111,9 +132,70 @@ struct HydrangeaNodeDTOCodingTests {
                 requestID: requestID,
                 reason: .timedOut),
             pinned: #"{"inboundPairingClosed":{"reason":"timedOut","requestID":"11111111-2222-3333-4444-555555555555"}}"#)
+
+        let durability = HydrangeaDurabilityDiagnostics(
+            state: .running,
+            producerGenerationID: 8,
+            replicationGenerationID: 7,
+            lastTickAt: instant,
+            lastError: failure)
+        try expectCoding(HydrangeaDurabilityState.running, pinned: #""running""#)
+        try expectCoding(
+            durability,
+            pinned: #"{"lastError":{"code":"transportFailed","message":"relay unavailable"},"lastTickAt":"2024-01-02T03:04:05Z","producerGenerationID":8,"replicationGenerationID":7,"state":"running"}"#)
+        try expectCoding(
+            HydrangeaNode.Event.durabilityDiagnosticsChanged(durability),
+            pinned: #"{"durabilityDiagnosticsChanged":{"_0":{"lastError":{"code":"transportFailed","message":"relay unavailable"},"lastTickAt":"2024-01-02T03:04:05Z","producerGenerationID":8,"replicationGenerationID":7,"state":"running"}}}"#)
+
+        let head = HydrangeaHead(
+            key: HydrangeaStreamKey(
+                projectUUID: requestID,
+                stream: .history,
+                sessionID: "session-1"),
+            manifestID: "manifest-1",
+            ownerGeneration: 2,
+            snapshotSeq: 3)
+        try expectCoding(
+            HydrangeaNode.Event.headAdvanced(head),
+            pinned: #"{"headAdvanced":{"_0":{"key":{"projectUUID":"11111111-2222-3333-4444-555555555555","sessionID":"session-1","stream":"history"},"keyMissing":false,"manifestID":"manifest-1","ownerGeneration":2,"snapshotSeq":3}}}"#)
+        try expectCoding(
+            HydrangeaNode.Event.lockLedgerAdvanced(head),
+            pinned: #"{"lockLedgerAdvanced":{"_0":{"key":{"projectUUID":"11111111-2222-3333-4444-555555555555","sessionID":"session-1","stream":"history"},"keyMissing":false,"manifestID":"manifest-1","ownerGeneration":2,"snapshotSeq":3}}}"#)
+
+        try expectCoding(
+            HydrangeaStoreSnapshot(
+                projects: [.init(
+                    uuid: requestID,
+                    usage: HydrangeaStoreUsage(
+                        shardCount: 1,
+                        manifestCount: 2,
+                        quarantinedCount: 3,
+                        bytes: 4),
+                    heads: [head])],
+                blocked: [.init(uuid: requestID, reason: "shallow clone")],
+                peers: [.init(deviceID: "peer-1", reported: true, caughtUp: 1, behind: 0)]),
+            pinned: #"{"blocked":[{"reason":"shallow clone","uuid":"11111111-2222-3333-4444-555555555555"}],"peers":[{"behind":0,"caughtUp":1,"deviceID":"peer-1","reported":true}],"projects":[{"heads":[{"key":{"projectUUID":"11111111-2222-3333-4444-555555555555","sessionID":"session-1","stream":"history"},"keyMissing":false,"manifestID":"manifest-1","ownerGeneration":2,"snapshotSeq":3}],"usage":{"bytes":4,"manifestCount":2,"quarantinedCount":3,"shardCount":1},"uuid":"11111111-2222-3333-4444-555555555555"}]}"#)
     }
 
     @Test func clientDTOsHavePinnedStableJSON() throws {
+        let project = HydrangeaService.ProjectInput(
+            uuid: requestID,
+            rootPath: "/repo",
+            defaultBranch: "main")
+        try expectCoding(
+            project,
+            pinned: #"{"defaultBranch":"main","rootPath":"/repo","uuid":"11111111-2222-3333-4444-555555555555"}"#)
+        try expectCoding(
+            HydrangeaService.SessionInput(
+                sessionID: "session-1",
+                worktreePath: "/repo/worktree",
+                branch: "feature",
+                baseSHA: "abc123",
+                project: project,
+                nativeTranscriptURL: URL(fileURLWithPath: "/tmp/transcript.jsonl"),
+                backendSessionID: "backend-1"),
+            pinned: #"{"backendSessionID":"backend-1","baseSHA":"abc123","branch":"feature","nativeTranscriptURL":"file:///tmp/transcript.jsonl","project":{"defaultBranch":"main","rootPath":"/repo","uuid":"11111111-2222-3333-4444-555555555555"},"sessionID":"session-1","worktreePath":"/repo/worktree"}"#)
+
         try expectCoding(
             clientPeer,
             pinned: #"{"canAcknowledgeDispatch":false,"canReceiveSessionTransfer":true,"canTransferOnRequest":true,"connected":true,"deviceID":"peer-1","grantedScope":"control","kind":"cloud","label":"Studio Peer","lastError":"degraded","remotePeers":[],"sessions":[],"transport":"direct"}"#)
@@ -179,6 +261,37 @@ struct HydrangeaNodeDTOCodingTests {
             pinned: #"{"dispatchOutcome":{"_0":{"chatStarted":{"generationID":7,"outcome":{"requestID":"dispatch-1","sessionID":"session-1"},"peerDeviceID":"peer-1"}}}}"#)
     }
 
+    @Test func stageGSchedulerDTOsHavePinnedStableJSON() throws {
+        let presence = RunnerPresence(
+            hostName: "Peer",
+            kind: .mac,
+            canRunAgents: true,
+            acceptsMeshDispatch: true,
+            activeSessionCount: 2,
+            maxConcurrent: 8,
+            backends: [.codex],
+            projects: [],
+            canCreateProjects: true,
+            updatedAt: instant)
+        try expectCoding(
+            HydrangeaRebalanceCandidate(
+                sessionID: SessionID(rawValue: "session-managed"),
+                title: "Managed",
+                projectID: ProjectID(rawValue: "project-local"),
+                backend: .codex,
+                originDeviceID: "origin-device",
+                cloneURL: "https://example.test/repo.git"),
+            pinned: #"{"backend":"codex","cloneURL":"https://example.test/repo.git","originDeviceID":"origin-device","projectID":"project-local","sessionID":"session-managed","title":"Managed"}"#)
+        try expectCoding(
+            HydrangeaNode.Event.runnerPresenceChanged(
+                hostID: "peer-1",
+                presence: presence),
+            pinned: #"{"runnerPresenceChanged":{"hostID":"peer-1","presence":{"acceptsMeshDispatch":true,"activeSessionCount":2,"backends":["codex"],"canCreateProjects":true,"canRunAgents":true,"hostName":"Peer","kind":"mac","maxConcurrent":8,"projects":[],"updatedAt":"2024-01-02T03:04:05Z"}}}"#)
+        try expectCoding(
+            HydrangeaNode.Event.runnerPresenceRemoved(hostID: "peer-1"),
+            pinned: #"{"runnerPresenceRemoved":{"hostID":"peer-1"}}"#)
+    }
+
     @Test func credentialBoundaryDTOsHavePinnedStableJSON() throws {
         try expectCoding(
             HydrangeaCredentialLandingResult(
@@ -230,6 +343,111 @@ struct HydrangeaNodeDTOCodingTests {
         try expectCoding(
             HydrangeaHostEvent.sessionListChanged([]),
             pinned: #"{"sessionListChanged":{"_0":[]}}"#)
+    }
+
+    @Test func lockContextDTOsHavePinnedStableJSON() throws {
+        try expectCoding(
+            lockProject,
+            pinned: #"{"defaultBranch":"main","isNucleicControlled":true,"resolvedTrunkPath":"/Users/dev/acme/trunk","rootPath":"/Users/dev/acme","uuid":"AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"}"#)
+        try expectCoding(
+            lockSession,
+            pinned: #"{"branch":"nucleic/s-1","domainOrigin":"rootRef","domainRef":"main","formatVersion":1,"isNvrsionTrunkSession":false,"liveness":"liveController","lockOwnerSessionID":"supervisor-1","parentRef":"feature/base","rootRef":"main","sessionID":"s-1","worktreePath":"/Users/dev/acme-wt"}"#)
+
+        // An unattached session carries nothing but its id and liveness: every optional is absent,
+        // never null, so the canonical form stays stable as fields are added.
+        try expectCoding(
+            unattachedLockSession,
+            pinned: #"{"formatVersion":1,"isNvrsionTrunkSession":false,"liveness":"dormant","sessionID":"s-2"}"#)
+
+        try expectCoding(
+            HydrangeaLockContext(project: lockProject, sessions: [lockSession]),
+            pinned: #"{"formatVersion":1,"project":{"defaultBranch":"main","isNucleicControlled":true,"resolvedTrunkPath":"/Users/dev/acme/trunk","rootPath":"/Users/dev/acme","uuid":"AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"},"sessions":[{"branch":"nucleic/s-1","domainOrigin":"rootRef","domainRef":"main","formatVersion":1,"isNvrsionTrunkSession":false,"liveness":"liveController","lockOwnerSessionID":"supervisor-1","parentRef":"feature/base","rootRef":"main","sessionID":"s-1","worktreePath":"/Users/dev/acme-wt"}]}"#)
+        // The unattached context omits `project` entirely rather than encoding a null.
+        try expectCoding(
+            HydrangeaLockContext(project: nil, sessions: [unattachedLockSession]),
+            pinned: #"{"formatVersion":1,"sessions":[{"formatVersion":1,"isNvrsionTrunkSession":false,"liveness":"dormant","sessionID":"s-2"}]}"#)
+
+        try expectCoding(
+            HydrangeaLockPreparationBatch(items: [
+                HydrangeaLockPreparationBatch.Item(
+                    sessionID: "s-1",
+                    domainRef: "main",
+                    paths: ["Sources/A.swift", "Sources/B.swift"])
+            ]),
+            pinned: #"{"formatVersion":1,"items":[{"domainRef":"main","paths":["Sources/A.swift","Sources/B.swift"],"sessionID":"s-1"}]}"#)
+
+        try expectCoding(
+            HydrangeaLockPreparationBatchResult(items: [
+                HydrangeaLockPreparationBatchResult.Item(sessionID: "s-1", outcome: .clean),
+                HydrangeaLockPreparationBatchResult.Item(
+                    sessionID: "s-2",
+                    outcome: .changed(files: ["Sources/A.swift"], diff: "@@ -1 +1 @@")),
+                HydrangeaLockPreparationBatchResult.Item(
+                    sessionID: "s-3", outcome: .conflicted(files: ["Sources/B.swift"])),
+                HydrangeaLockPreparationBatchResult.Item(
+                    sessionID: "s-4", outcome: .failed(reason: "worktree missing"))
+            ]),
+            pinned: #"{"formatVersion":1,"items":[{"outcome":{"clean":{}},"sessionID":"s-1"},{"outcome":{"changed":{"diff":"@@ -1 +1 @@","files":["Sources/A.swift"]}},"sessionID":"s-2"},{"outcome":{"conflicted":{"files":["Sources/B.swift"]}},"sessionID":"s-3"},{"outcome":{"failed":{"reason":"worktree missing"}},"sessionID":"s-4"}]}"#)
+    }
+
+    @Test func lockPreparationOutcomeLookupIsFailClosed() {
+        let result = HydrangeaLockPreparationBatchResult(items: [
+            HydrangeaLockPreparationBatchResult.Item(sessionID: "s-1", outcome: .clean),
+            // Duplicates collapse to the most severe outcome, not to last-wins.
+            HydrangeaLockPreparationBatchResult.Item(
+                sessionID: "s-1", outcome: .conflicted(files: ["Sources/A.swift"])),
+            HydrangeaLockPreparationBatchResult.Item(
+                sessionID: "s-2", outcome: .failed(reason: "worktree missing")),
+            HydrangeaLockPreparationBatchResult.Item(sessionID: "s-2", outcome: .clean),
+            HydrangeaLockPreparationBatchResult.Item(
+                sessionID: "s-3", outcome: .changed(files: ["Sources/B.swift"], diff: "")),
+            HydrangeaLockPreparationBatchResult.Item(sessionID: "s-3", outcome: .clean)
+        ])
+
+        #expect(result.outcome(for: "s-1") == .conflicted(files: ["Sources/A.swift"]))
+        #expect(result.outcome(for: "s-2") == .failed(reason: "worktree missing"))
+        #expect(result.outcome(for: "s-3") == .changed(files: ["Sources/B.swift"], diff: ""))
+        // A session the result never mentions fails closed — it must never read as `.clean`.
+        #expect(result.outcome(for: "s-9") == .failed(
+            reason: HydrangeaLockPreparationBatchResult.missingOutcomeReason))
+        #expect(HydrangeaLockPreparationBatchResult(items: []).outcome(for: "s-1") != .clean)
+    }
+
+    private var lockProject: HydrangeaLockProjectContext {
+        HydrangeaLockProjectContext(
+            uuid: UUID(uuidString: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")!,
+            rootPath: "/Users/dev/acme",
+            defaultBranch: "main",
+            isNucleicControlled: true,
+            resolvedTrunkPath: "/Users/dev/acme/trunk")
+    }
+
+    private var lockSession: HydrangeaLockSessionContext {
+        HydrangeaLockSessionContext(
+            sessionID: "s-1",
+            liveness: .liveController,
+            worktreePath: "/Users/dev/acme-wt",
+            branch: "nucleic/s-1",
+            parentRef: "feature/base",
+            rootRef: "main",
+            domainRef: "main",
+            domainOrigin: .rootRef,
+            isNvrsionTrunkSession: false,
+            lockOwnerSessionID: "supervisor-1")
+    }
+
+    private var unattachedLockSession: HydrangeaLockSessionContext {
+        HydrangeaLockSessionContext(
+            sessionID: "s-2",
+            liveness: .dormant,
+            worktreePath: nil,
+            branch: nil,
+            parentRef: nil,
+            rootRef: nil,
+            domainRef: nil,
+            domainOrigin: nil,
+            isNvrsionTrunkSession: false,
+            lockOwnerSessionID: nil)
     }
 
     private var pairedDevice: HydrangeaPairedDevice {

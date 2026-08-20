@@ -9,7 +9,13 @@ name: Publish sandbox VM kernel
 #
 # Manual-only: the kernel is stable and changes rarely. Run from the Actions tab ("Run workflow"),
 # supplying the tag. After the FIRST publish, set the package's visibility to Public in
-# GitHub → Packages → nucleic-kernel → Package settings (the repo can stay private).
+# GitHub → blakeslee-research → Packages → nucleic-kernel → Package settings (the repo can stay
+# private).
+#
+# The package lives in the `blakeslee-research` ORG, which is not this repo's owner, so the
+# namespace is hardcoded rather than derived from `github.repository_owner`, and the push uses the
+# GHCR_USER/GHCR_TOKEN PAT: the ambient GITHUB_TOKEN's `packages: write` only reaches packages in
+# the repo owner's own namespace. Same pair the Gitea workflows publish with.
 
 on:
   workflow_dispatch:
@@ -19,13 +25,15 @@ on:
         required: true
         default: "6.18.15-186"
 
+env:
+  GHCR_OWNER: blakeslee-research
+
 jobs:
   publish:
     name: fetch vmlinux-arm64 → GHCR OCI artifact
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: write
     steps:
       - uses: actions/checkout@v4
 
@@ -34,14 +42,23 @@ jobs:
 
       - name: Resolve package reference
         id: ref
-        run: |
-          owner="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
-          echo "image=ghcr.io/${owner}/nucleic-kernel" >> "$GITHUB_OUTPUT"
+        run: echo "image=ghcr.io/${GHCR_OWNER}/nucleic-kernel" >> "$GITHUB_OUTPUT"
 
       - uses: oras-project/setup-oras@v1
 
       - name: Log in to GHCR
-        run: oras login ghcr.io -u '${{ github.actor }}' -p '${{ secrets.GITHUB_TOKEN }}'
+        env:
+          GHCR_USER: ${{ secrets.GHCR_USER }}
+          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
+        run: |
+          set -euo pipefail
+          for v in GHCR_USER GHCR_TOKEN; do
+            if [ -z "${!v:-}" ]; then
+              echo "::error::$v is not set — cannot authenticate to ghcr.io as ${GHCR_OWNER}" >&2
+              exit 1
+            fi
+          done
+          printf '%s' "$GHCR_TOKEN" | oras login ghcr.io --username "$GHCR_USER" --password-stdin
 
       # Push the raw kernel as a single octet-stream layer so the app pulls one blob (no tar/gzip to
       # unpack). `--artifact-type` keeps GHCR's empty config; the layer is the kernel bytes verbatim.

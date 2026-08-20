@@ -23,7 +23,7 @@ import Testing
   @Test func writerMaintainsBoundedIndexAndHydratesCanonicalRanges() async throws {
     let (url, header) = fixture()
     defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
-    let writer = try TranscriptWriter(url: url, header: header)
+    let writer = try TranscriptWriter.appOwned(url: url, header: header)
     let command = String(repeating: "echo x ", count: 1_000)
     let call = try await writer.append(
       event(
@@ -91,7 +91,7 @@ import Testing
   @Test func reversePagingUsesIndexCursorsAndPreservesOrder() async throws {
     let (url, header) = fixture()
     defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
-    let writer = try TranscriptWriter(url: url, header: header)
+    let writer = try TranscriptWriter.appOwned(url: url, header: header)
     for index in 1...23 {
       try await writer.append(
         event(
@@ -122,7 +122,7 @@ import Testing
   @Test func emptyTranscriptIndexValidatesWithoutARecord() async throws {
     let (url, header) = fixture()
     defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
-    let writer = try TranscriptWriter(url: url, header: header)
+    let writer = try TranscriptWriter.appOwned(url: url, header: header)
     try await writer.close()
 
     let reader = TranscriptRenderIndex.Reader(transcriptURL: url)
@@ -134,7 +134,7 @@ import Testing
   @Test func staleIndexIsRejectedWhenCanonicalSizeChanges() async throws {
     let (url, header) = fixture()
     defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
-    let writer = try TranscriptWriter(url: url, header: header)
+    let writer = try TranscriptWriter.appOwned(url: url, header: header)
     try await writer.append(
       event(
         .assistantText(
@@ -156,7 +156,7 @@ import Testing
   @Test func unsupportedSchemaAndCorruptRangesFailClosed() async throws {
     let (url, header) = fixture()
     defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
-    let writer = try TranscriptWriter(url: url, header: header)
+    let writer = try TranscriptWriter.appOwned(url: url, header: header)
     try await writer.append(
       event(.assistantText(TextChunk(messageID: "m", text: "hello", isPartial: false))))
     try await writer.close()
@@ -184,7 +184,7 @@ import Testing
   @Test func absentIndexRebuildsFromAlreadyDecodedEvents() async throws {
     let (url, header) = fixture()
     defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
-    let writer = try TranscriptWriter(url: url, header: header)
+    let writer = try TranscriptWriter.appOwned(url: url, header: header)
     try await writer.append(
       event(
         .assistantText(
@@ -206,12 +206,12 @@ import Testing
   @Test func reopenedWriterContinuesAValidatedIndex() async throws {
     let (url, header) = fixture()
     defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
-    let firstWriter = try TranscriptWriter(url: url, header: header)
+    let firstWriter = try TranscriptWriter.appOwned(url: url, header: header)
     try await firstWriter.append(
       event(.assistantText(TextChunk(messageID: "m1", text: "one", isPartial: false))))
     try await firstWriter.close()
 
-    let resumedWriter = try TranscriptWriter(appendingTo: url, lastSeq: 1)
+    let resumedWriter = try TranscriptWriter.appOwned(appendingTo: url, lastSeq: 1)
     try await resumedWriter.append(
       event(.assistantText(TextChunk(messageID: "m2", text: "two", isPartial: false))))
     try await resumedWriter.close()
@@ -228,7 +228,7 @@ import Testing
   @Test func truncateRebuildsIndexForNewEpochAndOffsets() async throws {
     let (url, originalHeader) = fixture()
     defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
-    let writer = try TranscriptWriter(url: url, header: originalHeader)
+    let writer = try TranscriptWriter.appOwned(url: url, header: originalHeader)
     var appended: [AgentEvent] = []
     for index in 1...5 {
       appended.append(
@@ -260,7 +260,7 @@ import Testing
   @Test func canonicalHeaderRewriteInvalidatesDerivedIndex() async throws {
     let (url, originalHeader) = fixture()
     defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
-    let writer = try TranscriptWriter(url: url, header: originalHeader)
+    let writer = try TranscriptWriter.appOwned(url: url, header: originalHeader)
     try await writer.append(
       event(
         .assistantText(
@@ -284,7 +284,7 @@ import Testing
   @Test func settledHistoryCoalescesObsoleteDeltasAndReadsOnlyTheTail() async throws {
     let (url, header) = fixture()
     defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
-    let writer = try TranscriptWriter(url: url, header: header)
+    let writer = try TranscriptWriter.appOwned(url: url, header: header)
     try await writer.append(
       event(.userText(TextChunk(messageID: "user-1", text: "Go", isPartial: false))))
     for index in 0..<1_000 {
@@ -351,7 +351,7 @@ import Testing
   @Test func settledHistoryKeepsLargeToolBodiesOutOfTheCheckpoint() async throws {
     let (url, header) = fixture()
     defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
-    let writer = try TranscriptWriter(url: url, header: header)
+    let writer = try TranscriptWriter.appOwned(url: url, header: header)
     let inputSentinel = "UNSETTLED-INPUT-SENTINEL"
     let resultSentinel = "UNSETTLED-RESULT-SENTINEL"
     try await writer.append(event(.toolCallCompleted(ToolCall(
@@ -406,7 +406,7 @@ import Testing
   @Test func staleSettledCursorFailsClosedWithoutInvalidatingCanonicalHistory() async throws {
     let (url, header) = fixture()
     defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
-    let writer = try TranscriptWriter(url: url, header: header)
+    let writer = try TranscriptWriter.appOwned(url: url, header: header)
     try await writer.append(
       event(.assistantText(TextChunk(messageID: "m", text: "done", isPartial: false))))
     let finished = try await writer.append(
@@ -433,7 +433,7 @@ import Testing
   @Test func missingSettledHistoryRebuildsFromDecodedEvents() async throws {
     let (url, header) = fixture()
     defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
-    let writer = try TranscriptWriter(url: url, header: header)
+    let writer = try TranscriptWriter.appOwned(url: url, header: header)
     try await writer.append(
       event(.assistantText(TextChunk(messageID: "m", text: "done", isPartial: false))))
     let finished = try await writer.append(
@@ -457,7 +457,7 @@ import Testing
   @Test func sequenceDiscontinuityDisablesOnlyTheSettledCheckpoint() async throws {
     let (url, header) = fixture()
     defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
-    let writer = try TranscriptWriter(url: url, header: header)
+    let writer = try TranscriptWriter.appOwned(url: url, header: header)
     try await writer.appendVerbatim(event(
       .assistantText(TextChunk(messageID: "m1", text: "one", isPartial: false)), seq: 1))
     try await writer.appendVerbatim(event(

@@ -51,7 +51,7 @@
 # based image tag remains published in the managed registry, exactly as v7 backs the
 # sandbox pin.
 ARG HYDRANGEAOS_VERSION=26.07
-FROM ghcr.io/abkslm/hydrangeaos-agent:${HYDRANGEAOS_VERSION}
+FROM ghcr.io/blakeslee-research/hydrangeaos-agent:${HYDRANGEAOS_VERSION}
 
 COPY nucleicd /usr/local/bin/nucleicd
 

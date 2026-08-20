@@ -555,8 +555,9 @@ struct AppStoreTests {
         // Holds the supervisor's own turn open for the whole test, so it sits `.running` — the
         // state a real supervisor is in while it waits on a worker, and one that carries no
         // attention of its own. Anything the row shows below therefore came from the worker.
+        let supervisorChurn = TestGate()
         let supervisorTurn = TestGate()
-        defer { Task { await supervisorTurn.open() } }
+        defer { Task { await supervisorChurn.open(); await supervisorTurn.open() } }
         let store = AppStore(
             database: try! GRDBMetadataStore(path: nil), worktrees: GitWorktreeManager(now: now),
             transcriptsDir: URL(fileURLWithPath: (repo.container as NSString)
@@ -577,6 +578,10 @@ struct AppStoreTests {
                     let resolved = await approvals.waitForDecision(request)
                     e.emit(.approvalResolved(resolved))
                 } else {
+                    await supervisorChurn.wait()
+                    e.emit(.assistantText(TextChunk(
+                        messageID: "supervisor-progress", text: "Still supervising.",
+                        isPartial: true)))
                     await supervisorTurn.wait()
                 }
                 e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
@@ -600,12 +605,34 @@ struct AppStoreTests {
         #expect(blocked.status == .running)  // its *own* state still reads as working
         #expect(blocked.pendingApprovalCount == 0)  // the request belongs to the worker
         #expect(blocked.blockingApprovalCount == 1)  // …but the user answers it here
+        #expect(blocked.workerAttentionCount == 1)
         #expect(blocked.needsAttention)  // the amber wash + pause icon the sidebar draws
         #expect(blocked.statusLabel == "Worker Needs Approval")  // instead of "Running"
 
+        // A fresh supervisor event rebuilds its raw summary. The derived worker alarm must be
+        // reapplied rather than reset to zero until that worker is actually answered.
+        store.openSessionID = supervisor
+        // Wait for the *selection* to land, not for the run to go quiet. `awaitOpenSessionSettled`
+        // joins the open session's run task (`SessionController.join`), and this supervisor's turn
+        // is deliberately parked on `supervisorChurn` — which only the next line opens. Settling
+        // here would deadlock on a gate this test itself holds shut. Transcript readiness is the
+        // barrier that actually matters: it means the reload is done, so the assistant chunk
+        // emitted below can only arrive through the live fan-out being tested.
+        await waitFor { store.openTranscriptReadySessionID == supervisor }
+        await supervisorChurn.open()
+        await waitFor {
+            store.openTranscript.contains {
+                if case .assistantText(let text) = $0.kind {
+                    return text.messageID == "supervisor-progress"
+                }
+                return false
+            }
+        }
+        #expect(store.summaries.first { $0.id == supervisor }?.workerApprovalCount == 1)
+        #expect(store.summaries.first { $0.id == supervisor }?.needsAttention == true)
+
         // Answering in the supervisor's composer retires the markers with the card, on the click —
         // not on the backend round-trip, or the row keeps pulsing at an already-answered user.
-        store.openSessionID = supervisor
         await waitFor { store.openApprovals.first?.sessionID == worker }
         let requestID = try #require(store.openApprovals.first?.id)
         await store.respondToOpenApproval(requestID, .allow())
@@ -615,6 +642,81 @@ struct AppStoreTests {
         #expect(!answered.needsAttention)
         await waitForAsync { await store.liveSnapshot(worker)?.pendingApprovals.isEmpty == true }
         #expect(store.summaries.first { $0.id == supervisor }?.workerApprovalCount == 0)
+    }
+
+    /// A worker can need the user without owning a pending approval card — here, a turn that ran
+    /// out of room while asking the user to choose between two approaches. That state must roll up
+    /// too, including the same deferred alarm edge while disposition classification is still
+    /// unsettled. (The worker's ending is deliberately *not* clean: a worker that returns cleanly
+    /// is Done by design, so it can never be the subject of this rollup — see the backend below.)
+    @Test func supervisorRowRollsUpEveryWorkerAttentionState() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let now: @Sendable () -> Date = { Date(timeIntervalSince1970: 1_700_000_000) }
+        let supervisorTurn = TestGate()
+        defer { Task { await supervisorTurn.open() } }
+        let store = AppStore(
+            database: try! GRDBMetadataStore(path: nil), worktrees: GitWorktreeManager(now: now),
+            transcriptsDir: URL(fileURLWithPath: (repo.container as NSString)
+                .appendingPathComponent("transcripts")),
+            now: now
+        ) { session in
+            ScriptedBackend { e, _ in
+                e.emit(.sessionStarted(SessionStarted(
+                    backendSessionID: "be-worker-question", model: "m",
+                    cwd: session.worktreePath ?? "/tmp", toolNames: [])))
+                if session.spawnedBySessionID == nil {
+                    await supervisorTurn.wait()
+                    e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                    e.emit(.runFinished(RunFinished(outcome: .completed)))
+                } else {
+                    e.emit(.assistantText(TextChunk(
+                        messageID: "worker-question",
+                        text: "I found two valid approaches. Which would you prefer?",
+                        isPartial: false)))
+                    e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                    // Not `.completed`: a managed worker owns one autonomous turn, so a *clean*
+                    // return is stamped Done by design — question or not — and short-circuits the
+                    // disposition classifier entirely (`AppStore.classifyDisposition`). A worker
+                    // whose turn ran out of room mid-thought is the state this test is about: it
+                    // still reaches the classifier, which reads the trailing question and leaves
+                    // the worker awaiting the user with no approval card of its own.
+                    e.emit(.runFinished(RunFinished(outcome: .maxTurns)))
+                }
+            }
+        }
+        let alarmEdges = LockedBox([Bool]())
+        store.chatAlarmHook = { active in
+            var edges = alarmEdges.get(); edges.append(active); alarmEdges.set(edges)
+        }
+
+        let project = try #require(await store.addProject(
+            name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let supervisor = try await store.createSession(
+            in: project, title: "supervisor", prompt: "delegate this")
+        await waitFor { store.summaries.first { $0.id == supervisor }?.status == .running }
+        let worker = try await store.createSession(
+            in: project, title: "worker", prompt: "compare", spawnedBy: supervisor)
+
+        await waitFor {
+            store.summaries.first { $0.id == worker }?.disposition == .awaitingInput
+                && store.summaries.first { $0.id == supervisor }?.workerAttentionCount == 1
+        }
+        let blocked = try #require(store.summaries.first { $0.id == supervisor })
+        #expect(blocked.pendingApprovalCount == 0)
+        #expect(blocked.workerApprovalCount == 0)
+        #expect(blocked.needsAttention)
+        #expect(blocked.statusLabel == "Worker Needs You")
+        #expect(alarmEdges.get().contains(true))
+
+        // Settling the child clears the same parent row and alarm edge; the hidden worker never
+        // owns a separate audible cue.
+        await store.markSessionDone(worker)
+        await waitFor {
+            store.summaries.first { $0.id == supervisor }?.workerAttentionCount == 0
+        }
+        #expect(store.summaries.first { $0.id == supervisor }?.needsAttention == false)
+        #expect(alarmEdges.get().last == false)
     }
 
     /// The observer must be attached to the controller's fan-out *before* the opening turn
@@ -1670,6 +1772,83 @@ struct AppStoreTests {
         await store.sweepArchivedWorktrees()
 
         #expect(FileManager.default.fileExists(atPath: wtPath))  // nothing reclaimed
+    }
+
+    /// The opt-in branch-deleting policy end to end: with it on, the sweep takes the branch as
+    /// well as the checkout, and unarchiving can only hand back an empty worktree at the chat's
+    /// base commit — with `lastError` telling the user so rather than letting them find out
+    /// from a missing file.
+    @Test func archivedWorktreeCleanupDeletesBranchWhenOptedIn() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let clock = LockedBox(t0)
+        let store = makeStore(repo: repo, now: { clock.get() })
+
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")
+        let projectID = try #require(project?.id)
+        let sessionID = try await store.createSession(
+            in: store.project(projectID)!, title: "make a file", prompt: "go")
+        store.openSessionID = sessionID
+        await store.awaitOpenSessionSettled()
+
+        let wtPath = (repo.root as NSString).appendingPathComponent(".nucleic/worktrees/make-a-file")
+        #expect(FileManager.default.fileExists(atPath: wtPath))
+        // Off by default — the toggle, not the timer, is what destroys work.
+        #expect(store.archivedWorktreeCleanupDeletesBranch == false)
+        store.archivedWorktreeCleanupDeletesBranch = true
+
+        await store.markSessionDone(sessionID)
+        await store.setSessionArchived(sessionID, true)
+        clock.set(t0.addingTimeInterval(AppStore.defaultArchivedWorktreeCleanupInterval))
+        await store.sweepArchivedWorktrees()
+
+        #expect(!FileManager.default.fileExists(atPath: wtPath))
+        let branch = try await repo.run(
+            ["rev-parse", "--verify", "--quiet", "refs/heads/nucleic/make-a-file"])
+        #expect(!branch.ok)  // the branch went with the checkout
+
+        // Unarchiving still gives a workable checkout, but an empty one, and says as much.
+        await store.setSessionArchived(sessionID, false)
+        #expect(FileManager.default.fileExists(atPath: wtPath))
+        #expect(!FileManager.default.fileExists(
+            atPath: (wtPath as NSString).appendingPathComponent("made.txt")))
+        #expect(store.lastError?.contains("nucleic/make-a-file") == true)
+    }
+
+    /// A chat whose checkout was already reclaimed under the old (branch-keeping) default is
+    /// still owed its branch once the policy is turned on — the sweep must not skip it just
+    /// because there's no worktree left on disk to remove.
+    @Test func archivedWorktreeCleanupCatchesUpBranchesOfAlreadyReclaimedChats() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let clock = LockedBox(t0)
+        let store = makeStore(repo: repo, now: { clock.get() })
+
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")
+        let projectID = try #require(project?.id)
+        let sessionID = try await store.createSession(
+            in: store.project(projectID)!, title: "make a file", prompt: "go")
+        store.openSessionID = sessionID
+        await store.awaitOpenSessionSettled()
+
+        let wtPath = (repo.root as NSString).appendingPathComponent(".nucleic/worktrees/make-a-file")
+        await store.markSessionDone(sessionID)
+        await store.setSessionArchived(sessionID, true)
+        clock.set(t0.addingTimeInterval(AppStore.defaultArchivedWorktreeCleanupInterval))
+
+        // First sweep under the default: checkout reclaimed, branch kept.
+        await store.sweepArchivedWorktrees()
+        #expect(!FileManager.default.fileExists(atPath: wtPath))
+        #expect(try await repo.run(
+            ["rev-parse", "--verify", "--quiet", "refs/heads/nucleic/make-a-file"]).ok)
+
+        // The user turns the toggle on afterwards; the next sweep finishes the job.
+        store.archivedWorktreeCleanupDeletesBranch = true
+        await store.sweepArchivedWorktrees()
+        #expect(try await repo.run(
+            ["rev-parse", "--verify", "--quiet", "refs/heads/nucleic/make-a-file"]).ok == false)
     }
 
     /// End-to-end idle-chat storage compression (the Hydrangea "All Copies" role): the sweep packs
@@ -4932,6 +5111,47 @@ struct AppStoreTests {
         #expect(!summary(.error).isCompleted)
         #expect(!summary(.idle).isCompleted)
         #expect(!summary(.provisioning).isCompleted)
+    }
+
+    @Test func collapsedProjectsKeepWorkingChatsVisible() {
+        func summary(_ title: String, _ status: SessionStatus,
+                     _ disposition: TurnDisposition? = nil) -> SessionSummary {
+            let session = Session(
+                id: .generate(), projectID: .generate(), backend: .claudeCode,
+                title: title, status: status, transcriptPath: "/tmp/t",
+                lastTurnDisposition: disposition,
+                createdAt: Date(timeIntervalSince1970: 0), updatedAt: Date(timeIntervalSince1970: 0))
+            return SessionSummary(session, pendingApprovalCount: 0)
+        }
+        func titles(_ rows: [SessionSummary]) -> [String] { rows.map(\.title) }
+
+        // Nothing working: a plain top-N fold.
+        let quiet = [
+            summary("a", .awaitingInput, .completed), summary("b", .finished),
+            summary("c", .idle), summary("d", .finished), summary("e", .interrupted),
+        ]
+        #expect(titles(AppStore.sidebarCollapsedRows(quiet, limit: 3)) == ["a", "b", "c"])
+        // Fewer chats than the limit: everything stays.
+        #expect(titles(AppStore.sidebarCollapsedRows(Array(quiet.prefix(2)), limit: 3)) == ["a", "b"])
+
+        // A chat whose agent is mid-turn is never folded away, however far down it sorts —
+        // and it keeps its place in the order rather than jumping to the top.
+        let busy = [
+            summary("a", .awaitingInput, .completed), summary("b", .finished),
+            summary("c", .idle), summary("d", .finished),
+            summary("e", .running), summary("f", .finished),
+            summary("g", .awaitingApproval), summary("h", .provisioning),
+        ]
+        #expect(titles(AppStore.sidebarCollapsedRows(busy, limit: 3))
+                == ["a", "b", "c", "e", "g", "h"])
+
+        // Waiting on the user is not "working": an unanswered question below the fold still
+        // folds (the project header's own attention markers cover it).
+        let asking = [
+            summary("a", .finished), summary("b", .finished), summary("c", .finished),
+            summary("d", .awaitingInput, .awaitingInput), summary("e", .error),
+        ]
+        #expect(titles(AppStore.sidebarCollapsedRows(asking, limit: 3)) == ["a", "b", "c"])
     }
 
     @Test func workerCuesAreMutedInFavourOfTheParent() {

@@ -1,9 +1,25 @@
 import Foundation
 import HydrangeaProtocol
+import HydrangeaTransfer
+import HydrangeaMirror
+
+private struct HydrangeaNodeTransferClaimProjection: HydrangeaTransferClaimProjection {
+    let downstream: any HydrangeaTransferClaimProjection
+    let events: AsyncStream<HydrangeaNode.Event>.Continuation
+
+    func publishTransferClaims(_ snapshot: HydrangeaTransferClaimSnapshot) async {
+        await downstream.publishTransferClaims(snapshot)
+        events.yield(.transferClaimsChanged(snapshot))
+    }
+}
 
 /// The node facade. One actor owns each server/client generation, pairing lifetime, correlation
 /// state, and the replacement snapshots emitted to observers.
 public actor HydrangeaNode {
+    public enum ConfigurationError: Error, Sendable, Equatable {
+        case dispatchDelegateRequired(profile: Profile)
+    }
+
     public enum Event: Codable, Sendable, Equatable {
         case serverDiagnosticsChanged(HydrangeaServerDiagnostics)
         case pairingWindowChanged(HydrangeaPairingWindow?)
@@ -15,17 +31,29 @@ public actor HydrangeaNode {
         case pairedDevicesChanged([HydrangeaPairedDevice])
         case clientDiagnosticsChanged(HydrangeaClientDiagnostics)
         case peersChanged(HydrangeaPeerSnapshot)
+        case runnerPresenceChanged(hostID: String, presence: RunnerPresence)
+        case runnerPresenceRemoved(hostID: String)
         case dispatchOutcome(HydrangeaDispatchOutcome)
+        case durabilityDiagnosticsChanged(HydrangeaDurabilityDiagnostics)
+        case headAdvanced(HydrangeaHead)
+        case lockLedgerAdvanced(HydrangeaHead)
+        case transferClaimsChanged(HydrangeaTransferClaimSnapshot)
+        case settingsChanged(HydrangeaSettingsSnapshot)
     }
 
     public nonisolated let diagnostics: HydrangeaDiagnostics
     public nonisolated let events: AsyncStream<Event>
+    nonisolated let durabilityPort: HydrangeaNodeDurabilityPort
 
     var configuration: Configuration
     let delegates: Delegates
     let serverDependencies: HydrangeaNodeServerDependencies
-    let clientOwnership: HydrangeaNodeClientOwnership
+    let persistenceCoordinator: HydrangeaPersistenceCoordinator
     let eventsContinuation: AsyncStream<Event>.Continuation
+    let durabilityRuntimeBox: HydrangeaDurabilityRuntimeBox
+    let durabilityAnnouncementIngress: HydrangeaDurabilityAnnouncementIngress
+    let transferClaimAuthority: HydrangeaTransferClaimAuthority
+    let transferEngine: HydrangeaTransferEngine
 
     var desiredRunning = false
     var desiredRevision: UInt64 = 0
@@ -35,6 +63,7 @@ public actor HydrangeaNode {
     var serverTeardownInFlight = false
     var serverResetInFlight = false
     var committedServer: HydrangeaCommittedServer?
+    var prefetchedIdentity: DeviceIdentity?
 
     var startingClientGenerationID: UInt64?
     var startingClientTask: Task<Void, Never>?
@@ -42,9 +71,41 @@ public actor HydrangeaNode {
     var outboundPairingTasks: [UUID: Task<MeshPeer, Error>] = [:]
     var peerSnapshot: HydrangeaPeerSnapshot?
     var nextPeerSequence: UInt64 = 0
+    var runnerPresenceByHost: [String: RunnerPresence] = [:]
+    var runnerPresenceOriginByHost: [String: String] = [:]
+    var runnerPresenceCursorByOrigin: [String: UInt64] = [:]
+    var lastPublishedRunnerPresence: RunnerPresence?
+    var presencePublishTask: Task<Void, Never>?
     var lastGossipedRoster: MeshRosterPush?
     var chatStartedWaiters: [CorrelationIdentity: PendingCorrelation<WireChatStarted>] = [:]
     var projectCreatedWaiters: [CorrelationIdentity: PendingCorrelation<WireProjectCreated>] = [:]
+    var currentReplicationGeneration: HydrangeaReplicationGeneration?
+
+    // One dispatch scheduler owner across fresh placement and durable drains. Waiting operations
+    // serialize instead of being dropped, and the check/set has no intervening suspension.
+    var dispatchOperationHeld = false
+    var dispatchOperationWaiters: [CheckedContinuation<Void, Never>] = []
+    var dispatchDrainTask: Task<Void, Never>?
+
+    // Rebalance scheduling is wholly actor-owned: one debounced timer, one live sweep, and
+    // cooldown/in-flight state that no app task can race under node ownership.
+    var rebalanceSweepTask: Task<Void, Never>?
+    var rebalanceSweepInProgress = false
+    var rebalanceLastAttempt: [SessionID: Date] = [:]
+    var rebalancingSessions: Set<SessionID> = []
+
+    var nextDurabilityProducerGenerationID: UInt64 = 0
+    var activeDurabilityProducerGenerationID: UInt64?
+    var durabilityProducerTask: Task<Void, Never>?
+    var durabilityAnnouncementPumpTask: Task<Void, Never>?
+    var pendingDurabilityAnnouncements:
+        [HydrangeaDurabilityAnnouncementKey: HydrangeaDurabilityAnnouncement] = [:]
+    /// Constructed on the first producer generation start under node durability ownership and
+    /// memoized for the node's lifetime — the remote-session bindings it owns are the §17.5
+    /// authorization records, and rebuilding it per generation would amnesty every in-flight
+    /// remote session's origin. nil until then, which the lock routing reads as "fail closed".
+    var lockAuthority: HydrangeaLockAuthority?
+    var handledDurabilityAnnouncements: Set<HydrangeaDurabilityAnnouncementKey> = []
 
     var diagnosticState: HydrangeaServerState = .off
     var diagnosticActiveTransports: Set<ListenerTransport> = []
@@ -54,12 +115,25 @@ public actor HydrangeaNode {
     var pairingWindowSnapshot: HydrangeaPairingWindow?
     var pairingWindowGenerationID: UInt64?
     var pendingInboundPairing: HydrangeaPendingInboundPairing?
+    var durabilityDiagnosticSnapshot = HydrangeaDurabilityDiagnostics(state: .off)
+    var durabilityDiagnosticLastTickAt: Date?
 
-    public init(configuration: Configuration, delegates: Delegates) {
+    public init(configuration: Configuration, delegates: Delegates) throws {
+        try Self.validate(configuration: configuration, delegates: delegates)
         self.init(
             configuration: configuration,
             delegates: delegates,
-            serverDependencies: .live(hostDelegate: delegates.host))
+            serverDependencies: .live(
+                hostObservation: delegates.hostObservation,
+                hostControl: delegates.hostControl))
+    }
+
+    /// Shared by the public facade and the app's dependency-injected construction route. The
+    /// internal initializer remains non-throwing so test harnesses can install partial runtimes.
+    static func validate(configuration: Configuration, delegates: Delegates) throws {
+        if configuration.profile == .full, delegates.dispatch == nil {
+            throw ConfigurationError.dispatchDelegateRequired(profile: configuration.profile)
+        }
     }
 
     init(
@@ -67,7 +141,21 @@ public actor HydrangeaNode {
         delegates: Delegates,
         serverDependencies: HydrangeaNodeServerDependencies
     ) {
+        // One rule for both construction routes (HYDRANGEA_SDK_DESIGN §5.5): the store-backed
+        // transfer mirror source replaces whatever was injected, but only when a store was actually
+        // borrowed. With no store the dependencies come back unchanged, so an injected
+        // closure-backed source or `Empty…` keeps running untouched.
+        let dependencies = serverDependencies.withNodeOwnedTransferMirrorSource()
         let eventChannel = AsyncStream<Event>.makeStream()
+        let durabilityRuntimeBox = HydrangeaDurabilityRuntimeBox()
+        let durabilityAnnouncementIngress = HydrangeaDurabilityAnnouncementIngress()
+        let transferClaimAuthority = HydrangeaTransferClaimAuthority()
+        let persistenceCoordinator = HydrangeaPersistenceCoordinator(
+            runtime: dependencies.persistenceRuntime,
+            settingsConsumer: { snapshot in
+                HydrangeaNodeSettings.publishRuntimeSnapshot(
+                    snapshot, durabilityStoreRoot: configuration.durabilityStoreRoot)
+            })
         let initialDiagnostics = HydrangeaServerDiagnostics(
             state: .off,
             enabledTransports: configuration.transports.enabled,
@@ -77,15 +165,39 @@ public actor HydrangeaNode {
         let initialClientDiagnostics = HydrangeaClientDiagnostics(
             state: .off,
             peerCount: 0)
+        let initialDurabilityDiagnostics = HydrangeaDurabilityDiagnostics(state: .off)
         self.configuration = configuration
         self.delegates = delegates
-        self.serverDependencies = serverDependencies
-        self.clientOwnership = serverDependencies.clientOwnership
+        self.serverDependencies = dependencies
+        self.persistenceCoordinator = persistenceCoordinator
         self.diagnostics = HydrangeaDiagnostics(
             initialSnapshot: initialDiagnostics,
-            initialClientSnapshot: initialClientDiagnostics)
+            initialClientSnapshot: initialClientDiagnostics,
+            initialDurabilitySnapshot: initialDurabilityDiagnostics,
+            durabilityRuntimeBox: durabilityRuntimeBox,
+            persistenceCoordinator: persistenceCoordinator,
+            dispatchStore: delegates.dispatch?.dispatchStore,
+            sessionDiagnosticsProvider:
+                delegates.dispatch as? any HydrangeaSessionDiagnosticsProviding)
         self.events = eventChannel.stream
         self.eventsContinuation = eventChannel.continuation
+        self.durabilityRuntimeBox = durabilityRuntimeBox
+        self.durabilityAnnouncementIngress = durabilityAnnouncementIngress
+        self.transferClaimAuthority = transferClaimAuthority
+        self.transferEngine = HydrangeaTransferEngine(dependencies: .init(
+            payloadDelegate: delegates.transferPayloads,
+            persistence: dependencies.transferPersistence,
+            repository: dependencies.transferRepository,
+            transport: dependencies.transferTransport,
+            mirrorSource: dependencies.transferMirrorSource,
+            claimAuthority: transferClaimAuthority,
+            claimProjection: HydrangeaNodeTransferClaimProjection(
+                downstream: dependencies.transferClaimProjection,
+                events: eventChannel.continuation),
+            stagingRoot: dependencies.transferStagingRoot,
+            now: dependencies.clock.now))
+        self.durabilityPort = HydrangeaNodeDurabilityPort(
+            runtimeBox: durabilityRuntimeBox)
     }
 
     /// Idempotent and single-flight. Failures are reported through diagnostics.
@@ -96,13 +208,16 @@ public actor HydrangeaNode {
         }
         guard committedServer == nil else { return }
         await reconcileServerIfNeeded()
+        try? await persistenceCoordinator.synchronizeSettingsConsumer()
     }
 
     /// Invalidates the active generation, closes pairing fail-closed, and drains its resources.
     public func stop() async {
+        cancelDispatchScheduling()
         desiredRunning = false
         desiredRevision &+= 1
         startingGenerationID = nil
+        await stopDurabilityProducer()
         await closePairingState(reason: .serverStopped, cancelHostSecret: true)
         await tearDownCommittedServer(publishOff: true)
         if desiredRunning { await reconcileServerIfNeeded() }
@@ -149,20 +264,35 @@ public actor HydrangeaNode {
         await revokeNodePairedDevice(id: id)
     }
 
-    public func resetIdentityAndPairings() async {
+    public func resetIdentityAndPairings() async throws {
+        guard await persistenceCoordinator.requireVerified(.hostIdentity, .pairedDevices) else {
+            throw HydrangeaPersistenceError.notPrepared([.hostIdentity, .pairedDevices])
+        }
         guard !serverResetInFlight else { return }
         desiredRevision &+= 1
         startingGenerationID = nil
         serverResetInFlight = true
+        await stopDurabilityProducer()
+        serverDependencies.ownerDeviceIDProvider.invalidate()
         await closePairingState(reason: .serverRestarted, cancelHostSecret: true)
         let previousStore = committedServer?.store
         await tearDownCommittedServer(publishOff: false)
 
-        let store = previousStore ?? serverDependencies.pairedStoreFactory.makeStore(
-            serverDependencies.pairedStoreURL)
-        await serverDependencies.pairedStoreFactory.resetStore(
-            serverDependencies.pairedStoreURL, store)
-        await serverDependencies.identityLoader.reset()
+        do {
+            try await persistenceCoordinator.resetIdentityAndPairings()
+            if !serverDependencies.pairedStoreFactory.persistenceCoordinatorOwned {
+                let store = previousStore ?? serverDependencies.pairedStoreFactory.makeStore(
+                    serverDependencies.pairedStoreURL)
+                await serverDependencies.pairedStoreFactory.resetStore(
+                    serverDependencies.pairedStoreURL, store)
+            }
+            if !serverDependencies.identityLoader.persistenceCoordinatorOwned {
+                await serverDependencies.identityLoader.reset()
+            }
+        } catch {
+            serverResetInFlight = false
+            throw error
+        }
         pairedDeviceSnapshot = []
         await publishServerDiagnostics(
             state: .off,
@@ -176,6 +306,88 @@ public actor HydrangeaNode {
         lastGossipedRoster = nil
 
         serverResetInFlight = false
-        if desiredRunning { await reconcileServerIfNeeded() }
+        if desiredRunning {
+            await reconcileServerIfNeeded()
+        }
+    }
+}
+
+public extension HydrangeaNode {
+    func transferSession(_ request: TransferRequest) async throws -> TransferResult {
+        return try await transferEngine.transfer(request)
+    }
+
+    func recoverInterruptedTransfers() async -> [TransferRecoverableInboundTransfer] {
+        return await transferEngine.recoverInterruptedTransfers()
+    }
+
+    func recoverableInboundTransfers() async -> [TransferRecoverableInboundTransfer] {
+        return await transferEngine.recoverableInboundTransfers()
+    }
+
+    func activateRecoveredTransfer(_ transferID: String) async throws {
+        try await transferEngine.activateRecoveredTransfer(transferID)
+    }
+
+    func discardRecoveredTransfer(_ transferID: String) async throws {
+        try await transferEngine.discardRecoveredTransfer(transferID)
+    }
+
+    /// Interactive open: promote one session's mirror fetch ahead of speculative work and return
+    /// once it has settled (HYDRANGEA_SDK_DESIGN §5.5). Returns immediately when this route does not
+    /// own mirroring, which is what lets the app call it unconditionally and keep its own path.
+    func prioritizeMirror(_ request: HydrangeaMirrorPrioritizeRequest) async {
+        guard let policy = currentCommittedClient()?.mirrorPolicy else { return }
+        await policy.prioritize(TranscriptSyncCoordinator.SessionRef(
+            sessionID: request.sessionID,
+            lastSeq: request.lastSeq,
+            revertEpoch: request.revertEpoch,
+            archived: request.archived,
+            ownerDeviceID: request.ownerDeviceID))
+    }
+}
+
+/// What the app knows about a session it is opening, in node-facade terms. Deliberately its own
+/// DTO rather than the coordinator's `SessionRef`: the mirror package stays an implementation
+/// detail of the node, so the app never needs to import or link it.
+public struct HydrangeaMirrorPrioritizeRequest: Sendable, Equatable {
+    public let sessionID: SessionID
+    public let lastSeq: UInt64
+    public let revertEpoch: UInt64?
+    public let archived: Bool
+    public let ownerDeviceID: String
+
+    public init(
+        sessionID: SessionID,
+        lastSeq: UInt64,
+        revertEpoch: UInt64?,
+        archived: Bool,
+        ownerDeviceID: String
+    ) {
+        self.sessionID = sessionID
+        self.lastSeq = lastSeq
+        self.revertEpoch = revertEpoch
+        self.archived = archived
+        self.ownerDeviceID = ownerDeviceID
+    }
+}
+
+extension HydrangeaNode {
+    func receiveTransferOffer(
+        _ offer: TransferOffer, from deviceID: String
+    ) async -> [HostMsg] {
+        await transferEngine.receiveOffer(offer, from: deviceID)
+    }
+
+    func receiveTransferChunk(_ chunk: TransferChunk) async -> [HostMsg] {
+        await transferEngine.receiveChunk(chunk)
+    }
+
+    func receiveTransferCommit(_ transferID: String) async -> [HostMsg] {
+        await transferEngine.receiveCommit(transferID)
+    }
+
+    func receiveTransferCancel(_ transferID: String) async {
+        await transferEngine.receiveCancel(transferID)
     }
 }

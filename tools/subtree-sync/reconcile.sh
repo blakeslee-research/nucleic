@@ -6,6 +6,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
 readonly SCRIPT_DIR
 readonly PROJECTIONS_FILE="${NUCLEIC_SYNC_PROJECTIONS:-$SCRIPT_DIR/projections.toml}"
 readonly GIT_BIN="${GIT_BIN:-git}"
+readonly BASH_BIN="${BASH_BIN:-$BASH}"
 readonly PYTHON_BIN="${PYTHON_BIN:-python3}"
 readonly GITLEAKS_BIN="${GITLEAKS_BIN:-gitleaks}"
 readonly TRUFFLEHOG_BIN="${TRUFFLEHOG_BIN:-trufflehog}"
@@ -209,7 +210,15 @@ if [[ -z "$source_url" && -f "$MIRROR/config" ]]; then
 fi
 [[ -n "$source_url" ]] || die "NUCLEIC_SOURCE_URL is required when the mirror has no origin"
 
-if [[ -z "$(command -v git-subtree 2>/dev/null || true)" && ! -x "$($GIT_BIN --exec-path)/git-subtree" ]]; then
+GIT_EXEC_PATH_DIR=$($GIT_BIN --exec-path)
+readonly GIT_EXEC_PATH_DIR
+if [[ -x "$GIT_EXEC_PATH_DIR/git-subtree" ]]; then
+  GIT_SUBTREE_BIN="$GIT_EXEC_PATH_DIR/git-subtree"
+else
+  GIT_SUBTREE_BIN=$(command -v git-subtree 2>/dev/null || true)
+fi
+readonly GIT_SUBTREE_BIN
+if [[ -z "$GIT_SUBTREE_BIN" || ! -x "$GIT_SUBTREE_BIN" ]]; then
   die "git-subtree is required (install Git's contrib command on the sync runner)"
 fi
 
@@ -379,6 +388,24 @@ remove_worktree() {
   $GIT_BIN --git-dir="$MIRROR" worktree remove "$path"
 }
 
+run_git_subtree() {
+  local worktree=$1
+  shift
+
+  # Debian/Ubuntu install git-subtree with a /bin/sh shebang. dash imposes a
+  # fixed 1,000-function recursion limit, while git-subtree recursively repairs
+  # rev-list boundary ordering in check_parents(). A sufficiently deep source
+  # history therefore exits 129 before the split completes. This script already
+  # requires Bash, so invoke git-subtree with that same interpreter explicitly.
+  # Git normally supplies these two environment adjustments when it dispatches
+  # `git subtree`; reproduce them for the direct script invocation.
+  (
+    cd -- "$worktree"
+    PATH="$GIT_EXEC_PATH_DIR:$PATH" GIT_EXEC_PATH="$GIT_EXEC_PATH_DIR" \
+      "$BASH_BIN" "$GIT_SUBTREE_BIN" "$@"
+  )
+}
+
 compute_split_and_publish_cache() {
   local child=$1
   local prefix=$2
@@ -407,7 +434,7 @@ compute_split_and_publish_cache() {
       fi
     fi
 
-    if ! split_output=$($GIT_BIN -C "$worktree" subtree split --prefix="$prefix" --rejoin); then
+    if ! split_output=$(run_git_subtree "$worktree" split --prefix="$prefix" --rejoin); then
       remove_worktree "$worktree"
       die "git subtree split --rejoin failed for child=$child branch=$branch"
     fi

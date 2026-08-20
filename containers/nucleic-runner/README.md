@@ -3,7 +3,7 @@
 The Hydrangea runner's host-of-record container (design:
 [docs/HYDRANGEA_RUNNER.md](../../docs/HYDRANGEA_RUNNER.md) §2, §9; hydrangeaOS milestone N3:
 [docs/HYDRANGEAOS.md](../../docs/HYDRANGEAOS.md) §7.2). Extends the **hydrangeaOS agent tier**
-(`ghcr.io/abkslm/hydrangeaos-agent`, built from [`os/`](../../os) — it replaced
+(`ghcr.io/blakeslee-research/hydrangeaos-agent`, built from [`os/`](../../os) — it replaced
 [`nucleic-sandbox`](../nucleic-sandbox)) with the `nucleicd` daemon, so a single container
 is both the sync host of record and the agent sandbox — the CLOUD_RUNTIME `RunSpec.container =
 nil` model, where the container *is* the sandbox. The base brings hydrashell forced as `/bin/sh`

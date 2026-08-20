@@ -1,6 +1,60 @@
 import Foundation
 import NucleicProtocol
 
+/// The topology fields MeshGraph needs from one dialed peer. The app maps its live
+/// `PeerClient.PeerPresence` into this protocol-only value at the AppStore boundary.
+public struct MeshGraphPeer: Codable, Sendable, Equatable {
+    public let deviceID: String
+    public let label: String
+    public let kind: PeerKind
+    public let connected: Bool
+    public let transport: SyncTransportHint?
+    public let remotePeers: [PeerSummary]
+    public let canReceiveSessionTransfer: Bool
+    public let lastError: String?
+
+    public init(
+        deviceID: String,
+        label: String,
+        kind: PeerKind = .mac,
+        connected: Bool = false,
+        transport: SyncTransportHint? = nil,
+        remotePeers: [PeerSummary] = [],
+        canReceiveSessionTransfer: Bool = false,
+        lastError: String? = nil
+    ) {
+        self.deviceID = deviceID
+        self.label = label
+        self.kind = kind
+        self.connected = connected
+        self.transport = transport
+        self.remotePeers = remotePeers
+        self.canReceiveSessionTransfer = canReceiveSessionTransfer
+        self.lastError = lastError
+    }
+}
+
+/// The topology fields MeshGraph needs from one paired-device pin. Static keys, scopes and relay
+/// credentials deliberately stop at the app adapter and never enter a viewer DTO.
+public struct MeshGraphDevice: Codable, Sendable, Equatable {
+    public let deviceID: String
+    public let label: String
+    public let kind: PeerKind
+    public let lastSeenAt: Date?
+
+    public init(
+        deviceID: String,
+        label: String,
+        kind: PeerKind,
+        lastSeenAt: Date? = nil
+    ) {
+        self.deviceID = deviceID
+        self.label = label
+        self.kind = kind
+        self.lastSeenAt = lastSeenAt
+    }
+}
+
 /// The mesh's **topology**, derived once from the same four sources the Hydrangea Mesh Viewer's
 /// host list reads (dialed peers, mirrored presence cards, paired devices, live inbound
 /// connections) plus a fifth the list can't use: each connected peer's *own* peer list
@@ -11,9 +65,9 @@ import NucleicProtocol
 /// topology rules (who is a node, who is collapsed away, which links exist) are unit-testable
 /// without a window. Structural metadata only — host names, kinds, counts, transports — never
 /// prompt or draft content (OBSERVABILITY §A.1).
-public struct MeshGraph: Sendable, Equatable {
+public struct MeshGraph: Codable, Sendable, Equatable {
     /// One host in the mesh: this Mac, a peer Mac, a cloud runner, or a paired phone/iPad.
-    public struct Node: Identifiable, Sendable, Equatable {
+    public struct Node: Identifiable, Codable, Sendable, Equatable {
         public let id: String
         /// Display name, already resolved through the peer label / presence card / id-prefix
         /// fallback chain. The "(this Mac)" suffix is the view's business, not the model's.
@@ -74,8 +128,8 @@ public struct MeshGraph: Sendable, Equatable {
 
     /// One link between two hosts. Undirected for display purposes — `from` is simply the end
     /// that knows about the link (this Mac for a dial, the reporting peer for a hearsay link).
-    public struct Edge: Identifiable, Sendable, Equatable {
-        public enum Kind: String, Sendable {
+    public struct Edge: Identifiable, Codable, Sendable, Equatable {
+        public enum Kind: String, Codable, Sendable {
             /// An outbound dial this Mac owns — the only edges whose transport we know first-hand.
             case dialed
             /// A connection the other end opened into this Mac (every phone, and a peer Mac that
@@ -137,9 +191,9 @@ public struct MeshGraph: Sendable, Equatable {
     public static func build(
         selfID: String?,
         selfName: String,
-        peers: [PeerClient.PeerPresence],
+        peers: [MeshGraphPeer],
         presenceByHost: [String: RunnerPresence],
-        devices: [PairedDevice],
+        devices: [MeshGraphDevice],
         inbound: Set<String>,
         hostLabel: (String) -> String
     ) -> MeshGraph {
@@ -290,7 +344,7 @@ public struct MeshGraph: Sendable, Equatable {
 
 /// A point in the graph's unit space: the origin is the mesh's center (this Mac) and the radius
 /// of the outermost ring is 1, so a view maps it onto whatever rect it has.
-public struct MeshGraphPoint: Sendable, Equatable {
+public struct MeshGraphPoint: Codable, Sendable, Equatable {
     public var x: Double
     public var y: Double
     public init(x: Double, y: Double) {
@@ -357,19 +411,5 @@ public extension MeshGraph {
         let (la, lb) = (a.label.lowercased(), b.label.lowercased())
         if la != lb { return la < lb }
         return a.id < b.id
-    }
-}
-
-// MARK: - Store snapshot
-
-public extension AppStore {
-    /// The live mesh topology, for the Hydrangea Mesh Viewer's graph and host list. Computed from
-    /// observable state, so a SwiftUI view reading it re-renders when a peer connects, a presence
-    /// card folds, or a phone dials in.
-    var meshGraph: MeshGraph {
-        MeshGraph.build(
-            selfID: syncHostID, selfName: syncHostName, peers: meshPeers,
-            presenceByHost: runnerPresenceByHost, devices: pairedDevices,
-            inbound: inboundConnectedDeviceIDs, hostLabel: { self.meshHostLabel($0) })
     }
 }

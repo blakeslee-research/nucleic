@@ -431,7 +431,7 @@ public struct HydrangeaRetention: Sendable {
 /// What one project occupies in a member's store (spec §12's read-only view). Counts are of
 /// *blobs held*, so a quarantined blob is tallied apart from the live ones even though its
 /// bytes are still on disk — `bytes` is the honest disk footprint, `shardCount` the honest claim.
-public struct HydrangeaStoreUsage: Sendable, Equatable {
+public struct HydrangeaStoreUsage: Codable, Sendable, Equatable {
     public var shardCount: Int
     public var manifestCount: Int
     public var quarantinedCount: Int
@@ -451,6 +451,10 @@ public struct HydrangeaStoreUsage: Sendable, Equatable {
     /// Nothing held at all — the viewer's genuine empty state, as opposed to the hardcoded one
     /// it used to show unconditionally.
     public var isEmpty: Bool { shardCount == 0 && manifestCount == 0 && quarantinedCount == 0 }
+
+    private enum CodingKeys: String, CodingKey {
+        case shardCount, manifestCount, quarantinedCount, bytes
+    }
 }
 
 public struct HydrangeaGCReport: Sendable, Equatable {

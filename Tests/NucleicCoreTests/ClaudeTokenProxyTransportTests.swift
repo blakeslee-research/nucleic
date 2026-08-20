@@ -166,6 +166,38 @@ struct ClaudeTokenProxyTransportTests {
             try await group.waitForAll()
         }
     }
+
+    /// Regression: the live transport builds a `StreamingRequestBody` for *every* request, so
+    /// `makeUploadPump()`'s "is there a streaming body?" test was always true and URLSession got an
+    /// `httpBodyStream` even for a request the client framed with no body at all. CFNetwork then
+    /// submits it as a chunked upload on a bodyless method, which api.anthropic.com's edge answers
+    /// by resetting the connection — surfacing as `-1005 network connection was lost` and a
+    /// self-generated 502 for Claude Code's `GET /api/hello` warmup and `GET /v1/models`
+    /// (2026-08-14). Bodyless in ⇒ bodyless out.
+    @Test func bodylessRequestForwardsUpstreamWithoutAnUpload() async throws {
+        let server = try LoopbackHeadCaptureServer()
+        defer { server.shutdown() }
+
+        let proxy = ClaudeTokenProxy(
+            tokenProvider: { "fresh" },
+            upstream: ClaudeTokenProxy.makeLiveUpstream(
+                base: "http://127.0.0.1:\(server.port)"))
+        let port = try await proxy.start()
+        defer { Task { await proxy.stop() } }
+
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/api/hello")!)
+        request.httpMethod = "GET"
+        let (_, response) = try await URLSession.shared.data(for: request)
+
+        #expect((response as? HTTPURLResponse)?.statusCode == 200)
+        try server.waitForCapture()
+        let head = try #require(server.capturedHead()).lowercased()
+        #expect(head.hasPrefix("get /api/hello http/1.1\r\n"))
+        #expect(!head.contains("transfer-encoding"))
+        // Chunked framing would still put its `0\r\n\r\n` terminator on the wire even if the
+        // header were absent, so assert on the bytes as well as the head.
+        #expect(server.trailingBodyBytes() == 0)
+    }
     #endif
 }
 
@@ -330,6 +362,121 @@ private final class LoopbackEarlyResponseServer: @unchecked Sendable {
             guard count > 0 else { return }
             bodyBytes += count
         }
+    }
+
+    private static func writeAll(_ fd: Int32, _ data: Data) -> Bool {
+        data.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            var offset = 0
+            while offset < raw.count {
+                let written = write(fd, base + offset, raw.count - offset)
+                if written > 0 {
+                    offset += written
+                } else if written < 0 && errno == EINTR {
+                    continue
+                } else {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+}
+
+/// One-shot loopback server that records exactly what the proxy put on the wire: the request head,
+/// and whether any body bytes followed it. Answers 200 as soon as the head is complete, then reads
+/// under a short receive timeout so a request that legitimately carries nothing doesn't stall.
+private final class LoopbackHeadCaptureServer: @unchecked Sendable {
+    let port: UInt16
+    private let listenFD: Int32
+    private let lock = NSLock()
+    private let finished = DispatchSemaphore(value: 0)
+    private var head: String?
+    private var trailing = 0
+
+    /// Blocks until the connection has been fully observed, so the assertions never race the
+    /// capture thread — the proxy's response reaches the client before the server sees EOF.
+    func waitForCapture() throws {
+        guard finished.wait(timeout: .now() + .seconds(5)) == .success else {
+            throw TestFailure("loopback server never finished capturing the request")
+        }
+    }
+
+    func capturedHead() -> String? { lock.withLock { head } }
+    func trailingBodyBytes() -> Int { lock.withLock { trailing } }
+
+    init() throws {
+        let listenFD = socket(AF_INET, SOCK_STREAM, 0)
+        guard listenFD >= 0 else { throw TestFailure("socket() failed: \(errno)") }
+        var yes: Int32 = 1
+        setsockopt(listenFD, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = 0
+        address.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let bound = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(listenFD, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0, listen(listenFD, 1) == 0 else {
+            close(listenFD)
+            throw TestFailure("bind/listen failed: \(errno)")
+        }
+        var assigned = sockaddr_in()
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &assigned) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(listenFD, $0, &length)
+            }
+        }
+        self.listenFD = listenFD
+        self.port = UInt16(bigEndian: assigned.sin_port)
+
+        Thread.detachNewThread { [self] in
+            defer { finished.signal() }
+            let client = accept(listenFD, nil, nil)
+            guard client >= 0 else { return }
+            defer { close(client) }
+            var noSigpipe: Int32 = 1
+            setsockopt(
+                client, SOL_SOCKET, SO_NOSIGPIPE, &noSigpipe, socklen_t(MemoryLayout<Int32>.size))
+
+            let terminator = Data("\r\n\r\n".utf8)
+            var received = Data()
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while received.range(of: terminator) == nil {
+                let count = read(client, &buffer, buffer.count)
+                guard count > 0 else { return }
+                received.append(contentsOf: buffer[0..<count])
+            }
+            guard let headEnd = received.range(of: terminator)?.upperBound else { return }
+            let captured = String(decoding: received[received.startIndex..<headEnd], as: UTF8.self)
+            var after = received.distance(from: headEnd, to: received.endIndex)
+
+            let response = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            _ = Self.writeAll(client, Data(response.utf8))
+
+            // Bounded: a correctly bodyless request sends nothing more, so this must not block.
+            var timeout = timeval(tv_sec: 0, tv_usec: 300_000)
+            setsockopt(
+                client, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+            while true {
+                let count = read(client, &buffer, buffer.count)
+                guard count > 0 else { break }
+                after += count
+            }
+
+            lock.withLock {
+                head = captured
+                trailing = after
+            }
+        }
+    }
+
+    func shutdown() {
+        close(listenFD)
     }
 
     private static func writeAll(_ fd: Int32, _ data: Data) -> Bool {

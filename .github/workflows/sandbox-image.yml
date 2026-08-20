@@ -8,6 +8,11 @@ name: Build sandbox image
 # user's GitHub token (needs `read:packages`) — see ContainerEngine.registryAuth, configurable in
 # Settings → Sandbox or via NUCLEIC_REGISTRY_USER/NUCLEIC_REGISTRY_TOKEN. Make it public only if you
 # prefer anonymous pulls.
+#
+# The package lives in the `blakeslee-research` ORG, which is not this repo's owner, so the
+# namespace is hardcoded rather than derived from `github.repository_owner`, and the push uses the
+# GHCR_USER/GHCR_TOKEN PAT: the ambient GITHUB_TOKEN's `packages: write` only reaches packages in
+# the repo owner's own namespace. Same pair the Gitea workflows publish with.
 
 on:
   push:
@@ -34,6 +39,7 @@ env:
   # v7 adds a headless browser tool — Playwright with a bundled Chromium (both arch slices) — so
   #    agents can drive a real browser in-sandbox (screenshots, PDFs, scraping, e2e web checks).
   IMAGE_TAG: v7
+  GHCR_OWNER: blakeslee-research
 
 jobs:
   build-push:
@@ -41,16 +47,14 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: write
     steps:
       - uses: actions/checkout@v4
 
       - name: Resolve image reference
         id: ref
         run: |
-          owner="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
           tag="${{ github.event.inputs.tag || env.IMAGE_TAG }}"
-          echo "image=ghcr.io/${owner}/nucleic-sandbox" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/${GHCR_OWNER}/nucleic-sandbox" >> "$GITHUB_OUTPUT"
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
 
       - uses: docker/setup-qemu-action@v3      # enables linux/arm64 builds on x86 runners
@@ -60,8 +64,8 @@ jobs:
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          username: ${{ secrets.GHCR_USER }}
+          password: ${{ secrets.GHCR_TOKEN }}
 
       - name: Build and push (linux/arm64 + linux/amd64)
         uses: docker/build-push-action@v6

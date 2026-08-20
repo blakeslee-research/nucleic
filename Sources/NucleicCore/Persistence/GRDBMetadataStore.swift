@@ -4,7 +4,7 @@ import GRDB
 /// GRDB-backed `SessionMetadataStore` (RUNTIME §4). WAL-mode SQLite on disk;
 /// an in-memory queue for tests. Named to avoid clashing with GRDB's own
 /// `Database` type used inside the read/write closures.
-public final class GRDBMetadataStore: SessionMetadataStore {
+public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPersistence {
     /// Internal (not private) so same-module extensions in sibling files — e.g. the cast table
     /// (`GRDBMetadataStore+Cast.swift`) — share the one connection/migration lifecycle.
     let writer: any DatabaseWriter
@@ -425,6 +425,12 @@ public final class GRDBMetadataStore: SessionMetadataStore {
             // which the same label produced.
             try db.execute(sql: "ALTER TABLE session ADD COLUMN orchestra_task TEXT;")
         }
+        migrator.registerMigration("v42-suppress-push-pr-prompt") { db in
+            // Durable per-project opt-out for the composer suggestion shown after an Autoship push.
+            // Existing projects remain eligible.
+            try db.execute(
+                sql: "ALTER TABLE project ADD COLUMN suppress_push_pr_prompt INTEGER NOT NULL DEFAULT 0;")
+        }
         return migrator
     }
 
@@ -481,6 +487,46 @@ public final class GRDBMetadataStore: SessionMetadataStore {
         _ = try await writer.write { db in
             try SessionRow.deleteOne(db, key: id.rawValue)
         }
+    }
+
+    public func hydrangeaSessionAttributions() async throws -> [HydrangeaLegacySessionAttribution] {
+        try await writer.read { db in
+            try Row.fetchAll(
+                db,
+                sql: """
+                    SELECT id, covalence_origin_device_id
+                    FROM session
+                    ORDER BY id ASC
+                    """)
+                .map {
+                    HydrangeaLegacySessionAttribution(
+                        sessionID: $0["id"], originDeviceID: $0["covalence_origin_device_id"])
+                }
+        }
+    }
+
+    public func upsertHydrangeaSessionAttribution(
+        _ attribution: HydrangeaLegacySessionAttribution
+    ) async throws {
+        try await writer.write { db in
+            try Self.writeHydrangeaSessionAttribution(attribution, in: db)
+        }
+    }
+
+    public func deleteHydrangeaSessionAttribution(sessionID: String) async throws {
+        try await writer.write { db in
+            try Self.writeHydrangeaSessionAttribution(
+                HydrangeaLegacySessionAttribution(sessionID: sessionID, originDeviceID: nil),
+                in: db)
+        }
+    }
+
+    private static func writeHydrangeaSessionAttribution(
+        _ attribution: HydrangeaLegacySessionAttribution, in db: Database
+    ) throws {
+        try db.execute(
+            sql: "UPDATE session SET covalence_origin_device_id = ? WHERE id = ?",
+            arguments: [attribution.originDeviceID, attribution.sessionID])
     }
 
     // MARK: - Activity cache (derived dashboard rollup)
@@ -622,7 +668,7 @@ public final class GRDBMetadataStore: SessionMetadataStore {
 
     public func transfer(transferID: String) async throws -> SessionTransferLock? {
         try await writer.read { db in
-            try TransferRow.fetchOne(db, key: transferID)?.toLock()
+            try TransferRow.fetchOne(db, key: transferID).map { try $0.toLock() }
         }
     }
 
@@ -631,14 +677,38 @@ public final class GRDBMetadataStore: SessionMetadataStore {
             try TransferRow
                 .filter(Column("session_id") == sessionID.rawValue)
                 .fetchAll(db)
-                .map { $0.toLock() }
+                .map { try $0.toLock() }
                 .first { $0.state.isActive }
         }
     }
 
     public func allActiveTransfers() async throws -> [SessionTransferLock] {
         try await writer.read { db in
-            try TransferRow.fetchAll(db).map { $0.toLock() }.filter { $0.state.isActive }
+            try TransferRow.fetchAll(db).map { try $0.toLock() }.filter { $0.state.isActive }
+        }
+    }
+
+    public func sourceRecoveryFacts(
+        transferID: String
+    ) async throws -> TransferSourceRecoveryFacts? {
+        try await writer.read { db in
+            guard let transferRow = try TransferRow.fetchOne(db, key: transferID) else { return nil }
+            let lock = try transferRow.toLock()
+            guard lock.direction == .outbound, lock.state == .tombstoned,
+                  let session = try SessionRow.fetchOne(db, key: lock.sessionID.rawValue),
+                  let project = try ProjectRow.fetchOne(db, key: session.project_id),
+                  let worktreePath = session.worktree_path,
+                  let branch = session.branch,
+                  let baseSHA = session.base_sha
+            else { return nil }
+            return TransferSourceRecoveryFacts(
+                transferID: lock.transferID, sessionID: lock.sessionID,
+                destinationDeviceID: lock.peerDeviceID,
+                originProjectID: ProjectID(rawValue: session.project_id),
+                projectRoot: URL(fileURLWithPath: project.root_path),
+                worktree: TransferStagedWorktree(
+                    path: URL(fileURLWithPath: worktreePath), branch: branch, baseSHA: baseSHA),
+                tombstonedAt: lock.updatedAt)
         }
     }
 
@@ -655,21 +725,103 @@ public final class GRDBMetadataStore: SessionMetadataStore {
         }
     }
 
+    public func tombstoneSource(_ request: TransferSourceTombstoneRequest) async throws {
+        try await writer.write { db in
+            try db.execute(
+                sql: """
+                    UPDATE session
+                    SET archived = 1, archived_at = ?, moved_to_device_id = ?, moved_at = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                arguments: [
+                    request.tombstonedAt,
+                    request.destinationDeviceID,
+                    request.tombstonedAt,
+                    request.tombstonedAt,
+                    request.sessionID.rawValue,
+                ])
+            try db.execute(
+                sql: "UPDATE session_transfer SET state = ?, updated_at = ? WHERE transfer_id = ?",
+                arguments: [
+                    SessionTransferState.tombstoned.rawValue,
+                    request.tombstonedAt,
+                    request.transferID,
+                ])
+        }
+    }
+
     public func activateTransferredSession(_ session: Session, transferID: String) async throws {
         try await writer.write { db in
             // Idempotent: if the session already exists (a re-delivered commit), leave it and just
             // ensure the lock is terminal.
             if try SessionRow.fetchOne(db, key: session.id.rawValue) == nil {
                 try SessionRow(session).insert(db)
+                try Self.writeHydrangeaSessionAttribution(
+                    HydrangeaLegacySessionAttribution(
+                        sessionID: session.id.rawValue,
+                        originDeviceID: session.hydrangeaOriginDeviceID),
+                    in: db)
             }
             try db.execute(
                 sql: "UPDATE session_transfer SET state = ?, updated_at = ? WHERE transfer_id = ?",
                 arguments: [SessionTransferState.activated.rawValue, session.updatedAt, transferID])
         }
     }
+
+    public func activateDestination(_ activation: TransferDestinationActivation) async throws {
+        let session = Self.session(from: activation)
+        try await writer.write { db in
+            if try SessionRow.fetchOne(db, key: session.id.rawValue) == nil {
+                try SessionRow(session).insert(db)
+                try Self.writeHydrangeaSessionAttribution(
+                    HydrangeaLegacySessionAttribution(
+                        sessionID: session.id.rawValue,
+                        originDeviceID: session.hydrangeaOriginDeviceID),
+                    in: db)
+            }
+            try db.execute(
+                sql: "UPDATE session_transfer SET state = ?, updated_at = ? WHERE transfer_id = ?",
+                arguments: [
+                    SessionTransferState.activated.rawValue,
+                    activation.activatedAt,
+                    activation.manifest.transferID,
+                ])
+        }
+    }
+
+    private static func session(from activation: TransferDestinationActivation) -> Session {
+        let manifest = activation.manifest
+        return Session(
+            id: manifest.record.sessionID,
+            projectID: manifest.project.projectID,
+            backend: manifest.record.backend,
+            backendSessionID: manifest.effectiveBackendSessionID,
+            title: manifest.record.title,
+            status: activation.status == .awaitingInput ? .awaitingInput : .idle,
+            worktreePath: manifest.worktree.path.path,
+            branch: manifest.worktree.branch,
+            baseSHA: manifest.worktree.baseSHA,
+            model: manifest.record.model,
+            effort: manifest.record.effort,
+            lastSeq: manifest.record.lastSeq,
+            revertEpoch: manifest.revertEpoch,
+            transcriptPath: manifest.transcriptURL.path,
+            nativeTranscriptPath: manifest.nativeTranscriptPath,
+            arrivedFromDeviceID: manifest.sourceDeviceID,
+            arrivedAt: activation.activatedAt,
+            hydrangeaOriginDeviceID: manifest.record.hydrangeaOriginDeviceID,
+            createdAt: manifest.record.createdAt,
+            updatedAt: activation.activatedAt)
+    }
 }
 
 // MARK: - Row records (1:1 with columns; converted to/from domain types)
+
+private enum TransferRowDecodeError: Error {
+    case unknownDirection(String)
+    case unknownState(String)
+}
 
 private struct TransferRow: Codable, FetchableRecord, PersistableRecord {
     static let databaseTableName = "session_transfer"
@@ -691,13 +843,19 @@ private struct TransferRow: Codable, FetchableRecord, PersistableRecord {
         updated_at = lock.updatedAt
     }
 
-    func toLock() -> SessionTransferLock {
-        SessionTransferLock(
+    func toLock() throws -> SessionTransferLock {
+        guard let decodedDirection = TransferDirection(rawValue: direction) else {
+            throw TransferRowDecodeError.unknownDirection(direction)
+        }
+        guard let decodedState = SessionTransferState(rawValue: state) else {
+            throw TransferRowDecodeError.unknownState(state)
+        }
+        return SessionTransferLock(
             transferID: transfer_id,
             sessionID: SessionID(rawValue: session_id),
-            direction: TransferDirection(rawValue: direction) ?? .outbound,
+            direction: decodedDirection,
             peerDeviceID: peer_device_id,
-            state: SessionTransferState(rawValue: state) ?? .offering,
+            state: decodedState,
             createdAt: created_at,
             updatedAt: updated_at)
     }
@@ -710,6 +868,7 @@ private struct ProjectRow: Codable, FetchableRecord, PersistableRecord {
     var root_path: String
     var default_branch: String
     var auto_ship_branch: String?
+    var suppress_push_pr_prompt: Bool
     var default_backend: String?
     var worktree_base: String?
     var setup_script: String?
@@ -725,6 +884,7 @@ private struct ProjectRow: Codable, FetchableRecord, PersistableRecord {
         root_path = p.rootPath
         default_branch = p.defaultBranch.value
         auto_ship_branch = p.autoShipBranch?.value
+        suppress_push_pr_prompt = p.suppressPushPRPrompt
         default_backend = p.defaultBackend?.rawValue
         worktree_base = p.worktreeBase
         setup_script = p.setupScript
@@ -746,6 +906,7 @@ private struct ProjectRow: Codable, FetchableRecord, PersistableRecord {
             rootPath: root_path,
             defaultBranch: GitRef(default_branch),
             autoShipBranch: auto_ship_branch.map { GitRef($0) },
+            suppressPushPRPrompt: suppress_push_pr_prompt,
             defaultBackend: default_backend.flatMap(BackendID.init(rawValue:)),
             worktreeBase: worktree_base,
             setupScript: setup_script,
@@ -819,6 +980,66 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
     var last_user_message_at: Date?
     var created_at: Date
     var updated_at: Date
+
+    /// GRDB derives both INSERT columns and `DO UPDATE SET` from this container. Keeping the
+    /// legacy origin column out makes the column-only methods above its structural sole writer.
+    func encode(to container: inout PersistenceContainer) throws {
+        container["id"] = id
+        container["project_id"] = project_id
+        container["backend"] = backend
+        container["backend_session_id"] = backend_session_id
+        container["title"] = title
+        container["status"] = status
+        container["worktree_path"] = worktree_path
+        container["branch"] = branch
+        container["base_sha"] = base_sha
+        container["parent_ref"] = parent_ref
+        container["root_ref"] = root_ref
+        container["parent_session_id"] = parent_session_id
+        container["spawned_by_session_id"] = spawned_by_session_id
+        container["root_spawned_by_session_id"] = root_spawned_by_session_id
+        container["orchestra_sequence"] = orchestra_sequence
+        container["orchestra_batch"] = orchestra_batch
+        container["orchestra_task"] = orchestra_task
+        container["model"] = model
+        container["effort"] = effort
+        container["routed_purpose"] = routed_purpose
+        container["routed_level"] = routed_level
+        container["routed_reason"] = routed_reason
+        container["context_switch_muted"] = context_switch_muted
+        container["last_seq"] = last_seq
+        container["revert_epoch"] = revert_epoch
+        container["transcript_path"] = transcript_path
+        container["native_transcript_path"] = native_transcript_path
+        container["diff_files"] = diff_files
+        container["diff_added"] = diff_added
+        container["diff_removed"] = diff_removed
+        container["ahead"] = ahead
+        container["behind"] = behind
+        container["auto"] = auto
+        container["auto_ship"] = auto_ship
+        container["ship_branch"] = ship_branch
+        container["favorite"] = favorite
+        container["archived"] = archived
+        container["archived_at"] = archived_at
+        container["moved_to_device_id"] = moved_to_device_id
+        container["moved_at"] = moved_at
+        container["arrived_from_device_id"] = arrived_from_device_id
+        container["arrived_at"] = arrived_at
+        container["unseen_completion"] = unseen_completion
+        container["last_event_was_autoship"] = last_event_was_autoship
+        container["auto_ship_failed"] = auto_ship_failed
+        container["auto_ship_conflict"] = auto_ship_conflict
+        container["pull_request_url"] = pull_request_url
+        container["pull_request_number"] = pull_request_number
+        container["pull_request_base"] = pull_request_base
+        container["summary"] = summary
+        container["keywords"] = keywords
+        container["last_turn_disposition"] = last_turn_disposition
+        container["last_user_message_at"] = last_user_message_at
+        container["created_at"] = created_at
+        container["updated_at"] = updated_at
+    }
 
     init(_ s: Session) {
         id = s.id.rawValue

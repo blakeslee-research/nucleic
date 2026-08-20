@@ -459,9 +459,20 @@ it has no knowledge tools either. Containerized Codex, which is the default, is 
   snapshot node/edge contents and counts, `updated_at` ordering, the cap and the edges dropped with
   a cut endpoint, and `entityRecord`'s provenance — session id present for an agent write, `nil`
   for a viewer write.
-- `Tests/NucleicCoreTests/KnowledgeGraphLayoutTests.swift` — the canvas layout, chiefly that it is
-  **deterministic**: same snapshot in, identical positions out, independent of row order.
+- `Tests/NucleicCoreTests/KnowledgeGraphLayoutTests.swift` — the seed layout, chiefly that it is
+  **deterministic**: same snapshot in, identical positions out, independent of row order. Also that
+  unrelated groups land in separate patches of canvas — every pair of cluster discs is disjoint, and
+  a cluster is tighter than the gap to the next one — and that entities with no relations sit outside
+  them rather than in the middle.
+- `Tests/NucleicCoreTests/KnowledgeGraphSimulationTests.swift` — the live layout: that it settles and
+  stays settled, that a drag moves the dragged node's neighbors and a release lets it be pulled back,
+  that an absurd frame time can't fling anything off the canvas, and that the cluster separation
+  survives settling — no node ends up nearer another group's middle than its own.
 - `Tests/NucleicAppTests/KnowledgeGraphFilterTests.swift` — the viewer's filter and sort.
+- `Tests/NucleicAppTests/KnowledgeGraphLabelsTests.swift` — caption rationing: that no two accepted
+  labels land within a plate of each other, that the one kept in a crowd is the most connected (with
+  observations and then name breaking the tie), that the selected entity's name survives regardless,
+  that a well-spread graph keeps every name, and that the same frame always labels the same nodes.
 
 Stores under test are either in-memory (`KnowledgeStore.inMemory()`) or rooted at a temp directory
 via `KnowledgeStoreManager.setRootDirectory(_:)`, so no test touches the real Application Support
@@ -486,10 +497,37 @@ window is a reader, but it is not a passive one.
 
 **Two readings of the graph.** *List* is every entity ordered by recency, name, or degree, with its
 observation / relation / anchor counts. *Graph* is the canvas: a badge per entity sized by how much
-is recorded about it, an arrow per relation, colored by type. Positions come from
-`KnowledgeGraphLayout` — a small force-directed layout that is deliberately RNG-free and clock-free,
-because the window re-reads the store every 2s and any nondeterminism would make the picture twitch
-on every poll. The chosen mode and sort persist across opens (`@AppStorage`).
+is recorded about it, an arrow per relation, colored by type. The chosen mode and sort persist across
+opens (`@AppStorage`).
+
+Positions come from two layouts that share a unit space (origin at the center, drawable disc bounded
+by radius 1) and a hard constraint: both are **RNG-free and clock-free**, because the window re-reads
+the store every 2s and any nondeterminism would make the picture twitch on every poll.
+`KnowledgeGraphLayout` computes the one-shot seed off the main actor; `KnowledgeGraphSimulation` then
+runs it live at 60 Hz, so nodes shove each other apart, relations pull their ends back to a readable
+distance, and the reader can drag a node and park it. It cools to a stop a few seconds after anything
+disturbs it, and the view stops redrawing entirely once it settles.
+
+Both are organized around **clusters** — the graph's connected components. The seed relaxes each
+component on its own, scales it so its mean edge length is 1, and packs the resulting discs by a
+deterministic ring scan; the simulation applies gravity to a component's *centroid* rather than to
+each of its nodes, holds each node near its own component's middle (scaled `1/√m`, so a large cluster
+isn't squeezed harder than a small one), and leaves nothing but repulsion between clusters. That is
+what makes a group of related entities read as a group: pull every node toward one center instead and
+unrelated components interleave into a hairball whose edges cross for no reason. Entities nothing
+relates to belong to no cluster and are parked on a shell outside whatever the clusters occupy —
+which is most of a young graph, and the thing that would otherwise fill the middle.
+
+**Captions are rationed on large graphs.** A badge is 34pt across and the name under it is closer to
+100×40, so past a few dozen entities labelling everything is a wall of overlapping text.
+`KnowledgeGraphLabels` (`declutterAbove = 60`) hands captions out greedily in importance order —
+degree first, then observation count, then name for a deterministic tie-break — and refuses one that
+would land within a caption's width of a label already placed, using a uniform grid at exactly that
+spacing so the check stays O(1) per node. What comes out is one name per patch of canvas, on the most
+connected node in it. The rule works in **screen** points, so zooming in spreads nodes past the
+spacing and more names appear: the reader's zoom is the level-of-detail control. The selected and
+hovered entities are always captioned and displace their neighbors, since those are the two the
+reader is actually asking about.
 
 The filter field matches **names and types only**, not observation text — the snapshot carries
 counts, not text. `nucleic_knowledge_search` is still the thing that reads observations. On the

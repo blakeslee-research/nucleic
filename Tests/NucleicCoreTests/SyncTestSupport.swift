@@ -132,6 +132,7 @@ actor FakeSyncBridge: SyncHostBridge {
     func hydrangeaShardBlob(id: String, projectUUID: UUID) async -> Data? {
         await hydrangeaStore?.shard(id: id, projectUUID: projectUUID)
     }
+    func credentialTombstones() async -> [CredentialTombstone]? { [] }
 
     // Hydrangea lock arbitration (§17.5) — the AppStore-conformance mapping, against the
     // injected manager. Absent manager ⇒ the protocol defaults (never-block / cancelled).

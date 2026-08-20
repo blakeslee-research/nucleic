@@ -1,0 +1,273 @@
+import Foundation
+import HydrangeaProtocol
+import HydrangeaMesh
+import HydrangeaTransfer
+
+/// Narrow, read/send-only handle onto the committed node client, held by the app for the calls
+/// it still originates. Every operation revalidates the generation in `HydrangeaNode`; no raw
+/// client or lifecycle setter is reachable through this lease.
+actor HydrangeaNodeClientLease {
+    nonisolated let generationID: UInt64
+    private weak var node: HydrangeaNode?
+
+    init(generationID: UInt64, node: HydrangeaNode) {
+        self.generationID = generationID
+        self.node = node
+    }
+
+    func openRemoteSession(
+        _ sessionID: SessionID,
+        on deviceID: String,
+        sinceSeq: UInt64? = nil
+    ) async -> AsyncStream<PeerClient.RemoteSessionUpdate> {
+        await node?.openRemoteSession(
+            sessionID,
+            on: deviceID,
+            sinceSeq: sinceSeq,
+            generationID: generationID) ?? AsyncStream { $0.finish() }
+    }
+
+    func closeRemoteSession() async {
+        await node?.closeRemoteSession(generationID: generationID)
+    }
+
+    func sendRemoteInput(
+        _ input: AgentInput,
+        to sessionID: SessionID,
+        on deviceID: String
+    ) async {
+        await node?.sendRemoteInput(
+            input,
+            to: sessionID,
+            on: deviceID,
+            generationID: generationID)
+    }
+
+    func respondRemoteApproval(
+        _ id: ApprovalID,
+        _ decision: Decision,
+        on deviceID: String
+    ) async {
+        await node?.respondRemoteApproval(
+            id,
+            decision,
+            on: deviceID,
+            generationID: generationID)
+    }
+
+    @discardableResult
+    func sendCommand(_ message: ClientMsg, to deviceID: String) async -> Bool {
+        await node?.sendCommand(
+            message,
+            to: deviceID,
+            generationID: generationID) ?? false
+    }
+
+    func hydrangeaLockAcquire(
+        projectUUID: UUID,
+        domainRef: String,
+        sessionID: String,
+        paths: [String],
+        from deviceID: String,
+        onQueued: @escaping @Sendable () -> Void = {}
+    ) async -> HydrangeaLockDecisionMsg.Outcome? {
+        await node?.hydrangeaLockAcquire(
+            projectUUID: projectUUID,
+            domainRef: domainRef,
+            sessionID: sessionID,
+            paths: paths,
+            from: deviceID,
+            onQueued: onQueued,
+            generationID: generationID)
+    }
+
+    @discardableResult
+    func hydrangeaLockRelease(
+        projectUUID: UUID,
+        domainRef: String,
+        sessionID: String,
+        paths: [String]?,
+        requiredHeads: [HydrangeaHead],
+        from deviceID: String
+    ) async -> Bool {
+        await node?.hydrangeaLockRelease(
+            projectUUID: projectUUID,
+            domainRef: domainRef,
+            sessionID: sessionID,
+            paths: paths,
+            requiredHeads: requiredHeads,
+            from: deviceID,
+            generationID: generationID) ?? false
+    }
+
+    func refreshAfterWake(reconnectStaleTransports: Bool = true) async {
+        await node?.refreshAfterWake(
+            reconnectStaleTransports: reconnectStaleTransports,
+            generationID: generationID)
+    }
+
+    func reconcile() async {
+        await node?.reconcile(generationID: generationID)
+    }
+
+    func pushRoster(_ roster: MeshRosterPush) async {
+        await node?.pushRoster(roster, generationID: generationID)
+    }
+
+    func pushCredentialRevocation(_ tombstones: [CredentialTombstone]) async {
+        await node?.pushCredentialRevocation(
+            tombstones,
+            generationID: generationID)
+    }
+}
+
+extension HydrangeaNode {
+    func openRemoteSession(
+        _ sessionID: SessionID,
+        on deviceID: String,
+        sinceSeq: UInt64?,
+        generationID: UInt64
+    ) async -> AsyncStream<PeerClient.RemoteSessionUpdate> {
+        guard let client = currentCommittedClient(expectedGenerationID: generationID) else {
+            return AsyncStream { $0.finish() }
+        }
+        let stream = await client.runtime.openRemoteSession(
+            sessionID,
+            on: deviceID,
+            sinceSeq: sinceSeq)
+        guard currentCommittedClient(expectedGenerationID: generationID) != nil else {
+            await client.runtime.closeRemoteSession()
+            return AsyncStream { $0.finish() }
+        }
+        return stream
+    }
+
+    func closeRemoteSession(generationID: UInt64) async {
+        guard let client = currentCommittedClient(expectedGenerationID: generationID) else {
+            return
+        }
+        await client.runtime.closeRemoteSession()
+    }
+
+    func sendRemoteInput(
+        _ input: AgentInput,
+        to sessionID: SessionID,
+        on deviceID: String,
+        generationID: UInt64
+    ) async {
+        guard let client = currentCommittedClient(expectedGenerationID: generationID) else {
+            return
+        }
+        await client.runtime.sendRemoteInput(input, to: sessionID, on: deviceID)
+    }
+
+    func respondRemoteApproval(
+        _ id: ApprovalID,
+        _ decision: Decision,
+        on deviceID: String,
+        generationID: UInt64
+    ) async {
+        guard let client = currentCommittedClient(expectedGenerationID: generationID) else {
+            return
+        }
+        await client.runtime.respondRemoteApproval(id, decision, on: deviceID)
+    }
+
+    func sendCommand(
+        _ message: ClientMsg,
+        to deviceID: String,
+        generationID: UInt64
+    ) async -> Bool {
+        guard let client = currentCommittedClient(expectedGenerationID: generationID) else {
+            return false
+        }
+        let result = await client.runtime.sendCommand(message, to: deviceID)
+        guard currentCommittedClient(expectedGenerationID: generationID) != nil else {
+            return false
+        }
+        return result
+    }
+
+    func hydrangeaLockAcquire(
+        projectUUID: UUID,
+        domainRef: String,
+        sessionID: String,
+        paths: [String],
+        from deviceID: String,
+        onQueued: @escaping @Sendable () -> Void,
+        generationID: UInt64
+    ) async -> HydrangeaLockDecisionMsg.Outcome? {
+        guard let client = currentCommittedClient(expectedGenerationID: generationID) else {
+            return nil
+        }
+        let result = await client.runtime.hydrangeaLockAcquire(
+            projectUUID: projectUUID,
+            domainRef: domainRef,
+            sessionID: sessionID,
+            paths: paths,
+            from: deviceID,
+            onQueued: onQueued)
+        guard currentCommittedClient(expectedGenerationID: generationID) != nil else { return nil }
+        return result
+    }
+
+    func hydrangeaLockRelease(
+        projectUUID: UUID,
+        domainRef: String,
+        sessionID: String,
+        paths: [String]?,
+        requiredHeads: [HydrangeaHead],
+        from deviceID: String,
+        generationID: UInt64
+    ) async -> Bool {
+        guard let client = currentCommittedClient(expectedGenerationID: generationID) else {
+            return false
+        }
+        let result = await client.runtime.hydrangeaLockRelease(
+            projectUUID: projectUUID,
+            domainRef: domainRef,
+            sessionID: sessionID,
+            paths: paths,
+            requiredHeads: requiredHeads,
+            from: deviceID)
+        guard currentCommittedClient(expectedGenerationID: generationID) != nil else { return false }
+        return result
+    }
+
+    func refreshAfterWake(
+        reconnectStaleTransports: Bool,
+        generationID: UInt64
+    ) async {
+        guard let client = currentCommittedClient(expectedGenerationID: generationID) else {
+            return
+        }
+        await client.runtime.refreshAfterWake(
+            reconnectStaleTransports: reconnectStaleTransports)
+        guard currentCommittedClient(expectedGenerationID: generationID) != nil else { return }
+        await republishLocalAddresses(generationID: generationID)
+    }
+
+    func reconcile(generationID: UInt64) async {
+        guard let client = currentCommittedClient(expectedGenerationID: generationID) else {
+            return
+        }
+        await client.runtime.reconcile()
+    }
+
+    func pushRoster(_ roster: MeshRosterPush, generationID: UInt64) async {
+        guard let client = currentCommittedClient(expectedGenerationID: generationID) else {
+            return
+        }
+        await client.runtime.pushRoster(roster)
+    }
+
+    func pushCredentialRevocation(
+        _ tombstones: [CredentialTombstone],
+        generationID: UInt64
+    ) async {
+        guard let client = currentCommittedClient(expectedGenerationID: generationID) else {
+            return
+        }
+        await client.runtime.pushCredentialRevocation(tombstones)
+    }
+}

@@ -41,9 +41,21 @@ let tailnetTarget: Target = .target(
     name: "HydrangeaTailnet",
     dependencies: ["HydrangeaProtocol"] + (tailscaleKitAvailable ? ["TailscaleKit"] : []))
 
+let hydrangeaTransferTarget: Target = .target(
+    name: "HydrangeaTransfer",
+    dependencies: [
+        "HydrangeaProtocol",
+        "HydrangeaCore",
+        .product(
+            name: "Crypto", package: "swift-crypto",
+            condition: .when(platforms: [.linux, .windows])),
+    ])
+
 let hydrangeaMeshTarget: Target = .target(
     name: "HydrangeaMesh",
-    dependencies: ["HydrangeaProtocol", "HydrangeaTailnet"])
+    dependencies: [
+        "HydrangeaProtocol", "HydrangeaTailnet", "HydrangeaTransfer", "HydrangeaCore",
+    ])
 
 let hydrangeaCoreTarget: Target = .target(
     name: "HydrangeaCore",
@@ -53,6 +65,10 @@ let hydrangeaCoreTarget: Target = .target(
             name: "Crypto", package: "swift-crypto",
             condition: .when(platforms: [.linux, .windows])),
     ])
+
+let hydrangeaMirrorTarget: Target = .target(
+    name: "HydrangeaMirror",
+    dependencies: ["HydrangeaProtocol", "HydrangeaCore"])
 
 let hydrangeaContinuityTarget: Target = .target(
     name: "HydrangeaContinuity",
@@ -66,6 +82,8 @@ let hydrangeaNodeTarget: Target = .target(
         "HydrangeaMesh",
         "HydrangeaCore",
         "HydrangeaContinuity",
+        "HydrangeaTransfer",
+        "HydrangeaMirror",
     ])
 
 let protocolTestsTarget: Target = .testTarget(
@@ -75,6 +93,10 @@ let protocolTestsTarget: Target = .testTarget(
 let hydrangeaTestsTarget: Target = .testTarget(
     name: "HydrangeaCoreTests",
     dependencies: ["HydrangeaCore"])
+
+let hydrangeaContinuityTestsTarget: Target = .testTarget(
+    name: "HydrangeaContinuityTests",
+    dependencies: ["HydrangeaContinuity", "HydrangeaProtocol"])
 
 let hydrangeaMeshTestsTarget: Target = .testTarget(
     name: "HydrangeaMeshTests",
@@ -87,7 +109,19 @@ let hydrangeaMeshTestsTarget: Target = .testTarget(
 
 let hydrangeaNodeTestsTarget: Target = .testTarget(
     name: "HydrangeaNodeTests",
-    dependencies: ["HydrangeaNode", "HydrangeaProtocol"])
+    dependencies: [
+        "HydrangeaNode", "HydrangeaProtocol", "HydrangeaCore", "HydrangeaTransfer",
+        "HydrangeaMirror",
+    ],
+    exclude: ["Fixtures"])
+
+let hydrangeaMirrorTestsTarget: Target = .testTarget(
+    name: "HydrangeaMirrorTests",
+    dependencies: ["HydrangeaMirror", "HydrangeaProtocol", "HydrangeaCore"])
+
+let hydrangeaTransferTestsTarget: Target = .testTarget(
+    name: "HydrangeaTransferTests",
+    dependencies: ["HydrangeaTransfer", "HydrangeaProtocol", "HydrangeaCore"])
 
 let package = Package(
     name: "Hydrangea",
@@ -97,7 +131,9 @@ let package = Package(
         .library(name: "HydrangeaTailnet", targets: ["HydrangeaTailnet"]),
         .library(name: "HydrangeaMesh", targets: ["HydrangeaMesh"]),
         .library(name: "HydrangeaCore", targets: ["HydrangeaCore"]),
+        .library(name: "HydrangeaMirror", targets: ["HydrangeaMirror"]),
         .library(name: "HydrangeaContinuity", targets: ["HydrangeaContinuity"]),
+        .library(name: "HydrangeaTransfer", targets: ["HydrangeaTransfer"]),
         .library(name: "HydrangeaNode", targets: ["HydrangeaNode"]),
     ],
     dependencies: [
@@ -110,14 +146,19 @@ let package = Package(
     targets: [
         protocolTarget,
         tailnetTarget,
+        hydrangeaTransferTarget,
         hydrangeaMeshTarget,
         hydrangeaCoreTarget,
+        hydrangeaMirrorTarget,
         hydrangeaContinuityTarget,
         hydrangeaNodeTarget,
         protocolTestsTarget,
         hydrangeaTestsTarget,
+        hydrangeaContinuityTestsTarget,
         hydrangeaMeshTestsTarget,
         hydrangeaNodeTestsTarget,
+        hydrangeaMirrorTestsTarget,
+        hydrangeaTransferTestsTarget,
     ] + (tailscaleKitAvailable
         ? [.binaryTarget(
             name: "TailscaleKit",

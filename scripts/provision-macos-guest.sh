@@ -41,6 +41,11 @@ AGENT_USER="agent"
 AGENT_HOME="$(/usr/bin/dscl . -read "/Users/$AGENT_USER" NFSHomeDirectory 2>/dev/null | awk '{print $2}' || true)"
 AGENT_HOME="${AGENT_HOME:-/Users/$AGENT_USER}"
 
+# Xcode itself is copied from the host rather than downloaded in the guest (Apple gates this URL
+# behind an interactive Apple Account sign-in). Keep the current beta URL here only so a retired
+# component catalog can give the operator a direct, actionable host-side upgrade path.
+XCODE_27_BETA_5_URL="https://developer.apple.com/services-account/download?path=/Developer_Tools/Xcode_27_beta_5/Xcode_27_beta_5.xip"
+
 # Where this script itself is staged. Everything the host stages for us (hydrashell, NucleicVMAgent.app,
 # install-packages.sh, user-apps/) sits beside it, so this is the anchor for those lookups.
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -1004,7 +1009,9 @@ if [ -z "$XCODE_APP" ]; then
   exit 1
 else
   XCODE_DEVDIR="$XCODE_APP/Contents/Developer"
-  echo "  ▸ Using $XCODE_APP (version $XCODE_VER)"
+  XCODE_BUILD="$(/usr/libexec/PlistBuddy -c 'Print :ProductBuildVersion' \
+    "$XCODE_APP/Contents/version.plist" 2>/dev/null || true)"
+  echo "  ▸ Using $XCODE_APP (version $XCODE_VER${XCODE_BUILD:+, build $XCODE_BUILD})"
   # Point the toolchain at full Xcode (overrides the CLT selected in Phase 3) so xcodebuild/xcrun and
   # every agent shell resolve into it — and so first-launch/Metal act on THIS Xcode, not the CLT.
   if sudo /usr/bin/xcode-select -s "$XCODE_DEVDIR"; then
@@ -1138,7 +1145,10 @@ else
   # mounts it in the invoking developer's context. A root download can report success while the agent's
   # immediately-following `xcrun` cannot see the toolchain — exactly the unusable base this gate rejects.
   # The guest NAT network is up by this point (the common-packages phase above relies on it too).
-  if "$XCODE_DEVDIR/usr/bin/xcrun" --find metal >/dev/null 2>&1; then
+  # `xcrun` is the macOS system shim at /usr/bin/xcrun; it is NOT stored under an Xcode
+  # Contents/Developer directory. Pin it to this copied Xcode explicitly so the probe cannot inherit
+  # a stale developer-dir choice even if xcode-select changes underneath us.
+  if DEVELOPER_DIR="$XCODE_DEVDIR" /usr/bin/xcrun --find metal >/dev/null 2>&1; then
     echo "    ✓ Metal toolchain already present (xcrun found 'metal') — skipping download."
   else
     echo "    downloading the Metal toolchain …"
@@ -1146,6 +1156,16 @@ else
       echo "    ✓ Metal toolchain downloaded (-downloadComponent)."
     else
       echo "    ✗ Metal toolchain download failed/timed out — refusing to defer this to every clone." >&2
+      if [ "$XCODE_BUILD" = "27A5228h" ]; then
+        echo "      This is Xcode 27 beta 4, whose MetalToolchain MobileAsset catalog is no longer" >&2
+        echo "      available. Nucleic copies Xcode-beta.app from the host; it does not download Xcode" >&2
+        echo "      inside the guest. Install Xcode 27 beta 5 on the host at" >&2
+        echo "      /Applications/Xcode-beta.app, then rebuild the macOS base image:" >&2
+        echo "      $XCODE_27_BETA_5_URL" >&2
+      else
+        echo "      Selected Xcode build: ${XCODE_BUILD:-unknown}. Check the guest network and make sure" >&2
+        echo "      the host's Xcode is a current release whose component catalog Apple still serves." >&2
+      fi
       exit 1
     fi
   fi
@@ -1161,7 +1181,7 @@ else
   METAL_BIN=""
   METAL_RESOLVE_ATTEMPTS=0
   while [ "$METAL_RESOLVE_ATTEMPTS" -lt 12 ]; do
-    METAL_BIN="$("$XCODE_DEVDIR/usr/bin/xcrun" --find metal 2>/dev/null || true)"
+    METAL_BIN="$(DEVELOPER_DIR="$XCODE_DEVDIR" /usr/bin/xcrun --find metal 2>/dev/null || true)"
     [ -n "$METAL_BIN" ] && break
     METAL_RESOLVE_ATTEMPTS=$((METAL_RESOLVE_ATTEMPTS + 1))
     [ "$METAL_RESOLVE_ATTEMPTS" -lt 12 ] && sleep 5
@@ -1174,7 +1194,7 @@ else
   else
     METAL_PROBE="$(mktemp -d)"
     printf '#include <metal_stdlib>\nkernel void nucleic_probe() {}\n' > "$METAL_PROBE/probe.metal"
-    if run_timeout 300 "$XCODE_DEVDIR/usr/bin/xcrun" -sdk macosx metal \
+    if run_timeout 300 /usr/bin/env DEVELOPER_DIR="$XCODE_DEVDIR" /usr/bin/xcrun -sdk macosx metal \
          -c "$METAL_PROBE/probe.metal" -o "$METAL_PROBE/probe.air"; then
       echo "    ✓ metal verified — $METAL_BIN compiled a probe kernel."
     else
@@ -1196,7 +1216,7 @@ struct NucleicSwiftUIProbe: View {
     var body: some View { Text("Nucleic") }
 }
 SWIFT
-  if run_timeout 300 "$XCODE_DEVDIR/usr/bin/xcrun" -sdk macosx swiftc \
+  if run_timeout 300 /usr/bin/env DEVELOPER_DIR="$XCODE_DEVDIR" /usr/bin/xcrun -sdk macosx swiftc \
        -typecheck "$SWIFTUI_PROBE/Probe.swift"; then
     echo "    ✓ SwiftUI verified — the selected Xcode typechecked a frontend probe."
   else

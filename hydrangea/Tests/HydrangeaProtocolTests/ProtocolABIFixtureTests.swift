@@ -163,13 +163,18 @@ import Testing
         record: SessionTransferRecord(
             sessionID: sid, backend: .claudeCode, backendSessionID: "native-1",
             title: "ABI session", branch: "nucleic/abi", baseSHA: "abc123",
-            model: "claude-sonnet", effort: "high", lastSeq: 7, createdAt: date),
+            model: "claude-sonnet", effort: "high", lastSeq: 7, createdAt: date,
+            hydrangeaOriginDeviceID: "origin-device-1"),
         project: ProjectDescriptor(
             projectID: pid, name: "Project", rootCommitSHA: "abc123",
             normalizedRemote: "github.com/example/project", defaultBranch: "main"),
         transcriptHeaderVersion: 1, availableBaseSHAs: ["abc123"],
         knownItems: [TransferItemDescriptor(
-            kind: .transcript, byteCount: 4, sha256: "deadbeef", chunkCount: 1)])
+            kind: .transcript, byteCount: 4, sha256: "deadbeef", chunkCount: 1)],
+        backendPayloadItems: [TransferBackendPayloadDescriptor(
+            itemID: "claude-native", backendID: .claudeCode, payloadVersion: 1,
+            metadata: bytes, restoresBackendSession: true,
+            byteCount: 4, sha256: "deadbeef", chunkCount: 1)])
 
     private static let hydrangeaHead = HydrangeaHead(
         key: HydrangeaStreamKey(projectUUID: uuid, stream: .history, sessionID: sid.rawValue),
@@ -257,8 +262,8 @@ import Testing
         .meshRoster(MeshRosterPush()),
         .transferOffer(transferOffer),
         .transferChunk(TransferChunk(
-            transferID: "transfer-1", kind: .transcript, chunkIndex: 0, chunkCount: 1,
-            sha256: "deadbeef", data: bytes)),
+            transferID: "transfer-1", kind: .backendPayload, chunkIndex: 0, chunkCount: 1,
+            sha256: "deadbeef", data: bytes, itemID: "claude-native")),
         .transferCommit("transfer-1"),
         .transferCancel("transfer-1"),
         .requestSessionTransfer(sid, "device-2"),
@@ -330,13 +335,17 @@ import Testing
         .meshRoster(MeshRosterPush()),
         .transferAccept(TransferAccept(
             transferID: "transfer-1", resolvedProjectID: pid, haveSHAs: ["abc123"],
-            resumeFrom: [.transcript: 1], alreadyHaveItems: [.nativeTranscript])),
+            resumeFrom: [.transcript: 1], alreadyHaveItems: [.nativeTranscript],
+            backendPayloadResume: [TransferBackendPayloadResume(
+                itemID: "claude-native", nextChunkIndex: 1)],
+            skippedBackendPayloadItemIDs: ["cache-1"])),
         .transferReject(TransferReject(
             transferID: "transfer-1", reason: .branchCollision, message: "branch exists")),
         .transferReady("transfer-1"),
         .transferCommitted("transfer-1"),
         .transferChunkAck(TransferChunkAck(
-            transferID: "transfer-1", kind: .transcript, chunkIndex: 0)),
+            transferID: "transfer-1", kind: .backendPayload, chunkIndex: 0,
+            itemID: "claude-native")),
         .transcriptChunk(TranscriptChunk(
             requestID: "request-1", sessionID: sid, batchIndex: 0, events: [event])),
         .transcriptFetchComplete(TranscriptFetchComplete(

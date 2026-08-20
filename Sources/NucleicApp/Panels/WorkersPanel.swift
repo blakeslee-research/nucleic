@@ -58,7 +58,7 @@ struct WorkersPanel: View {
             placeholder("No workers yet", systemImage: "person.2")
         } else {
             let workers = self.workers
-            let progress = WorkerProgress(workers)
+            let progress = WorkerProgress(workers, queued: store.orchestraQueuedWorkers)
             VStack(spacing: 0) {
                 tally(progress)
                 Divider()
@@ -106,7 +106,7 @@ struct WorkersPanel: View {
         name: String, purpose: String?, workers: [SessionSummary]
     ) -> some View {
         let done = workers.filter {
-            if case .done = WorkerRunState(summary: $0) { return true }
+            if case .done = state(of: $0) { return true }
             return false
         }.count
         return VStack(alignment: .leading, spacing: 0) {
@@ -151,7 +151,9 @@ struct WorkersPanel: View {
     private func sequenceGroup(
         name: String, purpose: String?, workers: [SessionSummary]
     ) -> some View {
-        let settled = workers.filter { !WorkerRunState(summary: $0).isRunning }.count
+        // Settled, not "not running": a step still queued behind its predecessor has neither run
+        // nor reported, so counting it as a completed step overstated the chain's progress.
+        let settled = workers.filter { state(of: $0).isSettled }.count
         return VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Image(systemName: "link")
@@ -182,7 +184,7 @@ struct WorkersPanel: View {
                 HStack(alignment: .top, spacing: 0) {
                     sequenceRail(
                         step: worker.orchestraSequence?.step ?? index + 1,
-                        state: WorkerRunState(summary: worker),
+                        state: state(of: worker),
                         isFirst: index == 0, isLast: index == workers.count - 1)
                     workerRow(worker, waitingOn: waitingOnTitle(for: worker, in: workers))
                 }
@@ -193,13 +195,22 @@ struct WorkersPanel: View {
         }
     }
 
+    /// A worker's state, with the store's answer to whether its turn has actually started — a
+    /// prepared step and a cap-parked spawn both carry a `.running` session status they never
+    /// earned, so the queued set is what tells them apart from real work.
+    private func state(of worker: SessionSummary) -> WorkerRunState {
+        WorkerRunState(summary: worker, isQueued: store.orchestraQueuedWorkers.contains(worker.id))
+    }
+
     private func waitingOnTitle(
         for worker: SessionSummary, in sequence: [SessionSummary]
     ) -> String? {
-        guard WorkerRunState(summary: worker).isRunning,
+        // Neither end has reported: this step is still gated, and its predecessor is whatever it
+        // is gated on — running, or itself queued further back up the chain.
+        guard !state(of: worker).isSettled,
             let dependency = worker.orchestraSequence?.dependsOnWorkerID,
             let predecessor = sequence.first(where: { $0.id == dependency }),
-            WorkerRunState(summary: predecessor).isRunning
+            !state(of: predecessor).isSettled
         else { return nil }
         return predecessor.title
     }
@@ -213,7 +224,7 @@ struct WorkersPanel: View {
                 .frame(width: 1, height: 10)
             ZStack {
                 Circle()
-                    .fill(AppTheme.orchestra.opacity(state.isRunning ? 0.16 : 0.28))
+                    .fill(AppTheme.orchestra.opacity(state.isSettled ? 0.28 : 0.16))
                     .overlay(Circle().strokeBorder(AppTheme.orchestra.opacity(0.55), lineWidth: 1))
                 Text("\(step)")
                     .font(.system(size: 8, weight: .bold, design: .rounded))
@@ -374,7 +385,10 @@ private struct WorkerPanelRow: View {
     let toggle: () -> Void
     let open: () -> Void
 
-    private var state: WorkerRunState { WorkerRunState(summary: summary) }
+    private var state: WorkerRunState {
+        WorkerRunState(
+            summary: summary, isQueued: store.orchestraQueuedWorkers.contains(summary.id))
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -384,7 +398,10 @@ private struct WorkerPanelRow: View {
                     isSelected: isSelected,
                     showsAttention: state.isRunning && waitingOnTitle == nil,
                     showsUnseenCompletion: false,
-                    statusLabel: waitingOnTitle != nil ? "Waiting" : state == .done ? state.label : nil)
+                    // A queued worker reads as Waiting even when no predecessor can be named for
+                    // it — a spawn parked on the concurrency cap is waiting on a slot, not a step.
+                    statusLabel: waitingOnTitle != nil || state.isWaiting
+                        ? "Waiting" : state == .done ? state.label : nil)
                     .contentShape(Rectangle())
                     .onTapGesture(perform: open)
                     .layoutPriority(1)
@@ -421,6 +438,9 @@ private struct WorkerPanelRow: View {
             activityLine(
                 icon: "link", verb: "Waiting for", detail: waitingOnTitle,
                 tint: AppTheme.orchestra)
+        } else if state.isWaiting {
+            activityLine(
+                icon: "hourglass", verb: "Queued", detail: nil, tint: AppTheme.softTextDim)
         } else if let blocked = blockedLine {
             activityLine(icon: "hand.raised.fill", verb: blocked, detail: nil, tint: AppTheme.orchestra)
         } else if let activity, state.isRunning {
@@ -525,7 +545,7 @@ private struct WorkerPanelRow: View {
             field("Started", relativeTime(summary.createdAt))
             // For a settled worker `updatedAt` is when it finished; while it runs it's the last
             // thing it did. Same field, and in both readings it answers "is this thing moving?".
-            field(state.isRunning ? "Last activity" : "Finished", relativeTime(summary.updatedAt))
+            field(state.isSettled ? "Finished" : "Last activity", relativeTime(summary.updatedAt))
             if let diff = summary.diffStat, diff.filesChanged > 0 {
                 field("Changes", "\(diff.filesChanged) file"
                     + (diff.filesChanged == 1 ? "" : "s") + " · +\(diff.added) −\(diff.removed)")

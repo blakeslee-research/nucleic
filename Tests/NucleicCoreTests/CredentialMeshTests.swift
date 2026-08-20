@@ -267,7 +267,8 @@ struct CredentialMeshTests {
     /// A tombstone store scoped to a throwaway defaults suite, so tests never touch the real
     /// domain and never see each other's stones.
     private func tempTombstoneStore() -> CredentialTombstoneStore {
-        CredentialTombstoneStore(suiteName: "nucleic-test-tombstones-\(UUID().uuidString)")
+        CredentialTombstoneStore(defaults: UserDefaults(
+            suiteName: "nucleic-test-tombstones-\(UUID().uuidString)")!)
     }
 
     /// The store merges `deletedAt`-monotonic: a fresh stone lands (and persists), a replay
@@ -352,6 +353,35 @@ struct CredentialMeshTests {
         // …a genuinely newer login lands.
         let fresh = try sealedRecord(updatedAt: deletedAt.addingTimeInterval(60))
         #expect(try vault.land(fresh).hasSuffix(".claude/.credentials.json"))
+    }
+
+    @Test func nodeOwnedTombstoneSnapshotSuppressesWithoutDefaultsAuthority() throws {
+        let home = tempHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let runnerKey = Curve25519.KeyAgreement.PrivateKey()
+        let deletedAt = Date(timeIntervalSince1970: 1_700_000_000)
+        let stone = CredentialTombstone(
+            kind: .claudeOAuth, deletedAt: deletedAt, originDeviceID: "node-owner")
+        let vault = RunnerCredentialVault(
+            home: home,
+            sealingKeyBytes: runnerKey.rawRepresentation)
+
+        let stub = SealedCredentialRecord(
+            kind: .claudeOAuth,
+            updatedAt: deletedAt,
+            box: SealedCredentialBox(ephemeralPublicKey: Data(), ciphertext: Data()))
+        let box = try SealedCredentialBox.seal(
+            Data(#"{"claudeAiOauth":{"accessToken":"a","refreshToken":"r"}}"#.utf8),
+            to: runnerKey.publicKey.rawRepresentation,
+            additionalData: stub.additionalData)
+        #expect(throws: RunnerCredentialVault.SuppressedByTombstone.self) {
+            _ = try vault.land(SealedCredentialRecord(
+                kind: .claudeOAuth, updatedAt: deletedAt, box: box),
+                tombstones: [stone])
+        }
+
+        let provider = CredentialProvider(deviceID: "device-a", tombstones: [stone])
+        #expect(provider.recordedTombstones() == [stone])
     }
 
     /// The suppression clock is the credential's OWN stamp, parsed from the payload: Claude's

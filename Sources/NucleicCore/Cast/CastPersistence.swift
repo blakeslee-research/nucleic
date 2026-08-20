@@ -1,17 +1,27 @@
 import Foundation
 import NucleicProtocol
 
-// os.Logger on Darwin; the stderr shim in LinuxSupport.swift elsewhere.
+// Keep the portable Continuity target independent of the app's logging shim.
 #if canImport(os)
 import os
 #endif
 
-/// Mesh-cast tracing (publish drops, catch-up failures) — Console.app category "cast".
-let castLog = Logger(subsystem: "com.nucleic", category: "cast")
+/// Mesh-cast tracing (publish drops, catch-up failures) — Console.app category "cast" on
+/// Darwin, stderr elsewhere. A function boundary keeps OSLog interpolation out of the portable
+/// target while preserving the app's single cast-log choke point.
+func logCastError(_ message: @autoclosure () -> String) {
+    let rendered = message()
+#if canImport(os)
+    Logger(subsystem: "com.nucleic", category: "cast")
+        .error("\(rendered, privacy: .public)")
+#else
+    FileHandle.standardError.write(Data("[com.nucleic.cast] error: \(rendered)\n".utf8))
+#endif
+}
 
 /// The tip of one (origin, channel) this device holds — what a catch-up serve iterates and what
 /// a subscriber sends as its cursors (`CastCursor(afterSeq: tipSeq)`).
-public struct CastTip: Sendable, Equatable {
+public struct CastTip: Codable, Sendable, Equatable {
     public let originHostID: String
     public let channel: String
     public let mode: CastMode

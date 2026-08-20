@@ -2,6 +2,9 @@ import Foundation
 import Testing
 import HydrangeaProtocol
 import HydrangeaMesh
+import HydrangeaCore
+import HydrangeaTransfer
+import HydrangeaMirror
 @testable import HydrangeaNode
 
 @Suite("HydrangeaNode server lifecycle")
@@ -149,4 +152,379 @@ struct HydrangeaNodeServerTests {
         #expect(stopped.supplementalStopCalls == 1)
         #expect(stopped.relaySocketCloseCalls == 1)
     }
+}
+
+/// A host bridge witness that still owns one session's transcript. Tiers 1 and 2 stay app-side,
+/// so this stands in for "this device answers for that session itself" — the case in which the
+/// mirrored copy must never be consulted at all.
+private actor NodeTestOwningHostDelegate: HydrangeaHostObservationDelegate {
+    private let owned: SessionID
+    private let batch: HydrangeaTranscriptBatch
+
+    init(owned: SessionID, batch: HydrangeaTranscriptBatch) {
+        self.owned = owned
+        self.batch = batch
+    }
+
+    func hostSnapshot() async -> HydrangeaHostSnapshot {
+        HydrangeaHostSnapshot(
+            hostInfo: HostInfo(hostID: "owning-host", hostName: "Owning Host"),
+            hostKind: .mac,
+            capabilities: WireCapabilities(canModifyToolInput: false, allowAlwaysScopes: []),
+            modelCatalog: .empty,
+            intelligenceCatalog: .empty)
+    }
+
+    func sessionSummaries() async -> [WireSessionSummary] { [] }
+    func sessionSnapshot(_ id: SessionID, sinceSeq: UInt64?) async -> SessionSnapshot? { nil }
+    func dashboardSnapshot() async -> DashboardSnapshot { .empty }
+    func sessionDiff(_ id: SessionID) async -> WireSessionDiff? { nil }
+    func transcriptBatch(
+        _ id: SessionID, afterSeq: UInt64
+    ) async -> HydrangeaTranscriptBatch? {
+        id == owned ? batch : nil
+    }
+    func hostEvents() async -> AsyncStream<HydrangeaHostEvent> { AsyncStream { $0.finish() } }
+}
+
+/// Node-side transcript mirroring (HYDRANGEA_SDK_DESIGN §5.5). Everything here is reachable only
+/// through a borrowed `TranscriptMirrorStore`, and the suite's first duty is the inertness claim:
+/// with no store injected — the default — no mirror serving tier is composed, the injected
+/// transfer mirror source is left exactly as the caller supplied it, and a fetch answers
+/// precisely what the host bridge answered, nil included.
+@Suite("HydrangeaNode transcript mirroring")
+struct HydrangeaNodeMirrorTests {
+    private static let mirrored = SessionID(rawValue: "mirror-s1")
+
+    private static func mirrorRoot() -> URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("hydrangea-node-mirror-\(UUID().uuidString)")
+    }
+
+    private static func header(_ id: SessionID, epoch: UInt64?) -> SessionHeader {
+        SessionHeader(
+            sessionID: id, backend: .claudeCode, worktree: "/tmp/wt",
+            createdAt: Date(timeIntervalSince1970: 1_750_000_000), revertEpoch: epoch)
+    }
+
+    private static func event(_ id: SessionID, _ seq: UInt64) -> AgentEvent {
+        AgentEvent(
+            sessionID: id, seq: seq, at: Date(timeIntervalSince1970: 1_750_000_000),
+            backend: .claudeCode, nativeType: nil,
+            kind: .assistantText(
+                TextChunk(messageID: "m\(seq)", text: "hi \(seq)", isPartial: false)))
+    }
+
+    /// A store holding seqs 1…3 of `mirrored`, stamped with revert epoch 4.
+    private static func mirroredStore(root: URL) async throws -> TranscriptMirrorStore {
+        let store = TranscriptMirrorStore(root: root)
+        try await store.writeFull(
+            mirrored, sourceDeviceID: "peer-a", header: header(mirrored, epoch: 4),
+            events: [event(mirrored, 1), event(mirrored, 2), event(mirrored, 3)])
+        return store
+    }
+
+    private static func dependencies() -> HydrangeaNodeServerDependencies {
+        let delegate = NodeTestHostDelegate()
+        return .live(hostObservation: delegate, hostControl: delegate)
+    }
+
+    @Test("An unmirrored session serves nothing, exactly as an unowned one does")
+    func mirrorServingIsNilForAnUnmirroredSession() async {
+        let root = Self.mirrorRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let serving = HydrangeaMirrorServing(store: TranscriptMirrorStore(root: root))
+
+        #expect(await serving.transcriptBatch(Self.mirrored, afterSeq: 0) == nil)
+        #expect(await serving.transcriptBatch(Self.mirrored, afterSeq: 7) == nil)
+    }
+
+    @Test("A mirrored session carries its header only when the fetch starts at the beginning")
+    func mirrorServingCarriesTheHeaderOnlyFromTheStart() async throws {
+        let root = Self.mirrorRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let serving = HydrangeaMirrorServing(store: try await Self.mirroredStore(root: root))
+
+        let full = await serving.transcriptBatch(Self.mirrored, afterSeq: 0)
+        #expect(full?.header?.sessionID == Self.mirrored)
+        #expect(full?.revertEpoch == 4)
+        #expect(full?.events.map(\.seq) == [1, 2, 3])
+
+        let resumed = await serving.transcriptBatch(Self.mirrored, afterSeq: 2)
+        #expect(resumed?.header == nil)
+        #expect(resumed?.revertEpoch == 4)
+        #expect(resumed?.events.map(\.seq) == [3])
+    }
+
+    @Test("The transfer mirror source withholds a mirror short of the requested prefix")
+    func transferMirrorSourceWithholdsAnIncompletePrefix() async throws {
+        let root = Self.mirrorRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try await Self.mirroredStore(root: root)
+        let source = HydrangeaNodeTransferMirrorSource(store: store)
+
+        let short = await source.completeMirroredTranscript(
+            sessionID: Self.mirrored, from: "peer-a", throughSeq: 4)
+        let exact = await source.completeMirroredTranscript(
+            sessionID: Self.mirrored, from: "peer-a", throughSeq: 3)
+        let absent = await source.completeMirroredTranscript(
+            sessionID: SessionID(rawValue: "never-mirrored"), from: "peer-a", throughSeq: 1)
+        let mirroredURL = await store.url(Self.mirrored)
+
+        #expect(short == nil)
+        #expect(exact == mirroredURL)
+        #expect(absent == nil)
+    }
+
+    @Test("With no borrowed store the node composes no mirror tier and swaps no transfer source")
+    func dependenciesWithoutAStoreAreInert() async {
+        let dependencies = Self.dependencies()
+
+        #expect(dependencies.mirrorStore == nil)
+        #expect(dependencies.mirrorServing == nil)
+        #expect(dependencies.transferMirrorSource is EmptyHydrangeaTransferMirrorSource)
+
+        let normalized = dependencies.withNodeOwnedTransferMirrorSource()
+        #expect(normalized.mirrorServing == nil)
+        #expect(normalized.transferMirrorSource is EmptyHydrangeaTransferMirrorSource)
+    }
+
+    @Test("A borrowed store composes the mirror tier and the store-backed transfer source")
+    func dependenciesWithAStoreComposeTheMirrorTier() async {
+        let root = Self.mirrorRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        var dependencies = Self.dependencies()
+        dependencies.mirrorStore = TranscriptMirrorStore(root: root)
+
+        #expect(dependencies.mirrorServing != nil)
+        #expect(dependencies.transferMirrorSource is EmptyHydrangeaTransferMirrorSource)
+
+        let normalized = dependencies.withNodeOwnedTransferMirrorSource()
+        #expect(normalized.transferMirrorSource is HydrangeaNodeTransferMirrorSource)
+    }
+
+    @Test("With no mirror serving a fetch answers exactly what the host bridge answered")
+    func adapterWithoutMirrorServingReturnsTheBridgeAnswer() async {
+        let owned = SessionID(rawValue: "owned-s1")
+        let delegate = NodeTestOwningHostDelegate(
+            owned: owned,
+            batch: HydrangeaTranscriptBatch(
+                header: Self.header(owned, epoch: 9), revertEpoch: 9,
+                events: [Self.event(owned, 1)]))
+        let node = NodeTestRuntime().makeNode(enabled: [.lan])
+        let adapter = HydrangeaServerBridgeAdapter(
+            node: node,
+            generationID: 1,
+            hostBridge: HydrangeaHostDelegateBridge(
+                observation: delegate, control: nil),
+            transferPayloadsAvailable: false)
+
+        let ownedAnswer = await adapter.transcriptEvents(owned, afterSeq: 0)
+        #expect(ownedAnswer?.header?.sessionID == owned)
+        #expect(ownedAnswer?.events.map { $0.seq } == [1])
+        #expect(await adapter.transcriptEvents(Self.mirrored, afterSeq: 0) == nil)
+    }
+
+    @Test("The mirrored copy is consulted only for a session the bridge declines")
+    func adapterConsultsTheMirrorOnlyAfterTheBridgeDeclines() async throws {
+        let root = Self.mirrorRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let owned = SessionID(rawValue: "owned-s1")
+        let delegate = NodeTestOwningHostDelegate(
+            owned: owned,
+            batch: HydrangeaTranscriptBatch(
+                header: Self.header(owned, epoch: 9), revertEpoch: 9,
+                events: [Self.event(owned, 1)]))
+        let node = NodeTestRuntime().makeNode(enabled: [.lan])
+        let adapter = HydrangeaServerBridgeAdapter(
+            node: node,
+            generationID: 1,
+            hostBridge: HydrangeaHostDelegateBridge(
+                observation: delegate, control: nil),
+            transferPayloadsAvailable: false,
+            mirrorServing: HydrangeaMirrorServing(
+                store: try await Self.mirroredStore(root: root)))
+
+        let ownedAnswer = await adapter.transcriptEvents(owned, afterSeq: 0)
+        #expect(ownedAnswer?.revertEpoch == 9)
+        #expect(ownedAnswer?.events.map { $0.seq } == [1])
+
+        let mirroredAnswer = await adapter.transcriptEvents(Self.mirrored, afterSeq: 0)
+        #expect(mirroredAnswer?.header?.sessionID == Self.mirrored)
+        #expect(mirroredAnswer?.revertEpoch == 4)
+        #expect(mirroredAnswer?.events.map { $0.seq } == [1, 2, 3])
+
+        #expect(await adapter.transcriptEvents(SessionID(rawValue: "neither"), afterSeq: 0) == nil)
+    }
+
+    @Test("The generation ticker is installed once and dropped on stop")
+    func mirrorPolicyTickerIsIdempotent() async {
+        let root = Self.mirrorRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let policy = HydrangeaMirrorPolicy(
+            store: TranscriptMirrorStore(root: root),
+            fetch: { _, _, _ in AsyncStream { $0.finish() } })
+
+        #expect(await policy.isTicking == false)
+        await policy.start()
+        await policy.start()
+        #expect(await policy.isTicking)
+        await policy.stop()
+        await policy.stop()
+        #expect(await policy.isTicking == false)
+    }
+
+    @Test("Prioritizing a mirror is a no-op on a route that does not own mirroring")
+    func prioritizeMirrorReturnsWithoutAPolicy() async {
+        let node = NodeTestRuntime().makeNode(enabled: [.lan])
+
+        await node.prioritizeMirror(HydrangeaMirrorPrioritizeRequest(
+            sessionID: Self.mirrored, lastSeq: 3, revertEpoch: 4,
+            archived: false, ownerDeviceID: "peer-a"))
+    }
+
+    // MARK: - Interactive open (§5.5 "prioritize"): the await, and the relay exclusion
+
+    /// One presence entry. `sessions` is deliberately empty so `reconcile` records the snapshot
+    /// the candidate list is derived from without also starting a speculative fetch — leaving
+    /// `prioritize` as the only thing that can issue one.
+    private static func mirrorPeer(
+        _ deviceID: String, transport: SyncTransportHint?, connected: Bool = true
+    ) -> MeshPeer {
+        MeshPeer(
+            deviceID: deviceID, label: deviceID, kind: .mac, connected: connected,
+            transport: transport)
+    }
+
+    private static func mirrorSnapshot(_ peers: [MeshPeer]) -> HydrangeaPeerSnapshot {
+        HydrangeaPeerSnapshot(generationID: 1, sequence: 1, peers: peers)
+    }
+
+    /// The open the interactive path asks for: `mirrored` at the owner's tip, nothing held yet.
+    private static func mirrorRef() -> TranscriptSyncCoordinator.SessionRef {
+        TranscriptSyncCoordinator.SessionRef(
+            sessionID: mirrored, lastSeq: 3, revertEpoch: 4, archived: false,
+            ownerDeviceID: "peer-a")
+    }
+
+    /// A policy whose holder serves `mirrored`'s full history — but not until the gate is
+    /// released, so the caller's await can be observed as an await instead of inferred from the
+    /// result it eventually returns.
+    private static func gatedPolicy(
+        store: TranscriptMirrorStore, fetch gate: NodeTestGatedMirrorFetch
+    ) -> HydrangeaMirrorPolicy {
+        HydrangeaMirrorPolicy(store: store, fetch: { sessionID, _, _ in
+            AsyncStream { continuation in
+                Task {
+                    await gate.enter()
+                    continuation.yield(.chunk(TranscriptChunk(
+                        requestID: "r1", sessionID: sessionID, batchIndex: 0,
+                        events: [
+                            Self.event(sessionID, 1), Self.event(sessionID, 2),
+                            Self.event(sessionID, 3),
+                        ])))
+                    continuation.yield(.complete(TranscriptFetchComplete(
+                        requestID: "r1", sessionID: sessionID, throughSeq: 3,
+                        headerJSON: try? Self.header(sessionID, epoch: 4).encodedForWire(),
+                        revertEpoch: 4)))
+                    continuation.finish()
+                }
+            }
+        })
+    }
+
+    /// The interactive-open contract the pane depends on: `prioritize` returns only once the
+    /// fetch it started has settled. Returning early would render the pane against a mirror that
+    /// is still empty (the "empty flash"); never returning would hang the open. The gate holds
+    /// the fetch open so both failure modes are distinguishable from success.
+    @Test("An interactive open returns only once the fetch it started has settled")
+    func prioritizeAwaitsTheFetchItStarted() async {
+        let root = Self.mirrorRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = TranscriptMirrorStore(root: root)
+        let gate = NodeTestGatedMirrorFetch()
+        let settled = NodeTestCompletionFlag()
+        let policy = Self.gatedPolicy(store: store, fetch: gate)
+        await policy.reconcile(from: Self.mirrorSnapshot([
+            Self.mirrorPeer("peer-a", transport: .lan),
+        ]))
+
+        let open = Task {
+            await policy.prioritize(Self.mirrorRef())
+            await settled.set()
+        }
+        // The open reaches the holder — so its suspension below is a real await on this fetch,
+        // not merely a task that has yet to be scheduled.
+        #expect(await nodeTestEventually { await gate.calls == 1 })
+        for _ in 0..<50 { await Task.yield() }
+        #expect(await settled.isSet == false)
+        #expect(await store.heldSeq(Self.mirrored) == 0)
+
+        await gate.release()
+        await open.value
+
+        #expect(await settled.isSet)
+        #expect(await gate.calls == 1)
+        #expect(await store.heldSeq(Self.mirrored) == 3)
+    }
+
+    /// The one rule the node arm enforces in its own code rather than sharing the app's: proactive
+    /// mirroring — interactive opens included — talks only to a connected holder with a direct
+    /// transport. With no such holder the open returns at once (no completion waiter registered,
+    /// so it cannot hang) and issues no fetch; the gate is never released here, so a fetch that
+    /// did get issued would show up as a hang rather than pass silently.
+    @Test("With no direct holder an interactive open returns at once and fetches nothing")
+    func prioritizeSkipsHoldersWithoutADirectPath() async {
+        let root = Self.mirrorRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = TranscriptMirrorStore(root: root)
+        let gate = NodeTestGatedMirrorFetch()
+        let policy = Self.gatedPolicy(store: store, fetch: gate)
+
+        // Before any presence has arrived there is nothing to derive candidates from.
+        await policy.prioritize(Self.mirrorRef())
+
+        // Relay-only, transport-less and disconnected holders are all excluded.
+        await policy.reconcile(from: Self.mirrorSnapshot([
+            Self.mirrorPeer("peer-a", transport: .relay),
+            Self.mirrorPeer("peer-b", transport: nil),
+            Self.mirrorPeer("peer-c", transport: .lan, connected: false),
+        ]))
+        await policy.prioritize(Self.mirrorRef())
+
+        // And a stop drops the retained presence, so a later open is back to the no-presence case.
+        await policy.stop()
+        await policy.prioritize(Self.mirrorRef())
+
+        #expect(await gate.calls == 0)
+        #expect(await store.heldSeq(Self.mirrored) == 0)
+    }
+}
+
+/// Holds a mirror fetch open until the test releases it, and counts the fetches issued. Lets the
+/// node-side interactive-open path be observed as an await rather than inferred from its result.
+private actor NodeTestGatedMirrorFetch {
+    private(set) var calls = 0
+    private var released = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func enter() async {
+        calls += 1
+        guard !released else { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func release() {
+        released = true
+        let pending = waiters
+        waiters = []
+        for waiter in pending { waiter.resume() }
+    }
+}
+
+/// One-bit completion record: written from inside the task under test, read from outside it.
+private actor NodeTestCompletionFlag {
+    private(set) var isSet = false
+
+    func set() { isSet = true }
 }

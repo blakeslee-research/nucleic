@@ -6,22 +6,37 @@ import HydrangeaProtocol
 /// a Linux runner (part of the runner's checkpointed state, CLOUD_RUNTIME §3.5). Generated
 /// once and reused, so paired devices keep recognizing this host across launches/restarts.
 public enum HostIdentityStore {
-    private static let account = "com.nucleic.host.identity"
+    public static let account = "com.nucleic.host.identity"
 
-    public static func loadOrCreate() -> DeviceIdentity {
-        if let data = SecretStores.default.get(service: nil, account: account),
-           let identity = try? DeviceIdentity(importingRaw: data) {
-            return identity
-        }
-        let identity = DeviceIdentity()
-        SecretStores.default.set(service: nil, account: account, data: identity.exportRaw())
-        return identity
+    public enum Error: Swift.Error, Sendable, Equatable {
+        case absent
+        case readFailed(SecretStoreFailure)
+        case invalidMaterial
+        case removeFailed(SecretStoreFailure)
     }
 
-    /// Drop the stored identity so the next `loadOrCreate()` mints a fresh keypair/`hostID` —
-    /// the "reset Hydrangea" path. Every device paired against the old identity stops matching its
-    /// pin regardless (the reset also forgets the pairings), so this is safe to call standalone.
-    public static func reset() {
-        SecretStores.default.remove(service: nil, account: account)
+    /// Serving never creates an identity. The persistence coordinator is the sole generator and
+    /// enables this injected store only after exact legacy/node reconciliation has completed.
+    public static func load(from store: any VerifiedSecretStore) throws -> DeviceIdentity {
+        switch store.readSecret(service: nil, account: account) {
+        case .present(let data):
+            do { return try DeviceIdentity(importingRaw: data) }
+            catch { throw Error.invalidMaterial }
+        case .absent:
+            throw Error.absent
+        case .failure(let failure):
+            throw Error.readFailed(failure)
+        }
+    }
+
+    /// Reset is explicit about its injected medium and reports denial. Generation remains owned by
+    /// the next coordinator preparation, after both logical stores verify absence.
+    public static func reset(in store: any VerifiedSecretStore) throws {
+        switch store.removeSecret(service: nil, account: account) {
+        case .success:
+            return
+        case .failure(let failure):
+            throw Error.removeFailed(failure)
+        }
     }
 }

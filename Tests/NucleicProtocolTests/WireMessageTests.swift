@@ -489,6 +489,120 @@ import Testing
         for msg in msgs { #expect(try roundTrip(msg) == msg) }
     }
 
+    @Test func transferV2OpaquePayloadWireRoundTripsAndOmitsEmptyAdditions() throws {
+        let descriptor = TransferBackendPayloadDescriptor(
+            itemID: "claude-native", backendID: .claudeCode, payloadVersion: 3,
+            metadata: Data([0x01, 0x02]), restoresBackendSession: true,
+            byteCount: 9, sha256: "payload-sha", chunkCount: 2)
+        let offer = TransferOffer(
+            transferID: transferOffer.transferID, record: transferOffer.record,
+            project: transferOffer.project, transcriptHeaderVersion: 1,
+            availableBaseSHAs: transferOffer.availableBaseSHAs,
+            knownItems: transferOffer.knownItems, backendPayloadItems: [descriptor])
+        #expect(try roundTrip(ClientMsg.transferOffer(offer)) == .transferOffer(offer))
+        let offerJSON = try ProtocolJSON.encodeToString(ClientMsg.transferOffer(offer))
+        #expect(offerJSON.contains("\"backendPayloadItems\":["))
+        #expect(offerJSON.contains("\"kind\":\"transcript\""))
+        #expect(!offerJSON.contains("\"knownItems\":[{\"byteCount\":9"))
+        let emptyOfferJSON = try ProtocolJSON.encodeToString(ClientMsg.transferOffer(transferOffer))
+        #expect(!emptyOfferJSON.contains("backendPayloadItems"))
+
+        let chunk = TransferChunk(
+            transferID: "xfer-1", kind: .backendPayload, chunkIndex: 1, chunkCount: 2,
+            sha256: "payload-sha", data: Data([0x03]), itemID: descriptor.itemID)
+        #expect(try roundTrip(ClientMsg.transferChunk(chunk)) == .transferChunk(chunk))
+        let legacyChunkJSON = try ProtocolJSON.encodeToString(ClientMsg.transferChunk(TransferChunk(
+            transferID: "xfer-1", kind: .transcript, chunkIndex: 0, chunkCount: 1,
+            sha256: "transcript-sha", data: Data())))
+        #expect(!legacyChunkJSON.contains("itemID"))
+
+        let accept = TransferAccept(
+            transferID: "xfer-1", resolvedProjectID: ProjectID(rawValue: "p-local"),
+            haveSHAs: [], resumeFrom: [.transcript: 1],
+            backendPayloadResume: [
+                TransferBackendPayloadResume(itemID: "z-cache", nextChunkIndex: 0),
+                TransferBackendPayloadResume(itemID: "claude-native", nextChunkIndex: 2),
+            ],
+            skippedBackendPayloadItemIDs: ["best-effort-cache"])
+        #expect(accept.backendPayloadResume.map(\.itemID) == ["claude-native", "z-cache"])
+        #expect(try roundTrip(HostMsg.transferAccept(accept)) == .transferAccept(accept))
+        let legacyAcceptJSON = try ProtocolJSON.encodeToString(HostMsg.transferAccept(TransferAccept(
+            transferID: "xfer-1", resolvedProjectID: ProjectID(rawValue: "p-local"),
+            haveSHAs: [], resumeFrom: [.transcript: 1])))
+        #expect(!legacyAcceptJSON.contains("backendPayloadResume"))
+        #expect(!legacyAcceptJSON.contains("skippedBackendPayloadItemIDs"))
+
+        let ack = TransferChunkAck(
+            transferID: "xfer-1", kind: .backendPayload, chunkIndex: 1,
+            itemID: descriptor.itemID)
+        #expect(try roundTrip(HostMsg.transferChunkAck(ack)) == .transferChunkAck(ack))
+        let legacyAckJSON = try ProtocolJSON.encodeToString(HostMsg.transferChunkAck(
+            TransferChunkAck(transferID: "xfer-1", kind: .transcript, chunkIndex: 0)))
+        #expect(!legacyAckJSON.contains("itemID"))
+    }
+
+    @Test func transferItemKindKeepsLegacyScalarBytesAndToleratesUnknownValues() throws {
+        for kind in [TransferItemKind.bundle, .transcript, .nativeTranscript] {
+            #expect(try ProtocolJSON.encodeToString(kind) == "\"\(kind.rawValue)\"")
+            #expect(try CBOREncoder().encode(kind) == CBOREncoder().encode(kind.rawValue))
+        }
+        let future = TransferItemKind(rawValue: "futurePayload")
+        #expect(try roundTrip(future) == future)
+        #expect(try ProtocolJSON.decode(
+            TransferItemKind.self, fromString: "\"futurePayload\"") == future)
+
+        let accept = TransferAccept(
+            transferID: "xfer-1", resolvedProjectID: ProjectID(rawValue: "p-local"),
+            haveSHAs: [], resumeFrom: [.transcript: 1])
+        let json = try ProtocolJSON.encodeToString(HostMsg.transferAccept(accept))
+        #expect(json.contains("\"resumeFrom\":[\"transcript\",1]"))
+    }
+
+    @Test func frozenV1DestinationDecodesV2OfferBeforeFormatGateInJSONAndCBOR() throws {
+        let offer = TransferOffer(
+            transferID: transferOffer.transferID, record: transferOffer.record,
+            project: transferOffer.project, transcriptHeaderVersion: 1,
+            availableBaseSHAs: transferOffer.availableBaseSHAs,
+            knownItems: transferOffer.knownItems,
+            backendPayloadItems: [TransferBackendPayloadDescriptor(
+                itemID: "claude-native", backendID: .claudeCode, payloadVersion: 1,
+                metadata: Data([0x01]), restoresBackendSession: true,
+                byteCount: 1, sha256: "payload-sha", chunkCount: 1)])
+        let message = ClientMsg.transferOffer(offer)
+        let jsonDecoded = try ProtocolJSON.decode(
+            FrozenV1ClientEnvelope.self, from: ProtocolJSON.encode(message))
+        let cborDecoded = try CBORDecoder().decode(
+            FrozenV1ClientEnvelope.self, from: CBOREncoder().encode(message))
+        #expect(jsonDecoded.offer.knownItems.map(\.kind) == [.transcript, .nativeTranscript])
+        #expect(cborDecoded.offer.knownItems.map(\.kind) == [.transcript, .nativeTranscript])
+        #expect(FrozenV1Importer.receive(jsonDecoded.offer) == .unsupportedFormat)
+        #expect(FrozenV1Importer.receive(cborDecoded.offer) == .unsupportedFormat)
+    }
+
+    @Test func v1OfferReplyDialectDecodesThroughFrozenHostAndEventModels() throws {
+        let accept = HostMsg.transferAccept(TransferAccept(
+            transferID: "xfer-v1", resolvedProjectID: ProjectID(rawValue: "p-local"),
+            haveSHAs: ["deadbeef"], resumeFrom: [.nativeTranscript: 1],
+            alreadyHaveItems: [.transcript]))
+        let ack = HostMsg.transferChunkAck(TransferChunkAck(
+            transferID: "xfer-v1", kind: .nativeTranscript, chunkIndex: 0))
+        for reply in [accept, ack] {
+            let json = try ProtocolJSON.decode(
+                FrozenV1HostEnvelope.self, from: ProtocolJSON.encode(reply))
+            let cbor = try CBORDecoder().decode(
+                FrozenV1HostEnvelope.self, from: CBOREncoder().encode(reply))
+            #expect(json.event == cbor.event)
+            switch json.event {
+            case .transferAccept(let value):
+                #expect(value.resumeFrom == [.nativeTranscript: 1])
+                #expect(value.alreadyHaveItems == [.transcript])
+            case .transferChunkAck(let value):
+                #expect(value.kind == .nativeTranscript)
+                #expect(value.chunkIndex == 0)
+            }
+        }
+    }
+
     // MARK: Hydrangea — the session dispatch/rebalance wire additions (all field-additive)
 
     @Test func startChatRequestCarriesHydrangeaOriginWithLegacyTolerance() throws {
@@ -958,5 +1072,77 @@ import Testing
         #expect(DeviceScope.view < DeviceScope.approve)
         #expect(DeviceScope.approve < DeviceScope.control)
         #expect(DeviceScope.approve >= DeviceScope.approve)
+    }
+
+    private enum FrozenV1TransferItemKind: String, Codable, Hashable {
+        case bundle, transcript, nativeTranscript
+    }
+
+    private struct FrozenV1TransferItemDescriptor: Decodable {
+        let kind: FrozenV1TransferItemKind
+    }
+
+    private struct FrozenV1TransferOffer: Decodable {
+        let formatVersion: Int
+        let knownItems: [FrozenV1TransferItemDescriptor]
+    }
+
+    private struct FrozenV1ClientEnvelope: Decodable {
+        let offer: FrozenV1TransferOffer
+
+        private enum CodingKeys: String, CodingKey { case t, offer }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            guard try c.decode(String.self, forKey: .t) == "transferOffer" else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .t, in: c, debugDescription: "expected transferOffer")
+            }
+            offer = try c.decode(FrozenV1TransferOffer.self, forKey: .offer)
+        }
+    }
+
+    private enum FrozenV1ImportResult: Equatable { case accepted, unsupportedFormat }
+
+    private enum FrozenV1Importer {
+        static func receive(_ offer: FrozenV1TransferOffer) -> FrozenV1ImportResult {
+            offer.formatVersion <= 1 ? .accepted : .unsupportedFormat
+        }
+    }
+
+    private struct FrozenV1TransferAccept: Decodable, Equatable {
+        let resumeFrom: [FrozenV1TransferItemKind: Int]
+        let alreadyHaveItems: [FrozenV1TransferItemKind]
+    }
+
+    private struct FrozenV1TransferChunkAck: Decodable, Equatable {
+        let kind: FrozenV1TransferItemKind
+        let chunkIndex: Int
+    }
+
+    private enum FrozenV1SyncClientEvent: Equatable {
+        case transferAccept(FrozenV1TransferAccept)
+        case transferChunkAck(FrozenV1TransferChunkAck)
+    }
+
+    private struct FrozenV1HostEnvelope: Decodable {
+        let event: FrozenV1SyncClientEvent
+
+        private enum CodingKeys: String, CodingKey { case t, accept, ack }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            switch try c.decode(String.self, forKey: .t) {
+            case "transferAccept":
+                event = .transferAccept(
+                    try c.decode(FrozenV1TransferAccept.self, forKey: .accept))
+            case "transferChunkAck":
+                event = .transferChunkAck(
+                    try c.decode(FrozenV1TransferChunkAck.self, forKey: .ack))
+            default:
+                throw DecodingError.dataCorruptedError(
+                    forKey: .t, in: c, debugDescription: "expected a v1 transfer reply")
+            }
+        }
     }
 }

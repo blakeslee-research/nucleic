@@ -310,7 +310,7 @@ public actor ContainerEngine {
     /// plane (4 of the 5 stalls in the 36h before this deploy carried that exact probe verdict) —
     /// plus loss-free stdio teardown (no more truncated final output lines), epoll registration
     /// generations (recycled-fd stale events), and the TerminalIO shared-fd collision fix.
-    public static let vminitReference = "ghcr.io/abkslm/vminit:0.34.0-nucleic5"
+    public static let vminitReference = "ghcr.io/blakeslee-research/vminit:0.34.0-nucleic5"
 
     /// In-guest path of the control bridge the init launches when a control socket is relayed in
     /// (loopback TCP → the relayed socket). Shipped by `containers/nucleic-sandbox/Dockerfile`; its

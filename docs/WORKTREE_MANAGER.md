@@ -161,6 +161,29 @@ anything with it. The local branch/worktree can then be cleaned or kept.
 Confirm if the branch has unmerged commits or a dirty tree, then
 `git worktree remove --force <path>` + `git branch -D nucleic/<slug>`.
 
+### 6.5 Reclaim / restore (archived-chat cleanup)
+
+`AppStore.sweepArchivedWorktrees` reclaims the checkout of a chat that has been archived and
+Done past `archivedWorktreeCleanupInterval`. `reclaim` commits any WIP first (so removal loses
+nothing), then `git worktree remove [--force] <path>`, falling back to `git worktree prune`.
+
+By default the **branch is kept**, which is what makes the operation reversible: unarchiving the
+chat calls `restore`, which re-runs `git worktree add <path> nucleic/<slug>` and returns
+`RestoreOutcome.restored` — the chat comes back exactly as it was.
+
+`reclaim(_:in:deletingBranch: true)` — driven only by the opt-in
+`AppStore.archivedWorktreeCleanupDeletesBranch` setting (Settings → Archiving, default off) —
+follows the removal with `git branch -D nucleic/<slug>`. `-D`, not `-d`: the branch goes whether
+or not its commits landed anywhere, which is the point of the policy and is **not** reversible.
+`restore` then finds no branch, falls back to `git worktree add -b nucleic/<slug> <path>
+<baseSHA>`, and returns `RestoreOutcome.recreatedFromBase` so `AppStore` can tell the user their
+changes are gone rather than let them discover it from an empty diff.
+
+Because the branch delete can fail (or be enabled after a chat was already reclaimed), the sweep
+treats a **missing checkout** as still eligible while the policy is on: it probes `branchExists`
+and retries, and each chat drops out for good once its branch is gone. With the interval set to
+"Never" the toggle resolves to `false` — no sweep, no delete.
+
 ---
 
 ## 7. Swift surface
@@ -168,7 +191,8 @@ Confirm if the branch has unmerged commits or a dirty tree, then
 The protocol is `WorktreeManaging`; the shipping implementation is `actor GitWorktreeManager`
 (`Git/WorktreeManager.swift:198` and `:244`). Abridged — the real protocol also carries
 `unmergedFiles`, `blobSHAs`, `operationInProgress`, `updateFromParent` (the LOCKING §4.4 inputs),
-`cleanBuildArtifacts`/`reclaim`/`restore`, and the session-transfer group named above:
+`cleanBuildArtifacts`, the `reclaim`/`restore` pair of §6.5 — `reclaim(_:in:deletingBranch:)` and
+`restore(_:in:) -> RestoreOutcome` — and the session-transfer group named above:
 
 ```swift
 public protocol WorktreeManaging: Sendable {

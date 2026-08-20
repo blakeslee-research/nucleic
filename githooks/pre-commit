@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+#
+# Hard backstop against committing build artifacts.
+#
+# .gitignore is the first line of defence and it now denies root dot-directories by
+# default — but every incident in this repo's history had the same shape: an agent
+# picked a scratch path .gitignore had not anticipated, ran `git add -A`, and swept
+# hundreds of megabytes into a source commit. Four times, ~4.5 GB total, and each fix
+# was a pattern that only covered the name that had just cost us. A size check does not
+# need to anticipate the name.
+#
+# Three checks, any of which aborts the commit:
+#   1. a single staged blob larger than nucleic.maxBlobBytes  (default   5 MB)
+#   2. staged blobs totalling more than nucleic.maxTotalBytes (default  50 MB)
+#   3. more than nucleic.maxFiles staged paths               (default 2000)
+#
+# (3) exists because the 2026-08-07 incident was 31k *small* files under out/ — 2.5 GB
+# that no per-blob limit would have caught.
+#
+# Legitimate large files go in githooks/large-file-allowlist, one glob per line.
+# Genuine one-offs: `git commit --no-verify`, or NUCLEIC_ALLOW_LARGE_BLOBS=1.
+
+set -uo pipefail
+
+[[ -n "${NUCLEIC_ALLOW_LARGE_BLOBS:-}" ]] && exit 0
+
+max_blob=$(git config --int nucleic.maxBlobBytes || true);   max_blob=${max_blob:-5242880}
+max_total=$(git config --int nucleic.maxTotalBytes || true); max_total=${max_total:-52428800}
+max_files=$(git config --int nucleic.maxFiles || true);      max_files=${max_files:-2000}
+
+allowlist_file="$(git rev-parse --show-toplevel)/githooks/large-file-allowlist"
+allow_globs=()
+if [[ -r "$allowlist_file" ]]; then
+  while IFS= read -r line; do
+    line="${line%%#*}"; line="${line#"${line%%[![:space:]]*}"}"; line="${line%"${line##*[![:space:]]}"}"
+    [[ -n "$line" ]] && allow_globs+=("$line")
+  done < "$allowlist_file"
+fi
+
+is_allowed() {
+  local path="$1" glob
+  for glob in ${allow_globs+"${allow_globs[@]}"}; do
+    # shellcheck disable=SC2053  # intentional glob match, not a string compare
+    [[ $path == $glob ]] && return 0
+  done
+  return 1
+}
+
+human() { awk -v b="$1" 'BEGIN { if (b < 1048576) printf "%.0f KB", b/1024; else printf "%.1f MB", b/1048576 }'; }
+
+total=0 count=0
+oversized=()
+
+while IFS= read -r -d '' path; do
+  count=$((count + 1))
+  is_allowed "$path" && continue
+  size=$(git cat-file -s ":$path" 2>/dev/null) || continue
+  total=$((total + size))
+  (( size > max_blob )) && oversized+=("$size $path")
+done < <(git diff --cached --name-only --diff-filter=ACMR -z)
+
+fail() {
+  echo >&2
+  echo "pre-commit: refusing to commit — this looks like build output, not source." >&2
+  echo >&2
+  printf '  %s\n' "$@" >&2
+  echo >&2
+  echo "  If these really are untracked build artifacts:" >&2
+  echo "      git reset && git status --short          # see what got swept in" >&2
+  echo "      # then add the path to .gitignore before re-staging" >&2
+  echo >&2
+  echo "  If this is a legitimate large deliverable, add a glob to:" >&2
+  echo "      githooks/large-file-allowlist" >&2
+  echo >&2
+  echo "  To override once (be sure): git commit --no-verify" >&2
+  echo >&2
+  exit 1
+}
+
+if (( ${#oversized[@]} > 0 )); then
+  msgs=("$(printf '%d file(s) exceed the %s per-file limit:' "${#oversized[@]}" "$(human "$max_blob")")")
+  while IFS=' ' read -r size path; do
+    msgs+=("$(printf '    %9s  %s' "$(human "$size")" "$path")")
+  done < <(printf '%s\n' "${oversized[@]}" | sort -rn | head -20)
+  (( ${#oversized[@]} > 20 )) && msgs+=("    … and $(( ${#oversized[@]} - 20 )) more")
+  fail "${msgs[@]}"
+fi
+
+(( total > max_total )) && fail \
+  "staged changes total $(human "$total"), over the $(human "$max_total") limit." \
+  "  ($count files staged)"
+
+(( count > max_files )) && fail \
+  "$count files staged, over the $max_files-file limit." \
+  "  A commit this wide is usually a scratch directory, not a refactor."
+
+exit 0
