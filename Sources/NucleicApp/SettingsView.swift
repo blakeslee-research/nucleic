@@ -439,14 +439,15 @@ private struct AppearanceSettingsTab: View {
 
 /// Notifications: how a chat calls you back when it finishes or needs you — completion and blocked
 /// sounds, the escalating alarm, and Dock bouncing. Gathered from the old General tab into one pane
-/// since they're all facets of the same "get my attention" behavior.
+/// since they're all facets of the same "get my attention" behavior. Quiet hours sit here too, with
+/// their own per-kind selection of which of those alerts they actually silence.
 private struct NotificationSettingsTab: View {
     @AppStorage(ChatStatusSounds.playOnDoneKey) private var playDoneSound = true
     @AppStorage(ChatStatusSounds.playOnBlockedKey) private var playBlockedSound = true
     @AppStorage(ChatStatusSounds.escalatingAlarmKey) private var escalatingAlarm = false
     @AppStorage(DockBounce.enabledKey) private var bounceDock = true
-    @AppStorage(NotificationDoNotDisturb.remoteNotificationsKey) private var suppressRemoteNotifications = false
     @State private var quietHours: [NotificationDoNotDisturb.TimeRange] = []
+    @State private var silencedKinds: Set<NotificationDoNotDisturb.AlertKind> = []
 
     var body: some View {
         Form {
@@ -483,9 +484,17 @@ private struct NotificationSettingsTab: View {
                 Button("Add time range", systemImage: "plus") {
                     quietHours.append(.init(startMinutes: 22 * 60, endMinutes: 7 * 60))
                 }
+            }
 
-                Toggle("Apply Do Not Disturb to remote notifications", isOn: $suppressRemoteNotifications)
-                Text("During these hours, Nucleic silences local sounds and alarms. When enabled, it also silences alerting notifications sent to paired devices; background updates continue.")
+            Section("Silence During Quiet Hours") {
+                ForEach(NotificationDoNotDisturb.AlertKind.allCases) { kind in
+                    Toggle(kind.label, isOn: silenceBinding(kind))
+                    Text(kind.caption).settingsCaption()
+                }
+
+                Text(silencedKinds.isEmpty
+                     ? "Nothing is selected, so quiet hours currently silence nothing."
+                     : "Anything left off keeps alerting as usual during quiet hours.")
                     .settingsCaption()
             }
 
@@ -497,8 +506,35 @@ private struct NotificationSettingsTab: View {
             }
         }
         .formStyle(.grouped)
-        .onAppear { quietHours = NotificationDoNotDisturb.ranges() }
+        .onAppear {
+            quietHours = NotificationDoNotDisturb.ranges()
+            silencedKinds = NotificationDoNotDisturb.silencedKinds()
+        }
         .onChange(of: quietHours) { _, ranges in NotificationDoNotDisturb.save(ranges) }
+        .onChange(of: silencedKinds) { _, kinds in
+            NotificationDoNotDisturb.saveSilencedKinds(kinds)
+            // Cut off an alarm already sounding the moment the user opts it into quiet hours,
+            // rather than leaving it to ring out the rest of the current pulse.
+            if kinds.contains(.escalatingAlarm), NotificationDoNotDisturb.isActive() {
+                ChatAlarm.shared.setActive(false)
+            }
+        }
+    }
+
+    /// Per-kind toggle over the one stored selection. The `@State` set is the source of truth;
+    /// `.onChange` above persists it, so a flip here is a single write rather than one key per kind.
+    private func silenceBinding(
+        _ kind: NotificationDoNotDisturb.AlertKind
+    ) -> Binding<Bool> {
+        Binding(
+            get: { silencedKinds.contains(kind) },
+            set: { isOn in
+                if isOn {
+                    silencedKinds.insert(kind)
+                } else {
+                    silencedKinds.remove(kind)
+                }
+            })
     }
 
     private func timeBinding(

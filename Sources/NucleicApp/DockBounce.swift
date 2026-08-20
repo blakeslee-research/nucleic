@@ -61,9 +61,12 @@ final class DockBounce {
     }
 
     /// Start the Dock bounce. A critical request bounces the icon until the app is foregrounded
-    /// (or we cancel it); if the app is already frontmost this is a harmless no-op.
+    /// (or we cancel it); if the app is already frontmost this is a harmless no-op. Quiet hours
+    /// are checked here rather than in `arm()` so a countdown that started before them still
+    /// goes quiet when it elapses inside them — and only when the user has picked the Dock
+    /// bounce as one of the alerts Do Not Disturb silences (it isn't, by default).
     private func bounce() {
-        guard request == nil else { return }
+        guard request == nil, !NotificationDoNotDisturb.silences(.dockBounce) else { return }
         request = NSApp.requestUserAttention(.criticalRequest)
     }
 
