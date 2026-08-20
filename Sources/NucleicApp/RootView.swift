@@ -515,6 +515,10 @@ struct RootView: View {
     /// `@State` sidestep both. `renderedSidebarMode` is what holds the old rows on screen for the
     /// first half, since `sidebarModeRaw` has to change immediately to keep the switcher's pill,
     /// the search placeholder, and the Control tab's poll gate in step with the tap.
+    ///
+    /// The three steps below (out → park → in) must each land in their *own* render pass. Two of
+    /// them in one pass get coalesced, and a coalesced park+in is exactly the stutter this is
+    /// shaped to avoid: the column fades halfway out and the new tab snaps in at rest.
     private func selectMode(_ newMode: SidebarMode) {
         guard newMode != sidebarMode else { return }
         guard !reduceMotion else {
@@ -535,21 +539,31 @@ struct RootView: View {
 
         tabSwapTask?.cancel()
         tabSwapTask = Task { @MainActor in
-            withAnimation(.easeIn(duration: 0.12)) {
+            // Out: the tab on screen leaves toward the segment we came from.
+            withAnimation(.easeIn(duration: Self.tabSlideOutDuration)) {
                 tabSlideOffset = forward ? -Self.tabSlideTravel : Self.tabSlideTravel
                 tabSlideOpacity = 0
             }
-            try? await Task.sleep(for: .milliseconds(120))
+            try? await Task.sleep(for: .seconds(Self.tabSlideOutDuration))
             guard !Task.isCancelled else { return }
-            // Swap the rows with the column parked off the *far* edge and animations suppressed,
-            // so the exchange itself is invisible and only the travel reads.
+            // Park: exchange the rows with the column sitting off the *far* edge, fully faded, and
+            // animations suppressed — the swap itself must not be something you can see.
             var instant = Transaction()
             instant.disablesAnimations = true
             withTransaction(instant) {
                 renderedSidebarMode = nil
                 tabSlideOffset = forward ? Self.tabSlideTravel : -Self.tabSlideTravel
             }
-            withAnimation(.easeOut(duration: 0.18)) {
+            // Let the parked frame actually render before animating out of it. Without this hop
+            // the park and the slide-in land in one pass, SwiftUI coalesces them, and the new tab
+            // resolves straight to its final position — the fade-out then pop this replaced. The
+            // wait is generous because the swap rebuilds every row in the List, and starting the
+            // slide before that lands is what made the exchange read as a stutter. Nothing is
+            // visible during it: the column is parked at zero opacity.
+            try? await Task.sleep(for: .milliseconds(48))
+            guard !Task.isCancelled else { return }
+            // In: the new tab arrives from the side its own segment sits on.
+            withAnimation(.easeOut(duration: 0.20)) {
                 tabSlideOffset = 0
                 tabSlideOpacity = 1
             }
@@ -558,7 +572,10 @@ struct RootView: View {
 
     /// How far the column travels on a tab swap. Far enough to read as movement, short enough that
     /// the rows don't visibly strand themselves against the column edge before the fade covers it.
-    private static let tabSlideTravel: CGFloat = 26
+    private static let tabSlideTravel: CGFloat = 34
+    /// The outgoing half's duration, shared by the animation and the wait that follows it so the
+    /// park can't land while the slide-out is still mid-flight.
+    private static let tabSlideOutDuration: TimeInterval = 0.11
 
     /// The **Sessions** tab: a collapsible cross-project Recent pseudo-project, then the
     /// per-project chat tree.
