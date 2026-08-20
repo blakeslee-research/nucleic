@@ -1572,7 +1572,12 @@ private extension SessionSummary {
 /// blue box rather than as a smaller, squarer rectangle floating in it.
 enum SidebarRowMetrics {
     /// The List's horizontal safe-area inset — row content is inset by it, the cell is not.
-    static let listSafeAreaInset: CGFloat = 5
+    ///
+    /// It stacks on top of the ~8pt inset the `.sidebar` list style already gives row content, so
+    /// what it really sets is the gap between a row's highlight and the text inside it. Kept
+    /// deliberately small: the pinned header above sits at `headerInset` with no such stacking, so
+    /// anything larger here leaves the rows looking narrow beside the search field and switcher.
+    static let listSafeAreaInset: CGFloat = 3
     /// Half the gap between rows; the cell spans it, the row content doesn't.
     static let rowGap: CGFloat = 1
     /// Matches the corner AppKit rounds the context-menu ring to.
