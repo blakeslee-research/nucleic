@@ -113,10 +113,14 @@ REMOTE_APPCAST="$TMP_DIR/appcast.xml"
 OLD_KEYS="$TMP_DIR/old-keys"
 NEW_KEYS="$TMP_DIR/new-keys"
 STALE_KEYS="$TMP_DIR/stale-keys"
+READ_LOG="$TMP_DIR/r2-get.log"
 
+# Keep wrangler's output: when the read fails and the feed exists we abort, and its message (expired
+# login, missing CLOUDFLARE_API_TOKEN, network) is the only thing that says what to fix. Discarding
+# it leaves the operator with a bare HTTP status that describes the healthy half of the check.
 enclosure_keys "$APPCAST" >"$NEW_KEYS"
 if $WRANGLER r2 object get "$BUCKET/appcast-$CHANNEL.xml" \
-    --file "$REMOTE_APPCAST" --remote >/dev/null 2>&1; then
+    --file "$REMOTE_APPCAST" --remote >"$READ_LOG" 2>&1; then
   enclosure_keys "$REMOTE_APPCAST" >"$OLD_KEYS"
   comm -23 "$OLD_KEYS" "$NEW_KEYS" >"$STALE_KEYS"
   while IFS= read -r key; do
@@ -129,6 +133,10 @@ else
     echo "upload-r2: could not verify whether the existing R2 appcast is absent" >&2; exit 1; }
   if [ "$status" != "404" ]; then
     echo "upload-r2: could not read the existing R2 appcast (public host returned HTTP $status)" >&2
+    echo "  The feed IS published, so the bucket read itself failed. wrangler said:" >&2
+    while IFS= read -r line; do echo "  | $line" >&2; done <"$READ_LOG"
+    echo "  Most often this is auth: run 'wrangler login', or set CLOUDFLARE_API_TOKEN to a token" >&2
+    echo "  with R2 read+write on bucket '$BUCKET'. Then re-run: scripts/upload-r2.sh $CHANNEL" >&2
     exit 1
   fi
   echo "  · no existing $CHANNEL appcast; retention starts with this first publish"
