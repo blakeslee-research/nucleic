@@ -133,8 +133,10 @@ public actor ContainerManager {
     }
 
     public nonisolated static func agentContainerPrefix(for session: SessionID) -> String {
-        "nucleic-scr-\(session.short.lowercased())-"
+        "\(agentContainerNamePrefix)\(session.short.lowercased())-"
     }
+
+    public nonisolated static let agentContainerNamePrefix = "nucleic-scr-"
 
     public static let sharedControlContainerName = "nucleic-control" + channelSuffix
     public static let claudeControlContainerName = "nucleic-control-claude" + channelSuffix
@@ -200,6 +202,9 @@ public actor ContainerManager {
         ContainerKillDiagnosis(containerRunning: false, oomKills: nil, sample: nil)
     }
     public func reconcile(activeSessions: [SessionID]) async {}
+    public func reclaimIdleClones(
+        keepSessions: [SessionID], scratchIdleRetention: TimeInterval?
+    ) async {}
     public func recreateShared() async {}
     public func restartShared() async {}
     public func updateAgentCLIs() async -> [AgentCLIUpdateResult] { [] }

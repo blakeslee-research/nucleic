@@ -83,9 +83,18 @@ public protocol SandboxEngine: Sendable {
     /// Post-mortem for an agent that exited 137/SIGKILL in the named container.
     func diagnoseKill(name: String) async -> ContainerKillDiagnosis
 
-    /// On-launch disk GC: keep only `keepNames`' per-container state, drop everything else
-    /// this channel owns.
-    func reconcileDisk(keepNames: Set<String>) async
+    /// Disk GC: keep only `keepNames`' per-container state — plus anything whose name carries one
+    /// of `keepPrefixes` — and drop everything else this channel owns.
+    ///
+    /// `keepPrefixes` exists for the session-owned throwaway boxes (`nucleic-scr-<short>-…`): a
+    /// live session's scratch clones must survive, but their exact names aren't knowable from
+    /// persisted state — after a restart the policy layer's name map is empty while the clones are
+    /// still on disk, so a name-only keep-list would reap a running session's boxes on the first
+    /// sweep. A prefix test is derivable from the session id alone and needs no bookkeeping.
+    ///
+    /// Runs both at launch and periodically while the app is live, so implementations MUST keep the
+    /// state of any container that is currently running (or mid-start) regardless of the keep-list.
+    func reconcileDisk(keepNames: Set<String>, keepPrefixes: Set<String>) async
 
     /// Delete the cached default sandbox image/rootfs so the next start rebuilds it fresh.
     func removeDefaultRootfs() async

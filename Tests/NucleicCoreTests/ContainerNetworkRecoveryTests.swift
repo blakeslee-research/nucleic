@@ -252,7 +252,7 @@ private actor NetworkRecoveryTestEngine: SandboxEngine {
             containerRunning: running.contains(name), oomKills: nil, sample: nil)
     }
 
-    func reconcileDisk(keepNames: Set<String>) async {}
+    func reconcileDisk(keepNames: Set<String>, keepPrefixes: Set<String>) async {}
     func removeDefaultRootfs() async {}
     func prefetchDefaultImage() async { prefetchCount += 1 }
     func checkDefaultImageUpdate() async -> ImageUpdateStatus { .idle }

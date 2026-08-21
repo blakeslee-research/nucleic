@@ -971,4 +971,72 @@ struct ContainerSandboxTests {
             #expect(remaining == [live + ".ext4", live + ".seed"])
         }
     }
+
+    /// The periodic sweep can't name a live chat's scratch boxes from persisted state — after a
+    /// relaunch the manager's name map is empty while the clones are still on disk — so it keeps
+    /// them by prefix instead. A dead chat's boxes carry a different prefix and go.
+    @Test func reconcileDiskKeepsScratchClonesByPrefix() async throws {
+        try await withTempStorageRoot { engine, instancesDir in
+            let liveSession = SessionID(rawValue: "abcdef12-3456-7890-aaaa-bbbbbbbbbbbb")
+            let deadSession = SessionID(rawValue: "E621E1F8-C36C-495A-93FC-0C247A3E6E5F")
+            let liveScratch = ownedName(
+                ContainerManager.agentContainerPrefix(for: liveSession) + "build")
+            let deadScratch = ownedName(
+                ContainerManager.agentContainerPrefix(for: deadSession) + "build")
+            try FileManager.default.createDirectory(
+                at: instancesDir, withIntermediateDirectories: true)
+            for name in [liveScratch, deadScratch] {
+                try Data().write(to: instancesDir.appendingPathComponent(name + ".ext4"))
+                try Data("3".utf8).write(to: instancesDir.appendingPathComponent(name + ".seed"))
+            }
+
+            // Neither box is in the keep-list by *name* — only the live chat's prefix is.
+            await engine.reconcileDisk(
+                keepNames: [],
+                keepPrefixes: [ContainerManager.agentContainerPrefix(for: liveSession)])
+
+            let remaining = Set(
+                (try? FileManager.default.contentsOfDirectory(atPath: instancesDir.path)) ?? [])
+            #expect(remaining == [liveScratch + ".ext4", liveScratch + ".seed"])
+        }
+    }
+
+    /// An orphaned `.seed` is swept on its own, but the prefix keep has to cover that branch too —
+    /// otherwise a kept chat's box loses the sidecar that records which base recipe it was cloned
+    /// from while its `.ext4` survives.
+    @Test func reconcileDiskPrefixKeepCoversOrphanedSeeds() async throws {
+        try await withTempStorageRoot { engine, instancesDir in
+            let session = SessionID(rawValue: "abcdef12-3456-7890-aaaa-bbbbbbbbbbbb")
+            let name = ownedName(ContainerManager.agentContainerPrefix(for: session) + "build")
+            try FileManager.default.createDirectory(
+                at: instancesDir, withIntermediateDirectories: true)
+            try Data("3".utf8).write(to: instancesDir.appendingPathComponent(name + ".seed"))
+
+            await engine.reconcileDisk(
+                keepNames: [], keepPrefixes: [ContainerManager.agentContainerPrefix(for: session)])
+
+            let remaining = (try? FileManager.default.contentsOfDirectory(atPath: instancesDir.path)) ?? []
+            #expect(remaining == [name + ".seed"])
+        }
+    }
+
+    /// Launch reconcile passes no prefixes on purpose: a fresh process has no live guest, so the
+    /// scratch clones are pure disk. This pins that the prefix keep is opt-in rather than implicit.
+    @Test func reconcileDiskWithoutPrefixesDropsScratchClones() async throws {
+        try await withTempStorageRoot { engine, instancesDir in
+            let session = SessionID(rawValue: "abcdef12-3456-7890-aaaa-bbbbbbbbbbbb")
+            let sandbox = ContainerManager.containerName(for: session)  // already channel-tagged
+            let scratch = ownedName(ContainerManager.agentContainerPrefix(for: session) + "build")
+            try FileManager.default.createDirectory(
+                at: instancesDir, withIntermediateDirectories: true)
+            for name in [sandbox, scratch] {
+                try Data().write(to: instancesDir.appendingPathComponent(name + ".ext4"))
+            }
+
+            await engine.reconcileDisk(keepNames: [sandbox], keepPrefixes: [])
+
+            let remaining = (try? FileManager.default.contentsOfDirectory(atPath: instancesDir.path)) ?? []
+            #expect(remaining == [sandbox + ".ext4"])
+        }
+    }
 }

@@ -1239,6 +1239,28 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// entirely when `archivedWorktreeCleanupInterval` is nil ("Never") — no sweep, no delete.
     public var archivedWorktreeCleanupDeletesBranch: Bool = false
 
+    /// Default idle window after which an inactive chat's container rootfs clone is reclaimed.
+    public static let defaultContainerCloneRetentionInterval: TimeInterval = 6 * 60 * 60
+
+    /// Default idle window for an agent's throwaway `linux_container` box — much shorter than a
+    /// chat's own sandbox, because it holds a build tree the agent recreates in seconds and it's
+    /// where the multi-gigabyte clones actually accumulate.
+    public static let defaultScratchContainerRetentionInterval: TimeInterval = 60 * 60
+
+    /// How long a chat may sit idle before `sweepIdleContainers` deletes its container rootfs
+    /// clone, in seconds. The chat itself is untouched — the clone is a cache, and the next turn
+    /// recreates it from the sandbox image. `nil` — the "Never" choice — disables the sweep.
+    /// Archived chats get no grace period at all: their containers are torn down when they archive,
+    /// and this sweep is the backstop for the ones that slipped through.
+    public var containerCloneRetentionInterval: TimeInterval? =
+        AppStore.defaultContainerCloneRetentionInterval
+
+    /// Same, for the throwaway boxes an agent creates with `linux_container` (see
+    /// `ContainerManager.reclaimIdleClones`). `nil` disables scratch reclamation specifically;
+    /// they're still swept when their chat is archived, deleted, or falls out of the keep window.
+    public var scratchContainerRetentionInterval: TimeInterval? =
+        AppStore.defaultScratchContainerRetentionInterval
+
     /// Idle window after which a chat's *session storage* (`sessions/<id>/` — transcript, render
     /// sidecars, agent home) is compressed into a `.tar.gz` to reclaim disk, in seconds. `nil`
     /// disables the sweep — the default, because the app layer owns the policy: it pushes an
@@ -3593,19 +3615,22 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let activeProjectIDs = Set(projects.map(\.id))
         // Environment lifetime follows persisted ownership, not whether the transcript happened to
         // be hydrated in this process. Moved-away tombstones are no longer owned here.
-        let active = rows.filter {
+        let owned = rows.filter {
             $0.movedToDeviceID == nil && activeProjectIDs.contains($0.projectID)
-        }.map(\.id)
+        }
+        let active = owned.map(\.id)
         // A chat that was already Done when the app last quit gets no amnesty from the restart: the
         // in-process Done reap died with the process, so drop those clones from the VM keep-list and let
         // this GC collect them. Uses the same grace as the live reaper, measured from the chat's last
         // update — without it, quitting during the grace window leaked the clone permanently, since every
         // later launch would keep re-adding it to the keep-list.
         let vmKeep = active.filter { !Self.isLongDone($0, summaries: summaries, now: now()) }
+        let containerKeep = Self.launchContainerKeepIDs(
+            owned: owned, summaries: summaries, now: now())
         // Local bindings so the structured children capture the (Sendable) actor handles.
         let containerManager = self.containerManager
         let macVMManager = self.macVMManager
-        async let containerGC: Void? = containerManager?.reconcile(activeSessions: active)
+        async let containerGC: Void? = containerManager?.reconcile(activeSessions: containerKeep)
         async let vmDiskGC: Void? = macVMManager?.reconcile(activeSessions: vmKeep)
         _ = await (containerGC, vmDiskGC)
         // Begin the background base-image asset auto-update check (cheap digest HEADs; gated on the
@@ -4650,6 +4675,46 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// ``SessionSummary/isCompleted`` — exactly what paints the row "Done" — and the wait is dated from
     /// `updatedAt`, the last time *anything* moved in the chat. That timestamp is at or after the moment it
     /// went Done, so the measured age only ever under-counts. A chat with no summary yet reads `false`.
+    /// Which of the chats this Mac still owns keep their sandbox rootfs clone across a launch GC.
+    ///
+    /// Containers get the same Done-grace treatment as `vmKeep`, and archived chats get none at all.
+    /// Archiving tears a chat's container down, so a clone still on disk for an archived chat is
+    /// residue from a path that skipped teardown — and handing the raw owned list to the GC is what
+    /// made such a leak *permanent*, since every subsequent launch re-added the clone to the
+    /// keep-list, and launch was the only collection point there was.
+    ///
+    /// `owned` is already filtered to "not moved away, project not archived"; this adds the two
+    /// rules that decide whether a chat we still own has earned its disk.
+    nonisolated static func launchContainerKeepIDs(
+        owned: [Session], summaries: [SessionSummary], now: Date
+    ) -> [SessionID] {
+        owned
+            .filter { !$0.archived }
+            .map(\.id)
+            .filter { !isLongDone($0, summaries: summaries, now: now) }
+    }
+
+    /// Which chats keep their sandbox clone through a periodic (running-app) reclamation pass — the
+    /// idle-clock counterpart to ``launchContainerKeepIDs(owned:summaries:now:)``.
+    ///
+    /// A chat is kept when it's still ours (not moved away, project still active), not archived, and
+    /// either mid-turn, the one on screen, or touched since `cutoff`. Mid-turn and open are what a
+    /// pure timestamp rule would get wrong: a long turn that hasn't written an update yet, and a
+    /// chat the user is staring at while it waits on them.
+    nonisolated static func idleContainerKeepIDs(
+        sessions: [Session], activeProjectIDs: Set<ProjectID>, busy: Set<SessionID>,
+        openSessionID: SessionID?, cutoff: Date
+    ) -> [SessionID] {
+        sessions.filter { session in
+            guard session.movedToDeviceID == nil,
+                  activeProjectIDs.contains(session.projectID),
+                  !session.archived
+            else { return false }
+            return busy.contains(session.id) || session.id == openSessionID
+                || session.updatedAt > cutoff
+        }.map(\.id)
+    }
+
     nonisolated static func isLongDone(
         _ sessionID: SessionID, summaries: [SessionSummary], now: Date,
         grace: TimeInterval = TimeInterval(MacVMSettings.doneReapGraceSeconds)
@@ -12949,6 +13014,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 await self?.sweepCompressibleSessionStorage()
                 // …and retention over archived chats' data (a month at the shortest, opt-in).
                 await self?.sweepExpiredSessionData()
+                // …and reclaiming container rootfs clones, whose only other collection point is
+                // launch — so without this a Mac left open for a week frees nothing.
+                await self?.sweepIdleContainers()
                 try? await Task.sleep(for: self?.autoArchiveSweepInterval ?? .seconds(60))
             }
         }
@@ -13062,6 +13130,40 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             do { try await worktrees.reclaim(worktree, in: project, deletingBranch: deletesBranch) }
             catch { /* best-effort — leave it for the next sweep */ }
         }
+    }
+
+    /// One container-clone reclamation pass. A sandbox's rootfs clone is a multi-gigabyte cache: the
+    /// next turn recreates it from the image, so a chat nobody has touched in
+    /// `containerCloneRetentionInterval` doesn't need to keep paying for one. Until this existed the
+    /// *only* thing that ever collected a clone teardown had missed was launch reconcile, so a Mac
+    /// left open for a week reclaimed nothing at all and the misses accumulated.
+    ///
+    /// The keep-list rule lives in ``idleContainerKeepIDs(sessions:activeProjectIDs:busy:openSessionID:cutoff:)``.
+    /// The agent's throwaway `linux_container` boxes run on their own, much shorter clock inside
+    /// `ContainerManager.reclaimIdleClones` — they're where the disk actually goes.
+    ///
+    /// Candidates come from `database.loadAllSessions()` rather than `persistedSessionRecords` for
+    /// the reason `sweepArchivedWorktrees` documents: a session whose project was archived drops out
+    /// of that map and would otherwise be unreachable here forever.
+    ///
+    /// Setting both retention intervals to "Never" opts out entirely. Setting only the clone
+    /// interval to "Never" still lets scratch reclamation run and still collects residue left by an
+    /// archived or moved-away chat — "Never" means "don't reclaim a live chat's sandbox because it
+    /// went quiet", not "never free anything".
+    func sweepIdleContainers() async {
+        guard containerCloneRetentionInterval != nil || scratchContainerRetentionInterval != nil,
+              let containerManager
+        else { return }
+        let cutoff =
+            containerCloneRetentionInterval.map { now().addingTimeInterval(-$0) } ?? .distantPast
+        let activeProjectIDs = Set(projects.map(\.id))
+        let busy = Set(summaries.filter { $0.status.hasTurnInFlight }.map(\.id))
+        let allSessions = (try? await database.loadAllSessions()) ?? []
+        let keep = Self.idleContainerKeepIDs(
+            sessions: allSessions, activeProjectIDs: activeProjectIDs, busy: busy,
+            openSessionID: openSessionID, cutoff: cutoff)
+        await containerManager.reclaimIdleClones(
+            keepSessions: keep, scratchIdleRetention: scratchContainerRetentionInterval)
     }
 
     /// Archive listing itself decompresses the gzip stream, so bound both discovery and mutation.
@@ -15943,11 +16045,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// message transparently starts a fresh one. Re-checks the live state so a follow-up
     /// turn that began in the meantime isn't torn down, and drains the just-finished turn
     /// (waitForActive) before removing.
+    ///
+    /// Gates on `effectiveSandbox`, the same resolution the *spawn* path uses — the stored
+    /// `sandbox` alone reads `enabled == false` for a Nucleic Control project that only ticked
+    /// `perSessionContainers`, so such a chat got a container here that it could never release.
     private func releaseSandboxIfCompleted(_ sessionID: SessionID) async {
         guard let containerManager, let controller = controllers[sessionID] else { return }
         let session = await controller.snapshot.session
         guard session.lastTurnDisposition == .completed, session.status == .awaitingInput,
-              projectsByID[session.projectID]?.sandbox?.enabled == true
+              projectsByID[session.projectID]?.effectiveSandbox?.enabled == true
         else { return }
         if let name = await containerManager.teardown(sessionID, waitForActive: true) {
             reportSandboxCleanupFailures([name])
@@ -18863,8 +18969,20 @@ extension AppStore: SyncHostBridge {
     public func setFavorite(_ id: SessionID, _ favorite: Bool) async throws {
         try await mutateSessionForRemote(id) { await $0.setFavorite(favorite) }
     }
+    /// A phone's (or peer Mac's) archive/unarchive. Routes through the *same* `setSessionArchived`
+    /// the Mac sidebar calls, for the same reason `markSessionDoneRemote` does: archiving isn't a
+    /// flag flip. It tears down the chat's container and VM, reaps the shared control box when the
+    /// last control chat leaves, and cascades to Orchestra workers — and unarchiving re-creates the
+    /// worktree. A bare `setArchived` did none of that, so every archive from a phone leaked the
+    /// chat's sandbox clones until the next launch reconcile (and, before the keep-list was
+    /// tightened, past that too). Same `.unknownSession` gate and post-hoc summary push as the
+    /// other remote session verbs.
     public func setArchived(_ id: SessionID, _ archived: Bool) async throws {
-        try await mutateSessionForRemote(id) { await $0.setArchived(archived) }
+        guard let controller = await ensureController(for: id, prioritizing: true) else {
+            throw WireError(code: .unknownSession, message: "no such session", sessionID: id)
+        }
+        await setSessionArchived(id, archived)
+        await pushSessionSummary(for: controller, id: id)
     }
     /// A phone's (or peer Mac's) "Mark Done". Routes through the *same* `markSessionDone` the Mac
     /// sidebar calls rather than a bare `setDisposition`, so a hand-mark from the phone finalizes

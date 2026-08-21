@@ -290,6 +290,13 @@ public actor ContainerManager {
     /// with it the install).
     private var cloudflaredInstalled: Set<String> = []
 
+    /// When each logical container last had a turn start or end in it. Only the throwaway
+    /// `linux_container` boxes consult it (``reclaimIdleClones(keepSessions:scratchIdleRetention:)``
+    /// deletes the clone of one that's been quiet past the retention window) — a session's own
+    /// sandbox is kept or dropped by its chat's state instead, which is a better signal than the last
+    /// exec. Entries die with the container's other bookkeeping.
+    private var lastActivity: [String: Date] = [:]
+
     /// Invoked with a shared control container's **logical** name the moment that container is
     /// *permanently* removed (``teardownShared()`` / ``recreateShared()``), so the owner can release
     /// the container-scoped approval server and its control socket. Idle-stop / restart deliberately do
@@ -367,8 +374,12 @@ public actor ContainerManager {
     /// by ``holdForBackgroundWait(_:)``, which has to cover a chat's scratch boxes as well as its own
     /// sandbox. The per-channel suffix rides on the *end* of the composed name, so it isn't here.
     public nonisolated static func agentContainerPrefix(for session: SessionID) -> String {
-        "nucleic-scr-\(session.short.lowercased())-"
+        "\(agentContainerNamePrefix)\(session.short.lowercased())-"
     }
+
+    /// The session-agnostic head of that name — "is this logical name a scratch box at all?", for
+    /// the sweeps that reason about every chat's boxes at once.
+    public nonisolated static let agentContainerNamePrefix = "nucleic-scr-"
 
     /// The single **primary** container shared by all Nucleic Control projects that haven't
     /// opted into per-session containers. Deliberately not of the `nucleic-<8 hex>` shape, so
@@ -515,6 +526,7 @@ public actor ContainerManager {
         cancelIdleTimer(spec.name)
         active[spec.name, default: 0] += 1
         idleTimeouts[spec.name] = spec.idleTimeout
+        lastActivity[spec.name] = Date()
         // Join any in-flight idle stop / recovery restart BEFORE touching the engine. The bump
         // above happens first, so no NEW destructive op can register while we wait (they all check
         // `active == 0` with no suspension before registering); the join then guarantees the engine
@@ -847,6 +859,7 @@ public actor ContainerManager {
         pinned.remove(name)
         active[name] = nil
         idleTimeouts[name] = nil
+        lastActivity[name] = Date()  // stopped, but the clone is still warm — start the clock here
         await engine.stop(name: physical(name))
     }
 
@@ -858,6 +871,7 @@ public actor ContainerManager {
         pinned.remove(name)  // as `stopAgentContainer` — the box is going away, so is its pin
         active[name] = nil
         idleTimeouts[name] = nil
+        lastActivity[name] = nil
         let removed = await engine.remove(name: physical(name))
         physicalNames[name] = nil
         cloudflaredInstalled.remove(name)
@@ -867,14 +881,20 @@ public actor ContainerManager {
     private func finishBookkeeping(_ name: String) {
         let remaining = max(0, (active[name] ?? 0) - 1)
         active[name] = remaining
+        lastActivity[name] = Date()
         if remaining == 0 { armIdleTimer(name) }
     }
 
-    /// Stop and remove the session's container. When `waitForActive` is true, first wait for
-    /// any in-flight turn in that container to finish (graceful — used when sandboxing is
-    /// turned off for a project); otherwise remove immediately (archive/delete). Returns the
-    /// container name if it could NOT be removed, so the caller can warn the user; `nil` on
-    /// success (including when no such container existed).
+    /// Stop and remove the session's container **and every throwaway box it created**. When
+    /// `waitForActive` is true, first wait for any in-flight turn in that container to finish
+    /// (graceful — used when sandboxing is turned off for a project); otherwise remove immediately
+    /// (archive/delete). Returns the container name if it could NOT be removed, so the caller can
+    /// warn the user; `nil` on success (including when no such container existed).
+    ///
+    /// The scratch boxes matter as much as the sandbox: agents are told to run builds and test
+    /// suites in `linux_container` boxes, so a busy chat accumulates several multi-gigabyte rootfs
+    /// clones under names this per-session `nucleic-<short>` computation can't reach. They used to
+    /// outlive every archive and delete, which is most of the disk a "cleaned up" chat left behind.
     @discardableResult
     public func teardown(_ session: SessionID, waitForActive: Bool = false) async -> String? {
         let name = Self.containerName(for: session)
@@ -883,9 +903,16 @@ public actor ContainerManager {
         pinned.remove(name)
         active[name] = nil
         idleTimeouts[name] = nil
+        lastActivity[name] = nil
         let removed = await engine.remove(name: physical(name))
         physicalNames[name] = nil
         cloudflaredInstalled.remove(name)
+        // Snapshot before removing: `removeAgentContainer` mutates `physicalNames`.
+        let prefix = Self.agentContainerPrefix(for: session)
+        for scratch in physicalNames.keys.filter({ $0.hasPrefix(prefix) }).sorted() {
+            if waitForActive { await waitUntilIdle(scratch) }
+            await removeAgentContainer(name: scratch)
+        }
         return removed ? nil : name
     }
 
@@ -1414,7 +1441,53 @@ public actor ContainerManager {
     /// caches superseded by a bundled-image bump.
     public func reconcile(activeSessions: [SessionID]) async {
         let keep = Set(activeSessions.map { Self.containerName(for: $0) })
-        await engine.reconcileDisk(keepNames: keep)
+        // No `keepPrefixes` here on purpose: a fresh process has no live guests, so the scratch
+        // boxes are pure disk and their owners can recreate them on demand. Launch is the one moment
+        // we can reclaim them without risking a box a running agent still expects.
+        await engine.reconcileDisk(keepNames: keep, keepPrefixes: [])
+    }
+
+    /// Periodic in-session disk reclamation — the running-app counterpart to the launch-time
+    /// ``reconcile(activeSessions:)``, which is otherwise the *only* thing that ever deletes a rootfs
+    /// clone that teardown missed. Without it a Mac left open for a week reclaims nothing.
+    ///
+    /// `keepSessions` are the chats whose sandbox clone is still worth its disk (the caller decides:
+    /// unarchived, in a live project, recently touched or mid-turn). Everything else this channel
+    /// owns goes. Scratch boxes are handled first and separately, because they have their own, much
+    /// shorter clock: a box quiet for `scratchIdleRetention` is dropped even while its chat stays —
+    /// it's a throwaway build environment, and the agent recreates it in seconds. `nil` retention is
+    /// the Settings "Never" choice and keeps every scratch box its chat still owns.
+    ///
+    /// Busy and background-wait-pinned containers are kept regardless of their chat's state, and the
+    /// engine independently refuses to delete anything live (``SandboxEngine/reconcileDisk``), so a
+    /// wrong keep-list here can waste a rebuild but can never corrupt a running guest.
+    public func reclaimIdleClones(
+        keepSessions: [SessionID], scratchIdleRetention: TimeInterval?
+    ) async {
+        let keepPrefixes = Set(keepSessions.map { Self.agentContainerPrefix(for: $0) })
+        let cutoff = scratchIdleRetention.map { Date().addingTimeInterval(-$0) }
+        let scratch = physicalNames.keys
+            .filter { $0.hasPrefix(Self.agentContainerNamePrefix) }.sorted()
+        for name in scratch {
+            guard (active[name] ?? 0) == 0, !pinned.contains(name) else { continue }
+            let ownerKept = keepPrefixes.contains(where: name.hasPrefix)
+            let quiet = cutoff.map { (lastActivity[name] ?? .distantPast) < $0 } ?? false
+            guard !ownerKept || quiet else { continue }
+            await removeAgentContainer(name: name)
+        }
+
+        var keepNames = Set(keepSessions.map { physical(Self.containerName(for: $0)) })
+        // The shared control boxes are ref-counted across every control chat and rebuilt only on an
+        // explicit "recreate" — unlike at launch, dropping one here would yank it out from under
+        // whatever chats are using it.
+        keepNames.formUnion(Self.allSharedControlContainerNames.map { physical($0) })
+        keepNames.formUnion(active.filter { $0.value > 0 }.keys.map { physical($0) })
+        keepNames.formUnion(pinned.map { physical($0) })
+        await engine.reconcileDisk(
+            keepNames: keepNames,
+            // Scratch clones a *kept* chat owns but this process has no record of — created before
+            // the last restart. They're not in `physicalNames`, so nothing above can name them.
+            keepPrefixes: keepPrefixes)
     }
 
     /// Force a fresh shared Nucleic Control sandbox: stop and remove the shared container and

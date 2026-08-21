@@ -700,12 +700,25 @@ private struct GeneralSettingsTab: View {
 /// Sandbox containers: the app-wide container service and per-session sandbox containers (for
 /// non-control projects). Nucleic Control settings live in their own tab.
 private struct SandboxSettingsTab: View {
+    @Environment(AppStore.self) private var store
+
     @AppStorage(ContainerServiceSettings.sandboxByDefaultKey) private var sandboxByDefault = false
     @AppStorage(ContainerServiceSettings.hostExecEnabledKey) private var hostExecEnabled = true
     @AppStorage(ContainerServiceSettings.sessionContainerCPUsKey)
     private var sessionCPUs = ContainerServiceSettings.defaultContainerCPUs
     @AppStorage(ContainerServiceSettings.sessionContainerMemoryGiBKey)
     private var sessionMemoryGiB = ContainerServiceSettings.defaultContainerMemoryGiB
+    @AppStorage(ContainerCloneRetentionPolicy.storageKey)
+    private var cloneRetentionRaw = ContainerCloneRetentionPolicy.fallback.rawValue
+    @AppStorage(ScratchContainerRetentionPolicy.storageKey)
+    private var scratchRetentionRaw = ScratchContainerRetentionPolicy.fallback.rawValue
+
+    private var cloneRetentionPolicy: ContainerCloneRetentionPolicy {
+        ContainerCloneRetentionPolicy(rawValue: cloneRetentionRaw) ?? .fallback
+    }
+    private var scratchRetentionPolicy: ScratchContainerRetentionPolicy {
+        ScratchContainerRetentionPolicy(rawValue: scratchRetentionRaw) ?? .fallback
+    }
 
     /// A specific reason the in-process container runtime is unavailable on this machine, or `nil`
     /// when supported. `nil` until checked on first appearance; drives the "unsupported" hint.
@@ -734,6 +747,31 @@ private struct SandboxSettingsTab: View {
                 }
             }
             .task { unsupportedReason = ContainerEngine.unsupportedReason }
+
+            Section("Disk") {
+                Picker("Delete idle chat sandboxes", selection: $cloneRetentionRaw) {
+                    ForEach(ContainerCloneRetentionPolicy.allCases) { Text($0.label).tag($0.rawValue) }
+                }
+                Text(cloneRetentionPolicy == .never
+                    ? "Idle chat sandboxes are kept on disk indefinitely. They're still removed "
+                        + "when the chat is archived or deleted."
+                    : "A chat whose sandbox has sat unused for \(cloneRetentionPolicy.durationPhrase) "
+                        + "has its container filesystem deleted \u{2014} several gigabytes each. "
+                        + "Nothing about the chat is lost: the next turn rebuilds the sandbox from "
+                        + "the image. A chat that's mid-turn or open on screen is never touched.")
+                    .settingsCaption()
+
+                Picker("Delete idle agent scratch boxes", selection: $scratchRetentionRaw) {
+                    ForEach(ScratchContainerRetentionPolicy.allCases) { Text($0.label).tag($0.rawValue) }
+                }
+                Text(scratchRetentionPolicy == .never
+                    ? "Scratch boxes are kept for as long as their chat is, and removed with it."
+                    : "The throwaway containers agents create for builds and tests are deleted "
+                        + "after \(scratchRetentionPolicy.durationPhrase) idle. A task that spins up "
+                        + "several of these is usually where the disk goes; the agent recreates one "
+                        + "in seconds. Boxes running a background wait are left alone.")
+                    .settingsCaption()
+            }
 
             Section("New projects") {
                 Toggle("Sandbox new projects by default", isOn: $sandboxByDefault)
@@ -765,6 +803,14 @@ private struct SandboxSettingsTab: View {
             .opacity(0.5)
         }
         .formStyle(.grouped)
+        .onAppear { pushDefaults() }
+        .onChange(of: cloneRetentionRaw) { _, _ in pushDefaults() }
+        .onChange(of: scratchRetentionRaw) { _, _ in pushDefaults() }
+    }
+
+    private func pushDefaults() {
+        store.containerCloneRetentionInterval = cloneRetentionPolicy.interval
+        store.scratchContainerRetentionInterval = scratchRetentionPolicy.interval
     }
 }
 

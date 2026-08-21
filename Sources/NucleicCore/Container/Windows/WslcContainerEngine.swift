@@ -353,11 +353,19 @@ public actor WslcContainerEngine: SandboxEngine {
 
     // MARK: - Disk / image maintenance
 
-    public func reconcileDisk(keepNames: Set<String>) async {
+    public func reconcileDisk(keepNames: Set<String>, keepPrefixes: Set<String> = []) async {
         // wslc state is service-backed (no per-container rootfs clones to GC): drop every
-        // container this channel owns that isn't in the keep set.
+        // container this channel owns that isn't in the keep set. Unlike the daemonless macOS
+        // engine, containers here outlive the app process — which is the point of the launch pass —
+        // so "running" alone can't be the keep test or this would never reap anything. Anything
+        // THIS process started (`lastSpec`, cleared by `remove`) or is starting is kept instead:
+        // that's the same guard, restricted to the containers we could be using right now, and it
+        // makes the periodic sweep safe.
+        let keepNames = keepNames.union(lastSpec.keys).union(starting.keys)
         for name in await list()
-        where ContainerManager.ownsContainer(named: name) && !keepNames.contains(name) {
+        where ContainerManager.ownsContainer(named: name) && !keepNames.contains(name)
+            && !keepPrefixes.contains(where: name.hasPrefix)
+        {
             _ = await remove(name: name)
         }
     }

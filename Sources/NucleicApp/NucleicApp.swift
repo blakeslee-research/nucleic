@@ -247,6 +247,11 @@ struct NucleicApp: App {
             // Archived-chat retention (opt-in, "Never" default): deletes on an Optimized-storage
             // Mac, compresses on an All-Copies one — the role rides along for that branch.
             store.sessionDataRetentionInterval = SessionDataRetentionPolicy.stored.interval
+            // Container rootfs clones: pure cache, so these default ON (unlike chat data). Pushed
+            // at launch as well as from Settings, since the sweep runs whether or not the pane is
+            // ever opened.
+            store.containerCloneRetentionInterval = ContainerCloneRetentionPolicy.stored.interval
+            store.scratchContainerRetentionInterval = ScratchContainerRetentionPolicy.stored.interval
             store.setEnabledStatusProviders(StatusIndicatorSettings.storedEnabledProviders)
             // Hand the sync host the account-aware model/effort catalog so paired phones render
             // the same picker (including Sol's Pro-only level) as this Mac.

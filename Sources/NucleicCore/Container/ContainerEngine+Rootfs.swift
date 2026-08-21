@@ -312,15 +312,27 @@ extension ContainerEngine {
 
     // MARK: - Disk GC (the daemonless replacement for orphan reaping)
 
-    /// On launch / after teardown: delete per-container rootfs clones whose name isn't in
-    /// `keepNames` (dead per-session containers, plus the shared control containers — which are
-    /// always rebuilt fresh), then prune superseded image caches. There are no live VMs to reap;
-    /// the registry is empty in a fresh process.
+    /// On launch, periodically while the app runs, and after teardown: delete per-container rootfs
+    /// clones whose name isn't in `keepNames` and carries none of `keepPrefixes` (dead per-session
+    /// containers, their abandoned scratch boxes, plus the shared control containers — which are
+    /// always rebuilt fresh), then prune superseded image caches.
+    ///
+    /// LIVE CONTAINERS ARE ALWAYS KEPT, whatever the caller's keep-list says. At launch that guard
+    /// is vacuous — daemonless, so the registry is empty in a fresh process and there are no live
+    /// VMs to reap. It is load-bearing for the periodic sweep (``ContainerManager/reclaimIdleClones``),
+    /// where deleting the backing `.ext4` out from under a running guest — or from under a clone
+    /// that ``ensureRunning`` has staged but not yet registered — would corrupt a working session.
+    /// Keeping the guard here rather than in the policy layer means no future caller can lose it.
     ///
     /// GC is scoped to THIS build channel: several installed builds (release + beta + local dev)
     /// share this store, each owning only its `ContainerManager.channelSuffix`-tagged clones, so a
     /// beta launch must not reap a release's per-session clones (and vice-versa).
-    public func reconcileDisk(keepNames: Set<String>) async {
+    public func reconcileDisk(keepNames: Set<String>, keepPrefixes: Set<String> = []) async {
+        // `starting` covers the window between staging a clone and publishing it in `live`.
+        let keepNames = keepNames.union(live.keys).union(startingNames)
+        func isKept(_ name: String) -> Bool {
+            keepNames.contains(name) || keepPrefixes.contains(where: name.hasPrefix)
+        }
         if let clones = try? FileManager.default.contentsOfDirectory(
             at: instancesDir, includingPropertiesForKeys: nil)
         {
@@ -338,7 +350,7 @@ extension ContainerEngine {
                     // `.ext4` branch below never revisits it, so sweep it here directly.
                     let name = clone.deletingPathExtension().lastPathComponent
                     guard ContainerManager.ownsContainer(named: name) else { continue }
-                    if !keepNames.contains(name),
+                    if !isKept(name),
                         !FileManager.default.fileExists(atPath: instanceRootfsURL(for: name).path)
                     {
                         try? FileManager.default.removeItem(at: clone)
@@ -348,7 +360,7 @@ extension ContainerEngine {
                 guard clone.pathExtension == "ext4" else { continue }
                 let name = clone.deletingPathExtension().lastPathComponent
                 guard ContainerManager.ownsContainer(named: name) else { continue }  // not our channel
-                if !keepNames.contains(name) {
+                if !isKept(name) {
                     removeInstanceClone(named: name)
                 }
             }
