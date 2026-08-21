@@ -1500,6 +1500,14 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// Re-check cadence for `reconcileLocks` — a slow backstop, since release is also event-driven
     /// (a mediated merge releases immediately). Internal so tests can shorten it.
     var lockReconcileInterval: Duration = .seconds(3)
+    /// Backstop cadence for re-driving parked §17.4 release fences from the reconcile pass, and
+    /// when it last ran. Deliberately much slower than the pass itself: the fast path is the
+    /// node's `.headAdvanced`/`.lockLedgerAdvanced` pump, which clears a healthy fence the moment
+    /// the content lands. This exists for the fence that *doesn't* clear, where re-checking every
+    /// pass would spend several git spawns and a log line every few seconds indefinitely.
+    /// Internal so tests can shorten it.
+    var lockFenceRecheckInterval: TimeInterval = 30
+    private var lastLockFenceRecheck: Date?
     /// Live ship status per session, mirrored from the merge queue for the UI's status pill.
     /// Write through `setShipStatus` so the retire clock (`shippedAt`) stays in sync.
     public private(set) var shipStatuses: [SessionID: ShipStatus] = [:]
@@ -7337,9 +7345,18 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 .joined(separator: "|")
             if contentionNoteSignatures[sessionID] != signature {
                 contentionNoteSignatures[sessionID] = signature
+                // No holder at all means nothing is *holding* the file — it's a §17.4 release
+                // fence: the release is published, but this device hasn't confirmed it has the
+                // landed content. `holderList`'s "another active chat" fallback sent the user
+                // hunting for a chat that doesn't exist, and for a File Locks card that (having
+                // no holder) is never drawn.
+                let blocker =
+                    holders.isEmpty
+                    ? "the landed version is still syncing to this device"
+                    : "held by \(Self.holderList(holders))"
                 await requester.note(
-                    "Waiting for access to \(Self.lockPathList(candidateFiles)) — held by "
-                        + "\(Self.holderList(holders)). Resumes automatically when that work lands; "
+                    "Waiting for access to \(Self.lockPathList(candidateFiles)) — \(blocker). "
+                        + "Resumes automatically when that work lands; "
                         + "the Control panel's File Locks section can release it manually.",
                     icon: "hourglass")
             }
@@ -8261,6 +8278,18 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     }
 
     private func reconcileLocks() async {
+        // Re-drive the §17.4 release fences first. Until this, the ONLY things that re-checked a
+        // parked fence were the node's producer start and a `.headAdvanced`/`.lockLedgerAdvanced`
+        // fold — so a fence that failed its inline check, on a device whose heads then went quiet,
+        // stayed parked indefinitely and blocked the path with no holder to show for it. This is
+        // its own slow backstop cadence (see `lockFenceRecheckInterval`), and it is free when
+        // nothing is fenced (`recheckFences` returns immediately on an empty table).
+        if lastLockFenceRecheck.map({ now().timeIntervalSince($0) >= lockFenceRecheckInterval })
+            ?? true
+        {
+            lastLockFenceRecheck = now()
+            await lockManager.recheckFences()
+        }
         for sid in await lockManager.sessionsHoldingLocks() {
             // Wire-arbitrated sessions (§17.5) hold locks HERE (this host is their authority)
             // but run — and land — on their own host, which detects the landing and proxies
@@ -8997,7 +9026,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     public func forceReleaseLocks(_ sessionID: SessionID) async {
         lockLog.notice("LOCKTRACE manual releaseAll session=\(sessionID.rawValue, privacy: .public)")
         // Unfenced by design (the manual escape hatch), routed to the authority when the
-        // session's locks live on another host (§17.5).
+        // session's locks live on another host (§17.5). Unfenced also means this clears any
+        // §17.4 release fence the session left parked — the case where it holds nothing at all
+        // and the *fence* is what's blocking, which the button previously could not reach.
         await publishLockRelease(sessionID, paths: nil, requiredHeads: [])
     }
 

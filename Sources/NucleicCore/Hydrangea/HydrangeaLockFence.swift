@@ -1,6 +1,17 @@
 import Foundation
 import NucleicProtocol
 
+// os.Logger on Darwin; the stderr shim in Support/PortableLogging.swift elsewhere.
+#if canImport(os)
+import os
+#endif
+
+/// Same subsystem/category as the lock engine's own logger, so one `LOCKTRACE` grep shows the
+/// release, the fence verdict and the resulting block interleaved. Before this the fence was
+/// entirely silent: a stuck fence blocked a path with nothing in the archive naming which of the
+/// three layers refused, which is what made the 2026-08-20 stall undiagnosable from the outside.
+private let fenceLog = Logger(subsystem: "com.nucleic", category: "locks")
+
 /// The observation half of the release fence (docs/HYDRANGEA_SHARDING.md §17.4 stage 2): does
 /// *this device* hold a release's `requiredHeads`?
 ///
@@ -43,12 +54,24 @@ public struct HydrangeaLockFence: Sendable {
     /// failure, diverged ref) keeps the lock at `releasing`.
     public func satisfied(_ heads: [HydrangeaHead]) async -> Bool {
         for head in heads {
-            guard await chainHeld(head) else { return false }
+            guard await chainHeld(head) else {
+                refused(head, "chain-not-held")
+                return false
+            }
             if let path = repoPath(head.key.projectUUID) {
                 guard await appliedAndFastForwarded(head, repoPath: path) else { return false }
             }
         }
         return true
+    }
+
+    /// Name the layer that refused, at `.notice` so it reaches the archive. Every refusal parks the
+    /// path in `releasing` and blocks acquires on it, so "which layer said no" is the first thing
+    /// anyone debugging a stalled release needs — and the one thing the fence never said.
+    private func refused(_ head: HydrangeaHead, _ layer: String) {
+        fenceLog.notice(
+            "LOCKTRACE fence refused layer=\(layer, privacy: .public) project=\(head.key.projectUUID.uuidString, privacy: .public) gen=\(head.ownerGeneration) seq=\(head.snapshotSeq) manifest=\(head.manifestID, privacy: .public)"
+        )
     }
 
     // MARK: - Layer 1: chain held
@@ -68,7 +91,10 @@ public struct HydrangeaLockFence: Sendable {
     private func appliedAndFastForwarded(_ head: HydrangeaHead, repoPath: String) async -> Bool {
         let projectUUID = head.key.projectUUID
         guard let manifest = try? await store.manifest(id: head.manifestID, projectUUID: projectUUID)
-        else { return false }
+        else {
+            refused(head, "manifest-unreadable")  // absent, or undecryptable with this project key
+            return false
+        }
         // Only git-pack manifests carry repo content; anything else (a lock-ledger head in a
         // future caller) is satisfied by layer 1 alone.
         guard manifest.payloadKind == .gitPack, let tip = manifest.branchTipSHA else { return true }
@@ -76,10 +102,17 @@ public struct HydrangeaLockFence: Sendable {
         if !(await commitPresent(tip, in: repoPath)) {
             guard await applyChain(upTo: head.manifestID, projectUUID: projectUUID, repoPath: repoPath),
                 await commitPresent(tip, in: repoPath)
-            else { return false }
+            else {
+                refused(head, "packs-not-applied")
+                return false
+            }
         }
         guard let ref = manifest.branch else { return true }
-        return await fastForward(ref: ref, to: tip, in: repoPath)
+        guard await fastForward(ref: ref, to: tip, in: repoPath) else {
+            refused(head, "ref-diverged")  // §17.8 — never forced; a human resolves it
+            return false
+        }
+        return true
     }
 
     private func commitPresent(_ sha: String, in repoPath: String) async -> Bool {
