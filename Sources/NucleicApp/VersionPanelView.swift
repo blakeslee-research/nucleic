@@ -3,18 +3,14 @@ import SwiftUI
 import NucleicCore
 
 // The sidebar's **Version** tab (see `SidebarMode`): every project's git picture in one column —
-// what's waiting on you, what came back to you, what's ready to land, and what's merely in flight,
-// over the branch list underneath — the default branch plus the branches this app's own active
-// chats are working on, and nothing else (`VersionBranchList`).
+// what's waiting on you, what came back to you, what's ready to land, and what's merely in flight.
 //
 // Two rules shape the whole file:
 //
-//  1. **A repo without GitHub is a first-class citizen.** The tab's floor is the branch
-//     list, which needs nothing but a checkout. A project only grows pull-request groups when
-//     `AppStore.githubSnapshots` actually has a snapshot for its root (which is exactly "this
-//     remote is github.com"), and an availability problem is voiced *only* through
-//     `GitHubAvailabilityBanner`, on those roots alone. No empty "Pull Requests" header, no
-//     standing "connect GitHub" nag on a Gitea or remote-less checkout.
+//  1. **This is a pull-request view.** A project appears only when
+//     `AppStore.githubSnapshots` has a snapshot for its root (which is exactly "this remote is
+//     github.com"). An availability problem is voiced *only* through
+//     `GitHubAvailabilityBanner`, on those roots alone.
 //
 //  2. **The state logic is pure.** Grouping and chip derivation live in `VersionGrouping` over the
 //     scalar `VersionPRFacts`, not in a view body — the view only decides what to draw. That keeps
@@ -109,21 +105,13 @@ struct VersionSessionLink: Equatable, Sendable {
 /// The per-project facts that only git and the session store know — loaded asynchronously, unlike
 /// the GitHub snapshot the store polls for us.
 struct VersionProjectLocalState: Equatable, Sendable {
-    /// Local branch names, most recently committed-to first (`AppStore.branchesByRecency(in:)`).
-    /// The order matters: it's the order `VersionBranchList` presents the surviving rows in.
-    var branches: [String] = []
-    /// Sessions with a branch, keyed by branch name; the most recently updated session wins a
-    /// branch two chats share. Also the filter for the branch list: a branch nobody's chat is on
-    /// isn't shown at all.
+    /// Sessions with a branch, keyed by branch name; the most recently updated session wins when
+    /// two chats share a branch. This joins an open PR back to its originating chat.
     var links: [String: VersionSessionLink] = [:]
     /// The same sessions keyed by the PR number they persisted when they opened one — same
     /// newest-first precedence as `links`, so the two dictionaries never disagree about which
     /// session wins. Lets a PR whose head branch was renamed still join back to its chat.
     var numberLinks: [Int: VersionSessionLink] = [:]
-    var defaultBranch: String = ""
-    /// The checkout's forge identity, fetched alongside branches/sessions — `nil` for a remote-less
-    /// checkout, and read only when there's no GitHub snapshot (see `projectCaption`).
-    var forgeRepoID: ForgeRepoID? = nil
 }
 
 /// One pull-request row, resolved down to exactly what the view draws.
@@ -166,60 +154,11 @@ private struct VersionAttentionRow: Identifiable {
     var id: String { "version.attention.\(pullRequest.root).\(pullRequest.pull.number)" }
 }
 
-/// One branch row. Present for every checkout, GitHub or not — this is the tab's floor.
-struct VersionBranchRow: Identifiable {
-    var root: String
-    /// The project this branch lives in — what the row's Delete action needs to reach git.
-    var projectID: ProjectID
-    var name: String
-    var isDefault: Bool
-    var session: VersionSessionLink?
-
-    var id: String { "version.br.\(root).\(name)" }
-
-    func matches(_ query: SearchQuery) -> Bool {
-        query.isEmpty || query.matches(name) || query.matches(session?.title ?? "")
-    }
-}
-
-/// Which of a checkout's branches the tab lists, and in what order. Pure, like the grouping rules
-/// above, so both halves can be checked without a checkout.
-///
-/// A long-lived repo accumulates dozens of branches nobody is thinking about — a merged experiment
-/// from March is a git fact, not work in progress. The tab's job is to show what's live, and the
-/// thing that makes a branch live *here* is that one of this app's chats is on it, so that is the
-/// filter: the default branch as the section's anchor, plus every branch an active chat has
-/// checked out. Everything else is left to `git branch`.
-enum VersionBranchList {
-    /// Default branch first, then git's recency order untouched.
-    ///
-    /// The default is lifted out of the list rather than sorted against it: it anchors the section
-    /// (it's what every new worktree branches from), and on a repo where all the work happens on
-    /// side branches its own commit date would otherwise bury it mid-list.
-    static func order(_ recencyOrdered: [String], defaultBranch: String) -> [String] {
-        guard recencyOrdered.contains(defaultBranch) else { return recencyOrdered }
-        return [defaultBranch] + recencyOrdered.filter { $0 != defaultBranch }
-    }
-
-    /// The branches worth a row, in the order handed in: the default branch — always, however
-    /// stale, because it's the section's anchor and what every new chat cuts from — and every
-    /// branch in `withChats`.
-    ///
-    /// `withChats` is the branch set of the project's *unarchived* sessions (see
-    /// `VersionProjectLocalState.links`), so archiving a chat drops its branch out of the list
-    /// exactly as finishing the work should.
-    static func visible(
-        _ ordered: [String], defaultBranch: String, withChats: Set<String>
-    ) -> [String] {
-        ordered.filter { $0 == defaultBranch || withChats.contains($0) }
-    }
-}
-
 // MARK: - The tab
 
 struct VersionPanelView: View {
-    /// The sidebar omnisearch query. Filters rows by branch name, PR title, PR number, and the
-    /// title of the session on a branch; a project whose *name* matches keeps all of its rows.
+    /// The sidebar omnisearch query. Filters PR rows by title, number, branch, and linked-chat
+    /// title; a project whose *name* matches keeps all of its PRs.
     var query: String = ""
 
     @Environment(AppStore.self) private var store
@@ -244,13 +183,13 @@ struct VersionPanelView: View {
     @State private var attentionExpanded = true
 
     var body: some View {
-        if store.sidebarProjects.isEmpty {
-            note("empty", "No projects yet. Add one and its branches and pull requests "
-                + "appear here.")
+        let projects = store.sidebarProjects.filter(hasGitHub)
+        if projects.isEmpty {
+            note("empty", "No GitHub pull requests to show yet.")
                 .task(id: reloadKey) { await loadLocalStateIfNeeded() }
         } else {
             needsAttentionSection
-            ForEach(store.sidebarProjects, id: \.rowID) { project in
+            ForEach(projects, id: \.rowID) { project in
                 projectSection(project)
             }
         }
@@ -293,7 +232,7 @@ struct VersionPanelView: View {
         }
         .buttonStyle(.borderless).font(.caption).controlSize(.small)
         .disabled(refreshing)
-        .help("Re-read every project's branches and pull requests now")
+        .help("Re-read every project's pull requests now")
     }
 
     // MARK: Sections
@@ -377,15 +316,7 @@ struct VersionPanelView: View {
     @ViewBuilder
     private func projectSection(_ project: ProjectSummary) -> some View {
         let q = SearchQuery(query)
-        if project.isRemote {
-            // A peer Mac's project has no checkout on this machine, so there is no git state to
-            // show — say where it lives rather than rendering an empty, broken-looking section.
-            if q.isEmpty || q.matches(project.name) {
-                projectHeaderRow(
-                    project,
-                    caption: "Synced from \(project.hostLabel ?? "another Mac")")
-            }
-        } else if let full = store.project(project.id) {
+        if let full = store.project(project.id) {
             localSection(project, full, q)
         }
     }
@@ -395,59 +326,39 @@ struct VersionPanelView: View {
         _ project: ProjectSummary, _ full: Project, _ q: SearchQuery
     ) -> some View {
         let root = full.rootPath
-        // A snapshot exists only for a root whose remote resolved to github.com, so its presence —
-        // and nothing else — is what grows the pull-request half of the section.
-        let snapshot = store.githubSnapshot(root: root)
-        let state = localState[project.id]
-        // Matching the project's own name keeps its whole section, so a search can be used to
-        // isolate one repo rather than only to find one branch.
-        let wholeProject = !q.isEmpty && q.matches(project.name)
-        let prs = pullRequestRows(root: root, snapshot: snapshot, state: state)
-            .filter { wholeProject || $0.matches(q) }
-        let branches = branchRows(root: root, project: full, state: state)
-            .filter { wholeProject || $0.matches(q) }
-        if q.isEmpty || !prs.isEmpty || !branches.isEmpty {
-            projectHeaderRow(project, caption: projectCaption(snapshot: snapshot, state: state))
-            if let snapshot, let notice = GitHubAvailabilityNotice(snapshot.availability) {
-                sectionRow("banner-\(root)") {
-                    GitHubAvailabilityBanner(notice: notice).padding(.top, 4)
+        if let snapshot = store.githubSnapshot(root: root) {
+            let state = localState[project.id]
+            // Matching the project's own name keeps its whole section, so a search can be used to
+            // isolate one repo rather than only to find one pull request.
+            let wholeProject = !q.isEmpty && q.matches(project.name)
+            let prs = pullRequestRows(root: root, snapshot: snapshot, state: state)
+                .filter { wholeProject || $0.matches(q) }
+            if q.isEmpty || !prs.isEmpty {
+                projectHeaderRow(project, caption: projectCaption(snapshot))
+                if let notice = GitHubAvailabilityNotice(snapshot.availability) {
+                    sectionRow("banner-\(root)") {
+                        GitHubAvailabilityBanner(notice: notice).padding(.top, 4)
+                    }
                 }
-            }
-            ForEach(VersionGroup.allCases) { group in
-                let rows = prs.filter { $0.group == group }
-                if !rows.isEmpty {
-                    groupTitle(
-                        root: root, id: group.rawValue, title: group.title,
-                        count: rows.count, help: group.help)
-                    ForEach(rows) { pullRequestRow($0) }
+                ForEach(VersionGroup.allCases) { group in
+                    let rows = prs.filter { $0.group == group }
+                    if !rows.isEmpty {
+                        groupTitle(
+                            root: root, id: group.rawValue, title: group.title,
+                            count: rows.count, help: group.help)
+                        ForEach(rows) { pullRequestRow($0) }
+                    }
                 }
-            }
-            if !branches.isEmpty {
-                groupTitle(
-                    root: root, id: "branches", title: "Chat branches", count: branches.count,
-                    help: "The default branch, plus every branch an active chat is working on")
-                ForEach(branches) { branchRow($0) }
-            }
-            if q.isEmpty, prs.isEmpty, branches.isEmpty {
-                note(
-                    "loading-\(root)",
-                    state == nil ? "Reading branches…" : "No chats on a branch in this checkout yet.")
+                if q.isEmpty, prs.isEmpty {
+                    note("empty-\(root)", "No open pull requests.")
+                }
             }
         }
     }
 
-    /// The project header's second line: the repo identity and how fresh the picture is, for a
-    /// GitHub root. A non-GitHub checkout with a resolved forge identity (Gitea, GitLab, …) gets a
-    /// quiet `owner/repo · host` line instead — no nagging, no CTA, just the same fact a GitHub
-    /// root shows. A checkout with no remote at all still gets nothing to say.
-    private func projectCaption(
-        snapshot: GitHubProjectSnapshot?, state: VersionProjectLocalState?
-    ) -> String? {
-        if let snapshot {
-            return "\(snapshot.repoID.fullName) · updated \(githubRelativeTime(snapshot.fetchedAt))"
-        }
-        guard let id = state?.forgeRepoID, !id.kind.supportsGitHubAPI else { return nil }
-        return "\(id.fullName) · \(id.host)"
+    /// The project header's second line: the GitHub repo identity and how fresh its picture is.
+    private func projectCaption(_ snapshot: GitHubProjectSnapshot) -> String {
+        "\(snapshot.repoID.fullName) · updated \(githubRelativeTime(snapshot.fetchedAt))"
     }
 
     // MARK: Row construction
@@ -543,30 +454,6 @@ struct VersionPanelView: View {
         return state.numberLinks[pull.number]
     }
 
-    /// The branch rows for a project: the default branch first, then the branches this app's
-    /// active chats are on, most recently changed first (`VersionBranchList`). The floor of the
-    /// tab: available from git and the session store alone, so a checkout with no forge at all
-    /// still has something true to show.
-    ///
-    /// Deliberately no ahead/behind counts — `AppStore.branchesByRecency(in:)` reads names only,
-    /// and a per-branch upstream walk is not something to run on every sidebar render. An
-    /// "Unpushed" group would be a claim this data can't support.
-    private func branchRows(
-        root: String, project: Project, state: VersionProjectLocalState?
-    ) -> [VersionBranchRow] {
-        guard let state, !state.branches.isEmpty else { return [] }
-        let fallback = project.defaultBranch.value
-        let defaultBranch = state.defaultBranch.isEmpty ? fallback : state.defaultBranch
-        let ordered = VersionBranchList.order(state.branches, defaultBranch: defaultBranch)
-        return VersionBranchList
-            .visible(ordered, defaultBranch: defaultBranch, withChats: Set(state.links.keys))
-            .map {
-                VersionBranchRow(
-                    root: root, projectID: project.id, name: $0, isDefault: $0 == defaultBranch,
-                    session: state.links[$0])
-            }
-    }
-
     // MARK: Rows
 
     /// Emitted flush to the list's content edge rather than through `sectionRow`'s 8pt inset: the
@@ -590,7 +477,7 @@ struct VersionPanelView: View {
             Button("Open Project", systemImage: "folder") { store.openProject(project.id) }
             Divider()
             // The tab's only other refresh sits on the attention block, which a machine with no
-            // GitHub checkout never shows — this keeps the branch re-read reachable there.
+            // GitHub checkout never shows — this keeps the PR refresh reachable there.
             Button("Refresh", systemImage: "arrow.clockwise") { refresh() }
                 .disabled(refreshing)
         }
@@ -685,8 +572,7 @@ struct VersionPanelView: View {
                 }
             }
         }
-        // Shares the 8pt column with the group title above it and the branch rows below it — see
-        // `VersionBranchRowView`.
+        // Matches the Sessions tab's chat-row inset beneath a project header.
         .padding(.vertical, 4).padding(.horizontal, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background {
@@ -755,12 +641,6 @@ struct VersionPanelView: View {
         }
     }
 
-    private func branchRow(_ item: VersionBranchRow) -> some View {
-        VersionBranchRowView(item: item, onDeleted: { reloadToken += 1 })
-            .sidebarPlainRow()
-            .id(item.id)
-    }
-
     private func helpText(_ item: VersionPRRow) -> String {
         var parts = ["#\(item.pull.number) \(item.pull.title)", item.group.help]
         if let session = item.session { parts.insert("Chat: \(session.title)", at: 1) }
@@ -769,8 +649,8 @@ struct VersionPanelView: View {
 
     // MARK: Chrome
 
-    /// A full-width row at the tab's 8pt content inset — banners, notes, and group bodies. Project
-    /// and section *titles* sit outside it, flush to the content edge (see `projectHeaderRow`).
+    /// A full-width row at the tab's 8pt content inset — banners and notes. Project and group
+    /// titles sit outside it, flush to the content edge (see `projectHeaderRow`).
     private func sectionRow(_ id: String, @ViewBuilder _ content: () -> some View) -> some View {
         content()
             .padding(.horizontal, 8)
@@ -779,17 +659,9 @@ struct VersionPanelView: View {
             .id("version.\(id)")
     }
 
+    /// A group's `TITLE n` line. It is flush with the project title, matching the Sessions tab.
     private func groupTitle(
         root: String, id: String, title: String, count: Int, help: String
-    ) -> some View {
-        groupTitle(root: root, id: id, title: title, count: count, help: help) { EmptyView() }
-    }
-
-    /// A group's `TITLE n` line, with an optional control parked at its right edge — the same shape
-    /// `SidebarPaneHeader` uses for its own trailing slot. Only the branch list fills it today.
-    private func groupTitle<Trailing: View>(
-        root: String, id: String, title: String, count: Int, help: String,
-        @ViewBuilder trailing: () -> Trailing
     ) -> some View {
         HStack(spacing: 4) {
             Text(title.uppercased())
@@ -797,9 +669,7 @@ struct VersionPanelView: View {
             Text("\(count)")
                 .font(.caption2).foregroundStyle(AppTheme.softTextDim)
             Spacer(minLength: 4)
-            trailing()
         }
-        .padding(.horizontal, 8)
         .padding(.top, 10).padding(.bottom, 1)
         .frame(maxWidth: .infinity, alignment: .leading)
         .help(help)
@@ -851,18 +721,14 @@ struct VersionPanelView: View {
         // so this costs nothing when signed out.
         if store.githubViewerLogin == nil { await store.refreshGitHubViewer() }
         var next: [ProjectID: VersionProjectLocalState] = [:]
-        for summary in store.sidebarProjects where !summary.isRemote {
+        for summary in store.sidebarProjects where hasGitHub(summary) {
             guard let project = store.project(summary.id) else { continue }
-            let branches = await store.branchesByRecency(in: project)
             let sessions = await store.sessions(for: project.id)
-            let forgeID = await store.forgeRepoID(root: project.rootPath)
             if Task.isCancelled { return }
             var links: [String: VersionSessionLink] = [:]
             var numberLinks: [Int: VersionSessionLink] = [:]
             // `sessions(for:)` is newest-first, so the first chat to claim a branch — or a PR
             // number — is the most recent one; an old archived chat never gets to name either.
-            // The `archived` filter is also what makes the branch list a list of *active* chats:
-            // `links` is the set `VersionBranchList.visible` keeps rows for.
             for session in sessions where !session.archived {
                 guard let branch = session.branch, !branch.isEmpty else { continue }
                 let link = VersionSessionLink(
@@ -873,9 +739,7 @@ struct VersionPanelView: View {
                     numberLinks[number] = link
                 }
             }
-            next[summary.id] = VersionProjectLocalState(
-                branches: branches, links: links, numberLinks: numberLinks,
-                defaultBranch: project.defaultBranch.value, forgeRepoID: forgeID)
+            next[summary.id] = VersionProjectLocalState(links: links, numberLinks: numberLinks)
         }
         guard generation == loadGeneration else { return }
         localState = next
@@ -891,7 +755,7 @@ struct VersionPanelView: View {
                 .map(\.project.rootPath)
                 .filter { store.githubIsAvailable(root: $0) }
             for root in roots { await store.refreshGitHub(root: root) }
-            // Bumped even with no GitHub root — this button also re-reads branches and sessions.
+            // Also re-read session links, so PR rows keep their originating-chat labels current.
             reloadToken += 1
             refreshing = false
         }
@@ -902,112 +766,6 @@ struct VersionPanelView: View {
 private func copyToPasteboard(_ string: String) {
     NSPasteboard.general.clearContents()
     NSPasteboard.general.setString(string, forType: .string)
-}
-
-/// One local-branch row.
-///
-/// Its own view rather than another builder on the tab because the delete confirmation is per-row
-/// state: a single dialog hoisted onto `VersionPanelView` would be evaluated by every branch row at
-/// once, and hanging it on the header row instead would put it on a row the sidebar List is free to
-/// recycle away the moment the user scrolls to the branch they right-clicked.
-private struct VersionBranchRowView: View {
-    let item: VersionBranchRow
-    /// Bumps the tab's reload token so the list re-reads git after a branch goes.
-    let onDeleted: @MainActor () -> Void
-
-    @Environment(AppStore.self) private var store
-
-    /// Which question is on screen. Two steps rather than one: `git branch -d` refuses a branch
-    /// whose commits aren't merged anywhere, and only then is the user asked to force it — so
-    /// nobody is offered "this destroys commits" for the ordinary case where it doesn't.
-    private enum Confirmation { case delete, force }
-
-    @State private var confirming: Confirmation?
-    @State private var deleting = false
-
-    var body: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "arrow.triangle.branch")
-                .font(.caption).foregroundStyle(AppTheme.softText)
-            VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: 4) {
-                    Text(item.name)
-                        .font(.callout).lineLimit(1).truncationMode(.middle)
-                    if item.isDefault { GitHubPill(text: "default") }
-                    Spacer(minLength: 0)
-                }
-                if let session = item.session {
-                    Text(session.title)
-                        .font(.caption2).foregroundStyle(AppTheme.softText).lineLimit(1)
-                }
-            }
-        }
-        // 8, not 6: everything under a project header — group titles, notes, banners, PR rows —
-        // starts on one column, and it's the same column the Sessions tab indents its chats to.
-        .padding(.vertical, 4).padding(.horizontal, 8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            // A branch with a chat on it opens that chat; a bare branch has nothing to open, so
-            // the tap does nothing rather than navigating somewhere arbitrary.
-            if let session = item.session { store.openSessionID = session.sessionID }
-        }
-        .contextMenu {
-            Button("Copy Branch Name", systemImage: "doc.on.doc") { copyToPasteboard(item.name) }
-            if !item.isDefault {
-                Divider()
-                Button(role: .destructive) {
-                    // Straight from the menu the dialog would never appear — see
-                    // `afterContextMenuDismissal`.
-                    afterContextMenuDismissal { confirming = .delete }
-                } label: {
-                    Label("Delete Branch…", systemImage: "trash")
-                }
-                .disabled(deleting)
-            }
-        }
-        .confirmationDialog(
-            confirming == .force
-                ? "“\(item.name)” isn't fully merged. Delete it anyway?"
-                : "Delete branch “\(item.name)”?",
-            isPresented: .init(
-                get: { confirming != nil }, set: { if !$0 { confirming = nil } }),
-            titleVisibility: .visible
-        ) {
-            let force = confirming == .force
-            Button(force ? "Delete Anyway" : "Delete Branch", role: .destructive) {
-                confirming = nil
-                delete(force: force)
-            }
-            Button("Cancel", role: .cancel) { confirming = nil }
-        } message: {
-            if confirming == .force {
-                Text("Its commits aren't on any other branch, so deleting it drops them.")
-            } else if let session = item.session {
-                Text("Deletes the local branch only — the remote copy is untouched. “\(session.title)” is on this branch, so git refuses while its worktree is checked out.")
-            } else {
-                Text("Deletes the local branch from this checkout. The remote copy, if there is one, is untouched.")
-            }
-        }
-    }
-
-    private func delete(force: Bool) {
-        guard !deleting, let project = store.project(item.projectID) else { return }
-        deleting = true
-        Task {
-            switch await store.deleteLocalBranch(item.name, in: project, force: force) {
-            case .deleted:
-                onDeleted()
-            case .notMerged:
-                // Ask again with the honest stakes. The dialog re-presents cleanly here because
-                // this lands a turn after the first one closed, not inside its dismissal.
-                confirming = .force
-            case .failed(let message):
-                store.lastError = message
-            }
-            deleting = false
-        }
-    }
 }
 
 /// The row's single composite state mark, in the same capsule metrics `GitHubChecksPill` and

@@ -557,9 +557,9 @@ struct RootView: View {
         projectTree
     }
 
-    /// The **Version** tab: each project's pull requests grouped by what they want from you, over
-    /// its local branches. Lives in `VersionPanelView` (like the Control tab's panel), which emits
-    /// its rows straight into this List.
+    /// The **Version** tab: GitHub projects' pull requests grouped by what they want from you.
+    /// Lives in `VersionPanelView` (like the Control tab's panel), which emits its rows straight
+    /// into this List.
     @ViewBuilder
     private var versionTab: some View {
         VersionPanelView(query: searchText)
