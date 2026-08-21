@@ -102,6 +102,58 @@ struct ClaudeTokenProxyTransportTests {
         #expect(String(decoding: body, as: UTF8.self) == "Service Unavailable")
     }
 
+    @Test func requestBeyondGatewayLimitReturnsStructured413() async throws {
+        var limits = ClaudeTokenProxy.LimitPolicy.phase1
+        // Force the rejection in ControlSocketHTTPHandler, before the proxy handler sees a body.
+        // This was formerly a bare socket close, which Claude could misreport as auth or exit 1.
+        limits.transport.maximumRequestBytes = 512
+        let proxy = ClaudeTokenProxy(
+            tokenProvider: { "fresh" },
+            upstream: { _ in
+                throw TestFailure("oversized request reached upstream")
+            },
+            limitPolicy: limits)
+        let port = try await proxy.start()
+        defer { Task { await proxy.stop() } }
+
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/messages")!)
+        request.httpMethod = "POST"
+        request.httpBody = Data(repeating: 0x41, count: 1024)
+        let (body, response) = try await URLSession.shared.data(for: request)
+
+        #expect((response as? HTTPURLResponse)?.statusCode == 413)
+        let error = try JSONSerialization.jsonObject(with: body) as? [String: Any]
+        let detail = error?["error"] as? [String: Any]
+        #expect(detail?["type"] as? String == "request_too_large")
+        #expect(detail?["message"] as? String == ClaudeTokenProxy.requestTooLargeMessage)
+    }
+
+    @Test func requestBeyondProxyBodyLimitReturnsStructured413() async throws {
+        var limits = ClaudeTokenProxy.LimitPolicy.phase1
+        // Leave the outer transport ample headroom so this exercises the proxy's own declared-body
+        // guard. Both size boundaries must produce the same response.
+        limits.maximumRequestBodyBytes = 64
+        let proxy = ClaudeTokenProxy(
+            tokenProvider: { "fresh" },
+            upstream: { _ in
+                throw TestFailure("oversized request reached upstream")
+            },
+            limitPolicy: limits)
+        let port = try await proxy.start()
+        defer { Task { await proxy.stop() } }
+
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/messages")!)
+        request.httpMethod = "POST"
+        request.httpBody = Data(repeating: 0x42, count: 1024)
+        let (body, response) = try await URLSession.shared.data(for: request)
+
+        #expect((response as? HTTPURLResponse)?.statusCode == 413)
+        let error = try JSONSerialization.jsonObject(with: body) as? [String: Any]
+        let detail = error?["error"] as? [String: Any]
+        #expect(detail?["type"] as? String == "request_too_large")
+        #expect(detail?["message"] as? String == ClaudeTokenProxy.requestTooLargeMessage)
+    }
+
     #if canImport(Darwin)
     /// Regression: `URLSessionTask.suspend()` is asynchronous, so CFNetwork keeps delivering
     /// `didReceive` callbacks it already read after the bridge suspends the task. The old bridge

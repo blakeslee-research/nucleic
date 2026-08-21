@@ -168,7 +168,8 @@ public actor ClaudeTokenProxy {
                 outputLowWatermark: 1024 * 1024,
                 headerIdleTimeout: .seconds(15),
                 bodyIdleTimeout: .seconds(90),
-                outputIdleTimeout: .seconds(90)),
+                outputIdleTimeout: .seconds(90),
+                requestTooLargeResponse: ClaudeTokenProxy.requestTooLargeResponse),
             maximumRequestBodyBytes: 32 * 1024 * 1024,
             maximumBufferedInputBytes: 64 * 1024 * 1024,
             upstreamHeaderDeadline: .seconds(30),
@@ -203,6 +204,11 @@ public actor ClaudeTokenProxy {
             await Self.writeSimpleResponse(400, "Bad Request", to: writer)
             return
         }
+        guard request.body.count <= limitPolicy.maximumRequestBodyBytes else {
+            await Self.writeRejectionResponse(
+                limitPolicy.transport.requestTooLargeResponse, to: writer)
+            return
+        }
         // Overwrite Authorization with a broker-fresh bearer. When the broker has no token (API-key
         // mode / signed out) leave whatever the client sent, so an `ANTHROPIC_API_KEY` path is
         // untouched. `x-api-key` (API-key auth) is likewise left as the client set it.
@@ -235,7 +241,8 @@ public actor ClaudeTokenProxy {
         if let declaredBodyBytes,
             declaredBodyBytes < 0 || declaredBodyBytes > limitPolicy.maximumRequestBodyBytes
         {
-            try? await Self.writeSimpleResponse(400, "Bad Request", to: writer)
+            try? await Self.writeRejectionResponse(
+                limitPolicy.transport.requestTooLargeResponse, to: writer)
             await writer.finish(close: true)
             return
         }
@@ -457,6 +464,32 @@ public actor ClaudeTokenProxy {
         await writer.write(body)
     }
 
+    private static func writeRejectionResponse(
+        _ response: ControlSocketRejectionResponse, to writer: ByteWriter
+    ) async {
+        var head = "HTTP/1.1 \(response.status) \(response.reason)\r\n"
+        head += "Content-Length: \(response.body.count)\r\n"
+        if let contentType = response.contentType { head += "Content-Type: \(contentType)\r\n" }
+        head += "Connection: close\r\n\r\n"
+        await writer.write(Data(head.utf8))
+        if !response.body.isEmpty { await writer.write(response.body) }
+    }
+
+    private static func writeRejectionResponse(
+        _ response: ControlSocketRejectionResponse, to writer: ControlSocketResponseWriter
+    ) async throws {
+        var headers = [
+            ("Content-Length", String(response.body.count)),
+            ("Connection", "close"),
+        ]
+        if let contentType = response.contentType {
+            headers.append(("Content-Type", contentType))
+        }
+        try await writer.writeHead(
+            status: response.status, reason: response.reason, headers: headers)
+        if !response.body.isEmpty { try await writer.writeBody(response.body) }
+    }
+
     /// Read from `reader` until the header terminator (`\r\n\r\n`), returning the header text (without
     /// the terminator) and any bytes already read past it (the start of the body). Nil on EOF first.
     private static func readUntilDoubleCRLF(_ reader: ByteReader) async -> (head: String, leftover: Data)? {
@@ -484,6 +517,7 @@ public actor ClaudeTokenProxy {
         case 400: return "Bad Request"
         case 401: return "Unauthorized"
         case 403: return "Forbidden"
+        case 413: return "Payload Too Large"
         case 429: return "Too Many Requests"
         case 500: return "Internal Server Error"
         case 502: return "Bad Gateway"
@@ -491,6 +525,18 @@ public actor ClaudeTokenProxy {
         default: return status < 400 ? "OK" : "Error"
         }
     }
+
+    static let requestTooLargeMessage =
+        "This chat request is too large. Shorten the message, attach large content as a file, "
+        + "or start a new chat, then try again."
+
+    private static let requestTooLargeResponse = ControlSocketRejectionResponse(
+        status: 413,
+        reason: "Payload Too Large",
+        contentType: "application/json",
+        body: (try? TranslationErrors.envelope(
+            status: 413,
+            message: requestTooLargeMessage).encodedData()) ?? Data())
 
     // MARK: - Live upstream (URLSession → api.anthropic.com)
 
