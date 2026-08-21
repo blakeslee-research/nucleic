@@ -31,7 +31,7 @@ enum SidebarMode: String, CaseIterable, Identifiable {
 
     var icon: String {
         switch self {
-        case .sessions: "bubble.left.and.text.bubble.right"
+        case .sessions: "square.3.layers.3d"
         case .version: "arrow.triangle.branch"
         case .control: "lock.shield"
         }
