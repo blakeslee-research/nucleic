@@ -163,6 +163,24 @@ struct GitHubServiceTests {
         #expect(snapshot.openPullRequests.first?.requestedReviewers?.map(\.login) == ["me"])
     }
 
+    /// The exact payload shape the Version tab's attention feed reads: GitHub's pull *list* carries
+    /// `assignees` alongside an empty `requested_reviewers`, so an assignment is knowable without a
+    /// per-PR request. Dropping it on the floor is what left "Needs Attention" empty.
+    @Test("A refresh preserves assignees from the pull list")
+    func preservesAssignees() async throws {
+        let recorder = Recorder()
+        let pull = Self.pullJSON(number: 7, updated: "2026-08-02T00:00:00Z")
+            .replacingOccurrences(
+                of: #""head""#,
+                with: #""assignees":[{"login":"me"}],"requested_reviewers":[],"head""#)
+        let service = Self.service(recorder, Self.router(pulls: Self.pullsJSON([pull])))
+
+        let snapshot = try #require(await service.refreshSnapshot(root: "/tmp/proj"))
+
+        #expect(snapshot.openPullRequests.first?.assignees?.map(\.login) == ["me"])
+        #expect(snapshot.openPullRequests.first?.requestedReviewers?.isEmpty == true)
+    }
+
     @Test("An older suspended refresh cannot replace a newer completed snapshot")
     func staleRefreshCannotOverwriteNewerSnapshot() async throws {
         let recorder = Recorder()

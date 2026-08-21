@@ -2312,12 +2312,14 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// nothing new (a repo doesn't change every minute), so an unconditional assignment would
     /// invalidate every observing view once a minute for nothing.
     public private(set) var githubSnapshots: [String: GitHubProjectSnapshot] = [:] {
-        didSet { githubRecomputeNeedsYourReviewBadgeCount() }
+        didSet { githubRecomputeNeedsAttentionBadgeCount() }
     }
 
-    /// Cached count for the Version-tab badge. Updated only when its GitHub inputs publish, rather
-    /// than scanning every project and pull request from `RootView.body`.
-    public private(set) var needsYourReviewBadgeCount: Int = 0
+    /// Cached count for the Version-tab badge: pull requests with a concrete next action for the
+    /// signed-in user, across every local project (`VersionGrouping.requiresAttention`). Updated
+    /// only when its GitHub inputs publish, rather than scanning every project and pull request
+    /// from `RootView.body`.
+    public private(set) var needsAttentionBadgeCount: Int = 0
 
     @ObservationIgnored private var githubPollTask: Task<Void, Never>?
     @ObservationIgnored private var hasAnyGitHubToken = false
@@ -2809,7 +2811,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// `refreshGitHubViewer()` succeeds, and cleared again by a failed lookup or a missing token.
     /// Lets Settings show "Signed in as <login>" without owning a `GitHubAPIClient` itself.
     public private(set) var githubViewerLogin: String? {
-        didSet { githubRecomputeNeedsYourReviewBadgeCount() }
+        didSet { githubRecomputeNeedsAttentionBadgeCount() }
     }
 
     /// Re-resolve `githubViewerLogin` from the stored token. Call from Settings' `.task` and after
@@ -2838,11 +2840,18 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         hasAnyGitHubToken = await GitHubCredentialStore.resolveToken().token != nil
     }
 
-    /// Port of the Version panel's `needsYourReview` grouping branch. `matchesLocalSession` is
-    /// deliberately false there and never participates in this first-precedence predicate.
-    private func githubRecomputeNeedsYourReviewBadgeCount() {
+    /// The Version tab's own `VersionGrouping.requiresAttention` rule, applied across every local
+    /// project — so the badge counts exactly the rows the tab's "Needs Attention" block lists.
+    /// Calling the shared rule rather than restating it is the point: this used to carry a
+    /// hand-written copy of one branch of it, and a copy is how the two came to disagree.
+    ///
+    /// `matchesLocalSession` is `false` because resolving it means an async session join that has
+    /// no business running from a `didSet`. It only ever widens `isOwn`, which is already true for
+    /// a PR the viewer authored or was assigned, so the most this can miss is a blocked PR that is
+    /// someone else's, unassigned, and checked out locally — which the tab itself still shows.
+    private func githubRecomputeNeedsAttentionBadgeCount() {
         guard let viewer = githubViewerLogin, !viewer.isEmpty else {
-            needsYourReviewBadgeCount = 0
+            needsAttentionBadgeCount = 0
             return
         }
         var total = 0
@@ -2851,26 +2860,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                   let snapshot = githubSnapshots[project.rootPath]
             else { continue }
             for pull in snapshot.openPullRequests {
-                let reviews = snapshot.reviews(forPR: pull.number)
-                let hasVerdict = (reviews?.approved ?? 0) > 0
-                    || (reviews?.changesRequested ?? 0) > 0
-                let requested = pull.requestedReviewers
-                let viewerWasRequested = requested?.contains {
-                    $0.login.caseInsensitiveCompare(viewer) == .orderedSame
-                } ?? false
-                let fallbackNeedsReview: Bool
-                if requested == nil, let author = pull.user?.login {
-                    fallbackNeedsReview = author.caseInsensitiveCompare(viewer) != .orderedSame
-                } else {
-                    fallbackNeedsReview = false
-                }
-                if (viewerWasRequested || fallbackNeedsReview),
-                   !(pull.draft ?? false), !(pull.merged ?? false), !hasVerdict {
-                    total += 1
-                }
+                let facts = VersionPRFacts(
+                    pull: pull,
+                    checks: snapshot.checks(forPR: pull.number),
+                    reviews: snapshot.reviews(forPR: pull.number),
+                    matchesLocalSession: false)
+                if VersionGrouping.requiresAttention(facts, viewer: viewer) { total += 1 }
             }
         }
-        needsYourReviewBadgeCount = total
+        needsAttentionBadgeCount = total
     }
 
     /// The checkout roots worth polling: every active project, de-duplicated (two projects can
@@ -5083,7 +5081,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             try await database.saveProject(project)
             await loadProjects()
             if archived { autoshipPRSuggestions.removeAll(projectID: id) }
-            githubRecomputeNeedsYourReviewBadgeCount()
+            githubRecomputeNeedsAttentionBadgeCount()
             // The active-project set changed, and the session list only covers active
             // projects — push the refreshed list so viewers drop (or regain) this
             // project's sessions without waiting for a reconnect.
@@ -5181,7 +5179,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 }
             }
             await loadProjects()
-            githubRecomputeNeedsYourReviewBadgeCount()
+            githubRecomputeNeedsAttentionBadgeCount()
         } catch {
             lastError = "Delete project failed: \(error)"
         }

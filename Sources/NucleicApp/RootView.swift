@@ -583,7 +583,7 @@ struct RootView: View {
             SidebarModeSwitcher(
                 mode: sidebarMode,
                 deadlocked: !store.deadlockedSessions.isEmpty,
-                needsReview: store.needsYourReviewBadgeCount
+                needsAttention: store.needsAttentionBadgeCount
             ) { selectMode($0) }
                 .padding(.top, 2).padding(.bottom, 8)
         }

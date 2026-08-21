@@ -20,111 +20,15 @@ import NucleicCore
 //     scalar `VersionPRFacts`, not in a view body — the view only decides what to draw. That keeps
 //     the interesting half testable without a `GitHubPullRequest` (which is `Decodable`-only and
 //     has no public memberwise init) and lets `RootView` reuse the same rule for the tab badge.
+//     The grouping half of that lives in `NucleicCore/Git/VersionGrouping.swift`, because
+//     `AppStore` computes the badge from it; the chip half — the part that needs a glyph and a
+//     role — stays here.
 //
 // Like the other tabs, this one owns the whole column and emits ordinary List rows into its own
 // carousel list (`RootView.tabList(_:)`) — never its own ScrollView — and prefixes every row
 // identity with `version` so nothing collides with the Sessions or Control rows beside it.
 
-// MARK: - Grouping model (pure)
-
-/// Where one pull request sits in the Version tab, in the order the groups are shown. The order is
-/// "what does this want from me": something to review, something handed back, something to land,
-/// then everything else still moving.
-enum VersionGroup: String, CaseIterable, Identifiable, Sendable {
-    case needsYourReview
-    case returnedToYou
-    case readyToMerge
-    case inFlight
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .needsYourReview: "Needs your review"
-        case .returnedToYou: "Returned to you"
-        case .readyToMerge: "Ready to merge"
-        case .inFlight: "In flight"
-        }
-    }
-
-    var help: String {
-        switch self {
-        case .needsYourReview:
-            return "Open pull requests someone else opened that nobody has reviewed yet"
-        case .returnedToYou:
-            return "Your pull requests with changes requested, failing checks, or conflicts"
-        case .readyToMerge:
-            return "Approved, no conflicts, and checks are green (or the repo has none)"
-        case .inFlight:
-            return "Everything else still open — drafts, checks running, waiting on others"
-        }
-    }
-}
-
-/// The scalar facts about one pull request that the grouping and chip rules actually read.
-///
-/// Deliberately a plain value rather than the API model: `GitHubPullRequest` decodes from the wire
-/// and exposes no memberwise init, so a test could never build the interesting cases. Everything
-/// here is either a `Bool` or a publicly-constructible summary, so the rules below can be exercised
-/// directly.
-///
-/// The two optionals carry a real distinction: the poll fetches checks and reviews only for the ten
-/// most recently updated PRs, so `nil` means **not fetched**, never "none". No rule may read `nil`
-/// as a verdict.
-struct VersionPRFacts: Equatable, Sendable {
-    var number: Int
-    var isDraft: Bool = false
-    var isMerged: Bool = false
-    /// The PR author's login, when the list carried a user.
-    var authorLogin: String? = nil
-    /// GitHub accounts explicitly requested to review this PR. `nil` means an older or incomplete
-    /// list payload did not include the field; an empty array means GitHub reported no requests.
-    var requestedReviewerLogins: [String]? = nil
-    /// Latest-verdict-per-reviewer tallies, or `nil` when this PR's reviews weren't fetched.
-    var reviews: GitHubReviewSummary? = nil
-    /// CI rollup, or `nil` when this PR's checks weren't fetched.
-    var checks: GitHubCheckSummary? = nil
-    /// GitHub's `mergeable_state` — only `dirty` is read here, as the conflict signal.
-    var mergeableState: String? = nil
-    /// Whether this PR's head branch is checked out by one of the project's local sessions.
-    var matchesLocalSession: Bool = false
-
-    /// A merge conflict against the base branch.
-    var hasConflicts: Bool { mergeableState?.lowercased() == "dirty" }
-    /// CI reported a failure. `nil` checks (not fetched) are never "failing".
-    var checksFailing: Bool { checks?.state == .failing }
-    /// Someone is blocking the merge.
-    var changesRequested: Bool { (reviews?.changesRequested ?? 0) > 0 }
-    /// Approved and nobody blocking.
-    var isApproved: Bool { (reviews?.approved ?? 0) > 0 && !changesRequested }
-    /// Whether anyone has recorded a real verdict (approval or block) yet. `false` when reviews
-    /// weren't fetched — an unknown review state is not "reviewed".
-    var hasVerdict: Bool {
-        guard let reviews else { return false }
-        return reviews.approved > 0 || reviews.changesRequested > 0
-    }
-}
-
-extension VersionPRFacts {
-    /// Fold a list PR plus its (possibly missing) checks/reviews into the scalar facts.
-    init(
-        pull: GitHubPullRequest,
-        checks: GitHubCheckSummary?,
-        reviews: GitHubReviewSummary?,
-        matchesLocalSession: Bool
-    ) {
-        self.init(
-            number: pull.number,
-            isDraft: pull.draft ?? false,
-            isMerged: pull.merged ?? false,
-            authorLogin: pull.user?.login,
-            requestedReviewerLogins: pull.requestedReviewers?.map(\.login),
-            reviews: reviews,
-            checks: checks,
-            mergeableState: pull.mergeableState,
-            matchesLocalSession: matchesLocalSession)
-    }
-}
+// MARK: - Row state chip
 
 /// The single composite state mark a row carries. One chip per row, never a row of competing
 /// badges — the group header already says what the PR wants, and the checks pill (when shown) adds
@@ -142,78 +46,10 @@ struct VersionStateChip: Equatable, Sendable {
     var kind: Kind
 }
 
-/// The Version tab's state rules, as pure functions over `VersionPRFacts`.
-enum VersionGrouping {
-    /// Which group a pull request belongs in, given the signed-in GitHub login (`nil` when the
-    /// viewer identity hasn't resolved).
-    ///
-    /// Precedence, first match wins:
-    ///
-    ///  1. **Needs your review** — the viewer is known, the PR is open, not a draft, GitHub
-    ///     explicitly requested the viewer as a reviewer, and no reviewer has recorded a verdict.
-    ///     Older or incomplete list payloads lack requested reviewers, so only in that `nil` case
-    ///     does the tab retain the conservative fallback: an untouched PR opened by someone else.
-    ///     With no viewer identity the group is suppressed entirely and the tab never guesses that
-    ///     something is waiting on you.
-    ///  2. **Returned to you** — yours (see `isOwn`), not a draft, and blocked: changes requested,
-    ///     checks failing, or a conflict with the base.
-    ///  3. **Ready to merge** — not a draft, approved with nobody blocking, no conflict, and checks
-    ///     are *known* to be green or absent. Unknown checks (outside the poll's detail budget)
-    ///     never read as ready.
-    ///  4. **In flight** — everything else: drafts, checks still running, others' PRs already under
-    ///     review, and approved PRs whose CI we haven't fetched.
-    static func group(_ facts: VersionPRFacts, viewer: String?) -> VersionGroup {
-        // A PR that just merged is never actionable — the group rules below all describe
-        // something the viewer might still do, and none of them apply once the merge landed.
-        if facts.isMerged { return .inFlight }
-        if let viewer, !viewer.isEmpty, !facts.isDraft, !facts.isMerged, !facts.hasVerdict {
-            if let requested = facts.requestedReviewerLogins {
-                if requested.contains(where: {
-                    $0.caseInsensitiveCompare(viewer) == .orderedSame
-                }) {
-                    return .needsYourReview
-                }
-            } else if let author = facts.authorLogin,
-                      author.caseInsensitiveCompare(viewer) != .orderedSame {
-                return .needsYourReview
-            }
-        }
-        if isOwn(facts, viewer: viewer), !facts.isDraft,
-           facts.changesRequested || facts.checksFailing || facts.hasConflicts {
-            return .returnedToYou
-        }
-        if !facts.isDraft, facts.isApproved, !facts.hasConflicts,
-           let state = facts.checks?.state, state == .passing || state == .none {
-            return .readyToMerge
-        }
-        return .inFlight
-    }
-
-    /// Whether this PR belongs in the Version tab's cross-project "Needs Attention" block.
-    /// These are the three states with a concrete next action for the signed-in user: review a
-    /// teammate's untouched PR, respond to a PR that came back, or merge an approved PR. Drafts,
-    /// pending CI, and other waiting states remain visible under their project without competing
-    /// for attention in the cross-project feed.
-    static func requiresAttention(_ facts: VersionPRFacts, viewer: String?) -> Bool {
-        switch group(facts, viewer: viewer) {
-        case .needsYourReview, .returnedToYou, .readyToMerge:
-            return true
-        case .inFlight:
-            return false
-        }
-    }
-
-    /// Whether this PR counts as the user's own work. True when a local session is on its head
-    /// branch, or the viewer opened it — and, when the viewer identity hasn't resolved at all,
-    /// true by default: on a single-user machine treating the repo's PRs as yours is the useful
-    /// reading, and it's the same assumption that suppresses "Needs your review" in that state.
-    static func isOwn(_ facts: VersionPRFacts, viewer: String?) -> Bool {
-        if facts.matchesLocalSession { return true }
-        guard let viewer, !viewer.isEmpty else { return true }
-        guard let author = facts.authorLogin else { return true }
-        return author.caseInsensitiveCompare(viewer) == .orderedSame
-    }
-
+/// The Version tab's chip rules. The grouping half of `VersionGrouping` lives in NucleicCore, where
+/// `AppStore` can reach it for the sidebar badge; these two need a glyph and a role, which nothing
+/// outside the app has any use for.
+extension VersionGrouping {
     /// The one composite chip for a row. Precedence — merged, draft, conflicts, changes requested,
     /// checks failing, approved, then plain "Needs review". A blocking human verdict outranks CI
     /// (a red build on a PR someone already sent back is the smaller news), and draft outranks both
@@ -475,7 +311,7 @@ struct VersionPanelView: View {
         }
         let open = snapshots.reduce(0) { $0 + $1.openPullRequests.count }
         var bits = ["\(open) open PR\(open == 1 ? "" : "s")"]
-        let needs = Self.needsYourReviewCount(store)
+        let needs = Self.needsAttentionCount(store)
         if needs > 0 { bits.append("\(needs) need\(needs == 1 ? "s" : "") you") }
         if let newest = snapshots.map(\.fetchedAt).max() {
             bits.append("updated \(githubRelativeTime(newest))")
@@ -504,6 +340,12 @@ struct VersionPanelView: View {
     /// The Version tab's analogue of Sessions ▸ Recent: active PRs from every local GitHub
     /// checkout that have a clear next action. They deliberately remain in their normal project
     /// groups too; the top block is a cross-project inbox, not a different source of truth.
+    ///
+    /// Shown whenever some project actually is a GitHub repo, empty or not. It used to disappear
+    /// with its rows, which made an empty inbox indistinguishable from a broken one — the section
+    /// simply wasn't there, and nothing on screen said whether that meant "you're clear" or "this
+    /// never ran". An empty state here is not the nag rule 1 forbids: it appears only on machines
+    /// that have a GitHub root, and it says something true about one.
     @ViewBuilder
     private var needsAttentionSection: some View {
         let q = SearchQuery(query)
@@ -511,7 +353,7 @@ struct VersionPanelView: View {
         let rows = q.isEmpty ? allRows : allRows.filter {
             q.matches($0.projectName) || $0.pullRequest.matches(q)
         }
-        if !allRows.isEmpty {
+        if !allRows.isEmpty || hasGitHubProject {
             // A search is an explicit request to see matching PRs, just as it opens Sessions ▸ Recent.
             let showingRows = attentionExpanded || !q.isEmpty
             Button {
@@ -543,8 +385,9 @@ struct VersionPanelView: View {
             if showingRows {
                 if rows.isEmpty {
                     sectionRow("attention.empty") {
-                        Text("No matching pull requests need attention.")
+                        Text(attentionEmptyText(searching: !q.isEmpty))
                             .font(.caption).foregroundStyle(AppTheme.softText)
+                            .fixedSize(horizontal: false, vertical: true)
                             .padding(.bottom, 4)
                     }
                 } else {
@@ -714,10 +557,33 @@ struct VersionPanelView: View {
     }
 
     private func attentionSummary(_ rows: [VersionAttentionRow]) -> String {
+        guard !rows.isEmpty else {
+            // "0 pull requests in 0 projects" is arithmetic, not news. Say the state instead.
+            return store.githubViewerLogin == nil ? "GitHub account not resolved" : "You're all clear"
+        }
         let projects = Set(rows.map(\.projectName)).count
         let requestWord = rows.count == 1 ? "pull request" : "pull requests"
         let projectWord = projects == 1 ? "project" : "projects"
         return "\(rows.count) \(requestWord) in \(projects) \(projectWord)"
+    }
+
+    /// Why the block is empty. The signed-out case is the one worth naming: every rule that puts a
+    /// PR here — review requested, assigned to you, returned to you — is keyed on the viewer's
+    /// login, so with no login resolved the inbox is empty by construction rather than by fact,
+    /// and saying "you're all clear" would be a claim the app can't make.
+    private func attentionEmptyText(searching: Bool) -> String {
+        if searching { return "No matching pull requests need attention." }
+        if store.githubViewerLogin == nil {
+            return "Sign in to GitHub in Settings ▸ Git to see the pull requests waiting on you."
+        }
+        return "Nothing is waiting on you right now."
+    }
+
+    /// Whether any project on this machine is a GitHub checkout — a snapshot existing is exactly
+    /// that (see rule 1 at the top of this file), and it's what decides whether the attention block
+    /// has anything it could ever say.
+    private var hasGitHubProject: Bool {
+        localProjects.contains { store.githubSnapshot(root: $0.project.rootPath) != nil }
     }
 
     /// Join a PR back to the chat that produced it: head branch first (the durable fact, and the
@@ -1138,29 +1004,16 @@ struct VersionPanelView: View {
     }
 
     /// How many pull requests are waiting on the signed-in user across every local project — the
-    /// count `RootView` puts on the Version segment.
+    /// count `RootView` puts on the Version segment, and the same rows the "Needs Attention" block
+    /// above lists.
     ///
-    /// Uses the same `VersionGrouping.group` rule the tab does, with `matchesLocalSession: false`:
-    /// that flag never affects the needs-your-review branch of the rule, so the badge and the group
-    /// always agree without this having to await the async session join. Zero whenever the viewer
-    /// identity is unresolved — the badge never guesses.
-    static func needsYourReviewCount(_ store: AppStore) -> Int {
-        guard let viewer = store.githubViewerLogin, !viewer.isEmpty else { return 0 }
-        var total = 0
-        for summary in store.sidebarProjects where !summary.isRemote {
-            guard let project = store.project(summary.id),
-                  let snapshot = store.githubSnapshot(root: project.rootPath)
-            else { continue }
-            for pull in snapshot.openPullRequests {
-                let facts = VersionPRFacts(
-                    pull: pull,
-                    checks: snapshot.checks(forPR: pull.number),
-                    reviews: snapshot.reviews(forPR: pull.number),
-                    matchesLocalSession: false)
-                if VersionGrouping.group(facts, viewer: viewer) == .needsYourReview { total += 1 }
-            }
-        }
-        return total
+    /// The store computes it (`AppStore.needsAttentionBadgeCount`) from the same
+    /// `VersionGrouping.requiresAttention` verdict this tab groups by, cached against its GitHub
+    /// inputs rather than rescanned from a view body. Named here so the header line and the badge
+    /// read one number through one door, and zero whenever the viewer identity is unresolved: the
+    /// badge never guesses.
+    static func needsAttentionCount(_ store: AppStore) -> Int {
+        store.needsAttentionBadgeCount
     }
 
 }

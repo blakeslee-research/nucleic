@@ -58,9 +58,11 @@ struct SidebarModeSwitcher: View {
     /// A wait-for cycle the lock queue can't clear itself — lights the Control segment amber.
     var deadlocked: Bool
     /// Pull requests waiting on the signed-in user across every project — the count the Version
-    /// segment carries as a badge. `0` (the default, and what an unresolved GitHub identity always
-    /// yields) shows nothing at all: the segment never wears an empty circle.
-    var needsReview: Int = 0
+    /// segment carries as a badge, and the same set the tab's "Needs Attention" block lists: a
+    /// review requested of you, a PR handed back, one ready to land, one assigned to you. `0` (the
+    /// default, and what an unresolved GitHub identity always yields) shows nothing at all: the
+    /// segment never wears an empty circle.
+    var needsAttention: Int = 0
     var onSelect: (SidebarMode) -> Void
 
     @Namespace private var pill
@@ -138,13 +140,13 @@ struct SidebarModeSwitcher: View {
             .animation(.easeInOut(duration: 0.35), value: alarm)
     }
 
-    /// The Version segment's review count. Sized like the pills in the tab below it (caption2 in a
-    /// tinted capsule) and capped at "9+", because the segment shares the column's width with two
+    /// The Version segment's attention count. Sized like the pills in the tab below it (caption2 in
+    /// a tinted capsule) and capped at "9+", because the segment shares the column's width with two
     /// others and a three-digit count would push the labels into truncation.
     @ViewBuilder
     private func badge(_ m: SidebarMode) -> some View {
-        if m == .version, needsReview > 0 {
-            Text(needsReview > 9 ? "9+" : "\(needsReview)")
+        if m == .version, needsAttention > 0 {
+            Text(needsAttention > 9 ? "9+" : "\(needsAttention)")
                 .font(.caption2.weight(.semibold))
                 .monospacedDigit()
                 .lineLimit(1).fixedSize()
@@ -167,8 +169,10 @@ struct SidebarModeSwitcher: View {
         case .sessions:
             return "Recent chats and every project's chats"
         case .version:
-            return needsReview > 0
-                ? "Branches and pull requests — \(needsReview) waiting on your review"
+            // "waiting on you", not "waiting on your review": the count covers everything the
+            // Needs Attention block does, and three of those four states aren't reviews.
+            return needsAttention > 0
+                ? "Branches and pull requests — \(needsAttention) waiting on you"
                 : "Branches, pull requests, and promotion"
         case .control:
             return deadlocked
