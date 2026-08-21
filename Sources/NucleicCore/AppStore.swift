@@ -1728,6 +1728,26 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// When the user last opened the feed — rows newer than this count as unread.
     public internal(set) var feedLastSeenAt: Date =
         UserDefaults.standard.object(forKey: "nucleic.feed.lastSeenAt") as? Date ?? .distantPast
+    /// The Sessions tab's sticky project order (`SidebarProjectOrder`): `ProjectSummary.rowID`s,
+    /// most-recently-active first, as last settled. Persisted so the sidebar reopens in the order
+    /// you left it rather than re-shuffling at every launch.
+    ///
+    /// It's `rowID` rather than the bare `ProjectID` for the same reason `ForEach` keys on it: a
+    /// migrated database can leave two Macs holding one id, and the origin qualifier keeps their
+    /// rows apart. Entries naming a project that's since gone are ignored when the order is
+    /// applied, so a stale or hand-edited value degrades instead of breaking the list.
+    public internal(set) var sidebarProjectOrder: [String] =
+        UserDefaults.standard.stringArray(forKey: AppStore.sidebarProjectOrderKey) ?? []
+    static let sidebarProjectOrderKey = "nucleic.sidebar.projectOrder"
+    /// Last activity per project as of the last refresh — see `projectActivity()`, which is what
+    /// fills it. Cached rather than recomputed on demand because `sessionsSidebarProjects` is read
+    /// from a view body on every frame while `projectActivity()` walks every project's chats
+    /// (peers' included); recomputing it there would put that walk on the render path. Being up to
+    /// `sidebarOrderRefreshInterval` stale costs nothing: the split it feeds is a 30-day cutoff.
+    public internal(set) var sidebarProjectActivity: [String: Date] = [:]
+    /// Rate limit for `refreshSidebarProjectOrder` on the summary-ingest path.
+    static let sidebarOrderRefreshInterval: TimeInterval = 5
+    @ObservationIgnored var lastSidebarOrderRefresh: Date = .distantPast
     /// Per-session mesh-topic subscriptions (`nucleic_subscribe_topic`) — in-memory and
     /// session-scoped by design: coordination state that dies with the session, not durable
     /// mail. Entries for gone sessions are dropped lazily at delivery.
@@ -1829,7 +1849,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     var lastGossipedRoster: MeshRosterPush?
     /// Live presence of paired peer Macs, for the Settings peers list (mesh P4).
     public internal(set) var meshPeers: [PeerClient.PeerPresence] = [] {
-        didSet { refreshOpenRemoteSessionStatus() }
+        // A peer connecting or leaving adds or removes whole projects (and their chats' activity),
+        // so the Sessions tab's order is resettled here as well as on the ingest path.
+        didSet {
+            refreshOpenRemoteSessionStatus()
+            refreshSidebarProjectOrder()
+        }
     }
     /// The Hydrangea mesh diagnostics event log (MeshDiagnostics.swift): a capped in-memory ring
     /// of structural mesh events (peer churn, presence folds, dispatch/rebalance decisions,
@@ -1905,6 +1930,67 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             }
         }
         return items.sorted { $0.name < $1.name }
+    }
+
+    /// The Sessions tab's project order: `sidebarProjects` resequenced by activity, stickily
+    /// (`SidebarProjectOrder`). Sessions-tab only — the Version tab and the New Chat composer's
+    /// picker read `sidebarProjects` directly and stay alphabetical, because those are lookup
+    /// lists where a predictable A–Z beats recency.
+    ///
+    /// Cheap enough for a view body: it reads the two cached inputs and never promotes or walks
+    /// chats. Promotions land in the baseline separately (`refreshSidebarProjectOrder`), which is
+    /// what makes the order *stick* between refreshes rather than recomputing — and possibly
+    /// reversing — under the cursor.
+    public var sessionsSidebarProjects: [ProjectSummary] {
+        SidebarProjectOrder.arrange(
+            sidebarProjects, activity: sidebarProjectActivity, order: sidebarProjectOrder,
+            now: now())
+    }
+
+    /// Last activity per project, keyed by `ProjectSummary.rowID`: the newest `updatedAt` across
+    /// the chats that project actually shows. `updatedAt` (not `lastUserMessageAt`) is the signal,
+    /// so a project stays warm while an agent is working in it — the same field Recents sorts by.
+    ///
+    /// Reads through `summaries(for:)`, so a chat folded in from a peer Mac or a Hydrangea Cloud
+    /// runner counts toward the project it's folded under, exactly as the tree renders it.
+    func projectActivity() -> [String: Date] {
+        var activity: [String: Date] = [:]
+        for project in sidebarProjects {
+            if let newest = summaries(for: project).map(\.updatedAt).max() {
+                activity[project.rowID] = newest
+            }
+        }
+        return activity
+    }
+
+    /// Recompute the Sessions tab's project baseline, persisting it only when it actually moved.
+    ///
+    /// Called wherever the inputs change — projects loaded, peers connecting or leaving, and
+    /// (throttled) as summaries stream in. Only new activity can trigger a promotion, since the
+    /// rule compares two fixed timestamps, so nothing here needs to run on a timer.
+    func refreshSidebarProjectOrder() {
+        lastSidebarOrderRefresh = now()
+        let projects = sidebarProjects
+        let activity = projectActivity()
+        // Both writes are equality-gated: this runs on the streaming-ingest path, and an
+        // unconditional assignment to an `@Observable` property would invalidate the whole
+        // sidebar every few seconds whether or not anything about it had changed.
+        if activity != sidebarProjectActivity { sidebarProjectActivity = activity }
+        let order = SidebarProjectOrder.promoting(
+            projects, activity: activity, order: sidebarProjectOrder, now: now())
+        guard order != sidebarProjectOrder else { return }
+        sidebarProjectOrder = order
+        UserDefaults.standard.set(order, forKey: Self.sidebarProjectOrderKey)
+    }
+
+    /// The summary-ingest path's throttled entry point. `upsertSummary` runs for *every* streamed
+    /// agent event, and a refresh walks every project's chats — so it's rate-limited here rather
+    /// than run inline. A promotion showing up to `sidebarOrderRefreshInterval` late is invisible;
+    /// the gap it had to clear is an hour wide.
+    private func refreshSidebarProjectOrderIfDue() {
+        guard now().timeIntervalSince(lastSidebarOrderRefresh) >= Self.sidebarOrderRefreshInterval
+        else { return }
+        refreshSidebarProjectOrder()
     }
 
     /// This Mac's id for a project as `hostID` knows it, or `nil` if we don't hold that repo.
@@ -3251,6 +3337,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         projectDescriptorCache = projectDescriptorCache.filter { projectsByID[$0.key] != nil }
         // Mesh dispatch: the held-projects set changed — refresh the presence card (debounced).
         publishRunnerPresence()
+        // A project added, archived or deleted changes the Sessions tab's order outright.
+        refreshSidebarProjectOrder()
         // Keep the background image-update checker running across reloads (idempotent).
         startImageUpdateChecksIfNeeded()
     }
@@ -15951,6 +16039,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // Every worker status transition can change the only visible row for its Orchestra tree,
         // not just approvalRequested/approvalResolved events.
         refreshWorkerAttention(from: summary.id)
+        refreshSidebarProjectOrderIfDue()
     }
 
     /// Upsert many summaries in a single observable update (one re-render), so a batch
@@ -15971,6 +16060,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             announceChatCue(summary)
         }
         summaries = merged
+        refreshSidebarProjectOrderIfDue()
     }
 
     // MARK: - Sync server lifecycle (iPhone remote access)

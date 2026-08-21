@@ -659,7 +659,7 @@ struct RootView: View {
     /// List exactly as before — this is a `@ViewBuilder` split for legibility, not a container.
     @ViewBuilder
     private var projectTree: some View {
-        if store.sidebarProjects.isEmpty {
+        if store.sessionsSidebarProjects.isEmpty {
             Text("Add a project to begin").foregroundStyle(AppTheme.softText)
         }
         // Flat rows rather than `Section { } header: { }`: the macOS `.sidebar`
@@ -669,9 +669,12 @@ struct RootView: View {
         // sessions as its siblings keeps them flush to the column edge.
         //
         // One tree for the whole mesh (mesh session sync): `sidebarProjects` interleaves
-        // every connected peer Mac's projects with this Mac's, sorted by name, and
-        // `summaries(for:)` serves both origins — so a remote project renders through
-        // exactly these rows, differentiated only by its header's globe badge. Rows are
+        // every connected peer Mac's projects with this Mac's, and `summaries(for:)` serves
+        // both origins — so a remote project renders through exactly these rows,
+        // differentiated only by its header's globe badge. `sessionsSidebarProjects` is that
+        // list resequenced by activity: sticky, so projects you're switching between hold
+        // their places (`SidebarProjectOrder`). This tab only — the Version tab and the New
+        // Chat picker read `sidebarProjects` and stay alphabetical. Rows are
         // keyed origin-qualified (`rowID` / `sidebarRowID`): a moved session's local
         // tombstone and its live twin mirrored back from its new owner share a raw ID,
         // and duplicate `ForEach` IDs make SwiftUI bleed one row's content into the other.
@@ -679,7 +682,7 @@ struct RootView: View {
         // matching chats, and a project with no match at all drops out entirely.
         let query = SearchQuery(searchText)
         let searching = !query.isEmpty
-        ForEach(store.sidebarProjects, id: \.rowID) { project in
+        ForEach(store.sessionsSidebarProjects, id: \.rowID) { project in
             // While the project's repo is relocating, lock the whole block: its
             // sessions gray out and stop responding to taps/swipes.
             let isMoving = store.moveProgress(of: project.id) != nil
