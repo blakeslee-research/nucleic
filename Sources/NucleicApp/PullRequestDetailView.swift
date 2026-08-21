@@ -1638,9 +1638,12 @@ enum PullRequestPresentation {
     }
 
     /// GitHub's own `mergeable_state` word, spelled out; `nil` when GitHub didn't send one (it
-    /// only computes this for the single-PR endpoint, and asynchronously at that).
+    /// only computes this for the single-PR endpoint, and asynchronously at that), or when the PR
+    /// is closed. GitHub commonly reports `unknown` for a merged PR because there is no longer a
+    /// live mergeability calculation to display.
     static func mergeableStateDescription(_ pull: GitHubPullRequest) -> String? {
-        guard let state = pull.mergeableState?.lowercased(), !state.isEmpty else { return nil }
+        guard pull.merged != true, pull.isOpen,
+              let state = pull.mergeableState?.lowercased(), !state.isEmpty else { return nil }
         switch state {
         case "clean": return "GitHub: clean — no conflicts, requirements met."
         case "dirty": return "GitHub: conflicts with the base branch."
