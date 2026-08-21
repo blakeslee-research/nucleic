@@ -3463,8 +3463,8 @@ struct SessionDetailView: View {
             }
             .modifier(BoundedComposerReveal(maxHeight: max(0, maxHeight - composerChromeHeight)))
             // Keep the reveal slot at the composer's full width even when it has no child. Only
-            // its height can now change, so the outer glass grows straight upward instead of the
-            // request resolving from an intrinsic point into its final horizontal footprint.
+            // its width can now change, so a request resolves from the same horizontal footprint
+            // as the composer below it.
             .frame(maxWidth: .infinity, alignment: .bottom)
             // `BoundedComposerReveal` is a ScrollView, so it already clips cards moving through
             // this reveal viewport. An alpha mask here used to add an 8pt dissolve, but it also
@@ -3472,16 +3472,20 @@ struct SessionDetailView: View {
             // On Retina displays that texture was occasionally sampled between pixels, making
             // Workers and the other composer popups visibly softer than the composer below.
             .clipped()
+            // This is deliberately a zero-height layout slot. The popup is bottom-aligned into
+            // it, so it paints upward over the transcript immediately above the composer, but it
+            // never contributes height to this VStack. In particular, switching from an ordinary
+            // chat to one with an inherited approval must not reflow the branch/status row, queued
+            // pills, or any other composer chrome above the text entry.
+            .frame(height: 0, alignment: .bottom)
             composer
                 .layoutPriority(1)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
                     composerChromeHeight = height
                 }
         }
-        // The reveal viewport above already caps itself at `maxHeight - composerChromeHeight`.
-        // Keep the combined stack at that intrinsic total instead of wrapping it in another
-        // finite `frame(maxHeight:)`: that outer frame is vertically flexible and the ZStack's
-        // full-height proposal turns its ceiling into the idle height.
+        // The reveal viewport is an overlay rather than part of this stack's layout footprint;
+        // this stack's intrinsic height therefore remains exactly the stable composer chrome.
         .fixedSize(horizontal: false, vertical: true)
         .background(inactiveGlassScrim, in: .rect(cornerRadius: 16))
         .glassEffect(.regular.tint(composerGlassTint), in: .rect(cornerRadius: 16))

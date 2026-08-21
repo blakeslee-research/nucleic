@@ -59,15 +59,18 @@ struct ComposerRevealLayoutTests {
         #expect(abs(height - 128) < 0.5, "Expected a 128pt idle cluster, got \(height)pt")
     }
 
-    @Test func clusterCeilingStillCapsOversizedContent() async throws {
+    @Test func popupDoesNotChangeComposerChromeHeight() async throws {
         let root = VStack(spacing: 0) {
             Color.red
                 .frame(height: 900)
                 .modifier(BoundedComposerReveal(maxHeight: 464))
+                // Match the floating composer's reveal runway: the popup paints above the
+                // chrome without claiming vertical layout space from it.
+                .frame(height: 0, alignment: .bottom)
             Color.blue.frame(height: 128)
         }
         .fixedSize(horizontal: false, vertical: true)
         let height = try await measuredHeight(of: root)
-        #expect(abs(height - 592) < 0.5, "Expected a 592pt capped cluster, got \(height)pt")
+        #expect(abs(height - 128) < 0.5, "Expected stable 128pt composer chrome, got \(height)pt")
     }
 }
