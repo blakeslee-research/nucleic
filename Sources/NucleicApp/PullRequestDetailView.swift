@@ -548,7 +548,7 @@ struct PullRequestDetailView: View {
     }
 
     /// "New Chat" and its three intents. The chat is cut from the pull request's head branch and
-    /// ships back into it; the intent only picks what's waiting, unsent, in its composer.
+    /// ships back into it; a nonblank intent starts its generated prompt immediately.
     private func newChatMenu(_ pull: GitHubPullRequest) -> some View {
         Menu {
             ForEach(PullRequestChatPrompt.Intent.allCases) { intent in

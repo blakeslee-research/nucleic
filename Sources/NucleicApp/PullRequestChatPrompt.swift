@@ -1,12 +1,10 @@
 import Foundation
 import NucleicCore
 
-/// The opening draft for a chat started **for** a pull request.
+/// The opening prompt for a chat started **for** a pull request.
 ///
-/// Same contract as `PullRequestDetailView.chatHandoffQuote`, which seeds a chat from one review
-/// thread: plain Markdown that lands in the composer *unsent*, so the user reads and edits it
-/// before the agent ever runs. Pure and free of view state, so what the user is handed can be
-/// pinned by a test rather than eyeballed.
+/// Plain Markdown sent as the first message when a user starts a nonblank PR chat. Pure and free
+/// of view state, so what the agent is handed can be pinned by a test rather than eyeballed.
 enum PullRequestChatPrompt {
     /// What the user said they wanted the chat to do. The intent picks the closing instruction —
     /// the facts above it (which PR, which branches, which files) are the same either way, because
@@ -40,11 +38,11 @@ enum PullRequestChatPrompt {
     /// follows keeps the size of the change honest.
     static let fileListLimit = 20
 
-    /// Build the draft.
+    /// Build the opening prompt.
     ///
     /// - Parameters:
-    ///   - intent: which closing instruction to write. `.blank` returns an empty draft — the user
-    ///     asked for a chat on this branch, not for words in their composer.
+    ///   - intent: `.blank` returns an empty prompt and starts no turn; every other intent supplies
+    ///     the opening instruction for the new chat.
     ///   - pull: the pull request the chat is being started for.
     ///   - files: its changed files, when the caller already has the detail bundle. Empty is fine
     ///     and simply omits the manifest — the PR viewer's list snapshot has no file list, and

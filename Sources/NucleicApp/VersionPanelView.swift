@@ -773,8 +773,8 @@ struct VersionPanelView: View {
                 }
             }
             // The sidebar's entry into a chat *for* this pull request: the chat is cut from
-            // `head.ref` and ships back into it, and the intent picks what waits, unsent, in its
-            // composer. See `AppStore.newChatForPullRequest`.
+            // `head.ref` and ships back into it, and a nonblank intent starts its generated prompt
+            // immediately. See `AppStore.newChatForPullRequest`.
             Menu("New Chat for This PR") {
                 ForEach(PullRequestChatPrompt.Intent.allCases) { intent in
                     Button(intent.label, systemImage: intent.systemImage) {

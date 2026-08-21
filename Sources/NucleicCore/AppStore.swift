@@ -20908,9 +20908,9 @@ extension AppStore {
     /// - Parameters:
     ///   - root: the project checkout the pull request belongs to.
     ///   - pull: the pull request, as the caller already has it (a list snapshot is enough).
-    ///   - draft: builds the chat's opening composer draft, told whether the head branch was
-    ///     actually available (see below). Empty means open the chat with an empty composer.
-    ///     Never sent — it lands in the composer for the user to read and edit.
+    ///   - draft: builds the chat's opening prompt, told whether the head branch was actually
+    ///     available (see below). A nonempty prompt starts the chat immediately; empty leaves its
+    ///     composer blank.
     /// - Returns: the new chat's id, or `nil` with `lastError` set.
     @discardableResult
     public func newChatForPullRequest(
@@ -20935,8 +20935,9 @@ extension AppStore {
         let base = GitRef(headAvailable ? pull.head.ref : pull.base.ref)
 
         do {
+            let text = draft(headAvailable)
             let sessionID = try await createSession(
-                in: project, title: RandomName.generate(), base: base,
+                in: project, title: RandomName.generate(), prompt: text, base: base,
                 shipBranch: headAvailable ? pull.head.ref : nil)
             await mutateSession(sessionID) { controller in
                 await controller.setPullRequestInfo(
@@ -20944,8 +20945,6 @@ extension AppStore {
                     number: pull.number,
                     base: pull.base.ref)
             }
-            let text = draft(headAvailable)
-            if !text.isEmpty { pendingComposerDrafts[sessionID] = text }
             openSessionID = sessionID
             lastError = nil
             return sessionID
