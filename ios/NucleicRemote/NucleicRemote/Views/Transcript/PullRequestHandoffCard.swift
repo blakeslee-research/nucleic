@@ -34,8 +34,10 @@ struct PullRequestHandoffCard: View {
         }
         .padding(.horizontal, 12).padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(accent.opacity(0.06))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(accent.opacity(0.16), lineWidth: 1))
+        // Neutral rather than accent-tinted, matching the Mac card: a mid-gray at low opacity reads
+        // as near-black over the dark transcript and as the faintest gray over the light one.
+        .background(Color.gray.opacity(0.08))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.gray.opacity(0.18), lineWidth: 1))
         .clipShape(RoundedRectangle(cornerRadius: 8))
         // The whole card is the disclosure target — a chevron-sized tap area is too small here.
         .contentShape(Rectangle())
