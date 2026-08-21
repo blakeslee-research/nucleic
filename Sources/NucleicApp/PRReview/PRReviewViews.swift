@@ -289,7 +289,7 @@ struct PRReviewThreadView: View {
                             .foregroundStyle(palette.danger)
                     }
 
-                    if rootCommentID != nil {
+                    if !thread.isResolved, rootCommentID != nil {
                         TextEditor(text: $replyDraft)
                             .font(.system(size: 12))
                             .frame(minHeight: 54)
@@ -297,6 +297,7 @@ struct PRReviewThreadView: View {
                             .padding(4)
                             .background(AppTheme.surface, in: RoundedRectangle(cornerRadius: 6))
                             .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(AppTheme.hairline))
+                            .transition(.verticalExpandCollapse)
                     }
                     HStack(spacing: 8) {
                         Button(thread.isResolved ? "Unresolve" : "Resolve") {
@@ -304,9 +305,9 @@ struct PRReviewThreadView: View {
                         }
                         .buttonStyle(.bordered)
                         .disabled(working)
-                        if let additionalActions { additionalActions(thread) }
+                        if !thread.isResolved, let additionalActions { additionalActions(thread) }
                         Spacer()
-                        if let rootCommentID {
+                        if !thread.isResolved, let rootCommentID {
                             Text("⌘↵ reply").font(.caption2).foregroundStyle(.tertiary)
                             Button("Reply") { submitReply(commentID: rootCommentID) }
                                 .keyboardShortcut(.return, modifiers: .command)
@@ -327,6 +328,7 @@ struct PRReviewThreadView: View {
         .background(AppTheme.surface, in: RoundedRectangle(cornerRadius: 8))
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(AppTheme.hairline))
         .opacity(thread.isResolved ? 0.68 : 1)
+        .animation(ComposerMotion.layout(reduceMotion), value: thread.isResolved)
     }
 
     private var threadHeader: some View {
@@ -379,6 +381,28 @@ struct PRReviewThreadView: View {
             working = false
             if let failure { errorMessage = failure }
         }
+    }
+}
+
+private extension AnyTransition {
+    /// Keeps the reply field attached to the thread while its height opens and closes, instead of
+    /// sliding the full-size editor over the comments above it.
+    static var verticalExpandCollapse: AnyTransition {
+        .modifier(
+            active: VerticalExpandCollapseModifier(verticalScale: 0, opacity: 0),
+            identity: VerticalExpandCollapseModifier(verticalScale: 1, opacity: 1))
+    }
+}
+
+private struct VerticalExpandCollapseModifier: ViewModifier {
+    let verticalScale: CGFloat
+    let opacity: Double
+
+    func body(content: Content) -> some View {
+        content
+            .scaleEffect(x: 1, y: verticalScale, anchor: .top)
+            .opacity(opacity)
+            .clipped()
     }
 }
 
