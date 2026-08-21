@@ -150,6 +150,19 @@ struct GitHubServiceTests {
         #expect(await service.lastGood(root: "/tmp/proj") == snapshot)
     }
 
+    @Test("A refresh preserves requested reviewers from the pull list")
+    func preservesRequestedReviewers() async throws {
+        let recorder = Recorder()
+        let pull = Self.pullJSON(number: 7, updated: "2026-08-02T00:00:00Z")
+            .replacingOccurrences(
+                of: #""head""#, with: #""requested_reviewers":[{"login":"me"}],"head""#)
+        let service = Self.service(recorder, Self.router(pulls: Self.pullsJSON([pull])))
+
+        let snapshot = try #require(await service.refreshSnapshot(root: "/tmp/proj"))
+
+        #expect(snapshot.openPullRequests.first?.requestedReviewers?.map(\.login) == ["me"])
+    }
+
     @Test("An older suspended refresh cannot replace a newer completed snapshot")
     func staleRefreshCannotOverwriteNewerSnapshot() async throws {
         let recorder = Recorder()

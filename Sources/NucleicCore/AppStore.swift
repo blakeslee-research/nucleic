@@ -2854,8 +2854,17 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 let reviews = snapshot.reviews(forPR: pull.number)
                 let hasVerdict = (reviews?.approved ?? 0) > 0
                     || (reviews?.changesRequested ?? 0) > 0
-                if let author = pull.user?.login,
-                   author.caseInsensitiveCompare(viewer) != .orderedSame,
+                let requested = pull.requestedReviewers
+                let viewerWasRequested = requested?.contains {
+                    $0.login.caseInsensitiveCompare(viewer) == .orderedSame
+                } ?? false
+                let fallbackNeedsReview: Bool
+                if requested == nil, let author = pull.user?.login {
+                    fallbackNeedsReview = author.caseInsensitiveCompare(viewer) != .orderedSame
+                } else {
+                    fallbackNeedsReview = false
+                }
+                if (viewerWasRequested || fallbackNeedsReview),
                    !(pull.draft ?? false), !(pull.merged ?? false), !hasVerdict {
                     total += 1
                 }

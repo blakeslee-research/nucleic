@@ -21,6 +21,15 @@ struct VersionAttentionTests {
         #expect(VersionGrouping.requiresAttention(ready, viewer: "me"))
     }
 
+    @Test("Includes an explicit GitHub review assignment")
+    func includesRequestedReviewer() {
+        let assigned = VersionPRFacts(
+            number: 4, authorLogin: "teammate", requestedReviewerLogins: ["Me"])
+
+        #expect(VersionGrouping.group(assigned, viewer: "me") == .needsYourReview)
+        #expect(VersionGrouping.requiresAttention(assigned, viewer: "me"))
+    }
+
     @Test("Leaves waiting and non-actionable PRs in their project groups")
     func excludesInFlightStates() {
         let draft = VersionPRFacts(number: 1, isDraft: true, authorLogin: "me")

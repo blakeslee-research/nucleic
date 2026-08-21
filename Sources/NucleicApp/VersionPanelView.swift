@@ -77,6 +77,9 @@ struct VersionPRFacts: Equatable, Sendable {
     var isMerged: Bool = false
     /// The PR author's login, when the list carried a user.
     var authorLogin: String? = nil
+    /// GitHub accounts explicitly requested to review this PR. `nil` means an older or incomplete
+    /// list payload did not include the field; an empty array means GitHub reported no requests.
+    var requestedReviewerLogins: [String]? = nil
     /// Latest-verdict-per-reviewer tallies, or `nil` when this PR's reviews weren't fetched.
     var reviews: GitHubReviewSummary? = nil
     /// CI rollup, or `nil` when this PR's checks weren't fetched.
@@ -115,6 +118,7 @@ extension VersionPRFacts {
             isDraft: pull.draft ?? false,
             isMerged: pull.merged ?? false,
             authorLogin: pull.user?.login,
+            requestedReviewerLogins: pull.requestedReviewers?.map(\.login),
             reviews: reviews,
             checks: checks,
             mergeableState: pull.mergeableState,
@@ -145,12 +149,12 @@ enum VersionGrouping {
     ///
     /// Precedence, first match wins:
     ///
-    ///  1. **Needs your review** — the viewer is known, the PR is open, not a draft, was opened by
-    ///     *someone else*, and no reviewer has recorded a verdict yet. GitHub's requested-reviewer
-    ///     list isn't in the poll payload, so this is deliberately the honest approximation of "no
-    ///     one has looked at this yet and it isn't mine" rather than a claim that *you* were named.
-    ///     With no viewer identity the group is suppressed entirely and its PRs fall through — the
-    ///     tab never guesses that something is waiting on you.
+    ///  1. **Needs your review** — the viewer is known, the PR is open, not a draft, GitHub
+    ///     explicitly requested the viewer as a reviewer, and no reviewer has recorded a verdict.
+    ///     Older or incomplete list payloads lack requested reviewers, so only in that `nil` case
+    ///     does the tab retain the conservative fallback: an untouched PR opened by someone else.
+    ///     With no viewer identity the group is suppressed entirely and the tab never guesses that
+    ///     something is waiting on you.
     ///  2. **Returned to you** — yours (see `isOwn`), not a draft, and blocked: changes requested,
     ///     checks failing, or a conflict with the base.
     ///  3. **Ready to merge** — not a draft, approved with nobody blocking, no conflict, and checks
@@ -162,10 +166,17 @@ enum VersionGrouping {
         // A PR that just merged is never actionable — the group rules below all describe
         // something the viewer might still do, and none of them apply once the merge landed.
         if facts.isMerged { return .inFlight }
-        if let viewer, !viewer.isEmpty, let author = facts.authorLogin,
-           author.caseInsensitiveCompare(viewer) != .orderedSame,
-           !facts.isDraft, !facts.isMerged, !facts.hasVerdict {
-            return .needsYourReview
+        if let viewer, !viewer.isEmpty, !facts.isDraft, !facts.isMerged, !facts.hasVerdict {
+            if let requested = facts.requestedReviewerLogins {
+                if requested.contains(where: {
+                    $0.caseInsensitiveCompare(viewer) == .orderedSame
+                }) {
+                    return .needsYourReview
+                }
+            } else if let author = facts.authorLogin,
+                      author.caseInsensitiveCompare(viewer) != .orderedSame {
+                return .needsYourReview
+            }
         }
         if isOwn(facts, viewer: viewer), !facts.isDraft,
            facts.changesRequested || facts.checksFailing || facts.hasConflicts {
@@ -498,57 +509,57 @@ struct VersionPanelView: View {
         let rows = q.isEmpty ? allRows : allRows.filter {
             q.matches($0.projectName) || $0.pullRequest.matches(q)
         }
-        // A search is an explicit request to see matching PRs, just as it opens Sessions ▸ Recent.
-        let showingRows = attentionExpanded || !q.isEmpty
-        Button {
-            withAnimation(.easeInOut(duration: 0.22)) { attentionExpanded.toggle() }
-        } label: {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 4) {
-                    Text("Needs Attention")
-                        .font(.title3.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .textCase(nil)
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(AppTheme.softTextDim)
-                        .rotationEffect(.degrees(showingRows ? 90 : 0))
-                    Spacer(minLength: 0)
+        if !allRows.isEmpty {
+            // A search is an explicit request to see matching PRs, just as it opens Sessions ▸ Recent.
+            let showingRows = attentionExpanded || !q.isEmpty
+            Button {
+                withAnimation(.easeInOut(duration: 0.22)) { attentionExpanded.toggle() }
+            } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 4) {
+                        Text("Needs Attention")
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .textCase(nil)
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(AppTheme.softTextDim)
+                            .rotationEffect(.degrees(showingRows ? 90 : 0))
+                        Spacer(minLength: 0)
+                    }
+                    Text(attentionSummary(allRows))
+                        .font(.caption)
+                        .foregroundStyle(AppTheme.softText)
+                        .lineLimit(1)
                 }
-                Text(attentionSummary(allRows))
-                    .font(.caption)
-                    .foregroundStyle(AppTheme.softText)
-                    .lineLimit(1)
+                .contentShape(Rectangle())
             }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .padding(.top, 6).padding(.bottom, 6)
-        .sidebarPlainRow()
-        .id("version.attention.header")
-        if showingRows {
-            if rows.isEmpty {
-                sectionRow("attention.empty") {
-                    Text(q.isEmpty
-                        ? "No pull requests need attention."
-                        : "No matching pull requests need attention.")
-                        .font(.caption).foregroundStyle(AppTheme.softText)
-                        .padding(.bottom, 4)
-                }
-            } else {
-                ForEach(rows) { row in
-                    pullRequestRow(row.pullRequest, projectName: row.projectName)
-                        .transition(.opacity)
-                }
-            }
-        }
-        Rectangle()
-            .fill(AppTheme.hairline)
-            .frame(height: 1)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
+            .buttonStyle(.plain)
+            .padding(.top, 6).padding(.bottom, 6)
             .sidebarPlainRow()
-            .id("version.attention.divider")
+            .id("version.attention.header")
+            if showingRows {
+                if rows.isEmpty {
+                    sectionRow("attention.empty") {
+                        Text("No matching pull requests need attention.")
+                            .font(.caption).foregroundStyle(AppTheme.softText)
+                            .padding(.bottom, 4)
+                    }
+                } else {
+                    ForEach(rows) { row in
+                        pullRequestRow(row.pullRequest, projectName: row.projectName)
+                            .transition(.opacity)
+                    }
+                }
+            }
+            Rectangle()
+                .fill(AppTheme.hairline)
+                .frame(height: 1)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .sidebarPlainRow()
+                .id("version.attention.divider")
+        }
     }
 
     @ViewBuilder
@@ -701,7 +712,6 @@ struct VersionPanelView: View {
     }
 
     private func attentionSummary(_ rows: [VersionAttentionRow]) -> String {
-        guard !rows.isEmpty else { return "No pull requests need attention" }
         let projects = Set(rows.map(\.projectName)).count
         let requestWord = rows.count == 1 ? "pull request" : "pull requests"
         let projectWord = projects == 1 ? "project" : "projects"
