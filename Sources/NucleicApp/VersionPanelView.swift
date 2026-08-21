@@ -498,49 +498,57 @@ struct VersionPanelView: View {
         let rows = q.isEmpty ? allRows : allRows.filter {
             q.matches($0.projectName) || $0.pullRequest.matches(q)
         }
-        if !allRows.isEmpty {
-            // A search is an explicit request to see matching PRs, just as it opens Sessions ▸ Recent.
-            let showingRows = attentionExpanded || !q.isEmpty
-            Button {
-                withAnimation(.easeInOut(duration: 0.22)) { attentionExpanded.toggle() }
-            } label: {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 4) {
-                        Text("Needs Attention")
-                            .font(.title3.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .textCase(nil)
-                        Image(systemName: "chevron.right")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(AppTheme.softTextDim)
-                            .rotationEffect(.degrees(showingRows ? 90 : 0))
-                        Spacer(minLength: 0)
-                    }
-                    Text(attentionSummary(allRows))
-                        .font(.caption)
-                        .foregroundStyle(AppTheme.softText)
-                        .lineLimit(1)
+        // A search is an explicit request to see matching PRs, just as it opens Sessions ▸ Recent.
+        let showingRows = attentionExpanded || !q.isEmpty
+        Button {
+            withAnimation(.easeInOut(duration: 0.22)) { attentionExpanded.toggle() }
+        } label: {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 4) {
+                    Text("Needs Attention")
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .textCase(nil)
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(AppTheme.softTextDim)
+                        .rotationEffect(.degrees(showingRows ? 90 : 0))
+                    Spacer(minLength: 0)
                 }
-                .contentShape(Rectangle())
+                Text(attentionSummary(allRows))
+                    .font(.caption)
+                    .foregroundStyle(AppTheme.softText)
+                    .lineLimit(1)
             }
-            .buttonStyle(.plain)
-            .padding(.top, 6).padding(.bottom, 6)
-            .sidebarPlainRow()
-            .id("version.attention.header")
-            if showingRows {
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.top, 6).padding(.bottom, 6)
+        .sidebarPlainRow()
+        .id("version.attention.header")
+        if showingRows {
+            if rows.isEmpty {
+                sectionRow("attention.empty") {
+                    Text(q.isEmpty
+                        ? "No pull requests need attention."
+                        : "No matching pull requests need attention.")
+                        .font(.caption).foregroundStyle(AppTheme.softText)
+                        .padding(.bottom, 4)
+                }
+            } else {
                 ForEach(rows) { row in
                     pullRequestRow(row.pullRequest, projectName: row.projectName)
                         .transition(.opacity)
                 }
             }
-            Rectangle()
-                .fill(AppTheme.hairline)
-                .frame(height: 1)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .sidebarPlainRow()
-                .id("version.attention.divider")
         }
+        Rectangle()
+            .fill(AppTheme.hairline)
+            .frame(height: 1)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .sidebarPlainRow()
+            .id("version.attention.divider")
     }
 
     @ViewBuilder
@@ -693,6 +701,7 @@ struct VersionPanelView: View {
     }
 
     private func attentionSummary(_ rows: [VersionAttentionRow]) -> String {
+        guard !rows.isEmpty else { return "No pull requests need attention" }
         let projects = Set(rows.map(\.projectName)).count
         let requestWord = rows.count == 1 ? "pull request" : "pull requests"
         let projectWord = projects == 1 ? "project" : "projects"
