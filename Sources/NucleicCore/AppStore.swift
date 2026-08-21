@@ -1608,6 +1608,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     private var grokUsageBackoffUntil: Date?
     private var grokUsageRetryAt: Date?
     private var grokUsageRetryDelay: TimeInterval?
+    /// How long the last 429 held each endpoint off, so a *repeated* 429 escalates instead of
+    /// re-arming the same interval. Kept apart from `…RetryDelay` so the rate-limit ladder and
+    /// the transient-failure ladder can't inherit each other's position.
+    private var usageRateLimitDelay: TimeInterval?
+    private var grokUsageRateLimitDelay: TimeInterval?
 
     /// Retry pacing for a failed quota fetch: 30s after the first failure, doubling per
     /// consecutive failure, capped at 10 minutes. Fast enough that a launch-time blip (no
@@ -1619,6 +1624,27 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         guard let current else { return 30 }
         return min(current * 2, 600)
     }
+
+    /// How long to leave a rate-limited quota endpoint alone. The server's `Retry-After` wins
+    /// when it sent one — clamped to a sane range so a malformed or punitive header can't pin
+    /// the gauge for a day — otherwise a 429 escalates 5m, 10m, 20m, 30m. Escalation matters:
+    /// a constant hold turns a sustained limit into a fixed rate of futile requests that keeps
+    /// renewing the very limit it's waiting out.
+    ///
+    /// Pure and `nonisolated` so the pacing is directly testable.
+    nonisolated static func nextRateLimitBackoff(
+        after current: TimeInterval?, retryAfter: TimeInterval?
+    ) -> TimeInterval {
+        if let retryAfter, retryAfter > 0 { return min(max(retryAfter, 60), 3600) }
+        guard let current else { return 300 }
+        return min(current * 2, 1800)
+    }
+
+    /// How long to stop probing a quota endpoint that rejected our credential. Long, because
+    /// nothing this side can do fixes it — the token is dead until the user signs in again, and
+    /// `loginClaude()` clears the hold the moment they do, so this interval is only ever the
+    /// backstop for a re-login we somehow didn't observe.
+    nonisolated static let quotaUnauthorizedHold: TimeInterval = 1800
     /// And the Claude-profile counterparts, likewise independent: a rate-limited usage endpoint
     /// shouldn't stop us learning the plan tier, or vice versa.
     private var lastProfileFetchAt: Date?
@@ -3230,12 +3256,17 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         await noteToOpenSession("Opening Claude sign-in in your browser…", icon: "key.fill")
         switch await claudeCredentialBroker.loginInteractively() {
         case .connected:
-            // A credential now exists where one didn't, which is precisely the state
-            // `refreshSubscriptionUsage` gave up on (`.noToken` schedules no retry). Clear the
-            // throttle and backoff so the fetch runs *now* rather than at the next hourly tick —
-            // the router reads the Claude lane as unconstrained until it lands.
+            // A working credential now exists where one didn't — which is precisely the state
+            // `refreshSubscriptionUsage` gave up on, whether it stood down on `.noToken` (no
+            // retry scheduled) or on a 401 (held off for `quotaUnauthorizedHold`). This is the
+            // event both were waiting for, so clear every throttle, hold and ladder and fetch
+            // *now* rather than at the next hourly tick — the router reads the Claude lane as
+            // unconstrained until it lands.
             lastUsageFetchAt = nil
             usageBackoffUntil = nil
+            usageRetryAt = nil
+            usageRetryDelay = nil
+            usageRateLimitDelay = nil
             lastProfileFetchAt = nil
             profileBackoffUntil = nil
             Task { [weak self] in
@@ -13237,10 +13268,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// A failure never blanks the gauge — the last good value stands — but it is no longer
     /// silent or terminal: every failure is logged and schedules an escalating retry
     /// (`nextQuotaRetryDelay`) that the poll loop honors, and `lastUsageFetchAt` is rolled back
-    /// so the throttle can't suppress that retry. A 429 additionally holds the endpoint off for
-    /// 5 minutes. This matters beyond the card: with no usage, `intelligenceRoutingLimits`
-    /// reports the Claude lane as unconstrained, so a quota that never arrives silently
-    /// mis-routes rather than merely under-displaying.
+    /// so the throttle can't suppress that retry. This matters beyond the card: with no usage,
+    /// `intelligenceRoutingLimits` reports the Claude lane as unconstrained, so a quota that
+    /// never arrives silently mis-routes rather than merely under-displaying.
+    ///
+    /// Two failures deliberately leave that ladder: a 429 holds off for `Retry-After` (or an
+    /// escalating interval), and a 401/403 holds off until re-login. Both set `usageBackoffUntil`
+    /// rather than a retry time, because that gate covers *every* entry point — including the
+    /// per-turn `rate_limit_event` refresh — and a ladder is the wrong response to a failure that
+    /// retrying can only deepen.
     ///
     /// Nucleic refreshes the subscription token itself through the credential broker before each
     /// fetch, so usage self-heals across token expiry without waiting on a session turn or the
@@ -13263,6 +13299,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             usageBackoffUntil = nil
             usageRetryAt = nil
             usageRetryDelay = nil
+            usageRateLimitDelay = nil
             lastUsageSuccessAt = Date()
             // Log the recovery only on the transition, so a healthy hourly poll stays quiet.
             if lastUsageFetchError != nil {
@@ -13285,14 +13322,35 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             let summary = (error as? SubscriptionUsageError)?.summary ?? "\(error)"
             lastUsageFetchError = summary
             switch error {
-            case SubscriptionUsageError.http(429):
+            case SubscriptionUsageError.rateLimited(let retryAfter):
                 // Rate-limited on the *usage* endpoint. Hold it off rather than escalating into
                 // it, and let the backoff double as the retry time.
-                usageBackoffUntil = now.addingTimeInterval(300)
-                usageRetryAt = now.addingTimeInterval(300)
+                let hold = Self.nextRateLimitBackoff(
+                    after: usageRateLimitDelay, retryAfter: retryAfter)
+                usageRateLimitDelay = hold
+                usageBackoffUntil = now.addingTimeInterval(hold)
+                usageRetryAt = now.addingTimeInterval(hold)
                 usageRetryDelay = nil
-                quotaLog.notice(
-                    "claude usage fetch rate-limited; retrying in 300s (gauge and routing hold last value)")
+                quotaLog.notice("""
+                    claude usage fetch rate-limited\
+                    \(retryAfter == nil ? "" : " (Retry-After honored)", privacy: .public); \
+                    retrying in \(Int(hold), privacy: .public)s \
+                    (gauge and routing hold last value)
+                    """)
+            case let usageError as SubscriptionUsageError where usageError.isUnauthorized:
+                // The credential was rejected, so this is an auth state, not a fault to retry
+                // through. Retrying is actively harmful here: the same dead token re-fired on the
+                // transient ladder is what turns a 401 into a 429, after which the *rate limit*
+                // becomes the visible error and hides the expired sign-in that actually caused it.
+                // Hold the endpoint off — which gates the per-turn telemetry refresh too, not just
+                // the poll loop — and let `loginClaude()` clear the hold when the user signs in.
+                usageBackoffUntil = now.addingTimeInterval(Self.quotaUnauthorizedHold)
+                usageRetryAt = nil
+                usageRetryDelay = nil
+                quotaLog.notice("""
+                    claude usage unauthorized: \(summary, privacy: .public); \
+                    not retrying until re-login (gauge and routing hold last value)
+                    """)
             case SubscriptionUsageError.noToken:
                 // A configuration state, not a transient fault: no subscription credential exists
                 // (logged out, or billing through an API key). Fast retries would never find one.
@@ -13335,10 +13393,23 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             profileBackoffUntil = nil
             // A tier change reweighs every in-band routing choice, so the rail has to re-resolve.
             if claudeProfile != before { refreshRemoteIntelligenceCatalog() }
-        } catch {
-            if case SubscriptionUsageError.http(429) = error {
-                profileBackoffUntil = now.addingTimeInterval(300)
+        } catch let error as SubscriptionUsageError {
+            // Same holds as usage, for the same reason: profile rides the *same* poll tick and the
+            // same token, so an un-held profile fetch keeps an expired credential knocking on the
+            // OAuth endpoints even while usage is correctly standing down — enough on its own to
+            // keep drawing the 429 that usage is waiting out.
+            switch error {
+            case .rateLimited(let retryAfter):
+                profileBackoffUntil = now.addingTimeInterval(
+                    Self.nextRateLimitBackoff(after: nil, retryAfter: retryAfter))
+            case _ where error.isUnauthorized:
+                profileBackoffUntil = now.addingTimeInterval(Self.quotaUnauthorizedHold)
+            default:
+                break
             }
+        } catch {
+            // Non-`SubscriptionUsageError` (transport) failures leave the last known plan in place;
+            // the half-hourly throttle is already the right pacing for a value that moves monthly.
         }
     }
 
@@ -13361,6 +13432,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             grokUsageBackoffUntil = nil
             grokUsageRetryAt = nil
             grokUsageRetryDelay = nil
+            grokUsageRateLimitDelay = nil
             if grokUsage != before {
                 broadcast(.dashboard(await dashboardSnapshot()))
                 refreshRemoteIntelligenceCatalog()
@@ -13369,9 +13441,21 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             lastGrokUsageFetchAt = previousAttemptAt
             switch error {
             case GrokUsageError.http(429):
-                grokUsageBackoffUntil = now.addingTimeInterval(300)
-                grokUsageRetryAt = now.addingTimeInterval(300)
+                let hold = Self.nextRateLimitBackoff(
+                    after: grokUsageRateLimitDelay, retryAfter: nil)
+                grokUsageRateLimitDelay = hold
+                grokUsageBackoffUntil = now.addingTimeInterval(hold)
+                grokUsageRetryAt = now.addingTimeInterval(hold)
                 grokUsageRetryDelay = nil
+                quotaLog.notice(
+                    "grok usage fetch rate-limited; retrying in \(Int(hold), privacy: .public)s")
+            case GrokUsageError.http(401), GrokUsageError.http(403):
+                // As with Claude: a rejected credential is not retryable, and laddering into it
+                // is how a 401 becomes a 429. Hold off until the credential changes.
+                grokUsageBackoffUntil = now.addingTimeInterval(Self.quotaUnauthorizedHold)
+                grokUsageRetryAt = nil
+                grokUsageRetryDelay = nil
+                quotaLog.notice("grok usage unauthorized; not retrying until re-login")
             case GrokUsageError.noToken:
                 grokUsageRetryAt = nil
                 grokUsageRetryDelay = nil

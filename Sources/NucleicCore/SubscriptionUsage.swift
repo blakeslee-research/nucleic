@@ -124,14 +124,29 @@ public enum SubscriptionUsageError: Error, Sendable {
     /// and then renders as the coarse "Quota OK" fallback with nothing to retry and nothing
     /// to diagnose. As a failure it retries and it logs.
     case noWindows
+    /// Rate-limited (429), carrying the server's own `Retry-After` when it sent one. Split out
+    /// from `.http` because guessing a hold interval is what makes a 429 stick: the endpoint
+    /// tells us how long it wants to be left alone, and honoring that beats any constant.
+    case rateLimited(retryAfter: TimeInterval?)
     case http(Int)
 
-    /// A short, stable label for logs and the usage card's error line.
+    /// The credential was rejected (401/403). Not a transient fault — the same token retried
+    /// sooner just fails again, and repeated unauthenticated requests are precisely what earns
+    /// a 429 on top. Callers must hold off rather than re-fire a ladder.
+    public var isUnauthorized: Bool {
+        if case .http(let status) = self { return status == 401 || status == 403 }
+        return false
+    }
+
+    /// A short, stable label for logs and the usage card's error line. The auth cases name the
+    /// remedy instead of the status code: "HTTP 401" tells a user nothing they can act on.
     public var summary: String {
         switch self {
         case .noToken: return "not signed in to Claude"
         case .badResponse: return "unreadable response"
         case .noWindows: return "no recognized usage windows in response"
+        case .rateLimited: return "rate-limited by Anthropic"
+        case .http(401), .http(403): return "Claude sign-in expired — sign in again"
         case .http(let status): return "HTTP \(status)"
         }
     }
@@ -186,8 +201,22 @@ public enum SubscriptionUsageFetcher {
 
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw SubscriptionUsageError.badResponse }
+        if http.statusCode == 429 {
+            throw SubscriptionUsageError.rateLimited(retryAfter: Self.retryAfter(http))
+        }
         guard http.statusCode == 200 else { throw SubscriptionUsageError.http(http.statusCode) }
         return data
+    }
+
+    /// `Retry-After` in delta-seconds, the form this endpoint sends. The HTTP-date form is
+    /// deliberately not parsed — it reads as nil and the caller falls back to its own escalating
+    /// hold, which is safer than mis-parsing a date into a bogus (or zero) interval.
+    private static func retryAfter(_ response: HTTPURLResponse) -> TimeInterval? {
+        guard let raw = response.value(forHTTPHeaderField: "Retry-After"),
+              let seconds = TimeInterval(raw.trimmingCharacters(in: .whitespaces)),
+              seconds > 0
+        else { return nil }
+        return seconds
     }
 
     /// Reads the access token from Nucleic's prompt-free credential store. On Linux the same
