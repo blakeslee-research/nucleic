@@ -1,0 +1,49 @@
+{
+  "" : {
+    "diagnostics" : "/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-drift-civet-zxez/ios/NucleicRemote/build/NucleicRemote.build/Debug-iphonesimulator/NucleicRemoteWidgets.build/Objects-normal/x86_64/NucleicRemoteWidgets-primary.dia",
+    "emit-module-dependencies" : "/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-drift-civet-zxez/ios/NucleicRemote/build/NucleicRemote.build/Debug-iphonesimulator/NucleicRemoteWidgets.build/Objects-normal/x86_64/NucleicRemoteWidgets-primary-emit-module.d",
+    "emit-module-diagnostics" : "/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-drift-civet-zxez/ios/NucleicRemote/build/NucleicRemote.build/Debug-iphonesimulator/NucleicRemoteWidgets.build/Objects-normal/x86_64/NucleicRemoteWidgets-primary-emit-module.dia",
+    "pch" : "/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-drift-civet-zxez/ios/NucleicRemote/build/NucleicRemote.build/Debug-iphonesimulator/NucleicRemoteWidgets.build/Objects-normal/x86_64/NucleicRemoteWidgets-primary-Bridging-header.pch",
+    "swift-dependencies" : "/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-drift-civet-zxez/ios/NucleicRemote/build/NucleicRemote.build/Debug-iphonesimulator/NucleicRemoteWidgets.build/Objects-normal/x86_64/NucleicRemoteWidgets-primary.swiftdeps"
+  },
+  "/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-drift-civet-zxez/ios/NucleicRemote/NucleicRemoteWidgets/NucleicRemoteWidgets.swift" : {
+    "const-values" : "/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-drift-civet-zxez/ios/NucleicRemote/build/NucleicRemote.build/Debug-iphonesimulator/NucleicRemoteWidgets.build/Objects-normal/x86_64/NucleicRemoteWidgets.swiftconstvalues",
+    "dependencies" : "/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-drift-civet-zxez/ios/NucleicRemote/build/NucleicRemote.build/Debug-iphonesimulator/NucleicRemoteWidgets.build/Objects-normal/x86_64/NucleicRemoteWidgets.d",
+    "diagnostics" : "/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-drift-civet-zxez/ios/NucleicRemote/build/NucleicRemote.build/Debug-iphonesimulator/NucleicRemoteWidgets.build/Objects-normal/x86_64/NucleicRemoteWidgets.dia",
+    "index-unit-output-path" : "/NucleicRemote.build/Debug-iphonesimulator/NucleicRemoteWidgets.build/Objects-normal/x86_64/NucleicRemoteWidgets.o",
+    "llvm-bc" : "/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-drift-civet-zxez/ios/NucleicRemote/build/NucleicRemote.build/Debug-iphonesimulator/NucleicRemoteWidgets.build/Objects-normal/x86_64/NucleicRemoteWidgets.bc",
+    "object" : "/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-drift-civet-zxez/ios/NucleicRemote/build/NucleicRemote.build/Debug-iphonesimulator/NucleicRemoteWidgets.build/Objects-normal/x86_64/NucleicRemoteWidgets.o",
+    "swift-dependencies" : "/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-drift-civet-zxez/ios/NucleicRemote/build/NucleicRemote.build/Debug-iphonesimulator/NucleicRemoteWidgets.build/Objects-normal/x86_64/NucleicRemoteWidgets.swiftdeps",
+    "swiftmodule" : "/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-drift-civet-zxez/ios/NucleicRemote/build/NucleicRemote.build/Debug-iphonesimulator/NucleicRemoteWidgets.build/Objects-normal/x86_64/NucleicRemoteWidgets~partial.swiftmodule"
+  },
+  "/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-drift-civet-zxez/ios/NucleicRemote/NucleicRemoteWidgets/SessionLiveActivity.swift" : {
+    "const-values" : "/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-drift-civet-zxez/ios/NucleicRemote/build/NucleicRemote.build/Debug-iphonesimulator/NucleicRemoteWidgets.build/Objects-normal/x86_64/SessionLiveActivity.swiftconstvalues",
+    "dependencies" : "/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-drift-civet-zxez/ios/NucleicRemote/build/NucleicRemote.build/Debug-iphonesimulator/NucleicRemoteWidgets.build/Objects-normal/x86_64/SessionLiveActivity.d",
+    "diagnostics" : "/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-drift-civet-zxez/ios/NucleicRemote/build/NucleicRemote.build/Debug-iphonesimulator/NucleicRemoteWidgets.build/Objects-normal/x86_64/SessionLiveActivity.dia",
+    "index-unit-output-path" : "/NucleicRemote.build/Debug-iphonesimulator/NucleicRemoteWidgets.build/Objects-normal/x86_64/SessionLiveActivity.o",
+    "llvm-bc" : "/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-drift-civet-zxez/ios/NucleicRemote/build/NucleicRemote.build/Debug-iphonesimulator/NucleicRemoteWidgets.build/Objects-normal/x86_64/SessionLiveActivity.bc",
+    "object" : "/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-drift-civet-zxez/ios/NucleicRemote/build/NucleicRemote.build/Debug-iphonesimulator/NucleicRemoteWidgets.build/Objects-normal/x86_64/SessionLiveActivity.o",
+    "swift-dependencies" : "/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-drift-civet-zxez/ios/NucleicRemote/build/NucleicRemote.build/Debug-iphonesimulator/NucleicRemoteWidgets.build/Objects-normal/x86_64/SessionLiveActivity.swiftdeps",
+    "swiftmodule" : "/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-drift-civet-zxez/ios/NucleicRemote/build/NucleicRemote.build/Debug-iphonesimulator/NucleicRemoteWidgets.build/Objects-normal/x86_64/SessionLiveActivity~partial.swiftmodule"
+  },
+  "/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-drift-civet-zxez/ios/NucleicRemote/Shared/ApproveFromActivityIntent.swift" : {
+    "const-values" : "/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-drift-civet-zxez/ios/NucleicRemote/build/NucleicRemote.build/Debug-iphonesimulator/NucleicRemoteWidgets.build/Objects-normal/x86_64/ApproveFromActivityIntent.swiftconstvalues",
+    "dependencies" : "/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-drift-civet-zxez/ios/NucleicRemote/build/NucleicRemote.build/Debug-iphonesimulator/NucleicRemoteWidgets.build/Objects-normal/x86_64/ApproveFromActivityIntent.d",
+    "diagnostics" : "/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-drift-civet-zxez/ios/NucleicRemote/build/NucleicRemote.build/Debug-iphonesimulator/NucleicRemoteWidgets.build/Objects-normal/x86_64/ApproveFromActivityIntent.dia",
+    "index-unit-output-path" : "/NucleicRemote.build/Debug-iphonesimulator/NucleicRemoteWidgets.build/Objects-normal/x86_64/ApproveFromActivityIntent.o",
+    "llvm-bc" : "/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-drift-civet-zxez/ios/NucleicRemote/build/NucleicRemote.build/Debug-iphonesimulator/NucleicRemoteWidgets.build/Objects-normal/x86_64/ApproveFromActivityIntent.bc",
+    "object" : "/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-drift-civet-zxez/ios/NucleicRemote/build/NucleicRemote.build/Debug-iphonesimulator/NucleicRemoteWidgets.build/Objects-normal/x86_64/ApproveFromActivityIntent.o",
+    "swift-dependencies" : "/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-drift-civet-zxez/ios/NucleicRemote/build/NucleicRemote.build/Debug-iphonesimulator/NucleicRemoteWidgets.build/Objects-normal/x86_64/ApproveFromActivityIntent.swiftdeps",
+    "swiftmodule" : "/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-drift-civet-zxez/ios/NucleicRemote/build/NucleicRemote.build/Debug-iphonesimulator/NucleicRemoteWidgets.build/Objects-normal/x86_64/ApproveFromActivityIntent~partial.swiftmodule"
+  },
+  "/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-drift-civet-zxez/ios/NucleicRemote/Shared/SessionActivityAttributes.swift" : {
+    "const-values" : "/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-drift-civet-zxez/ios/NucleicRemote/build/NucleicRemote.build/Debug-iphonesimulator/NucleicRemoteWidgets.build/Objects-normal/x86_64/SessionActivityAttributes.swiftconstvalues",
+    "dependencies" : "/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-drift-civet-zxez/ios/NucleicRemote/build/NucleicRemote.build/Debug-iphonesimulator/NucleicRemoteWidgets.build/Objects-normal/x86_64/SessionActivityAttributes.d",
+    "diagnostics" : "/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-drift-civet-zxez/ios/NucleicRemote/build/NucleicRemote.build/Debug-iphonesimulator/NucleicRemoteWidgets.build/Objects-normal/x86_64/SessionActivityAttributes.dia",
+    "index-unit-output-path" : "/NucleicRemote.build/Debug-iphonesimulator/NucleicRemoteWidgets.build/Objects-normal/x86_64/SessionActivityAttributes.o",
+    "llvm-bc" : "/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-drift-civet-zxez/ios/NucleicRemote/build/NucleicRemote.build/Debug-iphonesimulator/NucleicRemoteWidgets.build/Objects-normal/x86_64/SessionActivityAttributes.bc",
+    "object" : "/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-drift-civet-zxez/ios/NucleicRemote/build/NucleicRemote.build/Debug-iphonesimulator/NucleicRemoteWidgets.build/Objects-normal/x86_64/SessionActivityAttributes.o",
+    "swift-dependencies" : "/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-drift-civet-zxez/ios/NucleicRemote/build/NucleicRemote.build/Debug-iphonesimulator/NucleicRemoteWidgets.build/Objects-normal/x86_64/SessionActivityAttributes.swiftdeps",
+    "swiftmodule" : "/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-drift-civet-zxez/ios/NucleicRemote/build/NucleicRemote.build/Debug-iphonesimulator/NucleicRemoteWidgets.build/Objects-normal/x86_64/SessionActivityAttributes~partial.swiftmodule"
+  }
+}
