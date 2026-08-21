@@ -11,14 +11,19 @@ struct CodexRuntimeEnvironmentTests {
         allowMacVMExec: Bool = false,
         allowLinuxVMComputer: Bool = false,
         allowAgentContainers: Bool = false,
-        guidance: String? = "provider-neutral guidance"
+        guidance: String? = "provider-neutral guidance",
+        worker: Bool = false
     ) -> RunSpec {
-        RunSpec(
+        // Its presence — not what it returns — is what marks a run as a machine-spawned worker.
+        var askSupervisor: OrchestraAskSupervisorHandler?
+        if worker { askSupervisor = { @Sendable _ in .answered("ok") } }
+        return RunSpec(
             sessionID: SessionID(rawValue: "codex-runtime"), worktree: "/repo",
             prompt: AgentInput(parts: []), model: model, sandbox: sandbox,
             allowHostExec: allowHostExec, allowMacVMExec: allowMacVMExec,
             allowLinuxVMComputer: allowLinuxVMComputer,
             allowAgentContainers: allowAgentContainers,
+            orchestraAskSupervisorHandler: askSupervisor,
             appendSystemPrompt: guidance)
     }
 
@@ -37,6 +42,34 @@ struct CodexRuntimeEnvironmentTests {
         #expect(instructions.contains("`host_exec`"))
         #expect(!instructions.contains("`mac_vm_exec`"))
         #expect(instructions.hasSuffix("provider-neutral guidance"))
+    }
+
+    /// The container contract used to name only *execution* tools, so Codex never learned that a
+    /// blocking question tool existed and ended turns with a prose question the user cannot answer.
+    /// `nucleic_ask_user` is registered for every non-worker run, so the prompt has to name it.
+    @Test func containerInstructionsPointQuestionsAtTheBlockingAskUserTool() {
+        let instructions = CodexRuntimeEnvironment.developerInstructions(
+            for: run(), containerized: true) ?? ""
+
+        #expect(instructions.contains("`nucleic_ask_user`"))
+        #expect(instructions.contains("does not reach anyone"))
+        #expect(instructions.contains("`nucleic_review_plan`"))
+        #expect(!instructions.contains("`nucleic_ask_supervisor`"))
+        // The Codex-only grounding still leads, and the shared guidance still trails it.
+        #expect(instructions.hasPrefix("Nucleic Codex runtime"))
+        #expect(instructions.hasSuffix("provider-neutral guidance"))
+    }
+
+    /// A machine-spawned worker has no user to reach: `registerNucleicTools` gives it
+    /// `nucleic_ask_supervisor` *instead of* `nucleic_ask_user`, so the prompt must not advertise a
+    /// tool this run was never registered for. Plan review is registered for workers too.
+    @Test func workerRunsAreToldToAskTheirSupervisorNotTheUser() {
+        let instructions = CodexRuntimeEnvironment.developerInstructions(
+            for: run(worker: true), containerized: true) ?? ""
+
+        #expect(instructions.contains("`nucleic_ask_supervisor`"))
+        #expect(!instructions.contains("`nucleic_ask_user`"))
+        #expect(instructions.contains("`nucleic_review_plan`"))
     }
 
     @Test func toolSummaryFollowsThePerTurnCapabilities() {

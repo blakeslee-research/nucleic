@@ -60,10 +60,45 @@ enum CodexRuntimeEnvironment {
             tools: call them directly when their descriptions fit instead of recreating their \
             behavior with shell workarounds or merely telling the user what to run. Their own \
             approval flow is the permission request. \(toolSentence)
+
+            \(interactionContract(for: run))
             """
 
         guard let base = nonempty(run.appendSystemPrompt) else { return contract }
         return contract + "\n\n" + base
+    }
+
+    /// How this run reaches a human. The execution inventory above deliberately lists only optional
+    /// capabilities, which left Codex with no statement that the *interaction* tools exist — so it
+    /// fell back on its own prior and ended turns with a prose question the user cannot answer
+    /// mid-turn. Naming the tool that actually blocks for an answer is what makes it get used.
+    ///
+    /// The audience split matches `ClaudeCodeBackend.registerNucleicTools`: a machine-spawned worker
+    /// (marked by `orchestraAskSupervisorHandler`) has no user and is registered for
+    /// `nucleic_ask_supervisor` instead of `nucleic_ask_user`. `nucleic_review_plan` is registered
+    /// for every run, workers included.
+    static func interactionContract(for run: RunSpec) -> String {
+        let asking: String
+        if run.orchestraAskSupervisorHandler == nil {
+            asking = "call `nucleic_ask_user`: it blocks, puts 1-4 multiple-choice questions in "
+                + "front of the user, and returns their selections so you continue in the same "
+                + "turn. Use it whenever a choice is genuinely the user's — an ambiguous "
+                + "requirement, a scope or product tradeoff, a decision you should not make "
+                + "silently — rather than guessing or stopping to ask"
+        } else {
+            asking = "call `nucleic_ask_supervisor`: you are a machine-spawned worker with no user "
+                + "to reach, so it blocks and routes the question to your supervising session. Use "
+                + "it when you are blocked on a decision the supervisor owns, rather than guessing "
+                + "or stopping to ask"
+        }
+
+        return """
+            Asking a question in your final message does not reach anyone: Nucleic shows the text \
+            but the turn is already over and nothing is waiting for a reply. When you need an \
+            answer to keep working, \(asking). Before you implement a plan that needs sign-off, \
+            call `nucleic_review_plan` and act on its decision instead of describing the plan and \
+            hoping for a reply.
+            """
     }
 
     /// Optional execution surfaces only. Core Nucleic tools such as conflict coordination and
