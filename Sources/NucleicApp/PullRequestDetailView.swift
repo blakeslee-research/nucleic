@@ -404,6 +404,11 @@ struct PullRequestDetailView: View {
                         .fixedSize()
                         .disabled(working)
                 }
+
+                newChatMenu(pull)
+                    .menuStyle(.borderedButton)
+                    .fixedSize()
+                    .disabled(startingChat)
             }
 
             // A refresh of an already-loaded page keeps the content on screen, so this is the
@@ -423,17 +428,6 @@ struct PullRequestDetailView: View {
             }
 
             Menu {
-                // Duplicated from the rail's Chats card so it's reachable without scrolling the
-                // rail — the card is the section, this is the shortcut.
-                Menu("New Chat for This PR") {
-                    ForEach(PullRequestChatPrompt.Intent.allCases) { intent in
-                        Button(intent.label, systemImage: intent.systemImage) {
-                            startChat(intent, pull: pull)
-                        }
-                    }
-                }
-                .disabled(startingChat)
-                Divider()
                 if pull.isOpen {
                     Button("Close pull request", role: .destructive) { showCloseConfirmation = true }
                 } else if pull.merged != true {
