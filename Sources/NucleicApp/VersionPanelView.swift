@@ -178,6 +178,20 @@ enum VersionGrouping {
         return .inFlight
     }
 
+    /// Whether this PR belongs in the Version tab's cross-project "Needs Attention" block.
+    /// These are the three states with a concrete next action for the signed-in user: review a
+    /// teammate's untouched PR, respond to a PR that came back, or merge an approved PR. Drafts,
+    /// pending CI, and other waiting states remain visible under their project without competing
+    /// for attention in the cross-project feed.
+    static func requiresAttention(_ facts: VersionPRFacts, viewer: String?) -> Bool {
+        switch group(facts, viewer: viewer) {
+        case .needsYourReview, .returnedToYou, .readyToMerge:
+            return true
+        case .inFlight:
+            return false
+        }
+    }
+
     /// Whether this PR counts as the user's own work. True when a local session is on its head
     /// branch, or the viewer opened it — and, when the viewer identity hasn't resolved at all,
     /// true by default: on a single-user machine treating the repo's PRs as yours is the useful
@@ -299,6 +313,15 @@ struct VersionPRRow: Identifiable {
     }
 }
 
+/// A pull-request row repeated in the Version tab's cross-project attention feed. It carries the
+/// project name because, unlike the rows below each project header, it has no local context.
+private struct VersionAttentionRow: Identifiable {
+    var projectName: String
+    var pullRequest: VersionPRRow
+
+    var id: String { "version.attention.\(pullRequest.root).\(pullRequest.pull.number)" }
+}
+
 /// One local-branch row. Present for every checkout, GitHub or not — this is the tab's floor.
 struct VersionBranchRow: Identifiable {
     var root: String
@@ -397,6 +420,9 @@ struct VersionPanelView: View {
     /// Roots whose branch list the user has opened past `VersionBranchFold.collapsedLimit`.
     /// Absent means collapsed, so every project starts folded and nothing ever folds itself back.
     @State private var expandedBranches: Set<String> = []
+    /// Like Sessions ▸ Recent, the cross-project attention feed starts open and can be folded
+    /// without changing the per-project PR lists below it.
+    @State private var attentionExpanded = true
 
     var body: some View {
         headerRow
@@ -404,6 +430,7 @@ struct VersionPanelView: View {
             note("empty", "No projects yet. Add one and its branches and pull requests "
                 + "appear here.")
         } else {
+            needsAttentionSection
             ForEach(store.sidebarProjects, id: \.rowID) { project in
                 projectSection(project)
             }
@@ -460,6 +487,61 @@ struct VersionPanelView: View {
     }
 
     // MARK: Sections
+
+    /// The Version tab's analogue of Sessions ▸ Recent: active PRs from every local GitHub
+    /// checkout that have a clear next action. They deliberately remain in their normal project
+    /// groups too; the top block is a cross-project inbox, not a different source of truth.
+    @ViewBuilder
+    private var needsAttentionSection: some View {
+        let q = SearchQuery(query)
+        let allRows = attentionRows()
+        let rows = q.isEmpty ? allRows : allRows.filter {
+            q.matches($0.projectName) || $0.pullRequest.matches(q)
+        }
+        if !allRows.isEmpty {
+            // A search is an explicit request to see matching PRs, just as it opens Sessions ▸ Recent.
+            let showingRows = attentionExpanded || !q.isEmpty
+            Button {
+                withAnimation(.easeInOut(duration: 0.22)) { attentionExpanded.toggle() }
+            } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 4) {
+                        Text("Needs Attention")
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .textCase(nil)
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(AppTheme.softTextDim)
+                            .rotationEffect(.degrees(showingRows ? 90 : 0))
+                        Spacer(minLength: 0)
+                    }
+                    Text(attentionSummary(allRows))
+                        .font(.caption)
+                        .foregroundStyle(AppTheme.softText)
+                        .lineLimit(1)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .padding(.top, 6).padding(.bottom, 6)
+            .sidebarPlainRow()
+            .id("version.attention.header")
+            if showingRows {
+                ForEach(rows) { row in
+                    pullRequestRow(row.pullRequest, projectName: row.projectName)
+                        .transition(.opacity)
+                }
+            }
+            Rectangle()
+                .fill(AppTheme.hairline)
+                .frame(height: 1)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .sidebarPlainRow()
+                .id("version.attention.divider")
+        }
+    }
 
     @ViewBuilder
     private func projectSection(_ project: ProjectSummary) -> some View {
@@ -582,6 +664,39 @@ struct VersionPanelView: View {
                 chip: VersionGrouping.chip(facts),
                 session: session)
         }
+    }
+
+    /// Cross-project PRs with an actionable state. `localState` joins the row back to its chat
+    /// when available; loading it later enriches this row exactly as it enriches the project list.
+    private func attentionRows() -> [VersionAttentionRow] {
+        let viewer = store.githubViewerLogin
+        return store.sidebarProjects.flatMap { project -> [VersionAttentionRow] in
+            guard !project.isRemote,
+                  let full = store.project(project.id),
+                  let snapshot = store.githubSnapshot(root: full.rootPath)
+            else { return [] }
+            let rows = pullRequestRows(
+                root: full.rootPath, snapshot: snapshot, state: localState[project.id])
+                .filter { VersionGrouping.requiresAttention($0.facts, viewer: viewer) }
+            return rows.map { VersionAttentionRow(projectName: project.name, pullRequest: $0) }
+        }
+        // Keep the same action priority as the project groups, then GitHub's freshness signal.
+        // Without this pass a cross-project inbox would be ordered by project name, which is not
+        // a meaningful order for work that needs a response.
+        .sorted { lhs, rhs in
+            let leftPriority = VersionGroup.allCases.firstIndex(of: lhs.pullRequest.group) ?? .max
+            let rightPriority = VersionGroup.allCases.firstIndex(of: rhs.pullRequest.group) ?? .max
+            if leftPriority != rightPriority { return leftPriority < rightPriority }
+            return (lhs.pullRequest.pull.updatedAt ?? .distantPast)
+                > (rhs.pullRequest.pull.updatedAt ?? .distantPast)
+        }
+    }
+
+    private func attentionSummary(_ rows: [VersionAttentionRow]) -> String {
+        let projects = Set(rows.map(\.projectName)).count
+        let requestWord = rows.count == 1 ? "pull request" : "pull requests"
+        let projectWord = projects == 1 ? "project" : "projects"
+        return "\(rows.count) \(requestWord) in \(projects) \(projectWord)"
     }
 
     /// Join a PR back to the chat that produced it: head branch first (the durable fact, and the
@@ -716,7 +831,7 @@ struct VersionPanelView: View {
         .help("Open \(project.name)")
     }
 
-    private func pullRequestRow(_ item: VersionPRRow) -> some View {
+    private func pullRequestRow(_ item: VersionPRRow, projectName: String? = nil) -> some View {
         // Annotated so the name resolves to the selection property rather than the same-named
         // `openPullRequestDetail(root:number:summary:)` intent below.
         let selection: AppStore.PullRequestSelection? = store.openPullRequestDetail
@@ -730,7 +845,7 @@ struct VersionPanelView: View {
                 Text(item.title)
                     .font(.callout).lineLimit(1)
                 HStack(spacing: 4) {
-                    Text(item.caption)
+                    Text(projectName.map { "\(item.caption) · \($0)" } ?? item.caption)
                         .font(.caption2).foregroundStyle(AppTheme.softText)
                         .lineLimit(1).truncationMode(.middle)
                     Spacer(minLength: 2)
@@ -776,7 +891,7 @@ struct VersionPanelView: View {
             }
         }
         .sidebarPlainRow()
-        .id(item.id)
+        .id(projectName == nil ? item.id : "version.attention.\(item.root).\(item.pull.number)")
     }
 
     private func branchRow(_ item: VersionBranchRow) -> some View {
