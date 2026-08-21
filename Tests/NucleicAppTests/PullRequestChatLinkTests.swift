@@ -87,7 +87,10 @@ struct PullRequestChatLinkTests {
     func draftCarriesTheFacts() {
         let pull = Self.pull(body: "Adds a routing table.")
         for intent in [PullRequestChatPrompt.Intent.review, .addressFeedback] {
-            let draft = PullRequestChatPrompt.draft(intent: intent, pull: pull)
+            // The prompt is sent, not typed, so it leads with the marker the transcript card
+            // decodes; the prose the agent reads starts under it.
+            let draft = PullRequestHandoff.strip(
+                PullRequestChatPrompt.draft(intent: intent, pull: pull))
             #expect(draft.hasPrefix("#7 Teach the router about Grok"))
             #expect(draft.contains("`feature/router` → `dev`"))
             #expect(draft.contains("Author: @octocat"))
@@ -102,8 +105,10 @@ struct PullRequestChatLinkTests {
     @Test("The intent picks the instruction, and only the instruction")
     func intentPicksTheInstruction() {
         let pull = Self.pull()
-        let review = PullRequestChatPrompt.draft(intent: .review, pull: pull)
-        let feedback = PullRequestChatPrompt.draft(intent: .addressFeedback, pull: pull)
+        let review = PullRequestHandoff.strip(
+            PullRequestChatPrompt.draft(intent: .review, pull: pull))
+        let feedback = PullRequestHandoff.strip(
+            PullRequestChatPrompt.draft(intent: .addressFeedback, pull: pull))
 
         #expect(review.contains("Review this pull request"))
         #expect(review.contains("Don't change anything unless I ask"))
@@ -126,6 +131,36 @@ struct PullRequestChatLinkTests {
                 intent: .blank, pull: Self.pull(), files: [Self.file("a.swift")],
                 headAvailableLocally: false
             ).isEmpty)
+    }
+
+    @Test("A sent prompt leads with a handoff the transcript card can decode")
+    func draftCarriesADecodableHandoff() {
+        for (intent, kind) in [
+            (PullRequestChatPrompt.Intent.review, PullRequestHandoff.Kind.review),
+            (.addressFeedback, .addressFeedback),
+        ] {
+            let draft = PullRequestChatPrompt.draft(intent: intent, pull: Self.pull())
+            let split = PullRequestHandoff.split(draft)
+            #expect(split?.handoff.kind == kind)
+            #expect(split?.handoff.number == 7)
+            #expect(split?.handoff.title == "Teach the router about Grok")
+            #expect(split?.handoff.headRef == "feature/router")
+            #expect(split?.handoff.baseRef == "dev")
+            #expect(split?.handoff.author == "octocat")
+            #expect(split?.handoff.url == "https://github.com/o/r/pull/7")
+            // Whole-PR handoffs have no thread to point at.
+            #expect(split?.handoff.location == nil)
+            #expect(split?.handoff.participants.isEmpty == true)
+        }
+
+        // A PR with nothing optional filled in still decodes — the card just says less.
+        let sparse = PullRequestChatPrompt.draft(
+            intent: .review, pull: Self.pull(author: nil, htmlURL: nil))
+        #expect(PullRequestHandoff.split(sparse)?.handoff.author == nil)
+        #expect(PullRequestHandoff.split(sparse)?.handoff.url == nil)
+
+        // Nothing is sent for a blank chat, so there is no handoff to mark.
+        #expect(PullRequestChatPrompt.draft(intent: .blank, pull: Self.pull()).isEmpty)
     }
 
     @Test("The changed-file manifest is capped, and says how much it left out")
@@ -162,8 +197,9 @@ struct PullRequestChatLinkTests {
 
     @Test("A PR with no body, author, or URL still drafts something usable")
     func sparsePullStillDrafts() {
-        let draft = PullRequestChatPrompt.draft(
-            intent: .review, pull: Self.pull(body: nil, author: nil, htmlURL: nil))
+        let draft = PullRequestHandoff.strip(
+            PullRequestChatPrompt.draft(
+                intent: .review, pull: Self.pull(body: nil, author: nil, htmlURL: nil)))
         #expect(draft.hasPrefix("#7 Teach the router about Grok"))
         #expect(!draft.contains("Author:"))
         #expect(!draft.contains("Link:"))

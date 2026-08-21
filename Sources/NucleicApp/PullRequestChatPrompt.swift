@@ -31,6 +31,16 @@ enum PullRequestChatPrompt {
             case .blank: "square.dashed"
             }
         }
+
+        /// How the transcript should label a prompt written under this intent. `.blank` writes no
+        /// prompt at all, so it has no handoff kind.
+        var handoffKind: PullRequestHandoff.Kind? {
+            switch self {
+            case .review: .review
+            case .addressFeedback: .addressFeedback
+            case .blank: nil
+            }
+        }
     }
 
     /// How many changed files the draft names before it stops listing them. A PR that touches a
@@ -57,7 +67,7 @@ enum PullRequestChatPrompt {
         files: [GitHubPullRequestFile] = [],
         headAvailableLocally: Bool = true
     ) -> String {
-        guard intent != .blank else { return "" }
+        guard let handoffKind = intent.handoffKind else { return "" }
 
         var lines = ["#\(pull.number) \(pull.title)"]
         lines.append("")
@@ -91,7 +101,26 @@ enum PullRequestChatPrompt {
             lines.append(forkNote(pull))
         }
 
-        return lines.joined(separator: "\n")
+        // The prompt is sent for the user rather than typed by them, so it carries the header that
+        // makes the transcript render it as a pull-request card instead of a user bubble.
+        return handoff(handoffKind, pull: pull).prefixed(lines.joined(separator: "\n"))
+    }
+
+    /// The transcript card's header for a prompt about `pull`.
+    static func handoff(
+        _ kind: PullRequestHandoff.Kind, pull: GitHubPullRequest,
+        location: String? = nil, participants: [String] = []
+    ) -> PullRequestHandoff {
+        PullRequestHandoff(
+            kind: kind,
+            number: pull.number,
+            title: pull.title,
+            headRef: pull.head.ref,
+            baseRef: pull.base.ref,
+            url: pull.htmlURL.flatMap { $0.isEmpty ? nil : $0 },
+            author: pull.user.map(\.login).flatMap { $0.isEmpty ? nil : $0 },
+            location: location,
+            participants: participants)
     }
 
     /// The one sentence naming what to do and which branch to do it on.

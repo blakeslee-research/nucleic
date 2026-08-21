@@ -1323,8 +1323,11 @@ struct PullRequestDetailView: View {
     }
 
     /// Hand `thread` to a chat: the local, non-archived chat already checked out on the pull
-    /// request's head branch, else a new chat in the project cut from that head. The quote lands
-    /// in that chat's composer unsent — the user reads and edits it before the agent ever runs.
+    /// request's head branch, else a new chat in the project cut from that head. The quote is
+    /// *sent*, not parked: the thread is already the instruction, so the agent starts on it the way
+    /// the "New Chat" intents do, and the transcript renders it as a pull-request card rather than
+    /// a bubble of words the user never typed (`PullRequestHandoffCard`). Reverting on that card is
+    /// what takes it back.
     ///
     /// The head-ref join is the Version tab's rule (`VersionPanelView`'s branch → chat link):
     /// exact match on `Session.branch`, archived chats excluded, and — because `sessions(for:)` is
@@ -1347,7 +1350,7 @@ struct PullRequestDetailView: View {
             let existing = await store.sessions(for: project.id)
                 .first { !$0.archived && $0.branch == pull.head.ref }
             let opened = await store.openChat(
-                existing?.id, orNewIn: project, base: GitRef(pull.head.ref), prefillDraft: quote)
+                existing?.id, orNewIn: project, base: GitRef(pull.head.ref), message: quote)
             addressingThread = false
             // The pane hostings navigate under this page; the sheet is over a chat that just
             // changed behind it, so it has to close for the handoff to be visible at all.
@@ -1356,7 +1359,9 @@ struct PullRequestDetailView: View {
     }
 
     /// The handoff prompt: where the comment sits, the diff it sits on, who said what, and the one
-    /// instruction naming the branch. Plain Markdown — it goes into a composer the user edits.
+    /// instruction naming the branch. Markdown under a `PullRequestHandoff` marker line — it is
+    /// sent as the chat's next message and renders as a card, so the header carries the facts that
+    /// card's chrome needs (which thread, which PR, who is in it).
     ///
     /// The anchor is a single line: GitHub's REST review comment carries no multi-line start, so a
     /// range comment is quoted at its last line (the line GitHub itself anchors it to) with the
@@ -1382,7 +1387,14 @@ struct PullRequestDetailView: View {
         lines.append(contentsOf: [
             "", "Address this review feedback on branch `\(pull.head.ref)`.",
         ])
-        return lines.joined(separator: "\n")
+        // Deduplicated in order: a thread is usually one person answering themselves, and the card
+        // names participants rather than counting comments.
+        var seen = Set<String>()
+        let participants = bodies.compactMap { $0.user?.login }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+        let handoff = PullRequestChatPrompt.handoff(
+            .reviewThread, pull: pull, location: location, participants: participants)
+        return handoff.prefixed(lines.joined(separator: "\n"))
     }
 
     private func postReviewComment(

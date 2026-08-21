@@ -5770,53 +5770,37 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         return await newSession(in: project)
     }
 
-    /// Composer text parked for a chat, keyed by session and delivered exactly once — the single
-    /// mechanism for putting words into a chat's composer *from outside that chat*. The session
-    /// view takes it when the chat opens and appends it to whatever is already in the field (the
-    /// same join the prompt stash uses). Deliberately a handoff and never a send: the agent does
-    /// not run until the user reads the prompt and hits send.
-    ///
-    /// In-memory only. A draft nobody collects is a prompt the user never saw and dies with the
-    /// app; the stash (⬇︎) is where a prompt goes to be kept.
-    public private(set) var pendingComposerDrafts: [SessionID: String] = [:]
-
-    /// The draft waiting for `sessionID` without consuming it — how the session view knows there
-    /// is something to take.
-    public func pendingComposerDraft(for sessionID: SessionID) -> String? {
-        pendingComposerDrafts[sessionID]
-    }
-
-    /// Take the parked draft for `sessionID`. Delivered once: a second caller gets `nil`.
-    public func takePendingComposerDraft(for sessionID: SessionID) -> String? {
-        pendingComposerDrafts.removeValue(forKey: sessionID)
-    }
-
-    /// Show a chat with `prefillDraft` waiting in its composer: `existing` when one is already on
-    /// the branch, otherwise a fresh idle chat in `project` cut from `base`.
+    /// Show a chat and send it `message`: `existing` when one is already on the branch, otherwise a
+    /// fresh chat in `project` cut from `base` whose opening turn is that message.
     ///
     /// The one verb behind "Address in chat…" on a pull-request review thread — the existing chat
-    /// on the PR's head branch, or a new one branched from that head. The draft is parked *before*
-    /// the selection moves so the composer already has it on its first frame. A creation failure
-    /// leaves the pane where it was and reports through `lastError`.
+    /// on the PR's head branch, or a new one branched from that head. The message is *sent*, not
+    /// parked in the composer: the handoff is itself the instruction, so it starts a turn exactly
+    /// as `newChatForPullRequest`'s generated prompts do, and the transcript renders it as a card
+    /// rather than as words the user appears to have typed. A creation failure leaves the pane
+    /// where it was and reports through `lastError`.
     ///
     /// Named `openChat` rather than `openSession` so it can't be read as a call form of the
     /// `openSession` *property* two hundred lines up.
     @discardableResult
     public func openChat(
         _ existing: SessionID?, orNewIn project: Project? = nil, base: GitRef? = nil,
-        prefillDraft: String
+        message: String
     ) async -> SessionID? {
         if let existing {
-            pendingComposerDrafts[existing] = prefillDraft
+            // Reveal first: the send may queue behind a turn already running in that chat, and the
+            // user should be watching the chat it lands in either way.
             openSessionID = existing
+            await sendToSession(existing, message)
             return existing
         }
         guard let project else { return nil }
         do {
+            // `onRegistered` fires as soon as the chat is real and *before* its opening turn is
+            // prepared, so the pane shows it while the worktree is still being cut.
             let id = try await createSession(
-                in: project, title: RandomName.generate(), base: base)
-            pendingComposerDrafts[id] = prefillDraft
-            openSessionID = id
+                in: project, title: RandomName.generate(), prompt: message, base: base,
+                onRegistered: { [weak self] id in self?.openSessionID = id })
             return id
         } catch {
             lastError = "New session failed: \(error)"
@@ -16185,9 +16169,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// most once per session. Uses the intelligence provider when it returns a name,
     /// else a deterministic heuristic from the message — so a chat always gets named,
     /// even with Intelligence off or the model unavailable.
-    private func maybeNameSession(_ id: SessionID, firstMessage: String) {
+    private func maybeNameSession(_ id: SessionID, firstMessage rawFirstMessage: String) {
         guard !namedSessions.contains(id) else { return }
         namedSessions.insert(id)
+        // A pull-request handoff carries a machine-readable marker line the transcript card
+        // decodes; the namer wants the prose under it, not the label.
+        let firstMessage = PullRequestHandoff.strip(rawFirstMessage)
         firstMessages[id] = firstMessage
         let intelligence = self.intelligence
         let ref = AFMSessionRef(id: id, title: summaries.first { $0.id == id }?.title ?? "")

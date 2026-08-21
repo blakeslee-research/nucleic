@@ -120,6 +120,7 @@ let projectionTarget: Target = .target(
         "HostCommandSummary.swift",
         "HostExecCard.swift",
         "MarkdownText.swift",
+        "PullRequestHandoffCard.swift",
         "SandboxToolDisplay.swift",
         "ToolGroupRow.swift",
     ],

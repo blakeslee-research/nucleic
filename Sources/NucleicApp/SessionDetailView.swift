@@ -3845,14 +3845,6 @@ struct SessionDetailView: View {
                     await store.setOpenSessionAuto(true)
                 }
             }
-            // Words handed to this chat from outside it (today: "Address in chat…" on a pull-request
-            // review thread). They join whatever is already typed exactly as a stash pull does, and
-            // are never sent — the user reads the prompt and sends it themselves.
-            .task(id: pendingComposerDraftToken) {
-                guard let id = session?.id, let text = store.takePendingComposerDraft(for: id)
-                else { return }
-                appendPulledPrompt(text, to: &draft)
-            }
             .font(.callout)
             // The mode/model controls go inert (and dim) alongside the field in an
             // archived chat — only Unarchive stays live.
@@ -4025,17 +4017,6 @@ struct SessionDetailView: View {
         guard draft != text else { return }
         meshDraftEcho = text
         draft = text
-    }
-
-    /// Identity for the parked-draft pickup (`AppStore.pendingComposerDrafts`). Carries the parked
-    /// text as well as the chat, so a draft that arrives for the chat *already* on screen re-fires
-    /// the task rather than waiting for the next session switch; `nil` — the resting value — when
-    /// there is nothing waiting.
-    private var pendingComposerDraftToken: String? {
-        guard let id = session?.id, let parked = store.pendingComposerDraft(for: id) else {
-            return nil
-        }
-        return "\(id.rawValue)|\(parked)"
     }
 
     /// The live view of another device's in-progress draft for this chat, shown where the

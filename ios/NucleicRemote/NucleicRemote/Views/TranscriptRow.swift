@@ -31,7 +31,14 @@ struct TranscriptRow: View {
     var body: some View {
         switch item.kind {
         case .message(let role, let text):
-            MessageBubble(role: role, text: text)
+            // A pull-request handoff is a prompt Nucleic sent *for* the user, so it reads as a card
+            // naming what was handed over rather than a bubble of words they appear to have typed.
+            // Mirrors the Mac's `case .userText` routing.
+            if role == .user, let handoff = PullRequestHandoff.split(text) {
+                PullRequestHandoffCard(handoff: handoff.handoff, body: handoff.body)
+            } else {
+                MessageBubble(role: role, text: text)
+            }
         case .thinking(let text):
             ThinkingRow(text: text)
         case .tool(let group):

@@ -828,18 +828,28 @@ struct TranscriptRow: View, Equatable {
         case .sessionStarted(let s):
             label("play.circle", "Session started · \(s.model)", .secondary)
         case .userText(let chunk):
-            // Set the user's message apart from the surrounding turn with extra
-            // breathing room above and below the bubble. (NonResponsePadding adds
-            // the rest, since the user turn is also non-response text.)
-            UserMessageBubble(
-                text: chunk.text,
-                // Older builds copied the chat-creation decision onto every follow-up event.
-                // Canonical opening prompts are sequence 1, so suppress those stale duplicates
-                // when replaying an existing transcript as well as preventing new ones at write time.
-                routing: event.seq == 1 ? chunk.routing : nil,
-                worktreeRoot: store.openSession?.worktreePath,
-                onRevert: onRevert.map { revert in { revert(event.seq) } })
-                .padding(.vertical, 4)
+            // A prompt Nucleic sent *for* the user — the pull-request handoffs — reads as a card
+            // naming what was handed over, not as a bubble of words they appear to have typed.
+            // Every other message is an ordinary bubble.
+            if let handoff = PullRequestHandoff.split(chunk.text) {
+                PullRequestHandoffCard(
+                    handoff: handoff.handoff, body: handoff.body,
+                    onRevert: onRevert.map { revert in { revert(event.seq) } })
+                    .padding(.vertical, 4)
+            } else {
+                // Set the user's message apart from the surrounding turn with extra
+                // breathing room above and below the bubble. (NonResponsePadding adds
+                // the rest, since the user turn is also non-response text.)
+                UserMessageBubble(
+                    text: chunk.text,
+                    // Older builds copied the chat-creation decision onto every follow-up event.
+                    // Canonical opening prompts are sequence 1, so suppress those stale duplicates
+                    // when replaying an existing transcript as well as preventing new ones at write time.
+                    routing: event.seq == 1 ? chunk.routing : nil,
+                    worktreeRoot: store.openSession?.worktreePath,
+                    onRevert: onRevert.map { revert in { revert(event.seq) } })
+                    .padding(.vertical, 4)
+            }
         case .assistantText(let chunk) where !chunk.isPartial:
             // Only reached for replayed transcripts not run through the projection.
             MarkdownText(markdown: chunk.text).textSelection(.enabled)
