@@ -237,15 +237,17 @@ struct VersionPanelView: View {
     /// `localState` is assigned — same guard `ProjectPullRequestsView.load()` uses, so a slow join
     /// that's already been superseded by a newer one can never clobber it landing second.
     @State private var loadGeneration = 0
+    /// The `reloadKey` whose join is running or has landed — see `loadLocalStateIfNeeded()`.
+    @State private var loadedKey: String?
     /// Like Sessions ▸ Recent, the cross-project attention feed starts open and can be folded
     /// without changing the per-project PR lists below it.
     @State private var attentionExpanded = true
 
     var body: some View {
-        localStateLoader
         if store.sidebarProjects.isEmpty {
             note("empty", "No projects yet. Add one and its branches and pull requests "
                 + "appear here.")
+                .task(id: reloadKey) { await loadLocalStateIfNeeded() }
         } else {
             needsAttentionSection
             ForEach(store.sidebarProjects, id: \.rowID) { project in
@@ -256,20 +258,26 @@ struct VersionPanelView: View {
 
     // MARK: Loading
 
-    /// A zero-height anchor row that owns the async branch/session join.
+    /// Run the async branch/session join once per `reloadKey`, whichever row asks first.
     ///
-    /// The load used to hang off the tab's summary header bar, which was the one row always in this
-    /// list. The tab now opens straight on "Needs Attention" — the same shape Sessions opens on
-    /// Recent — and every remaining row is conditional: the attention block needs a GitHub root and
-    /// the project sections need projects. So the anchor is explicit, and it has to be exactly one
-    /// row: hanging the `.task` on the project `ForEach` instead would give every project its own
-    /// copy of the whole join.
-    private var localStateLoader: some View {
-        Color.clear
-            .frame(height: 0)
-            .sidebarPlainRow()
-            .id("version.loader")
-            .task(id: reloadKey) { await reloadLocalState() }
+    /// The load used to hang off the tab's summary header bar — the one row always in this list.
+    /// With the bar gone every remaining row is conditional, and a dedicated invisible anchor row
+    /// isn't an option: a sidebar `List` floors a row at its minimum height however tall its content
+    /// says it is, so a zero-height `Color.clear` still left a band of empty space under the tab
+    /// switcher. So the `.task` rides the two rows that between them are always present — the
+    /// no-projects note, and every project header — and this guard keeps a tab full of projects from
+    /// running the whole cross-project join once per project.
+    private func loadLocalStateIfNeeded() async {
+        let key = reloadKey
+        // Claimed before the first `await`, so the sibling rows starting their task in the same
+        // main-actor turn see it and bow out.
+        guard loadedKey != key else { return }
+        loadedKey = key
+        await reloadLocalState()
+        // The claiming row can be recycled or filtered away mid-join, and `reloadLocalState` bails
+        // on cancellation without publishing. Hand the key back rather than record a load that
+        // never landed; whatever churned the rows also moved `reloadKey`, so the survivors re-fire.
+        if Task.isCancelled { loadedKey = nil }
     }
 
     @ViewBuilder
@@ -588,6 +596,8 @@ struct VersionPanelView: View {
         }
         .sidebarPlainRow()
         .id("version.project-\(project.rowID)")
+        // Every project header carries the join; the first one to reach it does the work.
+        .task(id: reloadKey) { await loadLocalStateIfNeeded() }
     }
 
     /// Whether this project's checkout resolved to a github.com remote — a peer Mac's project has
@@ -675,7 +685,9 @@ struct VersionPanelView: View {
                 }
             }
         }
-        .padding(.vertical, 4).padding(.horizontal, 6)
+        // Shares the 8pt column with the group title above it and the branch rows below it — see
+        // `VersionBranchRowView`.
+        .padding(.vertical, 4).padding(.horizontal, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background {
             // Drawn to the cell rect so the fill sits inside the right-click ring rather than
@@ -930,7 +942,9 @@ private struct VersionBranchRowView: View {
                 }
             }
         }
-        .padding(.vertical, 4).padding(.horizontal, 6)
+        // 8, not 6: everything under a project header — group titles, notes, banners, PR rows —
+        // starts on one column, and it's the same column the Sessions tab indents its chats to.
+        .padding(.vertical, 4).padding(.horizontal, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
         .onTapGesture {
