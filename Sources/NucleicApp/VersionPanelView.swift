@@ -334,20 +334,26 @@ struct VersionPanelView: View {
             let prs = pullRequestRows(root: root, snapshot: snapshot, state: state)
                 .filter { wholeProject || $0.matches(q) }
             if q.isEmpty || !prs.isEmpty {
+                let notice = GitHubAvailabilityNotice(snapshot.availability)
                 projectHeaderRow(project, caption: projectCaption(snapshot))
-                if let notice = GitHubAvailabilityNotice(snapshot.availability) {
+                if let notice {
                     sectionRow("banner-\(root)") {
                         GitHubAvailabilityBanner(notice: notice).padding(.top, 4)
                     }
                 }
-                ForEach(VersionGroup.allCases) { group in
+                // Resolved up front so the first group can be told it's first: it follows the
+                // project header rather than another group's rows, and wants the tighter gap.
+                let groups = VersionGroup.allCases.compactMap { group -> (VersionGroup, [VersionPRRow])? in
                     let rows = prs.filter { $0.group == group }
-                    if !rows.isEmpty {
-                        groupTitle(
-                            root: root, id: group.rawValue, title: group.title,
-                            count: rows.count, help: group.help)
-                        ForEach(rows) { pullRequestRow($0) }
-                    }
+                    return rows.isEmpty ? nil : (group, rows)
+                }
+                ForEach(Array(groups.enumerated()), id: \.element.0) { index, entry in
+                    let (group, rows) = entry
+                    groupTitle(
+                        root: root, id: group.rawValue, title: group.title,
+                        count: rows.count, help: group.help,
+                        isFirst: index == 0 && notice == nil)
+                    ForEach(rows) { pullRequestRow($0) }
                 }
                 if q.isEmpty, prs.isEmpty {
                     note("empty-\(root)", "No open pull requests.")
@@ -660,8 +666,13 @@ struct VersionPanelView: View {
     }
 
     /// A group's `TITLE n` line. It is flush with the project title, matching the Sessions tab.
+    ///
+    /// `isFirst` is the group directly under a project header. It takes the same 4pt top padding a
+    /// PR row does, so the gap below a project name reads identically to the gap below "Needs
+    /// Attention" (which has no group line and goes straight to its rows). Later groups keep the
+    /// wider 10pt lead-in, which is separating them from the previous group's rows, not a header.
     private func groupTitle(
-        root: String, id: String, title: String, count: Int, help: String
+        root: String, id: String, title: String, count: Int, help: String, isFirst: Bool = false
     ) -> some View {
         HStack(spacing: 4) {
             Text(title.uppercased())
@@ -670,7 +681,7 @@ struct VersionPanelView: View {
                 .font(.caption2).foregroundStyle(AppTheme.softTextDim)
             Spacer(minLength: 4)
         }
-        .padding(.top, 10).padding(.bottom, 1)
+        .padding(.top, isFirst ? 4 : 10).padding(.bottom, 1)
         .frame(maxWidth: .infinity, alignment: .leading)
         .help(help)
         .sidebarPlainRow()
