@@ -31,9 +31,7 @@ enum SidebarMode: String, CaseIterable, Identifiable {
 
     var icon: String {
         switch self {
-        // A narrow glyph on purpose: three icon+label segments share the column's width, and a
-        // wide chat-bubble pair crowds the labels at the larger text sizes.
-        case .sessions: "clock"
+        case .sessions: "bubble.left.and.text.bubble.right"
         case .version: "arrow.triangle.branch"
         case .control: "lock.shield"
         }
