@@ -43,7 +43,7 @@
   appearance is gated by `AppStore.openTranscriptAvailableSessionID`: during cold startup a
   reverse 48-event/128-KiB cursor can publish the newest canonical tail before the controller's
   full decode completes; `openTranscriptReadySessionID` remains the separate authoritative edge
-  raised after the ordered snapshot→history pull reaches the controller's known tail. Unread-marker writes, hash viewer
+  raised after the ordered snapshot→history pull reaches the controller's known tail. Unread-marker writes, Shell Viewer
   hydration, and whole-history tool-summary bookkeeping follow that readiness edge instead of
   withholding the canvas. Continuous scroll geometry is quantized into three threshold regions
   before it reaches the main actor. Long-history top-level Markdown warms continuously

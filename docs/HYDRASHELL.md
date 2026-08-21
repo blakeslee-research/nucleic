@@ -680,7 +680,7 @@ Extends the existing `/command-event` family with a new endpoint `POST /shell-ev
   "sessionId": "…",            // NUCLEIC_SESSION_ID
   "environmentKind": "agent",  // agent | host | mac-vm | linux-vm | container | app
   "environmentId": "agent",    // stable picker identity within the session
-  "environmentLabel": "Agent", // operator-facing hash viewer label
+  "environmentLabel": "Agent", // operator-facing Shell Viewer label
   "shellId": "…",              // random per hydrashell process; correlates events
   "parentShell": "…|null",     // shellId inherited via env → process tree of shells
   "events": [
@@ -1139,7 +1139,7 @@ it retires. Handlers therefore take `[ShellReportCall]`, in hydrashell's own ord
      size budget with oldest-first eviction; both configurable (§9.6).
 
      **As shipped**, the durable half generalized past the two data-flow kinds: *every*
-     emission the hash viewer shows is persisted, since a redirect's history is worth
+     emission the Shell Viewer shows is persisted, since a redirect's history is worth
      little without the commands around it. `HydrashellEventLog` (the in-memory ring, §9.5)
      writes each row through `HydrashellEventPersisting` into the `hydrashell_event` table
      (`GRDBMetadataStore+HydrashellEvents.swift`, migration v35) and reads a session's previous
