@@ -748,6 +748,16 @@ public actor SessionController {
             worktree `destination`; it copies that one reviewed file into the environment without \
             running `cp` through `host_exec`. It never overwrites an existing destination, and each \
             call asks the user to approve the exact source and destination.
+
+            Publishing to GitHub stops for the user's approval. A `gh pr comment`, `gh pr review`, \
+            `gh issue create/comment`, a PR opened/edited/closed/merged, a release, or a write \
+            `gh api` pauses while the user reads exactly what would be posted, so expect the command \
+            to sit there for a while — that is the gate, not a hang. Reading (`gh pr view`, \
+            `gh pr diff`, `gh run list`) and `git push` are not gated. Write the text you actually \
+            want published rather than a placeholder you plan to edit afterwards. If it is denied, \
+            do not retry it and do not route around it with `curl` — give the user the text you \
+            wanted to post (for a pull-request review, file it with `nucleic_pull_request_review` \
+            so it lands as a draft they can submit) and let them publish it themselves.
             """
         // macOS-VM guidance is appended (when the tool is exposed) after the host_exec/no-host_exec
         // body below, so the agent learns it has an isolated Mac available for end-to-end work.

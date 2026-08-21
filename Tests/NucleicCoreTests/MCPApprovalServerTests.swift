@@ -127,6 +127,64 @@ import Testing
         #expect(try await postGhEvent(body, port: port, token: "wrong") == 401)
     }
 
+    /// POST to the *blocking* `/gh-gate` route, returning the status and the decision body the
+    /// shim would parse.
+    func postGhGate(_ body: JSONValue, port: UInt16, token: String?) async throws -> (
+        status: Int, body: JSONValue?
+    ) {
+        var request = URLRequest(
+            url: URL(string: "http://127.0.0.1:\(port)\(MCPApprovalServer.ghGatePath)")!)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let token {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        request.httpBody = try body.encodedData()
+        let (data, response) = try await URLSession.shared.data(for: request)
+        return ((response as? HTTPURLResponse)?.statusCode ?? -1, try? JSONValue(parsing: data))
+    }
+
+    /// Unlike the report routes, this one is awaited and its answer decides whether anything is
+    /// published — so every uncertain path has to fail *closed*.
+    @Test func ghGateRouteAnswersTheShimAndFailsClosed() async throws {
+        let server = MCPApprovalServer()
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        await server.registerGhGate(token: "gtok") { call in
+            call.argv.first == "pr" ? .deny(reason: "not this time") : .allow
+        }
+
+        let publish = JSONValue.object([
+            "argv": .array([.string("pr"), .string("comment"), .string("1"), .string("--body"), .string("hi")]),
+            "cwd": .string("/repo"),
+            "bodies": .array([.string("hi")]),
+            "sessionId": .string("s1"),
+        ])
+        let denied = try await postGhGate(publish, port: port, token: "gtok")
+        #expect(denied.status == 200)
+        #expect(denied.body?["decision"]?.stringValue == "deny")
+        #expect(denied.body?["reason"]?.stringValue == "not this time")
+
+        let read = JSONValue.object([
+            "argv": .array([.string("run"), .string("list")]),
+            "cwd": .string("/repo"), "bodies": .array([]), "sessionId": .string("s1"),
+        ])
+        let allowed = try await postGhGate(read, port: port, token: "gtok")
+        #expect(allowed.status == 200)
+        #expect(allowed.body?["decision"]?.stringValue == "allow")
+
+        // An unknown bearer never reaches the handler — the shim treats a non-200 as a block.
+        #expect(try await postGhGate(publish, port: port, token: "wrong").status == 401)
+
+        // A body the gate cannot read is denied rather than waved through.
+        let malformed = try await postGhGate(
+            .object(["cwd": .string("/repo")]), port: port, token: "gtok")
+        #expect(malformed.status == 200)
+        #expect(malformed.body?["decision"]?.stringValue == "deny")
+        #expect(malformed.body?["reason"]?.stringValue?.contains("not run") == true)
+    }
+
     @Test func commandEventRouteRecordsShimAndBatchAndRejectsBadToken() async throws {
         let server = MCPApprovalServer()
         let port = try await server.start()

@@ -78,7 +78,9 @@ extension ContainerEngine {
     /// `2` adds hydrashell's trusted policy file (docs/HYDRASHELL.md §4.3).
     /// `3` adds the Codex edit gate — its `PreToolUse` hook program plus the root-owned managed
     /// config that declares it (``CodexToolGate``, docs/LOCKING.md §4.6).
-    static let seedRecipe = 3
+    /// `4` makes the `gh` shim ask the host before it publishes (``GitHubPublishGate``) — a reused
+    /// clone keeping the old shim would keep posting to GitHub ungated, which is the whole point.
+    static let seedRecipe = 4
 
     /// The recipe *as recorded*, which is the version plus any seeded content that follows a live
     /// setting rather than the app build. Today that is the ``ContainerServiceSettings/legacyShell``
@@ -586,29 +588,35 @@ extension ContainerEngine {
         """#
 
     /// Source of the `gh` interceptor shim installed at `/usr/local/bin/gh` (ahead of `/usr/bin/gh`
-    /// on PATH) in Nucleic Control containers. The structural twin of `gitInterceptorSource`: it
-    /// runs real `gh` transparently (stdio inherited, exit status preserved), then — for the
-    /// agentic-action nouns (`pr`, `issue`, `release`, `repo`, `api`, …) — reports the invocation to
-    /// the host via the per-session callback (`NUCLEIC_GH_HOOK_URL`, `NUCLEIC_GH_HOOK_TOKEN`,
-    /// `NUCLEIC_SESSION_ID`). The host re-classifies argv authoritatively (`GhCommandSummary`),
-    /// dropping reads; reporting is strictly best-effort and never blocks or alters the gh call.
-    /// If real `gh` is missing it exits 127 rather than masking the failure with the shim's own 0.
+    /// on PATH) in Nucleic Control containers. Two layers, in order:
+    ///
+    /// 1. **Gate (blocking).** For the nouns that can publish something other people read
+    ///    (`pr`, `issue`, `release`, `gist`, `api` — ``GitHubPublishGate/gatedNouns``) it asks the
+    ///    host first, over `NUCLEIC_GH_GATE_URL` (`POST /gh-gate`), and does not spawn real gh until
+    ///    the answer comes back. The host classifies authoritatively and allows reads silently; a
+    ///    real publish surfaces an approval card, so the reply can take as long as the user does.
+    ///    Deny — or a timeout, transport error, or unreadable reply — prints the reason and exits
+    ///    non-zero **without running gh**: this layer fails closed, because its whole job is to keep
+    ///    a half-formed comment away from the user's colleagues. It also resolves the text that
+    ///    would be published (`--body`, a `--body-file`, stdin) so the card can show it; a body read
+    ///    from stdin is handed to real gh explicitly, since stdin is consumed to get it.
+    /// 2. **Report (best-effort).** Then, exactly as before, it runs real gh transparently (stdio
+    ///    inherited, exit status preserved) and reports the invocation to `NUCLEIC_GH_HOOK_URL`
+    ///    (`POST /gh-event`) for the activity feed — never blocking or altering the call.
+    ///
+    /// With no gate env set the shim behaves exactly as it did before the gate existed. If real
+    /// `gh` is missing it exits 127 rather than masking the failure with the shim's own 0.
     nonisolated static let ghInterceptorSource = #"""
         #!/usr/bin/env node
         'use strict';
         // Nucleic gh interceptor. See ContainerEngine.ghInterceptorSource.
         const { spawnSync } = require('child_process');
+        const fs = require('fs');
         const http = require('http');
 
         const REAL_GH = process.env.NUCLEIC_REAL_GH || '/usr/bin/gh';
         const args = process.argv.slice(2);
-
-        const result = spawnSync(REAL_GH, args, { stdio: 'inherit' });
-        // A spawn error (e.g. real gh absent) must not be reported as success.
-        const code = (result.status != null) ? result.status : (result.error ? 127 : (result.signal ? 1 : 0));
-
-        let done = false;
-        function finish() { if (done) return; done = true; process.exit(code); }
+        const BODY_CAP = 8192;
 
         // The first non-flag token is gh's noun (`pr`, `issue`, …); gh has no value-taking global
         // flags before it. The host decides verb-level mutating-vs-read.
@@ -619,23 +627,87 @@ extension ContainerEngine {
           }
           return null;
         }
-
-        // Report only the nouns that can carry an agentic action; the host (GhCommandSummary)
-        // drops the read verbs (list/view/status) within them.
-        const REPORTABLE = new Set([
-          'pr','issue','release','repo','gist','workflow','run','secret','variable','label',
-          'cache','ssh-key','gpg-key','api',
-        ]);
-
-        const url = process.env.NUCLEIC_GH_HOOK_URL;
-        const token = process.env.NUCLEIC_GH_HOOK_TOKEN;
         const noun = firstNoun(args);
-        let target = null;
-        if (url) { try { target = new URL(url); } catch (e) { target = null; } }
 
-        if (!token || !target || !noun || !REPORTABLE.has(noun)) {
-          finish();
-        } else {
+        function parseTarget(url) {
+          if (!url) return null;
+          try { return new URL(url); } catch (e) { return null; }
+        }
+
+        // Values of the given flags, handling both `--flag value` and `--flag=value`.
+        function flagValues(names) {
+          const out = [];
+          for (let i = 0; i < args.length; i++) {
+            const a = args[i];
+            for (const n of names) {
+              if (a === n) { if (i + 1 < args.length) out.push(args[i + 1]); }
+              else if (a.startsWith(n + '=')) { out.push(a.slice(n.length + 1)); }
+            }
+          }
+          return out;
+        }
+
+        function clip(s) {
+          if (typeof s !== 'string') return '';
+          return s.length > BODY_CAP ? s.slice(0, BODY_CAP) + '\n… (truncated)' : s;
+        }
+
+        // The text this command would publish, so the approval card shows what would actually
+        // appear on GitHub rather than a file name. `stdinBuf` is non-null only when a body came
+        // from stdin, which then has to be handed to real gh explicitly (we consumed it).
+        function resolveBodies() {
+          const bodies = [];
+          let stdinBuf = null;
+          const inline = flagValues(['--body', '-b', '--notes', '--title', '-t']);
+          for (const v of inline) { if (v) bodies.push(clip(v)); }
+          // `-F` is `--body-file` everywhere except `gh api`, where it means `--field`.
+          const fileFlags = noun === 'api' ? ['--body-file', '--input'] : ['--body-file', '-F', '--notes-file'];
+          for (const path of flagValues(fileFlags)) {
+            if (!path) continue;
+            if (path === '-') {
+              if (stdinBuf === null) {
+                try { stdinBuf = fs.readFileSync(0); } catch (e) { stdinBuf = Buffer.alloc(0); }
+              }
+              bodies.push(clip(stdinBuf.toString('utf8')));
+            } else {
+              try { bodies.push(clip(fs.readFileSync(path, 'utf8'))); } catch (e) { /* gh will complain */ }
+            }
+          }
+          // `gh api -f body=…` / `--raw-field body=…` — the raw-HTTP way to post a comment.
+          for (const field of flagValues(['-f', '--field', '--raw-field'])) {
+            const eq = field ? field.indexOf('=') : -1;
+            if (eq > 0 && ['body', 'title'].indexOf(field.slice(0, eq)) >= 0) {
+              bodies.push(clip(field.slice(eq + 1)));
+            }
+          }
+          return { bodies: bodies, stdinBuf: stdinBuf };
+        }
+
+        // Run real gh, then report (best-effort) and exit with its status.
+        function runAndReport(stdinBuf) {
+          const options = stdinBuf === null
+            ? { stdio: 'inherit' }
+            : { stdio: ['pipe', 'inherit', 'inherit'], input: stdinBuf };
+          const result = spawnSync(REAL_GH, args, options);
+          // A spawn error (e.g. real gh absent) must not be reported as success.
+          const code = (result.status != null) ? result.status : (result.error ? 127 : (result.signal ? 1 : 0));
+
+          let done = false;
+          function finish() { if (done) return; done = true; process.exit(code); }
+
+          // Report only the nouns that can carry an agentic action; the host (GhCommandSummary)
+          // drops the read verbs (list/view/status) within them.
+          const REPORTABLE = new Set([
+            'pr','issue','release','repo','gist','workflow','run','secret','variable','label',
+            'cache','ssh-key','gpg-key','api',
+          ]);
+
+          const token = process.env.NUCLEIC_GH_HOOK_TOKEN;
+          const target = parseTarget(process.env.NUCLEIC_GH_HOOK_URL);
+          if (!token || !target || !noun || !REPORTABLE.has(noun)) {
+            finish();
+            return;
+          }
           const body = JSON.stringify({
             argv: args, cwd: process.cwd(), exitCode: code,
             subcommand: noun, sessionId: process.env.NUCLEIC_SESSION_ID || null,
@@ -655,6 +727,71 @@ extension ContainerEngine {
           req.on('error', finish);
           req.on('timeout', function () { req.destroy(); finish(); });
           req.end(body);
+        }
+
+        // Refuse the command without running it. The message goes to stderr, which is where the
+        // agent reads gh's own failures.
+        function blocked(reason) {
+          process.stderr.write(reason.replace(/\s*$/, '') + '\n');
+          process.exit(1);
+        }
+
+        // Nouns that can put something on GitHub other people read (GitHubPublishGate.gatedNouns).
+        // A coarse pre-filter only: the host allows `gh pr view` and friends silently.
+        const GATED = new Set(['pr','issue','release','gist','api']);
+        const gateToken = process.env.NUCLEIC_GH_HOOK_TOKEN;
+        const gateTarget = parseTarget(process.env.NUCLEIC_GH_GATE_URL);
+
+        if (!noun || !GATED.has(noun) || !gateToken || !gateTarget) {
+          runAndReport(null);
+        } else {
+          const resolved = resolveBodies();
+          const payload = JSON.stringify({
+            argv: args, cwd: process.cwd(), bodies: resolved.bodies,
+            sessionId: process.env.NUCLEIC_SESSION_ID || null,
+          });
+          const req = http.request({
+            hostname: gateTarget.hostname,
+            port: gateTarget.port,
+            path: gateTarget.pathname || '/gh-gate',
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': 'Bearer ' + gateToken,
+              'Content-Length': Buffer.byteLength(payload),
+            },
+            // A person has to read the approval card; give them time. On expiry we deny.
+            timeout: 900000,
+          }, function (res) {
+            let raw = '';
+            res.setEncoding('utf8');
+            res.on('data', function (chunk) { raw += chunk; });
+            res.on('end', function () {
+              let decision = null;
+              try { decision = JSON.parse(raw); } catch (e) { decision = null; }
+              if (res.statusCode === 200 && decision && decision.decision === 'allow') {
+                runAndReport(resolved.stdinBuf);
+              } else if (res.statusCode === 200 && decision && decision.decision === 'deny') {
+                blocked(decision.reason || 'Blocked by Nucleic: the user did not approve this publish.');
+              } else {
+                blocked(
+                  'Blocked by Nucleic: the GitHub publish gate did not approve this command '
+                  + '(HTTP ' + res.statusCode + '), so it was not run. Tell the user what you '
+                  + 'wanted to post instead of retrying.');
+              }
+            });
+            res.on('error', function () {
+              blocked('Blocked by Nucleic: the GitHub publish gate reply was lost, so the command was not run.');
+            });
+          });
+          req.on('error', function () {
+            blocked('Blocked by Nucleic: the GitHub publish gate is unreachable, so the command was not run.');
+          });
+          req.on('timeout', function () {
+            req.destroy();
+            blocked('Blocked by Nucleic: the GitHub publish gate timed out waiting for the user, so the command was not run.');
+          });
+          req.end(payload);
         }
         """#
 }

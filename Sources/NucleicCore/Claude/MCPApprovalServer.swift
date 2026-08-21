@@ -665,6 +665,45 @@ public actor MCPApprovalServer {
         }
     }
 
+    /// The in-container `gh` shim asking, **before** it runs, whether a GitHub-visible publish may
+    /// proceed (`POST /gh-gate`). Unlike ``GhReportCall`` this is a gate, not a report: the shim is
+    /// suspended on the reply and never spawns real gh if it is a deny.
+    public struct GhGateCall: Sendable {
+        public let argv: [String]
+        public let cwd: String
+        /// The literal texts this command would publish — a `--body` value, the contents of a
+        /// `--body-file`, whatever was piped in on stdin. Resolved by the shim, which is the only
+        /// side that can read a container path, so the approval card shows what coworkers would
+        /// actually read rather than a file name.
+        public let bodies: [String]
+        public let sessionID: String?
+        public init(argv: [String], cwd: String, bodies: [String], sessionID: String?) {
+            self.argv = argv
+            self.cwd = cwd
+            self.bodies = bodies
+            self.sessionID = sessionID
+        }
+    }
+
+    /// The gate's verdict for a ``GhGateCall``. `deny` carries the message printed to the agent's
+    /// stderr in place of gh's output (``GitHubPublishGate/denial(_:)``).
+    public enum GhGateDecision: Sendable, Equatable {
+        case allow
+        case deny(reason: String)
+
+        /// The JSON body the shim parses (``ContainerEngine/ghInterceptorSource``).
+        public func wireJSON() -> String {
+            switch self {
+            case .allow:
+                return JSONValue.object(["decision": .string("allow")]).canonicalString()
+            case .deny(let reason):
+                return JSONValue.object([
+                    "decision": .string("deny"), "reason": .string(reason),
+                ]).canonicalString()
+            }
+        }
+    }
+
     /// A ground-truth report of one ordinary (non-git) command the in-container interceptor
     /// observed — from the output-capturing shim (`source == .shim`, carrying argv + a capped
     /// stdout/stderr head) or the bash command tracer (`source == .tracer`, a raw command line +
@@ -891,6 +930,10 @@ public actor MCPApprovalServer {
     public typealias GitReportHandler = @Sendable (GitReportCall) -> Void
     /// As `GitReportHandler`, for the `gh` interceptor's `POST /gh-event`.
     public typealias GhReportHandler = @Sendable (GhReportCall) -> Void
+    /// The GitHub publish gate (`POST /gh-gate`). **Blocking, unlike ``GhReportHandler``**: the
+    /// shim is suspended on the reply — for as long as the approval card sits unanswered — and only
+    /// runs real gh on an allow.
+    public typealias GhGateHandler = @Sendable (GhGateCall) async -> GhGateDecision
     /// As ``GitReportHandler``, for the non-git command interceptor (`POST /command-event`).
     public typealias CommandReportHandler = @Sendable (CommandReportCall) -> Void
     /// The Codex edit gate (`POST /pre-tool-use`). **Blocking, unlike the report handlers**: it
@@ -911,6 +954,9 @@ public actor MCPApprovalServer {
     public static let gitEventPath = "/git-event"
     /// The dedicated POST path the `gh` interceptor shim reports to (sibling of `gitEventPath`).
     public static let ghEventPath = "/gh-event"
+    /// The dedicated POST path the `gh` shim consults *before* a GitHub-visible publish
+    /// (``GitHubPublishGate``). A *gate*, not a report: the response decides whether gh runs.
+    public static let ghGatePath = "/gh-gate"
     /// The dedicated POST path the non-git command shims + bash tracer report to.
     public static let commandEventPath = CommandInterceptor.eventPath
     /// The dedicated POST path the hydrashell agent shell reports its exec gate to (docs/HYDRASHELL.md §6.1).
@@ -1219,6 +1265,7 @@ public actor MCPApprovalServer {
     private var commandReportHandlers: [String: CommandReportHandler] = [:]
     private var shellReportHandlers: [String: ShellReportHandler] = [:]
     private var preToolUseHandlers: [String: PreToolUseHandler] = [:]
+    private var ghGateHandlers: [String: GhGateHandler] = [:]
     /// Per-tool-call "Skip" waiters: when the user taps **Skip** on a still-running host/VM exec card
     /// in the transcript, its in-flight handler must return *early* with a synthetic "skipped" reply so
     /// the agent gives up on the (apparently stuck) call and moves on — without killing the whole turn.
@@ -1694,6 +1741,13 @@ public actor MCPApprovalServer {
         ghReportHandlers[token] = handler
     }
 
+    /// Register the per-session GitHub publish gate (`POST /gh-gate`). Registered wherever the `gh`
+    /// shim is installed; a token with no handler is denied, not allowed, so a misconfigured run
+    /// fails closed (nothing publishes) rather than open.
+    public func registerGhGate(token: String, handler: @escaping GhGateHandler) {
+        ghGateHandlers[token] = handler
+    }
+
     /// Register the per-session non-git command report handler (`POST /command-event`).
     public func registerCommandReport(token: String, handler: @escaping CommandReportHandler) {
         commandReportHandlers[token] = handler
@@ -1749,6 +1803,7 @@ public actor MCPApprovalServer {
         pullRequestReviewHandlers.removeValue(forKey: token)
         gitReportHandlers.removeValue(forKey: token)
         ghReportHandlers.removeValue(forKey: token)
+        ghGateHandlers.removeValue(forKey: token)
         commandReportHandlers.removeValue(forKey: token)
         shellReportHandlers.removeValue(forKey: token)
     }
@@ -1913,6 +1968,11 @@ public actor MCPApprovalServer {
         }
         if request.path == Self.ghEventPath {
             return handleGhEvent(request)
+        }
+        // The `gh` shim's pre-publish gate. Awaited, not fire-and-forget: its reply is what lets a
+        // comment/review/release reach GitHub at all.
+        if request.path == Self.ghGatePath {
+            return await handleGhGate(request)
         }
         // The non-git command shims + bash tracer post here (not JSON-RPC).
         if request.path == Self.commandEventPath {
@@ -4299,6 +4359,43 @@ public actor MCPApprovalServer {
                 sessionID: message["sessionId"]?.stringValue))
         }
         return HTTPResponse(status: 202, statusText: "Accepted", contentType: nil, body: Data())
+    }
+
+    /// Handle a `POST /gh-gate` from the in-container `gh` shim — the *blocking* counterpart of
+    /// `handleGhEvent`, asked before the publish rather than told after it. Body is
+    /// `{argv, cwd, bodies, sessionId}`; the reply is a ``GhGateDecision``.
+    ///
+    /// Every uncertain path **denies**, which is the opposite of `/pre-tool-use`'s fail-open rule
+    /// and deliberate: a coordination gap must not block an agent's edit, but this route's entire
+    /// job is to stop something from reaching the user's colleagues, so an unknown token or a body
+    /// it can't read must never become a publish.
+    private func handleGhGate(_ request: HTTPRequest) async -> HTTPResponse {
+        func reply(_ decision: GhGateDecision) -> HTTPResponse {
+            HTTPResponse(
+                status: 200, statusText: "OK", contentType: "application/json",
+                body: Data(decision.wireJSON().utf8))
+        }
+        let token = Self.bearerToken(of: request)
+        guard let handler = ghGateHandlers[token] else {
+            return HTTPResponse(
+                status: 401, statusText: "Unauthorized", contentType: "application/json",
+                body: Data(#"{"error":"invalid bearer token"}"#.utf8))
+        }
+        guard let message = try? JSONValue(parsing: request.body),
+            let argv = message["argv"]?.arrayValue?.compactMap({ $0.stringValue }),
+            !argv.isEmpty
+        else {
+            return reply(.deny(reason:
+                "Blocked by Nucleic: the publish gate could not read this command, so it was not "
+                + "run. Tell the user what you wanted to post rather than retrying."))
+        }
+        let decision = await handler(
+            GhGateCall(
+                argv: argv,
+                cwd: message["cwd"]?.stringValue ?? "",
+                bodies: (message["bodies"]?.arrayValue ?? []).compactMap { $0.stringValue },
+                sessionID: message["sessionId"]?.stringValue))
+        return reply(decision)
     }
 
     /// Handle a `POST /command-event` from the non-git command interceptor: bearer-token gated

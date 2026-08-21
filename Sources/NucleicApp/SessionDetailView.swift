@@ -5567,6 +5567,22 @@ struct ApprovalBar: View {
         return .init(command: request.input["command"]?.stringValue ?? "", others: others)
     }
 
+    /// The publish a ``GitHubPublishGate`` request is holding, when this is one: the action label,
+    /// the exact `gh` command, and the text that would land on GitHub. Its own card, because the
+    /// *body* is the thing the user's colleagues would read and it has to be legible as prose
+    /// rather than as an escaped JSON string. Nil for any other tool.
+    private var githubPublish: GitHubPublishApprovalCard.Payload? {
+        guard request.toolName == GitHubPublishGate.qualifiedToolName else { return nil }
+        let bodies = (request.input["bodies"]?.arrayValue ?? [])
+            .compactMap(\.stringValue)
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        return .init(
+            label: request.input["label"]?.stringValue ?? request.title,
+            command: request.input["command"]?.stringValue ?? detail,
+            cwd: request.input["cwd"]?.stringValue,
+            bodies: bodies)
+    }
+
     /// Whether this is a `mac_vm_request_operator` request — the agent asking the user to operate the
     /// session's macOS VM by hand (CAPTCHA / login). Rendered as its own card with an "Open viewer &
     /// help" action, rather than the raw `{"instructions": …}` JSON the generic detail box would show.
@@ -5606,7 +5622,7 @@ struct ApprovalBar: View {
     /// the source/destination card.
     private var showsCard: Bool {
         gitBlock != nil || shellBlock != nil || hostExecCommand != nil || hostCommandConflict != nil
-            || isOperatorAssist || planToApprove != nil
+            || isOperatorAssist || planToApprove != nil || githubPublish != nil
     }
 
     /// Kept separate from `planToApprove`: newer Claude builds may omit the Markdown from the
@@ -5652,7 +5668,7 @@ struct ApprovalBar: View {
                     // generic `mcp__…__host_exec · hostExec` line would only repeat it less legibly;
                     // the plan card likewise reads on its own without an "ExitPlanMode · readOnly" line.
                     if hostExecCommand == nil, hostCommandConflict == nil, !isOperatorAssist,
-                       planToApprove == nil {
+                       planToApprove == nil, githubPublish == nil {
                         // The gate reads as what it grants — "macOS VM", "linux_container" —
                         // rather than as the `mcp__nucleic__…` wire name. The fully-qualified
                         // name stays one hover away, since this is the surface where knowing
@@ -5694,6 +5710,10 @@ struct ApprovalBar: View {
                     reasonAudit = await store.intelligence.auditHostExecReason(
                         command: hostExecCommand, reason: reason)
                 }
+            } else if let githubPublish {
+                // A `gh` publish held at the gate: show the action, the exact command, and the body
+                // as it will read on GitHub — this card is the last look before coworkers see it.
+                GitHubPublishApprovalCard(payload: githubPublish, tint: palette.attention)
             } else if isOperatorAssist {
                 // A `mac_vm_request_operator` call: the agent needs the user to operate the VM by hand.
                 // Show what to do + why, instead of the raw `{"instructions": …}` JSON; the buttons
@@ -5796,16 +5816,20 @@ struct ApprovalBar: View {
                     Button("Deny") { respond(.deny(reason: "Denied from Nucleic")) }
                     Spacer()
                     if request.risk == .hostExec,
-                       request.toolName != MCPApprovalServer.qualifiedCopyArtifactToolName {
+                       request.toolName != MCPApprovalServer.qualifiedCopyArtifactToolName,
+                       request.toolName != GitHubPublishGate.qualifiedToolName {
                         // Host execution escapes the sandbox: the only "remember" option is a
                         // deliberate, session-scoped grant — never a blanket tool allow (HOST_EXEC).
                         Button("Allow for Session") { respond(.allowAlways(.session)) }
                     } else if request.risk != .destructive,
-                              request.toolName != MCPApprovalServer.qualifiedCopyArtifactToolName {
+                              request.toolName != MCPApprovalServer.qualifiedCopyArtifactToolName,
+                              request.toolName != GitHubPublishGate.qualifiedToolName {
                         // A destructive action (rm, force-push, reset --hard, …) offers no
                         // remembered allow: every one must be a deliberate, one-off approval,
                         // never granted in a way that lets the next one through unseen. Host-file
-                        // imports follow the same one-off rule because each source path is distinct.
+                        // imports follow the same one-off rule because each source path is distinct,
+                        // and a GitHub publish because every post carries different words — a
+                        // remembered allow there is exactly the blanket the gate exists to prevent.
                         Button("Allow Always") { respond(.allowAlways(.toolName)) }
                     }
                     Button("Allow") { respond(.allow()) }
@@ -5840,6 +5864,84 @@ struct ApprovalBar: View {
     private func submitPlanRevision() {
         guard let reason = planRevisionReason(planRevision) else { return }
         respond(.deny(reason: reason))
+    }
+}
+
+/// Approval-time rendering for a held GitHub publish (``GitHubPublishGate``). The point of the gate
+/// is that the user reads what their coworkers would read, so the body is rendered as Markdown —
+/// the way GitHub will render it — above the literal `gh` command that is the ground truth for what
+/// the agent is actually about to do. A publish with no resolved body (a merge, a close) shows the
+/// command alone.
+private struct GitHubPublishApprovalCard: View {
+    struct Payload: Equatable {
+        let label: String
+        let command: String
+        let cwd: String?
+        /// The texts this command would publish, already capped by the in-container shim.
+        let bodies: [String]
+    }
+
+    let payload: Payload
+    let tint: Color
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: "paperplane.fill")
+                    .font(.callout)
+                    .foregroundStyle(tint)
+                    .frame(width: 16)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(payload.label)
+                        .font(.callout.weight(.semibold))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("This will be visible to anyone who can see the repository.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+            }
+
+            ForEach(Array(payload.bodies.enumerated()), id: \.offset) { _, body in
+                ScrollView(.vertical) {
+                    MarkdownText(markdown: body, bodySize: 13)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(8)
+                }
+                .frame(maxHeight: 260)
+                .scrollBounceBehavior(.basedOnSize)
+                .background(tint.opacity(0.06), in: .rect(cornerRadius: 8))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .strokeBorder(tint.opacity(0.15), lineWidth: 1))
+            }
+
+            if !payload.command.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Command")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Text(payload.command)
+                        .font(.caption.monospaced())
+                        .textSelection(.enabled)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    // Which checkout it runs in — `gh` resolves the repo from the cwd's remote, so
+                    // this is what decides *whose* repository the post lands on.
+                    if let cwd = payload.cwd, !cwd.isEmpty {
+                        Text("in \(cwd)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(tint.opacity(0.06), in: .rect(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(tint.opacity(0.15), lineWidth: 1))
     }
 }
 

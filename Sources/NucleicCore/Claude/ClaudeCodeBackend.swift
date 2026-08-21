@@ -1664,6 +1664,14 @@ public actor ClaudeCodeBackend: AgentBackend {
                 await server.registerGhReport(token: token) { [weak self] call in
                     Task { await self?.handleGhReport(call) }
                 }
+                // The *blocking* half of the same shim: before it publishes anything the user's
+                // colleagues can read, it asks here and waits (``GitHubPublishGate``).
+                await server.registerGhGate(token: token) { [weak self] call in
+                    guard let self else {
+                        return .deny(reason: "This Nucleic session has ended; nothing was posted.")
+                    }
+                    return await self.gateGhPublish(call)
+                }
                 // The non-git command interceptor (shims + bash tracer) reports to `/command-event`
                 // under the same gate/token — every command the agent's shell ran, for the GUI feed
                 // and logs. Also fire-and-forget so a report never blocks the agent.
@@ -5159,6 +5167,21 @@ public actor ClaudeCodeBackend: AgentBackend {
         guard let sessionID, let conflictCoordinator else { return }
         await conflictCoordinator.observeGhOp(
             sessionID: sessionID, argv: call.argv, exitCode: call.exitCode)
+    }
+
+    /// Decide whether the in-container `gh` shim may publish this command — the *blocking* seam
+    /// (`POST /gh-gate`) that stands in front of anything the user's colleagues would read. Reads
+    /// and non-publishing ops resolve `.allow` without prompting; a real publish surfaces an
+    /// approval card and suspends here until the user answers. See ``GitHubPublishGate``.
+    func gateGhPublish(_ call: MCPApprovalServer.GhGateCall) async
+        -> MCPApprovalServer.GhGateDecision
+    {
+        await GitHubPublishGate.decide(
+            call,
+            sessionID: sessionID ?? SessionID(rawValue: "unknown"),
+            approvals: approvals,
+            now: { self.configuration.now() },
+            emit: { self.emit($0, nativeType: nil) })
     }
 
     /// Forward a non-git command the interceptor reported (shim or bash tracer) to the host via
