@@ -5,7 +5,7 @@ import NucleicCore
 /// light; this view asks for comments, files, commits, reviews, and the authoritative merge
 /// state only when someone opens it.
 ///
-/// One view, two hostings (``Chrome``). The in-chat PR chip and the project card still put it up
+/// One view, three hostings (``Chrome``). The in-chat PR chip and the project card still put it up
 /// as a fixed-size sheet with the segmented Overview/Conversation/Commits/Files layout; the
 /// Version tab shows it as a page in the detail pane, where the tabs are gone (they hid review
 /// state behind a click) in favour of one continuous scroll beside a status rail. The loads,
@@ -18,6 +18,13 @@ struct PullRequestDetailView: View {
         /// A page in the window's detail pane: fills the pane, actions pinned in a header strip,
         /// everything in one scroll with a trailing status rail.
         case pane
+        /// A panel beside the chat: the pane layout minus its own title band, because
+        /// `PanelContainer` already draws one and two stacked headers in a 300pt column is most of
+        /// the column. The rail folds itself below `railBreakpoint`, so nothing else changes.
+        case panel
+
+        /// Whether this hosting draws the tall title band over the content.
+        var drawsOwnHeader: Bool { self != .panel }
     }
 
     @Environment(AppStore.self) private var store
@@ -25,6 +32,9 @@ struct PullRequestDetailView: View {
     /// Only meaningful in `.sheet` chrome: handing a review thread to a chat navigates the window
     /// behind this view, so the sheet has to get out of the way (see `addressInChat`).
     @Environment(\.dismiss) private var dismiss
+    /// Only used to auto-dock the Pull Request panel on the chat this view just created — the
+    /// one place the PR side reaches into the chat side's arrangement.
+    @Environment(PanelLayoutStore.self) private var panels
 
     let root: String
     let number: Int
@@ -56,6 +66,12 @@ struct PullRequestDetailView: View {
     /// A thread handoff in flight ("Address in chat…") — creating the chat cuts a worktree, so the
     /// action is held down until it lands rather than inviting a second click.
     @State private var addressingThread = false
+    /// The chats working on this pull request, newest-first — see `PullRequestChatLinks`. Loaded
+    /// beside the bundle and again once the bundle lands, because the head-ref half of the join
+    /// isn't answerable until we know the head ref.
+    @State private var linkedChats: [Session] = []
+    /// A "New chat for this PR" in flight. Same reason as `addressingThread`: it cuts a worktree.
+    @State private var startingChat = false
     // Pane-only disclosure state. Commits stay closed (a long list nobody scrolled for), checks
     // open (the rail's whole job is telling you whether this can ship), and the collapsed rail
     // opens on the narrow layout because otherwise its contents have nowhere else to be.
@@ -147,7 +163,7 @@ struct PullRequestDetailView: View {
     @ViewBuilder private var hosted: some View {
         switch chrome {
         case .sheet: sheetChrome
-        case .pane: paneChrome
+        case .pane, .panel: paneChrome
         }
     }
 
@@ -203,8 +219,11 @@ struct PullRequestDetailView: View {
         VStack(spacing: 0) {
             // The one PR we know about, even before the bundle lands: the list snapshot. Keeps the
             // page from opening on a bare spinner when the opener had a row to hand.
-            if let pull = bundle?.pullRequest ?? summary {
+            if let pull = bundle?.pullRequest ?? summary, chrome.drawsOwnHeader {
                 paneHeader(pull)
+                Divider()
+            } else if let pull = bundle?.pullRequest ?? summary {
+                panelActionStrip(pull)
                 Divider()
             }
             if let bundle {
@@ -225,7 +244,20 @@ struct PullRequestDetailView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .navigationTitle(paneNavigationTitle)
+        // A panel is not a page: the window's title belongs to whatever the detail pane is
+        // showing behind the chat, and a docked PR panel must not rename it.
+        .navigationTitle(chrome == .panel ? "" : paneNavigationTitle)
+    }
+
+    /// The panel's stand-in for `paneHeader`: `PanelContainer` already writes "Pull Request" and
+    /// `#N · Open` above this, so only the *actions* are missing. Horizontally scrollable because
+    /// a docked column is often narrower than merge + review + refresh, and a clipped Review… is
+    /// worse than one the user nudges into view.
+    private func panelActionStrip(_ pull: GitHubPullRequest) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            paneActions(pull).padding(.horizontal, 12).padding(.vertical, 8)
+        }
+        .background(AppTheme.surface)
     }
 
     private var paneNavigationTitle: String {
@@ -391,6 +423,17 @@ struct PullRequestDetailView: View {
             }
 
             Menu {
+                // Duplicated from the rail's Chats card so it's reachable without scrolling the
+                // rail — the card is the section, this is the shortcut.
+                Menu("New Chat for This PR") {
+                    ForEach(PullRequestChatPrompt.Intent.allCases) { intent in
+                        Button(intent.label, systemImage: intent.systemImage) {
+                            startChat(intent, pull: pull)
+                        }
+                    }
+                }
+                .disabled(startingChat)
+                Divider()
                 if pull.isOpen {
                     Button("Close pull request", role: .destructive) { showCloseConfirmation = true }
                 } else if pull.merged != true {
@@ -402,9 +445,13 @@ struct PullRequestDetailView: View {
                     Link("Open on GitHub", destination: url)
                 }
                 Button("Refresh", systemImage: "arrow.clockwise") { load() }
-                // Leaves the page without picking anything else — the detail pane falls back to
-                // the home dashboard, which is where the other selections already are.
-                Button("Close page", systemImage: "xmark") { store.closePullRequestDetail() }
+                if chrome == .pane {
+                    // Leaves the page without picking anything else — the detail pane falls back
+                    // to the home dashboard, which is where the other selections already are.
+                    // A panel closes from its own header instead, and closing the *page* from a
+                    // panel would dismiss something the user isn't even looking at.
+                    Button("Close page", systemImage: "xmark") { store.closePullRequestDetail() }
+                }
             } label: {
                 Image(systemName: "ellipsis.circle")
             }
@@ -448,10 +495,101 @@ struct PullRequestDetailView: View {
     private func statusRail(_ bundle: GitHubPullRequestDetailBundle) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             mergeCard(bundle)
+            chatsCard(bundle.pullRequest)
             reviewCard(bundle)
             checksCard(bundle)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    // MARK: Chats
+
+    /// The chats working on this pull request, and the way to start another.
+    ///
+    /// Nucleic's own half of the linkage: nothing here is written to GitHub, so this card *is* the
+    /// PR-side link. Rows open the chat; the menu starts a new one already standing on the head
+    /// branch. See `PullRequestChatLinks` for what counts as linked.
+    private func chatsCard(_ pull: GitHubPullRequest) -> some View {
+        railCard("Chats") {
+            if linkedChats.isEmpty {
+                Text("No chats on this pull request yet.")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                ForEach(linkedChats, id: \.id) { session in
+                    chatRow(session, pull: pull)
+                }
+            }
+            newChatMenu(pull)
+                .menuStyle(.borderedButton)
+                .controlSize(.small)
+                .fixedSize()
+                .disabled(startingChat)
+        }
+    }
+
+    private func chatRow(_ session: Session, pull: GitHubPullRequest) -> some View {
+        Button {
+            store.openSessionID = session.id
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "bubble.left.and.text.bubble.right")
+                    .foregroundStyle(.secondary)
+                    .frame(width: 14)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(session.title).font(.callout).lineLimit(1)
+                    if let branch = session.branch {
+                        Text(branch)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1).truncationMode(.middle)
+                    }
+                }
+                Spacer(minLength: 6)
+            }
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .help("Open this chat")
+    }
+
+    /// "New Chat" and its three intents. The chat is cut from the pull request's head branch and
+    /// ships back into it; the intent only picks what's waiting, unsent, in its composer.
+    private func newChatMenu(_ pull: GitHubPullRequest) -> some View {
+        Menu {
+            ForEach(PullRequestChatPrompt.Intent.allCases) { intent in
+                Button(intent.label, systemImage: intent.systemImage) {
+                    startChat(intent, pull: pull)
+                }
+            }
+        } label: {
+            Label("New Chat", systemImage: "plus.bubble")
+        }
+        .help("Start a chat on \(pull.head.ref) linked to this pull request")
+    }
+
+    /// Hand the pull request to a fresh chat. The prompt is built here (in the view that has the
+    /// file list) and handed to the store, which owns the git facts — including whether the head
+    /// branch was reachable at all, which changes what the draft has to say.
+    private func startChat(_ intent: PullRequestChatPrompt.Intent, pull: GitHubPullRequest) {
+        let files = bundle?.files ?? []
+        startingChat = true
+        Task {
+            let opened = await store.newChatForPullRequest(root: root, pull: pull) { headAvailable in
+                PullRequestChatPrompt.draft(
+                    intent: intent, pull: pull, files: files,
+                    headAvailableLocally: headAvailable)
+            }
+            startingChat = false
+            guard opened != nil else { return }
+            await reloadLinkedChats()
+            // The panel is the chat's link back to this pull request, so the chat it just created
+            // opens with it already docked. Once.
+            panels.revealPullRequest()
+            // The pane hostings navigate under this page; the sheet is over a chat that just
+            // changed behind it, so it has to close for the handoff to be visible at all.
+            if chrome == .sheet { dismiss() }
+        }
     }
 
     /// The narrow-window form of the rail: the same cards, folded into the top of the scroll.
@@ -668,7 +806,8 @@ struct PullRequestDetailView: View {
     private func filesSection(bundle: GitHubPullRequestDetailBundle) -> some View {
         let initialLayout: PRDiffLayout = switch chrome {
         case .pane: .sideBySide
-        case .sheet: .unified
+        // A docked column has no room for two gutters side by side.
+        case .sheet, .panel: .unified
         }
         return VStack(alignment: .leading, spacing: 10) {
             if pendingReviews.isStale(
@@ -708,6 +847,16 @@ struct PullRequestDetailView: View {
                 statePill(pull)
                 Spacer(minLength: 8)
                 Menu {
+                    // Also in the Overview's Chats card, but the sheet's other three sections
+                    // would otherwise hide it behind a tab switch.
+                    Menu("New Chat for This PR") {
+                        ForEach(PullRequestChatPrompt.Intent.allCases) { intent in
+                            Button(intent.label, systemImage: intent.systemImage) {
+                                startChat(intent, pull: pull)
+                            }
+                        }
+                    }
+                    .disabled(startingChat)
                     if let url = pull.htmlURL.flatMap(URL.init(string:)) {
                         Link("Open on GitHub", destination: url)
                     }
@@ -776,6 +925,10 @@ struct PullRequestDetailView: View {
         VStack(alignment: .leading, spacing: 18) {
             sectionHeading("Description") { editToggle(bundle) }
             descriptionBody(bundle)
+
+            // Carries its own heading (`railCard`), so unlike its neighbours here it needs no
+            // `sectionHeading` above it.
+            chatsCard(bundle.pullRequest)
 
             if let checks = bundle.checks { checksList(checks) }
             reviewList(bundle.reviews)
@@ -1264,6 +1417,19 @@ struct PullRequestDetailView: View {
         guard generation == loadGeneration else { return }
         loading = false
         loadTask = nil
+        await reloadLinkedChats()
+    }
+
+    /// Re-derive the chats on this pull request. Cheap (one database read per call, no network)
+    /// and always current, which is the point of deriving the join rather than storing it.
+    private func reloadLinkedChats() async {
+        guard let project = store.projects.first(where: { $0.rootPath == root }) else {
+            linkedChats = []
+            return
+        }
+        let sessions = await store.sessions(for: project.id)
+        linkedChats = PullRequestChatLinks.chats(
+            in: sessions, number: number, headRef: (bundle?.pullRequest ?? summary)?.head.ref)
     }
 
     private func mutate(

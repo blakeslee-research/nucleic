@@ -417,6 +417,8 @@ struct VersionPanelView: View {
 
     @Environment(AppStore.self) private var store
     @Environment(\.appPalette) private var palette
+    /// Only used to dock the Pull Request panel on a chat this tab just started for a PR.
+    @Environment(PanelLayoutStore.self) private var panels
 
     /// Branch + session joins per project. Async (git and the session store), so it lands a beat
     /// after the GitHub snapshot the store already has.
@@ -904,6 +906,16 @@ struct VersionPanelView: View {
                     store.openSessionID = session.sessionID
                 }
             }
+            // The sidebar's entry into a chat *for* this pull request: the chat is cut from
+            // `head.ref` and ships back into it, and the intent picks what waits, unsent, in its
+            // composer. See `AppStore.newChatForPullRequest`.
+            Menu("New Chat for This PR") {
+                ForEach(PullRequestChatPrompt.Intent.allCases) { intent in
+                    Button(intent.label, systemImage: intent.systemImage) {
+                        startChat(intent, for: item)
+                    }
+                }
+            }
             Divider()
             Button("Refresh", systemImage: "arrow.clockwise") {
                 Task { await store.refreshGitHub(root: item.root) }
@@ -911,6 +923,26 @@ struct VersionPanelView: View {
         }
         .sidebarPlainRow()
         .id(projectName == nil ? item.id : "version.attention.\(item.root).\(item.pull.number)")
+    }
+
+    /// Start a chat for `item`'s pull request and dock the Pull Request panel on it.
+    ///
+    /// The sidebar has only the list snapshot — no file list — so the draft here omits the changed
+    /// files manifest that the PR viewer's version includes. That's the intended trade: the row is
+    /// a shortcut, and waiting on a detail fetch to open a composer would cost more than the
+    /// manifest is worth.
+    private func startChat(_ intent: PullRequestChatPrompt.Intent, for item: VersionPRRow) {
+        let pull = item.pull
+        Task {
+            let opened = await store.newChatForPullRequest(root: item.root, pull: pull) {
+                headAvailable in
+                PullRequestChatPrompt.draft(
+                    intent: intent, pull: pull, headAvailableLocally: headAvailable)
+            }
+            guard opened != nil else { return }
+            panels.revealPullRequest()
+            reloadToken += 1
+        }
     }
 
     private func branchRow(_ item: VersionBranchRow) -> some View {

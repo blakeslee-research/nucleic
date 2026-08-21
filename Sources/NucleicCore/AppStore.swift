@@ -20772,6 +20772,92 @@ extension AppStore {
         }
     }
 
+    /// Start a chat **for** an existing pull request, linked to it, and open it.
+    ///
+    /// The inverse of `openPullRequest`, which opens a PR for a chat that already exists. Here the
+    /// PR comes first: the chat is cut from the pull request's head branch with its ship destination
+    /// pointed back at that same head (`Session.shipBranch`), so work the chat does merges onto the
+    /// pull request rather than off to the project default. The link itself is the ordinary
+    /// `setPullRequestInfo` the PR-create path writes, which is why several chats can name one PR
+    /// with no schema of their own: the join every reader already does (branch name, else persisted
+    /// number) simply finds more than one.
+    ///
+    /// - Parameters:
+    ///   - root: the project checkout the pull request belongs to.
+    ///   - pull: the pull request, as the caller already has it (a list snapshot is enough).
+    ///   - draft: builds the chat's opening composer draft, told whether the head branch was
+    ///     actually available (see below). Empty means open the chat with an empty composer.
+    ///     Never sent — it lands in the composer for the user to read and edit.
+    /// - Returns: the new chat's id, or `nil` with `lastError` set.
+    @discardableResult
+    public func newChatForPullRequest(
+        root: String,
+        pull: GitHubPullRequest,
+        draft: @MainActor (_ headAvailableLocally: Bool) -> String = { _ in "" }
+    ) async -> SessionID? {
+        guard let project = projects.first(where: { $0.rootPath == root }) else {
+            lastError = "This pull request's repository isn't one of Nucleic's projects."
+            return nil
+        }
+        // The head branch may have been pushed since the last poll, so the ref this chat is about
+        // to be cut from can easily be newer than anything on disk. Best-effort: a fetch that fails
+        // (offline, no credentials) still leaves whatever the checkout already had.
+        _ = try? await GitRemoteManager().fetch("origin", in: root)
+
+        // A pull request from a fork has a head ref that is not on this repo's remote at all, so
+        // there is nothing local to branch from. Rather than fail, stand the chat on the base
+        // branch and tell `draft` so it can say so — reviewing a fork PR is still worth doing, and
+        // the ship override is dropped so the chat can never aim at a branch it isn't on.
+        let headAvailable = await gitRefResolves(pull.head.ref, in: root)
+        let base = GitRef(headAvailable ? pull.head.ref : pull.base.ref)
+
+        do {
+            let sessionID = try await createSession(
+                in: project, title: RandomName.generate(), base: base,
+                shipBranch: headAvailable ? pull.head.ref : nil)
+            await mutateSession(sessionID) { controller in
+                await controller.setPullRequestInfo(
+                    url: self.pullRequestLinkURL(pull, root: root),
+                    number: pull.number,
+                    base: pull.base.ref)
+            }
+            let text = draft(headAvailable)
+            if !text.isEmpty { pendingComposerDrafts[sessionID] = text }
+            openSessionID = sessionID
+            lastError = nil
+            return sessionID
+        } catch {
+            lastError = "New chat for #\(pull.number) failed: \(error)"
+            return nil
+        }
+    }
+
+    /// Whether `ref` names a commit this checkout can already reach — the question "can a worktree
+    /// be cut from it?". Remote-tracking refs count: `GitWorktreeManager.create` materializes a
+    /// local branch from `origin/<name>` when the bare name doesn't resolve.
+    private func gitRefResolves(_ ref: String, in root: String) async -> Bool {
+        let git = GitRunner()
+        for candidate in [ref, "origin/\(ref)"] {
+            let result = try? await git.run(
+                ["rev-parse", "--verify", "--quiet", "\(candidate)^{commit}"], in: root)
+            if result?.ok == true { return true }
+        }
+        return false
+    }
+
+    /// The web URL to persist on a chat linked to `pull`. GitHub sends `html_url` on every pull
+    /// payload; the fallback covers a decode that didn't carry it, so the link is never lost merely
+    /// because the URL was. An empty string when even the repo identity is unknown — the number is
+    /// what the join runs on, and `SessionPullRequestChip` already treats an unparseable URL as no
+    /// chip rather than a broken one.
+    private func pullRequestLinkURL(_ pull: GitHubPullRequest, root: String) -> String {
+        if let url = pull.htmlURL, !url.isEmpty { return url }
+        guard let repo = githubSnapshot(root: root)?.repoID, let base = repo.htmlURL else {
+            return ""
+        }
+        return base.appendingPathComponent("pull/\(pull.number)").absoluteString
+    }
+
     /// The nvrsion-trunk counterpart to `openPullRequest`. A trunk session shares one checkout with
     /// its siblings and has no per-session worktree/branch to push directly (WORKTREE_MANAGER's
     /// `openPullRequest` assumes exactly that). Instead: `NvrsionTrunk.promoteSessionToBranch` commits

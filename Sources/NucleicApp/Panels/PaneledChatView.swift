@@ -74,7 +74,22 @@ struct PaneledChatView: View {
             hydrashellViewerSubtitle
         case .plan:
             planSubtitle
+        case .pullRequest:
+            pullRequestSubtitle
         }
+    }
+
+    /// The Pull Request header's status line: which PR the open chat is on and how it stands —
+    /// `#412 · Open`. Resolved exactly as `PullRequestPanel` resolves it, so the header can never
+    /// name a different pull request from the one below it.
+    private var pullRequestSubtitle: String {
+        guard let session else { return "No chat open" }
+        if let branch = session.branch, let project = store.project(session.projectID),
+           let live = store.githubPullRequest(forBranch: branch, root: project.rootPath) {
+            return "#\(live.number) · \(PullRequestPresentation.lifecycle(live).rawValue)"
+        }
+        guard let number = session.pullRequestNumber else { return "No pull request" }
+        return "#\(number)"
     }
 
     /// The Plan header's status line. A plan still waiting on Accept / Revise / Deny says so —
@@ -129,7 +144,8 @@ struct PaneledChatView: View {
     private func headerAccessory(for kind: PanelKind) -> AnyView {
         switch kind {
         case .editor: AnyView(EditorHeaderControls())
-        case .fileExplorer, .terminal, .vmMonitor, .workers, .hydrashellViewer, .plan:
+        case .fileExplorer, .terminal, .vmMonitor, .workers, .hydrashellViewer, .plan,
+            .pullRequest:
             AnyView(EmptyView())
         }
     }

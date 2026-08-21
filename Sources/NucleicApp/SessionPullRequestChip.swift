@@ -10,6 +10,7 @@ struct SessionPullRequestChip: View {
     @Environment(AppStore.self) private var store
     @Environment(\.appPalette) private var palette
     @Environment(\.openURL) private var openURL
+    @Environment(PanelLayoutStore.self) private var panels
 
     let session: Session
     let project: Project
@@ -48,6 +49,15 @@ struct SessionPullRequestChip: View {
                 .foregroundStyle(tint(for: info.state))
                 .help(help(for: info))
                 .contextMenu {
+                    // The panel is the same view this chip's click puts up as a sheet, docked
+                    // beside the chat instead of over it — for reading a PR while working on it
+                    // rather than glancing at it. Only offered when we have a number, since
+                    // `PullRequestPanel` resolves by number.
+                    if info.number != nil {
+                        Button("Show in Panel", systemImage: "arrow.triangle.pull") {
+                            panels.revealPullRequest()
+                        }
+                    }
                     Button("Open on GitHub", systemImage: "arrow.up.forward.app") {
                         openURL(info.url)
                     }
