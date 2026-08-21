@@ -919,9 +919,14 @@ struct SessionControllerTests {
         #expect(persistedSwitch.model == "gpt-5.6-sol")
         #expect(persistedSwitch.effort == "xhigh")
 
+        // An accepted switch starts nothing: the brief waits (durably) for the next message.
         let brief = "API complete. Next, build the settings screen."
-        try await controller.beginSwitchedTurn(
-            handover: brief, userText: "Build the settings UI")
+        await controller.setPendingHandover(brief)
+        #expect(newBackend.lastRun == nil)
+        #expect(await controller.snapshot.session.pendingHandover == brief)
+        #expect(try await metadataStore.loadSession(id: switched.id)?.pendingHandover == brief)
+
+        try await controller.sendInput(AgentInput(text: "Build the settings UI"))
         await controller.join()
 
         let firstNewRun = try #require(newBackend.lastRun)
@@ -939,6 +944,9 @@ struct SessionControllerTests {
         }
         #expect(visibleUserText == ["Implement the API", "Build the settings UI"])
         #expect(!visibleUserText.contains { $0.contains("HANDOVER BRIEF") })
+        // Consumed exactly once — and the clear is persisted, so a relaunch can't re-send it.
+        #expect(await controller.snapshot.session.pendingHandover == nil)
+        #expect(try await metadataStore.loadSession(id: switched.id)?.pendingHandover == nil)
         #expect(events.contains { event in
             if case .note(let note) = event.kind {
                 return note.text == divider && note.icon == "arrow.triangle.2.circlepath"
@@ -962,7 +970,8 @@ struct SessionControllerTests {
         #expect(header.backend == .claudeCode)
     }
 
-    @Test func outgoingAgentHandoverCapturesVisibleToolFreeBrief() async throws {
+    @Test func outgoingAgentHandoverCapturesToolFreeBriefWithoutTouchingTranscript() async throws {
+        let briefText = "# Current state\n\nAPI work is complete. Next, build the settings UI."
         let turn = LockedBox(0)
         let backend = ScriptedBackend { emitter, _ in
             let current = turn.get() + 1
@@ -970,15 +979,16 @@ struct SessionControllerTests {
             emitter.emit(.sessionStarted(SessionStarted(
                 backendSessionID: "old-native", model: "claude-opus-5", cwd: "/tmp",
                 toolNames: [])))
-            let reply = current == 1
-                ? "The API implementation is complete."
-                : "# Current state\n\nAPI work is complete. Next, build the settings UI."
+            let reply = current == 1 ? "The API implementation is complete." : briefText
+            emitter.emit(.thinking(TextChunk(
+                messageID: "think-\(current)", text: "pondering \(current)", isPartial: false)))
             emitter.emit(.assistantText(TextChunk(
                 messageID: "reply-\(current)", text: reply, isPartial: false)))
+            emitter.emit(.usage(Usage(inputTokens: 100 * current, outputTokens: current)))
             emitter.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
-            emitter.emit(.runFinished(RunFinished(outcome: .completed)))
+            emitter.emit(.runFinished(RunFinished(outcome: .completed, finalText: reply)))
         }
-        let (controller, _, cleanup) = try makeController(
+        let (controller, transcriptURL, cleanup) = try makeController(
             backend: backend, conversational: true)
         defer { cleanup() }
 
@@ -995,12 +1005,40 @@ struct SessionControllerTests {
         #expect(backend.lastResume?.prompt?.plainText?.contains(
             "Do not use any tools") == true)
         #expect(backend.lastResume?.prompt?.plainText?.contains("gpt-5.6-sol") == true)
-        let visibleUserText = await controller.transcriptSoFar().compactMap { event -> String? in
+
+        // Neither the machine prompt nor the brief it produced may reach the record: not the live
+        // transcript, and not the on-disk JSONL the render index reads back.
+        let after = await controller.transcriptSoFar()
+        let visibleUserText = after.compactMap { event -> String? in
             if case .userText(let chunk) = event.kind { return chunk.text }
             return nil
         }
         #expect(visibleUserText == ["Implement the API"])
+        #expect(after.allSatisfy { event in
+            switch event.kind {
+            case .assistantText(let chunk), .thinking(let chunk):
+                return !chunk.text.contains("build the settings UI")
+                    && chunk.text != "pondering 2"
+            case .runFinished(let finished):
+                return finished.finalText != briefText
+            default:
+                return true
+            }
+        })
+        // The tokens were really spent, so usage and lifecycle stay canonical — dropping the whole
+        // run would silently falsify cost accounting and the quota push.
+        #expect(after.contains { event in
+            if case .usage(let usage) = event.kind { return usage.inputTokens == 200 }
+            return false
+        })
+        #expect(after.filter { if case .runFinished = $0.kind { return true } else { return false } }
+            .count == 2)
+
         await controller.shutdown()
+        let onDisk = try String(contentsOf: transcriptURL, encoding: .utf8)
+        #expect(!onDisk.contains("build the settings UI"))
+        #expect(!onDisk.contains("pondering 2"))
+        #expect(onDisk.contains("The API implementation is complete."))
     }
 
     @Test func outgoingAgentHandoverAbortLadderUsesDigest() async throws {
@@ -1191,8 +1229,8 @@ struct SessionControllerTests {
             routingNote: RoutingNote(
                 purpose: .frontendImpl, level: .balanced, reason: "frontend"),
             dividerText: "⇄ Context switched — Backend → Frontend")
-        try await controller.beginSwitchedTurn(
-            handover: "Backend complete.", userText: "new prompt one")
+        await controller.setPendingHandover("Backend complete.")
+        try await controller.sendInput(AgentInput(text: "new prompt one"))
         await controller.join()
         try await controller.sendInput(AgentInput(text: "new prompt two"))
         await controller.join()

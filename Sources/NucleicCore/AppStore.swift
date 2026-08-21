@@ -15257,7 +15257,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                         + target.resolution.reason)
                 let divider = "⇄ Context switched — \(offer.fromPurpose.displayName) → "
                     + "\(offer.toPurpose.displayName) · \(oldModel) (\(oldEffort)) → "
-                    + "\(target.resolution.model) (\(target.resolution.effort)) · handover brief above"
+                    + "\(target.resolution.model) (\(target.resolution.effort)) "
+                    + "· your next message carries the handover brief"
                 do {
                     try await controller.switchEngine(
                         to: target.resolution.model,
@@ -15271,8 +15272,14 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                     throw error
                 }
             }
-            let draft = contextSwitchStashedDrafts[sessionID]
-            try await controller.beginSwitchedTurn(handover: brief.markdown, userText: draft)
+            // The switch itself starts nothing. The brief is held on the session and folded into
+            // the backend prompt of whatever the user sends next — except that a draft they hit
+            // send on while the brief was being written already *is* that next message, so it
+            // fires now, carrying the brief exactly as any later message would.
+            await controller.setPendingHandover(brief.markdown)
+            if let draft = contextSwitchStashedDrafts[sessionID], !draft.isEmpty {
+                try await controller.sendInput(AgentInput(text: draft))
+            }
         } catch {
             guard contextSwitchPreparationTokens[sessionID] == token else { return }
             contextSwitchPreparationTokens[sessionID] = nil

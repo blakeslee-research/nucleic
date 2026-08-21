@@ -157,6 +157,12 @@ public struct DigestHandover: HandoverComposing {
 /// v1 handover author: one cache-hot, tool-free turn on the outgoing engine, guarded by a strict
 /// abort ladder. Every failure returns the deterministic digest; callers never receive an empty
 /// brief or need to understand why generation failed.
+///
+/// The turn is *private* (``SessionController/beginPrivateTurn(_:)``): neither the prompt nor the
+/// brief it produces appears in the chat. The brief is a machine artifact handed to the incoming
+/// engine, not a message the user asked for, so the transcript reads as if the switch simply
+/// happened. Everything else about the turn — its tokens, its quota push, its lifecycle — is
+/// recorded normally.
 public struct OutgoingAgentHandover: HandoverComposing {
     private enum MonitorResult: Sendable {
         case completed(String)
@@ -183,18 +189,15 @@ public struct OutgoingAgentHandover: HandoverComposing {
         events: [AgentEvent],
         target: ContextSwitchTarget
     ) async -> HandoverBrief {
-        let currentEvents = await controller.transcriptSoFar()
-        let baseline = currentEvents.count
+        let stream: AsyncStream<AgentEvent>
         do {
-            try await controller.sendInput(
-                AgentInput(text: ContextSwitchHandoverPrompt.brief(for: target)),
-                echoToTranscript: false)
+            stream = try await controller.beginPrivateTurn(
+                AgentInput(text: ContextSwitchHandoverPrompt.brief(for: target)))
         } catch {
             return await fallback.compose(
                 session: session, controller: controller, events: events, target: target)
         }
 
-        let stream = await controller.subscribe(afterHistoryCount: baseline)
         let monitor = Task<MonitorResult, Never> {
             var finalReply: String?
             for await event in stream {

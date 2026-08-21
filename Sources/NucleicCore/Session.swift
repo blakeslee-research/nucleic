@@ -116,6 +116,12 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
     /// Per-chat opt-out for Context Switch offers. Unlike an identity-specific decline cooldown,
     /// this is durable and suppresses every future offer for the chat until explicitly cleared.
     public var contextSwitchMuted: Bool
+    /// Handover brief written by the outgoing agent of an accepted Context Switch, held until the
+    /// user's next message. An accepted switch swaps the engine and stops: nothing runs, and the
+    /// brief never enters the transcript. `SessionController.startConversationalTurn` folds this
+    /// into the backend-bound prompt of the next turn and clears it. Durable so quitting between
+    /// the switch and that message doesn't leave the new model with no context.
+    public var pendingHandover: String?
     public var lastSeq: UInt64
     /// Monotonic count of transcript reverts (undo) this session has performed. Bumped by
     /// `SessionController.revert` alongside the seq-counter reset and stamped into the
@@ -265,6 +271,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         routedLevel: Int? = nil,
         routedReason: String? = nil,
         contextSwitchMuted: Bool = false,
+        pendingHandover: String? = nil,
         lastSeq: UInt64 = 0,
         revertEpoch: UInt64 = 0,
         transcriptPath: String,
@@ -322,6 +329,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         self.routedLevel = routedLevel
         self.routedReason = routedReason
         self.contextSwitchMuted = contextSwitchMuted
+        self.pendingHandover = pendingHandover
         self.lastSeq = lastSeq
         self.revertEpoch = revertEpoch
         self.transcriptPath = transcriptPath

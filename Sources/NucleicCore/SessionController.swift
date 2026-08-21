@@ -89,6 +89,14 @@ public actor SessionController {
     private var activeStalls: [ProcessStallNote] = []
     private var history: [AgentEvent] = []
     private var subscribers: [UUID: AsyncStream<AgentEvent>.Continuation] = [:]
+    /// Fan-out for a *private* turn (see ``beginPrivateTurn``) — a machine-driven turn whose prose
+    /// must never reach the transcript. These subscribers see the turn's events verbatim; the
+    /// canonical pipeline sees only the parts that are safe to record.
+    private var privateRunSubscribers: [UUID: AsyncStream<AgentEvent>.Continuation] = [:]
+    /// True from the moment a private turn is submitted until its terminal event (or the close of
+    /// its run). While set, ``ingest`` diverts the turn's prose to `privateRunSubscribers` instead
+    /// of appending it to the canonical record.
+    private var privateRun = false
     private var runTask: Task<Void, Never>?
     /// Callers that care about the turn boundary rather than backend-stream teardown. Some harnesses
     /// emit `runFinished(.interrupted)` before their transport/process stream actually closes; an
@@ -267,27 +275,85 @@ public actor SessionController {
         }
     }
 
-    /// Replay events appended after a caller's captured history count, then stay attached for new
-    /// events if the controller is still live. This closes the otherwise unavoidable race between
-    /// starting a machine-injected turn and attaching a monitor: a very fast backend may finish
-    /// before the second actor hop, but its complete turn is still replayed here.
-    public func subscribe(afterHistoryCount count: Int) -> AsyncStream<AgentEvent> {
-        let id = UUID()
-        let start = min(max(0, count), history.count)
-        let replay = Array(history.dropFirst(start))
-        let ended = fanoutFinished
-        return AsyncStream { continuation in
-            for event in replay { continuation.yield(event) }
-            guard !ended else { return continuation.finish() }
-            subscribers[id] = continuation
-            continuation.onTermination = { [weak self] _ in
-                Task { await self?.removeSubscriber(id) }
-            }
+    private func removeSubscriber(_ id: UUID) {
+        subscribers[id] = nil
+    }
+
+    private func removePrivateSubscriber(_ id: UUID) {
+        privateRunSubscribers[id] = nil
+    }
+
+    /// Event kinds a private turn must not contribute to the canonical record: everything that
+    /// carries, or reconstructs, what the agent actually said or did. They are handed to the
+    /// private stream and dropped before `transcript.append`, so they never reach the JSONL, the
+    /// in-memory `history`, a mirror, or the ordinary fan-out.
+    ///
+    /// Deliberately *not* listed: `usage`/`rateLimit`/`codexUsage` (the tokens were really spent —
+    /// dropping them would silently falsify cost and quota accounting), lifecycle and error events
+    /// (the session must still settle), approvals, and `fileChange` (the truth about the worktree
+    /// is never suppressed, even though a private turn is prompted not to use tools).
+    private static func isPrivate(_ kind: AgentEvent.Kind) -> Bool {
+        switch kind {
+        case .assistantText, .thinking, .toolCallStarted, .toolCallInputDelta,
+            .toolCallCompleted, .toolResult, .raw:
+            return true
+        case .sessionStarted, .userText, .approvalRequested, .approvalResolved,
+            .turnCompleted, .runFinished, .error, .note, .fileChange, .usage,
+            .rateLimit, .codexUsage:
+            return false
         }
     }
 
-    private func removeSubscriber(_ id: UUID) {
-        subscribers[id] = nil
+    /// Run one machine-driven turn whose prose never enters the transcript, returning a stream of
+    /// the turn's events for the caller alone. Used by Context Switch to have the outgoing agent
+    /// write a handover brief: the chat must look untouched, so the prompt is not echoed (as with
+    /// any `echoToTranscript: false` send) *and* the reply is diverted here rather than appended.
+    ///
+    /// The stream is registered before the turn is submitted and returned from the same call, so
+    /// there is no window in which a very fast backend finishes before the caller attaches — the
+    /// race that a machine-injected turn plus a separate `subscribe()` would otherwise have.
+    ///
+    /// Throws if the controller is not between turns; the caller is expected to fall back to a
+    /// composition strategy that needs no turn.
+    public func beginPrivateTurn(_ input: AgentInput) async throws -> AsyncStream<AgentEvent> {
+        guard !switchingEngine else { throw EngineSwitchError.engineSwitchInProgress }
+        guard runTask == nil else { throw EngineSwitchError.runInFlight }
+        guard !preparingTurn else { throw EngineSwitchError.turnPreparationInProgress }
+        guard pendingQueue.isEmpty else { throw EngineSwitchError.queuedInput }
+        guard !session.status.isTerminal else { throw EngineSwitchError.terminalSession }
+
+        let id = UUID()
+        var continuation: AsyncStream<AgentEvent>.Continuation!
+        let stream = AsyncStream<AgentEvent> { continuation = $0 }
+        continuation.onTermination = { [weak self] _ in
+            Task { await self?.removePrivateSubscriber(id) }
+        }
+        privateRunSubscribers[id] = continuation
+        privateRun = true
+        do {
+            try await sendInput(input, echoToTranscript: false)
+        } catch {
+            endPrivateRun()
+            throw error
+        }
+        // `startConversationalTurn` can decline to start (terminal status, a turn that raced in).
+        // `endPrivateRun` runs before `finishRun` clears `runTask`, so a still-set `privateRun`
+        // with no run task means no turn was ever submitted — report that rather than handing
+        // back a stream that will never yield.
+        guard !privateRun || runTask != nil else {
+            endPrivateRun()
+            throw EngineSwitchError.runInFlight
+        }
+        return stream
+    }
+
+    /// Close out a private turn: stop diverting events and end the caller's stream. Idempotent —
+    /// it runs at the turn's terminal event and again as `finishRun`'s safety net, so a backend
+    /// stream that dies without one can never park the caller.
+    private func endPrivateRun() {
+        privateRun = false
+        for continuation in privateRunSubscribers.values { continuation.finish() }
+        privateRunSubscribers.removeAll()
     }
 
     /// Await the current run's completion. Ordinary sessions wait for the consume task and backend
@@ -1763,10 +1829,16 @@ public actor SessionController {
         let knowledgeBriefing = await knowledgeBriefingText()
         preparingTurn = false
         guard runTask == nil, !session.status.isTerminal else { return }
+        // An accepted Context Switch left a handover brief waiting rather than spending a turn on
+        // it. This is the one choke point every turn passes through — an immediate send and
+        // `finishRun`'s queue flush both land here — so the brief rides the next turn whichever way
+        // it arrives. Only the backend-bound prompt is wrapped: the caller has already echoed the
+        // user's own text, so the transcript shows what they typed and nothing else.
+        let prompt = await consumePendingHandover(wrapping: input)
         if let backendSessionID = session.backendSessionID {
             let spec = ResumeSpec(
                 sessionID: session.id, backendSessionID: backendSessionID,
-                worktree: worktreePath, prompt: input,
+                worktree: worktreePath, prompt: prompt,
                 model: session.model, effort: resolvedEffort, autoApprove: session.auto,
                 container: container, allowHostExec: allowsHostExec,
                 allowMacVMExec: allowsMacVMExec,
@@ -1791,7 +1863,7 @@ public actor SessionController {
         } else {
             // No turn has run yet → this message starts the session.
             let run = RunSpec(
-                sessionID: session.id, worktree: worktreePath, prompt: input,
+                sessionID: session.id, worktree: worktreePath, prompt: prompt,
                 model: session.model, effort: resolvedEffort,
                 autoApprove: session.auto, approvalPolicy: .interactive,
                 container: container, allowHostExec: allowsHostExec,
@@ -1874,31 +1946,43 @@ public actor SessionController {
         try? await metadataStore?.saveSession(session)
     }
 
-    /// Start the first turn on a newly-swapped backend. Only the user's pending draft is echoed to
-    /// the transcript; the backend receives that text wrapped with the outgoing agent's handover.
-    /// Since `switchEngine` cleared `backendSessionID`, this takes the fresh `RunSpec` path. Later
-    /// ordinary sends resume the new native session as usual.
-    public func beginSwitchedTurn(handover: String, userText: String?) async throws {
-        guard conversational else { throw EngineSwitchError.notConversational }
-        guard runTask == nil else { throw EngineSwitchError.runInFlight }
-        guard !preparingTurn else { throw EngineSwitchError.turnPreparationInProgress }
-        guard pendingQueue.isEmpty else { throw EngineSwitchError.queuedInput }
-        guard !switchingEngine else { throw EngineSwitchError.engineSwitchInProgress }
-        guard !session.status.isTerminal else { throw EngineSwitchError.terminalSession }
-        guard session.backendSessionID == nil else {
-            throw EngineSwitchError.nativeSessionStillAttached
+    /// Hold the outgoing agent's handover brief for the user's next message. An accepted switch
+    /// deliberately starts nothing: the new engine is idle until the user speaks, and the brief is
+    /// invisible until then — `startConversationalTurn` folds it into that turn's backend prompt
+    /// (and only the prompt, so the transcript still shows just what the user typed).
+    ///
+    /// Durable, so quitting between the switch and the next message doesn't lose the context.
+    ///
+    /// A brief already waiting is **joined**, never replaced: a second switch before the user has
+    /// replied is authored by an engine that has seen nothing of the original work, so dropping the
+    /// first brief would throw that context away.
+    public func setPendingHandover(_ markdown: String) async {
+        let brief = markdown.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !brief.isEmpty else { return }
+        if let existing = session.pendingHandover, !existing.isEmpty {
+            session.pendingHandover = existing + "\n\n" + brief
+        } else {
+            session.pendingHandover = brief
         }
+        session.updatedAt = now()
+        try? await metadataStore?.saveSession(session)
+    }
 
-        let draft = userText.flatMap { $0.isEmpty ? nil : $0 }
-        let restartingAfterAutoship = session.lastEventWasAutoship
-        session.lastTurnDisposition = nil
-        if let draft {
-            session.lastUserMessageAt = now()
-            await ingest(synthetic(.userText(makeUserChunk(draft))))
+    /// Fold a waiting handover brief into the turn's backend-bound prompt and clear it. Non-text
+    /// parts (attachments) ride along untouched; the text parts are replaced by the wrapped prompt,
+    /// which already contains them via `switchedTurnPrompt`. A no-op when nothing is pending, which
+    /// is every ordinary turn.
+    private func consumePendingHandover(wrapping input: AgentInput) async -> AgentInput {
+        guard let handover = session.pendingHandover, !handover.isEmpty else { return input }
+        session.pendingHandover = nil
+        try? await metadataStore?.saveSession(session)
+        let wrapped = Self.switchedTurnPrompt(
+            handover: handover, userText: input.plainText.flatMap { $0.isEmpty ? nil : $0 })
+        var parts: [AgentInput.Part] = [.text(wrapped)]
+        parts += input.parts.filter {
+            if case .attachment = $0 { return true } else { return false }
         }
-        await startConversationalTurn(
-            AgentInput(text: Self.switchedTurnPrompt(handover: handover, userText: draft)),
-            restartingAfterAutoship: restartingAfterAutoship)
+        return AgentInput(parts: parts)
     }
 
     static func switchedTurnPrompt(handover: String, userText: String?) -> String {
@@ -2775,6 +2859,15 @@ public actor SessionController {
     }
 
     private func ingest(_ incoming: AgentEvent) async {
+        // A private turn (Context Switch's handover author) is diverted before anything can make it
+        // canonical: its prose is handed to the requesting caller and dropped here, so it never gets
+        // a seq, never reaches the JSONL or `history`, and never fans out. Skipping status
+        // derivation is safe — `SessionStatus.transition` maps every diverted kind to `.running`,
+        // which the session already is, and none of them restamp `updatedAt`.
+        if privateRun, Self.isPrivate(incoming.kind) {
+            for continuation in privateRunSubscribers.values { continuation.yield(incoming) }
+            return
+        }
         // A managed worker's interrupted turn is a failed delegated task, not a successful return.
         // Record that failure before the terminal event releases `join()`, so the Orchestra runner
         // reports `.failed` through its existing last-error path. Keep it recoverable: interruption
@@ -2787,7 +2880,16 @@ public actor SessionController {
                 recoverable: true, message: "The worker was interrupted before it completed."))))
         }
         let queuedEvent = eventMarkingQueuedInterruption(incoming)
-        let event = await eventMarkingLockWait(queuedEvent)
+        var event = await eventMarkingLockWait(queuedEvent)
+        // A private turn's non-diverted events (lifecycle, usage, errors) are recorded normally,
+        // but the caller still needs them verbatim, and the terminal event closes the turn out.
+        if privateRun {
+            for continuation in privateRunSubscribers.values { continuation.yield(event) }
+            if case .runFinished = event.kind {
+                event = Self.eventWithoutFinalText(event)
+                endPrivateRun()
+            }
+        }
         // 1. Canonical seq — the single serialization point (RUNTIME §2.1).
         let canonical: AgentEvent
         do {
@@ -2934,6 +3036,27 @@ public actor SessionController {
                 interruptionReason: .sendQueuedMessages)))
     }
 
+    /// Strip a private turn's final message before its terminal event becomes canonical.
+    /// `RunFinished.finalText` is the agent's last reply repeated — `TranscriptRenderIndex` turns
+    /// it into a searchable excerpt and payload — so leaving it would put the very prose the
+    /// diversion exists to hide back into the record. An `.errored` outcome is left intact: its
+    /// `finalText` is the harness's failure reason, not agent prose, and both the transcript's
+    /// auth-error banner and the fleet feed read it to explain what went wrong.
+    private static func eventWithoutFinalText(_ event: AgentEvent) -> AgentEvent {
+        guard case .runFinished(let finished) = event.kind,
+              finished.finalText != nil, finished.outcome != .errored
+        else { return event }
+        return AgentEvent(
+            sessionID: event.sessionID, seq: event.seq, at: event.at, backend: event.backend,
+            nativeType: event.nativeType,
+            kind: .runFinished(RunFinished(
+                outcome: finished.outcome, finalText: nil,
+                totalUsage: finished.totalUsage, durationMs: finished.durationMs,
+                waitingOnBackground: finished.waitingOnBackground,
+                waitingOnLock: finished.waitingOnLock,
+                interruptionReason: finished.interruptionReason)))
+    }
+
     /// A blocking edit gate can outlive the provider turn which called it. Convert that turn-end
     /// into the same structural background-wait signal used by `nucleic_monitor`; AppStore then
     /// suppresses Done/autoship/teardown while the lock queue watches for the availability edge.
@@ -2983,6 +3106,10 @@ public actor SessionController {
     }
 
     private func finishRun() async {
+        // Before `runTask` clears: a private turn whose stream died without a terminal event must
+        // still stop diverting and release its caller, and `beginPrivateTurn` reads the two
+        // together to tell "the turn never started" from "the turn already ended".
+        endPrivateRun()
         runTask = nil
         // A backend stream should carry its terminal event, but if an interrupted process exits
         // without one, preserve both lifecycle settlement and the queue-specific transcript label.

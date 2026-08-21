@@ -431,6 +431,11 @@ public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPer
             try db.execute(
                 sql: "ALTER TABLE project ADD COLUMN suppress_push_pr_prompt INTEGER NOT NULL DEFAULT 0;")
         }
+        migrator.registerMigration("v43-pending-handover") { db in
+            // Context Switch brief held for the user's next message. Durable so quitting between
+            // an accepted switch and that message doesn't hand the new engine an empty context.
+            try db.execute(sql: "ALTER TABLE session ADD COLUMN pending_handover TEXT;")
+        }
         return migrator
     }
 
@@ -947,6 +952,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
     var routed_level: Int?
     var routed_reason: String?
     var context_switch_muted: Bool
+    var pending_handover: String?
     var last_seq: Int64
     var revert_epoch: Int64
     var transcript_path: String
@@ -1007,6 +1013,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
         container["routed_level"] = routed_level
         container["routed_reason"] = routed_reason
         container["context_switch_muted"] = context_switch_muted
+        container["pending_handover"] = pending_handover
         container["last_seq"] = last_seq
         container["revert_epoch"] = revert_epoch
         container["transcript_path"] = transcript_path
@@ -1069,6 +1076,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
         routed_level = s.routedLevel
         routed_reason = s.routedReason
         context_switch_muted = s.contextSwitchMuted
+        pending_handover = s.pendingHandover
         last_seq = Int64(s.lastSeq)
         revert_epoch = Int64(s.revertEpoch)
         transcript_path = s.transcriptPath
@@ -1138,6 +1146,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
             routedLevel: routed_level,
             routedReason: routed_reason,
             contextSwitchMuted: context_switch_muted,
+            pendingHandover: pending_handover,
             lastSeq: UInt64(max(0, last_seq)),
             revertEpoch: UInt64(max(0, revert_epoch)),
             transcriptPath: transcript_path,
