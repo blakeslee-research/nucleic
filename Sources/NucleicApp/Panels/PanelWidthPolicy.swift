@@ -24,6 +24,28 @@ enum PanelWidthPolicy {
     /// shrinking and starts overflowing whatever slot it was given.
     static let chatMinimumWidth: CGFloat = 500
 
+    /// The narrowest the *detail pane* may become before the surfaces drawn in it start drawing
+    /// outside their own bounds.
+    ///
+    /// ``chatMinimumWidth`` is the floor for the chat, which is only one of the things the pane
+    /// shows, and it is not the widest. The home dashboard is: its widest incompressible run is
+    /// the new-chat composer's project row — Ephemeral, project, branch, worktree, destination —
+    /// every one of them `.fixedSize()`, so the row has no way to give width back. Below its own
+    /// width it doesn't shrink or truncate; it lays out at full size inside a smaller pane and the
+    /// page is drawn over both edges, taking the whole dashboard with it (the stats/usage row
+    /// measures the overflowing width, so its stacking threshold never trips either).
+    ///
+    /// The width that row is designed for is not a guess: the ⌘⇧N floating panel draws the same
+    /// row in a 720pt card with 20pt insets, so it is laid out at 680. Home hands it the detail
+    /// pane less 32pt of page margin and 12pt of card padding on each side, which is where the
+    /// 88pt comes from.
+    ///
+    /// This is a floor for the pane, not a promise about arbitrary content: the project, branch
+    /// and worktree chips are as wide as the names in them, so a long enough project name still
+    /// overruns it. Fixing *that* means letting those labels truncate, which is a change to the
+    /// composer rather than to the window.
+    static let detailSurfaceMinimumWidth: CGFloat = 680 + 88
+
     /// The narrowest a side column may be dragged, or squeezed, to. Below this a pane's title
     /// and status line truncate to the point where the pane can't be told apart from its
     /// neighbours.
@@ -42,8 +64,17 @@ enum PanelWidthPolicy {
             + (hasRightColumn ? columnCost : 0)
     }
 
-    /// The window's minimum content width: the fixed sidebar, the chat's floor, and one
-    /// floor-width column for each side that currently holds panels.
+    /// The window's minimum content width: the fixed sidebar, plus whichever of the pane's two
+    /// demands is larger — the chat's floor with one floor-width column for each side that
+    /// currently holds panels, or the widest detail surface's own floor.
+    ///
+    /// The two are a maximum rather than a sum because they are alternatives, not neighbours:
+    /// the columns dock around a chat, and ``detailSurfaceMinimumWidth`` is set by the home
+    /// dashboard, which is what the pane shows when no chat is selected — so nothing ever needs
+    /// the dashboard's floor and a docked column at the same time. Taking the larger is what
+    /// makes both guarantees hold at once: the sidebar keeps its pinned width instead of being
+    /// squeezed to make up a deficit (which is what clipped its search and tab bars), and the
+    /// pane is never narrower than the page drawn in it.
     ///
     /// Each column is counted at its *minimum* rather than at its current width, deliberately.
     /// Keying the window's minimum to a width the user is in the middle of dragging would make
@@ -55,7 +86,9 @@ enum PanelWidthPolicy {
     static func windowMinimumWidth(
         sidebarWidth: CGFloat, hasLeftColumn: Bool, hasRightColumn: Bool
     ) -> CGFloat {
-        sidebarWidth + detailMinimumWidth(hasLeftColumn: hasLeftColumn, hasRightColumn: hasRightColumn)
+        sidebarWidth + max(
+            detailMinimumWidth(hasLeftColumn: hasLeftColumn, hasRightColumn: hasRightColumn),
+            detailSurfaceMinimumWidth)
     }
 
     /// The room left for the side columns once the chat and the dividers have taken their share.
