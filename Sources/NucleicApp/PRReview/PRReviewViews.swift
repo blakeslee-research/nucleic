@@ -320,12 +320,15 @@ struct PRReviewThreadView: View {
                     .controlSize(.small)
                 }
                 .padding(.top, 9)
-                .transition(.opacity.combined(with: .move(edge: .top)))
+                .transition(.verticalExpandCollapse)
             }
         }
         .padding(9)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(AppTheme.surface, in: RoundedRectangle(cornerRadius: 8))
+        // The card's height animates while the departing body still renders at full size; without
+        // this clip the collapsing comments spill past the card and draw over whatever sits above.
+        .clipShape(RoundedRectangle(cornerRadius: 8))
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(AppTheme.hairline))
         .opacity(thread.isResolved ? 0.68 : 1)
         .animation(ComposerMotion.layout(reduceMotion), value: thread.isResolved)
@@ -385,8 +388,8 @@ struct PRReviewThreadView: View {
 }
 
 private extension AnyTransition {
-    /// Keeps the reply field attached to the thread while its height opens and closes, instead of
-    /// sliding the full-size editor over the comments above it.
+    /// Keeps content attached to the thread while its height opens and closes, instead of sliding
+    /// the full-size subtree over whatever sits above it.
     static var verticalExpandCollapse: AnyTransition {
         .modifier(
             active: VerticalExpandCollapseModifier(verticalScale: 0, opacity: 0),
