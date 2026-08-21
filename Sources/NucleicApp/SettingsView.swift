@@ -29,7 +29,7 @@ struct SettingsView: View {
     /// never collapses on its own when the window narrows (see `SidebarColumnController`). Paired with
     /// `.toolbar(removing: .sidebarToggle)` below, which drops the manual collapse button — together
     /// they make the sidebar impossible to hide.
-    // The main-app sidebar is 306pt; Settings needs 30% less width (214.2pt).
+    // The main-app sidebar is 321pt; Settings needs 30% less width (224.7pt).
     @State private var sidebarColumn = SidebarColumnController(
         fixedWidth: SidebarColumnController.defaultFixedWidth * 0.7)
 

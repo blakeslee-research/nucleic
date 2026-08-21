@@ -166,13 +166,14 @@ struct RootView: View {
             // *same* number `SidebarColumnController` pins the AppKit split item to.
             //
             // This used to be `.frame(minWidth: 320)`, left over from before the column had a
-            // fixed width, and the 14pt disagreement with the pinned 306 is what ate the header's
+            // fixed width, and the former disagreement with the pinned width is what ate the header's
             // side padding. A `.frame(minWidth:)` is a hard floor on the *content*: whatever width
             // the column actually is, the sidebar's VStack still laid itself out at 320 and hung
             // 7pt past each edge, so `sidebarHeader`'s 8pt inset rendered as 1. It came and went
             // with window resizes because the two owners of the column's width take turns — SwiftUI
-            // asks for 320 during a layout pass, `lockCollapse()` puts it back to 306 on every
-            // `didResize` — so the column visibly narrowed and the overhang appeared with it.
+            // asks for its own width during a layout pass, `lockCollapse()` puts it back to the
+            // pinned width on every `didResize` — so the column visibly narrowed and the overhang
+            // appeared with it.
             //
             // `.navigationSplitViewColumnWidth` sets the *column's* min/ideal/max instead of
             // flooring the content, so the header is always offered exactly the width it has to

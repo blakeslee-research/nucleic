@@ -10,9 +10,9 @@ import Testing
 struct SegmentWidthsTests {
     private let tolerance: CGFloat = 0.001
 
-    /// The bar the real switcher gets: a 306pt sidebar column, less its 8pt header inset on each
+    /// The bar the real switcher gets: a 321pt sidebar column, less its 8pt header inset on each
     /// side, the switcher's own 3pt inset, and the two 2pt gaps between three segments.
-    private let barWidth: CGFloat = 306 - 16 - 6 - 4
+    private let barWidth: CGFloat = 321 - 16 - 6 - 4
 
     @Test func equalSharesWhenEverySegmentFits() {
         let widths = SegmentWidths.widths(ideals: [82, 74, 73], available: 279)

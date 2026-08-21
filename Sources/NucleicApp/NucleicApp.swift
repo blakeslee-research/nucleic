@@ -327,7 +327,7 @@ struct NucleicApp: App {
                 // 306pt of content drawn over both edges, which is what ate the search and tab
                 // bars' side padding.
                 //
-                // With no panels docked this now comes to 1074pt, up from 806 — the home
+                // With no panels docked this now comes to 1089pt, up from 806 — the home
                 // dashboard's composer row is simply wider than the chat's floor, and 806 was
                 // only ever enough for the chat. That no longer fits the ~1024×768 fallback
                 // framebuffer a macOS VM can present before it negotiates its real mode; on a
