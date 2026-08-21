@@ -18,8 +18,22 @@ struct PullRequestHandoffTests {
         PullRequestHandoff(
             kind: kind, number: 7, title: "Teach the router about Grok",
             headRef: "feature/router", baseRef: "dev",
-            url: "https://github.com/o/r/pull/7", author: "octocat",
+            url: "https://github.com/o/r/pull/7", headSHA: "deadbee",
+            author: "octocat",
             location: location, participants: participants)
+    }
+
+    @Test("The head SHA survives the round trip, and an older marker without one still decodes")
+    func carriesTheHeadCommitThatDraftsArePinnedTo() {
+        #expect(PullRequestHandoff.split(Self.handoff().prefixed("Body."))?.handoff.headSHA
+            == "deadbee")
+
+        // Written by a build that predates the field: absent, not null, and must still be a handoff.
+        let older = "<!-- nucleic:pr-handoff {\"baseRef\":\"dev\",\"headRef\":\"f\","
+            + "\"kind\":\"review\",\"number\":7,\"participants\":[],\"title\":\"T\"} -->\nBody."
+        let split = PullRequestHandoff.split(older)
+        #expect(split?.handoff.headSHA == nil)
+        #expect(split?.body == "Body.")
     }
 
     @Test("A marked message round-trips: every field back, prose untouched")

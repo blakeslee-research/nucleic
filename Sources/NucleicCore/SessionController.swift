@@ -72,6 +72,10 @@ public actor SessionController {
     /// Supplied alongside ``knowledgeHandlers``; returns `nil` when the digest can't be read, which
     /// simply omits the section for that turn.
     private let knowledgeDigestProvider: KnowledgeDigestProvider?
+    /// Structured pull-request review bridge — exposed as `nucleic_pull_request_review` when
+    /// supplied. The app supplies it only for a chat opened *for* a pull request; every other chat
+    /// gets `nil` and never sees the tool.
+    private let pullRequestReviewHandlers: PullRequestReviewHandlers?
     /// App-wide serialized Claude OAuth broker. Nil in tests and host-only configurations.
     private let claudeCredentialBroker: ClaudeCredentialBroker?
 
@@ -159,6 +163,7 @@ public actor SessionController {
         monitorEventSink: MonitorEventSink? = nil,
         knowledgeHandlers: KnowledgeToolHandlers? = nil,
         knowledgeDigestProvider: KnowledgeDigestProvider? = nil,
+        pullRequestReviewHandlers: PullRequestReviewHandlers? = nil,
         claudeCredentialBroker: ClaudeCredentialBroker? = nil,
         initialHistory: [AgentEvent] = [],
         initialPendingApprovals: [ApprovalRequest] = [],
@@ -184,6 +189,7 @@ public actor SessionController {
         self.monitorEventSink = monitorEventSink
         self.knowledgeHandlers = knowledgeHandlers
         self.knowledgeDigestProvider = knowledgeDigestProvider
+        self.pullRequestReviewHandlers = pullRequestReviewHandlers
         self.claudeCredentialBroker = claudeCredentialBroker
         self.history = initialHistory  // replayed transcript for a resumed session
         self.latestContextSwitchDividerSeq = initialHistory.last(
@@ -566,7 +572,8 @@ public actor SessionController {
     }
 
     /// The system prompt appended to a run: the sandbox build guidance (when sandboxed), the
-    /// nvrsion version-control guidance (when this chat edits the shared trunk), the project
+    /// nvrsion version-control guidance (when this chat edits the shared trunk), the
+    /// pull-request briefing (when this chat was opened *for* a PR), the project
     /// knowledge-graph briefing (when this chat has a graph), and — for an Orchestra run — the
     /// standing prompt for its role (the supervisor's consent or the worker's briefing).
     /// Re-applied on every start / resume because the CLI doesn't persist
@@ -580,7 +587,7 @@ public actor SessionController {
         // environment; join them as the `environment` paragraph(s) the orchestration combiner
         // appends the role prompt after.
         let environment = [
-            environmentSystemPrompt, nvrsionSystemPrompt,
+            environmentSystemPrompt, nvrsionSystemPrompt, pullRequestSystemPrompt,
             Self.knowledgeSystemPrompt(briefing: knowledgeBriefing),
         ]
             .compactMap { $0 }
@@ -637,6 +644,70 @@ public actor SessionController {
         return Self.nvrsionVersionControlGuidance(
             base: project.defaultBranch.value,
             trunkBranch: project.nvrsion?.trunkBranch ?? ProjectNvrsion.defaultTrunkBranch)
+    }
+
+    /// System-prompt guidance appended to a chat that was opened *for* a pull request, so the agent
+    /// knows what the chat is and where its output is going. `nil` for an ordinary chat.
+    ///
+    /// Re-applied every turn like the rest of this block: the context outlives the opening message,
+    /// and a follow-up turn ("what about the third one?") needs it as much as the first.
+    /// The review bridge for *this* turn: present only once the chat has been handed a pull
+    /// request. Read per turn rather than fixed at init because the handoff can arrive later —
+    /// "Address in chat…" into an already-open chat — and that chat's next turn should see the tool.
+    private var activePullRequestReviewHandlers: PullRequestReviewHandlers? {
+        session.pullRequestHandoff == nil ? nil : pullRequestReviewHandlers
+    }
+
+    private var pullRequestSystemPrompt: String? {
+        guard let handoff = session.pullRequestHandoff else { return nil }
+        return Self.pullRequestGuidance(
+            handoff: handoff, reviewToolAvailable: activePullRequestReviewHandlers != nil)
+    }
+
+    /// The pull-request briefing text. Separated from `pullRequestSystemPrompt` so it can be
+    /// unit-tested without standing up a full controller.
+    ///
+    /// Two jobs. First, say what this chat is: the user is reading the answer next to the pull
+    /// request itself, not in an editor, and that changes what a useful answer looks like. Second,
+    /// stop the sign-off — an agent that ends "want me to fix these?" is offering a next step the
+    /// user has already decided on, and in a review chat it is offering the *wrong* one (the user's
+    /// next move is submitting a review, not authorizing edits).
+    static func pullRequestGuidance(
+        handoff: PullRequestHandoff, reviewToolAvailable: Bool
+    ) -> String {
+        var lines: [String] = []
+        switch handoff.kind {
+        case .review:
+            lines.append("""
+                This chat was opened to review pull request #\(handoff.number) \
+                (`\(handoff.headRef)` → `\(handoff.baseRef)`), not to change it. Don't edit, \
+                commit, or push anything unless the user asks in a later message.
+                """)
+            if reviewToolAvailable {
+                lines.append("""
+                    Report what you find by calling `\(PullRequestReview.toolName)` rather than \
+                    writing the findings out as prose. Give each finding the file and 1-based line \
+                    it is about wherever you can: those become draft review comments pinned to \
+                    those lines in Nucleic's pull-request viewer, which is where the user acts on \
+                    them. A finding with no file or line is still recorded, it just can't be \
+                    pinned. Nothing is sent to GitHub — the user submits the review themselves — so \
+                    file what you actually believe rather than hedging. A short sentence of prose \
+                    around the call is fine; repeating the findings underneath it is not.
+                    """)
+            }
+        case .addressFeedback, .reviewThread:
+            lines.append("""
+                This chat was opened to address review feedback on pull request #\(handoff.number) \
+                (`\(handoff.headRef)` → `\(handoff.baseRef)`). The user is reading your answer \
+                beside the pull request, and will take it back to the reviewer.
+                """)
+        }
+        lines.append("""
+            End the turn when the substance ends. Don't close with next-step offers, follow-up \
+            suggestions, or "let me know if you'd like me to…" — the user came here from the pull \
+            request and already knows what they want next.
+            """)
+        return lines.joined(separator: "\n\n")
     }
 
     /// The build-environment guidance text. Separated from `environmentSystemPrompt` so it can be
@@ -1618,6 +1689,7 @@ public actor SessionController {
             orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
             meshMessaging: meshMessagingHandlers,
             knowledge: knowledgeHandlers,
+            pullRequestReview: activePullRequestReviewHandlers,
             monitorEventSink: monitorEventSink,
             appendSystemPrompt: appendedSystemPrompt(knowledgeBriefing: knowledgeBriefing))
         // The user's turn is already in the transcript (echoed above, before the preparation
@@ -1664,6 +1736,7 @@ public actor SessionController {
             orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
             meshMessaging: meshMessagingHandlers,
             knowledge: knowledgeHandlers,
+            pullRequestReview: activePullRequestReviewHandlers,
             monitorEventSink: monitorEventSink,
             appendSystemPrompt: appendedSystemPrompt(knowledgeBriefing: knowledgeBriefing))
         consume(backend.resume(spec), injectingUserChunk: nil)
@@ -1857,6 +1930,7 @@ public actor SessionController {
                 orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
                 meshMessaging: meshMessagingHandlers,
                 knowledge: knowledgeHandlers,
+                pullRequestReview: activePullRequestReviewHandlers,
                 monitorEventSink: monitorEventSink,
                 appendSystemPrompt: appendedSystemPrompt(knowledgeBriefing: knowledgeBriefing))
             consume(backend.resume(spec), injectingUserChunk: nil)
@@ -1883,6 +1957,7 @@ public actor SessionController {
                 orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
                 meshMessaging: meshMessagingHandlers,
                 knowledge: knowledgeHandlers,
+                pullRequestReview: activePullRequestReviewHandlers,
                 monitorEventSink: monitorEventSink,
                 appendSystemPrompt: appendedSystemPrompt(knowledgeBriefing: knowledgeBriefing))
             consume(backend.start(run), injectingUserChunk: nil)
@@ -2528,6 +2603,16 @@ public actor SessionController {
         session.pullRequestURL = url
         session.pullRequestNumber = number
         session.pullRequestBase = base
+        session.updatedAt = now()
+        try? await metadataStore?.saveSession(session)
+    }
+
+    /// Record that this chat was opened *for* a pull request — the handoff decoded from its opening
+    /// message. Distinct from ``setPullRequestInfo``, which records a PR this chat's own work
+    /// opened. Persisted because it is read on every turn: it gates `nucleic_pull_request_review`
+    /// and supplies the per-turn briefing that tells the agent what the chat is for.
+    public func setPullRequestHandoff(_ handoff: PullRequestHandoff) async {
+        session.pullRequestHandoff = handoff
         session.updatedAt = now()
         try? await metadataStore?.saveSession(session)
     }

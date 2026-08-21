@@ -880,6 +880,12 @@ public actor MCPApprovalServer {
     /// (armed confirmation, or a refusal). Events are delivered out-of-band via the host sink.
     public typealias MonitorHandler = @Sendable (MonitorCall) async -> String
     public typealias VMControlHandler = @Sendable (VMControlCall) async -> VMControlReply
+    /// `nucleic_pull_request_review` — file a structured review on the pull request this chat was
+    /// opened for. Returns the agent-facing confirmation (what was recorded, and how much of it
+    /// became draft review comments). Unlike ``PlanReviewServerHandler`` this never blocks on the
+    /// user: nothing is sent to GitHub, so there is nothing to wait for.
+    public typealias PullRequestReviewServerHandler =
+        @Sendable (PullRequestReview) async -> String
     /// Synchronous + non-gated: it just records the observed op and returns. No user approval,
     /// so a git report never blocks the agent's git call.
     public typealias GitReportHandler = @Sendable (GitReportCall) -> Void
@@ -1152,6 +1158,13 @@ public actor MCPApprovalServer {
     /// Project knowledge graph: curate — rename, reclassify, retract, delete.
     public static let knowledgeEditToolName = "nucleic_knowledge_edit"
     public static let qualifiedKnowledgeEditToolName = "mcp__nucleic__nucleic_knowledge_edit"
+    /// Pull-request review: file a structured verdict + findings on the PR this chat was opened
+    /// for. Advertised only for a chat with a `PullRequestHandoff` (``registerPullRequestReview``).
+    public static let pullRequestReviewToolName = PullRequestReview.toolName
+    public static let qualifiedPullRequestReviewToolName = PullRequestReview.qualifiedToolName
+    /// What `nucleic_pull_request_review` answers a token that has no pull request behind it.
+    static let pullRequestReviewUnavailableMessage =
+        "This chat isn't attached to a pull request, so there is no review to file."
     /// The `.denied` message every knowledge tool returns for a token with no graph registered.
     /// Shared so a direct call to a hidden tool reads the same whichever of the four it was.
     static let knowledgeUnavailableMessage = "Project knowledge tools are not enabled in this session."
@@ -1200,6 +1213,7 @@ public actor MCPApprovalServer {
     /// ONE bundle serving all four `nucleic_knowledge_*` tools — the graph is a single capability, so
     /// a session that can read it can also write it, and none of the four exist without it.
     private var knowledgeHandlers: [String: KnowledgeToolHandlers] = [:]
+    private var pullRequestReviewHandlers: [String: PullRequestReviewServerHandler] = [:]
     private var gitReportHandlers: [String: GitReportHandler] = [:]
     private var ghReportHandlers: [String: GhReportHandler] = [:]
     private var commandReportHandlers: [String: CommandReportHandler] = [:]
@@ -1326,6 +1340,7 @@ public actor MCPApprovalServer {
         commandReportHandlers.removeAll()
         shellReportHandlers.removeAll()
         knowledgeHandlers.removeAll()
+        pullRequestReviewHandlers.removeAll()
         skipHandlers.removeAll()
     }
 
@@ -1502,6 +1517,16 @@ public actor MCPApprovalServer {
         knowledgeHandlers[token] = handlers
     }
 
+    /// Register the per-session `nucleic_pull_request_review` handler — advertises the tool and
+    /// routes a filed review to the app, which records it and seeds the anchored findings as draft
+    /// review comments. Registered only for a chat opened *for* a pull request, so an ordinary chat
+    /// never sees a tool it has no pull request to use it on.
+    public func registerPullRequestReview(
+        token: String, handler: @escaping PullRequestReviewServerHandler
+    ) {
+        pullRequestReviewHandlers[token] = handler
+    }
+
     /// Register the per-session `nucleic_monitor` handler — advertises the tool and routes an
     /// arm request to the backend, which owns the watch across turns and delivers its events
     /// out-of-band by re-invoking the session (see `MonitorEventSink`).
@@ -1562,6 +1587,97 @@ public actor MCPApprovalServer {
                     ])
                 ]),
                 "required": .array([.string("op")]),
+            ]),
+        ])
+    }
+
+    /// The advertised shape of `nucleic_pull_request_review`.
+    ///
+    /// Only ever reaches a chat that was opened *for* a pull request, so the description can talk
+    /// about "this pull request" without qualification.
+    private static func pullRequestReviewToolSchema() -> JSONValue {
+        .object([
+            "name": .string(pullRequestReviewToolName),
+            "description": .string(
+                "File your review of THIS pull request in Nucleic's own format, instead of writing "
+                    + "the findings out as prose. Each finding that names a `file` and a 1-based "
+                    + "`line` becomes a DRAFT review comment pinned to that line in Nucleic's "
+                    + "pull-request viewer, which is where the user reads and acts on your review; "
+                    + "a finding with no file or line is still recorded and shown, it just can't be "
+                    + "pinned anywhere. NOTHING is sent to GitHub — the drafts sit there until the "
+                    + "user submits the review themselves — so say what you actually think rather "
+                    + "than hedging, and don't ask permission before calling. Call it ONCE, when "
+                    + "you have finished looking; a sentence of prose around the call is fine, "
+                    + "repeating the findings underneath it is not. Returns a line saying what was "
+                    + "recorded and how much of it became drafts."),
+            "inputSchema": .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "summary": .object([
+                        "type": .string("string"),
+                        "description": .string(
+                            "What you looked at and what the verdict rests on, in a short paragraph "
+                                + "of Markdown. Required."),
+                    ]),
+                    "verdict": .object([
+                        "type": .string("string"),
+                        "enum": .array(
+                            PullRequestReview.Verdict.allCases.map { .string($0.rawValue) }),
+                        "description": .string(
+                            "`approve` when you'd merge it as it stands, `request_changes` when "
+                                + "something must change first, `comment` when you're reporting "
+                                + "without a position."),
+                    ]),
+                    "findings": .object([
+                        "type": .string("array"),
+                        "description": .string(
+                            "One entry per thing you found. Order doesn't matter; severity does."),
+                        "items": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "file": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "Repo-relative path the finding is about, e.g. "
+                                            + "\"Sources/App/Store.swift\". Omit only when the "
+                                            + "finding is about the change as a whole."),
+                                ]),
+                                "line": .object([
+                                    "type": .string("integer"),
+                                    "description": .string(
+                                        "1-based line IN THE HEAD VERSION of that file — the line "
+                                            + "the comment should hang off. Needed, with `file`, "
+                                            + "for the finding to become a draft comment."),
+                                ]),
+                                "severity": .object([
+                                    "type": .string("string"),
+                                    "enum": .array(
+                                        PullRequestReview.Severity.allCases.map {
+                                            .string($0.rawValue)
+                                        }),
+                                    "description": .string(
+                                        "`blocker` must be fixed before merge, `concern` is worth "
+                                            + "an answer, `nit` is optional polish, `praise` is "
+                                            + "something done well. Defaults to `concern`."),
+                                ]),
+                                "title": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "One line: what is wrong. Don't repeat the severity here — "
+                                            + "it is prefixed for you."),
+                                ]),
+                                "detail": .object([
+                                    "type": .string("string"),
+                                    "description": .string(
+                                        "The explanation, Markdown: why it's wrong and what would "
+                                            + "fix it. May be omitted when the title says it all."),
+                                ]),
+                            ]),
+                            "required": .array([.string("title")]),
+                        ]),
+                    ]),
+                ]),
+                "required": .array([.string("summary"), .string("verdict")]),
             ]),
         ])
     }
@@ -1630,6 +1746,7 @@ public actor MCPApprovalServer {
         macVMControlHandlers.removeValue(forKey: token)
         linuxVMControlHandlers.removeValue(forKey: token)
         knowledgeHandlers.removeValue(forKey: token)
+        pullRequestReviewHandlers.removeValue(forKey: token)
         gitReportHandlers.removeValue(forKey: token)
         ghReportHandlers.removeValue(forKey: token)
         commandReportHandlers.removeValue(forKey: token)
@@ -1779,6 +1896,7 @@ public actor MCPApprovalServer {
             || macVMControlHandlers[token] != nil
             || linuxVMControlHandlers[token] != nil
             || knowledgeHandlers[token] != nil
+            || pullRequestReviewHandlers[token] != nil
     }
 
     private func handle(_ request: HTTPRequest) async -> HTTPResponse {
@@ -3232,6 +3350,11 @@ public actor MCPApprovalServer {
                     name: Self.linuxVMControlToolName, osLabel: "Linux",
                     sibling: Self.linuxVMExecToolName, capped: false))
             }
+            // The structured review a pull-request chat files. Present only for a chat opened *for*
+            // a PR, so it can never be called somewhere there is nothing to review.
+            if pullRequestReviewHandlers[token] != nil {
+                tools.append(Self.pullRequestReviewToolSchema())
+            }
             // The project knowledge graph — all four tools ride ONE registration, so they appear and
             // disappear together. The descriptions are where the doctrine lives: search before you
             // grep, and write back what you learned.
@@ -4046,6 +4169,21 @@ public actor MCPApprovalServer {
                 }
                 let reply = await linuxVMControlHandler(call)
                 return toolResult(id: id, text: reply.wireJSON())
+
+            case Self.pullRequestReviewToolName:
+                guard let pullRequestReviewHandler = pullRequestReviewHandlers[token] else {
+                    return toolResult(id: id, text: Self.pullRequestReviewUnavailableMessage)
+                }
+                guard let arguments, let review = PullRequestReview.review(from: arguments) else {
+                    // Denied rather than silently accepted: a review with nothing in it would come
+                    // back as a success the agent believes, and the findings would be lost.
+                    return toolResult(
+                        id: id,
+                        text: "That call carried no review. `summary` is what the verdict rests on, "
+                            + "and each entry of `findings` needs at least a `title`. Nothing was "
+                            + "recorded — call again with the findings filled in.")
+                }
+                return toolResult(id: id, text: await pullRequestReviewHandler(review))
 
             case Self.knowledgeSearchToolName:
                 let request = Self.parseKnowledgeSearchRequest(arguments)

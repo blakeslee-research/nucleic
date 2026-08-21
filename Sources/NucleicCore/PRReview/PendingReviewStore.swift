@@ -1,12 +1,11 @@
 import Foundation
-import NucleicCore
 import Observation
 
-enum PendingReviewSide: String, Codable, Sendable, Equatable, Hashable {
+public enum PendingReviewSide: String, Codable, Sendable, Equatable, Hashable {
     case left = "LEFT"
     case right = "RIGHT"
 
-    var githubSide: GitHubReviewCommentSide {
+    public var githubSide: GitHubReviewCommentSide {
         switch self {
         case .left: .left
         case .right: .right
@@ -14,14 +13,28 @@ enum PendingReviewSide: String, Codable, Sendable, Equatable, Hashable {
     }
 }
 
-struct PendingReviewAnchor: Codable, Sendable, Equatable, Hashable {
-    var path: String
-    var line: Int
-    var side: PendingReviewSide
-    var startLine: Int?
-    var startSide: PendingReviewSide?
+public struct PendingReviewAnchor: Codable, Sendable, Equatable, Hashable {
+    public var path: String
+    public var line: Int
+    public var side: PendingReviewSide
+    public var startLine: Int?
+    public var startSide: PendingReviewSide?
 
-    var contextLabel: String {
+    public init(
+        path: String,
+        line: Int,
+        side: PendingReviewSide,
+        startLine: Int? = nil,
+        startSide: PendingReviewSide? = nil
+    ) {
+        self.path = path
+        self.line = line
+        self.side = side
+        self.startLine = startLine
+        self.startSide = startSide
+    }
+
+    public var contextLabel: String {
         if let startLine, startLine != line {
             return "\(path):\(startLine)–\(line)"
         }
@@ -29,14 +42,14 @@ struct PendingReviewAnchor: Codable, Sendable, Equatable, Hashable {
     }
 }
 
-struct PendingReviewDraft: Identifiable, Codable, Sendable, Equatable {
-    var id: UUID
-    var anchor: PendingReviewAnchor
-    var body: String
-    var createdAt: Date
-    var headSHA: String
+public struct PendingReviewDraft: Identifiable, Codable, Sendable, Equatable {
+    public var id: UUID
+    public var anchor: PendingReviewAnchor
+    public var body: String
+    public var createdAt: Date
+    public var headSHA: String
 
-    init(
+    public init(
         id: UUID = UUID(),
         anchor: PendingReviewAnchor,
         body: String,
@@ -50,7 +63,7 @@ struct PendingReviewDraft: Identifiable, Codable, Sendable, Equatable {
         self.headSHA = headSHA
     }
 
-    var githubInput: GitHubReviewCommentInput {
+    public var githubInput: GitHubReviewCommentInput {
         GitHubReviewCommentInput(
             body: body,
             path: anchor.path,
@@ -61,26 +74,35 @@ struct PendingReviewDraft: Identifiable, Codable, Sendable, Equatable {
     }
 }
 
-struct PendingReviewKey: Codable, Sendable, Equatable, Hashable {
-    let root: String
-    let number: Int
+public struct PendingReviewKey: Codable, Sendable, Equatable, Hashable {
+    public let root: String
+    public let number: Int
+
+    public init(root: String, number: Int) {
+        self.root = root
+        self.number = number
+    }
 }
 
 /// Durable local review state. One JSON envelope holds independently-keyed PR buckets so opening
 /// another repository or pull request can never displace work that has not been submitted yet.
+///
+/// Lives in NucleicCore rather than beside the pull-request views because it is no longer only the
+/// user who writes to it: a chat opened for a pull request seeds drafts here through the
+/// `nucleic_pull_request_review` tool, and that handler is built in `AppStore`.
 @MainActor
 @Observable
-final class PendingReviewStore {
-    static let shared = PendingReviewStore()
+public final class PendingReviewStore {
+    public static let shared = PendingReviewStore()
 
-    private(set) var draftsByReview: [PendingReviewKey: [PendingReviewDraft]] = [:]
-    private(set) var persistenceError: String?
+    public private(set) var draftsByReview: [PendingReviewKey: [PendingReviewDraft]] = [:]
+    public private(set) var persistenceError: String?
 
     @ObservationIgnored private let fileURL: URL
     @ObservationIgnored private let clock: () -> Date
     @ObservationIgnored private let fileManager: FileManager
 
-    init(
+    public init(
         fileURL: URL = NucleicPaths.dataRoot.appendingPathComponent("pending-reviews.json"),
         clock: @escaping () -> Date = Date.init,
         fileManager: FileManager = .default
@@ -91,20 +113,20 @@ final class PendingReviewStore {
         load()
     }
 
-    func drafts(root: String, number: Int) -> [PendingReviewDraft] {
+    public func drafts(root: String, number: Int) -> [PendingReviewDraft] {
         draftsByReview[PendingReviewKey(root: root, number: number)] ?? []
     }
 
-    func count(root: String, number: Int) -> Int {
+    public func count(root: String, number: Int) -> Int {
         drafts(root: root, number: number).count
     }
 
-    func isStale(root: String, number: Int, currentHeadSHA: String) -> Bool {
+    public func isStale(root: String, number: Int, currentHeadSHA: String) -> Bool {
         drafts(root: root, number: number).contains { $0.headSHA != currentHeadSHA }
     }
 
     @discardableResult
-    func add(
+    public func add(
         root: String,
         number: Int,
         anchor: PendingReviewAnchor,
@@ -127,7 +149,7 @@ final class PendingReviewStore {
     }
 
     @discardableResult
-    func update(
+    public func update(
         root: String,
         number: Int,
         id: UUID,
@@ -149,7 +171,7 @@ final class PendingReviewStore {
         return true
     }
 
-    func delete(root: String, number: Int, id: UUID) {
+    public func delete(root: String, number: Int, id: UUID) {
         let key = PendingReviewKey(root: root, number: number)
         guard var drafts = draftsByReview[key] else { return }
         let previous = drafts
@@ -159,7 +181,7 @@ final class PendingReviewStore {
         if !persist() { draftsByReview[key] = previous }
     }
 
-    func clear(root: String, number: Int) {
+    public func clear(root: String, number: Int) {
         let key = PendingReviewKey(root: root, number: number)
         guard let previous = draftsByReview.removeValue(forKey: key) else { return }
         if !persist() { draftsByReview[key] = previous }
@@ -168,9 +190,62 @@ final class PendingReviewStore {
     /// The mutation caller reports success only after GitHub accepted the batched review. Keeping
     /// this edge in the store makes it difficult for a failed submission to accidentally erase
     /// the user's drafts.
-    func completeSubmission(root: String, number: Int, succeeded: Bool) {
+    public func completeSubmission(root: String, number: Int, succeeded: Bool) {
         guard succeeded else { return }
         clear(root: root, number: number)
+    }
+
+    /// Seed the anchorable findings of an agent-filed review as drafts, and report what happened in
+    /// one line the agent can read back.
+    ///
+    /// Everything about this is deliberately additive: a finding the user has already been shown
+    /// (same file, line and body) is skipped rather than duplicated, so re-running a review inside
+    /// the same chat converges instead of piling up, and nothing here talks to GitHub — the drafts
+    /// wait in the pull-request viewer for the user to submit.
+    ///
+    /// `headSHA` is the commit the review was taken against; with no head to pin them to, drafts
+    /// would be unanchorable and ``isStale`` could not reason about them, so this seeds nothing and
+    /// says so.
+    @discardableResult
+    public func seed(
+        review: PullRequestReview, root: String, number: Int, headSHA: String?
+    ) -> String {
+        let findingCount = review.findings.count
+        let recorded = findingCount == 1 ? "1 finding" : "\(findingCount) findings"
+        guard let headSHA, !headSHA.isEmpty else {
+            return "Recorded \(recorded) on #\(number). No draft comments were created: this chat "
+                + "doesn't know which commit the pull request's head is at, so there is nothing to "
+                + "pin them to. The findings are shown in the transcript."
+        }
+
+        var existing = Set(
+            drafts(root: root, number: number).map { Self.dedupeKey($0.anchor, $0.body) })
+        var seeded = 0
+        for finding in review.findings {
+            guard let anchor = finding.anchor else { continue }
+            let body = finding.commentBody
+            let pending = PendingReviewAnchor(path: anchor.path, line: anchor.line, side: .right)
+            let key = Self.dedupeKey(pending, body.trimmingCharacters(in: .whitespacesAndNewlines))
+            guard !existing.contains(key) else { continue }
+            guard add(root: root, number: number, anchor: pending, body: body, headSHA: headSHA)
+                != nil
+            else { continue }
+            existing.insert(key)
+            seeded += 1
+        }
+
+        if seeded == 0 {
+            return "Recorded \(recorded) on #\(number). None became draft comments — a finding "
+                + "needs a `file` and a 1-based `line` to be pinned to the diff (or these were "
+                + "already drafted). The findings are shown in the transcript."
+        }
+        let drafted = seeded == 1 ? "1 draft comment" : "\(seeded) draft comments"
+        return "Recorded \(recorded) on #\(number); \(drafted) now waiting in the pull-request "
+            + "viewer for the user to submit. Nothing was sent to GitHub."
+    }
+
+    private static func dedupeKey(_ anchor: PendingReviewAnchor, _ body: String) -> String {
+        "\(anchor.path)|\(anchor.line)|\(anchor.side.rawValue)|\(body)"
     }
 
     private struct Envelope: Codable {

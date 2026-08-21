@@ -1197,6 +1197,13 @@ public actor ClaudeCodeBackend: AgentBackend {
         if let knowledge = run.knowledge {
             await server.registerKnowledge(token: token, handlers: knowledge)
         }
+        // Structured pull-request review: `nucleic_pull_request_review`. Present only when the app
+        // wired this run to a chat that was opened *for* a pull request, so the tool cannot exist
+        // somewhere there is nothing to review.
+        if let pullRequestReview = run.pullRequestReview {
+            await server.registerPullRequestReview(
+                token: token, handler: { review in await pullRequestReview.submit(review) })
+        }
         // Monitor bridge: `nucleic_monitor` — arm a background watch whose output re-invokes this
         // session as fresh turns (the working replacement for the blocked provider-native `Monitor`).
         // Present whenever the host wired an event sink. Capture how to spawn the watch in the same
@@ -1260,6 +1267,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             orchestraAskSupervisorHandler: resume.orchestraAskSupervisorHandler,
             meshMessaging: resume.meshMessaging,
             knowledge: resume.knowledge,
+            pullRequestReview: resume.pullRequestReview,
             monitorEventSink: resume.monitorEventSink,
             appendSystemPrompt: resume.appendSystemPrompt)
     }
@@ -1812,6 +1820,11 @@ public actor ClaudeCodeBackend: AgentBackend {
             // per-project store). Gated on the same `run.knowledge` condition as the single
             // registration above, so the advertised set and the allowlist can never disagree.
             allowedTools += Self.knowledgeAllowedToolNames(for: run)
+            // Same deal for the pull-request review tool: it only writes drafts into the app's own
+            // pending-review store, and it exists at all only for a chat opened for a PR.
+            if run.pullRequestReview != nil {
+                allowedTools.append(MCPApprovalServer.qualifiedPullRequestReviewToolName)
+            }
             // Pre-allow `nucleic_monitor` so an arm request reaches our handler directly (it only
             // starts a benign, agent-chosen watch; the handler is the sole gate). Re-applied each
             // turn since the CLI doesn't persist `--allowedTools` across `--resume`.

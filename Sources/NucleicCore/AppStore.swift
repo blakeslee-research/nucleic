@@ -4237,6 +4237,35 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             KnowledgeWiring.digestProvider(resolveStore: resolveStore))
     }
 
+    /// The `nucleic_pull_request_review` bridge for a chat in `project`.
+    ///
+    /// Always built — the gate is downstream, in `SessionController`, which only puts this on a
+    /// `RunSpec` when the session actually carries a `pullRequestHandoff`. That has to be decided
+    /// per turn rather than per controller: a chat can be handed a pull request by a later message
+    /// ("Address in chat…" into an open chat), and its next turn should see the tool.
+    ///
+    /// The handoff is read at call time for the same reason, and supplies both the pull request
+    /// number and the head commit the drafts are pinned to.
+    func pullRequestReviewWiring(
+        for sessionID: SessionID, in project: Project
+    ) -> PullRequestReviewHandlers {
+        let root = project.rootPath
+        return PullRequestReviewHandlers(submit: { [weak self] review in
+            guard let self else {
+                return "Nucleic is no longer available to record this review."
+            }
+            let controller = await MainActor.run { self.controllers[sessionID] }
+            guard let handoff = await controller?.session.pullRequestHandoff else {
+                return MCPApprovalServer.pullRequestReviewUnavailableMessage
+            }
+            return await MainActor.run {
+                PendingReviewStore.shared.seed(
+                    review: review, root: root, number: handoff.number,
+                    headSHA: handoff.headSHA)
+            }
+        })
+    }
+
     // MARK: - Knowledge graph viewer
 
     /// Whether a project has a knowledge graph a human can open. Same rule as
@@ -4332,6 +4361,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             monitorEventSink: monitorEventSink(for: session.id),
             knowledgeHandlers: knowledge.handlers,
             knowledgeDigestProvider: knowledge.digest,
+            pullRequestReviewHandlers: pullRequestReviewWiring(for: session.id, in: project),
             claudeCredentialBroker: claudeCredentialBroker,
             initialHistory: events, initialPendingApprovals: pendingApprovals, now: now)
     }
@@ -5791,6 +5821,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // Reveal first: the send may queue behind a turn already running in that chat, and the
             // user should be watching the chat it lands in either way.
             openSessionID = existing
+            await recordPullRequestHandoff(in: existing, from: message)
             await sendToSession(existing, message)
             return existing
         }
@@ -5805,6 +5836,19 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         } catch {
             lastError = "New session failed: \(error)"
             return nil
+        }
+    }
+
+    /// Record the pull-request handoff an outgoing message carries, if it carries one.
+    ///
+    /// Only needed for a message sent into a chat that *already exists* — "Address in chat…" picking
+    /// an open chat. A brand-new chat gets its handoff at creation, from the same marker, before its
+    /// first turn starts. A message with no marker (every ordinary one) leaves the chat alone, so a
+    /// chat that was opened for a pull request keeps that identity across later turns.
+    private func recordPullRequestHandoff(in sessionID: SessionID, from message: String) async {
+        guard let handoff = PullRequestHandoff.split(message)?.handoff else { return }
+        await mutateSession(sessionID) { controller in
+            await controller.setPullRequestHandoff(handoff)
         }
     }
 
@@ -10661,6 +10705,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // it also steers update-on-grant, which reconciles against the ship target (§4.5).
             shipBranch: shipBranch,
             hydrangeaOriginDeviceID: hydrangeaOriginDeviceID,
+            // A chat opened *for* a pull request says so in its opening message's marker (the same
+            // one the transcript renders as a handoff card). Read here rather than after the fact
+            // so it is in place before the first turn starts: it supplies that turn's briefing and
+            // decides whether the run sees `nucleic_pull_request_review` at all.
+            pullRequestHandoff: PullRequestHandoff.split(trimmedPrompt)?.handoff,
             createdAt: now(), updatedAt: now())
 
         // Supervisor-side Orchestra channel: spawn workers, then drive them with supervise/reply.
@@ -10746,6 +10795,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             monitorEventSink: monitorEventSink(for: sessionID),
             knowledgeHandlers: knowledge.handlers,
             knowledgeDigestProvider: knowledge.digest,
+            pullRequestReviewHandlers: pullRequestReviewWiring(for: sessionID, in: project),
             claudeCredentialBroker: claudeCredentialBroker, now: now)
         controllers[sessionID] = controller
         sessionsCreatedThisRun.insert(sessionID)  // all its tool groups are live, never "history"

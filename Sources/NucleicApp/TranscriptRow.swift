@@ -482,6 +482,8 @@ struct TranscriptRow: View, Equatable {
         } else if presentation == nil,
                   let card = answeredQuestionCard(call: call, result: result) {
             card
+        } else if let filed = presentation?.pullRequestReview {
+            PullRequestReviewCard(review: filed.review)
         } else if let exchange = presentation?.orchestraExchange {
             OrchestraExchangeCard(exchange: exchange)
         } else if let plan = presentation?.plan {

@@ -1217,6 +1217,10 @@ public struct RunSpec: Sendable {
     /// / `_get` / `_add` / `_edit` and routes them to this project's store; nil means the session has
     /// no project-backed knowledge graph and sees none of the four tools.
     public let knowledge: KnowledgeToolHandlers?
+    /// Structured pull-request review bridge. When present, the backend exposes
+    /// `nucleic_pull_request_review` and routes it to this chat's pull request; nil means the chat
+    /// was not opened for a pull request and never sees the tool.
+    public let pullRequestReview: PullRequestReviewHandlers?
     /// Monitor event delivery bridge. When present, the backend exposes the `nucleic_monitor` tool
     /// (a working replacement for the provider-native `Monitor`, which is blocked) and calls this
     /// sink to re-invoke the session whenever an armed monitor fires. See `MonitorEventSink`.
@@ -1253,6 +1257,7 @@ public struct RunSpec: Sendable {
         orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
         meshMessaging: MeshMessagingHandlers? = nil,
         knowledge: KnowledgeToolHandlers? = nil,
+        pullRequestReview: PullRequestReviewHandlers? = nil,
         monitorEventSink: MonitorEventSink? = nil,
         mcpConfigPath: URL? = nil,
         appendSystemPrompt: String? = nil,
@@ -1285,6 +1290,7 @@ public struct RunSpec: Sendable {
         self.orchestraAskSupervisorHandler = orchestraAskSupervisorHandler
         self.meshMessaging = meshMessaging
         self.knowledge = knowledge
+        self.pullRequestReview = pullRequestReview
         self.monitorEventSink = monitorEventSink
         self.mcpConfigPath = mcpConfigPath
         self.appendSystemPrompt = appendSystemPrompt
@@ -1354,6 +1360,9 @@ public struct ResumeSpec: Sendable {
     /// Project knowledge-graph bridge for this resumed turn, re-applied each turn (the CLI doesn't
     /// persist `--allowedTools` across `--resume`). See `RunSpec.knowledge`.
     public let knowledge: KnowledgeToolHandlers?
+    /// Structured pull-request review bridge for this resumed turn, re-applied each turn (the CLI
+    /// doesn't persist `--allowedTools` across `--resume`). See `RunSpec.pullRequestReview`.
+    public let pullRequestReview: PullRequestReviewHandlers?
     /// Monitor event delivery bridge for this resumed turn, re-applied each turn (the CLI doesn't
     /// persist `--allowedTools` across `--resume`). See `RunSpec.monitorEventSink`.
     public let monitorEventSink: MonitorEventSink?
@@ -1379,6 +1388,7 @@ public struct ResumeSpec: Sendable {
         orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
         meshMessaging: MeshMessagingHandlers? = nil,
         knowledge: KnowledgeToolHandlers? = nil,
+        pullRequestReview: PullRequestReviewHandlers? = nil,
         monitorEventSink: MonitorEventSink? = nil,
         appendSystemPrompt: String? = nil
     ) {
@@ -1408,6 +1418,7 @@ public struct ResumeSpec: Sendable {
         self.orchestraAskSupervisorHandler = orchestraAskSupervisorHandler
         self.meshMessaging = meshMessaging
         self.knowledge = knowledge
+        self.pullRequestReview = pullRequestReview
         self.monitorEventSink = monitorEventSink
         self.appendSystemPrompt = appendSystemPrompt
     }

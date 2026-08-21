@@ -213,6 +213,16 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
     /// The base branch the PR targets, recorded alongside the URL so the UI can show it without
     /// re-deriving `shipDestination(in:)` (which may have since changed).
     public var pullRequestBase: String?
+    /// The pull request this chat was *opened for*, when it was — "New Chat → Review This PR" and
+    /// "Address in chat…" both hand the chat a `PullRequestHandoff`, and this is where it's kept
+    /// once the opening message has been sent. Distinct from `pullRequestNumber`, which records a
+    /// PR this chat's own work *opened*: a review chat has a handoff and no PR of its own, and a
+    /// working chat is usually the reverse.
+    ///
+    /// Persisted because it is read on every turn, not just the first: it gates the review tool and
+    /// supplies the per-turn system-prompt paragraph telling the agent what this chat is for.
+    /// `nil` for an ordinary chat.
+    public var pullRequestHandoff: PullRequestHandoff?
     /// Cached model-generated summary so it isn't regenerated on every open.
     public var summary: String?
     /// Cached search keywords for the session index — the chat's title distilled into a
@@ -297,6 +307,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         pullRequestURL: String? = nil,
         pullRequestNumber: Int? = nil,
         pullRequestBase: String? = nil,
+        pullRequestHandoff: PullRequestHandoff? = nil,
         summary: String? = nil,
         keywords: String? = nil,
         lastTurnDisposition: TurnDisposition? = nil,
@@ -355,6 +366,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         self.pullRequestURL = pullRequestURL
         self.pullRequestNumber = pullRequestNumber
         self.pullRequestBase = pullRequestBase
+        self.pullRequestHandoff = pullRequestHandoff
         self.summary = summary
         self.keywords = keywords
         self.lastTurnDisposition = lastTurnDisposition

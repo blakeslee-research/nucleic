@@ -118,6 +118,7 @@ enum PullRequestChatPrompt {
             headRef: pull.head.ref,
             baseRef: pull.base.ref,
             url: pull.htmlURL.flatMap { $0.isEmpty ? nil : $0 },
+            headSHA: pull.head.sha.isEmpty ? nil : pull.head.sha,
             author: pull.user.map(\.login).flatMap { $0.isEmpty ? nil : $0 },
             location: location,
             participants: participants)

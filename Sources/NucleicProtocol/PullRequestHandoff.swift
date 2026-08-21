@@ -36,6 +36,11 @@ public struct PullRequestHandoff: Codable, Equatable, Sendable {
     public var baseRef: String
     /// The pull request on the web, when the payload carried one.
     public var url: String?
+    /// The head commit the handoff was taken against. This is what anchors anything the chat
+    /// produces back to a specific state of the branch — review comments the agent files are
+    /// pinned to it, and go stale when the PR is pushed to. `nil` on markers written before this
+    /// field existed, and on a payload that carried no SHA.
+    public var headSHA: String?
     /// The pull request's author.
     public var author: String?
     /// `path:line` (or bare `path` when the thread has no resolvable line) — `.reviewThread` only.
@@ -45,7 +50,7 @@ public struct PullRequestHandoff: Codable, Equatable, Sendable {
 
     public init(
         kind: Kind, number: Int, title: String, headRef: String, baseRef: String,
-        url: String? = nil, author: String? = nil, location: String? = nil,
+        url: String? = nil, headSHA: String? = nil, author: String? = nil, location: String? = nil,
         participants: [String] = []
     ) {
         self.kind = kind
@@ -54,6 +59,7 @@ public struct PullRequestHandoff: Codable, Equatable, Sendable {
         self.headRef = headRef
         self.baseRef = baseRef
         self.url = url
+        self.headSHA = headSHA
         self.author = author
         self.location = location
         self.participants = participants
