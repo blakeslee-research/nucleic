@@ -39,8 +39,10 @@ struct PaneledChatView: View {
     /// region that is currently empty (and therefore only a hairline wide).
     @State private var rootSize: CGSize = .zero
 
-    /// Thickness of an empty region's drop rail, and of a resize handle.
-    private let railThickness: CGFloat = 12
+    /// Thickness of an empty region's drop rail. Shared with `PanelWidthPolicy` for the same
+    /// reason the handle is: an empty side costs the chat these 12pt just as a column costs it
+    /// its own width, and the window's minimum has to be paying for them.
+    private let railThickness: CGFloat = PanelWidthPolicy.edgeRailThickness
     /// Shared with `PanelWidthPolicy`, which subtracts these dividers when it works out how much
     /// of the row is left for the columns — a second copy here would let the two drift apart and
     /// the arithmetic would quietly stop adding up.
@@ -178,6 +180,9 @@ struct PaneledChatView: View {
             let widths = resolvedWidths(container)
             panelStack(.left, axis: .vertical)
                 .frame(width: widths.left ?? PanelWidthPolicy.panelMinimumWidth)
+                // See `centerStack`: each region is sealed inside its own slot, so neither can
+                // be drawn over the other however the arithmetic turns out.
+                .clipped()
                 .transition(PanelMotion.region(.left, reduceMotion))
             ResizeHandle(axis: .horizontal, sign: 1, value: layout.leftWidth,
                          range: PanelWidthPolicy.widthRange(
@@ -205,6 +210,8 @@ struct PaneledChatView: View {
                 .transition(.opacity)
             panelStack(.right, axis: .vertical)
                 .frame(width: widths.right ?? PanelWidthPolicy.panelMinimumWidth)
+                // See `centerStack`.
+                .clipped()
                 .transition(PanelMotion.region(.right, reduceMotion))
         }
     }
@@ -226,10 +233,26 @@ struct PaneledChatView: View {
                     .transition(.opacity)
                 panelStack(.bottom, axis: .horizontal)
                     .frame(height: clampHeight(layout.bottomHeight, container: container))
+                    .clipped()
                     .transition(PanelMotion.region(.bottom, reduceMotion))
             }
         }
+        // The chat is sealed into the slot the row gives it.
+        //
+        // A frame is not a boundary in SwiftUI: it sets the size a child is *proposed*, and a
+        // child whose contents don't fit that proposal lays out at its own width anyway and draws
+        // straight past the edges — which is exactly what the composer card did, out of the chat's
+        // slot and under the panel docked beside it. `PanelWidthPolicy` is what keeps the slot
+        // wide enough for that never to come up; this clip is what makes it impossible rather than
+        // merely unlikely, and it holds even when the arithmetic is wrong or the content is wider
+        // than any floor can anticipate (a long branch name in the composer's Merge control, a
+        // window restored from a display bigger than this one). The failure it leaves is the right
+        // one: the chat is cut off at the divider instead of being painted over its neighbour.
+        //
+        // The two side regions carry the same clip, so the three slots are disjoint rectangles by
+        // construction and neither side can reach into the other.
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipped()
     }
 
     /// The panels in a slot, stacked flush along `axis` and separated by draggable dividers
