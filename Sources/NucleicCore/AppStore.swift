@@ -2337,6 +2337,14 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         didSet { githubRecomputeNeedsAttentionBadgeCount() }
     }
 
+    /// Recent writes that can change an open PR detail page. Native actions emit started and
+    /// terminal phases; intercepted `gh` actions emit their terminal phase. Kept as a short event
+    /// log (rather than a single latest value) so Observation coalescing cannot make a view miss a
+    /// quick start → success transition.
+    public private(set) var githubPullRequestMutationEvents: [GitHubPullRequestMutationEvent] = []
+    public private(set) var githubPullRequestMutationSequence: UInt64 = 0
+    private let maxGitHubPullRequestMutationEvents = 80
+
     /// Cached count for the Version-tab badge: pull requests with a concrete next action for the
     /// signed-in user, across every local project (`VersionGrouping.requiresAttention`). Updated
     /// only when its GitHub inputs publish, rather than scanning every project and pull request
@@ -2458,7 +2466,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         root: String, number: Int, method: GitHubMergeMethod = .squash,
         commitTitle: String? = nil, commitMessage: String? = nil
     ) async -> Bool {
-        return await githubMutate(root: root, argv: ["pr", "merge", String(number)]) { service in
+        return await githubMutate(
+            root: root, argv: ["pr", "merge", String(number)], pullRequestNumber: number
+        ) { service in
             _ = try await service.mergePullRequest(
                 root: root, number: number, method: method,
                 commitTitle: commitTitle, commitMessage: commitMessage)
@@ -2467,14 +2477,18 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
 
     @discardableResult
     public func githubClosePullRequest(root: String, number: Int) async -> Bool {
-        return await githubMutate(root: root, argv: ["pr", "close", String(number)]) { service in
+        return await githubMutate(
+            root: root, argv: ["pr", "close", String(number)], pullRequestNumber: number
+        ) { service in
             _ = try await service.closePullRequest(root: root, number: number)
         }
     }
 
     @discardableResult
     public func githubReopenPullRequest(root: String, number: Int) async -> Bool {
-        return await githubMutate(root: root, argv: ["pr", "reopen", String(number)]) { service in
+        return await githubMutate(
+            root: root, argv: ["pr", "reopen", String(number)], pullRequestNumber: number
+        ) { service in
             _ = try await service.reopenPullRequest(root: root, number: number)
         }
     }
@@ -2545,7 +2559,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
 
     @discardableResult
     public func githubAddPRComment(root: String, number: Int, body: String) async -> Bool {
-        return await githubMutate(root: root, argv: ["pr", "comment", String(number)]) { service in
+        return await githubMutate(
+            root: root, argv: ["pr", "comment", String(number)],
+            pullRequestNumber: number, issueCommentBody: body
+        ) { service in
             _ = try await service.addIssueComment(root: root, number: number, body: body)
         }
     }
@@ -2559,7 +2576,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             argv: [
                 "api", "-X", "POST",
                 "repos/{owner}/{repo}/pulls/\(number)/comments",
-            ]
+            ],
+            pullRequestNumber: number,
+            pullRequestMutationKind: "pr.review-comment"
         ) { service in
             _ = try await service.createReviewComment(
                 root: root, number: number, comment: comment)
@@ -2594,7 +2613,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             argv: [
                 "api", "-X", "POST",
                 "repos/{owner}/{repo}/pulls/\(number)/comments/\(commentID)/replies",
-            ]
+            ],
+            pullRequestNumber: number,
+            pullRequestMutationKind: "pr.review-reply"
         ) { service in
             _ = try await service.replyToReviewComment(
                 root: root, number: number, commentID: commentID, body: body)
@@ -2611,7 +2632,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             argv: [
                 "api", "-X", "POST",
                 "repos/{owner}/{repo}/pulls/\(number)/reviews",
-            ]
+            ],
+            pullRequestNumber: number,
+            pullRequestMutationKind: "pr.review"
         ) { service in
             _ = try await service.submitReview(
                 root: root, number: number, event: event, body: body, comments: comments)
@@ -2620,9 +2643,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
 
     @discardableResult
     public func githubSetReviewThreadResolved(
-        root: String, threadNodeID: String, resolved: Bool
+        root: String, number: Int, threadNodeID: String, resolved: Bool
     ) async -> Bool {
-        return await githubMutate(root: root, argv: ["api", "-X", "POST", "/graphql"]) { service in
+        return await githubMutate(
+            root: root, argv: ["api", "-X", "POST", "/graphql"],
+            pullRequestNumber: number,
+            pullRequestMutationKind: resolved ? "pr.thread-resolve" : "pr.thread-unresolve"
+        ) { service in
             _ = try await service.setReviewThreadResolved(
                 root: root, threadNodeID: threadNodeID, resolved: resolved)
         }
@@ -2632,14 +2659,21 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     public func githubSetPRDraft(
         root: String, number: Int, nodeID: String? = nil, draft: Bool
     ) async -> Bool {
-        return await githubMutate(root: root, argv: ["api", "-X", "POST", "/graphql"]) { service in
+        return await githubMutate(
+            root: root, argv: ["api", "-X", "POST", "/graphql"],
+            pullRequestNumber: number,
+            pullRequestMutationKind: draft ? "pr.convert-to-draft" : "pr.ready"
+        ) { service in
             try await service.setPullRequestDraft(root: root, number: number, nodeID: nodeID, draft: draft)
         }
     }
 
     @discardableResult
     public func githubRequestReviewers(root: String, number: Int, reviewers: [String]) async -> Bool {
-        return await githubMutate(root: root, argv: ["pr", "edit", String(number)]) { service in
+        return await githubMutate(
+            root: root, argv: ["pr", "edit", String(number)],
+            pullRequestNumber: number, pullRequestMutationKind: "pr.request-reviewers"
+        ) { service in
             _ = try await service.requestReviewers(root: root, number: number, reviewers: reviewers)
         }
     }
@@ -2650,7 +2684,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     ) async -> Bool {
         return await githubMutate(
             root: root,
-            argv: ["pr", "edit", String(number), "--add-reviewer", reviewer]
+            argv: ["pr", "edit", String(number), "--add-reviewer", reviewer],
+            pullRequestNumber: number, pullRequestMutationKind: "pr.rerequest-review"
         ) { service in
             _ = try await service.rerequestReview(
                 root: root, number: number, reviewer: reviewer)
@@ -2661,7 +2696,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     public func githubUpdatePullRequest(
         root: String, number: Int, title: String? = nil, body: String? = nil, base: String? = nil
     ) async -> Bool {
-        return await githubMutate(root: root, argv: ["pr", "edit", String(number)]) { service in
+        return await githubMutate(
+            root: root, argv: ["pr", "edit", String(number)], pullRequestNumber: number
+        ) { service in
             _ = try await service.updatePullRequest(
                 root: root, number: number, title: title, body: body, base: base)
         }
@@ -2944,11 +2981,29 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// `observeGhOp`: an attempted merge that GitHub refused is worth seeing.
     @discardableResult
     private func githubMutate(
-        root: String, argv: [String], _ body: (GitHubService) async throws -> Void
+        root: String,
+        argv: [String],
+        pullRequestNumber: Int? = nil,
+        pullRequestMutationKind: String? = nil,
+        issueCommentBody: String? = nil,
+        _ body: (GitHubService) async throws -> Void
     ) async -> Bool {
         guard let service = githubService else {
             lastError = "GitHub isn't configured in this build."
             return false
+        }
+        let operation = GhCommandSummary.classify(argv: argv)
+        let mutationID = UUID()
+        let startedAt = now()
+        if pullRequestNumber != nil {
+            appendGitHubPullRequestMutationEvent(
+                mutationID: mutationID,
+                root: root,
+                number: pullRequestNumber,
+                kind: pullRequestMutationKind ?? operation?.kind ?? "api",
+                issueCommentBody: issueCommentBody,
+                phase: .started,
+                startedAt: startedAt)
         }
         var exitCode = 0
         do {
@@ -2957,6 +3012,16 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             exitCode = 1
             lastError = AppStore.githubErrorMessage(error)
         }
+        if pullRequestNumber != nil {
+            appendGitHubPullRequestMutationEvent(
+                mutationID: mutationID,
+                root: root,
+                number: pullRequestNumber,
+                kind: pullRequestMutationKind ?? operation?.kind ?? "api",
+                issueCommentBody: issueCommentBody,
+                phase: exitCode == 0 ? .succeeded : .failed,
+                startedAt: startedAt)
+        }
         githubRecordInterceptorEvent(root: root, argv: argv, exitCode: exitCode)
         // The service refreshes the affected snapshot itself on success; on failure this is the
         // last good one, which is still what should be on screen.
@@ -2964,6 +3029,36 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             githubSetSnapshot(snapshot, for: root)
         }
         return exitCode == 0
+    }
+
+    /// Publish one phase of a PR mutation. The sequence increments after insertion, so an
+    /// observing view always sees the event before it sees the cursor that announces it.
+    private func appendGitHubPullRequestMutationEvent(
+        mutationID: UUID,
+        root: String,
+        number: Int?,
+        kind: String,
+        issueCommentBody: String? = nil,
+        phase: GitHubPullRequestMutationEvent.Phase,
+        startedAt: Date
+    ) {
+        let sequence = githubPullRequestMutationSequence &+ 1
+        githubPullRequestMutationEvents.insert(
+            GitHubPullRequestMutationEvent(
+                mutationID: mutationID,
+                sequence: sequence,
+                root: root,
+                number: number,
+                kind: kind,
+                issueCommentBody: issueCommentBody,
+                phase: phase,
+                startedAt: startedAt),
+            at: 0)
+        if githubPullRequestMutationEvents.count > maxGitHubPullRequestMutationEvents {
+            githubPullRequestMutationEvents.removeLast(
+                githubPullRequestMutationEvents.count - maxGitHubPullRequestMutationEvents)
+        }
+        githubPullRequestMutationSequence = sequence
     }
 
     /// Record an API-driven GitHub mutation in the same Control activity feed the `gh` interceptor
@@ -8749,16 +8844,36 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// the API — in the Control activity feed, including failed attempts (a non-zero exit is itself
     /// worth surfacing). Reads (list/view/status) classify to nil and are skipped. No-op outside
     /// Nucleic Control. Unlike git ops there is no local lock/ship side effect: a remote PR merge
-    /// doesn't land local content, so this purely observes.
+    /// doesn't land local content. Successful writes notify open PR surfaces and refresh the
+    /// repository snapshot so the UI can catch up without waiting for its periodic poll.
     public func observeGhOp(sessionID: SessionID, argv: [String], exitCode: Int) async {
         guard let op = GhCommandSummary.classify(argv: argv) else { return }
         guard let controller = controllers[sessionID] else { return }
         let session = await controller.snapshot.session
-        guard projectsByID[session.projectID]?.isNucleicControlled == true else { return }
+        guard let project = projectsByID[session.projectID], project.isNucleicControlled else {
+            return
+        }
+        let observedAt = now()
         let event = GitInterceptorEvent(
             sessionID: sessionID, sessionTitle: session.title, tool: .gh, kind: op.kind,
-            label: op.label, symbol: op.symbol, isMerge: op.isMerge, exitCode: exitCode, at: now())
+            label: op.label, symbol: op.symbol, isMerge: op.isMerge, exitCode: exitCode,
+            at: observedAt)
         appendInterceptorEvent(event)
+        guard exitCode == 0 else { return }
+
+        // The shim reports only after `gh` exits, so there is no honest `.started` phase here.
+        // A numberless PR command or write through `gh api` remains repo-wide: an open detail page
+        // should still refresh rather than waiting for the minute poll merely because the command
+        // inferred its PR from the branch or encoded it in an arbitrary endpoint.
+        appendGitHubPullRequestMutationEvent(
+            mutationID: UUID(),
+            root: project.rootPath,
+            number: op.pullRequestNumber,
+            kind: op.kind,
+            issueCommentBody: op.issueCommentBody,
+            phase: .succeeded,
+            startedAt: observedAt)
+        await refreshGitHub(root: project.rootPath)
     }
 
     /// Append an interceptor-observed git op to the Control activity feed — newest-first, capped.

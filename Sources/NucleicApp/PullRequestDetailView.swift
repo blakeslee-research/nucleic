@@ -1,6 +1,42 @@
 import SwiftUI
 import NucleicCore
 
+/// A PR-level comment Nucleic knows was requested but has not yet read back from GitHub's timeline.
+/// It intentionally has no synthetic GitHub id: the real model replaces this row once the detail
+/// endpoint returns a matching server comment.
+struct PullRequestPendingIssueComment: Identifiable, Equatable {
+    let mutationID: UUID
+    let body: String
+    let author: String?
+    let startedAt: Date
+
+    var id: UUID { mutationID }
+
+    func isConfirmed(by comments: [GitHubIssueComment], viewerLogin: String?) -> Bool {
+        // Intercepted `gh` events arrive after the process exits and do not carry its start time.
+        // Leave enough room for a slow network request without letting an old same-body comment
+        // from earlier work falsely retire this row.
+        let earliest = startedAt.addingTimeInterval(-60)
+        return comments.contains { comment in
+            guard comment.body == body, comment.createdAt >= earliest else { return false }
+            guard let viewerLogin else { return true }
+            return comment.user?.login.caseInsensitiveCompare(viewerLogin) == .orderedSame
+        }
+    }
+}
+
+/// Retry pacing for GitHub's eventually-consistent PR read endpoints. The delays are incremental:
+/// the final attempt lands at about one minute, while the first three cover the normal fast path.
+enum PullRequestMutationRefreshPolicy {
+    static let retryDelays: [TimeInterval] = [0, 1, 2, 4, 8, 15, 30]
+
+    static func isRelevant(
+        _ event: GitHubPullRequestMutationEvent, root: String, number: Int
+    ) -> Bool {
+        event.root == root && (event.number == nil || event.number == number)
+    }
+}
+
 /// The complete, on-demand GitHub view for one pull request. List snapshots stay deliberately
 /// light; this view asks for comments, files, commits, reviews, and the authoritative merge
 /// state only when someone opens it.
@@ -63,6 +99,11 @@ struct PullRequestDetailView: View {
     @State private var working = false
     @State private var loadTask: Task<Void, Never>?
     @State private var loadGeneration = 0
+    /// Cursor into `AppStore.githubPullRequestMutationEvents`. Optional until the view's task has
+    /// deliberately skipped historical writes that happened before this page opened.
+    @State private var lastMutationSequence: UInt64?
+    @State private var pendingIssueComments: [PullRequestPendingIssueComment] = []
+    @State private var mutationRefreshTask: Task<Void, Never>?
     /// A thread handoff in flight ("Address in chat…") — creating the chat cuts a worktree, so the
     /// action is held down until it lands rather than inviting a second click.
     @State private var addressingThread = false
@@ -110,11 +151,21 @@ struct PullRequestDetailView: View {
 
     var body: some View {
         hosted
-            .task(id: "\(root)#\(number)") { load() }
+            .task(id: "\(root)#\(number)") {
+                mutationRefreshTask?.cancel()
+                pendingIssueComments = []
+                lastMutationSequence = store.githubPullRequestMutationSequence
+                load()
+            }
+            .onChange(of: store.githubPullRequestMutationSequence) { _, sequence in
+                consumePullRequestMutationEvents(through: sequence)
+            }
             .onDisappear {
                 loadGeneration += 1
                 loadTask?.cancel()
                 loadTask = nil
+                mutationRefreshTask?.cancel()
+                mutationRefreshTask = nil
             }
             .sheet(isPresented: $showingReviewComposer) {
                 if let pull = bundle?.pullRequest ?? summary {
@@ -770,11 +821,14 @@ struct PullRequestDetailView: View {
         let comments = bundle.issueComments.sorted { $0.createdAt < $1.createdAt }
         return paneSection("Discussion", subtitle: discussionCountLabel(bundle)) {
             VStack(alignment: .leading, spacing: 14) {
-                if comments.isEmpty && bundle.reviewThreads.isEmpty {
+                if comments.isEmpty && pendingIssueComments.isEmpty && bundle.reviewThreads.isEmpty {
                     Text("No conversation yet.").font(.callout).foregroundStyle(.secondary)
                 }
                 ForEach(comments, id: \.id) { comment in
                     commentCard(author: comment.user?.login, date: comment.createdAt, body: comment.body)
+                }
+                ForEach(pendingIssueComments) { comment in
+                    commentCard(author: comment.author, body: comment.body, pending: true)
                 }
                 if !bundle.reviewThreads.isEmpty { threadDiscussion(bundle) }
                 commentComposer
@@ -826,7 +880,8 @@ struct PullRequestDetailView: View {
     }
 
     private func discussionCountLabel(_ bundle: GitHubPullRequestDetailBundle) -> String? {
-        let total = bundle.issueComments.count + bundle.reviewThreads.count
+        let total = bundle.issueComments.count + pendingIssueComments.count
+            + bundle.reviewThreads.count
         return total == 0 ? nil : "\(total) conversation\(total == 1 ? "" : "s")"
     }
 
@@ -1051,11 +1106,14 @@ struct PullRequestDetailView: View {
         VStack(alignment: .leading, spacing: 18) {
             Text("Conversation").font(.headline)
             let comments = bundle.issueComments.sorted { $0.createdAt < $1.createdAt }
-            if comments.isEmpty && bundle.reviewThreads.isEmpty {
+            if comments.isEmpty && pendingIssueComments.isEmpty && bundle.reviewThreads.isEmpty {
                 Text("No conversation yet.").font(.callout).foregroundStyle(.secondary)
             }
             ForEach(comments, id: \.id) { comment in
                 commentCard(author: comment.user?.login, date: comment.createdAt, body: comment.body)
+            }
+            ForEach(pendingIssueComments) { comment in
+                commentCard(author: comment.author, body: comment.body, pending: true)
             }
             if !bundle.reviewThreads.isEmpty { threadDiscussion(bundle) }
             Divider()
@@ -1102,11 +1160,19 @@ struct PullRequestDetailView: View {
         }
     }
 
-    private func commentCard(author: String?, date: Date, body: String) -> some View {
+    private func commentCard(
+        author: String?, date: Date? = nil, body: String, pending: Bool = false
+    ) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Text(author ?? "Deleted user").font(.caption.weight(.semibold))
-                Text(githubRelativeTime(date)).font(.caption2).foregroundStyle(.secondary)
+                if pending {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .help("Waiting for GitHub to include this comment in the discussion")
+                } else if let date {
+                    Text(githubRelativeTime(date)).font(.caption2).foregroundStyle(.secondary)
+                }
             }
             MarkdownText(markdown: body, bodySize: 13).textSelection(.enabled)
         }
@@ -1339,7 +1405,6 @@ struct PullRequestDetailView: View {
         guard succeeded else {
             return store.lastError ?? "GitHub couldn’t post this review comment."
         }
-        load()
         return nil
     }
 
@@ -1349,17 +1414,15 @@ struct PullRequestDetailView: View {
         guard succeeded else {
             return store.lastError ?? "GitHub couldn’t post this reply."
         }
-        load()
         return nil
     }
 
     private func setReviewThreadResolved(threadNodeID: String, resolved: Bool) async -> String? {
         let succeeded = await store.githubSetReviewThreadResolved(
-            root: root, threadNodeID: threadNodeID, resolved: resolved)
+            root: root, number: number, threadNodeID: threadNodeID, resolved: resolved)
         guard succeeded else {
             return store.lastError ?? "GitHub couldn’t update this thread."
         }
-        load()
         return nil
     }
 
@@ -1381,8 +1444,77 @@ struct PullRequestDetailView: View {
         }
         reviewAction = nil
         showingReviewComposer = false
-        load()
         return nil
+    }
+
+    /// Consume every publication after our cursor. Observation may coalesce a native mutation's
+    /// start and success into one view update, so reading only the latest event would lose the
+    /// optimistic row entirely.
+    private func consumePullRequestMutationEvents(through sequence: UInt64) {
+        guard let previous = lastMutationSequence else {
+            lastMutationSequence = sequence
+            return
+        }
+        let events = store.githubPullRequestMutationEvents
+            .filter { $0.sequence > previous && $0.sequence <= sequence }
+            .sorted { $0.sequence < $1.sequence }
+        lastMutationSequence = sequence
+
+        for event in events where PullRequestMutationRefreshPolicy.isRelevant(
+            event, root: root, number: number)
+        {
+            let trimmedBody = event.issueCommentBody?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            switch event.phase {
+            case .started:
+                if event.number == number, event.kind == "pr.comment",
+                   let trimmedBody, !trimmedBody.isEmpty
+                {
+                    appendPendingIssueComment(for: event, body: trimmedBody)
+                }
+            case .succeeded:
+                // An intercepted `gh` command has no started phase. If it named this PR and gave
+                // us a literal body, create the same optimistic row native actions already have.
+                if event.number == number, event.kind == "pr.comment",
+                   let trimmedBody, !trimmedBody.isEmpty
+                {
+                    appendPendingIssueComment(for: event, body: trimmedBody)
+                }
+                beginMutationCatchUp()
+            case .failed:
+                pendingIssueComments.removeAll { $0.mutationID == event.mutationID }
+            }
+        }
+    }
+
+    private func appendPendingIssueComment(
+        for event: GitHubPullRequestMutationEvent, body: String
+    ) {
+        guard !pendingIssueComments.contains(where: { $0.mutationID == event.mutationID }) else {
+            return
+        }
+        pendingIssueComments.append(PullRequestPendingIssueComment(
+            mutationID: event.mutationID,
+            body: body,
+            author: store.githubViewerLogin ?? "You",
+            startedAt: event.startedAt))
+    }
+
+    /// Refresh immediately, then back off across GitHub's observed ~30-second propagation window.
+    /// A newer action restarts the window; the existing pending rows remain and reconcile together.
+    private func beginMutationCatchUp() {
+        mutationRefreshTask?.cancel()
+        mutationRefreshTask = Task {
+            for delay in PullRequestMutationRefreshPolicy.retryDelays {
+                if delay > 0 {
+                    do { try await Task.sleep(for: .seconds(delay)) }
+                    catch { return }
+                }
+                guard !Task.isCancelled else { return }
+                load()
+            }
+            mutationRefreshTask = nil
+        }
     }
 
     private func load() {
@@ -1399,6 +1531,10 @@ struct PullRequestDetailView: View {
         do {
             let loadedBundle = try await store.githubPullRequestDetail(root: root, number: number)
             guard !Task.isCancelled, generation == loadGeneration else { return }
+            pendingIssueComments.removeAll {
+                $0.isConfirmed(
+                    by: loadedBundle.issueComments, viewerLogin: store.githubViewerLogin)
+            }
             bundle = loadedBundle
             if !editing {
                 titleDraft = loadedBundle.pullRequest.title
@@ -1434,7 +1570,6 @@ struct PullRequestDetailView: View {
         Task {
             let succeeded = await operation()
             onCompletion(succeeded)
-            load()
             working = false
         }
     }

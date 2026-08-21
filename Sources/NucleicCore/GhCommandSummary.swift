@@ -22,13 +22,23 @@ public enum GhCommandSummary {
         public let isMutating: Bool
         /// `gh pr merge` specifically — the closest gh analog to a `git merge` landing.
         public let isMerge: Bool
+        /// The explicit pull-request operand, when this is a `gh pr` action that names one.
+        public let pullRequestNumber: Int?
+        /// The literal body of `gh pr comment --body …`, when it was present in argv. A body-file
+        /// cannot be reconstructed safely from an exit event and therefore stays nil.
+        public let issueCommentBody: String?
 
-        public init(kind: String, label: String, symbol: String, isMutating: Bool, isMerge: Bool) {
+        public init(
+            kind: String, label: String, symbol: String, isMutating: Bool, isMerge: Bool,
+            pullRequestNumber: Int? = nil, issueCommentBody: String? = nil
+        ) {
             self.kind = kind
             self.label = label
             self.symbol = symbol
             self.isMutating = isMutating
             self.isMerge = isMerge
+            self.pullRequestNumber = pullRequestNumber
+            self.issueCommentBody = issueCommentBody
         }
     }
 
@@ -93,19 +103,41 @@ public enum GhCommandSummary {
 
     private static func pullRequest(_ a: [String]) -> ObservedGhOp? {
         guard let verb = verb(a) else { return nil }
+        let number = pullRequestNumber(a)
         switch verb {
         case "create":
             let title = ShellLexer.flagValue(a, short: "-t", long: "--title").map(clip)
             return op("pr.create", title.map { "Open PR: \($0)" } ?? "Open a pull request",
-                      "arrow.triangle.branch")
+                      "arrow.triangle.branch", pullRequestNumber: number)
         case "merge":
-            return op("pr.merge", numbered("Merge pull request", a), "arrow.triangle.merge", isMerge: true)
-        case "close": return op("pr.close", numbered("Close pull request", a), "xmark.circle")
-        case "reopen": return op("pr.reopen", numbered("Reopen pull request", a), "arrow.uturn.backward.circle")
-        case "ready": return op("pr.ready", numbered("Mark pull request ready", a), "checkmark.circle")
-        case "edit": return op("pr.edit", numbered("Edit pull request", a), "pencil")
-        case "comment": return op("pr.comment", numbered("Comment on pull request", a), "text.bubble")
-        case "review": return op("pr.review", numbered("Review pull request", a), "checkmark.bubble")
+            return op(
+                "pr.merge", numbered("Merge pull request", a), "arrow.triangle.merge",
+                isMerge: true, pullRequestNumber: number)
+        case "close":
+            return op(
+                "pr.close", numbered("Close pull request", a), "xmark.circle",
+                pullRequestNumber: number)
+        case "reopen":
+            return op(
+                "pr.reopen", numbered("Reopen pull request", a), "arrow.uturn.backward.circle",
+                pullRequestNumber: number)
+        case "ready":
+            return op(
+                "pr.ready", numbered("Mark pull request ready", a), "checkmark.circle",
+                pullRequestNumber: number)
+        case "edit":
+            return op(
+                "pr.edit", numbered("Edit pull request", a), "pencil",
+                pullRequestNumber: number)
+        case "comment":
+            return op(
+                "pr.comment", numbered("Comment on pull request", a), "text.bubble",
+                pullRequestNumber: number,
+                issueCommentBody: ShellLexer.flagValue(a, short: "-b", long: "--body"))
+        case "review":
+            return op(
+                "pr.review", numbered("Review pull request", a), "checkmark.bubble",
+                pullRequestNumber: number)
         default: return nil  // list/view/status/checks/diff/checkout → reads or local-only
         }
     }
@@ -183,9 +215,12 @@ public enum GhCommandSummary {
     }
 
     private static func op(
-        _ kind: String, _ label: String, _ symbol: String, isMerge: Bool = false
+        _ kind: String, _ label: String, _ symbol: String, isMerge: Bool = false,
+        pullRequestNumber: Int? = nil, issueCommentBody: String? = nil
     ) -> ObservedGhOp {
-        ObservedGhOp(kind: kind, label: label, symbol: symbol, isMutating: true, isMerge: isMerge)
+        ObservedGhOp(
+            kind: kind, label: label, symbol: symbol, isMutating: true, isMerge: isMerge,
+            pullRequestNumber: pullRequestNumber, issueCommentBody: issueCommentBody)
     }
 
     /// The verb — the first positional after the noun (`create`, `merge`, …).
@@ -195,6 +230,12 @@ public enum GhCommandSummary {
     private static func numbered(_ phrase: String, _ a: [String]) -> String {
         let n = positionals(a).dropFirst().first { $0.allSatisfy(\.isNumber) && !$0.isEmpty }
         return n.map { "\(phrase) #\($0)" } ?? "\(phrase)"
+    }
+
+    private static func pullRequestNumber(_ a: [String]) -> Int? {
+        positionals(a).dropFirst().first.flatMap { operand in
+            Int(operand.trimmingCharacters(in: CharacterSet(charactersIn: "#")))
+        }
     }
 
     private static func positionals(_ a: [String]) -> [String] {

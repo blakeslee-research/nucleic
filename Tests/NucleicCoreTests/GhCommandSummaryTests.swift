@@ -20,8 +20,19 @@ struct GhCommandSummaryTests {
         #expect(merge?.kind == "pr.merge")
         #expect(merge?.label == "Merge pull request #42")
         #expect(merge?.isMerge == true)
+        #expect(merge?.pullRequestNumber == 42)
 
         #expect(GhCommandSummary.classify(argv: ["pr", "close", "7"])?.label == "Close pull request #7")
+
+        let comment = GhCommandSummary.classify(
+            argv: ["pr", "comment", "139", "--body", "this is a suggestion"])
+        #expect(comment?.pullRequestNumber == 139)
+        #expect(comment?.issueCommentBody == "this is a suggestion")
+
+        let bodyFile = GhCommandSummary.classify(
+            argv: ["pr", "comment", "139", "--body-file", "/tmp/comment.md"])
+        #expect(bodyFile?.pullRequestNumber == 139)
+        #expect(bodyFile?.issueCommentBody == nil)
     }
 
     @Test func dropsReadOnlyCommands() {

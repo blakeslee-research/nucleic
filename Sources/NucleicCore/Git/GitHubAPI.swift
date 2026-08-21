@@ -709,6 +709,7 @@ public actor GitHubAPIClient {
             throw GitHubAPIError.decoding(
                 "GraphQL \(mutationName) response did not contain a thread")
         }
+        invalidateConditionalReads(for: id)
         return thread
     }
 
@@ -750,6 +751,7 @@ public actor GitHubAPIClient {
                 status: response.statusCode,
                 message: errors.map(\.message).joined(separator: " "))
         }
+        invalidateConditionalReads(for: id)
     }
 
     // MARK: - Checks
@@ -1151,6 +1153,12 @@ public actor GitHubAPIClient {
         }
         if method == "GET", let etag = Self.header("ETag", in: response), !etag.isEmpty {
             store(etag: etag, body: data, for: cacheKey)
+        } else if method != "GET" {
+            // A successful write makes every cached read for that repository suspect. GitHub's
+            // ETag invalidation can trail its write response, so immediately conditioning the
+            // detail refresh on the old tag can produce a 304 and preserve the pre-action page.
+            // Drop only this repo's entries; unrelated projects keep their polling benefit.
+            invalidateConditionalReads(relatedTo: url)
         }
         return (data, response)
     }
@@ -1161,6 +1169,38 @@ public actor GitHubAPIClient {
             etagCache.removeAll(keepingCapacity: true)
         }
         etagCache[key] = (etag: etag, body: body)
+    }
+
+    /// Invalidate cached REST reads for the repo addressed by a successful REST mutation URL.
+    private func invalidateConditionalReads(relatedTo url: URL) {
+        guard let identity = Self.repoCacheIdentity(url) else { return }
+        etagCache = etagCache.filter { key, _ in
+            guard let cachedURL = URL(string: key) else { return false }
+            return Self.repoCacheIdentity(cachedURL) != identity
+        }
+    }
+
+    /// GraphQL mutations do not carry `/repos/{owner}/{name}` in their URL, so their callers use
+    /// the repo identity they already have to invalidate the same conditional reads explicitly.
+    private func invalidateConditionalReads(for id: GitHubRepoID) {
+        guard let url = try? Self.url(
+            path: "/repos/\(Self.escape(id.owner))/\(Self.escape(id.name))",
+            query: [], repoID: id)
+        else { return }
+        invalidateConditionalReads(relatedTo: url)
+    }
+
+    /// Origin + the two path components after `repos`. Locating the marker rather than assuming
+    /// it is the first component keeps GitHub Enterprise-style API base paths correct.
+    private static func repoCacheIdentity(_ url: URL) -> String? {
+        let components = url.path.split(separator: "/", omittingEmptySubsequences: true)
+        guard let repos = components.lastIndex(of: "repos"),
+              components.indices.contains(repos + 1),
+              components.indices.contains(repos + 2)
+        else { return nil }
+        let port = url.port.map { ":\($0)" } ?? ""
+        return "\(url.scheme ?? "")://\(url.host ?? "")\(port)/"
+            + "\(components[repos + 1])/\(components[repos + 2])"
     }
 
     /// Record the rate-limit and scope headers every response carries.
