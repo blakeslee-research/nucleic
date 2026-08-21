@@ -3463,8 +3463,18 @@ struct SessionDetailView: View {
             }
             .modifier(BoundedComposerReveal(maxHeight: max(0, maxHeight - composerChromeHeight)))
             // Keep the reveal slot at the composer's full width even when it has no child. Only
-            // its width can now change, so a request resolves from the same horizontal footprint
-            // as the composer below it.
+            // its height can now change, so the outer glass grows straight upward instead of the
+            // request resolving from an intrinsic point into its final horizontal footprint.
+            //
+            // This slot MUST keep contributing its height to this VStack. Everything that makes a
+            // popup read as part of the composer is measured from this stack's height: the glass
+            // background and `glassEffect` shape drawn behind it, the card's shadow, the hit
+            // region the popup's own buttons live inside, and `floatingComposerHeight` — which is
+            // what reserves the transcript's tail inset and places its bottom fade. A zero-height
+            // slot (`frame(height: 0)`) leaves the popup painting over bare transcript, outside
+            // the glass and outside every hit-testable rectangle, so its buttons cannot be
+            // clicked. Keep composer chrome still by isolating the chrome's geometry (see
+            // `geometryGroup` on `composer` below), never by taking the popup out of the layout.
             .frame(maxWidth: .infinity, alignment: .bottom)
             // `BoundedComposerReveal` is a ScrollView, so it already clips cards moving through
             // this reveal viewport. An alpha mask here used to add an 8pt dissolve, but it also
@@ -3472,20 +3482,23 @@ struct SessionDetailView: View {
             // On Retina displays that texture was occasionally sampled between pixels, making
             // Workers and the other composer popups visibly softer than the composer below.
             .clipped()
-            // This is deliberately a zero-height layout slot. The popup is bottom-aligned into
-            // it, so it paints upward over the transcript immediately above the composer, but it
-            // never contributes height to this VStack. In particular, switching from an ordinary
-            // chat to one with an inherited approval must not reflow the branch/status row, queued
-            // pills, or any other composer chrome above the text entry.
-            .frame(height: 0, alignment: .bottom)
             composer
                 .layoutPriority(1)
+                // The reveal slot above grows and collapses this stack on a spring, and an
+                // in-flight ancestor animation is resolved by every descendant that reads
+                // ancestor geometry — which is how the branch/status row came to launch up from
+                // below whenever a request opened the card. `geometryGroup` makes the chrome
+                // resolve its layout as one unit against its own frame, so the row stays put
+                // while the popup above it runs its reveal.
+                .geometryGroup()
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
                     composerChromeHeight = height
                 }
         }
-        // The reveal viewport is an overlay rather than part of this stack's layout footprint;
-        // this stack's intrinsic height therefore remains exactly the stable composer chrome.
+        // The reveal viewport above already caps itself at `maxHeight - composerChromeHeight`.
+        // Keep the combined stack at that intrinsic total instead of wrapping it in another
+        // finite `frame(maxHeight:)`: that outer frame is vertically flexible and the ZStack's
+        // full-height proposal turns its ceiling into the idle height.
         .fixedSize(horizontal: false, vertical: true)
         .background(inactiveGlassScrim, in: .rect(cornerRadius: 16))
         .glassEffect(.regular.tint(composerGlassTint), in: .rect(cornerRadius: 16))
