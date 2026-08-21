@@ -5,6 +5,18 @@ import NucleicProtocol
 import FoundationNetworking
 #endif
 
+// os.Logger on Darwin; the stderr shim in PortableLogging.swift elsewhere.
+#if canImport(os)
+import os
+#endif
+
+/// Subscription-quota tracing (category "quota"). The usage endpoint is undocumented and
+/// unversioned, so every fetch failure is logged — a quota Nucleic can't read silently
+/// de-weights the Claude lane in Intelligence routing, which is exactly the failure that used
+/// to be invisible. Diagnose with
+/// `log show --last 6h --predicate 'subsystem == "com.nucleic" AND category == "quota"'`.
+let quotaLog = Logger(subsystem: "com.nucleic", category: "quota")
+
 /// One subscription rate-limit window from the usage endpoint.
 public struct UsageWindow: Sendable, Equatable {
     /// Percent of the window consumed, 0–100.
@@ -106,7 +118,23 @@ public enum SubscriptionUsageError: Error, Sendable {
     /// No Claude Code OAuth token in the keychain (logged out, or using an API key).
     case noToken
     case badResponse
+    /// The response parsed as JSON but carried no window this build recognizes — the shape
+    /// drifted. Deliberately an *error* rather than a `SubscriptionUsage` with five nil
+    /// windows: an empty success is stored, looks like data to `subscriptionUsage != nil`,
+    /// and then renders as the coarse "Quota OK" fallback with nothing to retry and nothing
+    /// to diagnose. As a failure it retries and it logs.
+    case noWindows
     case http(Int)
+
+    /// A short, stable label for logs and the usage card's error line.
+    public var summary: String {
+        switch self {
+        case .noToken: return "not signed in to Claude"
+        case .badResponse: return "unreadable response"
+        case .noWindows: return "no recognized usage windows in response"
+        case .http(let status): return "HTTP \(status)"
+        }
+    }
 }
 
 /// Fetches `SubscriptionUsage` from Anthropic's OAuth usage endpoint. `nonisolated`
@@ -237,12 +265,17 @@ public enum SubscriptionUsageFetcher {
         func flatWindow(_ key: String) -> UsageWindow? {
             window(json[key] as? [String: Any])
         }
-        return SubscriptionUsage(
+        let usage = SubscriptionUsage(
             fiveHour: session?.window ?? flatWindow("five_hour"),
             sevenDay: weekly?.window ?? flatWindow("seven_day"),
             sevenDayFable: scopedWindow(containing: "fable") ?? flatWindow("seven_day_fable"),
             sevenDayOpus: scopedWindow(containing: "opus") ?? flatWindow("seven_day_opus"),
             sevenDaySonnet: scopedWindow(containing: "sonnet") ?? flatWindow("seven_day_sonnet"))
+        // Every subscription reports at least the rolling session window, so recovering none
+        // means the response shape moved out from under this parser — surface it instead of
+        // storing an all-nil snapshot that is indistinguishable from never having fetched.
+        guard usage.peakUtilization != nil else { throw SubscriptionUsageError.noWindows }
+        return usage
     }
 
     /// Pull the plan tier out of the profile response. The tier has been seen both at the root

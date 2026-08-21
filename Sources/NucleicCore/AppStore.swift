@@ -1529,10 +1529,20 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
 
     /// Quantitative Pro/Max subscription usage (rolling 5-hour + weekly windows, as
     /// percentages) from the OAuth usage endpoint — the primary source for the quota
-    /// indicator. Refreshed by `startQuotaPolling()` every hour at minute 01;
-    /// nil until the first successful fetch (and stays at the last good value if a
-    /// later fetch fails, so a transient error doesn't blank the indicator).
+    /// indicator *and* for Intelligence routing's view of the Claude lane. Refreshed by
+    /// `startQuotaPolling()` at launch, on each wake, hourly at minute 01, on a failure
+    /// backoff, and (throttled) whenever a turn reports rate-limit telemetry; nil until the
+    /// first successful fetch (and stays at the last good value if a later fetch fails, so a
+    /// transient error doesn't blank the indicator).
     public private(set) var subscriptionUsage: SubscriptionUsage?
+
+    /// Why the last usage fetch failed, or nil while it is healthy. Non-nil means the gauges
+    /// are showing stale data (or none) and the router is reading the Claude lane as
+    /// unconstrained — the state that used to be invisible behind a "Quota OK" card.
+    public private(set) var lastUsageFetchError: String?
+
+    /// When usage last landed successfully, for staleness display and diagnostics.
+    public private(set) var lastUsageSuccessAt: Date?
 
     /// Codex (ChatGPT-subscription) usage — the weekly limit the `codex` app-server reads when it
     /// starts and pushes when it changes (`account/rateLimits/updated`). The Codex counterpart to
@@ -1581,14 +1591,34 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     }
 
     private var quotaPollTask: Task<Void, Never>?
-    /// When the last usage fetch was attempted, used to throttle explicit refreshes.
+    /// When the last usage fetch was attempted, used to throttle explicit refreshes. Rolled
+    /// back on failure so the throttle can never also suppress the retry.
     private var lastUsageFetchAt: Date?
     /// Set after a 429 so we stop hammering the rate-limited endpoint until it clears.
     private var usageBackoffUntil: Date?
-    /// The Grok counterparts of the two above — tracked separately so one provider's backoff
+    /// When the poll loop should next retry usage after a failure, or nil while healthy. The
+    /// loop sleeps to whichever comes first, this or the next hourly boundary, so a failed
+    /// fetch costs seconds rather than the rest of the hour.
+    private var usageRetryAt: Date?
+    /// How long the *next* usage retry waits, escalating per consecutive failure.
+    private var usageRetryDelay: TimeInterval?
+    /// The Grok counterparts of the above — tracked separately so one provider's backoff
     /// or throttle window never suppresses the other's poll.
     private var lastGrokUsageFetchAt: Date?
     private var grokUsageBackoffUntil: Date?
+    private var grokUsageRetryAt: Date?
+    private var grokUsageRetryDelay: TimeInterval?
+
+    /// Retry pacing for a failed quota fetch: 30s after the first failure, doubling per
+    /// consecutive failure, capped at 10 minutes. Fast enough that a launch-time blip (no
+    /// network yet, token mid-refresh) costs half a minute instead of an hour, slow enough
+    /// that a sustained outage settles to six requests an hour.
+    ///
+    /// Pure and `nonisolated` so the escalation is directly testable.
+    nonisolated static func nextQuotaRetryDelay(after current: TimeInterval?) -> TimeInterval {
+        guard let current else { return 30 }
+        return min(current * 2, 600)
+    }
     /// And the Claude-profile counterparts, likewise independent: a rate-limited usage endpoint
     /// shouldn't stop us learning the plan tier, or vice versa.
     private var lastProfileFetchAt: Date?
@@ -3114,6 +3144,18 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         await noteToOpenSession("Opening Claude sign-in in your browser…", icon: "key.fill")
         switch await claudeCredentialBroker.loginInteractively() {
         case .connected:
+            // A credential now exists where one didn't, which is precisely the state
+            // `refreshSubscriptionUsage` gave up on (`.noToken` schedules no retry). Clear the
+            // throttle and backoff so the fetch runs *now* rather than at the next hourly tick —
+            // the router reads the Claude lane as unconstrained until it lands.
+            lastUsageFetchAt = nil
+            usageBackoffUntil = nil
+            lastProfileFetchAt = nil
+            profileBackoffUntil = nil
+            Task { [weak self] in
+                await self?.refreshSubscriptionUsage()
+                await self?.refreshClaudeProfile()
+            }
             await noteToOpenSession(
                 "Claude sign-in complete — retry your message to continue.", icon: "checkmark.seal.fill")
             await rebroadcastAgentAuthStatus()
@@ -12554,32 +12596,60 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
 
     /// Begin polling the Pro/Max subscription usage endpoint into `subscriptionUsage`, and
     /// grok's credit-balance endpoint into `grokUsage` (idempotent — the app calls it once at
-    /// launch). Queries once per wall-clock hour at minute 01. Recomputing the next boundary on
-    /// every pass keeps the schedule aligned after a delayed fetch or system sleep instead of
-    /// drifting by one hour from wake time. Both providers are polled on the same tick and each
-    /// tolerates its own failure, so a logged-out provider never stalls the other's gauge. The
-    /// Claude plan tier rides the same tick (it changes on the order of months, so it needs no
-    /// timer of its own) to tell Intelligence routing what those percentages are percentages of.
+    /// launch). Fetches **immediately**, then once per wall-clock hour at minute 01 — or sooner
+    /// when a failed fetch has a retry pending. Recomputing the next boundary on every pass keeps
+    /// the schedule aligned after a delayed fetch or system sleep instead of drifting by one hour
+    /// from wake time. Both providers are polled on the same tick and each tolerates its own
+    /// failure, so a logged-out provider never stalls the other's gauge. The Claude plan tier
+    /// rides the same tick (it changes on the order of months, so it needs no timer of its own)
+    /// to tell Intelligence routing what those percentages are percentages of.
+    ///
+    /// The first fetch is not deferred to the boundary because quota is a *routing input*, not
+    /// just a gauge: until it lands, `intelligenceRoutingLimits` reads the Claude lane as
+    /// entirely unconstrained. Waiting a median half hour for that at every launch (and every
+    /// update relaunch) is the bug this shape exists to prevent.
+    ///
+    /// There is deliberately no "skip a stale occurrence" guard. A sleeping Mac resumes well
+    /// after its missed boundary, and that wake is precisely when the cached reading is most
+    /// stale — skipping it cost a full hour per wake. `refreshSubscriptionUsage`'s own
+    /// `minInterval` throttle is what keeps the endpoint from being hammered.
     public func startQuotaPolling() {
         guard quotaPollTask == nil else { return }
         quotaPollTask = Task { [weak self] in
             while !Task.isCancelled {
-                let now = Date()
-                let scheduledDate = Self.nextQuotaPollDate(after: now)
-                let delay = scheduledDate.timeIntervalSince(now)
-                do { try await Task.sleep(for: .seconds(max(0, delay))) }
-                catch { return }
+                await self?.pollQuotaOnce()
                 guard !Task.isCancelled else { return }
-                // A sleeping Mac can resume well after a missed boundary. Skip that stale
-                // occurrence so every actual request still lands during a minute-01 window.
-                let wokeAt = Date()
-                guard wokeAt >= scheduledDate,
-                      wokeAt < scheduledDate.addingTimeInterval(60) else { continue }
-                await self?.refreshSubscriptionUsage()
-                await self?.refreshClaudeProfile()
-                await self?.refreshGrokUsage()
+                guard let delay = await self?.nextQuotaPollDelay() else { return }
+                do { try await Task.sleep(for: .seconds(delay)) }
+                catch { return }
             }
         }
+    }
+
+    /// One pass of the quota poll. A provider whose retry has come due bypasses the per-call
+    /// throttle: this attempt *is* the retry the loop woke up for, and a 30s retry landing inside
+    /// the 90s window would otherwise be dropped silently and slide to the hourly boundary —
+    /// reintroducing, in a smaller form, the hour-long blind spot this whole path exists to close.
+    /// The throttle still does its real job, which is coalescing the unscheduled refreshes that
+    /// per-turn rate-limit telemetry fires.
+    private func pollQuotaOnce() async {
+        let now = Date()
+        let usageRetryDue = usageRetryAt.map { $0 <= now } ?? false
+        let grokRetryDue = grokUsageRetryAt.map { $0 <= now } ?? false
+        await refreshSubscriptionUsage(minInterval: usageRetryDue ? 0 : 90)
+        await refreshClaudeProfile()
+        await refreshGrokUsage(minInterval: grokRetryDue ? 0 : 90)
+    }
+
+    /// How long the poll loop sleeps before its next pass: to the next minute-01 boundary, or to
+    /// the soonest pending failure retry if one falls earlier. Floored at a second so a retry
+    /// time already in the past can't spin the loop.
+    private func nextQuotaPollDelay() -> TimeInterval {
+        let now = Date()
+        let boundary = Self.nextQuotaPollDate(after: now)
+        let soonest = [boundary, usageRetryAt, grokUsageRetryAt]
+            .compactMap { $0 }.min() ?? boundary
+        return max(1, soonest.timeIntervalSince(now))
     }
 
     /// The first minute-01 boundary strictly after `date` in the current calendar.
@@ -13073,16 +13143,25 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     }
 
     /// Fetch subscription usage once, subject to throttling. Skips if a fetch ran within
-    /// `minInterval` (coalesces the per-turn refreshes that parallel sessions fire) or if
-    /// we're in a post-429 backoff. On a 429 it backs off for 5 minutes; any other
-    /// failure (logged out, offline, token expired, endpoint change) just leaves the last
-    /// good value in place. Nucleic refreshes the subscription token itself through the credential
-    /// broker before each fetch, so usage self-heals across token expiry without waiting on a
-    /// session turn or the external CLI.
+    /// `minInterval` (coalescing the per-turn refreshes that parallel sessions fire from
+    /// `rate_limit_event` telemetry) or if we're in a post-429 backoff.
+    ///
+    /// A failure never blanks the gauge — the last good value stands — but it is no longer
+    /// silent or terminal: every failure is logged and schedules an escalating retry
+    /// (`nextQuotaRetryDelay`) that the poll loop honors, and `lastUsageFetchAt` is rolled back
+    /// so the throttle can't suppress that retry. A 429 additionally holds the endpoint off for
+    /// 5 minutes. This matters beyond the card: with no usage, `intelligenceRoutingLimits`
+    /// reports the Claude lane as unconstrained, so a quota that never arrives silently
+    /// mis-routes rather than merely under-displaying.
+    ///
+    /// Nucleic refreshes the subscription token itself through the credential broker before each
+    /// fetch, so usage self-heals across token expiry without waiting on a session turn or the
+    /// external CLI.
     public func refreshSubscriptionUsage(minInterval: TimeInterval = 90) async {
         let now = Date()
         if let backoff = usageBackoffUntil, now < backoff { return }
         if let last = lastUsageFetchAt, now.timeIntervalSince(last) < minInterval { return }
+        let previousAttemptAt = lastUsageFetchAt
         lastUsageFetchAt = now
         do {
             let before = subscriptionUsage
@@ -13094,6 +13173,14 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 subscriptionUsage = try await SubscriptionUsageFetcher.fetch()
             }
             usageBackoffUntil = nil
+            usageRetryAt = nil
+            usageRetryDelay = nil
+            lastUsageSuccessAt = Date()
+            // Log the recovery only on the transition, so a healthy hourly poll stays quiet.
+            if lastUsageFetchError != nil {
+                quotaLog.notice("claude usage recovered after failure")
+                lastUsageFetchError = nil
+            }
             // Paired phones mirror these gauges off the dashboard; re-push on change only,
             // so the steady-state poll doesn't re-send an identical hourly snapshot.
             if subscriptionUsage != before {
@@ -13104,8 +13191,38 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 refreshRemoteIntelligenceCatalog()
             }
         } catch {
-            if case SubscriptionUsageError.http(429) = error {
+            // Don't let the success-path throttle stand in for a failed attempt: restoring the
+            // previous stamp lets the scheduled retry actually run.
+            lastUsageFetchAt = previousAttemptAt
+            let summary = (error as? SubscriptionUsageError)?.summary ?? "\(error)"
+            lastUsageFetchError = summary
+            switch error {
+            case SubscriptionUsageError.http(429):
+                // Rate-limited on the *usage* endpoint. Hold it off rather than escalating into
+                // it, and let the backoff double as the retry time.
                 usageBackoffUntil = now.addingTimeInterval(300)
+                usageRetryAt = now.addingTimeInterval(300)
+                usageRetryDelay = nil
+                quotaLog.notice(
+                    "claude usage fetch rate-limited; retrying in 300s (gauge and routing hold last value)")
+            case SubscriptionUsageError.noToken:
+                // A configuration state, not a transient fault: no subscription credential exists
+                // (logged out, or billing through an API key). Fast retries would never find one.
+                // The hourly poll still runs, and `loginClaude()` kicks a refresh the moment a
+                // credential does appear.
+                usageRetryAt = nil
+                usageRetryDelay = nil
+                quotaLog.notice("claude usage unavailable: \(summary, privacy: .public)")
+            default:
+                let delay = Self.nextQuotaRetryDelay(after: usageRetryDelay)
+                usageRetryDelay = delay
+                usageRetryAt = now.addingTimeInterval(delay)
+                quotaLog.notice(
+                    """
+                    claude usage fetch failed: \(summary, privacy: .public); \
+                    retrying in \(Int(delay), privacy: .public)s \
+                    (gauge and routing hold last value)
+                    """)
             }
         }
     }
@@ -13137,27 +13254,48 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         }
     }
 
-    /// Fetch Grok credit usage once, subject to the same throttling and post-429 backoff as
-    /// `refreshSubscriptionUsage` (with its own independent state). Grok reports no quota on its
-    /// stream, so polling this endpoint is the only way the gauge ever fills. Any failure — not
-    /// logged in, an API-key account with no credit allowance, offline, endpoint change — just
-    /// leaves the last good value in place, so the card never blanks on a transient error.
+    /// Fetch Grok credit usage once, subject to the same throttling, post-429 backoff and
+    /// escalating failure retry as `refreshSubscriptionUsage` (with its own independent state).
+    /// Grok reports no quota on its stream, so polling this endpoint is the only way the gauge
+    /// ever fills — and, as with Claude, a missing snapshot reads to the router as an
+    /// unconstrained lane. Any failure leaves the last good value in place, so the card never
+    /// blanks on a transient error. `.noToken` is treated as configuration rather than fault:
+    /// most installs have no Grok credential at all, and no amount of retrying invents one.
     public func refreshGrokUsage(minInterval: TimeInterval = 90) async {
         let now = Date()
         if let backoff = grokUsageBackoffUntil, now < backoff { return }
         if let last = lastGrokUsageFetchAt, now.timeIntervalSince(last) < minInterval { return }
+        let previousAttemptAt = lastGrokUsageFetchAt
         lastGrokUsageFetchAt = now
         do {
             let before = grokUsage
             grokUsage = try await GrokUsageFetcher.fetch()
             grokUsageBackoffUntil = nil
+            grokUsageRetryAt = nil
+            grokUsageRetryDelay = nil
             if grokUsage != before {
                 broadcast(.dashboard(await dashboardSnapshot()))
                 refreshRemoteIntelligenceCatalog()
             }
         } catch {
-            if case GrokUsageError.http(429) = error {
+            lastGrokUsageFetchAt = previousAttemptAt
+            switch error {
+            case GrokUsageError.http(429):
                 grokUsageBackoffUntil = now.addingTimeInterval(300)
+                grokUsageRetryAt = now.addingTimeInterval(300)
+                grokUsageRetryDelay = nil
+            case GrokUsageError.noToken:
+                grokUsageRetryAt = nil
+                grokUsageRetryDelay = nil
+            default:
+                let delay = Self.nextQuotaRetryDelay(after: grokUsageRetryDelay)
+                grokUsageRetryDelay = delay
+                grokUsageRetryAt = now.addingTimeInterval(delay)
+                quotaLog.notice(
+                    """
+                    grok usage fetch failed: \(String(describing: error), privacy: .public); \
+                    retrying in \(Int(delay), privacy: .public)s
+                    """)
             }
         }
     }
@@ -13216,7 +13354,16 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             }
             // The account-wide rate-limit window the CLI reports out of band: mirror the
             // latest one as the coarse fallback for the global quota indicator.
-            if case .rateLimit(let rl) = event.kind { latestRateLimit = rl }
+            if case .rateLimit(let rl) = event.kind {
+                latestRateLimit = rl
+                // A turn just moved the account's quota, so this is the moment the precise
+                // numbers are both stalest and most wanted — and if usage has been failing, the
+                // moment we most need to try again rather than wait out the hour. Detached so a
+                // network round-trip never sits in the batch-ingest transaction, and throttled by
+                // `refreshSubscriptionUsage`'s own `minInterval` so a burst of turns across
+                // parallel sessions still costs at most one fetch.
+                Task { [weak self] in await self?.refreshSubscriptionUsage() }
+            }
             // Codex reports its subscription window out of band: keep the freshest snapshot for
             // the Codex quota card, and re-push the
             // dashboard to paired phones only when it actually changed.

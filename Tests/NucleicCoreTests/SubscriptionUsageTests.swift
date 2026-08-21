@@ -138,6 +138,38 @@ struct SubscriptionUsageTests {
         }
     }
 
+    /// A body that is valid JSON but carries no window this build recognizes — what an
+    /// unannounced reshape of the undocumented endpoint looks like — must fail rather than
+    /// parse to an all-nil snapshot. An empty success gets *stored*, so `subscriptionUsage`
+    /// goes non-nil while `peakUtilization` stays nil: every consumer's guard then reads it as
+    /// "no data" and the card falls back to the coarse "Quota OK", with nothing scheduled to
+    /// retry and nothing logged. As a thrown error it retries, it logs, and it shows.
+    @Test func responseWithNoRecognizedWindowsThrows() {
+        #expect(throws: SubscriptionUsageError.self) {
+            try SubscriptionUsageFetcher.parse(Data("""
+            { "usage_windows": [ { "name": "session", "used_pct": 38 } ] }
+            """.utf8))
+        }
+        // An empty limits array is the same failure, not an empty success.
+        #expect(throws: SubscriptionUsageError.self) {
+            try SubscriptionUsageFetcher.parse(Data(#"{ "limits": [] }"#.utf8))
+        }
+    }
+
+    /// Retry pacing after a failed fetch: 30s, doubling per consecutive failure, capped at ten
+    /// minutes. The cap matters more than the ramp — quota is a routing input, so an endpoint
+    /// that stays down must still be probed often enough that recovery is measured in minutes
+    /// rather than in the hourly poll's worst case.
+    @Test func quotaRetryDelayEscalatesAndCaps() {
+        #expect(AppStore.nextQuotaRetryDelay(after: nil) == 30)
+        #expect(AppStore.nextQuotaRetryDelay(after: 30) == 60)
+        #expect(AppStore.nextQuotaRetryDelay(after: 60) == 120)
+        #expect(AppStore.nextQuotaRetryDelay(after: 300) == 600)
+        #expect(AppStore.nextQuotaRetryDelay(after: 600) == 600)
+        // And a success resets the ramp, so the next incident starts at 30s again.
+        #expect(AppStore.nextQuotaRetryDelay(after: nil) == 30)
+    }
+
     /// The usage endpoint reports percentages but never says what they're percentages *of*;
     /// the sibling profile endpoint carries the tier. Parsed leniently — the field has appeared
     /// at the root and nested under `account`, in both spellings.

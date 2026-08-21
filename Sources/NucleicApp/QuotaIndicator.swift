@@ -376,6 +376,25 @@ struct QuotaCard: View {
                 windowRow("Weekly limit", icon: QuotaFormat.weeklyIcon, usage.sevenDay, now: now)
                 windowRow("Weekly · Fable", icon: "sparkles", usage.sevenDayFable, now: now)
             }
+        } else if let failure = store.lastUsageFetchError {
+            // The precise windows are missing *because the fetch is failing* — say so. This is
+            // the case that used to render as a bare "Quota OK": true as far as the coarse
+            // per-turn telemetry goes, but read as "we have your quota" when in fact Intelligence
+            // routing is flying blind on the Claude lane. The coarse status still shows, demoted
+            // to a caption, since it's the only real signal left.
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .foregroundStyle(palette.logAttention)
+                    Text("Subscription usage unavailable")
+                }
+                .font(.callout)
+                Text(failure).font(.caption).foregroundStyle(.secondary)
+                if let rl = store.latestRateLimit {
+                    Text("Last reported: quota \(QuotaFormat.statusLabel(rl.status))")
+                        .font(.caption).foregroundStyle(.tertiary)
+                }
+            }
         } else if let rl = store.latestRateLimit {
             HStack(spacing: 6) {
                 Image(systemName: QuotaFormat.gauge(forStatus: rl.status))
