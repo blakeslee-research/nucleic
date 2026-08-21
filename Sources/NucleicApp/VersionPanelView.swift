@@ -4,12 +4,12 @@ import NucleicCore
 
 // The sidebar's **Version** tab (see `SidebarMode`): every project's git picture in one column —
 // what's waiting on you, what came back to you, what's ready to land, and what's merely in flight,
-// over the local branch list underneath — folded to the default branch plus whatever has been
-// worked on in the last day, and opened on request (`VersionBranchFold`).
+// over the branch list underneath — the default branch plus the branches this app's own active
+// chats are working on, and nothing else (`VersionBranchList`).
 //
 // Two rules shape the whole file:
 //
-//  1. **A repo without GitHub is a first-class citizen.** The tab's floor is the local branch
+//  1. **A repo without GitHub is a first-class citizen.** The tab's floor is the branch
 //     list, which needs nothing but a checkout. A project only grows pull-request groups when
 //     `AppStore.githubSnapshots` actually has a snapshot for its root (which is exactly "this
 //     remote is github.com"), and an availability problem is voiced *only* through
@@ -109,15 +109,12 @@ struct VersionSessionLink: Equatable, Sendable {
 /// The per-project facts that only git and the session store know — loaded asynchronously, unlike
 /// the GitHub snapshot the store polls for us.
 struct VersionProjectLocalState: Equatable, Sendable {
-    /// Local branch names, most recently committed-to first (`AppStore.branchTips(in:)`).
-    /// The order matters: it's what `VersionBranchFold` folds against.
+    /// Local branch names, most recently committed-to first (`AppStore.branchesByRecency(in:)`).
+    /// The order matters: it's the order `VersionBranchList` presents the surviving rows in.
     var branches: [String] = []
-    /// When each branch's tip commit landed, from the same read. Half of the fold's activity
-    /// signal (pull-request updates are the other half, and come from the GitHub snapshot);
-    /// a branch missing here is one whose date git didn't give us.
-    var lastCommits: [String: Date] = [:]
     /// Sessions with a branch, keyed by branch name; the most recently updated session wins a
-    /// branch two chats share.
+    /// branch two chats share. Also the filter for the branch list: a branch nobody's chat is on
+    /// isn't shown at all.
     var links: [String: VersionSessionLink] = [:]
     /// The same sessions keyed by the PR number they persisted when they opened one — same
     /// newest-first precedence as `links`, so the two dictionaries never disagree about which
@@ -169,7 +166,7 @@ private struct VersionAttentionRow: Identifiable {
     var id: String { "version.attention.\(pullRequest.root).\(pullRequest.pull.number)" }
 }
 
-/// One local-branch row. Present for every checkout, GitHub or not — this is the tab's floor.
+/// One branch row. Present for every checkout, GitHub or not — this is the tab's floor.
 struct VersionBranchRow: Identifiable {
     var root: String
     /// The project this branch lives in — what the row's Delete action needs to reach git.
@@ -185,62 +182,36 @@ struct VersionBranchRow: Identifiable {
     }
 }
 
-/// How the branch list folds. Pure, like the grouping rules above, so the collapsed head can be
-/// checked without a checkout.
+/// Which of a checkout's branches the tab lists, and in what order. Pure, like the grouping rules
+/// above, so both halves can be checked without a checkout.
 ///
-/// A long-lived repo accumulates dozens of branches nobody is thinking about, and the tab's whole
-/// job is to show what's live — so the list arrives collapsed and opens on request.
-enum VersionBranchFold {
-    /// Rows a collapsed list shows at most: the default branch plus five recently-active branches.
-    static let collapsedLimit = 6
-
-    /// How recent a branch's last activity has to be to survive the fold. A day is the span the
-    /// list is trying to answer for — "what am I working on" — and it forgives an overnight gap.
-    static let activityWindow: TimeInterval = 24 * 60 * 60
-
+/// A long-lived repo accumulates dozens of branches nobody is thinking about — a merged experiment
+/// from March is a git fact, not work in progress. The tab's job is to show what's live, and the
+/// thing that makes a branch live *here* is that one of this app's chats is on it, so that is the
+/// filter: the default branch as the section's anchor, plus every branch an active chat has
+/// checked out. Everything else is left to `git branch`.
+enum VersionBranchList {
     /// Default branch first, then git's recency order untouched.
     ///
     /// The default is lifted out of the list rather than sorted against it: it anchors the section
     /// (it's what every new worktree branches from), and on a repo where all the work happens on
-    /// side branches its own commit date would otherwise bury it past the fold.
+    /// side branches its own commit date would otherwise bury it mid-list.
     static func order(_ recencyOrdered: [String], defaultBranch: String) -> [String] {
         guard recencyOrdered.contains(defaultBranch) else { return recencyOrdered }
         return [defaultBranch] + recencyOrdered.filter { $0 != defaultBranch }
     }
-}
 
-extension VersionBranchFold {
-    /// What a collapsed list shows, given each branch's last activity: the default branch, which is
-    /// always the section's anchor however stale it is, then every branch touched inside
-    /// `activityWindow` in the order handed in, capped at `collapsedLimit`.
+    /// The branches worth a row, in the order handed in: the default branch — always, however
+    /// stale, because it's the section's anchor and what every new chat cuts from — and every
+    /// branch in `withChats`.
     ///
-    /// A count alone was the wrong rule. "The five most recent" is five branches whether or not
-    /// anyone has touched the repo this month, so a checkout left alone for a week still opened on
-    /// a list of branches presented as live work. Keying on recency instead means a quiet repo
-    /// collapses to its default branch and nothing else, and a busy one still stops at six rows.
-    ///
-    /// `lastActivity` is a branch name → the newest of its tip commit and any pull-request update on
-    /// it; a branch missing from it has no activity we can date, which is never "recent".
-    static func collapsedHead(
-        _ ordered: [String],
-        defaultBranch: String,
-        lastActivity: [String: Date],
-        now: Date
+    /// `withChats` is the branch set of the project's *unarchived* sessions (see
+    /// `VersionProjectLocalState.links`), so archiving a chat drops its branch out of the list
+    /// exactly as finishing the work should.
+    static func visible(
+        _ ordered: [String], defaultBranch: String, withChats: Set<String>
     ) -> [String] {
-        let cutoff = now.addingTimeInterval(-activityWindow)
-        var head: [String] = []
-        for name in ordered {
-            guard head.count < collapsedLimit else { break }
-            if name == defaultBranch {
-                head.append(name)
-            } else if let at = lastActivity[name], at >= cutoff {
-                head.append(name)
-            }
-        }
-        // A checkout that doesn't have its default branch and hasn't been touched today would
-        // otherwise collapse to nothing under a header counting branches — keep its newest.
-        if head.isEmpty, let newest = ordered.first { head = [newest] }
-        return head
+        ordered.filter { $0 == defaultBranch || withChats.contains($0) }
     }
 }
 
@@ -266,9 +237,6 @@ struct VersionPanelView: View {
     /// `localState` is assigned — same guard `ProjectPullRequestsView.load()` uses, so a slow join
     /// that's already been superseded by a newer one can never clobber it landing second.
     @State private var loadGeneration = 0
-    /// Roots whose branch list the user has opened past `VersionBranchFold.collapsedLimit`.
-    /// Absent means collapsed, so every project starts folded and nothing ever folds itself back.
-    @State private var expandedBranches: Set<String> = []
     /// Like Sessions ▸ Recent, the cross-project attention feed starts open and can be folded
     /// without changing the per-project PR lists below it.
     @State private var attentionExpanded = true
@@ -456,38 +424,15 @@ struct VersionPanelView: View {
                 }
             }
             if !branches.isEmpty {
-                // A search overrides the fold entirely, the same way the Sessions tab's per-project
-                // collapse does: a query is a request to see the matches, not a subset of them.
-                let head = q.isEmpty
-                    ? Set(VersionBranchFold.collapsedHead(
-                        branches.map(\.name),
-                        defaultBranch: branches.first(where: \.isDefault)?.name ?? "",
-                        lastActivity: branchActivity(state: state, snapshot: snapshot),
-                        now: Date()))
-                    : []
-                // `collapsedHead` walks `branches` in order, so filtering by it keeps that order.
-                let collapsed = q.isEmpty && !expandedBranches.contains(root)
-                let shown = collapsed ? branches.filter { head.contains($0.name) } : branches
-                let foldable = q.isEmpty && head.count < branches.count
                 groupTitle(
-                    root: root, id: "branches", title: "Local branches", count: branches.count,
-                    help: "Every branch in this checkout, default first then most recently changed"
-                ) {
-                    // An opened list can run past a screenful, which puts the footer's "Show less"
-                    // below the fold it would undo. The header is the one row that stays in view,
-                    // so it carries the way back — and only while there is something to close.
-                    if foldable, !collapsed { branchCollapseButton(root: root) }
-                }
-                ForEach(shown) { branchRow($0) }
-                if foldable {
-                    branchFoldToggle(
-                        root: root, hidden: branches.count - shown.count, collapsed: collapsed)
-                }
+                    root: root, id: "branches", title: "Chat branches", count: branches.count,
+                    help: "The default branch, plus every branch an active chat is working on")
+                ForEach(branches) { branchRow($0) }
             }
             if q.isEmpty, prs.isEmpty, branches.isEmpty {
                 note(
                     "loading-\(root)",
-                    state == nil ? "Reading branches…" : "No branches in this checkout yet.")
+                    state == nil ? "Reading branches…" : "No chats on a branch in this checkout yet.")
             }
         }
     }
@@ -599,44 +544,28 @@ struct VersionPanelView: View {
         return state.numberLinks[pull.number]
     }
 
-    /// Local branches, default first then most recently changed (`VersionBranchFold.order`). The
-    /// floor of the tab: available from git alone, so a checkout with no forge at all still has
-    /// something true to show.
+    /// The branch rows for a project: the default branch first, then the branches this app's
+    /// active chats are on, most recently changed first (`VersionBranchList`). The floor of the
+    /// tab: available from git and the session store alone, so a checkout with no forge at all
+    /// still has something true to show.
     ///
-    /// Deliberately no ahead/behind counts — `AppStore.branchTips(in:)` reads names and commit
-    /// dates only, and a per-branch upstream walk is not something to run on every sidebar
-    /// render. An "Unpushed" group would be a claim this data can't support.
+    /// Deliberately no ahead/behind counts — `AppStore.branchesByRecency(in:)` reads names only,
+    /// and a per-branch upstream walk is not something to run on every sidebar render. An
+    /// "Unpushed" group would be a claim this data can't support.
     private func branchRows(
         root: String, project: Project, state: VersionProjectLocalState?
     ) -> [VersionBranchRow] {
         guard let state, !state.branches.isEmpty else { return [] }
         let fallback = project.defaultBranch.value
         let defaultBranch = state.defaultBranch.isEmpty ? fallback : state.defaultBranch
-        return VersionBranchFold.order(state.branches, defaultBranch: defaultBranch)
+        let ordered = VersionBranchList.order(state.branches, defaultBranch: defaultBranch)
+        return VersionBranchList
+            .visible(ordered, defaultBranch: defaultBranch, withChats: Set(state.links.keys))
             .map {
                 VersionBranchRow(
                     root: root, projectID: project.id, name: $0, isDefault: $0 == defaultBranch,
                     session: state.links[$0])
             }
-    }
-
-    /// When each branch was last touched, for `VersionBranchFold.collapsedHead`: the newer of its
-    /// tip commit and the last update to an open pull request whose head is that branch.
-    ///
-    /// A PR counts because review traffic is work on a branch as much as a push is — a branch
-    /// someone re-reviewed this morning is live even if nobody has committed to it since. Only the
-    /// snapshot's *open* PRs are available here, which is the right set anyway: activity on a
-    /// merged or closed PR isn't a reason to keep its branch in front of you.
-    private func branchActivity(
-        state: VersionProjectLocalState?, snapshot: GitHubProjectSnapshot?
-    ) -> [String: Date] {
-        var activity = state?.lastCommits ?? [:]
-        for pull in snapshot?.openPullRequests ?? [] {
-            guard let updated = pull.updatedAt else { continue }
-            if let known = activity[pull.head.ref], known >= updated { continue }
-            activity[pull.head.ref] = updated
-        }
-        return activity
     }
 
     // MARK: Rows
@@ -817,56 +746,6 @@ struct VersionPanelView: View {
             .id(item.id)
     }
 
-    /// The header's counterpart to `branchFoldToggle`'s "Show less": it only ever closes the list,
-    /// so it is a plain up-chevron caption rather than a rotating disclosure — nothing about it
-    /// should suggest it toggles.
-    private func branchCollapseButton(root: String) -> some View {
-        Button {
-            withAnimation(.easeInOut(duration: 0.22)) { expandedBranches.remove(root) }
-        } label: {
-            HStack(spacing: 3) {
-                Image(systemName: "chevron.up")
-                    .font(.system(size: 8, weight: .semibold))
-                Text("Collapse").font(.caption2)
-            }
-            .foregroundStyle(AppTheme.softText)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help("Keep only the default branch and what's been worked on in the last day")
-    }
-
-    /// Footer disclosure that opens a project's branch list past the fold (and closes it again).
-    /// Mirrors the Sessions tab's `collapseToggle` chevron-and-caption styling — same gesture, same
-    /// wording — so the two tabs' folds read as one idea.
-    private func branchFoldToggle(root: String, hidden: Int, collapsed: Bool) -> some View {
-        Button {
-            withAnimation(.easeInOut(duration: 0.22)) {
-                if collapsed { expandedBranches.insert(root) } else { expandedBranches.remove(root) }
-            }
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: "chevron.right")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(AppTheme.softText)
-                    .rotationEffect(.degrees(collapsed ? 0 : 90))
-                    .frame(width: 8, alignment: .leading)
-                Text(collapsed ? "Show \(hidden) more" : "Show less")
-                    .font(.caption)
-                    .foregroundStyle(AppTheme.softText)
-                Spacer(minLength: 0)
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .padding(.horizontal, 8).padding(.vertical, 4)
-        .help(collapsed
-            ? "Show every local branch in this checkout"
-            : "Keep only the default branch and what's been worked on in the last day")
-        .sidebarPlainRow()
-        .id("version.branches.more.\(root)")
-    }
-
     private func helpText(_ item: VersionPRRow) -> String {
         var parts = ["#\(item.pull.number) \(item.pull.title)", item.group.help]
         if let session = item.session { parts.insert("Chat: \(session.title)", at: 1) }
@@ -958,7 +837,7 @@ struct VersionPanelView: View {
         var next: [ProjectID: VersionProjectLocalState] = [:]
         for summary in store.sidebarProjects where !summary.isRemote {
             guard let project = store.project(summary.id) else { continue }
-            let tips = await store.branchTips(in: project)
+            let branches = await store.branchesByRecency(in: project)
             let sessions = await store.sessions(for: project.id)
             let forgeID = await store.forgeRepoID(root: project.rootPath)
             if Task.isCancelled { return }
@@ -966,6 +845,8 @@ struct VersionPanelView: View {
             var numberLinks: [Int: VersionSessionLink] = [:]
             // `sessions(for:)` is newest-first, so the first chat to claim a branch — or a PR
             // number — is the most recent one; an old archived chat never gets to name either.
+            // The `archived` filter is also what makes the branch list a list of *active* chats:
+            // `links` is the set `VersionBranchList.visible` keeps rows for.
             for session in sessions where !session.archived {
                 guard let branch = session.branch, !branch.isEmpty else { continue }
                 let link = VersionSessionLink(
@@ -976,11 +857,8 @@ struct VersionPanelView: View {
                     numberLinks[number] = link
                 }
             }
-            var lastCommits: [String: Date] = [:]
-            for tip in tips { lastCommits[tip.name] = tip.committedAt }
             next[summary.id] = VersionProjectLocalState(
-                branches: tips.map(\.name), lastCommits: lastCommits,
-                links: links, numberLinks: numberLinks,
+                branches: branches, links: links, numberLinks: numberLinks,
                 defaultBranch: project.defaultBranch.value, forgeRepoID: forgeID)
         }
         guard generation == loadGeneration else { return }
