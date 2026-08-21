@@ -121,12 +121,11 @@ struct SidebarModeSwitcher: View {
         .help(helpText(m))
     }
 
-    @ViewBuilder
     private func icon(_ m: SidebarMode) -> some View {
         // A file-lock deadlock lights the Control segment with an amber bloom, so the glow + tint
         // carry the signal without replacing its normal lock-shield glyph.
         let alarm = m == .control && deadlocked
-        let image = Image(systemName: m.icon)
+        return Image(systemName: m.icon)
             .font(.system(size: 12, weight: .semibold))
             // The icon itself never dims: a faint bloom breathes on top of it, from nothing up
             // to a subtle peak and back, so its lowest state is exactly its normal (un-glowing)
@@ -137,13 +136,6 @@ struct SidebarModeSwitcher: View {
                             radius: alarm ? 1 : 0)
             } animation: { _ in .easeInOut(duration: 1.6) }
             .animation(.easeInOut(duration: 0.35), value: alarm)
-
-        switch m {
-        case .version:
-            image.symbolEffect(.bounce.down.byLayer, options: .nonRepeating, isActive: mode == m)
-        case .sessions, .control:
-            image.symbolEffect(.bounce.up.byLayer, options: .nonRepeating, isActive: mode == m)
-        }
     }
 
     /// The Version segment's review count. Sized like the pills in the tab below it (caption2 in a
