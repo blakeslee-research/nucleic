@@ -20,7 +20,7 @@ import Foundation
 public struct PullRequestHandoff: Codable, Equatable, Sendable {
     /// Which handoff wrote the prompt. Drives the card's icon and title; the body below the marker
     /// is what actually says it.
-    public enum Kind: String, Codable, Sendable {
+    public enum Kind: String, Codable, Sendable, CaseIterable {
         /// "New Chat → Review This PR".
         case review
         /// "New Chat → Address Review Feedback".

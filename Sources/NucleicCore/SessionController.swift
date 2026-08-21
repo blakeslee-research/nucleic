@@ -672,6 +672,14 @@ public actor SessionController {
     /// stop the sign-off — an agent that ends "want me to fix these?" is offering a next step the
     /// user has already decided on, and in a review chat it is offering the *wrong* one (the user's
     /// next move is submitting a review, not authorizing edits).
+    ///
+    /// The two kinds want opposite things from the *first* turn, which is why they don't share a
+    /// paragraph. A review chat has one job and should do it: find things, file them, stop. An
+    /// "Address in chat…" chat is ambiguous by construction — a reviewer's comment can be answered
+    /// by changing the code *or* by explaining why it already does what they want, and only the
+    /// user knows which. So it investigates and puts that choice to them, rather than picking
+    /// (which, before this, meant silently editing and committing a branch the user hadn't decided
+    /// to touch).
     static func pullRequestGuidance(
         handoff: PullRequestHandoff, reviewToolAvailable: Bool
     ) -> String {
@@ -695,18 +703,44 @@ public actor SessionController {
                     around the call is fine; repeating the findings underneath it is not.
                     """)
             }
+            lines.append("""
+                End the turn when the substance ends. Don't close with next-step offers, follow-up \
+                suggestions, or "let me know if you'd like me to…" — the user came here from the \
+                pull request and already knows what they want next.
+                """)
         case .addressFeedback, .reviewThread:
             lines.append("""
                 This chat was opened to address review feedback on pull request #\(handoff.number) \
                 (`\(handoff.headRef)` → `\(handoff.baseRef)`). The user is reading your answer \
                 beside the pull request, and will take it back to the reviewer.
                 """)
+            lines.append("""
+                Work out what the feedback is asking for before doing anything about it\
+                \(handoff.location.map { ", starting from `\($0)`" } ?? ""). Read the code it is \
+                about and decide whether it is right, already handled, or a misreading. Do not \
+                edit, commit, or push on this turn — not even an obvious one-line fix. The user \
+                has not yet decided whether this comment is answered by changing the code or by \
+                replying to the reviewer, and a commit takes that decision away from them.
+                """)
+            lines.append("""
+                End the turn with what you found and the two concrete paths — change the code, or \
+                reply to the reviewer — and stop there for the user to pick one. That question is \
+                the point of the turn; it is not the vague "anything else?" sign-off, which you \
+                should still leave off.
+                """)
+            if reviewToolAvailable {
+                lines.append("""
+                    When the user asks for the reply, file it with \
+                    `\(PullRequestReview.toolName)` (verdict `comment`) rather than writing it out \
+                    as prose: one finding carrying the reply, pinned to the file and 1-based line \
+                    the thread is about\(handoff.location.map { " (`\($0)`)" } ?? ""). That lands \
+                    it as a draft comment in Nucleic's pull-request viewer, which is where the \
+                    user edits and submits it. Nothing is sent to GitHub by the call. If the user \
+                    asks you to change the code instead, do that as ordinary work — the tool is \
+                    for the reply, not for reporting a diff.
+                    """)
+            }
         }
-        lines.append("""
-            End the turn when the substance ends. Don't close with next-step offers, follow-up \
-            suggestions, or "let me know if you'd like me to…" — the user came here from the pull \
-            request and already knows what they want next.
-            """)
         return lines.joined(separator: "\n\n")
     }
 
