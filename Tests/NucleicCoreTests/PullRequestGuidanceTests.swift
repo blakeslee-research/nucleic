@@ -8,6 +8,10 @@ import Testing
 /// directions on the first turn — a review chat files findings and stops; an "Address in chat…"
 /// chat investigates and hands the fix-or-reply choice back — and the bug this covers is the
 /// second one silently editing and committing a branch the user hadn't decided to touch.
+///
+/// The choice itself goes through the question tool, so the user clicks one option (or both) rather
+/// than typing an answer to a paragraph of prose; the prose form survives only where there is no
+/// user on the other end.
 @Suite("Pull-request chat briefing")
 struct PullRequestGuidanceTests {
 
@@ -28,6 +32,7 @@ struct PullRequestGuidanceTests {
         #expect(text.contains(PullRequestReview.toolName))
         // A review chat's turn ends when the findings do — no fix-or-reply question.
         #expect(!text.contains("two concrete paths"))
+        #expect(!text.contains(AskUserQuestion.nucleicToolName))
     }
 
     @Test("An address chat is told to investigate, not to commit, and to end on the choice")
@@ -35,12 +40,42 @@ struct PullRequestGuidanceTests {
         for kind in [PullRequestHandoff.Kind.addressFeedback, .reviewThread] {
             let text = SessionController.pullRequestGuidance(
                 handoff: handoff(kind), reviewToolAvailable: true)
-            #expect(text.contains("Do not edit, commit, or push on this turn"), "\(kind)")
+            #expect(text.contains("Do not edit, commit, or push before the user has picked"), "\(kind)")
             #expect(text.contains("two concrete paths"), "\(kind)")
             // The reply has a standardized shape, and the briefing has to name it — the whole
             // reason the tool went unused was that this branch never mentioned it.
             #expect(text.contains(PullRequestReview.toolName), "\(kind)")
             #expect(text.contains("verdict `comment`"), "\(kind)")
+        }
+    }
+
+    @Test("The fix-or-reply choice is asked with the clickable question tool, not in prose")
+    func addressChatAsksWithTheQuestionTool() {
+        for kind in [PullRequestHandoff.Kind.addressFeedback, .reviewThread] {
+            let text = SessionController.pullRequestGuidance(
+                handoff: handoff(kind), reviewToolAvailable: true)
+            #expect(text.contains(AskUserQuestion.nucleicToolName), "\(kind)")
+            // Both paths clickable at once — the user can want the fix *and* the reply.
+            #expect(text.contains("`multiSelect` true"), "\(kind)")
+            #expect(text.contains("\"\(SessionController.changeTheCodeChoice)\""), "\(kind)")
+            #expect(text.contains("\"\(SessionController.replyToTheReviewerChoice)\""), "\(kind)")
+            // The blocking call is the point: the turn continues on the answer rather than ending
+            // on a question the user has to type back.
+            #expect(text.contains("same turn"), "\(kind)")
+            #expect(!text.contains("stop there for the user to pick one"), "\(kind)")
+        }
+    }
+
+    @Test("A worker, which has no user to click, keeps the prose fallback")
+    func workerFallsBackToProse() {
+        for kind in [PullRequestHandoff.Kind.addressFeedback, .reviewThread] {
+            let text = SessionController.pullRequestGuidance(
+                handoff: handoff(kind), reviewToolAvailable: true, questionToolAvailable: false)
+            #expect(!text.contains(AskUserQuestion.nucleicToolName), "\(kind)")
+            #expect(text.contains("stop there for the user to pick one"), "\(kind)")
+            // Naming the two paths survives whichever way the choice is put.
+            #expect(text.contains("change the code"), "\(kind)")
+            #expect(text.contains("reply to the reviewer"), "\(kind)")
         }
     }
 
@@ -63,8 +98,12 @@ struct PullRequestGuidanceTests {
             let text = SessionController.pullRequestGuidance(
                 handoff: handoff(kind), reviewToolAvailable: false)
             #expect(!text.contains(PullRequestReview.toolName), "\(kind)")
-            // The behavioural rules survive without it — the don't-commit rule is not the tool's.
-            if kind != .review { #expect(text.contains("Do not edit, commit, or push"), "\(kind)") }
+            // The behavioural rules survive without it — the don't-commit rule is not the tool's,
+            // and neither is the clickable choice.
+            if kind != .review {
+                #expect(text.contains("Do not edit, commit, or push"), "\(kind)")
+                #expect(text.contains(AskUserQuestion.nucleicToolName), "\(kind)")
+            }
         }
     }
 

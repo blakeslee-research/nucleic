@@ -661,8 +661,16 @@ public actor SessionController {
     private var pullRequestSystemPrompt: String? {
         guard let handoff = session.pullRequestHandoff else { return nil }
         return Self.pullRequestGuidance(
-            handoff: handoff, reviewToolAvailable: activePullRequestReviewHandlers != nil)
+            handoff: handoff, reviewToolAvailable: activePullRequestReviewHandlers != nil,
+            questionToolAvailable: !isOrchestraWorker)
     }
+
+    /// The two option labels an address-feedback chat offers the user. Fixed strings rather than
+    /// something the model words per turn: the label is what comes back through the tool result, so
+    /// the paragraph telling the agent what to do with each answer can name the same string the
+    /// picker showed.
+    static let changeTheCodeChoice = "Change the code"
+    static let replyToTheReviewerChoice = "Reply to the reviewer"
 
     /// The pull-request briefing text. Separated from `pullRequestSystemPrompt` so it can be
     /// unit-tested without standing up a full controller.
@@ -680,8 +688,17 @@ public actor SessionController {
     /// user knows which. So it investigates and puts that choice to them, rather than picking
     /// (which, before this, meant silently editing and committing a branch the user hadn't decided
     /// to touch).
+    ///
+    /// That choice is *asked with the question tool*, not written as prose. A prose question ends
+    /// the turn: the user has to read two paragraphs, work out which half they are agreeing to, and
+    /// type it back, and the agent then has to re-establish everything it had just worked out. The
+    /// same question through `nucleic_ask_user` renders as `AskUserQuestionBar` — two clickable
+    /// options, both selectable at once — and *blocks*, so the answer lands mid-turn and the work
+    /// continues where it left off. `questionToolAvailable` is false only for a machine-spawned
+    /// worker, which is registered for `nucleic_ask_supervisor` instead and has no user to click
+    /// anything; that run falls back to naming the two paths in prose.
     static func pullRequestGuidance(
-        handoff: PullRequestHandoff, reviewToolAvailable: Bool
+        handoff: PullRequestHandoff, reviewToolAvailable: Bool, questionToolAvailable: Bool = true
     ) -> String {
         var lines: [String] = []
         switch handoff.kind {
@@ -718,25 +735,47 @@ public actor SessionController {
                 Work out what the feedback is asking for before doing anything about it\
                 \(handoff.location.map { ", starting from `\($0)`" } ?? ""). Read the code it is \
                 about and decide whether it is right, already handled, or a misreading. Do not \
-                edit, commit, or push on this turn — not even an obvious one-line fix. The user \
-                has not yet decided whether this comment is answered by changing the code or by \
-                replying to the reviewer, and a commit takes that decision away from them.
+                edit, commit, or push before the user has picked a path — not even an obvious \
+                one-line fix. The user has not yet decided whether this comment is answered by \
+                changing the code or by replying to the reviewer, and a commit takes that decision \
+                away from them.
                 """)
-            lines.append("""
-                End the turn with what you found and the two concrete paths — change the code, or \
-                reply to the reviewer — and stop there for the user to pick one. That question is \
-                the point of the turn; it is not the vague "anything else?" sign-off, which you \
-                should still leave off.
-                """)
+            if questionToolAvailable {
+                lines.append("""
+                    Once you know what you found, put the two concrete paths — change the code, or \
+                    reply to the reviewer — to the user by calling \
+                    `\(AskUserQuestion.nucleicToolName)`, not by asking in prose. Exactly one \
+                    question, `multiSelect` true so they can pick both, options labelled \
+                    "\(Self.changeTheCodeChoice)" and "\(Self.replyToTheReviewerChoice)", and each \
+                    option's description saying what you would concretely do if they pick it — the \
+                    fix you have in mind, and the point the reply would make. Put what you found in \
+                    the message before the call, kept to what the choice needs. The call blocks and \
+                    returns their selection, so carry straight on in the same turn with whichever \
+                    they picked — both, when they pick both.
+                    """)
+                lines.append("""
+                    Don't write that question out as prose as well, and don't end the turn on it: \
+                    a question in your final message reaches nobody, because the turn is over and \
+                    nothing is waiting for a reply. The vague "anything else?" sign-off stays off \
+                    too.
+                    """)
+            } else {
+                lines.append("""
+                    End the turn with what you found and the two concrete paths — change the code, \
+                    or reply to the reviewer — and stop there for the user to pick one. That \
+                    question is the point of the turn; it is not the vague "anything else?" \
+                    sign-off, which you should still leave off.
+                    """)
+            }
             if reviewToolAvailable {
                 lines.append("""
-                    When the user asks for the reply, file it with \
+                    When the user picks "\(Self.replyToTheReviewerChoice)", file the reply with \
                     `\(PullRequestReview.toolName)` (verdict `comment`) rather than writing it out \
                     as prose: one finding carrying the reply, pinned to the file and 1-based line \
                     the thread is about\(handoff.location.map { " (`\($0)`)" } ?? ""). That lands \
                     it as a draft comment in Nucleic's pull-request viewer, which is where the \
-                    user edits and submits it. Nothing is sent to GitHub by the call. If the user \
-                    asks you to change the code instead, do that as ordinary work — the tool is \
+                    user edits and submits it. Nothing is sent to GitHub by the call. When they \
+                    pick "\(Self.changeTheCodeChoice)", do that as ordinary work — the tool is \
                     for the reply, not for reporting a diff.
                     """)
             }
