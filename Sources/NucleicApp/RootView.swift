@@ -1306,16 +1306,6 @@ struct RootView: View {
         .help("Open this to-do")
     }
 
-    /// The Recents mode's status header — the analogue of the AI / Control panels'
-    /// summary line: a clock glyph, a terse rollup of the recent chats, and a divider
-    /// so the header reads apart from the rows beneath it.
-    @ViewBuilder
-    private func recentsHeader(_ recents: [SessionSummary]) -> some View {
-        // Same header chrome as the AI / Control panes (see `SidebarPaneHeader`); Recents has no
-        // trailing control, and its rows flow into the list below rather than into a scroll.
-        SidebarPaneHeader(icon: "clock", summary: recentsSummary(recents))
-    }
-
     /// Terse, glanceable summary of the recent chats — the count of chats active in the
     /// last 24h, plus the two states worth surfacing up front from the listed rows: how
     /// many are actively working and how many are waiting on the user. Mirrors the AI

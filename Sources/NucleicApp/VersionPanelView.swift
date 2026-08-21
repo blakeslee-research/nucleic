@@ -242,7 +242,7 @@ struct VersionPanelView: View {
     @State private var attentionExpanded = true
 
     var body: some View {
-        headerRow
+        localStateLoader
         if store.sidebarProjects.isEmpty {
             note("empty", "No projects yet. Add one and its branches and pull requests "
                 + "appear here.")
@@ -254,37 +254,22 @@ struct VersionPanelView: View {
         }
     }
 
-    // MARK: Header
+    // MARK: Loading
 
-    private var headerRow: some View {
-        SidebarPaneHeader(icon: "arrow.triangle.branch", summary: headerSummary) { refreshButton }
+    /// A zero-height anchor row that owns the async branch/session join.
+    ///
+    /// The load used to hang off the tab's summary header bar, which was the one row always in this
+    /// list. The tab now opens straight on "Needs Attention" — the same shape Sessions opens on
+    /// Recent — and every remaining row is conditional: the attention block needs a GitHub root and
+    /// the project sections need projects. So the anchor is explicit, and it has to be exactly one
+    /// row: hanging the `.task` on the project `ForEach` instead would give every project its own
+    /// copy of the whole join.
+    private var localStateLoader: some View {
+        Color.clear
+            .frame(height: 0)
             .sidebarPlainRow()
-            .id("version.header")
-            // Hung on the header alone — on the section group every project row would carry its
-            // own copy of the load.
+            .id("version.loader")
             .task(id: reloadKey) { await reloadLocalState() }
-    }
-
-    /// One honest line: PR counts only when some project actually is a GitHub repo, otherwise the
-    /// branch-level truth. "No open pull requests" on a machine with no GitHub repo would be a
-    /// claim about a thing that doesn't exist here.
-    private var headerSummary: String {
-        let locals = localProjects
-        guard !locals.isEmpty else {
-            return store.sidebarProjects.isEmpty ? "No projects" : "No local repositories"
-        }
-        let snapshots = locals.compactMap { store.githubSnapshot(root: $0.project.rootPath) }
-        guard !snapshots.isEmpty else {
-            return "Branches in \(locals.count) project\(locals.count == 1 ? "" : "s")"
-        }
-        let open = snapshots.reduce(0) { $0 + $1.openPullRequests.count }
-        var bits = ["\(open) open PR\(open == 1 ? "" : "s")"]
-        let needs = Self.needsAttentionCount(store)
-        if needs > 0 { bits.append("\(needs) need\(needs == 1 ? "s" : "") you") }
-        if let newest = snapshots.map(\.fetchedAt).max() {
-            bits.append("updated \(githubRelativeTime(newest))")
-        }
-        return bits.joined(separator: " · ")
     }
 
     @ViewBuilder
@@ -324,29 +309,35 @@ struct VersionPanelView: View {
         if !allRows.isEmpty || hasGitHubProject {
             // A search is an explicit request to see matching PRs, just as it opens Sessions ▸ Recent.
             let showingRows = attentionExpanded || !q.isEmpty
-            Button {
-                withAnimation(.easeInOut(duration: 0.22)) { attentionExpanded.toggle() }
-            } label: {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 4) {
-                        Text("Needs Attention")
-                            .font(.title3.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .textCase(nil)
-                        Image(systemName: "chevron.right")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(AppTheme.softTextDim)
-                            .rotationEffect(.degrees(showingRows ? 90 : 0))
-                        Spacer(minLength: 0)
+            // The refresh control rides here rather than inside the disclosure button — it was the
+            // one thing worth keeping from the removed header bar, and nesting it in the label
+            // would make pressing it fold the section.
+            HStack(alignment: .bottom, spacing: 4) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.22)) { attentionExpanded.toggle() }
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 4) {
+                            Text("Needs Attention")
+                                .font(.title3.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .textCase(nil)
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(AppTheme.softTextDim)
+                                .rotationEffect(.degrees(showingRows ? 90 : 0))
+                            Spacer(minLength: 0)
+                        }
+                        Text(attentionSummary(allRows))
+                            .font(.caption)
+                            .foregroundStyle(AppTheme.softText)
+                            .lineLimit(1)
                     }
-                    Text(attentionSummary(allRows))
-                        .font(.caption)
-                        .foregroundStyle(AppTheme.softText)
-                        .lineLimit(1)
+                    .contentShape(Rectangle())
                 }
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+                refreshButton.padding(.bottom, 2)
             }
-            .buttonStyle(.plain)
             .padding(.top, 6).padding(.bottom, 6)
             .sidebarPlainRow()
             .id("version.attention.header")
@@ -570,24 +561,33 @@ struct VersionPanelView: View {
 
     // MARK: Rows
 
+    /// Emitted flush to the list's content edge rather than through `sectionRow`'s 8pt inset: the
+    /// project name has to start on the same column as "Needs Attention" above it, which is how the
+    /// Sessions tab sets Recent against its own project headers.
     private func projectHeaderRow(_ project: ProjectSummary, caption: String?) -> some View {
-        sectionRow("project-\(project.rowID)") {
-            HStack(alignment: .bottom, spacing: 4) {
-                projectHeaderButton(project, caption: caption)
-                // Only a GitHub root can answer "every pull request" — the browser page lists
-                // through the GitHub API, and a snapshot existing is exactly "this remote is
-                // github.com" (see rule 1 at the top of this file).
-                if hasGitHub(project) { allPullRequestsButton(project) }
-            }
-            .contextMenu {
-                if hasGitHub(project) {
-                    Button("All Pull Requests", systemImage: "arrow.triangle.pull") {
-                        store.openProjectPullRequests(project.id)
-                    }
-                }
-                Button("Open Project", systemImage: "folder") { store.openProject(project.id) }
-            }
+        HStack(alignment: .bottom, spacing: 4) {
+            projectHeaderButton(project, caption: caption)
+            // Only a GitHub root can answer "every pull request" — the browser page lists
+            // through the GitHub API, and a snapshot existing is exactly "this remote is
+            // github.com" (see rule 1 at the top of this file).
+            if hasGitHub(project) { allPullRequestsButton(project) }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contextMenu {
+            if hasGitHub(project) {
+                Button("All Pull Requests", systemImage: "arrow.triangle.pull") {
+                    store.openProjectPullRequests(project.id)
+                }
+            }
+            Button("Open Project", systemImage: "folder") { store.openProject(project.id) }
+            Divider()
+            // The tab's only other refresh sits on the attention block, which a machine with no
+            // GitHub checkout never shows — this keeps the branch re-read reachable there.
+            Button("Refresh", systemImage: "arrow.clockwise") { refresh() }
+                .disabled(refreshing)
+        }
+        .sidebarPlainRow()
+        .id("version.project-\(project.rowID)")
     }
 
     /// Whether this project's checkout resolved to a github.com remote — a peer Mac's project has
@@ -611,11 +611,14 @@ struct VersionPanelView: View {
         .help("All pull requests for \(project.name) — open, closed, and merged")
     }
 
+    /// Styled to the letter of the Sessions tab's project header (`RootView.projectHeader`) and of
+    /// the "Needs Attention" title above it — same title font, same 2pt gap to the caption, same
+    /// 6/6 vertical padding — so a project reads identically whichever tab you're on.
     private func projectHeaderButton(_ project: ProjectSummary, caption: String?) -> some View {
         Button {
             store.openProject(project.id)
         } label: {
-            VStack(alignment: .leading, spacing: 1) {
+            VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) {
                     Text(project.name)
                         .font(.title3.weight(.semibold))
@@ -636,14 +639,14 @@ struct VersionPanelView: View {
                 }
                 if let caption {
                     Text(caption)
-                        .font(.caption2).foregroundStyle(AppTheme.softText)
+                        .font(.caption).foregroundStyle(AppTheme.softText)
                         .lineLimit(1).truncationMode(.middle)
                 }
             }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .padding(.top, 12).padding(.bottom, 2)
+        .padding(.top, 6).padding(.bottom, 6)
         .help("Open \(project.name)")
     }
 
@@ -754,7 +757,8 @@ struct VersionPanelView: View {
 
     // MARK: Chrome
 
-    /// A full-width row at the tab's 8pt content inset — headers, banners, and notes.
+    /// A full-width row at the tab's 8pt content inset — banners, notes, and group bodies. Project
+    /// and section *titles* sit outside it, flush to the content edge (see `projectHeaderRow`).
     private func sectionRow(_ id: String, @ViewBuilder _ content: () -> some View) -> some View {
         content()
             .padding(.horizontal, 8)
@@ -880,20 +884,6 @@ struct VersionPanelView: View {
             refreshing = false
         }
     }
-
-    /// How many pull requests are waiting on the signed-in user across every local project — the
-    /// count `RootView` puts on the Version segment, and the same rows the "Needs Attention" block
-    /// above lists.
-    ///
-    /// The store computes it (`AppStore.needsAttentionBadgeCount`) from the same
-    /// `VersionGrouping.requiresAttention` verdict this tab groups by, cached against its GitHub
-    /// inputs rather than rescanned from a view body. Named here so the header line and the badge
-    /// read one number through one door, and zero whenever the viewer identity is unresolved: the
-    /// badge never guesses.
-    static func needsAttentionCount(_ store: AppStore) -> Int {
-        store.needsAttentionBadgeCount
-    }
-
 }
 
 /// Shared by the tab's PR rows and its branch rows, which are separate views.
