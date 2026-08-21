@@ -54,23 +54,93 @@ enum ShellLexer {
 
     /// Detects a heredoc redirection (`<<EOF`, `<<-'EOF'`, …) in a line and extracts its
     /// delimiter, or nil when the line opens no heredoc.
+    ///
+    /// Scans for the operator rather than regex-matching it anywhere in the line, because two
+    /// things that merely *look* like `<<DELIM` must not open a heredoc: a `<<<'WORD'`
+    /// herestring (which carries its input in the word itself and has no body), and a `<<` that
+    /// sits inside a quoted string (`grep -n "a << EOF b"`). Treating either as a heredoc
+    /// swallows every following line up to a delimiter that never comes, so the rest of the
+    /// pipeline — including any `rm` — disappears from the summary.
     private static func heredocStart(in line: String) -> Heredoc? {
-        guard let opRange = line.range(of: #"<<-?\s*(['"]?)[A-Za-z_][A-Za-z0-9_]*\1"#,
-                                       options: .regularExpression) else { return nil }
-        let op = String(line[opRange])
-        let dashIndented = op.hasPrefix("<<-")
-        // Strip the leading `<<` / `<<-` and any quotes to recover the bare delimiter word.
-        let delimiter = op
-            .replacingOccurrences(of: "<<-", with: "")
-            .replacingOccurrences(of: "<<", with: "")
-            .trimmingCharacters(in: CharacterSet(charactersIn: " \t'\""))
-        let without = line.replacingCharacters(in: opRange, with: " ")
+        let chars = Array(line)
+        var quote: Character? = nil
+        // The quoting context saved at each open `$(`, restored at its `)`.
+        var substitutions: [Character?] = []
+        var i = 0
+        while i < chars.count {
+            let c = chars[i]
+            if let q = quote {
+                // Inside double quotes a backslash still escapes; inside single quotes nothing does.
+                if c == "\\", q == "\"" { i += 2; continue }
+                // `$(` opens a command substitution even inside double quotes, and shell syntax
+                // resumes within it — which is how `git commit -m "$(cat <<'EOF' … EOF)"`, the
+                // form agents actually emit, opens a heredoc from inside a quoted argument.
+                if q == "\"", c == "$", i + 1 < chars.count, chars[i + 1] == "(" {
+                    substitutions.append(quote)
+                    quote = nil
+                    i += 2
+                    continue
+                }
+                if c == q { quote = nil }
+                i += 1
+                continue
+            }
+            switch c {
+            case "$" where i + 1 < chars.count && chars[i + 1] == "(":
+                substitutions.append(nil)
+                i += 2
+            case ")" where !substitutions.isEmpty:
+                quote = substitutions.removeLast()
+                i += 1
+            case "'", "\"":
+                quote = c
+                i += 1
+            case "\\":
+                i += 2  // an escaped character is literal text, never an operator
+            case "<" where i + 1 < chars.count && chars[i + 1] == "<":
+                // `<<<word` is a herestring: its input *is* the word, so there is no body to
+                // consume and no delimiter to look for.
+                if i + 2 < chars.count, chars[i + 2] == "<" { i += 3; continue }
+                if let here = heredocOperator(chars, at: i) { return here }
+                i += 2
+            default:
+                i += 1
+            }
+        }
+        return nil
+    }
+
+    /// Parses a `<<`/`<<-` operator that starts at `start` (the first `<`), returning the
+    /// heredoc it opens — or nil when what follows isn't a delimiter word, in which case the
+    /// `<<` is some other redirection and the line opens no heredoc.
+    private static func heredocOperator(_ chars: [Character], at start: Int) -> Heredoc? {
+        var j = start + 2
+        let dashIndented = j < chars.count && chars[j] == "-"
+        if dashIndented { j += 1 }
+        while j < chars.count, chars[j] == " " || chars[j] == "\t" { j += 1 }
+        var quote: Character? = nil
+        if j < chars.count, chars[j] == "'" || chars[j] == "\"" {
+            quote = chars[j]
+            j += 1
+        }
+        let wordStart = j
+        while j < chars.count, chars[j].isLetter || chars[j].isNumber || chars[j] == "_" { j += 1 }
+        // A delimiter is a word, so it can't start with a digit — `cmd << 2` is a redirection.
+        guard j > wordStart, !chars[wordStart].isNumber else { return nil }
+        let delimiter = String(chars[wordStart..<j])
+        if let quote {
+            guard j < chars.count, chars[j] == quote else { return nil }
+            j += 1
+        }
+        let without = String(chars[..<start]) + " " + String(chars[j...])
         return Heredoc(delimiter: delimiter, dashIndented: dashIndented, lineWithoutOperator: without)
     }
 
     /// Splits a (heredoc-stripped) command into individual command segments on the shell
     /// separators that chain commands — `&&`, `||`, `;`, `|`, and newlines — so each
-    /// invocation in a pipeline is parsed on its own. Separators inside quotes are left alone.
+    /// invocation in a pipeline is parsed on its own. Separators inside quotes, or escaped with
+    /// a backslash, are left alone; a trailing `\` continues the line rather than ending it.
+    /// Backslashes are passed through to ``tokenize(_:)``, which resolves them.
     static func splitSegments(_ command: String) -> [String] {
         var segments: [String] = []
         var current = ""
@@ -85,6 +155,11 @@ enum ShellLexer {
         while i < chars.count {
             let c = chars[i]
             if let q = quote {
+                // A backslash escapes inside double quotes only — single quotes are literal.
+                if c == "\\", q == "\"", i + 1 < chars.count {
+                    current.append(c); current.append(chars[i + 1]); i += 2
+                    continue
+                }
                 current.append(c)
                 if c == q { quote = nil }
                 i += 1
@@ -93,6 +168,10 @@ enum ShellLexer {
             switch c {
             case "'", "\"":
                 quote = c; current.append(c); i += 1
+            case "\\" where i + 1 < chars.count:
+                // `foo \<newline> bar` is one command continued across lines; any other escaped
+                // character (`\;`, `\&`, `\ `) is literal text, not a separator.
+                if chars[i + 1] == "\n" { i += 2 } else { current.append(c); current.append(chars[i + 1]); i += 2 }
             case "\n", ";":
                 flush(); i += 1
             case "&" where i + 1 < chars.count && chars[i + 1] == "&":
@@ -110,29 +189,75 @@ enum ShellLexer {
     }
 
     /// Splits one command segment into tokens, honoring single and double quotes (the quotes
-    /// themselves are dropped). Enough shell-awareness to read a subcommand, flags, and a
+    /// themselves are dropped) and backslash escapes (`git commit -m Fix\ the\ crash` is one
+    /// message, not three tokens). Enough shell-awareness to read a subcommand, flags, and a
     /// quoted commit message without a full parser.
     static func tokenize(_ segment: String) -> [String] {
         var tokens: [String] = []
         var current = ""
         var quote: Character? = nil
         var sawChar = false
-        for c in segment {
+        let chars = Array(segment)
+        var i = 0
+        while i < chars.count {
+            let c = chars[i]
             if let q = quote {
+                // Inside double quotes a backslash escapes only the few characters that are
+                // special there; `"C:\path"` keeps its backslash, as bash does. Single quotes
+                // take everything literally.
+                if c == "\\", q == "\"", i + 1 < chars.count,
+                   #"$`"\"#.contains(chars[i + 1]) || chars[i + 1] == "\n" {
+                    current.append(chars[i + 1]); i += 2
+                    continue
+                }
                 if c == q { quote = nil } else { current.append(c) }
+                i += 1
                 continue
             }
             switch c {
             case "'", "\"":
-                quote = c; sawChar = true
+                quote = c; sawChar = true; i += 1
+            case "\\" where i + 1 < chars.count:
+                // Unquoted, a backslash escapes whatever follows — including the space that
+                // would otherwise end the token.
+                current.append(chars[i + 1]); sawChar = true; i += 2
             case " ", "\t":
                 if sawChar { tokens.append(current); current = ""; sawChar = false }
+                i += 1
             default:
-                current.append(c); sawChar = true
+                current.append(c); sawChar = true; i += 1
             }
         }
         if sawChar { tokens.append(current) }
         return tokens
+    }
+
+    // MARK: - Expansions
+
+    /// Whether a value is *entirely* one command substitution — `$(…)` or a backtick pair —
+    /// with nothing but whitespace around it.
+    ///
+    /// Such a value carries no text of its own. The words the user actually wrote live in the
+    /// substitution's input, which for the commit form agents emit —
+    /// `git commit -m "$(cat <<'EOF' … EOF)"` — is the heredoc ``stripHeredocs(_:)`` already
+    /// pulled aside. A caller that wants to *display* the value must look there instead, or it
+    /// renders the shell fragment `$(cat` as if it were the message.
+    ///
+    /// Text with a substitution merely embedded in it (`"Release $(cat VERSION)"`) is not
+    /// wholly a substitution — its literal part is still worth showing — so this returns false.
+    static func isWhollyCommandSubstitution(_ value: String) -> Bool {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.count >= 2, trimmed.hasPrefix("`"), trimmed.hasSuffix("`") { return true }
+        guard trimmed.hasPrefix("$("), trimmed.hasSuffix(")") else { return false }
+        // The closing paren must be the one that opened it — `$(a) $(b)` is two substitutions
+        // with text between them, not one value.
+        let chars = Array(trimmed)
+        var depth = 0
+        for (index, c) in chars.enumerated() {
+            if c == "(" { depth += 1 } else if c == ")" { depth -= 1 }
+            if depth == 0, c == ")" { return index == chars.count - 1 }
+        }
+        return false
     }
 
     // MARK: - Shell control flow

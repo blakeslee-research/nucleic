@@ -347,7 +347,16 @@ public enum GitCommandSummary {
     /// The raw commit message text: an inline `-m`/`--message` value, or the heredoc body
     /// when the commit reads its message from stdin (`-F -`). Nil when neither is present.
     private static func commitMessage(_ args: [String], heredoc: String?) -> String? {
-        if let inline = flagValue(args, short: "-m", long: "--message") { return inline }
+        if let inline = flagValue(args, short: "-m", long: "--message") {
+            // `git commit -m "$(cat <<'EOF' … EOF)"` — the form agents actually emit. The `-m`
+            // value is a substitution, not the message; the message is the heredoc it reads,
+            // which `stripHeredocs` has already set aside. Taking the value literally titles
+            // the commit `$(cat` and gives it a body of `)`.
+            guard ShellLexer.isWhollyCommandSubstitution(inline) else { return inline }
+            // A substitution with nothing to recover (`-m "$(date)"`) has no message to show,
+            // so fall through to the bare "Commit changes" rather than print the shell.
+            return heredoc
+        }
         if readsMessageFromStdin(args), let heredoc { return heredoc }
         return nil
     }
