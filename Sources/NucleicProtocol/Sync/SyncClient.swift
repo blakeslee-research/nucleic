@@ -141,6 +141,8 @@ public actor SyncClient {
     private let deviceKind: String?
     private let clientCaps: WireClientCapabilities?
     private let addresses: PeerAddresses?
+    private let protocolVersion: Int
+    private let wireDialect: HydrangeaWireDialect
 
     private var session: SecureSession?
     private var emit: AsyncStream<Event>.Continuation?
@@ -170,8 +172,10 @@ public actor SyncClient {
         pushTopic: String? = nil,
         releaseChannel: ReleaseChannel? = nil,
         deviceKind: String? = nil, clientCaps: WireClientCapabilities? = nil,
-        addresses: PeerAddresses? = nil
+        addresses: PeerAddresses? = nil,
+        protocolVersion: Int = SyncProtocol.defaultOutboundVersion
     ) {
+        precondition(SyncProtocol.supports(protocolVersion), "unsupported sync protocol version")
         self.channel = channel
         self.identity = identity
         self.hostStaticKey = hostStaticKey
@@ -185,6 +189,8 @@ public actor SyncClient {
         self.deviceKind = deviceKind
         self.clientCaps = clientCaps
         self.addresses = addresses
+        self.protocolVersion = protocolVersion
+        self.wireDialect = HydrangeaWireDialect(protocolVersion: protocolVersion)!
     }
 
     /// The session's static public key once established — pin this at pairing.
@@ -204,7 +210,7 @@ public actor SyncClient {
 
     public func send(_ msg: ClientMsg) {
         guard let session else { return }
-        if let frame = try? session.seal(msg) { channel.send(frame) }
+        if let frame = try? session.seal(msg, wireDialect: wireDialect) { channel.send(frame) }
     }
 
     public func disconnect() { keepaliveTask?.cancel(); keepaliveTask = nil; channel.close() }
@@ -290,7 +296,8 @@ public actor SyncClient {
         }
 
         // Plaintext preamble so the host routes to the right pattern.
-        let preamble = HandshakePreamble(mode: handshakeMode, deviceID: deviceID)
+        let preamble = HandshakePreamble(
+            protocolVersion: protocolVersion, mode: handshakeMode, deviceID: deviceID)
         channel.send(try CBOREncoder().encode(preamble))
 
         let driver = NoiseSession.makeInitiator(
@@ -308,6 +315,7 @@ public actor SyncClient {
 
     private func helloWelcome() async throws {
         let hello = Hello(
+            protocolVersion: protocolVersion,
             deviceID: deviceID, deviceLabel: deviceLabel,
             scopeClaim: scopeClaim, pushToken: pushToken, pushTopic: pushTopic,
             channel: releaseChannel,
@@ -318,6 +326,9 @@ public actor SyncClient {
         let msg = try session.open(HostMsg.self, from: frame)
         switch msg {
         case .welcome(let welcome):
+            guard welcome.protocolVersion == protocolVersion else {
+                throw WireError(code: .protocolVersion, message: "negotiated protocol mismatch")
+            }
             // Confirm the host's channel from this side too. The host has already gated the
             // hello, so an incompatible host normally replies with `.error` below; this also
             // covers a host that predates the host-side gate.

@@ -472,6 +472,15 @@ private enum EnvelopeKey: String, CodingKey {
     // Hydrangea lock verbs (HYDRANGEA_SHARDING §17.5). Pinned for the same reason.
     case hydrangeaLock = "carbonLock"
     case hydrangeaLockDecision = "carbonLockDecision"
+    // Version-2 payload keys. Decoders accept either family permanently; v2 encoders use these.
+    case hydrangeaFetchV2 = "hydrangeaFetch"
+    case hydrangeaHeadsV2 = "hydrangeaHeads"
+    case hydrangeaHeadV2 = "hydrangeaHead"
+    case hydrangeaBlobV2 = "hydrangeaBlob"
+    case hydrangeaUnavailableV2 = "hydrangeaUnavailable"
+    case hydrangeaAckV2 = "hydrangeaAck"
+    case hydrangeaLockV2 = "hydrangeaLock"
+    case hydrangeaLockDecisionV2 = "hydrangeaLockDecision"
     // Collapsed tool-call summaries (mesh session sync).
     case toolSummaries
     // Transcript revert/undo fan-out (a truncate-to-tip across the mesh).
@@ -617,16 +626,28 @@ extension ClientMsg: Codable {
             self = .fetchTranscript(try c.decode(TranscriptFetch.self, forKey: .fetch))
         case "fetchCarbonHeads":
             self = .fetchHydrangeaHeads(try c.decode(HydrangeaHeadsFetch.self, forKey: .hydrangeaFetch))
+        case "fetchHydrangeaHeads":
+            self = .fetchHydrangeaHeads(try c.decode(HydrangeaHeadsFetch.self, forKey: .hydrangeaFetchV2))
         case "fetchCarbonManifests":
             self = .fetchHydrangeaManifests(try c.decode(HydrangeaBlobsFetch.self, forKey: .hydrangeaFetch))
+        case "fetchHydrangeaManifests":
+            self = .fetchHydrangeaManifests(try c.decode(HydrangeaBlobsFetch.self, forKey: .hydrangeaFetchV2))
         case "fetchCarbonShards":
             self = .fetchHydrangeaShards(try c.decode(HydrangeaBlobsFetch.self, forKey: .hydrangeaFetch))
+        case "fetchHydrangeaShards":
+            self = .fetchHydrangeaShards(try c.decode(HydrangeaBlobsFetch.self, forKey: .hydrangeaFetchV2))
         case "carbonShardAck":
             self = .hydrangeaShardAck(try c.decode(HydrangeaShardAck.self, forKey: .hydrangeaAck))
+        case "hydrangeaShardAck":
+            self = .hydrangeaShardAck(try c.decode(HydrangeaShardAck.self, forKey: .hydrangeaAckV2))
         case "carbonLockAcquire":
             self = .hydrangeaLockAcquire(try c.decode(HydrangeaLockRequest.self, forKey: .hydrangeaLock))
+        case "hydrangeaLockAcquire":
+            self = .hydrangeaLockAcquire(try c.decode(HydrangeaLockRequest.self, forKey: .hydrangeaLockV2))
         case "carbonLockRelease":
             self = .hydrangeaLockRelease(try c.decode(HydrangeaLockRequest.self, forKey: .hydrangeaLock))
+        case "hydrangeaLockRelease":
+            self = .hydrangeaLockRelease(try c.decode(HydrangeaLockRequest.self, forKey: .hydrangeaLockV2))
         case "registerLiveActivity":
             self = .registerLiveActivity(
                 try c.decode(String.self, forKey: .pushToken),
@@ -680,6 +701,7 @@ extension ClientMsg: Codable {
 
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: EnvelopeKey.self)
+        let v2 = encoder.hydrangeaWireDialect == .v2
         switch self {
         case .hello(let h):
             try c.encode("hello", forKey: .t); try h.encode(to: encoder)
@@ -795,23 +817,23 @@ extension ClientMsg: Codable {
             try c.encode(id, forKey: .sessionID)
             try c.encode(deviceID, forKey: .deviceID)
         case .fetchHydrangeaHeads(let f):
-            try c.encode("fetchCarbonHeads", forKey: .t)
-            try c.encode(f, forKey: .hydrangeaFetch)
+            try c.encode(v2 ? "fetchHydrangeaHeads" : "fetchCarbonHeads", forKey: .t)
+            try c.encode(f, forKey: v2 ? .hydrangeaFetchV2 : .hydrangeaFetch)
         case .fetchHydrangeaManifests(let f):
-            try c.encode("fetchCarbonManifests", forKey: .t)
-            try c.encode(f, forKey: .hydrangeaFetch)
+            try c.encode(v2 ? "fetchHydrangeaManifests" : "fetchCarbonManifests", forKey: .t)
+            try c.encode(f, forKey: v2 ? .hydrangeaFetchV2 : .hydrangeaFetch)
         case .fetchHydrangeaShards(let f):
-            try c.encode("fetchCarbonShards", forKey: .t)
-            try c.encode(f, forKey: .hydrangeaFetch)
+            try c.encode(v2 ? "fetchHydrangeaShards" : "fetchCarbonShards", forKey: .t)
+            try c.encode(f, forKey: v2 ? .hydrangeaFetchV2 : .hydrangeaFetch)
         case .hydrangeaShardAck(let ack):
-            try c.encode("carbonShardAck", forKey: .t)
-            try c.encode(ack, forKey: .hydrangeaAck)
+            try c.encode(v2 ? "hydrangeaShardAck" : "carbonShardAck", forKey: .t)
+            try c.encode(ack, forKey: v2 ? .hydrangeaAckV2 : .hydrangeaAck)
         case .hydrangeaLockAcquire(let req):
-            try c.encode("carbonLockAcquire", forKey: .t)
-            try c.encode(req, forKey: .hydrangeaLock)
+            try c.encode(v2 ? "hydrangeaLockAcquire" : "carbonLockAcquire", forKey: .t)
+            try c.encode(req, forKey: v2 ? .hydrangeaLockV2 : .hydrangeaLock)
         case .hydrangeaLockRelease(let req):
-            try c.encode("carbonLockRelease", forKey: .t)
-            try c.encode(req, forKey: .hydrangeaLock)
+            try c.encode(v2 ? "hydrangeaLockRelease" : "carbonLockRelease", forKey: .t)
+            try c.encode(req, forKey: v2 ? .hydrangeaLockV2 : .hydrangeaLock)
         case .fetchTranscript(let f):
             try c.encode("fetchTranscript", forKey: .t); try c.encode(f, forKey: .fetch)
         case .registerLiveActivity(let token, let activityID):
@@ -909,23 +931,42 @@ extension HostMsg: Codable {
                 try c.decode(TranscriptUnavailable.self, forKey: .transcriptUnavailable))
         case "carbonHeads":
             self = .hydrangeaHeads(try c.decode(HydrangeaHeadsReply.self, forKey: .hydrangeaHeads))
+        case "hydrangeaHeads":
+            self = .hydrangeaHeads(try c.decode(HydrangeaHeadsReply.self, forKey: .hydrangeaHeadsV2))
         case "carbonHeadAdvanced":
             self = .hydrangeaHeadAdvanced(try c.decode(HydrangeaHead.self, forKey: .hydrangeaHead))
+        case "hydrangeaHeadAdvanced":
+            self = .hydrangeaHeadAdvanced(try c.decode(HydrangeaHead.self, forKey: .hydrangeaHeadV2))
         case "carbonManifestData":
             self = .hydrangeaManifestData(try c.decode(HydrangeaBlobData.self, forKey: .hydrangeaBlob))
+        case "hydrangeaManifestData":
+            self = .hydrangeaManifestData(try c.decode(HydrangeaBlobData.self, forKey: .hydrangeaBlobV2))
         case "carbonManifestUnavailable":
             self = .hydrangeaManifestUnavailable(
                 try c.decode(HydrangeaBlobUnavailable.self, forKey: .hydrangeaUnavailable))
+        case "hydrangeaManifestUnavailable":
+            self = .hydrangeaManifestUnavailable(
+                try c.decode(HydrangeaBlobUnavailable.self, forKey: .hydrangeaUnavailableV2))
         case "carbonShardData":
             self = .hydrangeaShardData(try c.decode(HydrangeaBlobData.self, forKey: .hydrangeaBlob))
+        case "hydrangeaShardData":
+            self = .hydrangeaShardData(try c.decode(HydrangeaBlobData.self, forKey: .hydrangeaBlobV2))
         case "carbonShardUnavailable":
             self = .hydrangeaShardUnavailable(
                 try c.decode(HydrangeaBlobUnavailable.self, forKey: .hydrangeaUnavailable))
+        case "hydrangeaShardUnavailable":
+            self = .hydrangeaShardUnavailable(
+                try c.decode(HydrangeaBlobUnavailable.self, forKey: .hydrangeaUnavailableV2))
         case "carbonLockDecision":
             self = .hydrangeaLockDecision(
                 try c.decode(HydrangeaLockDecisionMsg.self, forKey: .hydrangeaLockDecision))
+        case "hydrangeaLockDecision":
+            self = .hydrangeaLockDecision(
+                try c.decode(HydrangeaLockDecisionMsg.self, forKey: .hydrangeaLockDecisionV2))
         case "carbonLockLedgerAdvanced":
             self = .hydrangeaLockLedgerAdvanced(try c.decode(HydrangeaHead.self, forKey: .hydrangeaHead))
+        case "hydrangeaLockLedgerAdvanced":
+            self = .hydrangeaLockLedgerAdvanced(try c.decode(HydrangeaHead.self, forKey: .hydrangeaHeadV2))
         case "toolSummaries":
             self = .toolSummaries(try c.decode(ToolSummaryBatch.self, forKey: .toolSummaries))
         case "transcriptReverted":
@@ -987,6 +1028,7 @@ extension HostMsg: Codable {
 
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: EnvelopeKey.self)
+        let v2 = encoder.hydrangeaWireDialect == .v2
         switch self {
         case .welcome(let w):
             try c.encode("welcome", forKey: .t); try w.encode(to: encoder)
@@ -1021,29 +1063,29 @@ extension HostMsg: Codable {
         case .transferChunkAck(let ack):
             try c.encode("transferChunkAck", forKey: .t); try c.encode(ack, forKey: .ack)
         case .hydrangeaHeads(let reply):
-            try c.encode("carbonHeads", forKey: .t)
-            try c.encode(reply, forKey: .hydrangeaHeads)
+            try c.encode(v2 ? "hydrangeaHeads" : "carbonHeads", forKey: .t)
+            try c.encode(reply, forKey: v2 ? .hydrangeaHeadsV2 : .hydrangeaHeads)
         case .hydrangeaHeadAdvanced(let head):
-            try c.encode("carbonHeadAdvanced", forKey: .t)
-            try c.encode(head, forKey: .hydrangeaHead)
+            try c.encode(v2 ? "hydrangeaHeadAdvanced" : "carbonHeadAdvanced", forKey: .t)
+            try c.encode(head, forKey: v2 ? .hydrangeaHeadV2 : .hydrangeaHead)
         case .hydrangeaManifestData(let data):
-            try c.encode("carbonManifestData", forKey: .t)
-            try c.encode(data, forKey: .hydrangeaBlob)
+            try c.encode(v2 ? "hydrangeaManifestData" : "carbonManifestData", forKey: .t)
+            try c.encode(data, forKey: v2 ? .hydrangeaBlobV2 : .hydrangeaBlob)
         case .hydrangeaManifestUnavailable(let un):
-            try c.encode("carbonManifestUnavailable", forKey: .t)
-            try c.encode(un, forKey: .hydrangeaUnavailable)
+            try c.encode(v2 ? "hydrangeaManifestUnavailable" : "carbonManifestUnavailable", forKey: .t)
+            try c.encode(un, forKey: v2 ? .hydrangeaUnavailableV2 : .hydrangeaUnavailable)
         case .hydrangeaShardData(let data):
-            try c.encode("carbonShardData", forKey: .t)
-            try c.encode(data, forKey: .hydrangeaBlob)
+            try c.encode(v2 ? "hydrangeaShardData" : "carbonShardData", forKey: .t)
+            try c.encode(data, forKey: v2 ? .hydrangeaBlobV2 : .hydrangeaBlob)
         case .hydrangeaShardUnavailable(let un):
-            try c.encode("carbonShardUnavailable", forKey: .t)
-            try c.encode(un, forKey: .hydrangeaUnavailable)
+            try c.encode(v2 ? "hydrangeaShardUnavailable" : "carbonShardUnavailable", forKey: .t)
+            try c.encode(un, forKey: v2 ? .hydrangeaUnavailableV2 : .hydrangeaUnavailable)
         case .hydrangeaLockDecision(let decision):
-            try c.encode("carbonLockDecision", forKey: .t)
-            try c.encode(decision, forKey: .hydrangeaLockDecision)
+            try c.encode(v2 ? "hydrangeaLockDecision" : "carbonLockDecision", forKey: .t)
+            try c.encode(decision, forKey: v2 ? .hydrangeaLockDecisionV2 : .hydrangeaLockDecision)
         case .hydrangeaLockLedgerAdvanced(let head):
-            try c.encode("carbonLockLedgerAdvanced", forKey: .t)
-            try c.encode(head, forKey: .hydrangeaHead)
+            try c.encode(v2 ? "hydrangeaLockLedgerAdvanced" : "carbonLockLedgerAdvanced", forKey: .t)
+            try c.encode(head, forKey: v2 ? .hydrangeaHeadV2 : .hydrangeaHead)
         case .transcriptChunk(let chunk):
             try c.encode("transcriptChunk", forKey: .t)
             try c.encode(chunk, forKey: .transcriptChunk)

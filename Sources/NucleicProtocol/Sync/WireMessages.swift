@@ -9,8 +9,18 @@ import Foundation
 /// bytes-moving layer swaps. Encoded as CBOR inside an encrypted `Frame`.
 
 public enum SyncProtocol {
-    /// Bumped on any breaking change to the message set; `hello`/`welcome` exchange it.
-    public static let version = 1
+    /// Highest version this build understands. Version 2 introduces the negotiated
+    /// `hydrangea*` dialect while retaining permanent v1 decode support.
+    public static let version = HydrangeaWireDialect.v2.rawValue
+    public static let legacyVersion = HydrangeaWireDialect.v1.rawValue
+
+    /// Pre-cutover default. The Phase-8 fleet gate changes callers to prefer v2 only after every
+    /// supported release channel can reconnect and decode both dialects.
+    public static let defaultOutboundVersion = legacyVersion
+
+    public static func supports(_ version: Int) -> Bool {
+        HydrangeaWireDialect(protocolVersion: version) != nil
+    }
 }
 
 /// What a paired device may do (SYNC §1.5). v1 iPhone is granted `approve`. Ordered so the
@@ -336,6 +346,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         case canTransferOnRequest
         // Pinned to its pre-Hydrangea spelling — hosts already advertise this key.
         case canServeHydrangea = "canServeCarbon"
+        case canServeHydrangeaV2 = "canServeHydrangea"
         case canMarkSessionDone
         case canRouteIntelligence
     }
@@ -385,12 +396,47 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
             try c.decodeIfPresent(Bool.self, forKey: .canResolveProcessStall) ?? false
         self.canTransferOnRequest =
             try c.decodeIfPresent(Bool.self, forKey: .canTransferOnRequest) ?? false
-        self.canServeHydrangea =
-            try c.decodeIfPresent(Bool.self, forKey: .canServeHydrangea) ?? false
+        self.canServeHydrangea = try c.decodeIfPresent(Bool.self, forKey: .canServeHydrangeaV2)
+            ?? c.decodeIfPresent(Bool.self, forKey: .canServeHydrangea)
+            ?? false
         self.canMarkSessionDone =
             try c.decodeIfPresent(Bool.self, forKey: .canMarkSessionDone) ?? false
         self.canRouteIntelligence =
             try c.decodeIfPresent(Bool.self, forKey: .canRouteIntelligence) ?? false
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(canModifyToolInput, forKey: .canModifyToolInput)
+        try c.encode(allowAlwaysScopes, forKey: .allowAlwaysScopes)
+        try c.encode(canFetchDiff, forKey: .canFetchDiff)
+        try c.encode(canListPeers, forKey: .canListPeers)
+        try c.encode(canUpdateAddresses, forKey: .canUpdateAddresses)
+        try c.encode(canReceiveSessionTransfer, forKey: .canReceiveSessionTransfer)
+        try c.encode(canSyncRoster, forKey: .canSyncRoster)
+        try c.encode(canSyncTranscripts, forKey: .canSyncTranscripts)
+        try c.encode(canPushLiveActivity, forKey: .canPushLiveActivity)
+        try c.encode(canPushToStartLiveActivity, forKey: .canPushToStartLiveActivity)
+        try c.encode(canMintPairingCode, forKey: .canMintPairingCode)
+        try c.encode(canReceiveForegroundState, forKey: .canReceiveForegroundState)
+        try c.encode(canDelegateIntelligence, forKey: .canDelegateIntelligence)
+        try c.encode(canReceiveSealedCredentials, forKey: .canReceiveSealedCredentials)
+        try c.encode(canCreateProjects, forKey: .canCreateProjects)
+        try c.encode(canCast, forKey: .canCast)
+        try c.encode(canStreamComposer, forKey: .canStreamComposer)
+        try c.encode(canAcknowledgeDispatch, forKey: .canAcknowledgeDispatch)
+        try c.encode(canSyncSettings, forKey: .canSyncSettings)
+        try c.encode(canDirectConnect, forKey: .canDirectConnect)
+        try c.encode(canBrokerAgentLogin, forKey: .canBrokerAgentLogin)
+        try c.encode(canRevokeCredentials, forKey: .canRevokeCredentials)
+        try c.encode(canResolveProcessStall, forKey: .canResolveProcessStall)
+        try c.encode(canTransferOnRequest, forKey: .canTransferOnRequest)
+        try c.encode(canServeHydrangea, forKey: .canServeHydrangea)
+        if encoder.hydrangeaWireDialect == .v2 {
+            try c.encode(canServeHydrangea, forKey: .canServeHydrangeaV2)
+        }
+        try c.encode(canMarkSessionDone, forKey: .canMarkSessionDone)
+        try c.encode(canRouteIntelligence, forKey: .canRouteIntelligence)
     }
 }
 

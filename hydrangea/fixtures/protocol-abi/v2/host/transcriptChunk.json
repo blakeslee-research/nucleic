@@ -1,0 +1,1 @@
+{"t":"transcriptChunk","transcriptChunk":{"batchIndex":0,"events":[{"at":1234.5,"backend":"claudeCode","kind":{"isPartial":false,"messageID":"message-1","text":"hello","type":"assistantText"},"nativeType":"assistant","seq":7,"sessionID":"session-1"}],"requestID":"request-1","sessionID":"session-1"}}

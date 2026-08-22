@@ -1471,6 +1471,22 @@ through. Under this design v1 decode is permanent, so v1 fixtures are permanent 
    §7.1 reviews are resolved. The original `carbon/` bytes and v1 key schedule remain available
    throughout rollback support.
 
+**Pre-cutover status (executed 2026-08-22, activation deliberately not started).** The first
+compatibility-only slice of step 1 is now present. `SyncProtocol.version` reports the highest
+supported dialect (2), while `defaultOutboundVersion`, pairing payloads, and Bonjour discovery
+remain pinned to v1. Hosts accept v1 or v2 and bind the selected dialect before application frames;
+clients can explicitly select either dialect. Envelope and capability decoders accept both names
+unconditionally, while per-session encoders emit `carbon*`/legacy capability keys for v1 and
+`hydrangea*` plus dual capability keys for v2. The permanent 234-file v1 corpus is byte-unchanged,
+and a parallel 234-file v2 corpus pins the dormant dialect. An explicit v2 host/client handshake
+and message exchange passes end to end.
+
+This is not the Phase 8 cutover. Before v2 becomes the outbound default, step 1 still requires the
+v2-rejection → v1 redial path, its release-channel fleet gate, and the independently reviewed
+crypto-marker/local dual-read/dual-write machinery and kill switches. The coupled
+`StartChatRequest` decisions in §7.2 also remain open. Until those land, ordinary production
+connections continue to emit v1.
+
 ### 7.5 Rollback stance
 
 Every activation is individually reversible: decode-both stays, old Keychain entries and old
@@ -1549,7 +1565,7 @@ gate at `tools/hydrangea-convergence/` encodes that file-level mapping and enfor
 "which side owns this file" is checked by CI rather than remembered.
 
 Phase 7 does not narrow that carve-out: the runner-pool account remains a byte-pinned sentinel with
-no persistence source ID until Phase 11. The gate now maps 274 shared source/test/fixture pairs —
+no persistence source ID until Phase 11. The gate now maps 275 shared source/test/fixture pairs —
 including the complete round-trip source twin and both raw marker-fixture twins — with 10
 documented exclusions. Fixture pairs compare raw bytes; the normalizer never rewrites their JSON.
 

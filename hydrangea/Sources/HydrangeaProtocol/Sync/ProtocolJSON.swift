@@ -34,8 +34,9 @@ import Foundation
 public enum ProtocolJSON {
     /// The pinned encoder. A fresh instance per call: `JSONEncoder` is a class, and handing the
     /// same one to concurrent DLL threads is not worth the microseconds it would save.
-    public static func makeEncoder() -> JSONEncoder {
+    public static func makeEncoder(wireDialect: HydrangeaWireDialect = .v1) -> JSONEncoder {
         let encoder = JSONEncoder()
+        encoder.userInfo[.hydrangeaWireDialect] = wireDialect
         encoder.keyEncodingStrategy = .useDefaultKeys
         encoder.dateEncodingStrategy = .deferredToDate
         encoder.dataEncodingStrategy = .base64
@@ -56,8 +57,10 @@ public enum ProtocolJSON {
         return decoder
     }
 
-    public static func encode<T: Encodable>(_ value: T) throws -> Data {
-        try makeEncoder().encode(value)
+    public static func encode<T: Encodable>(
+        _ value: T, wireDialect: HydrangeaWireDialect = .v1
+    ) throws -> Data {
+        try makeEncoder(wireDialect: wireDialect).encode(value)
     }
 
     public static func decode<T: Decodable>(_ type: T.Type, from json: Data) throws -> T {
@@ -88,6 +91,12 @@ public enum ProtocolJSON {
 /// disagree with the wire.
 extension ProtocolJSON {
     public static func tag(of msg: ClientMsg) -> String {
+        tag(of: msg, wireDialect: .v1)
+    }
+
+    public static func tag(
+        of msg: ClientMsg, wireDialect: HydrangeaWireDialect
+    ) -> String {
         switch msg {
         case .hello: "hello"
         case .listSessions: "listSessions"
@@ -127,12 +136,17 @@ extension ProtocolJSON {
         case .transferCancel: "transferCancel"
         case .requestSessionTransfer: "requestSessionTransfer"
         case .fetchTranscript: "fetchTranscript"
-        case .fetchHydrangeaHeads: "fetchCarbonHeads"
-        case .fetchHydrangeaManifests: "fetchCarbonManifests"
-        case .fetchHydrangeaShards: "fetchCarbonShards"
-        case .hydrangeaShardAck: "carbonShardAck"
-        case .hydrangeaLockAcquire: "carbonLockAcquire"
-        case .hydrangeaLockRelease: "carbonLockRelease"
+        case .fetchHydrangeaHeads:
+            wireDialect == .v2 ? "fetchHydrangeaHeads" : "fetchCarbonHeads"
+        case .fetchHydrangeaManifests:
+            wireDialect == .v2 ? "fetchHydrangeaManifests" : "fetchCarbonManifests"
+        case .fetchHydrangeaShards:
+            wireDialect == .v2 ? "fetchHydrangeaShards" : "fetchCarbonShards"
+        case .hydrangeaShardAck: wireDialect == .v2 ? "hydrangeaShardAck" : "carbonShardAck"
+        case .hydrangeaLockAcquire:
+            wireDialect == .v2 ? "hydrangeaLockAcquire" : "carbonLockAcquire"
+        case .hydrangeaLockRelease:
+            wireDialect == .v2 ? "hydrangeaLockRelease" : "carbonLockRelease"
         case .registerLiveActivity: "registerLiveActivity"
         case .endLiveActivity: "endLiveActivity"
         case .registerPushToStartToken: "registerPushToStartToken"
@@ -158,6 +172,10 @@ extension ProtocolJSON {
     }
 
     public static func tag(of msg: HostMsg) -> String {
+        tag(of: msg, wireDialect: .v1)
+    }
+
+    public static func tag(of msg: HostMsg, wireDialect: HydrangeaWireDialect) -> String {
         switch msg {
         case .welcome: "welcome"
         case .sessionList: "sessionList"
@@ -181,14 +199,21 @@ extension ProtocolJSON {
         // the protocol-ABI corpus keys fixtures by the actual discriminator C# receives.
         case .transcriptFetchComplete: "transcriptComplete"
         case .transcriptUnavailable: "transcriptUnavailable"
-        case .hydrangeaHeads: "carbonHeads"
-        case .hydrangeaHeadAdvanced: "carbonHeadAdvanced"
-        case .hydrangeaManifestData: "carbonManifestData"
-        case .hydrangeaManifestUnavailable: "carbonManifestUnavailable"
-        case .hydrangeaShardData: "carbonShardData"
-        case .hydrangeaShardUnavailable: "carbonShardUnavailable"
-        case .hydrangeaLockDecision: "carbonLockDecision"
-        case .hydrangeaLockLedgerAdvanced: "carbonLockLedgerAdvanced"
+        case .hydrangeaHeads: wireDialect == .v2 ? "hydrangeaHeads" : "carbonHeads"
+        case .hydrangeaHeadAdvanced:
+            wireDialect == .v2 ? "hydrangeaHeadAdvanced" : "carbonHeadAdvanced"
+        case .hydrangeaManifestData:
+            wireDialect == .v2 ? "hydrangeaManifestData" : "carbonManifestData"
+        case .hydrangeaManifestUnavailable:
+            wireDialect == .v2 ? "hydrangeaManifestUnavailable" : "carbonManifestUnavailable"
+        case .hydrangeaShardData:
+            wireDialect == .v2 ? "hydrangeaShardData" : "carbonShardData"
+        case .hydrangeaShardUnavailable:
+            wireDialect == .v2 ? "hydrangeaShardUnavailable" : "carbonShardUnavailable"
+        case .hydrangeaLockDecision:
+            wireDialect == .v2 ? "hydrangeaLockDecision" : "carbonLockDecision"
+        case .hydrangeaLockLedgerAdvanced:
+            wireDialect == .v2 ? "hydrangeaLockLedgerAdvanced" : "carbonLockLedgerAdvanced"
         case .toolSummaries: "toolSummaries"
         case .transcriptReverted: "transcriptReverted"
         case .relayMembership: "relayMembership"

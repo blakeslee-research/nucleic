@@ -22,9 +22,22 @@ import Testing
         #expect(decoded.tailnetPort == 43_753)
     }
 
+    @Test func pairingPayloadDefaultsToPreCutoverVersionButAcceptsV2() throws {
+        let defaultPayload = PairingPayload(
+            hostName: "Mac", hostStaticKey: key, pairingSecret: secret)
+        #expect(defaultPayload.protocolVersion == SyncProtocol.defaultOutboundVersion)
+        #expect(defaultPayload.protocolVersion == SyncProtocol.legacyVersion)
+
+        let v2Payload = PairingPayload(
+            protocolVersion: SyncProtocol.version,
+            hostName: "Mac", hostStaticKey: key, pairingSecret: secret)
+        #expect(SyncProtocol.supports(v2Payload.protocolVersion))
+        #expect(try PairingPayload(qrString: v2Payload.qrString()) == v2Payload)
+    }
+
     /// The exact wire shape hosts encoded before transports existed.
     private struct LegacyPayload: Codable {
-        var protocolVersion = SyncProtocol.version
+        var protocolVersion = SyncProtocol.legacyVersion
         let hostName: String
         let hostStaticKey: Data
         let pairingSecret: Data

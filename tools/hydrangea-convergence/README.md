@@ -51,7 +51,7 @@ two trees at runtime. Its current shared mappings are:
 
 | Hydrangea | Monorepo | Files |
 | --- | --- | ---: |
-| `Sources/HydrangeaProtocol` | `Sources/NucleicProtocol` | 69 |
+| `Sources/HydrangeaProtocol` | `Sources/NucleicProtocol` | 70 |
 | `Sources/HydrangeaTailnet` | `Sources/NucleicTailnet` | 4 |
 | `Tests/HydrangeaProtocolTests` | `Tests/NucleicProtocolTests` | 32 |
 | `Sources/HydrangeaCore` | `Sources/NucleicCore/Hydrangea` | 14 |
@@ -65,7 +65,7 @@ two trees at runtime. Its current shared mappings are:
 | `Tests/HydrangeaTransferTests` | 4 explicitly scoped files from `Tests/NucleicCoreTests` | 4 |
 | `Sources/HydrangeaNode` | `Sources/NucleicCore/Node` | 35 |
 | `Tests/HydrangeaNodeTests` | `Tests/NucleicHydrangeaTests/Node` | 24 |
-| **Total** |  | **274 (currently; checker summary authoritative)** |
+| **Total** |  | **275 (currently; checker summary authoritative)** |
 
 The mesh source root has 27 mapped files: 20 files with the common `Sync` root and seven relocated
 verbatim Support helpers. Its four monorepo-side ignores are the Phase 1 files that deliberately

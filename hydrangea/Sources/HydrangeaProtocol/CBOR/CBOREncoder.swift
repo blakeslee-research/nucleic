@@ -5,10 +5,16 @@ import Foundation
 /// as their `Codable` default (a `Double` seconds-since-reference) — both peers use this
 /// codec, so no date-strategy negotiation is needed.
 public struct CBOREncoder: Sendable {
-    public init() {}
+    public let wireDialect: HydrangeaWireDialect
+
+    /// Defaults to v1 so ordinary encoding and the frozen v1 ABI corpus remain byte-identical.
+    /// Network sessions pass their negotiated dialect explicitly.
+    public init(wireDialect: HydrangeaWireDialect = .v1) {
+        self.wireDialect = wireDialect
+    }
 
     public func encode<T: Encodable>(_ value: T) throws -> Data {
-        let encoder = _CBOREncoder(codingPath: [])
+        let encoder = _CBOREncoder(codingPath: [], wireDialect: wireDialect)
         try value.encode(to: encoder)
         return Data(encoder.finalValue().serialized())
     }
@@ -35,10 +41,14 @@ private enum Node {
 
 private final class _CBOREncoder: Encoder {
     var codingPath: [CodingKey]
-    let userInfo: [CodingUserInfoKey: Any] = [:]
+    let wireDialect: HydrangeaWireDialect
+    var userInfo: [CodingUserInfoKey: Any] { [.hydrangeaWireDialect: wireDialect] }
     var root: Node?
 
-    init(codingPath: [CodingKey]) { self.codingPath = codingPath }
+    init(codingPath: [CodingKey], wireDialect: HydrangeaWireDialect) {
+        self.codingPath = codingPath
+        self.wireDialect = wireDialect
+    }
 
     func finalValue() -> CBORValue { (root ?? .value(.null)).resolve() }
 
@@ -46,27 +56,32 @@ private final class _CBOREncoder: Encoder {
         let map: RefMap
         if case .map(let existing) = root { map = existing }
         else { map = RefMap(); root = .map(map) }
-        return KeyedEncodingContainer(CBORKeyedContainer<Key>(codingPath: codingPath, map: map))
+        return KeyedEncodingContainer(CBORKeyedContainer<Key>(
+            codingPath: codingPath, map: map, wireDialect: wireDialect))
     }
 
     func unkeyedContainer() -> UnkeyedEncodingContainer {
         let arr: RefArray
         if case .array(let existing) = root { arr = existing }
         else { arr = RefArray(); root = .array(arr) }
-        return CBORUnkeyedContainer(codingPath: codingPath, array: arr)
+        return CBORUnkeyedContainer(
+            codingPath: codingPath, array: arr, wireDialect: wireDialect)
     }
 
     func singleValueContainer() -> SingleValueEncodingContainer {
-        CBORSingleValueContainer(codingPath: codingPath) { [weak self] node in
-            self?.root = node
-        }
+        CBORSingleValueContainer(
+            codingPath: codingPath,
+            sink: { [weak self] node in self?.root = node },
+            wireDialect: wireDialect)
     }
 }
 
 // Encode a nested Encodable into a fresh sub-encoder and return its built node.
-private func encodeChild(_ value: Encodable, codingPath: [CodingKey]) throws -> Node {
+private func encodeChild(
+    _ value: Encodable, codingPath: [CodingKey], wireDialect: HydrangeaWireDialect
+) throws -> Node {
     if let json = boxPrimitive(value) { return .value(json) }
-    let sub = _CBOREncoder(codingPath: codingPath)
+    let sub = _CBOREncoder(codingPath: codingPath, wireDialect: wireDialect)
     try value.encode(to: sub)
     return sub.root ?? .value(.null)
 }
@@ -101,6 +116,7 @@ private func intNode(_ v: Int64) -> CBORValue {
 private struct CBORKeyedContainer<Key: CodingKey>: KeyedEncodingContainerProtocol {
     var codingPath: [CodingKey]
     let map: RefMap
+    let wireDialect: HydrangeaWireDialect
 
     private func store(_ node: Node, _ key: Key) {
         if map.items[key.stringValue] == nil { map.order.append(key.stringValue) }
@@ -124,7 +140,8 @@ private struct CBORKeyedContainer<Key: CodingKey>: KeyedEncodingContainerProtoco
     mutating func encode(_ value: UInt64, forKey key: Key) throws { store(.value(.unsigned(value)), key) }
 
     mutating func encode<T: Encodable>(_ value: T, forKey key: Key) throws {
-        store(try encodeChild(value, codingPath: codingPath + [key]), key)
+        store(try encodeChild(
+            value, codingPath: codingPath + [key], wireDialect: wireDialect), key)
     }
 
     mutating func nestedContainer<NestedKey: CodingKey>(
@@ -133,17 +150,23 @@ private struct CBORKeyedContainer<Key: CodingKey>: KeyedEncodingContainerProtoco
         let child = RefMap()
         store(.map(child), key)
         return KeyedEncodingContainer(
-            CBORKeyedContainer<NestedKey>(codingPath: codingPath + [key], map: child))
+            CBORKeyedContainer<NestedKey>(
+                codingPath: codingPath + [key], map: child, wireDialect: wireDialect))
     }
 
     mutating func nestedUnkeyedContainer(forKey key: Key) -> UnkeyedEncodingContainer {
         let child = RefArray()
         store(.array(child), key)
-        return CBORUnkeyedContainer(codingPath: codingPath + [key], array: child)
+        return CBORUnkeyedContainer(
+            codingPath: codingPath + [key], array: child, wireDialect: wireDialect)
     }
 
-    mutating func superEncoder() -> Encoder { _CBOREncoder(codingPath: codingPath) }
-    mutating func superEncoder(forKey key: Key) -> Encoder { _CBOREncoder(codingPath: codingPath + [key]) }
+    mutating func superEncoder() -> Encoder {
+        _CBOREncoder(codingPath: codingPath, wireDialect: wireDialect)
+    }
+    mutating func superEncoder(forKey key: Key) -> Encoder {
+        _CBOREncoder(codingPath: codingPath + [key], wireDialect: wireDialect)
+    }
 }
 
 // MARK: - Unkeyed
@@ -151,6 +174,7 @@ private struct CBORKeyedContainer<Key: CodingKey>: KeyedEncodingContainerProtoco
 private struct CBORUnkeyedContainer: UnkeyedEncodingContainer {
     var codingPath: [CodingKey]
     let array: RefArray
+    let wireDialect: HydrangeaWireDialect
     var count: Int { array.items.count }
 
     mutating func encodeNil() throws { array.items.append(.value(.null)) }
@@ -170,7 +194,8 @@ private struct CBORUnkeyedContainer: UnkeyedEncodingContainer {
     mutating func encode(_ value: UInt64) throws { array.items.append(.value(.unsigned(value))) }
 
     mutating func encode<T: Encodable>(_ value: T) throws {
-        array.items.append(try encodeChild(value, codingPath: codingPath))
+        array.items.append(try encodeChild(
+            value, codingPath: codingPath, wireDialect: wireDialect))
     }
 
     mutating func nestedContainer<NestedKey: CodingKey>(
@@ -179,16 +204,20 @@ private struct CBORUnkeyedContainer: UnkeyedEncodingContainer {
         let child = RefMap()
         array.items.append(.map(child))
         return KeyedEncodingContainer(
-            CBORKeyedContainer<NestedKey>(codingPath: codingPath, map: child))
+            CBORKeyedContainer<NestedKey>(
+                codingPath: codingPath, map: child, wireDialect: wireDialect))
     }
 
     mutating func nestedUnkeyedContainer() -> UnkeyedEncodingContainer {
         let child = RefArray()
         array.items.append(.array(child))
-        return CBORUnkeyedContainer(codingPath: codingPath, array: child)
+        return CBORUnkeyedContainer(
+            codingPath: codingPath, array: child, wireDialect: wireDialect)
     }
 
-    mutating func superEncoder() -> Encoder { _CBOREncoder(codingPath: codingPath) }
+    mutating func superEncoder() -> Encoder {
+        _CBOREncoder(codingPath: codingPath, wireDialect: wireDialect)
+    }
 }
 
 // MARK: - Single value
@@ -196,6 +225,7 @@ private struct CBORUnkeyedContainer: UnkeyedEncodingContainer {
 private struct CBORSingleValueContainer: SingleValueEncodingContainer {
     var codingPath: [CodingKey]
     let sink: (Node) -> Void
+    let wireDialect: HydrangeaWireDialect
 
     mutating func encodeNil() throws { sink(.value(.null)) }
     mutating func encode(_ value: Bool) throws { sink(.value(.bool(value))) }
@@ -214,6 +244,6 @@ private struct CBORSingleValueContainer: SingleValueEncodingContainer {
     mutating func encode(_ value: UInt64) throws { sink(.value(.unsigned(value))) }
 
     mutating func encode<T: Encodable>(_ value: T) throws {
-        sink(try encodeChild(value, codingPath: codingPath))
+        sink(try encodeChild(value, codingPath: codingPath, wireDialect: wireDialect))
     }
 }

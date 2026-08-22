@@ -13,8 +13,8 @@ import Foundation
 /// cases (forward-compatible `.unknown` fallback) that also surface as `SyncClient.Event`s so a
 /// requester receiving them as a client can observe them.
 ///
-/// The fetch protocol has its own format version, independent of `SyncProtocol.version` (which
-/// stays 1): a holder replies `unsupportedFormat` to a request it can't handle.
+/// The fetch protocol has its own format version, independent of the negotiated `SyncProtocol`
+/// wire dialect: a holder replies `unsupportedFormat` to a request it can't handle.
 public enum TranscriptSyncFormat {
     public static let version = 1
 }

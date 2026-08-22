@@ -81,6 +81,7 @@ PROTOCOL_FILES = (
     "Sync/TranscriptSyncMessages.swift",
     "Sync/TransferMessages.swift",
     "Sync/WireMessages.swift",
+    "Sync/WireDialect.swift",
     "Telemetry/Heartbeat.swift",
     "TokenCount.swift",
     "WindowsEnvironment.swift",
@@ -1271,7 +1272,7 @@ PINNED_FILE_DIFFERENCES = {
 }
 
 EXPECTED_GROUP_COUNTS = {
-    "protocol sources": 69,
+    "protocol sources": 70,
     "tailnet sources": 4,
     "protocol tests": 32,
     "core sources": 14,

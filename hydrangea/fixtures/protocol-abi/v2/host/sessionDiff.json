@@ -1,0 +1,1 @@
+{"files":[{"added":2,"path":"Sources/App.swift","removed":3,"status":"modified"}],"patch":"diff --git a/Sources/App.swift b/Sources/App.swift\n","sessionID":"session-1","stat":{"added":2,"filesChanged":1,"removed":3},"t":"sessionDiff","truncated":false}

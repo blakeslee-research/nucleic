@@ -178,6 +178,7 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         case canDirectConnect
         // Pinned to its pre-Hydrangea spelling — peers already advertise this key.
         case canMirrorHydrangea = "canMirrorCarbon"
+        case canMirrorHydrangeaV2 = "canMirrorHydrangea"
         case alwaysOn
     }
     public init(from decoder: Decoder) throws {
@@ -192,8 +193,27 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
             try c.decodeIfPresent(IntelligenceWorkerProfile.self, forKey: .intelligenceProfile)
         self.canCast = try c.decodeIfPresent(Bool.self, forKey: .canCast) ?? false
         self.canDirectConnect = try c.decodeIfPresent(Bool.self, forKey: .canDirectConnect) ?? false
-        self.canMirrorHydrangea = try c.decodeIfPresent(Bool.self, forKey: .canMirrorHydrangea) ?? false
+        self.canMirrorHydrangea = try c.decodeIfPresent(Bool.self, forKey: .canMirrorHydrangeaV2)
+            ?? c.decodeIfPresent(Bool.self, forKey: .canMirrorHydrangea)
+            ?? false
         self.alwaysOn = try c.decodeIfPresent(Bool.self, forKey: .alwaysOn) ?? false
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(mesh, forKey: .mesh)
+        try c.encode(canHost, forKey: .canHost)
+        try c.encode(canRunAgents, forKey: .canRunAgents)
+        try c.encode(canSyncRoster, forKey: .canSyncRoster)
+        try c.encode(canProvideIntelligence, forKey: .canProvideIntelligence)
+        try c.encodeIfPresent(intelligenceProfile, forKey: .intelligenceProfile)
+        try c.encode(canCast, forKey: .canCast)
+        try c.encode(canDirectConnect, forKey: .canDirectConnect)
+        try c.encode(canMirrorHydrangea, forKey: .canMirrorHydrangea)
+        if encoder.hydrangeaWireDialect == .v2 {
+            try c.encode(canMirrorHydrangea, forKey: .canMirrorHydrangeaV2)
+        }
+        try c.encode(alwaysOn, forKey: .alwaysOn)
     }
 }
 

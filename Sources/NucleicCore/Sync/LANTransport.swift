@@ -33,7 +33,10 @@ public final class LANListener: SyncListener, @unchecked Sendable {
         let listener = try Self.bind(preferredPort)
         self.listener = listener
 
-        let txt = NWTXTRecord(["fp": fingerprint, "v": String(SyncProtocol.version)])
+        let txt = NWTXTRecord([
+            "fp": fingerprint,
+            "v": String(SyncProtocol.defaultOutboundVersion),
+        ])
         listener.service = NWListener.Service(type: Self.serviceType, txtRecord: txt)
 
         let stream = AsyncStream<any FrameChannel> { continuation in

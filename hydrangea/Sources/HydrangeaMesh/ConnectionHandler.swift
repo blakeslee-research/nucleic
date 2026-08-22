@@ -18,6 +18,8 @@ actor ConnectionHandler {
     private weak var host: SyncHost?
 
     private var session: SecureSession?
+    private var protocolVersion = SyncProtocol.legacyVersion
+    private var wireDialect: HydrangeaWireDialect = .v1
     private var deviceID = ""
     private var grantedScope: DeviceScope = .approve
     /// What kind of device the authenticated peer is (mesh P4/P5). Recorded at hello so the
@@ -206,9 +208,11 @@ actor ConnectionHandler {
     private func handshake() async throws -> SecureSession {
         guard let preFrame = await nextFrame() else { throw SyncTransportError.connectionClosed }
         let preamble = try CBORDecoder().decode(HandshakePreamble.self, from: preFrame)
-        guard preamble.protocolVersion == SyncProtocol.version else {
+        guard let dialect = HydrangeaWireDialect(protocolVersion: preamble.protocolVersion) else {
             throw WireError(code: .protocolVersion, message: "handshake protocol mismatch")
         }
+        protocolVersion = preamble.protocolVersion
+        wireDialect = dialect
         deviceID = preamble.deviceID
 
         let driver: HandshakeDriver
@@ -253,7 +257,7 @@ actor ConnectionHandler {
         guard case .hello(let hello) = msg else {
             throw WireError(code: .malformed, message: "expected hello")
         }
-        guard hello.protocolVersion == SyncProtocol.version else {
+        guard hello.protocolVersion == protocolVersion else {
             throw WireError(code: .protocolVersion, message: "protocol mismatch")
         }
         // Channel gate: the remote must be built from a channel compatible with this host's
@@ -352,6 +356,7 @@ actor ConnectionHandler {
         let capabilities = await bridge.capabilities
         self.clientRoutesIntelligence = capabilities.canRouteIntelligence
         let welcome = Welcome(
+            protocolVersion: protocolVersion,
             grantedScope: grantedScope,
             host: await bridge.hostInfo,
             capabilities: capabilities,
@@ -1163,7 +1168,7 @@ actor ConnectionHandler {
 
     private func send(_ msg: HostMsg) {
         guard let session else { return }
-        if let frame = try? session.seal(msg) { connection.send(frame) }
+        if let frame = try? session.seal(msg, wireDialect: wireDialect) { connection.send(frame) }
     }
     private func sendIfPossible(_ msg: HostMsg) { send(msg) }
 
