@@ -197,11 +197,27 @@ struct GitHubPublishGateTests {
         try await Task.sleep(for: .milliseconds(20))
         await approvals.resolve(first.id, .allowAlways(.toolName), by: "test")
         await firstDecision
-        // The rule really is live — the ordinary cached path would answer without a card.
+        // Two independent reasons the next publish can't be answered from that rule: the cached
+        // path refuses this tool outright, and the gate below never consults it in the first place.
         #expect(
             await approvals.cachedDecision(
                 toolName: GitHubPublishGate.qualifiedToolName,
-                input: .object(["command": .string("gh pr comment 2 --body y")])) != nil)
+                input: .object(["command": .string("gh pr comment 2 --body y")])) == nil)
+        // The same rule on an ordinary tool still works, so the refusal above is about *this* tool
+        // and not a coordinator that stopped remembering anything.
+        let ordinary = ApprovalRequest(
+            id: .generate(), sessionID: Self.session, toolCallID: nil, toolName: "Bash",
+            input: .object(["command": .string("ls")]), title: "ls", risk: .execute,
+            createdAt: Date())
+        async let ordinaryDecision: Void = {
+            _ = await approvals.waitForDecision(ordinary)
+        }()
+        try await Task.sleep(for: .milliseconds(20))
+        await approvals.resolve(ordinary.id, .allowAlways(.toolName), by: "test")
+        await ordinaryDecision
+        #expect(
+            await approvals.cachedDecision(
+                toolName: "Bash", input: .object(["command": .string("ls -l")])) != nil)
 
         // The next publish still stops.
         async let second = GitHubPublishGate.decide(

@@ -320,6 +320,15 @@ public actor ACPBackend: AgentBackend {
                     await server.registerGitReport(token: token) { [weak self] call in
                         Task { await self?.handleGitReport(call) }
                     }
+                    // The *blocking* half of the same shim: before it writes a commit under the
+                    // user's name or pushes one out, it asks here (``GitPublishGate``).
+                    await server.registerGitGate(token: token) { [weak self] call in
+                        guard let self else {
+                            return .deny(
+                                reason: "This Nucleic session has ended; nothing was committed.")
+                        }
+                        return await self.gateGitPublish(call)
+                    }
                     await server.registerGhReport(token: token) { [weak self] call in
                         Task { await self?.handleGhReport(call) }
                     }
@@ -695,6 +704,19 @@ public actor ACPBackend: AgentBackend {
             emit: { self.emit($0, nativeType: nil) })
     }
 
+    /// Decide whether the in-container `git` shim may commit or push (`POST /git-gate`) — the
+    /// sibling of ``gateGhPublish(_:)``. See ``GitPublishGate``.
+    func gateGitPublish(_ call: MCPApprovalServer.GitGateCall) async
+        -> MCPApprovalServer.GitGateDecision
+    {
+        await GitPublishGate.decide(
+            call,
+            sessionID: sessionID ?? SessionID(rawValue: "unknown"),
+            approvals: approvals,
+            now: { self.configuration.now() },
+            emit: { self.emit($0, nativeType: nil) })
+    }
+
     /// Forward a non-git command the interceptor reported (shim or bash tracer) for the command feed.
     private func handleCommandReport(_ call: MCPApprovalServer.CommandReportCall) async {
         guard let sessionID, let conflictCoordinator else { return }
@@ -875,7 +897,11 @@ public actor ACPBackend: AgentBackend {
         // Nucleic-managed auto-approve: approve everything except destructive actions — and except
         // un-classifiable ones (`.unknown`), which surface so an unrecognized/under-specified tool
         // call is never silently auto-approved. The edit conflict pre-check above already ran.
-        if NucleicApprovalPolicy.shouldAutoApprove(autoApprove: autoApprove, risk: risk) {
+        if NucleicApprovalPolicy.shouldAutoApprove(
+            autoApprove: autoApprove, risk: risk,
+            requiresExplicitUserDecision: NucleicApprovalPolicy.requiresExplicitUserDecision(
+                toolName: toolName, input: input))
+        {
             await reply(.allow())
             return
         }

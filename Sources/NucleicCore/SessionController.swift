@@ -779,6 +779,12 @@ public actor SessionController {
                     for the reply, not for reporting a diff.
                     """)
             }
+            lines.append("""
+                If changing the code takes you as far as committing or pushing, each one stops for \
+                the user's approval with its message and its contents shown to them — carrying on \
+                in the same turn means waiting there, not skipping it. Write a message you would be \
+                willing to have read on the pull request, since that is where it will be read.
+                """)
         }
         return lines.joined(separator: "\n\n")
     }
@@ -826,11 +832,21 @@ public actor SessionController {
             `gh issue create/comment`, a PR opened/edited/closed/merged, a release, or a write \
             `gh api` pauses while the user reads exactly what would be posted, so expect the command \
             to sit there for a while — that is the gate, not a hang. Reading (`gh pr view`, \
-            `gh pr diff`, `gh run list`) and `git push` are not gated. Write the text you actually \
+            `gh pr diff`, `gh run list`) is not gated. Write the text you actually \
             want published rather than a placeholder you plan to edit afterwards. If it is denied, \
             do not retry it and do not route around it with `curl` — give the user the text you \
             wanted to post (for a pull-request review, file it with `nucleic_pull_request_review` \
             so it lands as a draft they can submit) and let them publish it themselves.
+
+            `git commit` and `git push` stop the same way, and for the same reason: the commit is \
+            authored under the user's name, and the push is what their colleagues read. Both pause \
+            with the message and what it covers in front of the user; the rest of git (`add`, \
+            `status`, `diff`, `log`, branches, worktrees) runs unattended. So commit deliberately — \
+            a message you would be willing to have read on the pull request, covering the change you \
+            actually made — rather than committing out of habit every few minutes. If one is \
+            denied, leave the work in the tree and tell the user what you would have committed and \
+            the message you wanted; don't look for another spelling of the same write, because a \
+            wrapper script, an absolute-path git, or writing refs by hand is refused the same way.
             """
         // macOS-VM guidance is appended (when the tool is exposed) after the host_exec/no-host_exec
         // body below, so the agent learns it has an isolated Mac available for end-to-end work.

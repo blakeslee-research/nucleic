@@ -65,6 +65,10 @@ public enum CommandInterceptor {
         var env = [
             "NUCLEIC_GIT_HOOK_URL": "http://\(host):\(port)\(MCPApprovalServer.gitEventPath)",
             "NUCLEIC_GIT_HOOK_TOKEN": token,
+            // The *blocking* half of the git interception (``GitPublishGate``): the shim asks this
+            // route before it commits or pushes, and refuses to run git if the answer is no or
+            // never arrives. Shares the git hook's bearer token.
+            "NUCLEIC_GIT_GATE_URL": "http://\(host):\(port)\(MCPApprovalServer.gitGatePath)",
             "NUCLEIC_GH_HOOK_URL": "http://\(host):\(port)\(MCPApprovalServer.ghEventPath)",
             "NUCLEIC_GH_HOOK_TOKEN": token,
             // The *blocking* half of the gh interception (``GitHubPublishGate``): the shim asks this

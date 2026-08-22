@@ -58,6 +58,24 @@ public enum GitHubPublishGate {
         """
     }
 
+    /// Whether a *shell command* — the text an agent asks to run through Bash — publishes to GitHub
+    /// somewhere inside it, so the surrounding permission request can be held to the same rule as
+    /// this gate: decided by the user, this once, never from a remembered allow or auto mode.
+    ///
+    /// The sibling of ``GitPublishGate/commandPublishes(_:)``, and the same caveat applies — it
+    /// reads only the command the agent typed, and the in-container shim is what catches a publish
+    /// hidden inside a script.
+    public static func commandPublishes(_ command: String) -> Bool {
+        let (flattened, _) = ShellLexer.stripHeredocs(command)
+        for segment in ShellLexer.splitSegments(flattened) {
+            let tokens = ShellLexer.stripLeadingPrefixes(
+                ShellLexer.stripBodyIntroducers(ShellLexer.tokenize(segment)))
+            guard let head = tokens.first, head == "gh" || head.hasSuffix("/gh") else { continue }
+            if publishingAction(argv: tokens) != nil { return true }
+        }
+        return false
+    }
+
     // MARK: Approval identity
 
     /// The gate's tool name in an ``ApprovalRequest``. Not an MCP tool anyone can call — the agent

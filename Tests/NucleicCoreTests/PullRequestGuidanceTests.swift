@@ -66,6 +66,24 @@ struct PullRequestGuidanceTests {
         }
     }
 
+    /// An agent that thinks a commit is free will commit every few minutes and be surprised by the
+    /// card; one told the write pauses on the user writes a message worth reading and waits there.
+    @Test("An address chat is warned that committing and pushing stop for approval")
+    func addressChatIsToldCommitsAndPushesAreGated() {
+        for kind in [PullRequestHandoff.Kind.addressFeedback, .reviewThread] {
+            let text = SessionController.pullRequestGuidance(
+                handoff: handoff(kind), reviewToolAvailable: true)
+            #expect(text.contains("stops for the user's approval"), "\(kind)")
+            // Waiting on the card is the same turn continuing, not a reason to skip the commit.
+            #expect(text.contains("waiting there, not skipping it"), "\(kind)")
+            #expect(text.contains("willing to have read on the pull request"), "\(kind)")
+        }
+        // A review chat is told not to commit at all, so the gate is not its business.
+        let review = SessionController.pullRequestGuidance(
+            handoff: handoff(.review), reviewToolAvailable: true)
+        #expect(!review.contains("waiting there, not skipping it"))
+    }
+
     @Test("A worker, which has no user to click, keeps the prose fallback")
     func workerFallsBackToProse() {
         for kind in [PullRequestHandoff.Kind.addressFeedback, .reviewThread] {

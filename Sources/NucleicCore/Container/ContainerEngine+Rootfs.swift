@@ -80,7 +80,9 @@ extension ContainerEngine {
     /// config that declares it (``CodexToolGate``, docs/LOCKING.md §4.6).
     /// `4` makes the `gh` shim ask the host before it publishes (``GitHubPublishGate``) — a reused
     /// clone keeping the old shim would keep posting to GitHub ungated, which is the whole point.
-    static let seedRecipe = 4
+    /// `5` does the same for the `git` shim's `commit`/`push` (``GitPublishGate``); a reused clone
+    /// keeping the old run-then-report shim would keep committing under the user's name unasked.
+    static let seedRecipe = 5
 
     /// The recipe *as recorded*, which is the version plus any seeded content that follows a live
     /// setting rather than the app build. Today that is the ``ContainerServiceSettings/legacyShell``
@@ -517,27 +519,37 @@ extension ContainerEngine {
     // MARK: - In-guest interceptor shim sources
 
     /// Source of the `git` interceptor shim installed at `/usr/local/bin/git` (which precedes
-    /// `/usr/bin` on the container's default PATH) in Nucleic Control containers. It runs the
-    /// real git transparently (stdio inherited, exit status preserved), then — for mutating
-    /// ops — reports the invocation to the Nucleic host via the per-session callback URL/token
-    /// injected into the exec env (`NUCLEIC_GIT_HOOK_URL`, `NUCLEIC_GIT_HOOK_TOKEN`,
-    /// `NUCLEIC_SESSION_ID`). Implemented in Node (always present in the image) so JSON
-    /// encoding and the HTTP POST are robust; reporting is strictly best-effort.
+    /// `/usr/bin` on the container's default PATH) in Nucleic Control containers. Two layers, in
+    /// order — the same shape as ``ghInterceptorSource``:
+    ///
+    /// 1. **Gate (blocking).** For `commit` and `push` — ``GitPublishGate/gatedSubcommands``, the
+    ///    two ops that put something under the user's name where colleagues read it — it asks the
+    ///    host first, over `NUCLEIC_GIT_GATE_URL` (`POST /git-gate`), and does not spawn real git
+    ///    until the answer comes back. Deny — or a timeout, transport error, or unreadable reply —
+    ///    prints the reason and exits non-zero **without running git**: this layer fails closed. It
+    ///    also resolves what the write would contain (the commit message from `-m`, a `-F` file, or
+    ///    stdin; the staged-file stat; the outgoing commit list for a push) so the card shows the
+    ///    user what they are approving. A message read from stdin is handed to real git explicitly,
+    ///    since stdin is consumed to get it.
+    /// 2. **Report (best-effort).** Then, exactly as before, it runs real git transparently (stdio
+    ///    inherited, exit status preserved) and reports mutating ops to `NUCLEIC_GIT_HOOK_URL`
+    ///    (`POST /git-event`) for the conflict coordinator and activity feed — never blocking.
+    ///
+    /// With no gate env set the shim behaves exactly as it did before the gate existed.
+    /// Implemented in Node (always present in the image) so JSON encoding and the HTTP POST are
+    /// robust.
     nonisolated static let gitInterceptorSource = #"""
         #!/usr/bin/env node
         'use strict';
         // Nucleic git interceptor. See ContainerEngine.gitInterceptorSource.
         const { spawnSync } = require('child_process');
+        const fs = require('fs');
         const http = require('http');
 
         const REAL_GIT = process.env.NUCLEIC_REAL_GIT || '/usr/bin/git';
         const args = process.argv.slice(2);
-
-        const result = spawnSync(REAL_GIT, args, { stdio: 'inherit' });
-        const code = (result.status != null) ? result.status : (result.signal ? 1 : 0);
-
-        let done = false;
-        function finish() { if (done) return; done = true; process.exit(code); }
+        const MESSAGE_CAP = 8192;
+        const CONTEXT_CAP = 4096;
 
         function firstSubcommand(a) {
           for (let i = 0; i < a.length; i++) {
@@ -548,23 +560,148 @@ extension ContainerEngine {
           }
           return null;
         }
-
-        // Report only mutating / state-changing ops; reads are skipped to avoid spamming the
-        // host. The host re-classifies the argv authoritatively.
-        const REPORTABLE = new Set([
-          'merge','commit','rebase','cherry-pick','revert','reset','push','pull','fetch','clone',
-          'switch','checkout','branch','tag','stash','init','am','restore','mv','rm','apply','format-patch',
-        ]);
-
-        const url = process.env.NUCLEIC_GIT_HOOK_URL;
-        const token = process.env.NUCLEIC_GIT_HOOK_TOKEN;
         const sub = firstSubcommand(args);
-        let target = null;
-        if (url) { try { target = new URL(url); } catch (e) { target = null; } }
 
-        if (!token || !target || !sub || !REPORTABLE.has(sub)) {
-          finish();
-        } else {
+        // The directory git itself would act in, so the context we gather describes the repo the
+        // write lands in rather than wherever the shim was invoked from.
+        function repoDir() {
+          for (let i = 0; i < args.length; i++) {
+            if (args[i] === '-C' && i + 1 < args.length) return args[i + 1];
+            if (args[i] === '-c') { i++; continue; }
+          }
+          return process.cwd();
+        }
+
+        function parseTarget(url) {
+          if (!url) return null;
+          try { return new URL(url); } catch (e) { return null; }
+        }
+
+        function clip(s, cap) {
+          if (typeof s !== 'string') return '';
+          return s.length > cap ? s.slice(0, cap) + '\n… (truncated)' : s;
+        }
+
+        // A short-option bundle (`-am`, `-F-`) rather than a long flag or an operand.
+        function isShortBundle(a) {
+          return a.length > 1 && a.charAt(0) === '-' && a.charAt(1) !== '-';
+        }
+
+        // Values of `long` (as `--flag value` or `--flag=value`) and of the value-taking short
+        // option `short` — including inside a bundle, which is how agents actually write it:
+        // `git commit -am "msg"` is `-a -m "msg"`, and `-mfix` carries its value attached.
+        // Stops at `--`, past which everything is an operand.
+        function flagValues(long, short) {
+          const out = [];
+          for (let i = 0; i < args.length; i++) {
+            const a = args[i];
+            if (a === '--') break;
+            let matched = false;
+            for (const n of long) {
+              if (a === n) { if (i + 1 < args.length) out.push(args[i + 1]); matched = true; }
+              else if (a.startsWith(n + '=')) { out.push(a.slice(n.length + 1)); matched = true; }
+            }
+            if (matched || !short || !isShortBundle(a)) continue;
+            const at = a.indexOf(short, 1);
+            if (at < 0) continue;
+            const attached = a.slice(at + 1);
+            if (attached.length) out.push(attached);
+            else if (i + 1 < args.length) out.push(args[i + 1]);
+          }
+          return out;
+        }
+
+        // Whether `long` or the boolean short option `short` is set, bundles included (`-a` in `-am`).
+        function hasFlag(long, short) {
+          for (const a of args) {
+            if (a === '--') break;
+            for (const n of long) { if (a === n || a.startsWith(n + '=')) return true; }
+            if (short && isShortBundle(a) && a.indexOf(short, 1) >= 0) return true;
+          }
+          return false;
+        }
+
+        // Run real git read-only to describe what is about to be written. Never through this shim
+        // (REAL_GIT directly), so a context query can't recurse into the gate.
+        function readGit(argv) {
+          try {
+            const r = spawnSync(REAL_GIT, ['-C', repoDir()].concat(argv), { encoding: 'utf8' });
+            if (r.status !== 0) return null;
+            const out = (r.stdout || '').trim();
+            return out.length ? out : null;
+          } catch (e) { return null; }
+        }
+
+        // The literal commit message this command would write. `stdinBuf` is non-null only when
+        // the message came from stdin, which then has to be handed to real git explicitly (we
+        // consumed it).
+        function resolveCommit() {
+          let stdinBuf = null;
+          const parts = flagValues(['--message'], 'm');
+          for (const path of flagValues(['--file'], 'F')) {
+            if (!path) continue;
+            if (path === '-') {
+              if (stdinBuf === null) {
+                try { stdinBuf = fs.readFileSync(0); } catch (e) { stdinBuf = Buffer.alloc(0); }
+              }
+              parts.push(stdinBuf.toString('utf8'));
+            } else {
+              try { parts.push(fs.readFileSync(path, 'utf8')); } catch (e) { /* git will complain */ }
+            }
+          }
+          let message = parts.length ? parts.join('\n\n') : null;
+          // `git commit --amend` with no new message reuses the old one — which is what would land
+          // in history, so it is what the user must see.
+          if (!message && hasFlag(['--amend'], null)) message = readGit(['log', '-1', '--pretty=%B']);
+          // `-a`/`--all` also commits unstaged tracked edits, so the staged-only stat would
+          // understate it.
+          const stat = hasFlag(['--all'], 'a')
+            ? readGit(['diff', '--stat', 'HEAD'])
+            : readGit(['diff', '--cached', '--stat']);
+          return {
+            message: message === null ? null : clip(message, MESSAGE_CAP),
+            context: stat === null ? null : clip(stat, CONTEXT_CAP),
+            stdinBuf: stdinBuf,
+          };
+        }
+
+        // The commits this push would send. `@{u}..HEAD` is the honest answer when the branch
+        // tracks something; without an upstream we say so rather than quietly showing history the
+        // remote may already have.
+        function resolvePush() {
+          let out = readGit(['log', '--oneline', '--no-decorate', '-50', '@{u}..HEAD']);
+          if (out === null) {
+            const recent = readGit(['log', '--oneline', '--no-decorate', '-10', 'HEAD']);
+            out = recent === null ? null
+              : 'No upstream to compare against — the branch tip, most recent first:\n' + recent;
+          }
+          return { message: null, context: out === null ? null : clip(out, CONTEXT_CAP), stdinBuf: null };
+        }
+
+        // Run real git, then report (best-effort) and exit with its status.
+        function runAndReport(stdinBuf) {
+          const options = stdinBuf === null
+            ? { stdio: 'inherit' }
+            : { stdio: ['pipe', 'inherit', 'inherit'], input: stdinBuf };
+          const result = spawnSync(REAL_GIT, args, options);
+          const code = (result.status != null) ? result.status : (result.error ? 127 : (result.signal ? 1 : 0));
+
+          let done = false;
+          function finish() { if (done) return; done = true; process.exit(code); }
+
+          // Report only mutating / state-changing ops; reads are skipped to avoid spamming the
+          // host. The host re-classifies the argv authoritatively.
+          const REPORTABLE = new Set([
+            'merge','commit','rebase','cherry-pick','revert','reset','push','pull','fetch','clone',
+            'switch','checkout','branch','tag','stash','init','am','restore','mv','rm','apply','format-patch',
+          ]);
+
+          const token = process.env.NUCLEIC_GIT_HOOK_TOKEN;
+          const target = parseTarget(process.env.NUCLEIC_GIT_HOOK_URL);
+          if (!token || !target || !sub || !REPORTABLE.has(sub)) {
+            finish();
+            return;
+          }
           const body = JSON.stringify({
             argv: args, cwd: process.cwd(), exitCode: code,
             subcommand: sub, sessionId: process.env.NUCLEIC_SESSION_ID || null,
@@ -584,6 +721,72 @@ extension ContainerEngine {
           req.on('error', finish);
           req.on('timeout', function () { req.destroy(); finish(); });
           req.end(body);
+        }
+
+        // Refuse the command without running it. The message goes to stderr, which is where the
+        // agent reads git's own failures.
+        function blocked(reason) {
+          process.stderr.write(reason.replace(/\s*$/, '') + '\n');
+          process.exit(1);
+        }
+
+        // The subcommands that write something under the user's name (GitPublishGate.gatedSubcommands).
+        // A coarse pre-filter only: the host allows a `--dry-run` silently.
+        const GATED = new Set(['commit','push']);
+        const gateToken = process.env.NUCLEIC_GIT_HOOK_TOKEN;
+        const gateTarget = parseTarget(process.env.NUCLEIC_GIT_GATE_URL);
+
+        if (!sub || !GATED.has(sub) || !gateToken || !gateTarget) {
+          runAndReport(null);
+        } else {
+          const resolved = sub === 'commit' ? resolveCommit() : resolvePush();
+          const payload = JSON.stringify({
+            argv: args, cwd: process.cwd(),
+            message: resolved.message, context: resolved.context,
+            sessionId: process.env.NUCLEIC_SESSION_ID || null,
+          });
+          const req = http.request({
+            hostname: gateTarget.hostname,
+            port: gateTarget.port,
+            path: gateTarget.pathname || '/git-gate',
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': 'Bearer ' + gateToken,
+              'Content-Length': Buffer.byteLength(payload),
+            },
+            // A person has to read the approval card; give them time. On expiry we deny.
+            timeout: 900000,
+          }, function (res) {
+            let raw = '';
+            res.setEncoding('utf8');
+            res.on('data', function (chunk) { raw += chunk; });
+            res.on('end', function () {
+              let decision = null;
+              try { decision = JSON.parse(raw); } catch (e) { decision = null; }
+              if (res.statusCode === 200 && decision && decision.decision === 'allow') {
+                runAndReport(resolved.stdinBuf);
+              } else if (res.statusCode === 200 && decision && decision.decision === 'deny') {
+                blocked(decision.reason || 'Blocked by Nucleic: the user did not approve this write.');
+              } else {
+                blocked(
+                  'Blocked by Nucleic: the commit/push gate did not approve this command '
+                  + '(HTTP ' + res.statusCode + '), so it was not run. Tell the user what you '
+                  + 'wanted to commit or push instead of retrying.');
+              }
+            });
+            res.on('error', function () {
+              blocked('Blocked by Nucleic: the commit/push gate reply was lost, so the command was not run.');
+            });
+          });
+          req.on('error', function () {
+            blocked('Blocked by Nucleic: the commit/push gate is unreachable, so the command was not run.');
+          });
+          req.on('timeout', function () {
+            req.destroy();
+            blocked('Blocked by Nucleic: the commit/push gate timed out waiting for the user, so the command was not run.');
+          });
+          req.end(payload);
         }
         """#
 

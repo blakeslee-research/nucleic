@@ -334,6 +334,15 @@ public actor CodexAppServerBackend: AgentBackend {
                     await server.registerGitReport(token: token) { [weak self] call in
                         Task { await self?.handleGitReport(call) }
                     }
+                    // The *blocking* half of the same shim: before it writes a commit under the
+                    // user's name or pushes one out, it asks here and waits (``GitPublishGate``).
+                    await server.registerGitGate(token: token) { [weak self] call in
+                        guard let self else {
+                            return .deny(
+                                reason: "This Nucleic session has ended; nothing was committed.")
+                        }
+                        return await self.gateGitPublish(call)
+                    }
                     await server.registerGhReport(token: token) { [weak self] call in
                         Task { await self?.handleGhReport(call) }
                     }
@@ -749,6 +758,20 @@ public actor CodexAppServerBackend: AgentBackend {
             emit: { self.emit($0, nativeType: nil) })
     }
 
+    /// Decide whether the in-container `git` shim may commit or push (`POST /git-gate`) — the
+    /// sibling of ``gateGhPublish(_:)``, standing in front of anything that lands under the user's
+    /// name. See ``GitPublishGate``.
+    func gateGitPublish(_ call: MCPApprovalServer.GitGateCall) async
+        -> MCPApprovalServer.GitGateDecision
+    {
+        await GitPublishGate.decide(
+            call,
+            sessionID: sessionID ?? SessionID(rawValue: "unknown"),
+            approvals: approvals,
+            now: { self.configuration.now() },
+            emit: { self.emit($0, nativeType: nil) })
+    }
+
     // MARK: - Edit gate (codex PreToolUse hook — LOCKING §4.6)
 
     /// Arbitrate one codex tool call before it runs — reached from the container's `PreToolUse` hook
@@ -924,7 +947,9 @@ public actor CodexAppServerBackend: AgentBackend {
         }
 
         if NucleicApprovalPolicy.shouldAutoApprove(
-            autoApprove: autoApprove, risk: fields.risk)
+            autoApprove: autoApprove, risk: fields.risk,
+            requiresExplicitUserDecision: NucleicApprovalPolicy.requiresExplicitUserDecision(
+                toolName: fields.toolName, input: fields.input))
         {
             try? await rpc.reply(to: request.id, result: reply(for: .allow()))
             return

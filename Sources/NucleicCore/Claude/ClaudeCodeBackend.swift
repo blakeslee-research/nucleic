@@ -1659,6 +1659,14 @@ public actor ClaudeCodeBackend: AgentBackend {
                 await server.registerGitReport(token: token) { [weak self] call in
                     Task { await self?.handleGitReport(call) }
                 }
+                // The *blocking* half of the same shim: before it writes a commit under the user's
+                // name or pushes one out, it asks here and waits (``GitPublishGate``).
+                await server.registerGitGate(token: token) { [weak self] call in
+                    guard let self else {
+                        return .deny(reason: "This Nucleic session has ended; nothing was committed.")
+                    }
+                    return await self.gateGitPublish(call)
+                }
                 // The sibling `gh` shim reports agentic GitHub actions (PR/release/API) to
                 // `POST /gh-event`. Same fire-and-forget contract as the git report.
                 await server.registerGhReport(token: token) { [weak self] call in
@@ -2622,10 +2630,12 @@ public actor ClaudeCodeBackend: AgentBackend {
 
         // `AskUserQuestion` and `ExitPlanMode` collect deliberate user decisions rather than
         // merely gating an action. The former needs choices folded into `updatedInput`; the latter
-        // must let the user accept, reject, or return revision feedback. Neither may be answered by
-        // an old "allow always" rule or by Auto mode.
+        // must let the user accept, reject, or return revision feedback. A shell command that
+        // commits, pushes, or posts to GitHub joins them: it signs the user's name to something
+        // others read. None of the three may be answered by an old "allow always" rule or by Auto
+        // mode.
         let requiresExplicitUserDecision = NucleicApprovalPolicy.requiresExplicitUserDecision(
-            toolName: call.toolName)
+            toolName: call.toolName, input: call.input)
 
         // Always-rule short-circuit: auto-answer without surfacing (RUNTIME §5).
         if !requiresExplicitUserDecision,
@@ -5177,6 +5187,21 @@ public actor ClaudeCodeBackend: AgentBackend {
         -> MCPApprovalServer.GhGateDecision
     {
         await GitHubPublishGate.decide(
+            call,
+            sessionID: sessionID ?? SessionID(rawValue: "unknown"),
+            approvals: approvals,
+            now: { self.configuration.now() },
+            emit: { self.emit($0, nativeType: nil) })
+    }
+
+    /// Decide whether the in-container `git` shim may commit or push — the sibling seam
+    /// (`POST /git-gate`) standing in front of anything that lands under the user's name. Reads and
+    /// non-writing ops resolve `.allow` without prompting; a commit or push surfaces an approval
+    /// card and suspends here until the user answers. See ``GitPublishGate``.
+    func gateGitPublish(_ call: MCPApprovalServer.GitGateCall) async
+        -> MCPApprovalServer.GitGateDecision
+    {
+        await GitPublishGate.decide(
             call,
             sessionID: sessionID ?? SessionID(rawValue: "unknown"),
             approvals: approvals,

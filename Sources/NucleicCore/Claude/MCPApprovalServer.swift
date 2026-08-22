@@ -647,6 +647,52 @@ public actor MCPApprovalServer {
         }
     }
 
+    /// The in-container `git` shim asking, **before** it runs, whether a commit or a push may
+    /// proceed (`POST /git-gate`). Unlike ``GitReportCall`` this is a gate, not a report: the shim
+    /// is suspended on the reply and never spawns real git if it is a deny. See ``GitPublishGate``.
+    public struct GitGateCall: Sendable {
+        public let argv: [String]
+        public let cwd: String
+        /// The literal commit message this command would write — an inline `-m`, the contents of a
+        /// `-F <path>`, or whatever was piped in on stdin. Resolved by the shim, which is the only
+        /// side that can read a container path, so the approval card shows the text that would land
+        /// in history rather than a file name. Nil for a push, or a commit with no message yet.
+        public let message: String?
+        /// Repo context the shim gathered before asking, already capped: the staged-file stat for a
+        /// commit, the outgoing `@{u}..HEAD` commit list for a push. Lets the card say *what* is
+        /// being committed or pushed instead of only that something is.
+        public let context: String?
+        public let sessionID: String?
+        public init(
+            argv: [String], cwd: String, message: String?, context: String?, sessionID: String?
+        ) {
+            self.argv = argv
+            self.cwd = cwd
+            self.message = message
+            self.context = context
+            self.sessionID = sessionID
+        }
+    }
+
+    /// The gate's verdict for a ``GitGateCall``. `deny` carries the message printed to the agent's
+    /// stderr in place of git's output (``GitPublishGate/denial(_:)``).
+    public enum GitGateDecision: Sendable, Equatable {
+        case allow
+        case deny(reason: String)
+
+        /// The JSON body the shim parses (``ContainerEngine/gitInterceptorSource``).
+        public func wireJSON() -> String {
+            switch self {
+            case .allow:
+                return JSONValue.object(["decision": .string("allow")]).canonicalString()
+            case .deny(let reason):
+                return JSONValue.object([
+                    "decision": .string("deny"), "reason": .string(reason),
+                ]).canonicalString()
+            }
+        }
+    }
+
     /// A ground-truth report from the in-container `gh` interceptor shim — the agentic GitHub
     /// action the agent ran (argv + cwd + exit code). Same shape and `POST /gh-event` transport as
     /// `GitReportCall`; the host classifies it via `GhCommandSummary`.
@@ -934,6 +980,10 @@ public actor MCPApprovalServer {
     /// shim is suspended on the reply — for as long as the approval card sits unanswered — and only
     /// runs real gh on an allow.
     public typealias GhGateHandler = @Sendable (GhGateCall) async -> GhGateDecision
+    /// The git commit/push gate (`POST /git-gate`). **Blocking, unlike ``GitReportHandler``**: the
+    /// shim is suspended on the reply — for as long as the approval card sits unanswered — and only
+    /// runs real git on an allow.
+    public typealias GitGateHandler = @Sendable (GitGateCall) async -> GitGateDecision
     /// As ``GitReportHandler``, for the non-git command interceptor (`POST /command-event`).
     public typealias CommandReportHandler = @Sendable (CommandReportCall) -> Void
     /// The Codex edit gate (`POST /pre-tool-use`). **Blocking, unlike the report handlers**: it
@@ -952,6 +1002,9 @@ public actor MCPApprovalServer {
     /// The dedicated POST path the `git` interceptor shim reports to — bearer-token gated like
     /// the MCP route, but a plain JSON POST rather than JSON-RPC.
     public static let gitEventPath = "/git-event"
+    /// The dedicated POST path the `git` shim consults *before* a commit or a push
+    /// (``GitPublishGate``). A *gate*, not a report: the response decides whether git runs.
+    public static let gitGatePath = "/git-gate"
     /// The dedicated POST path the `gh` interceptor shim reports to (sibling of `gitEventPath`).
     public static let ghEventPath = "/gh-event"
     /// The dedicated POST path the `gh` shim consults *before* a GitHub-visible publish
@@ -1266,6 +1319,7 @@ public actor MCPApprovalServer {
     private var shellReportHandlers: [String: ShellReportHandler] = [:]
     private var preToolUseHandlers: [String: PreToolUseHandler] = [:]
     private var ghGateHandlers: [String: GhGateHandler] = [:]
+    private var gitGateHandlers: [String: GitGateHandler] = [:]
     /// Per-tool-call "Skip" waiters: when the user taps **Skip** on a still-running host/VM exec card
     /// in the transcript, its in-flight handler must return *early* with a synthetic "skipped" reply so
     /// the agent gives up on the (apparently stuck) call and moves on — without killing the whole turn.
@@ -1384,6 +1438,11 @@ public actor MCPApprovalServer {
         orchestraWorkerHandlers.removeAll()
         gitReportHandlers.removeAll()
         ghReportHandlers.removeAll()
+        // The two blocking gates go too. Dropping them fails *closed*: a shim that posts to a
+        // stopped server gets a 401 it treats as a refusal, so a run whose server went away can't
+        // publish or commit on its way out.
+        gitGateHandlers.removeAll()
+        ghGateHandlers.removeAll()
         commandReportHandlers.removeAll()
         shellReportHandlers.removeAll()
         knowledgeHandlers.removeAll()
@@ -1748,6 +1807,13 @@ public actor MCPApprovalServer {
         ghGateHandlers[token] = handler
     }
 
+    /// Register the per-session git commit/push gate (`POST /git-gate`). Registered wherever the
+    /// `git` shim is installed; a token with no handler is denied, not allowed, so a misconfigured
+    /// run fails closed (nothing is committed or pushed) rather than open.
+    public func registerGitGate(token: String, handler: @escaping GitGateHandler) {
+        gitGateHandlers[token] = handler
+    }
+
     /// Register the per-session non-git command report handler (`POST /command-event`).
     public func registerCommandReport(token: String, handler: @escaping CommandReportHandler) {
         commandReportHandlers[token] = handler
@@ -1802,6 +1868,7 @@ public actor MCPApprovalServer {
         knowledgeHandlers.removeValue(forKey: token)
         pullRequestReviewHandlers.removeValue(forKey: token)
         gitReportHandlers.removeValue(forKey: token)
+        gitGateHandlers.removeValue(forKey: token)
         ghReportHandlers.removeValue(forKey: token)
         ghGateHandlers.removeValue(forKey: token)
         commandReportHandlers.removeValue(forKey: token)
@@ -1973,6 +2040,11 @@ public actor MCPApprovalServer {
         // comment/review/release reach GitHub at all.
         if request.path == Self.ghGatePath {
             return await handleGhGate(request)
+        }
+        // The `git` shim's pre-commit/push gate, the same shape: its reply is what lets a commit
+        // land in the user's history or a push leave the machine.
+        if request.path == Self.gitGatePath {
+            return await handleGitGate(request)
         }
         // The non-git command shims + bash tracer post here (not JSON-RPC).
         if request.path == Self.commandEventPath {
@@ -4336,6 +4408,43 @@ public actor MCPApprovalServer {
                 sessionID: message["sessionId"]?.stringValue))
         }
         return HTTPResponse(status: 202, statusText: "Accepted", contentType: nil, body: Data())
+    }
+
+    /// Handle a `POST /git-gate` from the in-container `git` shim — the *blocking* counterpart of
+    /// `handleGitEvent`, asked before the commit or push rather than told after it. Body is
+    /// `{argv, cwd, message, context, sessionId}`; the reply is a ``GitGateDecision``.
+    ///
+    /// Every uncertain path **denies**, for the same reason `handleGhGate` does: this route's whole
+    /// job is to keep something out of the user's history and off their remote until they have seen
+    /// it, so an unknown token or a body it can't read must never become a write.
+    private func handleGitGate(_ request: HTTPRequest) async -> HTTPResponse {
+        func reply(_ decision: GitGateDecision) -> HTTPResponse {
+            HTTPResponse(
+                status: 200, statusText: "OK", contentType: "application/json",
+                body: Data(decision.wireJSON().utf8))
+        }
+        let token = Self.bearerToken(of: request)
+        guard let handler = gitGateHandlers[token] else {
+            return HTTPResponse(
+                status: 401, statusText: "Unauthorized", contentType: "application/json",
+                body: Data(#"{"error":"invalid bearer token"}"#.utf8))
+        }
+        guard let message = try? JSONValue(parsing: request.body),
+            let argv = message["argv"]?.arrayValue?.compactMap({ $0.stringValue }),
+            !argv.isEmpty
+        else {
+            return reply(.deny(reason:
+                "Blocked by Nucleic: the commit/push gate could not read this command, so it was "
+                + "not run. Tell the user what you wanted to commit or push rather than retrying."))
+        }
+        let decision = await handler(
+            GitGateCall(
+                argv: argv,
+                cwd: message["cwd"]?.stringValue ?? "",
+                message: message["message"]?.stringValue,
+                context: message["context"]?.stringValue,
+                sessionID: message["sessionId"]?.stringValue))
+        return reply(decision)
     }
 
     /// Handle a `POST /gh-event` from the in-container `gh` interceptor shim — the exact twin of

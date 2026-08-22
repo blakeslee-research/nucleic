@@ -5583,6 +5583,28 @@ struct ApprovalBar: View {
             bodies: bodies)
     }
 
+    /// The commit or push a ``GitPublishGate`` request is holding, when this is one: what it would
+    /// write, the message that would land in history, the repo context the shim gathered, and the
+    /// exact `git` command. Its own card for the same reason as the GitHub one — the message is
+    /// what a colleague reads later, so it has to be legible as prose, not as escaped JSON.
+    private var gitPublish: GitPublishApprovalCard.Payload? {
+        guard request.toolName == GitPublishGate.qualifiedToolName else { return nil }
+        func text(_ key: String) -> String? {
+            guard let value = request.input[key]?.stringValue,
+                  !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            else { return nil }
+            return value
+        }
+        return .init(
+            label: request.title,
+            isPush: request.input["kind"]?.stringValue == "push",
+            force: request.input["force"]?.boolValue ?? false,
+            command: request.input["command"]?.stringValue ?? detail,
+            cwd: request.input["cwd"]?.stringValue,
+            message: text("message"),
+            context: text("context"))
+    }
+
     /// Whether this is a `mac_vm_request_operator` request — the agent asking the user to operate the
     /// session's macOS VM by hand (CAPTCHA / login). Rendered as its own card with an "Open viewer &
     /// help" action, rather than the raw `{"instructions": …}` JSON the generic detail box would show.
@@ -5623,6 +5645,7 @@ struct ApprovalBar: View {
     private var showsCard: Bool {
         gitBlock != nil || shellBlock != nil || hostExecCommand != nil || hostCommandConflict != nil
             || isOperatorAssist || planToApprove != nil || githubPublish != nil
+            || gitPublish != nil
     }
 
     /// Kept separate from `planToApprove`: newer Claude builds may omit the Markdown from the
@@ -5668,7 +5691,7 @@ struct ApprovalBar: View {
                     // generic `mcp__…__host_exec · hostExec` line would only repeat it less legibly;
                     // the plan card likewise reads on its own without an "ExitPlanMode · readOnly" line.
                     if hostExecCommand == nil, hostCommandConflict == nil, !isOperatorAssist,
-                       planToApprove == nil, githubPublish == nil {
+                       planToApprove == nil, githubPublish == nil, gitPublish == nil {
                         // The gate reads as what it grants — "macOS VM", "linux_container" —
                         // rather than as the `mcp__nucleic__…` wire name. The fully-qualified
                         // name stays one hover away, since this is the surface where knowing
@@ -5714,6 +5737,10 @@ struct ApprovalBar: View {
                 // A `gh` publish held at the gate: show the action, the exact command, and the body
                 // as it will read on GitHub — this card is the last look before coworkers see it.
                 GitHubPublishApprovalCard(payload: githubPublish, tint: palette.attention)
+            } else if let gitPublish {
+                // A commit or push held at the gate: show the message that would land in history and
+                // what it covers, so the user reads it before their name is on it.
+                GitPublishApprovalCard(payload: gitPublish, tint: palette.attention)
             } else if isOperatorAssist {
                 // A `mac_vm_request_operator` call: the agent needs the user to operate the VM by hand.
                 // Show what to do + why, instead of the raw `{"instructions": …}` JSON; the buttons
@@ -5815,21 +5842,19 @@ struct ApprovalBar: View {
                 } else {
                     Button("Deny") { respond(.deny(reason: "Denied from Nucleic")) }
                     Spacer()
-                    if request.risk == .hostExec,
-                       request.toolName != MCPApprovalServer.qualifiedCopyArtifactToolName,
-                       request.toolName != GitHubPublishGate.qualifiedToolName {
+                    if request.risk == .hostExec, !request.forbidsRememberedAllow {
                         // Host execution escapes the sandbox: the only "remember" option is a
                         // deliberate, session-scoped grant — never a blanket tool allow (HOST_EXEC).
                         Button("Allow for Session") { respond(.allowAlways(.session)) }
-                    } else if request.risk != .destructive,
-                              request.toolName != MCPApprovalServer.qualifiedCopyArtifactToolName,
-                              request.toolName != GitHubPublishGate.qualifiedToolName {
+                    } else if request.risk != .destructive, !request.forbidsRememberedAllow {
                         // A destructive action (rm, force-push, reset --hard, …) offers no
                         // remembered allow: every one must be a deliberate, one-off approval,
-                        // never granted in a way that lets the next one through unseen. Host-file
-                        // imports follow the same one-off rule because each source path is distinct,
-                        // and a GitHub publish because every post carries different words — a
-                        // remembered allow there is exactly the blanket the gate exists to prevent.
+                        // never granted in a way that lets the next one through unseen.
+                        // `forbidsRememberedAllow` carries the rest of that rule — host-file
+                        // imports, GitHub publishes, and commits/pushes, including the ones that
+                        // arrive as an ordinary Bash command — and is the same predicate
+                        // `ApprovalCoordinator` enforces, so this card can't offer a grant the
+                        // runtime would then ignore.
                         Button("Allow Always") { respond(.allowAlways(.toolName)) }
                     }
                     Button("Allow") { respond(.allow()) }
@@ -5942,6 +5967,141 @@ private struct GitHubPublishApprovalCard: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(tint.opacity(0.06), in: .rect(cornerRadius: 8))
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(tint.opacity(0.15), lineWidth: 1))
+    }
+}
+
+/// Approval-time rendering for a held commit or push (``GitPublishGate``), the sibling of
+/// ``GitHubPublishApprovalCard``. What matters here is the message — it is authored under the
+/// user's name and read by everyone who later runs `git log` or opens the pull request it lands in
+/// — so it is shown verbatim, above the repo context the in-container shim gathered (the staged
+/// stat for a commit, the outgoing commits for a push) and the literal `git` command that is the
+/// ground truth for what will actually run.
+private struct GitPublishApprovalCard: View {
+    struct Payload: Equatable {
+        let label: String
+        let isPush: Bool
+        /// A push that rewrites or removes what is already on the remote (`--force`, `--delete`) —
+        /// the one push that can destroy a colleague's work instead of adding to it.
+        let force: Bool
+        let command: String
+        let cwd: String?
+        /// The commit message, when this is a commit and the shim could resolve it.
+        let message: String?
+        /// What the write covers: the staged file stat for a commit, the outgoing commit list for
+        /// a push. Already capped by the shim.
+        let context: String?
+    }
+
+    @Environment(\.appPalette) private var palette
+    let payload: Payload
+    let tint: Color
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: payload.isPush ? "arrow.up.circle.fill" : "checkmark.seal.fill")
+                    .font(.callout)
+                    .foregroundStyle(payload.force ? palette.danger : tint)
+                    .frame(width: 16)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(payload.label)
+                        .font(.callout.weight(.semibold))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(payload.force ? palette.danger : Color.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+            }
+
+            if let message = payload.message {
+                // Verbatim, not Markdown: this is what `git log` prints, wrapping and all.
+                labelled("Message") {
+                    ScrollView(.vertical) {
+                        Text(message)
+                            .font(.callout)
+                            .textSelection(.enabled)
+                            .multilineTextAlignment(.leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(8)
+                    }
+                    .frame(maxHeight: 220)
+                    .scrollBounceBehavior(.basedOnSize)
+                    .background(tint.opacity(0.06), in: .rect(cornerRadius: 8))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .strokeBorder(tint.opacity(0.15), lineWidth: 1))
+                }
+            }
+
+            if let context = payload.context {
+                labelled(payload.isPush ? "Commits to push" : "Staged changes") {
+                    ScrollView(.vertical) {
+                        Text(context)
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                            .multilineTextAlignment(.leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(8)
+                    }
+                    .frame(maxHeight: 180)
+                    .scrollBounceBehavior(.basedOnSize)
+                    .background(tint.opacity(0.06), in: .rect(cornerRadius: 8))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .strokeBorder(tint.opacity(0.15), lineWidth: 1))
+                }
+            }
+
+            if !payload.command.isEmpty {
+                labelled("Command") {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(payload.command)
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        // Which checkout it runs in — the same command means different history in
+                        // a different worktree.
+                        if let cwd = payload.cwd, !cwd.isEmpty {
+                            Text("in \(cwd)")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(tint.opacity(0.06), in: .rect(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(tint.opacity(0.15), lineWidth: 1))
+    }
+
+    /// Who ends up seeing this, in one line — the reason the gate exists, stated where the decision
+    /// is made rather than left for the user to infer from the command.
+    private var subtitle: String {
+        if payload.force {
+            return "Force push — this rewrites what is already on the remote, and can discard "
+                + "commits other people pushed."
+        }
+        return payload.isPush
+            ? "This goes to the remote, where anyone with access to the repository can see it."
+            : "This is authored under your name and read by anyone who runs git log."
+    }
+
+    @ViewBuilder
+    private func labelled(_ title: String, @ViewBuilder content: () -> some View) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+            content()
+        }
     }
 }
 

@@ -1133,6 +1133,28 @@ enum NucleicApprovalPolicy {
         toolName == AskUserQuestion.toolName || PlanReview.isPlanTool(toolName)
     }
 
+    /// As ``requiresExplicitUserDecision(toolName:)``, plus the calls whose *content* — not the tool
+    /// they arrive on — is what has to be seen once, individually: a shell command that commits,
+    /// pushes, or posts to GitHub.
+    ///
+    /// The tool is Bash either way, so nothing about the name distinguishes `git status` from
+    /// `git push`. Without this, a "Allow Always" remembered from any harmless Bash call, or Auto
+    /// mode's blanket allow of `.execute`/`.network`, would put the user's name on a commit they
+    /// never saw. ``GitPublishGate`` and ``GitHubPublishGate`` still gate the write itself inside
+    /// the container; this keeps the *outer* permission request honest too, so the two layers fail
+    /// independently.
+    static func requiresExplicitUserDecision(toolName: String, input: JSONValue) -> Bool {
+        if requiresExplicitUserDecision(toolName: toolName) { return true }
+        // `CodexToolGate.classify` for the extraction only: it already knows every spelling of "run
+        // this shell command" the four backends produce (`Bash`, `shell`, `local_shell`,
+        // `unified_exec`, and text typed into a live shell via `write_stdin`) and every input shape
+        // they carry it in. Nothing about its lock arbitration is involved.
+        guard case .shell(let command) = CodexToolGate.classify(toolName: toolName, input: input)
+        else { return false }
+        return GitPublishGate.commandPublishes(command)
+            || GitHubPublishGate.commandPublishes(command)
+    }
+
     static func shouldAutoApprove(
         autoApprove: Bool, risk: Risk, requiresExplicitUserDecision: Bool = false
     ) -> Bool {
