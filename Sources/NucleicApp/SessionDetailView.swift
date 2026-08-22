@@ -3461,7 +3461,9 @@ struct SessionDetailView: View {
                 .padding(.horizontal, hasComposerRevealContent ? 8 : 0)
                 .padding(.vertical, hasComposerRevealContent ? 8 : 0)
             }
-            .modifier(BoundedComposerReveal(maxHeight: max(0, maxHeight - composerChromeHeight)))
+            .modifier(BoundedComposerReveal(
+                maxHeight: max(0, maxHeight - composerChromeHeight),
+                animation: transcriptSettling ? nil : ComposerMotion.layout(reduceMotion)))
             // Keep the reveal slot at the composer's full width even when it has no child. Only
             // its height can now change, so the outer glass grows straight upward instead of the
             // request resolving from an intrinsic point into its final horizontal footprint.
@@ -6212,6 +6214,10 @@ private struct ApprovalDetailHeightKey: PreferenceKey {
 /// scroll once it would crowd the pinned message composer out of the available pane height.
 struct BoundedComposerReveal: ViewModifier {
     let maxHeight: CGFloat
+    /// The spring this viewport opens and closes on. Nil while the transcript is still settling —
+    /// a card inherited from a reopened chat has to simply be there — and in tests, which measure
+    /// the resting height rather than the motion.
+    var animation: Animation?
     @State private var contentHeight: CGFloat = 0
 
     func body(content: Content) -> some View {
@@ -6231,6 +6237,13 @@ struct BoundedComposerReveal: ViewModifier {
         // a popup appears.
         .frame(height: ComposerRevealLayout.height(
             contentHeight: contentHeight, maxHeight: maxHeight))
+        // The card's slide is carried by the cluster's `.animation(_:value:)`, but this height is
+        // written back from a preference on a later pass, outside that transaction. Left to snap,
+        // the viewport would jump to its open size and the card would then slide up through empty
+        // glass. Re-animating it with the same spring keeps the opening edge travelling with the
+        // top of the card rising through it, which is what makes the card read as coming out from
+        // behind the composer instead of being uncovered by it.
+        .animation(animation, value: contentHeight)
         // Blockers and their actions are the bottom-most cards in this slot; when several popups
         // overflow together, open at that actionable end while still allowing upward scrolling.
         .defaultScrollAnchor(.bottom)
