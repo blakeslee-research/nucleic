@@ -4,7 +4,7 @@ Status: APPROVED working design — decisions 1–23 approved 2026-08-12; amendm
 
 This document specifies how the `hydrangea/` package grows into the complete Hydrangea SDK: the single in-process library that owns the mesh runtime, durability, continuity, transfer, mirroring, dispatch, identity, and — eventually — the cloud services and a standalone daemon. Nucleic (the app) keeps the GUI and agent-backend integration and consumes the SDK like any other client.
 
-It was written against the phase-0 foundation (protocol + durability + continuity, 432 tests green on Linux) and is no longer describing a future for most of that: the package now ships eight modules — `HydrangeaProtocol`, `HydrangeaCore`, `HydrangeaContinuity`, `HydrangeaMesh`, `HydrangeaMirror`, `HydrangeaNode`, `HydrangeaTailnet`, `HydrangeaTransfer` — with 810 tests green on Linux. Read the phase table in §9 as a mix of shipped and pending work, not a plan; during the parallel period the monorepo keeps byte-convergent twins of the moved files (`tools/hydrangea-convergence/check.py`), and `hydrangea/` is authoritative for anything that has moved.
+It was written against the phase-0 foundation (protocol + durability + continuity, 432 tests green on Linux) and is no longer describing a future for most of that: the package now ships eight modules — `HydrangeaProtocol`, `HydrangeaCore`, `HydrangeaContinuity`, `HydrangeaMesh`, `HydrangeaMirror`, `HydrangeaNode`, `HydrangeaTailnet`, `HydrangeaTransfer` — with 826 tests green on Linux. Read the phase table in §9 as a mix of shipped and pending work, not a plan; during the parallel period the monorepo keeps byte-convergent twins of the moved files (`tools/hydrangea-convergence/check.py`), and `hydrangea/` is authoritative for anything that has moved.
 
 ## Contents
 
@@ -1237,13 +1237,13 @@ app (its own child repo, `nucleic-windows`) repoints its build at this package.
 
 ### 6.1 Node-owned store
 
-`HydrangeaNode.Configuration.durabilityStoreRoot` is the canonical root name. It is the existing
-`<Application Support>/carbon` directory itself, not Application Support and not a new sibling.
-The node adopts the old durability bytes in place and adds its documents below one nested
-`hydrangea/` subtree:
+`HydrangeaNode.Configuration.durabilityStoreRoot` is the canonical root name. It is the store
+directory itself, not Application Support and not a new sibling — `<Application Support>/carbon`
+for every install to date, and for all of them until §7.1.2's flip is activated. The node adopts
+the old durability bytes in place and adds its documents below one nested `hydrangea/` subtree:
 
 ```
-<support>/carbon/                         # durabilityStoreRoot; frozen until Phase 9
+<support>/carbon/                         # durabilityStoreRoot, resolved per §7.1.2
   hydrangea/
     identity/paired-devices.json
     credentials/tombstones.json
@@ -1362,11 +1362,11 @@ dual-emit/fallback-decode are the working precedent, BRANDING_LAYERS_PLAN.md:29�
 
 | Frozen spelling | New spelling (proposed) | Mechanism |
 | --- | --- | --- |
-| `nucleic.carbon.enc.v1` / `nucleic.carbon.siv.v1` HKDF info strings | `nucleic.hydrangea.enc.v2` / `.siv.v2` | **Never re-derive for old data.** Add an authenticated, cleartext sealed-blob version envelope first (legacy unprefixed bytes mean v1); dispatch the HKDF schedule from that outer version before decrypting. Existing shards stay byte-identical and v1 forever. No mass re-encryption, ever. |
+| `nucleic.carbon.enc.v1` / `nucleic.carbon.siv.v1` HKDF info strings | `nucleic.hydrangea.enc.v2` / `.siv.v2` | **Never re-derive for old data.** The authenticated, cleartext sealed-blob version envelope is the prerequisite, and now exists (§7.1.1; legacy unprefixed bytes mean v1): the HKDF schedule is dispatched from that outer version before decrypting. Existing shards stay byte-identical and v1 forever. No mass re-encryption, ever. |
 | `nucleic.carbon.projectKey` Keychain service | `nucleic.hydrangea.projectKey` | Enumerate and copy-not-move every project item, then verify byte equality. New reads try new then old and new writes dual-write for the rollback-support window; old items are not time-based garbage collection candidates. |
 | `refs/nucleic/carbon/<sessionID>/{wt,idx}` git refs | `refs/nucleic/hydrangea/…` | These live in **users' own repos**, so migration is lazy and per-repo: all updates **and deletions** maintain both refs indefinitely; readers try new then old permanently. This avoids both an unreachable ancient repo and a deleted snapshot being resurrected through a stale fallback ref. |
 | `nucleic-carbon-index` scratch index | `nucleic-hydrangea-index` | Ephemeral scratch state — new name on next snapshot; old file ignored and cleaned. Lowest risk. |
-| `carbon/` store directory (`AppStore.swift:1235`) | `hydrangea/store/` (§6.1) | **Never renamed in place.** Existing installs keep `carbon/` forever; only installs with no store yet start at the new path, chosen at launch by `HydrangeaStoreLocation` from what is on disk (§7.1.2). No bytes move, so there is no window in which a rollback finds half a store. |
+| `carbon/` store directory (resolved at `AppStore.swift:3294–3300`) | `hydrangea/store/` (§6.1) | **Never renamed in place.** Existing installs keep `carbon/` forever; only installs with no store yet start at the new path, chosen at launch by `HydrangeaStoreLocation` from what is on disk (§7.1.2). No bytes move, so there is no window in which a rollback finds half a store. |
 | `canServeCarbon` / `canMirrorCarbon` capability keys | `canServeHydrangea` / `canMirrorHydrangea` | Additive: read either indefinitely; advertise legacy keys to v1 peers and both keys to v2 peers. |
 | `carbon*` wire discriminator family (`fetchCarbonHeads`, `carbonShardData`, `carbonLockAcquire`, …) | `hydrangea*` | Full version negotiation, below. |
 | `covalenceOriginDeviceID` (legacy decode `carbonOriginDeviceID`) | `hydrangeaOriginDeviceID` | Repeat the v30 precedent: emit all three keys during rollback support; decode new, then `covalence`, then `carbon` indefinitely. |
@@ -1655,6 +1655,17 @@ resolved and implemented (see the resolution block in §7.2): `requestID` is req
 and `WireCapabilities.canStartChatDirect` gates it. Both dialects' ABI corpora carry the new case.
 The v1 arm is untouched, so this slice ships ahead of the cutover rather than as part of it.
 
+**§7.1 resolution slice (executed 2026-08-22, commit `b9a7e0e17`).** Both §7.1 REVIEWs are now
+closed *by code*, which is what completes step 1's "cleartext crypto-version parsing" clause and
+leaves step 5 holding nothing but two flag flips. `HydrangeaCrypto` carries the eight-byte envelope
+and its dual v1/v2 key schedules; `seal` still defaults to `.v1`, so the frozen vectors are
+byte-identical and nothing on disk changed. `HydrangeaStoreLocation` resolves the store root at
+launch, and `AppStore` and `HydrangeaPersistenceCoordinator.live` both route through it instead of
+naming `carbon` directly. `HydrangeaCryptoFloor.raised` and
+`HydrangeaStoreLocation.newInstallPathActivated` are both `false`, so every field behavior is
+unchanged; both sides of each are covered by tests (17 new across the two suites) and the
+convergence gate is clean at 278 files.
+
 ### 7.5 Rollback stance
 
 Every activation is individually reversible: decode-both stays, old Keychain entries and old
@@ -1796,10 +1807,11 @@ releasable. Dependencies run downward unless noted.
 Phases 3–7 are parallelizable after 2; the facade is the critical path. Phases 10–13 are
 independent of each other.
 
-Phase 7's naming reconciliation is now explicit: `durabilityStoreRoot` means the existing
-`<support>/carbon` directory, while the new persistence documents live below its
-`hydrangea/` child. The runner-pool credential remains in Phase 11 with the runner personality;
-Phase 7 neither imports it nor treats it as an optional ninth gate.
+Phase 7's naming reconciliation is now explicit: `durabilityStoreRoot` means the store directory
+the launch resolver hands back (§7.1.2) — `<support>/carbon` on every install to date — while the
+new persistence documents live below its `hydrangea/` child. The runner-pool credential remains in
+Phase 11 with the runner personality; Phase 7 neither imports it nor treats it as an optional
+ninth gate.
 
 > REVIEW: Phase 2 is still too large to be a credible single shippable change: it simultaneously
 > replaces server lifecycle, ten client handlers, replication wiring and the producer, all with
@@ -1873,12 +1885,14 @@ from `390872e3c` to `52bb6ec91` (stage 1: `390872e3c`, `d6340a016`, `42d10b47a`,
   entire procedure, and it is a code change plus a rebuild and redeploy. This is the deliberate end
   of the displaced-adapter pattern, not an oversight in it. *(Phase 7's GRDB `mesh_dispatch`
   **data**-rollback arm is a different mechanism and is untouched: the table is still readable and
-  `DualWriteMeshDispatchStore` is still constructed (`AppStore.swift:2996`). See §6.3 and
+  `DualWriteMeshDispatchStore` is still constructed (`AppStore.swift:3309`). See §6.3 and
   `docs/HYDRANGEA_QUEUE.md` §5.)*
 - **Convergence at the end state.** `tools/hydrangea-convergence/check.py` reports
   `SUMMARY 274 PASS, 0 DRIFT, 274 checked (0 missing, 0 unmapped); 10 documented exclusions` —
-  the §8 twinning invariant held across the entire retirement, and `check.py` itself is
-  byte-unchanged since `cbd356c4b`.
+  the §8 twinning invariant held across the entire retirement, and `check.py` itself was
+  byte-unchanged across it, since `cbd356c4b`. *(Both figures are the 2026-08-18 end state and are
+  left as the record of it. Later slices added twins and bumped the manifest counts with them:
+  278 at `b9a7e0e17`.)*
 
 **End-state grep record.** These are the forms that constitute the proof, **as amended during
 implementation**; they, and not the blueprint's originals, are the record. Every one was re-derived

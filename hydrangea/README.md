@@ -41,8 +41,10 @@ is specified in [`docs/HYDRANGEA_SDK_DESIGN.md`](docs/HYDRANGEA_SDK_DESIGN.md).
 - `swift package resolve`, `swift build`, `swift test`
 - Historical extraction baseline: 432 tests in 46 suites (348 tests / 36 suites in
   `HydrangeaProtocolTests`; 84 tests / 10 suites in `HydrangeaCoreTests`).
-- Current verified baseline: 575 tests in 65 suites, including 119 tests / 13 suites in
-  `HydrangeaMeshTests` and 24 tests / 6 suites in `HydrangeaNodeTests`.
+- Current verified baseline (2026-08-22): **826 tests in 100 suites**, green on Linux —
+  `HydrangeaProtocolTests` 353/36, `HydrangeaMeshTests` 146/16, `HydrangeaNodeTests` 136/24,
+  `HydrangeaCoreTests` 99/10, `HydrangeaTransferTests` 40/4, `HydrangeaMirrorTests` 28/3,
+  `HydrangeaContinuityTests` 24/7.
 - Suggested CI command, per monorepo convention: `swift test --disable-automatic-resolution`
 - `Package.resolved` is deliberately committed so that child-repository CI uses a pinned resolution.
 - The **`git` executable is a runtime requirement**: snapshot and restore shell out to `git`.
