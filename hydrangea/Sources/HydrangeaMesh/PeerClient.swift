@@ -120,6 +120,11 @@ public actor PeerClient {
         public var mirrorsHydrangea: Bool
         /// D4: pinned always-on member (runners default true; a user may pin a Mac).
         public var alwaysOn: Bool
+        /// The wire dialect this device *offers* on a dial (§7.2). It is the emit side only —
+        /// both dialects are always decodable — and it stays at `defaultOutboundVersion` until
+        /// the §7.4 step-3 fleet gate raises it. A dial that offers better than v1 falls back to
+        /// v1 once per endpoint, so raising it cannot strand this device on an older peer.
+        public var outboundProtocolVersion: Int
 
         public init(
             deviceID: String, deviceLabel: String, releaseChannel: ReleaseChannel? = nil,
@@ -129,7 +134,8 @@ public actor PeerClient {
             idleRecheckDelay: Duration = .seconds(30),
             directEnabled: Bool = DirectPathSetting.platformSupported && DirectPathSetting.enabled(),
             mirrorsHydrangea: Bool = true,
-            alwaysOn: Bool = false
+            alwaysOn: Bool = false,
+            outboundProtocolVersion: Int = SyncProtocol.defaultOutboundVersion
         ) {
             self.deviceID = deviceID
             self.deviceLabel = deviceLabel
@@ -141,6 +147,10 @@ public actor PeerClient {
             self.directEnabled = directEnabled
             self.mirrorsHydrangea = mirrorsHydrangea
             self.alwaysOn = alwaysOn
+            precondition(
+                SyncProtocol.supports(outboundProtocolVersion),
+                "unsupported outbound sync protocol version")
+            self.outboundProtocolVersion = outboundProtocolVersion
         }
 
         /// The `WireClientCapabilities` every dial advertises (pair + reconnect share it).
@@ -904,63 +914,82 @@ public actor PeerClient {
             // re-runs the ceremony — and for a decline, re-prompts the accepting user.
             var terminalError: WireError?
             dialLoop: for endpoint in endpoints {
-                try Task.checkCancellation()
-                guard let channel = try? await dialer.dial(endpoint) else { continue }
-                if Task.isCancelled {
-                    channel.close()
-                    throw CancellationError()
-                }
-                let client = SyncClient(
-                    channel: channel, identity: identity,
-                    hostStaticKey: payload.hostStaticKey,
-                    mode: .pair(secret: payload.pairingSecret),
-                    deviceID: config.deviceID, deviceLabel: config.deviceLabel,
-                    scopeClaim: .control,
-                    releaseChannel: config.releaseChannel,
-                    deviceKind: config.selfKind.rawValue,
-                    clientCaps: config.clientCaps,
-                    addresses: localAddresses)
-                temporaryClient.install(client)
-                if Task.isCancelled {
-                    await client.disconnect()
-                    throw CancellationError()
-                }
-                let events = await client.start()
-                // Bound the handshake+confirm wait (a silent host, or the sheet cancelled while
-                // `for await` is parked between events). The cancellation handler also disconnects
-                // this temporary client immediately, ending the stream without waiting for a frame.
-                let deadline = Task { [weak client] in
-                    try? await Task.sleep(for: MeshPairing.pairTimeout)
-                    if !Task.isCancelled { await client?.disconnect() }
-                }
-                defer {
-                    deadline.cancel()
-                    temporaryClient.clear(client)
-                }
-                for await event in events {
+                // As in `manage()`: offer this build's outbound dialect, then re-run the ceremony
+                // once at v1 against this same endpoint if the peer answered like a host that
+                // predates dialect negotiation (§7.2). Without this a v2-emitting build could not
+                // pair with an old Mac at all, since a pre-session close is terminal below.
+                var attemptVersion = config.outboundProtocolVersion
+                attemptLoop: while true {
                     try Task.checkCancellation()
-                    switch event {
-                    case .ready(let welcome):
-                        let record = try await pin(
-                            welcome: welcome, client: client, payload: payload)
-                        // Once `pin` returns persistence won the cancellation race. Finish the old
-                        // generation's pairing wholly, then let its owner drain us before opening
-                        // another store actor over the same durable path.
-                        await client.disconnect()
-                        await reconcile()
-                        return presence[record.deviceID]
-                            ?? PeerPresence(deviceID: record.deviceID, label: record.label)
-                    case .wireError(let wire):
-                        terminalError = wire
-                        await client.disconnect()
-                        break dialLoop
-                    default:
-                        break
+                    guard let channel = try? await dialer.dial(endpoint) else { continue dialLoop }
+                    if Task.isCancelled {
+                        channel.close()
+                        throw CancellationError()
                     }
+                    let client = SyncClient(
+                        channel: channel, identity: identity,
+                        hostStaticKey: payload.hostStaticKey,
+                        mode: .pair(secret: payload.pairingSecret),
+                        deviceID: config.deviceID, deviceLabel: config.deviceLabel,
+                        scopeClaim: .control,
+                        releaseChannel: config.releaseChannel,
+                        deviceKind: config.selfKind.rawValue,
+                        clientCaps: config.clientCaps,
+                        addresses: localAddresses,
+                        protocolVersion: attemptVersion)
+                    temporaryClient.install(client)
+                    if Task.isCancelled {
+                        await client.disconnect()
+                        throw CancellationError()
+                    }
+                    let events = await client.start()
+                    // Bound the handshake+confirm wait (a silent host, or the sheet cancelled while
+                    // `for await` is parked between events). The cancellation handler also
+                    // disconnects this temporary client immediately, ending the stream without
+                    // waiting for a frame.
+                    let deadline = Task { [weak client] in
+                        try? await Task.sleep(for: MeshPairing.pairTimeout)
+                        if !Task.isCancelled { await client?.disconnect() }
+                    }
+                    defer {
+                        deadline.cancel()
+                        temporaryClient.clear(client)
+                    }
+                    eventLoop: for await event in events {
+                        try Task.checkCancellation()
+                        switch event {
+                        case .ready(let welcome):
+                            let record = try await pin(
+                                welcome: welcome, client: client, payload: payload)
+                            // Once `pin` returns persistence won the cancellation race. Finish the
+                            // old generation's pairing wholly, then let its owner drain us before
+                            // opening another store actor over the same durable path.
+                            await client.disconnect()
+                            await reconcile()
+                            return presence[record.deviceID]
+                                ?? PeerPresence(deviceID: record.deviceID, label: record.label)
+                        case .wireError(let wire):
+                            terminalError = wire
+                            await client.disconnect()
+                            break eventLoop
+                        default:
+                            break
+                        }
+                    }
+                    try Task.checkCancellation()
+                    // Before anything here is treated as final: an old host's version rejection
+                    // arrives as an unsealed pre-session close, indistinguishable from the drops
+                    // below, so spend the one v1 retry first (§7.2).
+                    if await client.shouldRetryAtLegacyVersion() {
+                        terminalError = nil
+                        attemptVersion = SyncProtocol.legacyVersion
+                        continue attemptLoop
+                    }
+                    // Otherwise: a recorded error ends the ceremony, and a stream that just ended
+                    // is a bare transport drop — try the next hinted endpoint.
+                    if terminalError != nil { break dialLoop }
+                    continue dialLoop
                 }
-                try Task.checkCancellation()
-                // Stream ended without a welcome or a wireError — a bare transport drop; try the
-                // next hinted endpoint.
             }
             try Task.checkCancellation()
             if let terminalError {
@@ -1073,34 +1102,44 @@ public actor PeerClient {
             }
 
             var sawSession = false
-            for endpoint in endpoints {
-                guard let dialed = try? await dialer.dial(endpoint) else { continue }
-                // Relay sessions ride the multipath mux (Hydrangea direct, SYNC §3.3) so a
-                // background hole punch can migrate their frames off the relay. Passthrough
-                // until armed at `.ready`, so a non-upgrading session is byte-identical.
-                var channel: any FrameChannel = dialed
-                var mux: MultipathFrameChannel?
-                if endpoint.transport == .relay, config.directEnabled {
-                    let wrapped = MultipathFrameChannel(primary: dialed)
-                    channel = wrapped
-                    mux = wrapped
-                }
-                let client = SyncClient(
-                    channel: channel, identity: identity,
-                    hostStaticKey: record.staticPublicKey,
-                    mode: .reconnect,
-                    deviceID: config.deviceID, deviceLabel: config.deviceLabel,
-                    scopeClaim: .control,
-                    releaseChannel: config.releaseChannel,
-                    deviceKind: config.selfKind.rawValue,
-                    clientCaps: config.clientCaps,
-                    addresses: localAddresses)
-                if await consume(
-                    client: client, deviceID: deviceID, transport: endpoint.transport, mux: mux,
-                    lanEndpoints: endpoint.transport == .relay ? lanEndpoints : [])
-                {
-                    sawSession = true
-                    break  // session lived and died; restart the candidate list fresh
+            dialLoop: for endpoint in endpoints {
+                // Offer this build's outbound dialect, then redial this same endpoint once at v1
+                // if the peer answered the way a host that predates dialect negotiation does
+                // (§7.2). Dormant while `outboundProtocolVersion` is v1: the guard below can only
+                // be true for an attempt that offered better than v1.
+                var attemptVersion = config.outboundProtocolVersion
+                while true {
+                    guard let dialed = try? await dialer.dial(endpoint) else { continue dialLoop }
+                    // Relay sessions ride the multipath mux (Hydrangea direct, SYNC §3.3) so a
+                    // background hole punch can migrate their frames off the relay. Passthrough
+                    // until armed at `.ready`, so a non-upgrading session is byte-identical.
+                    var channel: any FrameChannel = dialed
+                    var mux: MultipathFrameChannel?
+                    if endpoint.transport == .relay, config.directEnabled {
+                        let wrapped = MultipathFrameChannel(primary: dialed)
+                        channel = wrapped
+                        mux = wrapped
+                    }
+                    let client = SyncClient(
+                        channel: channel, identity: identity,
+                        hostStaticKey: record.staticPublicKey,
+                        mode: .reconnect,
+                        deviceID: config.deviceID, deviceLabel: config.deviceLabel,
+                        scopeClaim: .control,
+                        releaseChannel: config.releaseChannel,
+                        deviceKind: config.selfKind.rawValue,
+                        clientCaps: config.clientCaps,
+                        addresses: localAddresses,
+                        protocolVersion: attemptVersion)
+                    if await consume(
+                        client: client, deviceID: deviceID, transport: endpoint.transport, mux: mux,
+                        lanEndpoints: endpoint.transport == .relay ? lanEndpoints : [])
+                    {
+                        sawSession = true
+                        break dialLoop  // session lived and died; restart the candidate list fresh
+                    }
+                    guard await client.shouldRetryAtLegacyVersion() else { continue dialLoop }
+                    attemptVersion = SyncProtocol.legacyVersion
                 }
             }
 

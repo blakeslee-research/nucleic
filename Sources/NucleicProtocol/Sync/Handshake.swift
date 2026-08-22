@@ -18,8 +18,13 @@ public struct HandshakePreamble: Sendable, Codable, Equatable {
     public let mode: HandshakeMode
     public let deviceID: String
 
+    /// The default is `defaultOutboundVersion`, not `version`: `version` is the highest dialect
+    /// this build can *decode*, while the preamble is what we *emit*, and emitting a dialect the
+    /// deployed fleet predates gets the connection closed pre-session (§7.2). The one real call
+    /// site passes its session's negotiated version explicitly, so this default only guards a
+    /// future direct constructor — which must not silently jump the wire ahead of §7.4 step 3.
     public init(
-        protocolVersion: Int = SyncProtocol.version,
+        protocolVersion: Int = SyncProtocol.defaultOutboundVersion,
         mode: HandshakeMode, deviceID: String
     ) {
         self.protocolVersion = protocolVersion

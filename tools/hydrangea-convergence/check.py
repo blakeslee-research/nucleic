@@ -358,6 +358,13 @@ TREE_MAPPINGS = (
         "hydrangea/Sources/HydrangeaProtocol",
         "Sources/NucleicProtocol",
         PROTOCOL_FILES,
+        monorepo_ignored=(
+            # App-domain pull-request types. They live in NucleicProtocol only because the iOS
+            # remote links that module and renders its own cards — the same reason `ExitPlanMode`
+            # and `PlanReview` do. Nothing in them is mesh code, so they do not move to Hydrangea.
+            "PullRequestHandoff.swift",
+            "PullRequestReview.swift",
+        ),
     ),
     TreeMapping(
         "tailnet sources",
@@ -371,6 +378,11 @@ TREE_MAPPINGS = (
         "hydrangea/Tests/HydrangeaProtocolTests",
         "Tests/NucleicProtocolTests",
         PROTOCOL_TEST_FILES,
+        # Suites for the two app-domain sources ignored by the protocol source mapping above.
+        monorepo_ignored=(
+            "PullRequestHandoffTests.swift",
+            "PullRequestReviewTests.swift",
+        ),
         module_renames=PROTOCOL_RENAMES,
     ),
     TreeMapping(

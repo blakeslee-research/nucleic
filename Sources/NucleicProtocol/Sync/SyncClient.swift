@@ -147,6 +147,10 @@ public actor SyncClient {
     private var session: SecureSession?
     private var emit: AsyncStream<Event>.Continuation?
 
+    /// Set when this connection died while offering a dialect newer than v1, in a way an
+    /// older host would produce. See `shouldRetryAtLegacyVersion()`.
+    private var retryAtLegacyVersion = false
+
     // Inbound FIFO (same pattern as the host handler).
     private var pending: [Data] = []
     private var waiter: CheckedContinuation<Data?, Never>?
@@ -201,6 +205,23 @@ public actor SyncClient {
     /// (`MultipathFrameChannel.bindingKey(handshakeHash:)`, SYNC §3.3).
     public func handshakeHash() -> Data? { session?.handshakeHash }
 
+    /// Whether the dialer should redial this same endpoint once at `SyncProtocol.legacyVersion`
+    /// (§7.2). Only meaningful once the event stream has finished; a client that reached
+    /// `.ready` never sets it.
+    ///
+    /// The trigger is *not* a decoded `.protocolVersion` rejection. A host that predates dialect
+    /// negotiation rejects the plaintext preamble inside its own handshake stage, before a
+    /// secure session exists — so its `sendIfPossible(.error(…))` has nothing to seal the
+    /// rejection with and sends nothing, and this client only ever observes the channel closing.
+    /// "Died in the handshake stage while offering better than v1" is therefore the only signal
+    /// the deployed fleet actually emits. An explicit `.protocolVersion` error also counts, for a
+    /// host new enough to send one.
+    ///
+    /// It is deliberately broad: an unknown-device or revoked-pin rejection dies in the same
+    /// stage and is indistinguishable from a version rejection, so those endpoints pay one extra
+    /// dial. They were already failing, and the existing reconnect backoff bounds the cost.
+    public func shouldRetryAtLegacyVersion() -> Bool { retryAtLegacyVersion }
+
     public func start() -> AsyncStream<Event> {
         AsyncStream { continuation in
             self.emit = continuation
@@ -227,14 +248,25 @@ public actor SyncClient {
             startKeepalive()
             try await messageLoop()
         } catch let wire as WireError {
+            noteDialectFailure(code: wire.code)
             emit?.yield(.wireError(wire))
         } catch {
+            noteDialectFailure(code: nil)
             emit?.yield(.failed("\(error)"))
         }
         keepaliveTask?.cancel(); keepaliveTask = nil
         emit?.yield(.closed)
         emit?.finish()
         channel.close()
+    }
+
+    /// Decide, from how `run()` ended, whether a v1 redial is worth one dial. `session` is
+    /// assigned the instant `handshake()` returns, so `session == nil` here means the failure
+    /// happened *in* the handshake stage — which is exactly where an older host rejects us, and
+    /// it does so silently (see `shouldRetryAtLegacyVersion()`).
+    private func noteDialectFailure(code: WireError.Code?) {
+        guard protocolVersion > SyncProtocol.legacyVersion else { return }
+        if session == nil || code == .protocolVersion { retryAtLegacyVersion = true }
     }
 
     // MARK: - Keepalive / liveness

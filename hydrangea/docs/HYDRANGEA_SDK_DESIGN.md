@@ -1403,9 +1403,28 @@ form the cutover checklist. The `carbon*` family means every current value: `fet
 `Sources/NucleicProtocol/Sync/Handshake.swift:17` and `Sync/WireMessages.swift:44,412`) bumps to
 **2**, meaning "speaks `hydrangea*` discriminators." Before that bump, the host's strict
 equality checks in `Sources/NucleicCore/Sync/ConnectionHandler.swift:209–210,256–257` must become
-supported-version negotiation: a v2 host accepts 1 and 2, while a v2 client that receives the
-old host's v2 rejection reconnects with v1. The selected version is fixed before application
-messages flow. This supersedes the version-stays-1 claims recorded elsewhere, each of which now
+supported-version negotiation: a v2 host accepts 1 and 2, while a v2 client that the old host
+rejects reconnects with v1. The selected version is fixed before application messages flow.
+
+**Amendment (2026-08-22): the old host's rejection is not observable, so the redial cannot key
+off it.** This paragraph originally said the client "receives the old host's v2 rejection." It
+does not. The deployed host throws `WireError(code: .protocolVersion)` from inside its own
+`handshake()`, *before* the Noise session exists — so `run()`'s `sendIfPossible(.error(error))`
+has nothing to seal the frame with, sends nothing, and closes. All the dialing side ever sees is
+the channel finishing mid-handshake, which its Noise loop surfaces as a locally synthesized
+`WireError(code: .unauthorized, message: "handshake closed")`. There is no decodable
+`.protocolVersion` frame anywhere in the fleet this step exists to interoperate with.
+
+The implemented trigger is therefore *stage-based*: `SyncClient.shouldRetryAtLegacyVersion()` is
+set when the connection dies before a secure session was established while the client was
+offering better than v1 (an explicit `.protocolVersion` error also sets it, for a host new enough
+to seal one). The dialer — `PeerClient`, on both the pairing and the IK-reconnect leg, since
+`SyncClient` receives its channel by injection and cannot redial itself — then dials that same
+endpoint once more at `SyncProtocol.legacyVersion`. This is deliberately broader than a version
+check: an unknown-device or revoked-pin rejection dies in the same stage and is indistinguishable
+from a version rejection, so those endpoints pay one extra dial. They were already failing, and
+the existing reconnect backoff bounds the cost. It is dormant until step 3 raises
+`PeerClient.Config.outboundProtocolVersion` above v1, which is the fleet gate's knob. This supersedes the version-stays-1 claims recorded elsewhere, each of which now
 carries a pointer back here: `docs/MESH_TRANSFER.md`'s locked invariant 2,
 `docs/HYDRANGEA_QUEUE.md`'s status blockquote, `docs/BRANDING_LAYERS_PLAN.md`'s wire-Codable-key
 step, and `docs/SYNC_PROTOCOL.md` §9's strict-mismatch rule. Per connection, after hello exchange:
@@ -1481,11 +1500,22 @@ unconditionally, while per-session encoders emit `carbon*`/legacy capability key
 and a parallel 234-file v2 corpus pins the dormant dialect. An explicit v2 host/client handshake
 and message exchange passes end to end.
 
+**Redial slice (executed 2026-08-22).** Step 1's "v2→v1 reconnect" now exists, on the corrected
+trigger recorded as the §7.2 amendment: `SyncClient.shouldRetryAtLegacyVersion()` reports a
+pre-session handshake death while offering better than v1, and `PeerClient` re-dials that endpoint
+once at `SyncProtocol.legacyVersion` on both the pairing and the IK-reconnect leg.
+`HandshakePreamble`'s `protocolVersion` default moved from `SyncProtocol.version` to
+`defaultOutboundVersion`, so no future direct constructor can put v2 on the wire by omission. The
+new `PeerClient.Config.outboundProtocolVersion` (defaulted to `defaultOutboundVersion`) is the
+single knob step 3's fleet gate raises; nothing in production reads a different value yet, so the
+redial is dormant machinery. `PeerClientTests` covers both directions: a v2-emitting client pairs
+*and* reconnects through a host that admits only v1, and a v1-emitting client never spends the
+extra dial.
+
 This is not the Phase 8 cutover. Before v2 becomes the outbound default, step 1 still requires the
-v2-rejection → v1 redial path, its release-channel fleet gate, and the independently reviewed
-crypto-marker/local dual-read/dual-write machinery and kill switches. The coupled
-`StartChatRequest` decisions in §7.2 also remain open. Until those land, ordinary production
-connections continue to emit v1.
+release-channel fleet gate and the independently reviewed crypto-marker/local dual-read/dual-write
+machinery and kill switches. The coupled `StartChatRequest` decisions in §7.2 also remain open.
+Until those land, ordinary production connections continue to emit v1.
 
 ### 7.5 Rollback stance
 
@@ -1568,6 +1598,14 @@ Phase 7 does not narrow that carve-out: the runner-pool account remains a byte-p
 no persistence source ID until Phase 11. The gate now maps 275 shared source/test/fixture pairs —
 including the complete round-trip source twin and both raw marker-fixture twins — with 10
 documented exclusions. Fixture pairs compare raw bytes; the normalizer never rewrites their JSON.
+
+`Sources/NucleicProtocol` has a second, narrower carve-out on the same principle (recorded
+2026-08-22): `PullRequestHandoff.swift` and `PullRequestReview.swift`, plus their two suites in
+`Tests/NucleicProtocolTests`, are app-domain pull-request types that live in `NucleicProtocol` only
+because the iOS remote links that module and renders its own cards — the reason `ExitPlanMode` and
+`PlanReview` are there too. None of it is mesh code, so it does not move to Hydrangea and is named
+as a monorepo-side scope ignore rather than left unmapped. Naming them is what keeps any *other*
+new file in that directory failing the gate.
 
 This keeps the parallel period safe but not free — every moved-code change is applied twice.
 That cost is the schedule pressure for §5's phases: each phase permanently shrinks the

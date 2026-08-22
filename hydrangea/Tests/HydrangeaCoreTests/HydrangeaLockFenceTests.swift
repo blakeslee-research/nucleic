@@ -225,4 +225,80 @@ struct HydrangeaLockFenceTests {
         let after = try await git.checked(["rev-parse", "refs/heads/dev"], in: memberRepo)
         #expect(after == diverged)  // untouched
     }
+
+    // MARK: - A fence never blocks its own releaser, and is always escapable
+
+    /// The reported stall: a chat autoships, the landing-driven release fences its files, the
+    /// fence doesn't satisfy — and the chat's NEXT edit to one of its own files queues forever
+    /// behind its own release, with no holder to name and no card to release. A fence guards the
+    /// handoff to a different consumer; the releasing session is exempt from it, exactly as it is
+    /// exempt from its own held locks.
+    @Test func fencedReleaseDoesNotBlockTheReleasingSession() async throws {
+        let lm = HydrangeaLockManager()
+        await lm.setFenceCheck { _ in false }  // never satisfied
+
+        #expect(await lm.acquire(sid("A"), domain: dev, files: ["x"]) == .granted)
+        await lm.releaseAll(sid("A"), requiredHeads: [head(1)])
+        #expect(await lm.releasingPaths(in: dev) == ["x"])
+
+        // The releaser walks straight back in…
+        #expect(await lm.wouldBlock(sid("A"), domain: dev, files: ["x"]) == false)
+        #expect(await lm.acquire(sid("A"), domain: dev, files: ["x"]) == .granted)
+        // …and re-acquiring supersedes the stale fence rather than leaving it to block others.
+        #expect(await lm.releasingPaths(in: dev).isEmpty)
+        // Everyone else is still held out — by the hold now, as they were by the fence before.
+        #expect(await lm.wouldBlock(sid("B"), domain: dev, files: ["x"]) == true)
+    }
+
+    /// A different session IS blocked by the fence — the property the exemption must not weaken.
+    @Test func fencedReleaseStillBlocksEveryOtherSession() async throws {
+        let lm = HydrangeaLockManager()
+        await lm.setFenceCheck { _ in false }
+
+        #expect(await lm.acquire(sid("A"), domain: dev, files: ["x"]) == .granted)
+        await lm.releaseAll(sid("A"), requiredHeads: [head(1)])
+        #expect(await lm.wouldBlock(sid("B"), domain: dev, files: ["x"]) == true)
+    }
+
+    /// The manual escape hatch (`forceReleaseLocks` → unfenced `releaseAll`) has to reach a fence
+    /// the session left parked while holding nothing at all — the state after a landing-driven
+    /// release whose fence never satisfies. It previously took the `held-nothing` branch and never
+    /// touched `releasing`, so the one documented way out could not clear the one thing blocking.
+    @Test func unfencedReleaseAllClearsAParkedFenceAndGrantsTheWaiter() async throws {
+        let lm = HydrangeaLockManager()
+        await lm.setFenceCheck { _ in false }
+
+        #expect(await lm.acquire(sid("A"), domain: dev, files: ["x"]) == .granted)
+        await lm.releaseAll(sid("A"), requiredHeads: [head(1)])
+        let waiter = Task { await lm.acquire(sid("B"), domain: dev, files: ["x"]) }
+        while await !lm.isWaiting(sid("B")) { try? await Task.sleep(for: .milliseconds(5)) }
+
+        await lm.releaseAll(sid("A"))  // the button: unfenced, and A holds nothing
+        #expect(await waiter.value == .granted)
+        #expect(await lm.releasingPaths(in: dev).isEmpty)
+    }
+
+    /// A table holding only fenced paths is NOT idle: the host's reconcile driver parks on
+    /// `isIdle()`, and it is the only thing that re-drives an unsatisfied fence on a cadence.
+    /// Reporting idle here is what let a stuck fence go unre-checked indefinitely.
+    @Test func aParkedFenceKeepsTheTableBusy() async throws {
+        let lm = HydrangeaLockManager()
+        await lm.setFenceCheck { _ in false }
+
+        #expect(await lm.isIdle())
+        #expect(await lm.acquire(sid("A"), domain: dev, files: ["x"]) == .granted)
+        await lm.releaseAll(sid("A"), requiredHeads: [head(1)])
+        #expect(await lm.isIdle() == false)  // nothing held, nobody queued — but `x` is blocked
+
+        await lm.releaseAll(sid("A"))
+        #expect(await lm.isIdle())
+    }
+
+    /// A synthetic head: these four tests stub the fence verdict outright (`setFenceCheck`), so
+    /// the head is only an opaque token for "this release is fenced" — nothing reads its content.
+    private func head(_ seq: UInt64) -> HydrangeaHead {
+        HydrangeaHead(
+            key: HydrangeaStreamKey(projectUUID: projectUUID, stream: .history),
+            manifestID: "m-\(seq)", ownerGeneration: 1, snapshotSeq: seq)
+    }
 }
