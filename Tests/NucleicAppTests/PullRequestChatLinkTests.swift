@@ -65,6 +65,7 @@ struct PullRequestChatLinkTests {
         branch: String? = nil,
         shipBranch: String? = nil,
         prNumber: Int? = nil,
+        handoff: PullRequestHandoff? = nil,
         archived: Bool = false
     ) -> Session {
         Session(
@@ -77,8 +78,22 @@ struct PullRequestChatLinkTests {
             shipBranch: shipBranch,
             archived: archived,
             pullRequestNumber: prNumber,
+            pullRequestHandoff: handoff,
             createdAt: Date(timeIntervalSince1970: 0),
             updatedAt: Date(timeIntervalSince1970: 0))
+    }
+
+    /// The marker a chat opened *for* a PR is born with — what `AppStore.createSession` decodes off
+    /// the opening message and keeps on the session.
+    static func handoff(
+        _ kind: PullRequestHandoff.Kind = .reviewThread,
+        number: Int = 7,
+        head: String = "feature/router",
+        url: String? = "https://github.com/o/r/pull/7"
+    ) -> PullRequestHandoff {
+        PullRequestHandoff(
+            kind: kind, number: number, title: "Teach the router about Grok", headRef: head,
+            baseRef: "dev", url: url)
     }
 
     // MARK: - The draft
@@ -267,6 +282,24 @@ struct PullRequestChatLinkTests {
                 == ["persisted"])
     }
 
+    @Test("A chat opened *for* a PR is linked by its handoff, on whatever branch it was cut onto")
+    func handoffLinksAChatOnItsOwnBranch() {
+        // "Address in chat…" cuts a fresh `nucleic/<name>` branch *from* the PR's head and opens no
+        // PR of its own, so neither the number rule nor the branch rule can see it. The handoff it
+        // was born with is the only thing that says what it's for — and without this rule the PR
+        // viewer showed "No Pull Request" for a chat it had just created.
+        let chat = Self.session("addressing", branch: "nucleic/keen-otter", handoff: Self.handoff())
+        #expect(
+            PullRequestChatLinks.chats(in: [chat], number: 7, headRef: "feature/router")
+                .map(\.title) == ["addressing"])
+        // And it links with no head ref known at all — the handoff is a persisted fact, not a guess.
+        #expect(
+            PullRequestChatLinks.chats(in: [chat], number: 7, headRef: nil).map(\.title)
+                == ["addressing"])
+        // It stays that chat's PR and no other's.
+        #expect(PullRequestChatLinks.chats(in: [chat], number: 8, headRef: nil).isEmpty)
+    }
+
     @Test("A chat linked to a different PR on the same branch is still that PR's chat")
     func persistedNumberDoesNotExcludeBranchMatches() {
         // Reopening a PR gives it a new number while the branch stays put. The union means the
@@ -278,5 +311,133 @@ struct PullRequestChatLinkTests {
         #expect(
             !PullRequestChatLinks.chats(in: [session], number: 6, headRef: "feature/router")
                 .isEmpty)
+    }
+
+    // MARK: - The index (PR row → the one chat behind it)
+
+    @Test("The index keys a chat by both its branches and both its numbers")
+    func indexKeysEveryFact() {
+        let index = PullRequestChatLinks.index([
+            Self.session("checkout", branch: "feature/router"),
+            Self.session("ships-in", branch: "nucleic/one", shipBranch: "feature/other"),
+            Self.session("opened", branch: "nucleic/two", prNumber: 9),
+            Self.session("addressing", branch: "nucleic/three", handoff: Self.handoff(number: 11)),
+        ])
+
+        #expect(index.byBranch["feature/router"]?.title == "checkout")
+        #expect(index.byBranch["nucleic/one"]?.title == "ships-in")
+        #expect(index.byBranch["feature/other"]?.title == "ships-in")
+        #expect(index.byNumber[9]?.title == "opened")
+        #expect(index.byNumber[11]?.title == "addressing")
+    }
+
+    @Test("A chat with no branch yet still claims the PR number it carries")
+    func indexKeepsBranchlessChats() {
+        // A chat is registered before its worktree is cut, and a chat that arrived from another
+        // device may never have had a local branch. Dropping those lost their numbers entirely —
+        // the PR row then showed no originating chat even though one plainly existed.
+        let index = PullRequestChatLinks.index([
+            Self.session("no-branch-yet", prNumber: 7),
+            Self.session("no-branch-handoff", handoff: Self.handoff(number: 8)),
+        ])
+        #expect(index.byBranch.isEmpty)
+        #expect(index.byNumber[7]?.title == "no-branch-yet")
+        #expect(index.byNumber[8]?.title == "no-branch-handoff")
+    }
+
+    @Test("First writer wins, and archived chats never claim anything")
+    func indexPrecedenceIsNewestFirst() {
+        // `AppStore.sessions(for:)` is newest-first, so the first chat to claim a key is the most
+        // recent one — and both maps have to agree, or a PR row's branch and number could name
+        // different chats.
+        let index = PullRequestChatLinks.index([
+            Self.session("archived", branch: "feature/router", prNumber: 7, archived: true),
+            Self.session("newest", branch: "feature/router", prNumber: 7),
+            Self.session("older", branch: "feature/router", prNumber: 7),
+        ])
+        #expect(index.byBranch["feature/router"]?.title == "newest")
+        #expect(index.byNumber[7]?.title == "newest")
+    }
+
+    @Test("A PR row finds its chat by head branch first, then by number")
+    func indexLookupPrefersTheBranch() {
+        let index = PullRequestChatLinks.index([
+            Self.session("on-branch", branch: "feature/router"),
+            Self.session("by-number", branch: "nucleic/renamed", prNumber: 7),
+        ])
+        #expect(PullRequestChatLinks.chat(for: Self.pull(), in: index)?.title == "on-branch")
+        // Head branch renamed out from under the chat: the number still finds it.
+        #expect(
+            PullRequestChatLinks.chat(for: Self.pull(head: "feature/renamed"), in: index)?.title
+                == "by-number")
+        // Nothing claims PR #8, and a project with no index answers nothing rather than guessing.
+        #expect(PullRequestChatLinks.chat(for: Self.pull(number: 8, head: "x"), in: index) == nil)
+        #expect(PullRequestChatLinks.chat(for: Self.pull(), in: nil) == nil)
+    }
+
+    // MARK: - The reverse (chat → its PR)
+
+    @Test("A chat resolves the PR it is on, live first")
+    func reverseJoinPrefersTheLivePull() {
+        let live = Self.pull()
+        let lookup: (String) -> GitHubPullRequest? = { $0 == "feature/router" ? live : nil }
+
+        // On the head branch: the live summary comes back with it, so the caller can show state.
+        let onHead = PullRequestChatLinks.pullRequest(
+            for: Self.session("on-head", branch: "feature/router"), live: lookup)
+        #expect(onHead?.number == 7)
+        #expect(onHead?.summary != nil)
+
+        // Shipping into it counts the same — that chat is working on this PR.
+        #expect(
+            PullRequestChatLinks.pullRequest(
+                for: Self.session("ships-in", branch: "nucleic/one", shipBranch: "feature/router"),
+                live: lookup)?.number == 7)
+    }
+
+    @Test("With no live PR the chat falls back to what it persisted, including its handoff")
+    func reverseJoinFallsBackToPersistedFacts() {
+        let none: (String) -> GitHubPullRequest? = { _ in nil }
+
+        // The bug this was reported as: a chat created from a PR, on its own branch, with no live
+        // PR of its own — the panel has to find #7 or it says "No Pull Request".
+        let addressing = Self.session(
+            "addressing", branch: "nucleic/keen-otter", handoff: Self.handoff())
+        let resolved = PullRequestChatLinks.pullRequest(for: addressing, live: none)
+        #expect(resolved?.number == 7)
+        // No live lookup succeeded, so there is no summary to hand on — the detail view fetches.
+        #expect(resolved?.summary == nil)
+
+        // A PR this chat's own work opened wins over one it was merely opened to review.
+        let both = Self.session(
+            "both", branch: "nucleic/x", prNumber: 12, handoff: Self.handoff(number: 7))
+        #expect(PullRequestChatLinks.pullRequest(for: both, live: none)?.number == 12)
+
+        // An ordinary chat, and no chat at all, are both "no pull request".
+        #expect(
+            PullRequestChatLinks.pullRequest(
+                for: Self.session("plain", branch: "nucleic/y"), live: none) == nil)
+        #expect(PullRequestChatLinks.pullRequest(for: nil, live: none) == nil)
+    }
+
+    @Test("The two directions agree: whatever the panel resolves, the PR lists back")
+    func directionsAgree() {
+        let chats = [
+            Self.session("addressing", branch: "nucleic/keen-otter", handoff: Self.handoff()),
+            Self.session("on-head", branch: "feature/router"),
+            Self.session("ships-in", branch: "nucleic/one", shipBranch: "feature/router"),
+            Self.session("opened-it", branch: "nucleic/two", prNumber: 7),
+        ]
+        let listed = PullRequestChatLinks.chats(in: chats, number: 7, headRef: "feature/router")
+        #expect(listed.count == chats.count)
+        // The branch rule is the one fact the reverse direction can't read off the session alone —
+        // "is there a PR on this branch" is the store's poll — so it's handed back in.
+        let live = Self.pull()
+        for chat in chats {
+            #expect(
+                PullRequestChatLinks.pullRequest(
+                    for: chat, live: { $0 == "feature/router" ? live : nil })?.number == 7,
+                "\(chat.title) is listed under #7 but doesn't resolve back to it")
+        }
     }
 }

@@ -93,26 +93,10 @@ extension VersionGrouping {
 
 // MARK: - Row models
 
-/// A session that has a branch checked out, joined to a pull request by branch name (or by the
-/// number the session persisted when it opened one).
-struct VersionSessionLink: Equatable, Sendable {
-    var sessionID: SessionID
-    var title: String
-    var branch: String
-    var pullRequestNumber: Int?
-}
-
 /// The per-project facts that only git and the session store know — loaded asynchronously, unlike
-/// the GitHub snapshot the store polls for us.
-struct VersionProjectLocalState: Equatable, Sendable {
-    /// Sessions with a branch, keyed by branch name; the most recently updated session wins when
-    /// two chats share a branch. This joins an open PR back to its originating chat.
-    var links: [String: VersionSessionLink] = [:]
-    /// The same sessions keyed by the PR number they persisted when they opened one — same
-    /// newest-first precedence as `links`, so the two dictionaries never disagree about which
-    /// session wins. Lets a PR whose head branch was renamed still join back to its chat.
-    var numberLinks: [Int: VersionSessionLink] = [:]
-}
+/// the GitHub snapshot the store polls for us. Just the chat index for now (see
+/// `PullRequestChatLinks.Index`), which is what joins an open PR back to its originating chat.
+typealias VersionProjectLocalState = PullRequestChatLinks.Index
 
 /// One pull-request row, resolved down to exactly what the view draws.
 struct VersionPRRow: Identifiable {
@@ -121,8 +105,8 @@ struct VersionPRRow: Identifiable {
     var facts: VersionPRFacts
     var group: VersionGroup
     var chip: VersionStateChip
-    /// The local session on this PR's head branch, when there is one.
-    var session: VersionSessionLink?
+    /// The local chat on this PR's head branch, when there is one.
+    var session: PullRequestChatLinks.Chat?
 
     var id: String { "version.pr.\(root).\(pull.number)" }
 
@@ -447,17 +431,14 @@ struct VersionPanelView: View {
         localProjects.contains { store.githubSnapshot(root: $0.project.rootPath) != nil }
     }
 
-    /// Join a PR back to the chat that produced it: head branch first (the durable fact, and the
-    /// same exact-match rule `GitHubProjectSnapshot.pullRequest(forBranch:)` uses), then the number
-    /// a session persisted when it opened the PR — which survives a branch rename. Both maps carry
-    /// the same newest-first precedence (see `reloadLocalState`), so this is deterministic rather
-    /// than an arbitrary pick from `Dictionary`'s unordered storage.
+    /// Join a PR back to the chat that produced it — `PullRequestChatLinks.chat(for:in:)`, the same
+    /// rule the PR viewer's Chats section and the chat-side panel run on. Both of the index's maps
+    /// carry the same newest-first precedence (see `reloadLocalState`), so this is deterministic
+    /// rather than an arbitrary pick from `Dictionary`'s unordered storage.
     private func session(
         for pull: GitHubPullRequest, state: VersionProjectLocalState?
-    ) -> VersionSessionLink? {
-        guard let state else { return nil }
-        if let direct = state.links[pull.head.ref] { return direct }
-        return state.numberLinks[pull.number]
+    ) -> PullRequestChatLinks.Chat? {
+        PullRequestChatLinks.chat(for: pull, in: state)
     }
 
     // MARK: Rows
@@ -736,21 +717,9 @@ struct VersionPanelView: View {
             guard let project = store.project(summary.id) else { continue }
             let sessions = await store.sessions(for: project.id)
             if Task.isCancelled { return }
-            var links: [String: VersionSessionLink] = [:]
-            var numberLinks: [Int: VersionSessionLink] = [:]
             // `sessions(for:)` is newest-first, so the first chat to claim a branch — or a PR
             // number — is the most recent one; an old archived chat never gets to name either.
-            for session in sessions where !session.archived {
-                guard let branch = session.branch, !branch.isEmpty else { continue }
-                let link = VersionSessionLink(
-                    sessionID: session.id, title: session.title, branch: branch,
-                    pullRequestNumber: session.pullRequestNumber)
-                if links[branch] == nil { links[branch] = link }
-                if let number = session.pullRequestNumber, numberLinks[number] == nil {
-                    numberLinks[number] = link
-                }
-            }
-            next[summary.id] = VersionProjectLocalState(links: links, numberLinks: numberLinks)
+            next[summary.id] = PullRequestChatLinks.index(sessions)
         }
         guard generation == loadGeneration else { return }
         localState = next

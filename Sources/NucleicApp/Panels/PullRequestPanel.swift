@@ -7,11 +7,10 @@ import SwiftUI
 /// `.panel` chrome (see `PullRequestDetailView.Chrome`). Everything a PR affords is therefore
 /// here: the diff, the discussion, review, merge — without leaving the chat that's working on it.
 ///
-/// Which PR is resolved the same way `SessionPullRequestChip` resolves it, and for the same
-/// reason: a chat's branch may have a live PR that was opened outside Nucleic and never persisted
-/// on the session, so the live branch lookup has to be tried before falling back to what was
-/// stored. Unlike the chip, the *number* is all this panel needs — `PullRequestDetailView` does
-/// its own fetch from there.
+/// Which PR is `PullRequestChatLinks.pullRequest(for:live:)` — the one resolver behind this panel,
+/// the header above it, and `SessionPullRequestChip`, so no two of them can name different pull
+/// requests for the same chat. Unlike the chip, the *number* is all this panel needs —
+/// `PullRequestDetailView` does its own fetch from there.
 struct PullRequestPanel: View {
     @Environment(AppStore.self) private var store
     let session: Session?
@@ -20,18 +19,14 @@ struct PullRequestPanel: View {
         session.flatMap { store.project($0.projectID) }
     }
 
-    /// The pull request this chat is on, if any. The live branch lookup wins because it knows the
-    /// current state; the persisted number is what keeps the link when the PR has since closed
-    /// (snapshots only retain open ones) or when the chat sits on its own branch and merges into
-    /// the PR's head.
+    /// The pull request this chat is on, if any — `PullRequestChatLinks.pullRequest(for:live:)`,
+    /// the exact reverse of the join the PR viewer's Chats section runs, so the two can never
+    /// disagree about whether this chat and that PR are linked.
     private var resolved: (number: Int, summary: GitHubPullRequest?)? {
-        guard let session, let project else { return nil }
-        if let branch = session.branch,
-           let live = store.githubPullRequest(forBranch: branch, root: project.rootPath) {
-            return (live.number, live)
+        guard let project else { return nil }
+        return PullRequestChatLinks.pullRequest(for: session) {
+            store.githubPullRequest(forBranch: $0, root: project.rootPath)
         }
-        if let number = session.pullRequestNumber { return (number, nil) }
-        return nil
     }
 
     var body: some View {

@@ -84,12 +84,13 @@ struct PaneledChatView: View {
     /// name a different pull request from the one below it.
     private var pullRequestSubtitle: String {
         guard let session else { return "No chat open" }
-        if let branch = session.branch, let project = store.project(session.projectID),
-           let live = store.githubPullRequest(forBranch: branch, root: project.rootPath) {
-            return "#\(live.number) · \(PullRequestPresentation.lifecycle(live).rawValue)"
+        let root = store.project(session.projectID)?.rootPath
+        let resolved = PullRequestChatLinks.pullRequest(for: session) { branch in
+            root.flatMap { store.githubPullRequest(forBranch: branch, root: $0) }
         }
-        guard let number = session.pullRequestNumber else { return "No pull request" }
-        return "#\(number)"
+        guard let resolved else { return "No pull request" }
+        guard let live = resolved.summary else { return "#\(resolved.number)" }
+        return "#\(live.number) · \(PullRequestPresentation.lifecycle(live).rawValue)"
     }
 
     /// The Plan header's status line. A plan still waiting on Accept / Revise / Deny says so —

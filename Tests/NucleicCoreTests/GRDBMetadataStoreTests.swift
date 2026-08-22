@@ -223,6 +223,34 @@ struct GRDBMetadataStoreTests {
         #expect(reloaded?.pullRequestBase == nil)
     }
 
+    @Test func pullRequestHandoffRoundTrips() async throws {
+        // The handoff is read on *every* turn — it gates `nucleic_pull_request_review`, supplies
+        // that turn's briefing, and links the chat back to its PR — so losing it at relaunch
+        // silently changed what the agent could do. It lives in its own JSON column (v44) rather
+        // than in the three `pull_request_*` columns above, which record a PR this chat's own work
+        // opened; a review chat's handoff is the opposite relationship.
+        let store = try GRDBMetadataStore(path: nil)
+        let project = makeProject()
+        try await store.saveProject(project)
+
+        var session = makeSession(projectID: project.id)
+        #expect(session.pullRequestHandoff == nil)
+
+        let handoff = PullRequestHandoff(
+            kind: .reviewThread, number: 42, title: "Teach the router about Grok",
+            headRef: "feature/router", baseRef: "main",
+            url: "https://github.com/acme/widgets/pull/42", headSHA: "deadbeef", author: "octocat",
+            location: "Sources/Router.swift:12", participants: ["octocat", "hubot"])
+        session.pullRequestHandoff = handoff
+        try await store.saveSession(session)
+        #expect(try await store.loadSession(id: session.id)?.pullRequestHandoff == handoff)
+
+        // An ordinary chat stores nothing, and clearing round-trips back to nil.
+        session.pullRequestHandoff = nil
+        try await store.saveSession(session)
+        #expect(try await store.loadSession(id: session.id)?.pullRequestHandoff == nil)
+    }
+
     @Test func sessionUpsertAndLoad() async throws {
         let store = try GRDBMetadataStore(path: nil)
         let project = makeProject()

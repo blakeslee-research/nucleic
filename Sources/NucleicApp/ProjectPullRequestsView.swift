@@ -65,8 +65,7 @@ struct ProjectPullRequestsView: View {
     /// The branch/PR-number join for "Open Chat" in each row's context menu — same
     /// newest-first, non-archived semantics as the Version tab's session-link state, loaded
     /// alongside the listing rather than per menu-build.
-    @State private var sessionLinks: [String: VersionSessionLink] = [:]
-    @State private var sessionNumberLinks: [Int: VersionSessionLink] = [:]
+    @State private var sessionIndex = PullRequestChatLinks.Index()
 
     private var root: String { project.rootPath }
 
@@ -403,31 +402,10 @@ struct ProjectPullRequestsView: View {
 
     // MARK: - Data
 
-    /// The Version tab's session-link join, reused here: head branch first, non-archived,
-    /// newest-first so the first session to claim a branch or PR number wins.
-    private static func joinSessions(
-        _ sessions: [Session]
-    ) -> (links: [String: VersionSessionLink], numberLinks: [Int: VersionSessionLink]) {
-        var links: [String: VersionSessionLink] = [:]
-        var numberLinks: [Int: VersionSessionLink] = [:]
-        for session in sessions where !session.archived {
-            guard let branch = session.branch, !branch.isEmpty else { continue }
-            let link = VersionSessionLink(
-                sessionID: session.id, title: session.title, branch: branch,
-                pullRequestNumber: session.pullRequestNumber)
-            if links[branch] == nil { links[branch] = link }
-            if let number = session.pullRequestNumber, numberLinks[number] == nil {
-                numberLinks[number] = link
-            }
-        }
-        return (links, numberLinks)
-    }
-
-    /// Head branch first (the durable fact), then the number a session persisted when it opened
-    /// the PR — same precedence `VersionPanelView.session(for:state:)` uses.
-    private func session(for pull: GitHubPullRequest) -> VersionSessionLink? {
-        if let direct = sessionLinks[pull.head.ref] { return direct }
-        return sessionNumberLinks[pull.number]
+    /// Head branch first (the durable fact), then the number a chat claims — the shared join in
+    /// `PullRequestChatLinks`, the same one the Version tab and the chat-side panel run on.
+    private func session(for pull: GitHubPullRequest) -> PullRequestChatLinks.Chat? {
+        PullRequestChatLinks.chat(for: pull, in: sessionIndex)
     }
 
     private func refresh() {
@@ -453,7 +431,7 @@ struct ProjectPullRequestsView: View {
             pulls = listed
             loadedFilter = requested
             fetchedAt = Date()
-            (sessionLinks, sessionNumberLinks) = Self.joinSessions(sessions)
+            sessionIndex = PullRequestChatLinks.index(sessions)
         } catch {
             guard !Task.isCancelled, generation == loadGeneration else { return }
             // A failed refresh keeps the rows it already had; the stale-refresh line above them
