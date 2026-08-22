@@ -1,0 +1,1 @@
+{"accept":{"alreadyHaveItems":["nativeTranscript"],"backendPayloadResume":[{"itemID":"claude-native","nextChunkIndex":1}],"haveSHAs":["abc123"],"resolvedProjectID":"project-1","resumeFrom":["transcript",1],"skippedBackendPayloadItemIDs":["cache-1"],"transferID":"transfer-1"},"t":"transferAccept"}

@@ -229,6 +229,20 @@ relies on:
 Manifests are encrypted with the exact same construction (`manifestID = SHA256(ciphertext)`).
 Replica members decrypt manifests in memory to index/GC; a dumb sink never needs to.
 
+**Versioning (added 2026-08-22 — everything above is now "v1", and v1 is byte-unchanged.)** The
+layout above carries no version marker, so a reader cannot tell which key schedule sealed a blob
+before it opens one. `HydrangeaCrypto` therefore defines an eight-byte cleartext header —
+`"HYDRA!" ‖ version(1) ‖ 0x00` — prepended for v2 and *absent* for v1, so unprefixed bytes on disk
+mean v1 by definition and no existing shard changes. When present the header is both the GCM
+associated data and part of the nonce PRF input (`nonce = HMAC-SHA256(K_siv, header ‖ plaintext)`),
+and `blobID`/`shardID` still hashes the whole blob, header included — so dedup, verify-without-
+decrypt and content addressing stay exactly as described above. v2 swaps the §4.1 info strings to
+`nucleic.hydrangea.enc.v2` / `.siv.v2`; both schedules are derived up front and selected by the
+recorded version. Sealing still defaults to v1 and is gated on `HydrangeaCryptoFloor`, which stays
+down until every paired device advertises `canOpenSealedV2` — the reader ships ahead of the writer
+because a binary already in the field cannot be taught the header retroactively. Full rationale:
+`hydrangea/docs/HYDRANGEA_SDK_DESIGN.md` §7.1.1.
+
 ### 4.3 Distribution
 
 The project key rides the **existing credential mesh** (HYDRANGEA_RUNNER §6 — the machinery

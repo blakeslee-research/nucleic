@@ -352,7 +352,7 @@ private final class NPClientHandle: @unchecked Sendable {
     func pair(_ pairingCode: String) -> Int32 {
         do {
             let payload = try PairingPayload(qrString: pairingCode)
-            guard payload.protocolVersion == SyncProtocol.version else {
+            guard SyncProtocol.supports(payload.protocolVersion) else {
                 throw NPClientError.invalid(
                     "pairing code protocol \(payload.protocolVersion) is unsupported")
             }

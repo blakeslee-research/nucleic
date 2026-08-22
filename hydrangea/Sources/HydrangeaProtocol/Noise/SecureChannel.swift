@@ -98,8 +98,10 @@ public final class SecureSession {
     }
 
     /// Encrypt an application message → the opaque frame payload (caller length-prefixes it).
-    public func seal<T: Encodable>(_ message: T) throws -> Data {
-        let plaintext = try CBOREncoder().encode(message)
+    public func seal<T: Encodable>(
+        _ message: T, wireDialect: HydrangeaWireDialect = .v1
+    ) throws -> Data {
+        let plaintext = try CBOREncoder(wireDialect: wireDialect).encode(message)
         return try send.encrypt(ad: Data(), plaintext: plaintext)
     }
 
@@ -152,7 +154,7 @@ public struct PairingPayload: Sendable, Codable, Equatable {
     public let relayURL: String?
 
     public init(
-        protocolVersion: Int = SyncProtocol.version,
+        protocolVersion: Int = SyncProtocol.defaultOutboundVersion,
         hostName: String, hostStaticKey: Data, pairingSecret: Data,
         lanHost: String? = nil, lanPort: UInt16? = nil,
         transport: String? = nil, tailnetHost: String? = nil, tailnetPort: UInt16? = nil,

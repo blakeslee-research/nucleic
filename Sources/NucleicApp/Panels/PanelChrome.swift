@@ -33,6 +33,8 @@ struct PanelHost: View {
             HydrashellViewerPanel(session: session)
         case .plan:
             PlanPanel(session: session)
+        case .pullRequest:
+            PullRequestPanel(session: session)
         }
     }
 

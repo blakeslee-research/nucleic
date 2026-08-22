@@ -162,7 +162,26 @@ struct RootView: View {
             }
             .background { SidebarColumnConfigurator(controller: sidebarColumn) }
             .navigationTitle("Nucleic")
-            .frame(minWidth: 320)
+            // Declare the column's width the same way Settings does, and — crucially — at the
+            // *same* number `SidebarColumnController` pins the AppKit split item to.
+            //
+            // This used to be `.frame(minWidth: 320)`, left over from before the column had a
+            // fixed width, and the former disagreement with the pinned width is what ate the header's
+            // side padding. A `.frame(minWidth:)` is a hard floor on the *content*: whatever width
+            // the column actually is, the sidebar's VStack still laid itself out at 320 and hung
+            // 7pt past each edge, so `sidebarHeader`'s 8pt inset rendered as 1. It came and went
+            // with window resizes because the two owners of the column's width take turns — SwiftUI
+            // asks for its own width during a layout pass, `lockCollapse()` puts it back to the
+            // pinned width on every `didResize` — so the column visibly narrowed and the overhang
+            // appeared with it.
+            //
+            // `.navigationSplitViewColumnWidth` sets the *column's* min/ideal/max instead of
+            // flooring the content, so the header is always offered exactly the width it has to
+            // draw in and its padding can't be overrun at any window size.
+            .navigationSplitViewColumnWidth(
+                min: sidebarColumn.fixedWidth,
+                ideal: sidebarColumn.fixedWidth,
+                max: sidebarColumn.fixedWidth)
             // Replace NavigationSplitView's built-in toggle with our own as the first
             // leading item, so the sidebar button sits immediately right of the traffic
             // lights. We toggle the AppKit split-view item directly (see
@@ -538,9 +557,9 @@ struct RootView: View {
         projectTree
     }
 
-    /// The **Version** tab: each project's pull requests grouped by what they want from you, over
-    /// its local branches. Lives in `VersionPanelView` (like the Control tab's panel), which emits
-    /// its rows straight into this List.
+    /// The **Version** tab: GitHub projects' pull requests grouped by what they want from you.
+    /// Lives in `VersionPanelView` (like the Control tab's panel), which emits its rows straight
+    /// into this List.
     @ViewBuilder
     private var versionTab: some View {
         VersionPanelView(query: searchText)
@@ -565,7 +584,7 @@ struct RootView: View {
             SidebarModeSwitcher(
                 mode: sidebarMode,
                 deadlocked: !store.deadlockedSessions.isEmpty,
-                needsReview: store.needsYourReviewBadgeCount
+                needsAttention: store.needsAttentionBadgeCount
             ) { selectMode($0) }
                 .padding(.top, 2).padding(.bottom, 8)
         }
@@ -641,7 +660,7 @@ struct RootView: View {
     /// List exactly as before — this is a `@ViewBuilder` split for legibility, not a container.
     @ViewBuilder
     private var projectTree: some View {
-        if store.sidebarProjects.isEmpty {
+        if store.sessionsSidebarProjects.isEmpty {
             Text("Add a project to begin").foregroundStyle(AppTheme.softText)
         }
         // Flat rows rather than `Section { } header: { }`: the macOS `.sidebar`
@@ -651,9 +670,12 @@ struct RootView: View {
         // sessions as its siblings keeps them flush to the column edge.
         //
         // One tree for the whole mesh (mesh session sync): `sidebarProjects` interleaves
-        // every connected peer Mac's projects with this Mac's, sorted by name, and
-        // `summaries(for:)` serves both origins — so a remote project renders through
-        // exactly these rows, differentiated only by its header's globe badge. Rows are
+        // every connected peer Mac's projects with this Mac's, and `summaries(for:)` serves
+        // both origins — so a remote project renders through exactly these rows,
+        // differentiated only by its header's globe badge. `sessionsSidebarProjects` is that
+        // list resequenced by activity: sticky, so projects you're switching between hold
+        // their places (`SidebarProjectOrder`). This tab only — the Version tab and the New
+        // Chat picker read `sidebarProjects` and stay alphabetical. Rows are
         // keyed origin-qualified (`rowID` / `sidebarRowID`): a moved session's local
         // tombstone and its live twin mirrored back from its new owner share a raw ID,
         // and duplicate `ForEach` IDs make SwiftUI bleed one row's content into the other.
@@ -661,7 +683,7 @@ struct RootView: View {
         // matching chats, and a project with no match at all drops out entirely.
         let query = SearchQuery(searchText)
         let searching = !query.isEmpty
-        ForEach(store.sidebarProjects, id: \.rowID) { project in
+        ForEach(store.sessionsSidebarProjects, id: \.rowID) { project in
             // While the project's repo is relocating, lock the whole block: its
             // sessions gray out and stop responding to taps/swipes.
             let isMoving = store.moveProgress(of: project.id) != nil
@@ -1283,16 +1305,6 @@ struct RootView: View {
         .buttonStyle(.plain)
         .padding(.vertical, 3)
         .help("Open this to-do")
-    }
-
-    /// The Recents mode's status header — the analogue of the AI / Control panels'
-    /// summary line: a clock glyph, a terse rollup of the recent chats, and a divider
-    /// so the header reads apart from the rows beneath it.
-    @ViewBuilder
-    private func recentsHeader(_ recents: [SessionSummary]) -> some View {
-        // Same header chrome as the AI / Control panes (see `SidebarPaneHeader`); Recents has no
-        // trailing control, and its rows flow into the list below rather than into a scroll.
-        SidebarPaneHeader(icon: "clock", summary: recentsSummary(recents))
     }
 
     /// Terse, glanceable summary of the recent chats — the count of chats active in the

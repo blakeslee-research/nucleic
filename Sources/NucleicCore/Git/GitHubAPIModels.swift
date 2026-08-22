@@ -397,6 +397,13 @@ public struct GitHubPullRequest: Decodable, Sendable, Equatable {
     public let head: GitHubPullRequestRef
     public let base: GitHubPullRequestRef
     public let user: GitHubUser?
+    /// Individual reviewers GitHub has explicitly requested on this PR. Present in the pull-list
+    /// response, so sidebar attention can use the actual assignment without a per-PR request.
+    public let requestedReviewers: [GitHubUser]?
+    /// The accounts GitHub has assigned this PR to — a separate signal from `requestedReviewers`:
+    /// a review request asks you to *judge* the change, an assignment says the change is *yours*.
+    /// Also present in the pull-list response, so reading it costs no extra request.
+    public let assignees: [GitHubUser]?
     public let additions: Int?
     public let deletions: Int?
     public let changedFiles: Int?
@@ -406,7 +413,8 @@ public struct GitHubPullRequest: Decodable, Sendable, Equatable {
     public let mergeCommitSHA: String?
 
     enum CodingKeys: String, CodingKey {
-        case number, id, title, body, state, draft, merged, mergeable, head, base, user
+        case number, id, title, body, state, draft, merged, mergeable, head, base, user, assignees
+        case requestedReviewers = "requested_reviewers"
         case additions, deletions
         case nodeID = "node_id"
         case mergeableState = "mergeable_state"

@@ -1,8 +1,10 @@
 # Hydrangea SDK — Architecture & Migration Design
 
-Status: APPROVED working design — decisions 1–23 approved 2026-08-12; amendments and open-question resolutions through 2026-08-14 approved by owner. API surfaces in §3 are sketches, not frozen signatures.
+Status: APPROVED working design — decisions 1–23 approved 2026-08-12; amendments and open-question resolutions through 2026-08-22 approved by owner. API surfaces in §3 are sketches, not frozen signatures. Every REVIEW block in this document now carries its resolution inline; the one thing still genuinely undecided is licensing (§8.1, the last item in §9's open-questions list). Per-phase execution status is recorded in the phase that carries it.
 
-This document specifies how the `hydrangea/` package grows from today's extracted foundation (protocol + durability + continuity, 432 tests green on Linux) into the complete Hydrangea SDK: the single in-process library that owns the mesh runtime, durability, continuity, transfer, mirroring, dispatch, identity, and — eventually — the cloud services and a standalone daemon. Nucleic (the app) keeps the GUI and agent-backend integration and consumes the SDK like any other client.
+This document specifies how the `hydrangea/` package grows into the complete Hydrangea SDK: the single in-process library that owns the mesh runtime, durability, continuity, transfer, mirroring, dispatch, identity, and — eventually — the cloud services and a standalone daemon. Nucleic (the app) keeps the GUI and agent-backend integration and consumes the SDK like any other client.
+
+It was written against the phase-0 foundation (protocol + durability + continuity, 432 tests green on Linux) and is no longer describing a future for most of that: the package now ships eight modules — `HydrangeaProtocol`, `HydrangeaCore`, `HydrangeaContinuity`, `HydrangeaMesh`, `HydrangeaMirror`, `HydrangeaNode`, `HydrangeaTailnet`, `HydrangeaTransfer` — with 826 tests green on Linux. Read the phase table in §9 as a mix of shipped and pending work, not a plan; during the parallel period the monorepo keeps byte-convergent twins of the moved files (`tools/hydrangea-convergence/check.py`), and `hydrangea/` is authoritative for anything that has moved.
 
 ## Contents
 
@@ -1235,13 +1237,13 @@ app (its own child repo, `nucleic-windows`) repoints its build at this package.
 
 ### 6.1 Node-owned store
 
-`HydrangeaNode.Configuration.durabilityStoreRoot` is the canonical root name. It is the existing
-`<Application Support>/carbon` directory itself, not Application Support and not a new sibling.
-The node adopts the old durability bytes in place and adds its documents below one nested
-`hydrangea/` subtree:
+`HydrangeaNode.Configuration.durabilityStoreRoot` is the canonical root name. It is the store
+directory itself, not Application Support and not a new sibling — `<Application Support>/carbon`
+for every install to date, and for all of them until §7.1.2's flip is activated. The node adopts
+the old durability bytes in place and adds its documents below one nested `hydrangea/` subtree:
 
 ```
-<support>/carbon/                         # durabilityStoreRoot; frozen until Phase 9
+<support>/carbon/                         # durabilityStoreRoot, resolved per §7.1.2
   hydrangea/
     identity/paired-devices.json
     credentials/tombstones.json
@@ -1255,10 +1257,12 @@ The node adopts the old durability bytes in place and adds its documents below o
 
 Identity and relay credential bytes remain in the injected platform secret store; the tree carries
 only their digests/counts in import markers. Because every new node document is inside the frozen
-`carbon/` root, Phase 9's eventual `carbon/` → `hydrangea/store/` work is a relocation and
-compatibility migration for the entire durability root, not only shard storage. Introducing
-`dataDirectory` again, nesting `carbon/carbon`, or creating a sibling `<support>/hydrangea` tree is
-a layout regression.
+`carbon/` root, Phase 9's `carbon/` → `hydrangea/store/` work covers the entire durability root,
+not only shard storage. §7.1.2 resolves it without relocating anything: the *relative* layout above
+is identical under either root, so `HydrangeaPersistencePaths` never learns which one it was handed
+and an existing install simply keeps the one it has. Introducing `dataDirectory` again, nesting
+`carbon/carbon`, or creating a sibling `<support>/hydrangea` tree that is not the resolved store
+root is still a layout regression.
 
 Format: the SDK stays dependency-light and cross-platform, so node metadata uses the same
 patterns the package already proves — small JSON/CBOR documents written atomically (the
@@ -1358,19 +1362,19 @@ dual-emit/fallback-decode are the working precedent, BRANDING_LAYERS_PLAN.md:29�
 
 | Frozen spelling | New spelling (proposed) | Mechanism |
 | --- | --- | --- |
-| `nucleic.carbon.enc.v1` / `nucleic.carbon.siv.v1` HKDF info strings | `nucleic.hydrangea.enc.v2` / `.siv.v2` | **Never re-derive for old data.** Add an authenticated, cleartext sealed-blob version envelope first (legacy unprefixed bytes mean v1); dispatch the HKDF schedule from that outer version before decrypting. Existing shards stay byte-identical and v1 forever. No mass re-encryption, ever. |
+| `nucleic.carbon.enc.v1` / `nucleic.carbon.siv.v1` HKDF info strings | `nucleic.hydrangea.enc.v2` / `.siv.v2` | **Never re-derive for old data.** The authenticated, cleartext sealed-blob version envelope is the prerequisite, and now exists (§7.1.1; legacy unprefixed bytes mean v1): the HKDF schedule is dispatched from that outer version before decrypting. Existing shards stay byte-identical and v1 forever. No mass re-encryption, ever. |
 | `nucleic.carbon.projectKey` Keychain service | `nucleic.hydrangea.projectKey` | Enumerate and copy-not-move every project item, then verify byte equality. New reads try new then old and new writes dual-write for the rollback-support window; old items are not time-based garbage collection candidates. |
 | `refs/nucleic/carbon/<sessionID>/{wt,idx}` git refs | `refs/nucleic/hydrangea/…` | These live in **users' own repos**, so migration is lazy and per-repo: all updates **and deletions** maintain both refs indefinitely; readers try new then old permanently. This avoids both an unreachable ancient repo and a deleted snapshot being resurrected through a stale fallback ref. |
 | `nucleic-carbon-index` scratch index | `nucleic-hydrangea-index` | Ephemeral scratch state — new name on next snapshot; old file ignored and cleaned. Lowest risk. |
-| `carbon/` store directory (`AppStore.swift:1235`) | `hydrangea/store/` (§6.1) | Renamed **last** (step 5 below), only after a cross-platform dual-path/rollback implementation exists. A Unix-only symlink is not the migration design for Windows. |
+| `carbon/` store directory (resolved at `AppStore.swift:3294–3300`) | `hydrangea/store/` (§6.1) | **Never renamed in place.** Existing installs keep `carbon/` forever; only installs with no store yet start at the new path, chosen at launch by `HydrangeaStoreLocation` from what is on disk (§7.1.2). No bytes move, so there is no window in which a rollback finds half a store. |
 | `canServeCarbon` / `canMirrorCarbon` capability keys | `canServeHydrangea` / `canMirrorHydrangea` | Additive: read either indefinitely; advertise legacy keys to v1 peers and both keys to v2 peers. |
 | `carbon*` wire discriminator family (`fetchCarbonHeads`, `carbonShardData`, `carbonLockAcquire`, …) | `hydrangea*` | Full version negotiation, below. |
 | `covalenceOriginDeviceID` (legacy decode `carbonOriginDeviceID`) | `hydrangeaOriginDeviceID` | Repeat the v30 precedent: emit all three keys during rollback support; decode new, then `covalence`, then `carbon` indefinitely. |
 | `nucleic.covalenceSessionMirror`; `nucleic.carbon.storageMode`, `.diskCapGiB`, `.snapshotSeconds`, `.relayAllowed`, `.paranoidMode` | node-store settings (§6.2) | Subsumed by the §6 import and dual-write — by cutover these are node-owned, while the defaults keys remain rollback/import sources. |
 | GRDB `covalence_origin_device_id` column | *(no rename)* | Also subsumed by §6.2: after import the column is a frozen legacy source in the app's database, not live Hydrangea state. |
 
-The README compatibility table is a summary, not a complete inventory: it currently omits all
-five `nucleic.carbon.*` settings keys and the `carbon/` directory. This expanded table,
+The README compatibility table is a summary, not a complete inventory, though it no longer omits
+the five `nucleic.carbon.*` settings keys or the `carbon/` directory. This expanded table,
 the exact discriminator list below, `docs/BRANDING_LAYERS_PLAN.md`, and the v1 corpus together
 form the cutover checklist. The `carbon*` family means every current value: `fetchCarbonHeads`,
 `fetchCarbonManifests`, `fetchCarbonShards`, `carbonFetch`, `carbonHeads`, `carbonHead`,
@@ -1389,13 +1393,102 @@ form the cutover checklist. The `carbon*` family means every current value: `fet
 > Resolved in direction by owner decision 2026-08-14: old peers are not guaranteed permanent
 > readability — v2 sealing ships behind a separately negotiated crypto capability/fleet floor, with
 > the cleartext outer version marker as a prerequisite; once the floor rises, v1-only peers cannot
-> consume new v2 state. The marker/floor design itself remains phase-9 work.
+> consume new v2 state. The marker/floor design itself remains phase-9 work — designed and
+> implemented 2026-08-22, §7.1.1.
 
 > REVIEW: The `carbon/` directory rename is also unresolved. An atomic rename removes the path an
 > old build opens, while a compatibility symlink is not a Windows design and one-release support
 > contradicts the rollback requirement. Phase 9 must specify a tested cross-platform alias or a
 > copy/verified-dual-write scheme before activating this rename; until then, retain `carbon/` as
 > the physical store name.
+> Resolved by owner decision 2026-08-22: neither, because neither is needed once the directory is
+> not renamed at all. Existing installs keep `carbon/` permanently and only new installs use the
+> new path, so nothing is aliased, copied or dual-written and the rollback requirement is met by
+> the bytes never having moved. §7.1.2; implemented and tested behind an inactive flag, so the
+> REVIEW's "tested before activating" bar is met ahead of activation rather than at it.
+
+#### 7.1.1 Sealed-blob version envelope and crypto floor
+
+`HydrangeaCrypto` (`Sources/HydrangeaCore/HydrangeaCrypto.swift`) gains a cleartext, authenticated
+eight-byte header. v1 is *defined as unenveloped*, so nothing on disk changes:
+
+```
+header  = "HYDRA!" ‖ version(1) ‖ 0x00           // 8 bytes, cleartext, authenticated
+nonce   = HMAC-SHA256(K_siv, header ‖ plaintext)[0..<12]
+sealed  = AES-256-GCM.seal(plaintext, key: K_enc, nonce: nonce, authenticating: header)
+blob    = header ‖ nonce ‖ ciphertext ‖ tag
+```
+
+Four properties carry the design:
+
+- **The header is associated data.** Flipping the version byte fails the GCM tag rather than
+  silently selecting a different key schedule; there is no version-confusion attack surface.
+- **The header is also folded into the nonce PRF**, so determinism (§4.2) holds *per version* and
+  the same plaintext under two versions cannot land on one nonce even though the keys differ.
+- **`blobID` is unchanged** — SHA-256 over the whole stored blob, header included. Content
+  addressing, verify-on-read and quarantine stay entirely version-unaware.
+- **An unknown version throws `unsupportedBlobVersion`, not `integrityFailure`.** That is exactly
+  what a peer below the floor sees, and conflating it with corruption would make a too-old reader
+  quarantine intact blobs and stop claiming them on the mesh.
+
+The v2 schedule is what finally lets the frozen `nucleic.carbon.enc.v1` / `.siv.v1` info strings be
+respelled `nucleic.hydrangea.enc.v2` / `.siv.v2`: both schedules are derived up front, and a v1
+blob keeps deriving v1 subkeys forever. No shard is ever re-encrypted.
+
+**Reading ships before writing, and must.** An already-shipped binary cannot be taught the envelope
+retroactively, so the reader has to be in the field *first* — that is the entire mechanism by which
+the floor can ever be allowed to rise, not a rollout convenience. `HydrangeaCryptoFloor.raised` is
+`false` today and nothing in the store writes v2; a raise requires **both** that every paired device
+has been seen advertising the additive `canOpenSealedV2` capability *and* a deliberate owner action,
+because the first condition speaks only for devices seen recently and a Mac shut in a drawer for a
+month is precisely the peer this protects. The raise is irreversible in effect: the store is
+write-once, so the moment one v2 blob exists, a peer that cannot open it has a permanent hole in
+that project's state with no re-seal to undo it.
+
+Accepted ambiguity: a v1 blob begins with an HMAC-derived nonce and could in principle start with
+the magic. Misparsing needs all six magic bytes, a recognized version byte and a zero reserved
+byte — ~2^-56 — and the consequence is a failed tag, which `HydrangeaShardStore` already treats as
+a corrupt holder copy and quarantines. It cannot produce wrong plaintext.
+
+#### 7.1.2 Store directory: resolve, never rename
+
+The store root is the one inventory item where every migration mechanism in this section fails.
+An atomic rename removes the path an installed build opens. A symlink is not a Windows design.
+Copy-then-dual-write is defensible for a settings file and indefensible here: this tree holds shard
+blobs under a user-set `diskCapGiB`, so the copy can be tens of gigabytes and the dual-write window
+doubles a budget the user chose.
+
+So the store is not migrated. `HydrangeaStoreLocation`
+(`Sources/HydrangeaNode/Persistence/HydrangeaStoreLocation.swift`) resolves the root at launch:
+
+```
+<Application Support>/carbon/             # every install that predates the flip — kept forever
+<Application Support>/hydrangea/store/    # installs created after it
+```
+
+Resolution is a pure function of the disk, so it is stable across launches with no sidecar marker
+to keep in sync: prefer the new root if it holds state, else the legacy root if it does, else the
+new root (a fresh install). "Holds state" means a project directory (`<root>/<projectUUID>/`) or
+the node-document subtree (`<root>/hydrangea/`) — *not* mere existence, since an empty `carbon/` is
+what a build creates on first launch and counting it would pin every fresh install to the legacy
+path forever. Both roots populated can only mean a new-path install that an older build was rolled
+back onto; the new root wins, since the asking build owns the longer history, and the abandoned
+store is surfaced as a diagnostic rather than deleted or merged.
+
+The layout *below* the root is identical in both, including the nested `hydrangea/` document
+subtree — the doubled name at the new path is the price of the two roots being freely
+interchangeable, which keeps `HydrangeaPersistencePaths` a pure function of the root and makes a
+store relocatable by plain directory copy.
+
+**The cost, stated plainly:** an old build launched against a *new-path* install finds no store and
+starts empty. Accepted, because it applies only to installs created after the flip — which by
+definition have no pre-flip history to lose — whereas moving existing stores would put every
+long-lived install at risk to spare the new ones. The store is replicated, so such a device
+re-syncs from the mesh rather than losing state.
+
+`newInstallPathActivated` is `false` until the flip (§7.4 step 5). With it down the resolver
+returns the `carbon/` path unconditionally, so this is behavior-neutral in the field while both
+modes are proven by tests.
 
 ### 7.2 Wire version negotiation
 
@@ -1403,9 +1496,28 @@ form the cutover checklist. The `carbon*` family means every current value: `fet
 `Sources/NucleicProtocol/Sync/Handshake.swift:17` and `Sync/WireMessages.swift:44,412`) bumps to
 **2**, meaning "speaks `hydrangea*` discriminators." Before that bump, the host's strict
 equality checks in `Sources/NucleicCore/Sync/ConnectionHandler.swift:209–210,256–257` must become
-supported-version negotiation: a v2 host accepts 1 and 2, while a v2 client that receives the
-old host's v2 rejection reconnects with v1. The selected version is fixed before application
-messages flow. This supersedes the version-stays-1 claims recorded elsewhere, each of which now
+supported-version negotiation: a v2 host accepts 1 and 2, while a v2 client that the old host
+rejects reconnects with v1. The selected version is fixed before application messages flow.
+
+**Amendment (2026-08-22): the old host's rejection is not observable, so the redial cannot key
+off it.** This paragraph originally said the client "receives the old host's v2 rejection." It
+does not. The deployed host throws `WireError(code: .protocolVersion)` from inside its own
+`handshake()`, *before* the Noise session exists — so `run()`'s `sendIfPossible(.error(error))`
+has nothing to seal the frame with, sends nothing, and closes. All the dialing side ever sees is
+the channel finishing mid-handshake, which its Noise loop surfaces as a locally synthesized
+`WireError(code: .unauthorized, message: "handshake closed")`. There is no decodable
+`.protocolVersion` frame anywhere in the fleet this step exists to interoperate with.
+
+The implemented trigger is therefore *stage-based*: `SyncClient.shouldRetryAtLegacyVersion()` is
+set when the connection dies before a secure session was established while the client was
+offering better than v1 (an explicit `.protocolVersion` error also sets it, for a host new enough
+to seal one). The dialer — `PeerClient`, on both the pairing and the IK-reconnect leg, since
+`SyncClient` receives its channel by injection and cannot redial itself — then dials that same
+endpoint once more at `SyncProtocol.legacyVersion`. This is deliberately broader than a version
+check: an unknown-device or revoked-pin rejection dies in the same stage and is indistinguishable
+from a version rejection, so those endpoints pay one extra dial. They were already failing, and
+the existing reconnect backoff bounds the cost. It is dormant until step 3 raises
+`PeerClient.Config.outboundProtocolVersion` above v1, which is the fleet gate's knob. This supersedes the version-stays-1 claims recorded elsewhere, each of which now
 carries a pointer back here: `docs/MESH_TRANSFER.md`'s locked invariant 2,
 `docs/HYDRANGEA_QUEUE.md`'s status blockquote, `docs/BRANDING_LAYERS_PLAN.md`'s wire-Codable-key
 step, and `docs/SYNC_PROTOCOL.md` §9's strict-mismatch rule. Per connection, after hello exchange:
@@ -1440,8 +1552,45 @@ one place a wire break is already being paid for:
   Deciding (a) without (b) would silently route phone starts into the dispatch path and reopen
   exactly the authorization regression §5.6 rejected, so **they must be decided together.**
 
-Until then the branch structure at `ConnectionHandler.swift:569–578` is load-bearing and must stay
-byte-identical; only its acknowledged arm is re-pointed at the node.
+**Resolution (owner decision, 2026-08-22): required id + a dedicated verb — (a) and (b) both
+taken.** The pair was decided together, as §5.6 required, and is implemented.
+
+- **(a) is dialect-scoped, and lives on the *encode* side.** `StartChatRequest.requestID` keeps its
+  `String?` type — a v1 peer's id-less frame must still decode, and the field keeps its shape for
+  the monorepo twins — but the v2 encoder refuses to emit `startChat` without one
+  (`requireStartChatRequestID`, `MessageEnvelope.swift`, throwing `EncodingError.invalidValue`).
+  Encode is where the dialect is known: `Encoder.hydrangeaWireDialect` is already plumbed, and
+  there is no decoder-side dialect at all. `ConnectionHandler` re-checks on receipt and answers a
+  v2 id-less `startChat` with `WireError(.malformed)` — defense in depth against a peer that does
+  not enforce its own encoder, not a path our client can take (an encode throw inside
+  `SyncClient.send` is a silent drop, so the frame never leaves).
+- **(b) is a dedicated verb, `ClientMsg.startChatDirect`.** Remote control gets its own tag rather
+  than a mode discriminator, so the two features stop being told apart by the absence of a field.
+  It is answered with the existing `HostMsg.chatStarted(WireChatStarted)` — no new host case, one
+  new client case in the ABI corpus — carrying the created `sessionID` or a human-readable failure,
+  which is the "real result the phone can render" this decision asked for, in place of the silent
+  `guardedCall`. It runs the **control** path (`SyncHostBridge.startChatDirect(_:requestID:)`,
+  defaulted to `startChat` with its throw mapped into the outcome), so no dispatch-accept gate, no
+  idempotency ledger, and no `.dispatched` feed event — the authorization regression §5.6 rejected
+  cannot reappear. `AppStore` overrides the default to return the real session id, via a shared
+  `remoteStartChat` helper that both verbs run.
+- **The verb is additive and capability-gated, not dialect-gated.** `WireCapabilities
+  .canStartChatDirect` (omitted ⇒ false) is what a client checks before sending; an older host
+  throws on the unknown tag, exactly as `canRouteIntelligence` is gated. So the rendered outcome
+  ships *before* the Phase 8 cutover and does not wait on it: iOS `RemoteStore.startChat(in:)`
+  sends the direct verb to the owning connection when it advertises the flag and correlates the
+  reply through the same `chatStartedWaiters` mesh dispatch uses, falling back to the legacy frame
+  otherwise.
+- **The nil arm does not collapse — it becomes v1-only.** §7.2(a) as originally written expected
+  `if let requestID` at `ConnectionHandler.swift:571` to disappear. It cannot: v1 peers keep
+  sending id-less `startChat`, and that is still their remote-control start. The branch therefore
+  became three-way — acknowledged dispatch, the **v1-only** legacy remote start, and a v2
+  malformed-frame rejection — so the structure at `ConnectionHandler.swift:569–578` is no longer
+  byte-identical to Phase 6. Its acknowledged arm is unchanged and still node-re-pointed.
+
+What remains wire-breaking and unshipped is only the *emit* flip: until step 3 raises
+`PeerClient.Config.outboundProtocolVersion`, production connections negotiate v1, where an id-less
+`startChat` still encodes and still starts a chat.
 
 ### 7.3 Fixture corpus v2
 
@@ -1468,8 +1617,54 @@ through. Under this design v1 decode is permanent, so v1 fixtures are permanent 
 4. **Post-cutover verification:** continue all dual-writes and rollback tests; do not retire old
    names or decoders on a calendar.
 5. **Blocked remainder:** activate the store-directory and v2-sealing renames only after the two
-   §7.1 reviews are resolved. The original `carbon/` bytes and v1 key schedule remain available
-   throughout rollback support.
+   §7.1 reviews are resolved — both now are (§7.1.1, §7.1.2), so what remains is the activation
+   itself: raise `HydrangeaCryptoFloor` once every paired device advertises `canOpenSealedV2`, and
+   set `HydrangeaStoreLocation.newInstallPathActivated`. The original `carbon/` bytes and v1 key
+   schedule remain available throughout rollback support — permanently, in the directory's case,
+   since existing installs are never moved off it.
+
+**Pre-cutover status (executed 2026-08-22, activation deliberately not started).** The first
+compatibility-only slice of step 1 is now present. `SyncProtocol.version` reports the highest
+supported dialect (2), while `defaultOutboundVersion`, pairing payloads, and Bonjour discovery
+remain pinned to v1. Hosts accept v1 or v2 and bind the selected dialect before application frames;
+clients can explicitly select either dialect. Envelope and capability decoders accept both names
+unconditionally, while per-session encoders emit `carbon*`/legacy capability keys for v1 and
+`hydrangea*` plus dual capability keys for v2. The permanent 234-file v1 corpus is byte-unchanged,
+and a parallel 234-file v2 corpus pins the dormant dialect. An explicit v2 host/client handshake
+and message exchange passes end to end.
+
+**Redial slice (executed 2026-08-22).** Step 1's "v2→v1 reconnect" now exists, on the corrected
+trigger recorded as the §7.2 amendment: `SyncClient.shouldRetryAtLegacyVersion()` reports a
+pre-session handshake death while offering better than v1, and `PeerClient` re-dials that endpoint
+once at `SyncProtocol.legacyVersion` on both the pairing and the IK-reconnect leg.
+`HandshakePreamble`'s `protocolVersion` default moved from `SyncProtocol.version` to
+`defaultOutboundVersion`, so no future direct constructor can put v2 on the wire by omission. The
+new `PeerClient.Config.outboundProtocolVersion` (defaulted to `defaultOutboundVersion`) is the
+single knob step 3's fleet gate raises; nothing in production reads a different value yet, so the
+redial is dormant machinery. `PeerClientTests` covers both directions: a v2-emitting client pairs
+*and* reconnects through a host that admits only v1, and a v1-emitting client never spends the
+extra dial.
+
+This is not the Phase 8 cutover. Before v2 becomes the outbound default, step 1 still requires the
+release-channel fleet gate and the independently reviewed crypto-marker/local dual-read/dual-write
+machinery and kill switches. Until those land, ordinary production connections continue to emit v1.
+
+**§7.2 start-verb slice (executed 2026-08-22).** The coupled `StartChatRequest` decisions are
+resolved and implemented (see the resolution block in §7.2): `requestID` is required on v2 encode,
+`ClientMsg.startChatDirect` carries remote-control starts and answers with `HostMsg.chatStarted`,
+and `WireCapabilities.canStartChatDirect` gates it. Both dialects' ABI corpora carry the new case.
+The v1 arm is untouched, so this slice ships ahead of the cutover rather than as part of it.
+
+**§7.1 resolution slice (executed 2026-08-22, commit `b9a7e0e17`).** Both §7.1 REVIEWs are now
+closed *by code*, which is what completes step 1's "cleartext crypto-version parsing" clause and
+leaves step 5 holding nothing but two flag flips. `HydrangeaCrypto` carries the eight-byte envelope
+and its dual v1/v2 key schedules; `seal` still defaults to `.v1`, so the frozen vectors are
+byte-identical and nothing on disk changed. `HydrangeaStoreLocation` resolves the store root at
+launch, and `AppStore` and `HydrangeaPersistenceCoordinator.live` both route through it instead of
+naming `carbon` directly. `HydrangeaCryptoFloor.raised` and
+`HydrangeaStoreLocation.newInstallPathActivated` are both `false`, so every field behavior is
+unchanged; both sides of each are covered by tests (17 new across the two suites) and the
+convergence gate is clean at 278 files.
 
 ### 7.5 Rollback stance
 
@@ -1549,9 +1744,17 @@ gate at `tools/hydrangea-convergence/` encodes that file-level mapping and enfor
 "which side owns this file" is checked by CI rather than remembered.
 
 Phase 7 does not narrow that carve-out: the runner-pool account remains a byte-pinned sentinel with
-no persistence source ID until Phase 11. The gate now maps 274 shared source/test/fixture pairs —
+no persistence source ID until Phase 11. The gate now maps 275 shared source/test/fixture pairs —
 including the complete round-trip source twin and both raw marker-fixture twins — with 10
 documented exclusions. Fixture pairs compare raw bytes; the normalizer never rewrites their JSON.
+
+`Sources/NucleicProtocol` has a second, narrower carve-out on the same principle (recorded
+2026-08-22): `PullRequestHandoff.swift` and `PullRequestReview.swift`, plus their two suites in
+`Tests/NucleicProtocolTests`, are app-domain pull-request types that live in `NucleicProtocol` only
+because the iOS remote links that module and renders its own cards — the reason `ExitPlanMode` and
+`PlanReview` are there too. None of it is mesh code, so it does not move to Hydrangea and is named
+as a monorepo-side scope ignore rather than left unmapped. Naming them is what keeps any *other*
+new file in that directory failing the gate.
 
 This keeps the parallel period safe but not free — every moved-code change is applied twice.
 That cost is the schedule pressure for §5's phases: each phase permanently shrinks the
@@ -1595,7 +1798,7 @@ releasable. Dependencies run downward unless noted.
 | 6 | Dispatch/parked/rebalance scheduler (§5.6) | `HydrangeaContinuityTests` exists; dispatch via delegates | 2 |
 | 7 | Persistence import (§5.8, §6) | Eight verified node-owned sources under `durabilityStoreRoot`; frozen envelope-v1 and real-GRDB upgrade→downgrade→upgrade gates | 2 (uses 3–6 stores as they land) |
 | 8 | **Repo + ABI cutover** (§7.4, §8.3) | Copies deleted; app path-depends on `hydrangea/`; negotiated v2 emit and safe local dual-writes activate | 3–7 + cutover gate |
-| 9 | Blocked ABI remainder (§7.1) | Store-path and v2-sealing renames after their safety designs are approved | 8 |
+| 9 | Blocked ABI remainder (§7.1) | Store-path and v2-sealing renames after their safety designs are approved. Designs approved and landed 2026-08-22 (§7.1.1, §7.1.2) with both activations off; what remains is raising `HydrangeaCryptoFloor` and `HydrangeaStoreLocation.newInstallPathActivated` | 8 |
 | 10 | Cloud services move (§5.9) | `cloud/` in child; deploys from hydrangea repo | 8 |
 | 11 | `hydrangead` (§5.10) | Daemon binary replaces `nucleicd` in runner image | 8 (wants 10) |
 | 12 | iOS phone profile (§5.11) | Phone consumes the SDK | 8 |
@@ -1604,10 +1807,11 @@ releasable. Dependencies run downward unless noted.
 Phases 3–7 are parallelizable after 2; the facade is the critical path. Phases 10–13 are
 independent of each other.
 
-Phase 7's naming reconciliation is now explicit: `durabilityStoreRoot` means the existing
-`<support>/carbon` directory, while the new persistence documents live below its
-`hydrangea/` child. The runner-pool credential remains in Phase 11 with the runner personality;
-Phase 7 neither imports it nor treats it as an optional ninth gate.
+Phase 7's naming reconciliation is now explicit: `durabilityStoreRoot` means the store directory
+the launch resolver hands back (§7.1.2) — `<support>/carbon` on every install to date — while the
+new persistence documents live below its `hydrangea/` child. The runner-pool credential remains in
+Phase 11 with the runner personality; Phase 7 neither imports it nor treats it as an optional
+ninth gate.
 
 > REVIEW: Phase 2 is still too large to be a credible single shippable change: it simultaneously
 > replaces server lifecycle, ten client handlers, replication wiring and the producer, all with
@@ -1681,12 +1885,14 @@ from `390872e3c` to `52bb6ec91` (stage 1: `390872e3c`, `d6340a016`, `42d10b47a`,
   entire procedure, and it is a code change plus a rebuild and redeploy. This is the deliberate end
   of the displaced-adapter pattern, not an oversight in it. *(Phase 7's GRDB `mesh_dispatch`
   **data**-rollback arm is a different mechanism and is untouched: the table is still readable and
-  `DualWriteMeshDispatchStore` is still constructed (`AppStore.swift:2996`). See §6.3 and
+  `DualWriteMeshDispatchStore` is still constructed (`AppStore.swift:3309`). See §6.3 and
   `docs/HYDRANGEA_QUEUE.md` §5.)*
 - **Convergence at the end state.** `tools/hydrangea-convergence/check.py` reports
   `SUMMARY 274 PASS, 0 DRIFT, 274 checked (0 missing, 0 unmapped); 10 documented exclusions` —
-  the §8 twinning invariant held across the entire retirement, and `check.py` itself is
-  byte-unchanged since `cbd356c4b`.
+  the §8 twinning invariant held across the entire retirement, and `check.py` itself was
+  byte-unchanged across it, since `cbd356c4b`. *(Both figures are the 2026-08-18 end state and are
+  left as the record of it. Later slices added twins and bumped the manifest counts with them:
+  278 at `b9a7e0e17`.)*
 
 **End-state grep record.** These are the forms that constitute the proof, **as amended during
 implementation**; they, and not the blueprint's originals, are the record. Every one was re-derived
@@ -1943,7 +2149,8 @@ the facade critical path; the public end state and phase numbers do not change.
    If not, define the separate crypto capability/fleet floor and cleartext blob envelope before
    choosing new HKDF spellings.
    Resolved 2026-08-14: recorded in §7.1's crypto REVIEW (negotiated crypto capability/fleet floor
-   with the cleartext version marker as prerequisite; design itself is phase-9 work).
+   with the cleartext version marker as prerequisite). Designed and implemented 2026-08-22: §7.1.1,
+   `HydrangeaCrypto.BlobVersion` and `HydrangeaCryptoFloor`, reader shipped with the writer gated.
 3. Daemon execution (§5.10): does `hydrangead` carry a Nucleic runtime adapter, reverse-RPC to a
    companion executor, or stop promising runner execution? Likewise, does `nucleic-hostd` move
    or remain a monorepo executable linking the SDK?

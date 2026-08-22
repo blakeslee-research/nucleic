@@ -299,6 +299,9 @@ struct PRDiffFileBody: View {
             .padding(.trailing, 10)
             .padding(.vertical, 8)
             .background(Color.secondary.opacity(0.035))
+            // Anything opening or closing in here animates against a changing block height, so keep
+            // it inside the block rather than letting it paint over the diff rows above.
+            .clipped()
         }
     }
 

@@ -19,8 +19,8 @@ import Foundation
 /// - The payload is opaque bytes tagged by `typeID`; relays and mirrors never decode it, so a
 ///   channel invented by a future build flows through today's Macs untouched.
 ///
-/// The cast protocol has its own format version, independent of `SyncProtocol.version` (which
-/// stays 1) — the `TranscriptSyncFormat` pattern.
+/// The cast protocol has its own format version, independent of the negotiated `SyncProtocol`
+/// wire dialect — the `TranscriptSyncFormat` pattern.
 public enum CastFormat {
     public static let version = 1
 }

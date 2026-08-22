@@ -748,3 +748,108 @@ enum SessionDataRetentionPolicy: Int, CaseIterable, Identifiable {
             rawValue: UserDefaults.standard.integer(forKey: storageKey)) ?? fallback
     }
 }
+
+/// How long a chat may sit idle before Nucleic deletes its **sandbox container's rootfs clone**.
+/// Unlike its archiving siblings this reclaims nothing the user can see: the clone is a cache of
+/// the sandbox image plus whatever the agent installed inside it, and the next turn recreates it.
+/// The chat, its worktree, its transcript and its branch are all untouched — only the multi-gigabyte
+/// ext4 file goes. A chat that's mid-turn or on screen is never swept, however long its last
+/// update was; see `AppStore.idleContainerKeepIDs`. `.never` (0) turns the sweep off.
+enum ContainerCloneRetentionPolicy: Int, CaseIterable, Identifiable {
+    case never = 0
+    case afterHour = 3600
+    case after6Hours = 21_600
+    case afterDay = 86_400
+    case after3Days = 259_200
+    case afterWeek = 604_800
+
+    var id: Int { rawValue }
+
+    var label: String {
+        switch self {
+        case .never: "Never"
+        case .afterHour: "After 1 hour"
+        case .after6Hours: "After 6 hours"
+        case .afterDay: "After 1 day"
+        case .after3Days: "After 3 days"
+        case .afterWeek: "After 1 week"
+        }
+    }
+
+    /// The bare duration phrase used in explanatory copy ("an hour", "6 hours").
+    var durationPhrase: String {
+        switch self {
+        case .never: ""
+        case .afterHour: "an hour"
+        case .after6Hours: "6 hours"
+        case .afterDay: "a day"
+        case .after3Days: "3 days"
+        case .afterWeek: "a week"
+        }
+    }
+
+    /// Idle threshold in seconds the `AppStore` sweeps against, or nil to disable.
+    var interval: TimeInterval? { self == .never ? nil : TimeInterval(rawValue) }
+
+    static let storageKey = "nucleic.containerCloneRetentionPolicy"
+    /// Matches `AppStore.defaultContainerCloneRetentionInterval`, so the picker shows what the
+    /// core is already doing before the user ever opens Settings.
+    static let fallback = ContainerCloneRetentionPolicy.after6Hours
+
+    static var stored: ContainerCloneRetentionPolicy {
+        // No stored key yet → the default behavior; `.never` is a real stored 0.
+        guard UserDefaults.standard.object(forKey: storageKey) != nil else { return fallback }
+        return ContainerCloneRetentionPolicy(
+            rawValue: UserDefaults.standard.integer(forKey: storageKey)) ?? fallback
+    }
+}
+
+/// How long one of the agent's throwaway `linux_container` boxes may sit idle before its clone is
+/// deleted. Deliberately much shorter than ``ContainerCloneRetentionPolicy``: a scratch box holds a
+/// build tree the agent recreates in seconds, and a task that spins up several is where the disk
+/// actually goes. A box pinned by a background wait (`Monitor`) is never swept while the wait is
+/// armed. `.never` (0) stops the idle clock — scratch boxes are then reclaimed only when their chat
+/// is archived, deleted, or falls out of the keep window.
+enum ScratchContainerRetentionPolicy: Int, CaseIterable, Identifiable {
+    case never = 0
+    case after15Minutes = 900
+    case afterHour = 3600
+    case after6Hours = 21_600
+    case afterDay = 86_400
+
+    var id: Int { rawValue }
+
+    var label: String {
+        switch self {
+        case .never: "Never"
+        case .after15Minutes: "After 15 minutes"
+        case .afterHour: "After 1 hour"
+        case .after6Hours: "After 6 hours"
+        case .afterDay: "After 1 day"
+        }
+    }
+
+    /// The bare duration phrase used in explanatory copy ("15 minutes", "an hour").
+    var durationPhrase: String {
+        switch self {
+        case .never: ""
+        case .after15Minutes: "15 minutes"
+        case .afterHour: "an hour"
+        case .after6Hours: "6 hours"
+        case .afterDay: "a day"
+        }
+    }
+
+    /// Idle threshold in seconds the `AppStore` sweeps against, or nil to disable.
+    var interval: TimeInterval? { self == .never ? nil : TimeInterval(rawValue) }
+
+    static let storageKey = "nucleic.scratchContainerRetentionPolicy"
+    /// Matches `AppStore.defaultScratchContainerRetentionInterval`.
+    static let fallback = ScratchContainerRetentionPolicy.afterHour
+
+    static var stored: ScratchContainerRetentionPolicy {
+        guard UserDefaults.standard.object(forKey: storageKey) != nil else { return fallback }
+        return ScratchContainerRetentionPolicy(
+            rawValue: UserDefaults.standard.integer(forKey: storageKey)) ?? fallback
+    }
+}

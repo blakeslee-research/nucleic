@@ -106,6 +106,109 @@ struct HydrangeaCryptoTests {
         #expect(hex(sealed.ciphertext) == HydrangeaFrozenVectors.emptyBlobHex)
         #expect(sealed.id == HydrangeaFrozenVectors.emptyID)
     }
+
+    // MARK: - Sealed-blob envelope (SDK design §7.1)
+
+    /// Nothing writes v2 yet, and that is the shipped state the floor exists to change — a
+    /// reader-first rollout is the only way the fleet can ever be allowed to.
+    @Test func theCryptoFloorStartsDown() {
+        #expect(HydrangeaCryptoFloor.raised == false)
+        #expect(HydrangeaCryptoFloor.current == .v1)
+    }
+
+    /// The default `seal` is byte-for-byte the legacy shape — no envelope, no behavior change
+    /// from adding v2. `frozenVector` above is the stronger form of this; this one names why.
+    @Test func defaultSealingStaysUnenveloped() throws {
+        let crypto = HydrangeaCrypto(projectKey: fixedKey())
+        let sealed = try crypto.seal(Data("still v1".utf8))
+        #expect(sealed.ciphertext.prefix(6) != HydrangeaCrypto.envelopeMagic)
+        #expect(try crypto.seal(Data("still v1".utf8), version: .v1).ciphertext
+            == sealed.ciphertext)
+    }
+
+    @Test func envelopedBlobsRoundTripAndCarryTheirVersion() throws {
+        let crypto = HydrangeaCrypto(projectKey: fixedKey())
+        let plaintext = Data((0..<4096).map { UInt8($0 % 251) })
+        let sealed = try crypto.seal(plaintext, version: .v2)
+        #expect(sealed.ciphertext.prefix(6) == HydrangeaCrypto.envelopeMagic)
+        #expect(sealed.ciphertext[6] == HydrangeaCrypto.BlobVersion.v2.rawValue)
+        #expect(sealed.ciphertext[7] == 0x00)
+        #expect(try crypto.open(sealed.ciphertext) == plaintext)
+        // Content addressing covers the header, so no caller needs version awareness.
+        #expect(sealed.id == HydrangeaCrypto.blobID(sealed.ciphertext))
+    }
+
+    /// Determinism is per-version: the SIV property must survive the envelope, and the two
+    /// versions must not collide on a nonce for the same plaintext.
+    @Test func envelopedSealingIsDeterministicAndVersionSeparated() throws {
+        let crypto = HydrangeaCrypto(projectKey: fixedKey())
+        let plaintext = Data("the same plaintext, two versions".utf8)
+        #expect(try crypto.seal(plaintext, version: .v2).ciphertext
+            == crypto.seal(plaintext, version: .v2).ciphertext)
+        let v1Nonce = try crypto.seal(plaintext, version: .v1).ciphertext.prefix(12)
+        let v2Nonce = try crypto.seal(plaintext, version: .v2).ciphertext
+            .dropFirst(HydrangeaCrypto.envelopeLength).prefix(12)
+        #expect(Data(v1Nonce) != Data(v2Nonce))
+    }
+
+    /// The v2 schedule is a genuinely different key schedule — the point of the whole exercise
+    /// is respelling the frozen `nucleic.carbon.*` info strings.
+    @Test func theTwoVersionsDeriveDifferentSubkeys() throws {
+        let crypto = HydrangeaCrypto(projectKey: fixedKey())
+        let plaintext = Data("schedule separation".utf8)
+        let v1Body = try crypto.seal(plaintext, version: .v1).ciphertext
+        let v2Body = try crypto.seal(plaintext, version: .v2).ciphertext
+            .dropFirst(HydrangeaCrypto.envelopeLength)
+        #expect(Data(v1Body) != Data(v2Body))
+    }
+
+    /// The header is associated data, so retagging a v2 blob as some other version cannot
+    /// silently select another schedule.
+    @Test func tamperingWithTheVersionByteFailsTheTag() throws {
+        let crypto = HydrangeaCrypto(projectKey: fixedKey())
+        var tampered = try crypto.seal(Data("authenticated header".utf8), version: .v2).ciphertext
+        tampered[6] = 0x09
+        // Unknown version wins before the tag is ever checked — an honest "too old to read".
+        #expect(throws: HydrangeaCryptoError.unsupportedBlobVersion(0x09)) {
+            _ = try crypto.open(tampered)
+        }
+        // Flipping the reserved byte instead leaves the envelope unrecognized, so the blob is
+        // read as legacy v1 and dies on the tag rather than decrypting to anything.
+        var reserved = try crypto.seal(Data("authenticated header".utf8), version: .v2).ciphertext
+        reserved[7] = 0x01
+        #expect(throws: HydrangeaCryptoError.integrityFailure) { _ = try crypto.open(reserved) }
+    }
+
+    /// What a peer below the floor sees. It must be distinguishable from corruption, or a
+    /// too-old reader would quarantine perfectly good blobs and stop claiming them on the mesh.
+    @Test func aFutureVersionIsRejectedAsUnsupportedNotCorrupt() throws {
+        let crypto = HydrangeaCrypto(projectKey: fixedKey())
+        var future = HydrangeaCrypto.envelopeMagic
+        future.append(0x7F)
+        future.append(0x00)
+        future.append(Data(count: 28))
+        #expect(throws: HydrangeaCryptoError.unsupportedBlobVersion(0x7F)) {
+            _ = try crypto.open(future)
+        }
+    }
+
+    /// v1 is defined as *unenveloped*; a blob that marks itself v1 was written by nothing this
+    /// project has ever shipped, so it is a future format rather than a legacy blob.
+    @Test func anEnvelopeClaimingV1IsNotTreatedAsLegacy() throws {
+        let crypto = HydrangeaCrypto(projectKey: fixedKey())
+        var marked = HydrangeaCrypto.envelope(for: .v1)
+        marked.append(Data(count: 28))
+        #expect(throws: HydrangeaCryptoError.unsupportedBlobVersion(1)) {
+            _ = try crypto.open(marked)
+        }
+    }
+
+    /// A truncated enveloped blob is malformed, not unsupported — the envelope parsed fine.
+    @Test func aTruncatedEnvelopedBlobIsMalformed() throws {
+        let crypto = HydrangeaCrypto(projectKey: fixedKey())
+        let short = try crypto.seal(Data("truncate me".utf8), version: .v2).ciphertext.prefix(30)
+        #expect(throws: HydrangeaCryptoError.malformedBlob) { _ = try crypto.open(Data(short)) }
+    }
 }
 
 /// Captured once (macOS, swift-crypto-compatible construction) and frozen. Linux must match.

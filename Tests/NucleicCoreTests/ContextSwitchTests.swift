@@ -786,7 +786,7 @@ struct ContextSwitchAppStoreTests {
     }
 
     @Test(.timeLimit(.minutes(1)))
-    func acceptingOfferWritesBriefSwapsEngineAndStartsFreshTurn() async throws {
+    func acceptingOfferHidesTheBriefAndSendsItWithTheStashedDraft() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
         let root = repo.root
@@ -865,6 +865,119 @@ struct ContextSwitchAppStoreTests {
             return nil
         }
         #expect(visibleDrafts == [draft])
+        // The brief rides the prompt only. Neither the machine request for it nor the brief itself
+        // may show up in the chat — the transcript reads as if the switch simply happened.
+        #expect(store.openTranscript.allSatisfy { event in
+            switch event.kind {
+            case .userText(let chunk):
+                return !chunk.text.contains("Write a complete handover brief")
+            case .assistantText(let chunk), .thinking(let chunk):
+                return !chunk.text.contains("Build the settings UI next")
+            case .runFinished(let finished):
+                return finished.finalText?.contains("Build the settings UI next") != true
+            default:
+                return true
+            }
+        })
+        #expect(store.openTranscript.contains { event in
+            if case .note(let note) = event.kind {
+                return note.text.contains("your next message carries the handover brief")
+            }
+            return false
+        })
+        #expect(await store.liveSnapshot(sessionID)?.session.pendingHandover == nil)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func acceptingWithNoDraftStartsNothingAndHoldsTheBriefForTheNextMessage() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let root = repo.root
+        let oldTurns = LockedBox(0)
+        let oldBackend = ScriptedBackend { emitter, _ in
+            let turn = oldTurns.get() + 1
+            oldTurns.set(turn)
+            emitter.emit(.sessionStarted(SessionStarted(
+                backendSessionID: "old-native", model: "gpt-5.6-sol", cwd: root,
+                toolNames: [])))
+            let reply = turn == 1
+                ? "The API endpoint is complete. Next I will build the SwiftUI settings "
+                    + "screen, toolbar, and view layout."
+                : "# Handover\n\nThe API is complete. Build the settings UI next."
+            emitter.emit(.assistantText(TextChunk(
+                messageID: "old-\(turn)", text: reply, isPartial: false)))
+            emitter.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+            emitter.emit(.runFinished(RunFinished(outcome: .completed)))
+        }
+        let newBackend = ScriptedBackend { emitter, _ in
+            emitter.emit(.sessionStarted(SessionStarted(
+                backendSessionID: "new-native", model: "claude-opus-5", cwd: root,
+                toolNames: [])))
+            emitter.emit(.assistantText(TextChunk(
+                messageID: "new", text: "The settings UI is underway.", isPartial: false)))
+            emitter.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+            emitter.emit(.runFinished(RunFinished(outcome: .completed)))
+        }
+        let database = try GRDBMetadataStore(path: nil)
+        let store = AppStore(
+            database: database,
+            worktrees: GitWorktreeManager(),
+            transcriptsDir: URL(fileURLWithPath: repo.container)
+                .appendingPathComponent("transcripts-no-draft")
+        ) { session in
+            session.backend == .codex ? oldBackend : newBackend
+        }
+        store.contextSwitchEnabled = true
+        store.defaultModel = "claude-opus-5"
+        store.defaultEffort = "high"
+        store.intelligence = KeywordReplyIntelligence()
+
+        let project = try #require(await store.addProject(
+            name: "context-switch-no-draft", rootPath: root, defaultBranch: "main"))
+        let sessionID = try await store.createSession(
+            in: project, title: "backend work",
+            prompt: "Finish the API endpoint and database schema",
+            model: "gpt-5.6-sol", effort: "xhigh",
+            routing: RoutingNote(
+                purpose: .backendImpl, level: .deep, reason: "Backend · Deep"),
+            useWorktree: false)
+        store.openSessionID = sessionID
+        await store.awaitOpenSessionSettled()
+
+        // A turn-end offer carries no draft, so accepting it must start nothing at all.
+        let offer = try #require(store.contextSwitchOffer(for: sessionID))
+        guard case .turnEnd = offer.trigger else {
+            Issue.record("expected a turn-end offer with no draft attached")
+            return
+        }
+        await store.acceptContextSwitch(offer.id, for: sessionID, pendingDraft: nil)
+        await store.awaitOpenSessionSettled()
+
+        #expect(newBackend.lastRun == nil)
+        #expect(newBackend.lastResume == nil)
+        #expect(store.openSession?.backend == .claudeCode)
+        #expect(store.openSession?.status == .awaitingInput)
+        let held = try #require(await store.liveSnapshot(sessionID)?.session.pendingHandover)
+        #expect(held.contains("Build the settings UI next"))
+        // Durable: quitting between the switch and the next message must not lose the context.
+        #expect(try await database.loadSession(id: sessionID)?.pendingHandover == held)
+
+        // The next ordinary message is the one that carries it.
+        await store.sendToOpenSession("Build the settings screen")
+        await store.awaitOpenSessionSettled()
+        let run = try #require(newBackend.lastRun)
+        #expect(run.prompt.plainText?.contains("--- HANDOVER BRIEF ---") == true)
+        #expect(run.prompt.plainText?.contains("Build the settings UI next") == true)
+        #expect(run.prompt.plainText?.contains(
+            "The user's next request:\nBuild the settings screen") == true)
+        #expect(await store.liveSnapshot(sessionID)?.session.pendingHandover == nil)
+        #expect(try await database.loadSession(id: sessionID)?.pendingHandover == nil)
+        let visibleUserText = store.openTranscript.compactMap { event -> String? in
+            if case .userText(let chunk) = event.kind { return chunk.text }
+            return nil
+        }
+        #expect(visibleUserText.contains("Build the settings screen"))
+        #expect(!visibleUserText.contains { $0.contains("HANDOVER BRIEF") })
     }
 
     @Test(.timeLimit(.minutes(1)))

@@ -11,8 +11,8 @@ import Foundation
 /// are `HostMsg` cases (forward-compatible `.unknown` fallback) that also surface as
 /// `SyncClient.Event`s so the source — receiving them as a client — can observe them.
 ///
-/// The transfer protocol has its own format version, independent of `SyncProtocol.version`
-/// (which stays 1): the destination rejects an offer whose `formatVersion` it can't handle.
+/// The transfer protocol has its own format version, independent of the negotiated `SyncProtocol`
+/// wire dialect: the destination rejects an offer whose `formatVersion` it can't handle.
 public enum SessionTransferFormat {
     public static let version = 2
 }

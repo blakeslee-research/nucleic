@@ -62,20 +62,129 @@ public enum RiskClassifier {
         }
     }
 
+    /// Program names that make a command destructive on their own, matched as *command words*
+    /// rather than as substrings. Substring matching is what made `git add -A` read as a delete
+    /// (`add ` contains `dd `) and `git commit -m "Perform cleanup"` too (`perform ` contains
+    /// `rm `) — enough to mark most ordinary pipelines destructive, which is the fastest way to
+    /// teach someone to ignore the badge.
+    /// `sudo`/`doas` count on their own: running anything as root is worth the strongest badge,
+    /// whatever it runs.
+    private static let destructiveCommands: Set<String> = [
+        "rm", "rmdir", "dd", "shutdown", "reboot", "truncate", "sudo", "doas",
+    ]
+
+    /// Program names that reach the network. Same command-word rule: `gh` must be the program,
+    /// not the tail of `walkthrough`.
+    private static let networkCommands: Set<String> = ["curl", "wget", "ssh", "scp", "gh"]
+
+    /// Multi-token patterns matched against a segment's tokens in order — for the risky ops
+    /// that only a *combination* names. Written lowercased, since tokens are folded before
+    /// comparison.
+    private static let destructivePhrases: [[String]] = [["chmod", "-r", "777"]]
+    private static let networkPhrases: [[String]] = [
+        ["npm", "publish"], ["npm", "install"], ["pip", "install"], ["pip3", "install"],
+        ["brew", "install"],
+    ]
+
+    /// The programs that run *another* program named in their arguments, so the command word
+    /// that matters isn't the segment's first token: `xargs rm -rf`, `find . -exec rm {} \;`,
+    /// `sudo rm`. `then`/`do`/`else`/`{` introduce a loop or conditional body the same way.
+    private static let commandRunners: Set<String> = [
+        "xargs", "env", "nohup", "timeout", "nice", "command", "exec", "time", "sudo", "doas",
+        "-exec", "-execdir", "then", "do", "else", "{",
+    ]
+
     private static func classifyCommand(_ command: String) -> Risk {
-        let destructive: [String] = [
-            "rm ", "rm\t", "rmdir", "sudo ", "mkfs", "dd ", "shutdown", "reboot",
-            "git push --force", "git push -f", "git reset --hard", "git clean -fd",
-            "chmod -R 777", "truncate ", ":(){",
-        ]
-        let network: [String] = [
-            "curl ", "wget ", "git push", "git fetch", "git pull", "ssh ", "scp ",
-            "npm publish", "npm install", "pip install", "brew install", "gh ",
-        ]
-        let lowered = command.lowercased()
-        if destructive.contains(where: { lowered.contains($0) }) { return .destructive }
-        if network.contains(where: { lowered.contains($0) }) { return .network }
-        return .execute
+        // A heredoc body is data, not commands — a commit message that says "drop the rm call"
+        // must not read as a delete. Strip bodies before classifying anything.
+        let (flattened, _) = ShellLexer.stripHeredocs(command)
+        // The fork bomb is punctuation, with no tokens to match; it stays a literal.
+        if flattened.contains(":(){") { return .destructive }
+        var sawNetwork = false
+        for segment in ShellLexer.splitSegments(flattened) {
+            let tokens = ShellLexer.tokenize(segment).map { $0.lowercased() }
+            guard !tokens.isEmpty else { continue }
+            let words = commandWords(in: tokens)
+            if isDestructive(tokens: tokens, words: words) {
+                // Destructive outranks network, and any segment can carry it — so report it
+                // immediately, while a network hit only wins if nothing worse turns up later.
+                return .destructive
+            }
+            if !sawNetwork { sawNetwork = isNetwork(tokens: tokens, words: words) }
+        }
+        return sawNetwork ? .network : .execute
+    }
+
+    private static func isDestructive(tokens: [String], words: [String]) -> Bool {
+        // `mkfs` matches by prefix because the filesystem-specific variants (`mkfs.ext4`,
+        // `mkfs.apfs`) are the usual spelling.
+        if words.contains(where: { destructiveCommands.contains($0) || $0.hasPrefix("mkfs") }) {
+            return true
+        }
+        if destructivePhrases.contains(where: { contains(tokens, run: $0) }) { return true }
+        // `find … -delete` deletes without ever naming `rm`.
+        if words.contains("find"), tokens.contains("-delete") { return true }
+        return isDestructiveGit(tokens: tokens, words: words)
+    }
+
+    private static func isNetwork(tokens: [String], words: [String]) -> Bool {
+        if words.contains(where: networkCommands.contains) { return true }
+        if networkPhrases.contains(where: { contains(tokens, run: $0) }) { return true }
+        return words.contains("git") && tokens.contains(where: gitNetworkVerbs.contains)
+    }
+
+    private static let gitNetworkVerbs: Set<String> = ["push", "fetch", "pull", "clone"]
+
+    /// Whether `tokens` contains `run` as a contiguous run — so `npm install` matches
+    /// `npm install left-pad` but not `echo npm && install`.
+    private static func contains(_ tokens: [String], run: [String]) -> Bool {
+        guard !run.isEmpty, tokens.count >= run.count else { return false }
+        for start in 0...(tokens.count - run.count) where Array(tokens[start..<start + run.count]) == run {
+            return true
+        }
+        return false
+    }
+
+    /// The git invocations that discard or rewrite committed work, wherever their flags sit in
+    /// the argv — `git push --force`, `git push origin main -f`, `git reset --hard`,
+    /// `git clean -fd`. Flag position matters to git but not to how risky the command is.
+    private static func isDestructiveGit(tokens: [String], words: [String]) -> Bool {
+        guard words.contains("git") else { return false }
+        let flags = tokens.filter { $0.hasPrefix("-") }
+        func hasShort(_ c: Character) -> Bool {
+            flags.contains { !$0.hasPrefix("--") && $0.dropFirst().contains(c) }
+        }
+        if tokens.contains("push") {
+            return flags.contains("--force") || flags.contains("--force-with-lease") || hasShort("f")
+        }
+        if tokens.contains("reset") { return flags.contains("--hard") }
+        if tokens.contains("clean") { return hasShort("f") && (hasShort("d") || hasShort("x")) }
+        return false
+    }
+
+    /// The command words of a tokenized segment: the program it runs, plus the program any
+    /// runner in it invokes (see ``commandRunners``). Leading `VAR=value` assignments and flags
+    /// are skipped, so `FOO=1 xargs -0 rm -rf` yields `xargs` and `rm`.
+    private static func commandWords(in tokens: [String]) -> [String] {
+        var words: [String] = []
+        var expectCommand = true
+        for token in tokens {
+            if expectCommand {
+                // A runner's own options and their values (`xargs -0`, `timeout -k 5 30`) sit
+                // between it and the program it runs, so keep looking rather than reading a
+                // flag — or a duration — as the command. No program name starts with a digit.
+                if ShellLexer.isEnvAssignment(token) || token.hasPrefix("-")
+                    || token.first?.isNumber == true {
+                    continue
+                }
+                let word = token.split(separator: "/").last.map(String.init) ?? token
+                words.append(word)
+                expectCommand = commandRunners.contains(word)
+                continue
+            }
+            if commandRunners.contains(token) { expectCommand = true }
+        }
+        return words
     }
 
     /// Human summary for the approval UI ("Run: rm -rf build/").

@@ -159,6 +159,16 @@ import Testing
         #expect(pinned["MCP_TOOL_TIMEOUT"] == "2147483647")
     }
 
+    /// Claude Code 2.1.236+ can inject a server-configured batching reminder after tool results. The
+    /// Fable-specific reminder asks the model to "privately list" its next steps, which Fable then
+    /// rejects as reasoning extraction. An explicitly present empty override disables that hidden
+    /// attachment without changing models or enabling fallback routing.
+    @Test func fableConflictingBatchingReminderIsDisabled() {
+        #expect(Set(ClaudeCodeBackend.batchingReminderEnv.keys) == ["CLAUDE_CODE_TOASTY_THIMBLE"])
+        #expect(ClaudeCodeBackend.batchingReminderEnv["CLAUDE_CODE_TOASTY_THIMBLE"] == "")
+        #expect(ClaudeCodeBackend.pinnedChildEnv["CLAUDE_CODE_TOASTY_THIMBLE"] == "")
+    }
+
     /// The background-wait cutoff detector matches the CLI's actual warning (so the loss is surfaced)
     /// but not unrelated stderr chatter that merely mentions one of the words.
     @Test func detectsBackgroundWaitCutoffWarning() {

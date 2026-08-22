@@ -15,43 +15,63 @@ import Testing
         .deletingLastPathComponent() // Tests
         .deletingLastPathComponent() // package root
 
-    private static let fixtureRoot: URL = packageRoot
-        .appendingPathComponent("fixtures/protocol-abi/v1", isDirectory: true)
+    private static func fixtureRoot(for wireDialect: HydrangeaWireDialect) -> URL {
+        packageRoot.appendingPathComponent(
+            "fixtures/protocol-abi/v\(wireDialect.rawValue)", isDirectory: true)
+    }
 
     @Test func corpusCoversEveryKnownMessageKind() throws {
-        let client = Self.clientMessages
-        let host = Self.hostMessages
-        let clientTags = client.map(ProtocolJSON.tag(of:))
-        let hostTags = host.map(ProtocolJSON.tag(of:))
         let sourceCounts = try Self.messageEnumCaseCounts()
 
-        #expect(client.count == sourceCounts.client)
-        // HostMsg.unknown is the forward-compat fallback, not a fixture-bearing message kind.
-        #expect(host.count + 1 == sourceCounts.host)
-        #expect(Set(clientTags).count == client.count)
-        #expect(Set(hostTags).count == host.count)
+        for wireDialect in HydrangeaWireDialect.allCases {
+            let client = Self.clientMessages(protocolVersion: wireDialect.rawValue)
+            let host = Self.hostMessages(protocolVersion: wireDialect.rawValue)
+            let clientTags = client.map { ProtocolJSON.tag(of: $0, wireDialect: wireDialect) }
+            let hostTags = host.map { ProtocolJSON.tag(of: $0, wireDialect: wireDialect) }
 
-        for message in client {
-            #expect(try Self.discriminator(of: ProtocolJSON.encode(message)) == ProtocolJSON.tag(of: message))
-        }
-        for message in host {
-            #expect(try Self.discriminator(of: ProtocolJSON.encode(message)) == ProtocolJSON.tag(of: message))
+            #expect(client.count == sourceCounts.client)
+            // HostMsg.unknown is the forward-compat fallback, not a fixture-bearing message kind.
+            #expect(host.count + 1 == sourceCounts.host)
+            #expect(Set(clientTags).count == client.count)
+            #expect(Set(hostTags).count == host.count)
+
+            for message in client {
+                #expect(
+                    try Self.discriminator(of: ProtocolJSON.encode(
+                        message, wireDialect: wireDialect))
+                        == ProtocolJSON.tag(of: message, wireDialect: wireDialect))
+            }
+            for message in host {
+                #expect(
+                    try Self.discriminator(of: ProtocolJSON.encode(
+                        message, wireDialect: wireDialect))
+                        == ProtocolJSON.tag(of: message, wireDialect: wireDialect))
+            }
         }
     }
 
-    @Test func checkedInVectorsMatchTheCodecs() throws {
-        try Self.verify(Self.clientMessages, direction: "client")
-        try Self.verify(Self.hostMessages, direction: "host")
+    @Test(arguments: HydrangeaWireDialect.allCases)
+    func checkedInVectorsMatchTheCodecs(wireDialect: HydrangeaWireDialect) throws {
+        try Self.verify(
+            Self.clientMessages(protocolVersion: wireDialect.rawValue),
+            direction: "client", wireDialect: wireDialect)
+        try Self.verify(
+            Self.hostMessages(protocolVersion: wireDialect.rawValue),
+            direction: "host", wireDialect: wireDialect)
     }
 
     private static func verify<T: Codable & Equatable>(
-        _ messages: [T], direction: String
+        _ messages: [T], direction: String, wireDialect: HydrangeaWireDialect
     ) throws where T: Sendable {
-        let directory = fixtureRoot.appendingPathComponent(direction, isDirectory: true)
+        let directory = fixtureRoot(for: wireDialect)
+            .appendingPathComponent(direction, isDirectory: true)
         let expectedNames = Set(messages.flatMap { message -> [String] in
             let tag: String
-            if let message = message as? ClientMsg { tag = ProtocolJSON.tag(of: message) }
-            else if let message = message as? HostMsg { tag = ProtocolJSON.tag(of: message) }
+            if let message = message as? ClientMsg {
+                tag = ProtocolJSON.tag(of: message, wireDialect: wireDialect)
+            } else if let message = message as? HostMsg {
+                tag = ProtocolJSON.tag(of: message, wireDialect: wireDialect)
+            }
             else { preconditionFailure("unsupported protocol ABI fixture type") }
             return ["\(tag).json", "\(tag).cbor.hex"]
         })
@@ -63,12 +83,16 @@ import Testing
                 at: directory, withIntermediateDirectories: true)
             for message in messages {
                 let tag: String
-                if let message = message as? ClientMsg { tag = ProtocolJSON.tag(of: message) }
-                else if let message = message as? HostMsg { tag = ProtocolJSON.tag(of: message) }
+                if let message = message as? ClientMsg {
+                    tag = ProtocolJSON.tag(of: message, wireDialect: wireDialect)
+                } else if let message = message as? HostMsg {
+                    tag = ProtocolJSON.tag(of: message, wireDialect: wireDialect)
+                }
                 else { preconditionFailure("unsupported protocol ABI fixture type") }
-                try ProtocolJSON.encode(message).write(
+                try ProtocolJSON.encode(message, wireDialect: wireDialect).write(
                     to: directory.appendingPathComponent("\(tag).json"), options: .atomic)
-                let cborHex = try CBOREncoder().encode(message).hexString + "\n"
+                let cborHex = try CBOREncoder(wireDialect: wireDialect)
+                    .encode(message).hexString + "\n"
                 try Data(cborHex.utf8).write(
                     to: directory.appendingPathComponent("\(tag).cbor.hex"), options: .atomic)
             }
@@ -79,16 +103,19 @@ import Testing
 
         for message in messages {
             let tag: String
-            if let message = message as? ClientMsg { tag = ProtocolJSON.tag(of: message) }
-            else if let message = message as? HostMsg { tag = ProtocolJSON.tag(of: message) }
+            if let message = message as? ClientMsg {
+                tag = ProtocolJSON.tag(of: message, wireDialect: wireDialect)
+            } else if let message = message as? HostMsg {
+                tag = ProtocolJSON.tag(of: message, wireDialect: wireDialect)
+            }
             else { preconditionFailure("unsupported protocol ABI fixture type") }
 
             let expectedJSON = try Data(contentsOf: directory.appendingPathComponent("\(tag).json"))
             let expectedCBORHex = try String(
                 contentsOf: directory.appendingPathComponent("\(tag).cbor.hex"), encoding: .utf8
             ).trimmingCharacters(in: .whitespacesAndNewlines)
-            let actualJSON = try ProtocolJSON.encode(message)
-            let actualCBOR = try CBOREncoder().encode(message)
+            let actualJSON = try ProtocolJSON.encode(message, wireDialect: wireDialect)
+            let actualCBOR = try CBOREncoder(wireDialect: wireDialect).encode(message)
 
             #expect(actualJSON == expectedJSON, "JSON fixture drift for \(direction)/\(tag)")
             #expect(actualCBOR.hexString == expectedCBORHex, "CBOR fixture drift for \(direction)/\(tag)")
@@ -218,10 +245,14 @@ import Testing
         orchestraBlurb: "Max, plus managed subagents.",
         orchestraAvailable: true)
 
-    private static let clientMessages: [ClientMsg] = [
+    private static func clientMessages(protocolVersion: Int) -> [ClientMsg] { [
         .hello(Hello(
+            protocolVersion: protocolVersion,
             deviceID: "device-1", deviceLabel: "Windows PC", scopeClaim: .control,
             channel: .canary, deviceKind: "windows",
+            clientCaps: protocolVersion >= HydrangeaWireDialect.v2.rawValue
+                ? WireClientCapabilities(canMirrorHydrangea: true, alwaysOn: true)
+                : nil,
             addresses: PeerAddresses(lanHint: "127.0.0.1:51900", updatedAt: date))),
         .listSessions,
         .listDashboard,
@@ -238,6 +269,11 @@ import Testing
             baseBranch: "main", useWorktree: true, auto: true,
             attachments: [WireAttachment(filename: "bytes.bin", data: bytes)],
             requestID: "request-1", hydrangeaOriginDeviceID: "device-1")),
+        .startChatDirect(StartChatRequest(
+            projectID: pid, message: "start here", model: "claude-sonnet", effort: "high",
+            baseBranch: "main", useWorktree: true, auto: true,
+            attachments: [WireAttachment(filename: "bytes.bin", data: bytes)],
+            requestID: "request-2", hydrangeaOriginDeviceID: "device-1")),
         .captureTodo(CaptureTodoRequest(text: "Ship Windows", projectID: pid)),
         .dispatchTodo(todoID, pid),
         .setTodoStatus(todoID, .done),
@@ -306,10 +342,11 @@ import Testing
         .agentLoginCallback(WireAgentLoginCallback(
             requestID: "request-1", code: "code", state: "state")),
         .agentLoginCancel("request-1"),
-    ]
+    ] }
 
-    private static let hostMessages: [HostMsg] = [
+    private static func hostMessages(protocolVersion: Int) -> [HostMsg] { [
         .welcome(Welcome(
+            protocolVersion: protocolVersion,
             grantedScope: .control, host: HostInfo(hostID: "host-1", hostName: "Windows PC"),
             capabilities: WireCapabilities(canModifyToolInput: true, allowAlwaysScopes: [.session]),
             channel: .canary, addresses: PeerAddresses(lanHint: "127.0.0.1:51900"),
@@ -400,7 +437,7 @@ import Testing
             method: "oauth", accountLabel: "user@example.com", canBrokerLogin: true)]),
         .error(WireError(code: .backpressure, message: "busy", sessionID: sid)),
         .pong,
-    ]
+    ] }
 }
 
 private extension Data {

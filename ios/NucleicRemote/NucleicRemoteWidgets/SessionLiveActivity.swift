@@ -154,7 +154,8 @@ private struct SessionRow: View {
 
     /// An approval row with inline Allow/Deny. The identity still deep-links to the session; the
     /// buttons fire `ApproveFromActivityIntent`, which the system performs in the app's background
-    /// process — allow/deny without unlocking (§4.1).
+    /// process (it's a `LiveActivityIntent` — a plain `AppIntent` would run in *this* extension,
+    /// where the intent is a no-op) — allow/deny without unlocking (§4.1).
     private func actionableRow(approvalID: String) -> some View {
         HStack(spacing: 8) {
             if let url = NucleicDeepLink.session(line.id) {

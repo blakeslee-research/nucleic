@@ -1,11 +1,47 @@
 import SwiftUI
 import NucleicCore
 
+/// A PR-level comment Nucleic knows was requested but has not yet read back from GitHub's timeline.
+/// It intentionally has no synthetic GitHub id: the real model replaces this row once the detail
+/// endpoint returns a matching server comment.
+struct PullRequestPendingIssueComment: Identifiable, Equatable {
+    let mutationID: UUID
+    let body: String
+    let author: String?
+    let startedAt: Date
+
+    var id: UUID { mutationID }
+
+    func isConfirmed(by comments: [GitHubIssueComment], viewerLogin: String?) -> Bool {
+        // Intercepted `gh` events arrive after the process exits and do not carry its start time.
+        // Leave enough room for a slow network request without letting an old same-body comment
+        // from earlier work falsely retire this row.
+        let earliest = startedAt.addingTimeInterval(-60)
+        return comments.contains { comment in
+            guard comment.body == body, comment.createdAt >= earliest else { return false }
+            guard let viewerLogin else { return true }
+            return comment.user?.login.caseInsensitiveCompare(viewerLogin) == .orderedSame
+        }
+    }
+}
+
+/// Retry pacing for GitHub's eventually-consistent PR read endpoints. The delays are incremental:
+/// the final attempt lands at about one minute, while the first three cover the normal fast path.
+enum PullRequestMutationRefreshPolicy {
+    static let retryDelays: [TimeInterval] = [0, 1, 2, 4, 8, 15, 30]
+
+    static func isRelevant(
+        _ event: GitHubPullRequestMutationEvent, root: String, number: Int
+    ) -> Bool {
+        event.root == root && (event.number == nil || event.number == number)
+    }
+}
+
 /// The complete, on-demand GitHub view for one pull request. List snapshots stay deliberately
 /// light; this view asks for comments, files, commits, reviews, and the authoritative merge
 /// state only when someone opens it.
 ///
-/// One view, two hostings (``Chrome``). The in-chat PR chip and the project card still put it up
+/// One view, three hostings (``Chrome``). The in-chat PR chip and the project card still put it up
 /// as a fixed-size sheet with the segmented Overview/Conversation/Commits/Files layout; the
 /// Version tab shows it as a page in the detail pane, where the tabs are gone (they hid review
 /// state behind a click) in favour of one continuous scroll beside a status rail. The loads,
@@ -18,6 +54,13 @@ struct PullRequestDetailView: View {
         /// A page in the window's detail pane: fills the pane, actions pinned in a header strip,
         /// everything in one scroll with a trailing status rail.
         case pane
+        /// A panel beside the chat: the pane layout minus its own title band, because
+        /// `PanelContainer` already draws one and two stacked headers in a 300pt column is most of
+        /// the column. The rail folds itself below `railBreakpoint`, so nothing else changes.
+        case panel
+
+        /// Whether this hosting draws the tall title band over the content.
+        var drawsOwnHeader: Bool { self != .panel }
     }
 
     @Environment(AppStore.self) private var store
@@ -25,6 +68,9 @@ struct PullRequestDetailView: View {
     /// Only meaningful in `.sheet` chrome: handing a review thread to a chat navigates the window
     /// behind this view, so the sheet has to get out of the way (see `addressInChat`).
     @Environment(\.dismiss) private var dismiss
+    /// Only used to auto-dock the Pull Request panel on the chat this view just created — the
+    /// one place the PR side reaches into the chat side's arrangement.
+    @Environment(PanelLayoutStore.self) private var panels
 
     let root: String
     let number: Int
@@ -53,9 +99,20 @@ struct PullRequestDetailView: View {
     @State private var working = false
     @State private var loadTask: Task<Void, Never>?
     @State private var loadGeneration = 0
+    /// Cursor into `AppStore.githubPullRequestMutationEvents`. Optional until the view's task has
+    /// deliberately skipped historical writes that happened before this page opened.
+    @State private var lastMutationSequence: UInt64?
+    @State private var pendingIssueComments: [PullRequestPendingIssueComment] = []
+    @State private var mutationRefreshTask: Task<Void, Never>?
     /// A thread handoff in flight ("Address in chat…") — creating the chat cuts a worktree, so the
     /// action is held down until it lands rather than inviting a second click.
     @State private var addressingThread = false
+    /// The chats working on this pull request, newest-first — see `PullRequestChatLinks`. Loaded
+    /// beside the bundle and again once the bundle lands, because the head-ref half of the join
+    /// isn't answerable until we know the head ref.
+    @State private var linkedChats: [Session] = []
+    /// A "New chat for this PR" in flight. Same reason as `addressingThread`: it cuts a worktree.
+    @State private var startingChat = false
     // Pane-only disclosure state. Commits stay closed (a long list nobody scrolled for), checks
     // open (the rail's whole job is telling you whether this can ship), and the collapsed rail
     // opens on the narrow layout because otherwise its contents have nowhere else to be.
@@ -94,11 +151,21 @@ struct PullRequestDetailView: View {
 
     var body: some View {
         hosted
-            .task(id: "\(root)#\(number)") { load() }
+            .task(id: "\(root)#\(number)") {
+                mutationRefreshTask?.cancel()
+                pendingIssueComments = []
+                lastMutationSequence = store.githubPullRequestMutationSequence
+                load()
+            }
+            .onChange(of: store.githubPullRequestMutationSequence) { _, sequence in
+                consumePullRequestMutationEvents(through: sequence)
+            }
             .onDisappear {
                 loadGeneration += 1
                 loadTask?.cancel()
                 loadTask = nil
+                mutationRefreshTask?.cancel()
+                mutationRefreshTask = nil
             }
             .sheet(isPresented: $showingReviewComposer) {
                 if let pull = bundle?.pullRequest ?? summary {
@@ -147,7 +214,7 @@ struct PullRequestDetailView: View {
     @ViewBuilder private var hosted: some View {
         switch chrome {
         case .sheet: sheetChrome
-        case .pane: paneChrome
+        case .pane, .panel: paneChrome
         }
     }
 
@@ -203,8 +270,11 @@ struct PullRequestDetailView: View {
         VStack(spacing: 0) {
             // The one PR we know about, even before the bundle lands: the list snapshot. Keeps the
             // page from opening on a bare spinner when the opener had a row to hand.
-            if let pull = bundle?.pullRequest ?? summary {
+            if let pull = bundle?.pullRequest ?? summary, chrome.drawsOwnHeader {
                 paneHeader(pull)
+                Divider()
+            } else if let pull = bundle?.pullRequest ?? summary {
+                panelActionStrip(pull)
                 Divider()
             }
             if let bundle {
@@ -225,7 +295,20 @@ struct PullRequestDetailView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .navigationTitle(paneNavigationTitle)
+        // A panel is not a page: the window's title belongs to whatever the detail pane is
+        // showing behind the chat, and a docked PR panel must not rename it.
+        .navigationTitle(chrome == .panel ? "" : paneNavigationTitle)
+    }
+
+    /// The panel's stand-in for `paneHeader`: `PanelContainer` already writes "Pull Request" and
+    /// `#N · Open` above this, so only the *actions* are missing. Horizontally scrollable because
+    /// a docked column is often narrower than merge + review + refresh, and a clipped Review… is
+    /// worse than one the user nudges into view.
+    private func panelActionStrip(_ pull: GitHubPullRequest) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            paneActions(pull).padding(.horizontal, 12).padding(.vertical, 8)
+        }
+        .background(AppTheme.surface)
     }
 
     private var paneNavigationTitle: String {
@@ -372,6 +455,11 @@ struct PullRequestDetailView: View {
                         .fixedSize()
                         .disabled(working)
                 }
+
+                newChatMenu(pull)
+                    .menuStyle(.borderedButton)
+                    .fixedSize()
+                    .disabled(startingChat)
             }
 
             // A refresh of an already-loaded page keeps the content on screen, so this is the
@@ -402,9 +490,13 @@ struct PullRequestDetailView: View {
                     Link("Open on GitHub", destination: url)
                 }
                 Button("Refresh", systemImage: "arrow.clockwise") { load() }
-                // Leaves the page without picking anything else — the detail pane falls back to
-                // the home dashboard, which is where the other selections already are.
-                Button("Close page", systemImage: "xmark") { store.closePullRequestDetail() }
+                if chrome == .pane {
+                    // Leaves the page without picking anything else — the detail pane falls back
+                    // to the home dashboard, which is where the other selections already are.
+                    // A panel closes from its own header instead, and closing the *page* from a
+                    // panel would dismiss something the user isn't even looking at.
+                    Button("Close page", systemImage: "xmark") { store.closePullRequestDetail() }
+                }
             } label: {
                 Image(systemName: "ellipsis.circle")
             }
@@ -448,10 +540,101 @@ struct PullRequestDetailView: View {
     private func statusRail(_ bundle: GitHubPullRequestDetailBundle) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             mergeCard(bundle)
+            chatsCard(bundle.pullRequest)
             reviewCard(bundle)
             checksCard(bundle)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    // MARK: Chats
+
+    /// The chats working on this pull request, and the way to start another.
+    ///
+    /// Nucleic's own half of the linkage: nothing here is written to GitHub, so this card *is* the
+    /// PR-side link. Rows open the chat; the menu starts a new one already standing on the head
+    /// branch. See `PullRequestChatLinks` for what counts as linked.
+    private func chatsCard(_ pull: GitHubPullRequest) -> some View {
+        railCard("Chats") {
+            if linkedChats.isEmpty {
+                Text("No chats on this pull request yet.")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                ForEach(linkedChats, id: \.id) { session in
+                    chatRow(session, pull: pull)
+                }
+            }
+            newChatMenu(pull)
+                .menuStyle(.borderedButton)
+                .controlSize(.small)
+                .fixedSize()
+                .disabled(startingChat)
+        }
+    }
+
+    private func chatRow(_ session: Session, pull: GitHubPullRequest) -> some View {
+        Button {
+            store.openSessionID = session.id
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "bubble.left.and.text.bubble.right")
+                    .foregroundStyle(.secondary)
+                    .frame(width: 14)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(session.title).font(.callout).lineLimit(1)
+                    if let branch = session.branch {
+                        Text(branch)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1).truncationMode(.middle)
+                    }
+                }
+                Spacer(minLength: 6)
+            }
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .help("Open this chat")
+    }
+
+    /// "New Chat" and its three intents. The chat is cut from the pull request's head branch and
+    /// ships back into it; a nonblank intent starts its generated prompt immediately.
+    private func newChatMenu(_ pull: GitHubPullRequest) -> some View {
+        Menu {
+            ForEach(PullRequestChatPrompt.Intent.allCases) { intent in
+                Button(intent.label, systemImage: intent.systemImage) {
+                    startChat(intent, pull: pull)
+                }
+            }
+        } label: {
+            Label("New Chat", systemImage: "plus.bubble")
+        }
+        .help("Start a chat on \(pull.head.ref) linked to this pull request")
+    }
+
+    /// Hand the pull request to a fresh chat. The prompt is built here (in the view that has the
+    /// file list) and handed to the store, which owns the git facts — including whether the head
+    /// branch was reachable at all, which changes what the draft has to say.
+    private func startChat(_ intent: PullRequestChatPrompt.Intent, pull: GitHubPullRequest) {
+        let files = bundle?.files ?? []
+        startingChat = true
+        Task {
+            let opened = await store.newChatForPullRequest(root: root, pull: pull) { headAvailable in
+                PullRequestChatPrompt.draft(
+                    intent: intent, pull: pull, files: files,
+                    headAvailableLocally: headAvailable)
+            }
+            startingChat = false
+            guard opened != nil else { return }
+            await reloadLinkedChats()
+            // The panel is the chat's link back to this pull request, so the chat it just created
+            // opens with it already docked. Once.
+            panels.revealPullRequest()
+            // The pane hostings navigate under this page; the sheet is over a chat that just
+            // changed behind it, so it has to close for the handoff to be visible at all.
+            if chrome == .sheet { dismiss() }
+        }
     }
 
     /// The narrow-window form of the rail: the same cards, folded into the top of the scroll.
@@ -638,11 +821,14 @@ struct PullRequestDetailView: View {
         let comments = bundle.issueComments.sorted { $0.createdAt < $1.createdAt }
         return paneSection("Discussion", subtitle: discussionCountLabel(bundle)) {
             VStack(alignment: .leading, spacing: 14) {
-                if comments.isEmpty && bundle.reviewThreads.isEmpty {
+                if comments.isEmpty && pendingIssueComments.isEmpty && bundle.reviewThreads.isEmpty {
                     Text("No conversation yet.").font(.callout).foregroundStyle(.secondary)
                 }
                 ForEach(comments, id: \.id) { comment in
                     commentCard(author: comment.user?.login, date: comment.createdAt, body: comment.body)
+                }
+                ForEach(pendingIssueComments) { comment in
+                    commentCard(author: comment.author, body: comment.body, pending: true)
                 }
                 if !bundle.reviewThreads.isEmpty { threadDiscussion(bundle) }
                 commentComposer
@@ -668,7 +854,8 @@ struct PullRequestDetailView: View {
     private func filesSection(bundle: GitHubPullRequestDetailBundle) -> some View {
         let initialLayout: PRDiffLayout = switch chrome {
         case .pane: .sideBySide
-        case .sheet: .unified
+        // A docked column has no room for two gutters side by side.
+        case .sheet, .panel: .unified
         }
         return VStack(alignment: .leading, spacing: 10) {
             if pendingReviews.isStale(
@@ -693,7 +880,8 @@ struct PullRequestDetailView: View {
     }
 
     private func discussionCountLabel(_ bundle: GitHubPullRequestDetailBundle) -> String? {
-        let total = bundle.issueComments.count + bundle.reviewThreads.count
+        let total = bundle.issueComments.count + pendingIssueComments.count
+            + bundle.reviewThreads.count
         return total == 0 ? nil : "\(total) conversation\(total == 1 ? "" : "s")"
     }
 
@@ -708,6 +896,16 @@ struct PullRequestDetailView: View {
                 statePill(pull)
                 Spacer(minLength: 8)
                 Menu {
+                    // Also in the Overview's Chats card, but the sheet's other three sections
+                    // would otherwise hide it behind a tab switch.
+                    Menu("New Chat for This PR") {
+                        ForEach(PullRequestChatPrompt.Intent.allCases) { intent in
+                            Button(intent.label, systemImage: intent.systemImage) {
+                                startChat(intent, pull: pull)
+                            }
+                        }
+                    }
+                    .disabled(startingChat)
                     if let url = pull.htmlURL.flatMap(URL.init(string:)) {
                         Link("Open on GitHub", destination: url)
                     }
@@ -776,6 +974,10 @@ struct PullRequestDetailView: View {
         VStack(alignment: .leading, spacing: 18) {
             sectionHeading("Description") { editToggle(bundle) }
             descriptionBody(bundle)
+
+            // Carries its own heading (`railCard`), so unlike its neighbours here it needs no
+            // `sectionHeading` above it.
+            chatsCard(bundle.pullRequest)
 
             if let checks = bundle.checks { checksList(checks) }
             reviewList(bundle.reviews)
@@ -904,11 +1106,14 @@ struct PullRequestDetailView: View {
         VStack(alignment: .leading, spacing: 18) {
             Text("Conversation").font(.headline)
             let comments = bundle.issueComments.sorted { $0.createdAt < $1.createdAt }
-            if comments.isEmpty && bundle.reviewThreads.isEmpty {
+            if comments.isEmpty && pendingIssueComments.isEmpty && bundle.reviewThreads.isEmpty {
                 Text("No conversation yet.").font(.callout).foregroundStyle(.secondary)
             }
             ForEach(comments, id: \.id) { comment in
                 commentCard(author: comment.user?.login, date: comment.createdAt, body: comment.body)
+            }
+            ForEach(pendingIssueComments) { comment in
+                commentCard(author: comment.author, body: comment.body, pending: true)
             }
             if !bundle.reviewThreads.isEmpty { threadDiscussion(bundle) }
             Divider()
@@ -955,11 +1160,19 @@ struct PullRequestDetailView: View {
         }
     }
 
-    private func commentCard(author: String?, date: Date, body: String) -> some View {
+    private func commentCard(
+        author: String?, date: Date? = nil, body: String, pending: Bool = false
+    ) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Text(author ?? "Deleted user").font(.caption.weight(.semibold))
-                Text(githubRelativeTime(date)).font(.caption2).foregroundStyle(.secondary)
+                if pending {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .help("Waiting for GitHub to include this comment in the discussion")
+                } else if let date {
+                    Text(githubRelativeTime(date)).font(.caption2).foregroundStyle(.secondary)
+                }
             }
             MarkdownText(markdown: body, bodySize: 13).textSelection(.enabled)
         }
@@ -1110,8 +1323,11 @@ struct PullRequestDetailView: View {
     }
 
     /// Hand `thread` to a chat: the local, non-archived chat already checked out on the pull
-    /// request's head branch, else a new chat in the project cut from that head. The quote lands
-    /// in that chat's composer unsent — the user reads and edits it before the agent ever runs.
+    /// request's head branch, else a new chat in the project cut from that head. The quote is
+    /// *sent*, not parked: the thread is already the instruction, so the agent starts on it the way
+    /// the "New Chat" intents do, and the transcript renders it as a pull-request card rather than
+    /// a bubble of words the user never typed (`PullRequestHandoffCard`). Reverting on that card is
+    /// what takes it back.
     ///
     /// The head-ref join is the Version tab's rule (`VersionPanelView`'s branch → chat link):
     /// exact match on `Session.branch`, archived chats excluded, and — because `sessions(for:)` is
@@ -1134,7 +1350,7 @@ struct PullRequestDetailView: View {
             let existing = await store.sessions(for: project.id)
                 .first { !$0.archived && $0.branch == pull.head.ref }
             let opened = await store.openChat(
-                existing?.id, orNewIn: project, base: GitRef(pull.head.ref), prefillDraft: quote)
+                existing?.id, orNewIn: project, base: GitRef(pull.head.ref), message: quote)
             addressingThread = false
             // The pane hostings navigate under this page; the sheet is over a chat that just
             // changed behind it, so it has to close for the handoff to be visible at all.
@@ -1143,7 +1359,9 @@ struct PullRequestDetailView: View {
     }
 
     /// The handoff prompt: where the comment sits, the diff it sits on, who said what, and the one
-    /// instruction naming the branch. Plain Markdown — it goes into a composer the user edits.
+    /// instruction naming the branch. Markdown under a `PullRequestHandoff` marker line — it is
+    /// sent as the chat's next message and renders as a card, so the header carries the facts that
+    /// card's chrome needs (which thread, which PR, who is in it).
     ///
     /// The anchor is a single line: GitHub's REST review comment carries no multi-line start, so a
     /// range comment is quoted at its last line (the line GitHub itself anchors it to) with the
@@ -1169,7 +1387,14 @@ struct PullRequestDetailView: View {
         lines.append(contentsOf: [
             "", "Address this review feedback on branch `\(pull.head.ref)`.",
         ])
-        return lines.joined(separator: "\n")
+        // Deduplicated in order: a thread is usually one person answering themselves, and the card
+        // names participants rather than counting comments.
+        var seen = Set<String>()
+        let participants = bodies.compactMap { $0.user?.login }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+        let handoff = PullRequestChatPrompt.handoff(
+            .reviewThread, pull: pull, location: location, participants: participants)
+        return handoff.prefixed(lines.joined(separator: "\n"))
     }
 
     private func postReviewComment(
@@ -1192,7 +1417,6 @@ struct PullRequestDetailView: View {
         guard succeeded else {
             return store.lastError ?? "GitHub couldn’t post this review comment."
         }
-        load()
         return nil
     }
 
@@ -1202,17 +1426,15 @@ struct PullRequestDetailView: View {
         guard succeeded else {
             return store.lastError ?? "GitHub couldn’t post this reply."
         }
-        load()
         return nil
     }
 
     private func setReviewThreadResolved(threadNodeID: String, resolved: Bool) async -> String? {
         let succeeded = await store.githubSetReviewThreadResolved(
-            root: root, threadNodeID: threadNodeID, resolved: resolved)
+            root: root, number: number, threadNodeID: threadNodeID, resolved: resolved)
         guard succeeded else {
             return store.lastError ?? "GitHub couldn’t update this thread."
         }
-        load()
         return nil
     }
 
@@ -1234,8 +1456,77 @@ struct PullRequestDetailView: View {
         }
         reviewAction = nil
         showingReviewComposer = false
-        load()
         return nil
+    }
+
+    /// Consume every publication after our cursor. Observation may coalesce a native mutation's
+    /// start and success into one view update, so reading only the latest event would lose the
+    /// optimistic row entirely.
+    private func consumePullRequestMutationEvents(through sequence: UInt64) {
+        guard let previous = lastMutationSequence else {
+            lastMutationSequence = sequence
+            return
+        }
+        let events = store.githubPullRequestMutationEvents
+            .filter { $0.sequence > previous && $0.sequence <= sequence }
+            .sorted { $0.sequence < $1.sequence }
+        lastMutationSequence = sequence
+
+        for event in events where PullRequestMutationRefreshPolicy.isRelevant(
+            event, root: root, number: number)
+        {
+            let trimmedBody = event.issueCommentBody?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            switch event.phase {
+            case .started:
+                if event.number == number, event.kind == "pr.comment",
+                   let trimmedBody, !trimmedBody.isEmpty
+                {
+                    appendPendingIssueComment(for: event, body: trimmedBody)
+                }
+            case .succeeded:
+                // An intercepted `gh` command has no started phase. If it named this PR and gave
+                // us a literal body, create the same optimistic row native actions already have.
+                if event.number == number, event.kind == "pr.comment",
+                   let trimmedBody, !trimmedBody.isEmpty
+                {
+                    appendPendingIssueComment(for: event, body: trimmedBody)
+                }
+                beginMutationCatchUp()
+            case .failed:
+                pendingIssueComments.removeAll { $0.mutationID == event.mutationID }
+            }
+        }
+    }
+
+    private func appendPendingIssueComment(
+        for event: GitHubPullRequestMutationEvent, body: String
+    ) {
+        guard !pendingIssueComments.contains(where: { $0.mutationID == event.mutationID }) else {
+            return
+        }
+        pendingIssueComments.append(PullRequestPendingIssueComment(
+            mutationID: event.mutationID,
+            body: body,
+            author: store.githubViewerLogin ?? "You",
+            startedAt: event.startedAt))
+    }
+
+    /// Refresh immediately, then back off across GitHub's observed ~30-second propagation window.
+    /// A newer action restarts the window; the existing pending rows remain and reconcile together.
+    private func beginMutationCatchUp() {
+        mutationRefreshTask?.cancel()
+        mutationRefreshTask = Task {
+            for delay in PullRequestMutationRefreshPolicy.retryDelays {
+                if delay > 0 {
+                    do { try await Task.sleep(for: .seconds(delay)) }
+                    catch { return }
+                }
+                guard !Task.isCancelled else { return }
+                load()
+            }
+            mutationRefreshTask = nil
+        }
     }
 
     private func load() {
@@ -1252,6 +1543,10 @@ struct PullRequestDetailView: View {
         do {
             let loadedBundle = try await store.githubPullRequestDetail(root: root, number: number)
             guard !Task.isCancelled, generation == loadGeneration else { return }
+            pendingIssueComments.removeAll {
+                $0.isConfirmed(
+                    by: loadedBundle.issueComments, viewerLogin: store.githubViewerLogin)
+            }
             bundle = loadedBundle
             if !editing {
                 titleDraft = loadedBundle.pullRequest.title
@@ -1264,6 +1559,19 @@ struct PullRequestDetailView: View {
         guard generation == loadGeneration else { return }
         loading = false
         loadTask = nil
+        await reloadLinkedChats()
+    }
+
+    /// Re-derive the chats on this pull request. Cheap (one database read per call, no network)
+    /// and always current, which is the point of deriving the join rather than storing it.
+    private func reloadLinkedChats() async {
+        guard let project = store.projects.first(where: { $0.rootPath == root }) else {
+            linkedChats = []
+            return
+        }
+        let sessions = await store.sessions(for: project.id)
+        linkedChats = PullRequestChatLinks.chats(
+            in: sessions, number: number, headRef: (bundle?.pullRequest ?? summary)?.head.ref)
     }
 
     private func mutate(
@@ -1274,7 +1582,6 @@ struct PullRequestDetailView: View {
         Task {
             let succeeded = await operation()
             onCompletion(succeeded)
-            load()
             working = false
         }
     }
@@ -1331,9 +1638,12 @@ enum PullRequestPresentation {
     }
 
     /// GitHub's own `mergeable_state` word, spelled out; `nil` when GitHub didn't send one (it
-    /// only computes this for the single-PR endpoint, and asynchronously at that).
+    /// only computes this for the single-PR endpoint, and asynchronously at that), or when the PR
+    /// is closed. GitHub commonly reports `unknown` for a merged PR because there is no longer a
+    /// live mergeability calculation to display.
     static func mergeableStateDescription(_ pull: GitHubPullRequest) -> String? {
-        guard let state = pull.mergeableState?.lowercased(), !state.isEmpty else { return nil }
+        guard pull.merged != true, pull.isOpen,
+              let state = pull.mergeableState?.lowercased(), !state.isEmpty else { return nil }
         switch state {
         case "clean": return "GitHub: clean — no conflicts, requirements met."
         case "dirty": return "GitHub: conflicts with the base branch."

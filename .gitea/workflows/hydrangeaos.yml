@@ -21,6 +21,19 @@ name: Build hydrangeaOS
 #   GHCR_USER / GHCR_TOKEN                    primary image-registry publisher credentials
 #   R2_ACCOUNT_ID / R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY / R2_BUCKET
 #   R2_JURISDICTION                  optional: default, eu, or fedramp
+#
+# TEMPORARY — amd64 is SKIPPED, not removed. The x86_64 legs (cargo/zig builds, mmdebstrap,
+# the agent-image build and its Playwright/Swift/parity gates) dominate wall clock on this
+# runner pool and were blocking rapid iteration, so every amd64 leg is commented out behind
+# a `SKIP-AMD64:` marker. To restore the full matrix:
+#
+#   grep -n 'SKIP-AMD64' .gitea/workflows/hydrangeaos.yml
+#
+# and uncomment each marked block (each one names exactly what it replaced). While skipped:
+# no amd64 .debs are produced, so os/repo/publish.sh writes an EMPTY dists/<channel>/main/
+# binary-amd64/Packages and r2-sync.sh's `rclone sync` of dists/ propagates that — the pool
+# objects survive (`rclone copy`), but amd64 guests see nothing installable from this channel
+# until the matrix is restored. The GHCR indexes likewise become arm64-only.
 
 on:
   push:
@@ -60,8 +73,9 @@ jobs:
     strategy:
       matrix:
         include:
-          - arch: amd64
-            target: x86_64-unknown-linux-musl
+          # SKIP-AMD64: restore this leg to build the x86_64 binaries again.
+          # - arch: amd64
+          #   target: x86_64-unknown-linux-musl
           - arch: arm64
             target: aarch64-unknown-linux-musl
     steps:
@@ -156,10 +170,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       # Two explicit downloads avoid relying on the fork's unproven pattern/merge behavior.
-      - uses: https://github.com/christopherHX/gitea-download-artifact@v4
-        with:
-          name: hydrangeaos-bin-amd64
-          path: os/dist/bin
+      # SKIP-AMD64: the binaries job publishes no hydrangeaos-bin-amd64 artifact while the
+      # amd64 leg is skipped, and downloading a missing artifact is a hard failure. Restore
+      # this download together with that leg.
+      # - uses: https://github.com/christopherHX/gitea-download-artifact@v4
+      #   with:
+      #     name: hydrangeaos-bin-amd64
+      #     path: os/dist/bin
       - uses: https://github.com/christopherHX/gitea-download-artifact@v4
         with:
           name: hydrangeaos-bin-arm64
@@ -188,7 +205,9 @@ jobs:
           chmod +x os/dist/bin/* || true
           # --require: the guest agents must exist for EVERY arch. A missing prebuilt binary otherwise
           # only warns, which is how nucleic-a11y-agent/amd64 went missing from the repo unnoticed.
-          os/packages/build-all.sh --arch arm64,amd64 --channel "$CHANNEL" \
+          # SKIP-AMD64: was `--arch arm64,amd64`. --require would (correctly) fail the job on
+          # the absent amd64 guest-agent binaries, so the arch list drops amd64 with them.
+          os/packages/build-all.sh --arch arm64 --channel "$CHANNEL" \
             --require nucleic-linux-agent,nucleic-a11y-agent
       - name: Upload packages to the Gitea Debian registry
         if: ${{ env.HAS_GITEA == 'true' }}
@@ -295,7 +314,10 @@ jobs:
       HAS_GHCR: ${{ secrets.GHCR_USER != '' && secrets.GHCR_TOKEN != '' }}
     strategy:
       matrix:
-        arch: [amd64, arm64]
+        # SKIP-AMD64: was `arch: [amd64, arm64]`. This is the expensive half of the run —
+        # mmdebstrap, the agent OCI layer, Playwright, the Swift build/test and the parity
+        # sweep all run once per arch. Restore the amd64 entry to gate x86_64 images again.
+        arch: [arm64]
     steps:
       - uses: actions/checkout@v4
       - name: Log in to GHCR
@@ -442,8 +464,11 @@ jobs:
           VER="$(cat os/VERSION)"
           for tier in base agent; do
             img="ghcr.io/blakeslee-research/hydrangeaos-${tier}"
+            # SKIP-AMD64: the source list was `"$img:$VER-amd64" "$img:$VER-arm64"`. The rootfs
+            # job pushes no $VER-amd64 tag while amd64 is skipped, and imagetools fails on a
+            # missing source, so these indexes are arm64-only until the matrix is restored.
             docker buildx imagetools create -t "$img:$VER" -t "$img:$CHANNEL" \
-              "$img:$VER-amd64" "$img:$VER-arm64"
+              "$img:$VER-arm64"
           done
 
   linux-vm:

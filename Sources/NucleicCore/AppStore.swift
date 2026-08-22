@@ -1239,6 +1239,28 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// entirely when `archivedWorktreeCleanupInterval` is nil ("Never") — no sweep, no delete.
     public var archivedWorktreeCleanupDeletesBranch: Bool = false
 
+    /// Default idle window after which an inactive chat's container rootfs clone is reclaimed.
+    public static let defaultContainerCloneRetentionInterval: TimeInterval = 6 * 60 * 60
+
+    /// Default idle window for an agent's throwaway `linux_container` box — much shorter than a
+    /// chat's own sandbox, because it holds a build tree the agent recreates in seconds and it's
+    /// where the multi-gigabyte clones actually accumulate.
+    public static let defaultScratchContainerRetentionInterval: TimeInterval = 60 * 60
+
+    /// How long a chat may sit idle before `sweepIdleContainers` deletes its container rootfs
+    /// clone, in seconds. The chat itself is untouched — the clone is a cache, and the next turn
+    /// recreates it from the sandbox image. `nil` — the "Never" choice — disables the sweep.
+    /// Archived chats get no grace period at all: their containers are torn down when they archive,
+    /// and this sweep is the backstop for the ones that slipped through.
+    public var containerCloneRetentionInterval: TimeInterval? =
+        AppStore.defaultContainerCloneRetentionInterval
+
+    /// Same, for the throwaway boxes an agent creates with `linux_container` (see
+    /// `ContainerManager.reclaimIdleClones`). `nil` disables scratch reclamation specifically;
+    /// they're still swept when their chat is archived, deleted, or falls out of the keep window.
+    public var scratchContainerRetentionInterval: TimeInterval? =
+        AppStore.defaultScratchContainerRetentionInterval
+
     /// Idle window after which a chat's *session storage* (`sessions/<id>/` — transcript, render
     /// sidecars, agent home) is compressed into a `.tar.gz` to reclaim disk, in seconds. `nil`
     /// disables the sweep — the default, because the app layer owns the policy: it pushes an
@@ -1500,6 +1522,14 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// Re-check cadence for `reconcileLocks` — a slow backstop, since release is also event-driven
     /// (a mediated merge releases immediately). Internal so tests can shorten it.
     var lockReconcileInterval: Duration = .seconds(3)
+    /// Backstop cadence for re-driving parked §17.4 release fences from the reconcile pass, and
+    /// when it last ran. Deliberately much slower than the pass itself: the fast path is the
+    /// node's `.headAdvanced`/`.lockLedgerAdvanced` pump, which clears a healthy fence the moment
+    /// the content lands. This exists for the fence that *doesn't* clear, where re-checking every
+    /// pass would spend several git spawns and a log line every few seconds indefinitely.
+    /// Internal so tests can shorten it.
+    var lockFenceRecheckInterval: TimeInterval = 30
+    private var lastLockFenceRecheck: Date?
     /// Live ship status per session, mirrored from the merge queue for the UI's status pill.
     /// Write through `setShipStatus` so the retire clock (`shippedAt`) stays in sync.
     public private(set) var shipStatuses: [SessionID: ShipStatus] = [:]
@@ -1521,10 +1551,20 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
 
     /// Quantitative Pro/Max subscription usage (rolling 5-hour + weekly windows, as
     /// percentages) from the OAuth usage endpoint — the primary source for the quota
-    /// indicator. Refreshed by `startQuotaPolling()` every hour at minute 01;
-    /// nil until the first successful fetch (and stays at the last good value if a
-    /// later fetch fails, so a transient error doesn't blank the indicator).
+    /// indicator *and* for Intelligence routing's view of the Claude lane. Refreshed by
+    /// `startQuotaPolling()` at launch, on each wake, hourly at minute 01, on a failure
+    /// backoff, and (throttled) whenever a turn reports rate-limit telemetry; nil until the
+    /// first successful fetch (and stays at the last good value if a later fetch fails, so a
+    /// transient error doesn't blank the indicator).
     public private(set) var subscriptionUsage: SubscriptionUsage?
+
+    /// Why the last usage fetch failed, or nil while it is healthy. Non-nil means the gauges
+    /// are showing stale data (or none) and the router is reading the Claude lane as
+    /// unconstrained — the state that used to be invisible behind a "Quota OK" card.
+    public private(set) var lastUsageFetchError: String?
+
+    /// When usage last landed successfully, for staleness display and diagnostics.
+    public private(set) var lastUsageSuccessAt: Date?
 
     /// Codex (ChatGPT-subscription) usage — the weekly limit the `codex` app-server reads when it
     /// starts and pushes when it changes (`account/rateLimits/updated`). The Codex counterpart to
@@ -1573,14 +1613,60 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     }
 
     private var quotaPollTask: Task<Void, Never>?
-    /// When the last usage fetch was attempted, used to throttle explicit refreshes.
+    /// When the last usage fetch was attempted, used to throttle explicit refreshes. Rolled
+    /// back on failure so the throttle can never also suppress the retry.
     private var lastUsageFetchAt: Date?
     /// Set after a 429 so we stop hammering the rate-limited endpoint until it clears.
     private var usageBackoffUntil: Date?
-    /// The Grok counterparts of the two above — tracked separately so one provider's backoff
+    /// When the poll loop should next retry usage after a failure, or nil while healthy. The
+    /// loop sleeps to whichever comes first, this or the next hourly boundary, so a failed
+    /// fetch costs seconds rather than the rest of the hour.
+    private var usageRetryAt: Date?
+    /// How long the *next* usage retry waits, escalating per consecutive failure.
+    private var usageRetryDelay: TimeInterval?
+    /// The Grok counterparts of the above — tracked separately so one provider's backoff
     /// or throttle window never suppresses the other's poll.
     private var lastGrokUsageFetchAt: Date?
     private var grokUsageBackoffUntil: Date?
+    private var grokUsageRetryAt: Date?
+    private var grokUsageRetryDelay: TimeInterval?
+    /// How long the last 429 held each endpoint off, so a *repeated* 429 escalates instead of
+    /// re-arming the same interval. Kept apart from `…RetryDelay` so the rate-limit ladder and
+    /// the transient-failure ladder can't inherit each other's position.
+    private var usageRateLimitDelay: TimeInterval?
+    private var grokUsageRateLimitDelay: TimeInterval?
+
+    /// Retry pacing for a failed quota fetch: 30s after the first failure, doubling per
+    /// consecutive failure, capped at 10 minutes. Fast enough that a launch-time blip (no
+    /// network yet, token mid-refresh) costs half a minute instead of an hour, slow enough
+    /// that a sustained outage settles to six requests an hour.
+    ///
+    /// Pure and `nonisolated` so the escalation is directly testable.
+    nonisolated static func nextQuotaRetryDelay(after current: TimeInterval?) -> TimeInterval {
+        guard let current else { return 30 }
+        return min(current * 2, 600)
+    }
+
+    /// How long to leave a rate-limited quota endpoint alone. The server's `Retry-After` wins
+    /// when it sent one — clamped to a sane range so a malformed or punitive header can't pin
+    /// the gauge for a day — otherwise a 429 escalates 5m, 10m, 20m, 30m. Escalation matters:
+    /// a constant hold turns a sustained limit into a fixed rate of futile requests that keeps
+    /// renewing the very limit it's waiting out.
+    ///
+    /// Pure and `nonisolated` so the pacing is directly testable.
+    nonisolated static func nextRateLimitBackoff(
+        after current: TimeInterval?, retryAfter: TimeInterval?
+    ) -> TimeInterval {
+        if let retryAfter, retryAfter > 0 { return min(max(retryAfter, 60), 3600) }
+        guard let current else { return 300 }
+        return min(current * 2, 1800)
+    }
+
+    /// How long to stop probing a quota endpoint that rejected our credential. Long, because
+    /// nothing this side can do fixes it — the token is dead until the user signs in again, and
+    /// `loginClaude()` clears the hold the moment they do, so this interval is only ever the
+    /// backstop for a re-login we somehow didn't observe.
+    nonisolated static let quotaUnauthorizedHold: TimeInterval = 1800
     /// And the Claude-profile counterparts, likewise independent: a rate-limited usage endpoint
     /// shouldn't stop us learning the plan tier, or vice versa.
     private var lastProfileFetchAt: Date?
@@ -1690,6 +1776,26 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// When the user last opened the feed — rows newer than this count as unread.
     public internal(set) var feedLastSeenAt: Date =
         UserDefaults.standard.object(forKey: "nucleic.feed.lastSeenAt") as? Date ?? .distantPast
+    /// The Sessions tab's sticky project order (`SidebarProjectOrder`): `ProjectSummary.rowID`s,
+    /// most-recently-active first, as last settled. Persisted so the sidebar reopens in the order
+    /// you left it rather than re-shuffling at every launch.
+    ///
+    /// It's `rowID` rather than the bare `ProjectID` for the same reason `ForEach` keys on it: a
+    /// migrated database can leave two Macs holding one id, and the origin qualifier keeps their
+    /// rows apart. Entries naming a project that's since gone are ignored when the order is
+    /// applied, so a stale or hand-edited value degrades instead of breaking the list.
+    public internal(set) var sidebarProjectOrder: [String] =
+        UserDefaults.standard.stringArray(forKey: AppStore.sidebarProjectOrderKey) ?? []
+    static let sidebarProjectOrderKey = "nucleic.sidebar.projectOrder"
+    /// Last activity per project as of the last refresh — see `projectActivity()`, which is what
+    /// fills it. Cached rather than recomputed on demand because `sessionsSidebarProjects` is read
+    /// from a view body on every frame while `projectActivity()` walks every project's chats
+    /// (peers' included); recomputing it there would put that walk on the render path. Being up to
+    /// `sidebarOrderRefreshInterval` stale costs nothing: the split it feeds is a 30-day cutoff.
+    public internal(set) var sidebarProjectActivity: [String: Date] = [:]
+    /// Rate limit for `refreshSidebarProjectOrder` on the summary-ingest path.
+    static let sidebarOrderRefreshInterval: TimeInterval = 5
+    @ObservationIgnored var lastSidebarOrderRefresh: Date = .distantPast
     /// Per-session mesh-topic subscriptions (`nucleic_subscribe_topic`) — in-memory and
     /// session-scoped by design: coordination state that dies with the session, not durable
     /// mail. Entries for gone sessions are dropped lazily at delivery.
@@ -1791,7 +1897,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     var lastGossipedRoster: MeshRosterPush?
     /// Live presence of paired peer Macs, for the Settings peers list (mesh P4).
     public internal(set) var meshPeers: [PeerClient.PeerPresence] = [] {
-        didSet { refreshOpenRemoteSessionStatus() }
+        // A peer connecting or leaving adds or removes whole projects (and their chats' activity),
+        // so the Sessions tab's order is resettled here as well as on the ingest path.
+        didSet {
+            refreshOpenRemoteSessionStatus()
+            refreshSidebarProjectOrder()
+        }
     }
     /// The Hydrangea mesh diagnostics event log (MeshDiagnostics.swift): a capped in-memory ring
     /// of structural mesh events (peer churn, presence folds, dispatch/rebalance decisions,
@@ -1867,6 +1978,67 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             }
         }
         return items.sorted { $0.name < $1.name }
+    }
+
+    /// The Sessions tab's project order: `sidebarProjects` resequenced by activity, stickily
+    /// (`SidebarProjectOrder`). Sessions-tab only — the Version tab and the New Chat composer's
+    /// picker read `sidebarProjects` directly and stay alphabetical, because those are lookup
+    /// lists where a predictable A–Z beats recency.
+    ///
+    /// Cheap enough for a view body: it reads the two cached inputs and never promotes or walks
+    /// chats. Promotions land in the baseline separately (`refreshSidebarProjectOrder`), which is
+    /// what makes the order *stick* between refreshes rather than recomputing — and possibly
+    /// reversing — under the cursor.
+    public var sessionsSidebarProjects: [ProjectSummary] {
+        SidebarProjectOrder.arrange(
+            sidebarProjects, activity: sidebarProjectActivity, order: sidebarProjectOrder,
+            now: now())
+    }
+
+    /// Last activity per project, keyed by `ProjectSummary.rowID`: the newest `updatedAt` across
+    /// the chats that project actually shows. `updatedAt` (not `lastUserMessageAt`) is the signal,
+    /// so a project stays warm while an agent is working in it — the same field Recents sorts by.
+    ///
+    /// Reads through `summaries(for:)`, so a chat folded in from a peer Mac or a Hydrangea Cloud
+    /// runner counts toward the project it's folded under, exactly as the tree renders it.
+    func projectActivity() -> [String: Date] {
+        var activity: [String: Date] = [:]
+        for project in sidebarProjects {
+            if let newest = summaries(for: project).map(\.updatedAt).max() {
+                activity[project.rowID] = newest
+            }
+        }
+        return activity
+    }
+
+    /// Recompute the Sessions tab's project baseline, persisting it only when it actually moved.
+    ///
+    /// Called wherever the inputs change — projects loaded, peers connecting or leaving, and
+    /// (throttled) as summaries stream in. Only new activity can trigger a promotion, since the
+    /// rule compares two fixed timestamps, so nothing here needs to run on a timer.
+    func refreshSidebarProjectOrder() {
+        lastSidebarOrderRefresh = now()
+        let projects = sidebarProjects
+        let activity = projectActivity()
+        // Both writes are equality-gated: this runs on the streaming-ingest path, and an
+        // unconditional assignment to an `@Observable` property would invalidate the whole
+        // sidebar every few seconds whether or not anything about it had changed.
+        if activity != sidebarProjectActivity { sidebarProjectActivity = activity }
+        let order = SidebarProjectOrder.promoting(
+            projects, activity: activity, order: sidebarProjectOrder, now: now())
+        guard order != sidebarProjectOrder else { return }
+        sidebarProjectOrder = order
+        UserDefaults.standard.set(order, forKey: Self.sidebarProjectOrderKey)
+    }
+
+    /// The summary-ingest path's throttled entry point. `upsertSummary` runs for *every* streamed
+    /// agent event, and a refresh walks every project's chats — so it's rate-limited here rather
+    /// than run inline. A promotion showing up to `sidebarOrderRefreshInterval` late is invisible;
+    /// the gap it had to clear is an hour wide.
+    private func refreshSidebarProjectOrderIfDue() {
+        guard now().timeIntervalSince(lastSidebarOrderRefresh) >= Self.sidebarOrderRefreshInterval
+        else { return }
+        refreshSidebarProjectOrder()
     }
 
     /// This Mac's id for a project as `hostID` knows it, or `nil` if we don't hold that repo.
@@ -2162,12 +2334,22 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// nothing new (a repo doesn't change every minute), so an unconditional assignment would
     /// invalidate every observing view once a minute for nothing.
     public private(set) var githubSnapshots: [String: GitHubProjectSnapshot] = [:] {
-        didSet { githubRecomputeNeedsYourReviewBadgeCount() }
+        didSet { githubRecomputeNeedsAttentionBadgeCount() }
     }
 
-    /// Cached count for the Version-tab badge. Updated only when its GitHub inputs publish, rather
-    /// than scanning every project and pull request from `RootView.body`.
-    public private(set) var needsYourReviewBadgeCount: Int = 0
+    /// Recent writes that can change an open PR detail page. Native actions emit started and
+    /// terminal phases; intercepted `gh` actions emit their terminal phase. Kept as a short event
+    /// log (rather than a single latest value) so Observation coalescing cannot make a view miss a
+    /// quick start → success transition.
+    public private(set) var githubPullRequestMutationEvents: [GitHubPullRequestMutationEvent] = []
+    public private(set) var githubPullRequestMutationSequence: UInt64 = 0
+    private let maxGitHubPullRequestMutationEvents = 80
+
+    /// Cached count for the Version-tab badge: pull requests with a concrete next action for the
+    /// signed-in user, across every local project (`VersionGrouping.requiresAttention`). Updated
+    /// only when its GitHub inputs publish, rather than scanning every project and pull request
+    /// from `RootView.body`.
+    public private(set) var needsAttentionBadgeCount: Int = 0
 
     @ObservationIgnored private var githubPollTask: Task<Void, Never>?
     @ObservationIgnored private var hasAnyGitHubToken = false
@@ -2284,7 +2466,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         root: String, number: Int, method: GitHubMergeMethod = .squash,
         commitTitle: String? = nil, commitMessage: String? = nil
     ) async -> Bool {
-        return await githubMutate(root: root, argv: ["pr", "merge", String(number)]) { service in
+        return await githubMutate(
+            root: root, argv: ["pr", "merge", String(number)], pullRequestNumber: number
+        ) { service in
             _ = try await service.mergePullRequest(
                 root: root, number: number, method: method,
                 commitTitle: commitTitle, commitMessage: commitMessage)
@@ -2293,14 +2477,18 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
 
     @discardableResult
     public func githubClosePullRequest(root: String, number: Int) async -> Bool {
-        return await githubMutate(root: root, argv: ["pr", "close", String(number)]) { service in
+        return await githubMutate(
+            root: root, argv: ["pr", "close", String(number)], pullRequestNumber: number
+        ) { service in
             _ = try await service.closePullRequest(root: root, number: number)
         }
     }
 
     @discardableResult
     public func githubReopenPullRequest(root: String, number: Int) async -> Bool {
-        return await githubMutate(root: root, argv: ["pr", "reopen", String(number)]) { service in
+        return await githubMutate(
+            root: root, argv: ["pr", "reopen", String(number)], pullRequestNumber: number
+        ) { service in
             _ = try await service.reopenPullRequest(root: root, number: number)
         }
     }
@@ -2371,7 +2559,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
 
     @discardableResult
     public func githubAddPRComment(root: String, number: Int, body: String) async -> Bool {
-        return await githubMutate(root: root, argv: ["pr", "comment", String(number)]) { service in
+        return await githubMutate(
+            root: root, argv: ["pr", "comment", String(number)],
+            pullRequestNumber: number, issueCommentBody: body
+        ) { service in
             _ = try await service.addIssueComment(root: root, number: number, body: body)
         }
     }
@@ -2385,7 +2576,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             argv: [
                 "api", "-X", "POST",
                 "repos/{owner}/{repo}/pulls/\(number)/comments",
-            ]
+            ],
+            pullRequestNumber: number,
+            pullRequestMutationKind: "pr.review-comment"
         ) { service in
             _ = try await service.createReviewComment(
                 root: root, number: number, comment: comment)
@@ -2420,7 +2613,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             argv: [
                 "api", "-X", "POST",
                 "repos/{owner}/{repo}/pulls/\(number)/comments/\(commentID)/replies",
-            ]
+            ],
+            pullRequestNumber: number,
+            pullRequestMutationKind: "pr.review-reply"
         ) { service in
             _ = try await service.replyToReviewComment(
                 root: root, number: number, commentID: commentID, body: body)
@@ -2437,7 +2632,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             argv: [
                 "api", "-X", "POST",
                 "repos/{owner}/{repo}/pulls/\(number)/reviews",
-            ]
+            ],
+            pullRequestNumber: number,
+            pullRequestMutationKind: "pr.review"
         ) { service in
             _ = try await service.submitReview(
                 root: root, number: number, event: event, body: body, comments: comments)
@@ -2446,9 +2643,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
 
     @discardableResult
     public func githubSetReviewThreadResolved(
-        root: String, threadNodeID: String, resolved: Bool
+        root: String, number: Int, threadNodeID: String, resolved: Bool
     ) async -> Bool {
-        return await githubMutate(root: root, argv: ["api", "-X", "POST", "/graphql"]) { service in
+        return await githubMutate(
+            root: root, argv: ["api", "-X", "POST", "/graphql"],
+            pullRequestNumber: number,
+            pullRequestMutationKind: resolved ? "pr.thread-resolve" : "pr.thread-unresolve"
+        ) { service in
             _ = try await service.setReviewThreadResolved(
                 root: root, threadNodeID: threadNodeID, resolved: resolved)
         }
@@ -2458,14 +2659,21 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     public func githubSetPRDraft(
         root: String, number: Int, nodeID: String? = nil, draft: Bool
     ) async -> Bool {
-        return await githubMutate(root: root, argv: ["api", "-X", "POST", "/graphql"]) { service in
+        return await githubMutate(
+            root: root, argv: ["api", "-X", "POST", "/graphql"],
+            pullRequestNumber: number,
+            pullRequestMutationKind: draft ? "pr.convert-to-draft" : "pr.ready"
+        ) { service in
             try await service.setPullRequestDraft(root: root, number: number, nodeID: nodeID, draft: draft)
         }
     }
 
     @discardableResult
     public func githubRequestReviewers(root: String, number: Int, reviewers: [String]) async -> Bool {
-        return await githubMutate(root: root, argv: ["pr", "edit", String(number)]) { service in
+        return await githubMutate(
+            root: root, argv: ["pr", "edit", String(number)],
+            pullRequestNumber: number, pullRequestMutationKind: "pr.request-reviewers"
+        ) { service in
             _ = try await service.requestReviewers(root: root, number: number, reviewers: reviewers)
         }
     }
@@ -2476,7 +2684,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     ) async -> Bool {
         return await githubMutate(
             root: root,
-            argv: ["pr", "edit", String(number), "--add-reviewer", reviewer]
+            argv: ["pr", "edit", String(number), "--add-reviewer", reviewer],
+            pullRequestNumber: number, pullRequestMutationKind: "pr.rerequest-review"
         ) { service in
             _ = try await service.rerequestReview(
                 root: root, number: number, reviewer: reviewer)
@@ -2487,7 +2696,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     public func githubUpdatePullRequest(
         root: String, number: Int, title: String? = nil, body: String? = nil, base: String? = nil
     ) async -> Bool {
-        return await githubMutate(root: root, argv: ["pr", "edit", String(number)]) { service in
+        return await githubMutate(
+            root: root, argv: ["pr", "edit", String(number)], pullRequestNumber: number
+        ) { service in
             _ = try await service.updatePullRequest(
                 root: root, number: number, title: title, body: body, base: base)
         }
@@ -2659,7 +2870,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// `refreshGitHubViewer()` succeeds, and cleared again by a failed lookup or a missing token.
     /// Lets Settings show "Signed in as <login>" without owning a `GitHubAPIClient` itself.
     public private(set) var githubViewerLogin: String? {
-        didSet { githubRecomputeNeedsYourReviewBadgeCount() }
+        didSet { githubRecomputeNeedsAttentionBadgeCount() }
     }
 
     /// Re-resolve `githubViewerLogin` from the stored token. Call from Settings' `.task` and after
@@ -2688,11 +2899,18 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         hasAnyGitHubToken = await GitHubCredentialStore.resolveToken().token != nil
     }
 
-    /// Port of the Version panel's `needsYourReview` grouping branch. `matchesLocalSession` is
-    /// deliberately false there and never participates in this first-precedence predicate.
-    private func githubRecomputeNeedsYourReviewBadgeCount() {
+    /// The Version tab's own `VersionGrouping.requiresAttention` rule, applied across every local
+    /// project — so the badge counts exactly the rows the tab's "Needs Attention" block lists.
+    /// Calling the shared rule rather than restating it is the point: this used to carry a
+    /// hand-written copy of one branch of it, and a copy is how the two came to disagree.
+    ///
+    /// `matchesLocalSession` is `false` because resolving it means an async session join that has
+    /// no business running from a `didSet`. It only ever widens `isOwn`, which is already true for
+    /// a PR the viewer authored or was assigned, so the most this can miss is a blocked PR that is
+    /// someone else's, unassigned, and checked out locally — which the tab itself still shows.
+    private func githubRecomputeNeedsAttentionBadgeCount() {
         guard let viewer = githubViewerLogin, !viewer.isEmpty else {
-            needsYourReviewBadgeCount = 0
+            needsAttentionBadgeCount = 0
             return
         }
         var total = 0
@@ -2701,17 +2919,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                   let snapshot = githubSnapshots[project.rootPath]
             else { continue }
             for pull in snapshot.openPullRequests {
-                let reviews = snapshot.reviews(forPR: pull.number)
-                let hasVerdict = (reviews?.approved ?? 0) > 0
-                    || (reviews?.changesRequested ?? 0) > 0
-                if let author = pull.user?.login,
-                   author.caseInsensitiveCompare(viewer) != .orderedSame,
-                   !(pull.draft ?? false), !(pull.merged ?? false), !hasVerdict {
-                    total += 1
-                }
+                let facts = VersionPRFacts(
+                    pull: pull,
+                    checks: snapshot.checks(forPR: pull.number),
+                    reviews: snapshot.reviews(forPR: pull.number),
+                    matchesLocalSession: false)
+                if VersionGrouping.requiresAttention(facts, viewer: viewer) { total += 1 }
             }
         }
-        needsYourReviewBadgeCount = total
+        needsAttentionBadgeCount = total
     }
 
     /// The checkout roots worth polling: every active project, de-duplicated (two projects can
@@ -2765,11 +2981,29 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// `observeGhOp`: an attempted merge that GitHub refused is worth seeing.
     @discardableResult
     private func githubMutate(
-        root: String, argv: [String], _ body: (GitHubService) async throws -> Void
+        root: String,
+        argv: [String],
+        pullRequestNumber: Int? = nil,
+        pullRequestMutationKind: String? = nil,
+        issueCommentBody: String? = nil,
+        _ body: (GitHubService) async throws -> Void
     ) async -> Bool {
         guard let service = githubService else {
             lastError = "GitHub isn't configured in this build."
             return false
+        }
+        let operation = GhCommandSummary.classify(argv: argv)
+        let mutationID = UUID()
+        let startedAt = now()
+        if pullRequestNumber != nil {
+            appendGitHubPullRequestMutationEvent(
+                mutationID: mutationID,
+                root: root,
+                number: pullRequestNumber,
+                kind: pullRequestMutationKind ?? operation?.kind ?? "api",
+                issueCommentBody: issueCommentBody,
+                phase: .started,
+                startedAt: startedAt)
         }
         var exitCode = 0
         do {
@@ -2778,6 +3012,16 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             exitCode = 1
             lastError = AppStore.githubErrorMessage(error)
         }
+        if pullRequestNumber != nil {
+            appendGitHubPullRequestMutationEvent(
+                mutationID: mutationID,
+                root: root,
+                number: pullRequestNumber,
+                kind: pullRequestMutationKind ?? operation?.kind ?? "api",
+                issueCommentBody: issueCommentBody,
+                phase: exitCode == 0 ? .succeeded : .failed,
+                startedAt: startedAt)
+        }
         githubRecordInterceptorEvent(root: root, argv: argv, exitCode: exitCode)
         // The service refreshes the affected snapshot itself on success; on failure this is the
         // last good one, which is still what should be on screen.
@@ -2785,6 +3029,36 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             githubSetSnapshot(snapshot, for: root)
         }
         return exitCode == 0
+    }
+
+    /// Publish one phase of a PR mutation. The sequence increments after insertion, so an
+    /// observing view always sees the event before it sees the cursor that announces it.
+    private func appendGitHubPullRequestMutationEvent(
+        mutationID: UUID,
+        root: String,
+        number: Int?,
+        kind: String,
+        issueCommentBody: String? = nil,
+        phase: GitHubPullRequestMutationEvent.Phase,
+        startedAt: Date
+    ) {
+        let sequence = githubPullRequestMutationSequence &+ 1
+        githubPullRequestMutationEvents.insert(
+            GitHubPullRequestMutationEvent(
+                mutationID: mutationID,
+                sequence: sequence,
+                root: root,
+                number: number,
+                kind: kind,
+                issueCommentBody: issueCommentBody,
+                phase: phase,
+                startedAt: startedAt),
+            at: 0)
+        if githubPullRequestMutationEvents.count > maxGitHubPullRequestMutationEvents {
+            githubPullRequestMutationEvents.removeLast(
+                githubPullRequestMutationEvents.count - maxGitHubPullRequestMutationEvents)
+        }
+        githubPullRequestMutationSequence = sequence
     }
 
     /// Record an API-driven GitHub mutation in the same Control activity feed the `gh` interceptor
@@ -3018,8 +3292,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         }
         #endif
         let applicationSupportRoot = transcriptsDir.deletingLastPathComponent()
-        let hydrangeaRoot = transcriptsDir.deletingLastPathComponent()
-            .appendingPathComponent("carbon", isDirectory: true)
+        // Resolved once here and reused for every path below it: the store root must be the same
+        // answer for the dispatch store, the import markers and the persistence paths, and a
+        // second probe could disagree if the disk changed underneath us mid-launch.
+        let durabilityStoreRoot = HydrangeaStoreLocation
+            .resolve(applicationSupport: applicationSupportRoot).root
+        let hydrangeaRoot = durabilityStoreRoot
             .appendingPathComponent("hydrangea", isDirectory: true)
         let primaryDispatchStore = FileMeshDispatchStore(
             directory: hydrangeaRoot.appendingPathComponent("dispatch", isDirectory: true))
@@ -3044,8 +3322,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             legacySecretStore: SecretStores.default,
             nodeSecretStore: SecretStores.default,
             persistencePaths: HydrangeaPersistencePaths(
-                durabilityStoreRoot: applicationSupportRoot.appendingPathComponent(
-                    "carbon", isDirectory: true)),
+                durabilityStoreRoot: durabilityStoreRoot),
             legacyPairedDevicesURL: applicationSupportRoot.appendingPathComponent(
                 "paired-devices.json"),
             importMarkers: importMarkers,
@@ -3106,6 +3383,23 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         await noteToOpenSession("Opening Claude sign-in in your browser…", icon: "key.fill")
         switch await claudeCredentialBroker.loginInteractively() {
         case .connected:
+            // A working credential now exists where one didn't — which is precisely the state
+            // `refreshSubscriptionUsage` gave up on, whether it stood down on `.noToken` (no
+            // retry scheduled) or on a 401 (held off for `quotaUnauthorizedHold`). This is the
+            // event both were waiting for, so clear every throttle, hold and ladder and fetch
+            // *now* rather than at the next hourly tick — the router reads the Claude lane as
+            // unconstrained until it lands.
+            lastUsageFetchAt = nil
+            usageBackoffUntil = nil
+            usageRetryAt = nil
+            usageRetryDelay = nil
+            usageRateLimitDelay = nil
+            lastProfileFetchAt = nil
+            profileBackoffUntil = nil
+            Task { [weak self] in
+                await self?.refreshSubscriptionUsage()
+                await self?.refreshClaudeProfile()
+            }
             await noteToOpenSession(
                 "Claude sign-in complete — retry your message to continue.", icon: "checkmark.seal.fill")
             await rebroadcastAgentAuthStatus()
@@ -3201,6 +3495,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         projectDescriptorCache = projectDescriptorCache.filter { projectsByID[$0.key] != nil }
         // Mesh dispatch: the held-projects set changed — refresh the presence card (debounced).
         publishRunnerPresence()
+        // A project added, archived or deleted changes the Sessions tab's order outright.
+        refreshSidebarProjectOrder()
         // Keep the background image-update checker running across reloads (idempotent).
         startImageUpdateChecksIfNeeded()
     }
@@ -3417,19 +3713,22 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let activeProjectIDs = Set(projects.map(\.id))
         // Environment lifetime follows persisted ownership, not whether the transcript happened to
         // be hydrated in this process. Moved-away tombstones are no longer owned here.
-        let active = rows.filter {
+        let owned = rows.filter {
             $0.movedToDeviceID == nil && activeProjectIDs.contains($0.projectID)
-        }.map(\.id)
+        }
+        let active = owned.map(\.id)
         // A chat that was already Done when the app last quit gets no amnesty from the restart: the
         // in-process Done reap died with the process, so drop those clones from the VM keep-list and let
         // this GC collect them. Uses the same grace as the live reaper, measured from the chat's last
         // update — without it, quitting during the grace window leaked the clone permanently, since every
         // later launch would keep re-adding it to the keep-list.
         let vmKeep = active.filter { !Self.isLongDone($0, summaries: summaries, now: now()) }
+        let containerKeep = Self.launchContainerKeepIDs(
+            owned: owned, summaries: summaries, now: now())
         // Local bindings so the structured children capture the (Sendable) actor handles.
         let containerManager = self.containerManager
         let macVMManager = self.macVMManager
-        async let containerGC: Void? = containerManager?.reconcile(activeSessions: active)
+        async let containerGC: Void? = containerManager?.reconcile(activeSessions: containerKeep)
         async let vmDiskGC: Void? = macVMManager?.reconcile(activeSessions: vmKeep)
         _ = await (containerGC, vmDiskGC)
         // Begin the background base-image asset auto-update check (cheap digest HEADs; gated on the
@@ -3941,6 +4240,35 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             KnowledgeWiring.digestProvider(resolveStore: resolveStore))
     }
 
+    /// The `nucleic_pull_request_review` bridge for a chat in `project`.
+    ///
+    /// Always built — the gate is downstream, in `SessionController`, which only puts this on a
+    /// `RunSpec` when the session actually carries a `pullRequestHandoff`. That has to be decided
+    /// per turn rather than per controller: a chat can be handed a pull request by a later message
+    /// ("Address in chat…" into an open chat), and its next turn should see the tool.
+    ///
+    /// The handoff is read at call time for the same reason, and supplies both the pull request
+    /// number and the head commit the drafts are pinned to.
+    func pullRequestReviewWiring(
+        for sessionID: SessionID, in project: Project
+    ) -> PullRequestReviewHandlers {
+        let root = project.rootPath
+        return PullRequestReviewHandlers(submit: { [weak self] review in
+            guard let self else {
+                return "Nucleic is no longer available to record this review."
+            }
+            let controller = await MainActor.run { self.controllers[sessionID] }
+            guard let handoff = await controller?.session.pullRequestHandoff else {
+                return MCPApprovalServer.pullRequestReviewUnavailableMessage
+            }
+            return await MainActor.run {
+                PendingReviewStore.shared.seed(
+                    review: review, root: root, number: handoff.number,
+                    headSHA: handoff.headSHA)
+            }
+        })
+    }
+
     // MARK: - Knowledge graph viewer
 
     /// Whether a project has a knowledge graph a human can open. Same rule as
@@ -4036,6 +4364,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             monitorEventSink: monitorEventSink(for: session.id),
             knowledgeHandlers: knowledge.handlers,
             knowledgeDigestProvider: knowledge.digest,
+            pullRequestReviewHandlers: pullRequestReviewWiring(for: session.id, in: project),
             claudeCredentialBroker: claudeCredentialBroker,
             initialHistory: events, initialPendingApprovals: pendingApprovals, now: now)
     }
@@ -4474,6 +4803,46 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// ``SessionSummary/isCompleted`` — exactly what paints the row "Done" — and the wait is dated from
     /// `updatedAt`, the last time *anything* moved in the chat. That timestamp is at or after the moment it
     /// went Done, so the measured age only ever under-counts. A chat with no summary yet reads `false`.
+    /// Which of the chats this Mac still owns keep their sandbox rootfs clone across a launch GC.
+    ///
+    /// Containers get the same Done-grace treatment as `vmKeep`, and archived chats get none at all.
+    /// Archiving tears a chat's container down, so a clone still on disk for an archived chat is
+    /// residue from a path that skipped teardown — and handing the raw owned list to the GC is what
+    /// made such a leak *permanent*, since every subsequent launch re-added the clone to the
+    /// keep-list, and launch was the only collection point there was.
+    ///
+    /// `owned` is already filtered to "not moved away, project not archived"; this adds the two
+    /// rules that decide whether a chat we still own has earned its disk.
+    nonisolated static func launchContainerKeepIDs(
+        owned: [Session], summaries: [SessionSummary], now: Date
+    ) -> [SessionID] {
+        owned
+            .filter { !$0.archived }
+            .map(\.id)
+            .filter { !isLongDone($0, summaries: summaries, now: now) }
+    }
+
+    /// Which chats keep their sandbox clone through a periodic (running-app) reclamation pass — the
+    /// idle-clock counterpart to ``launchContainerKeepIDs(owned:summaries:now:)``.
+    ///
+    /// A chat is kept when it's still ours (not moved away, project still active), not archived, and
+    /// either mid-turn, the one on screen, or touched since `cutoff`. Mid-turn and open are what a
+    /// pure timestamp rule would get wrong: a long turn that hasn't written an update yet, and a
+    /// chat the user is staring at while it waits on them.
+    nonisolated static func idleContainerKeepIDs(
+        sessions: [Session], activeProjectIDs: Set<ProjectID>, busy: Set<SessionID>,
+        openSessionID: SessionID?, cutoff: Date
+    ) -> [SessionID] {
+        sessions.filter { session in
+            guard session.movedToDeviceID == nil,
+                  activeProjectIDs.contains(session.projectID),
+                  !session.archived
+            else { return false }
+            return busy.contains(session.id) || session.id == openSessionID
+                || session.updatedAt > cutoff
+        }.map(\.id)
+    }
+
     nonisolated static func isLongDone(
         _ sessionID: SessionID, summaries: [SessionSummary], now: Date,
         grace: TimeInterval = TimeInterval(MacVMSettings.doneReapGraceSeconds)
@@ -4905,7 +5274,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             try await database.saveProject(project)
             await loadProjects()
             if archived { autoshipPRSuggestions.removeAll(projectID: id) }
-            githubRecomputeNeedsYourReviewBadgeCount()
+            githubRecomputeNeedsAttentionBadgeCount()
             // The active-project set changed, and the session list only covers active
             // projects — push the refreshed list so viewers drop (or regain) this
             // project's sessions without waiting for a reconnect.
@@ -5003,7 +5372,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 }
             }
             await loadProjects()
-            githubRecomputeNeedsYourReviewBadgeCount()
+            githubRecomputeNeedsAttentionBadgeCount()
         } catch {
             lastError = "Delete project failed: \(error)"
         }
@@ -5434,57 +5803,55 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         return await newSession(in: project)
     }
 
-    /// Composer text parked for a chat, keyed by session and delivered exactly once — the single
-    /// mechanism for putting words into a chat's composer *from outside that chat*. The session
-    /// view takes it when the chat opens and appends it to whatever is already in the field (the
-    /// same join the prompt stash uses). Deliberately a handoff and never a send: the agent does
-    /// not run until the user reads the prompt and hits send.
-    ///
-    /// In-memory only. A draft nobody collects is a prompt the user never saw and dies with the
-    /// app; the stash (⬇︎) is where a prompt goes to be kept.
-    public private(set) var pendingComposerDrafts: [SessionID: String] = [:]
-
-    /// The draft waiting for `sessionID` without consuming it — how the session view knows there
-    /// is something to take.
-    public func pendingComposerDraft(for sessionID: SessionID) -> String? {
-        pendingComposerDrafts[sessionID]
-    }
-
-    /// Take the parked draft for `sessionID`. Delivered once: a second caller gets `nil`.
-    public func takePendingComposerDraft(for sessionID: SessionID) -> String? {
-        pendingComposerDrafts.removeValue(forKey: sessionID)
-    }
-
-    /// Show a chat with `prefillDraft` waiting in its composer: `existing` when one is already on
-    /// the branch, otherwise a fresh idle chat in `project` cut from `base`.
+    /// Show a chat and send it `message`: `existing` when one is already on the branch, otherwise a
+    /// fresh chat in `project` cut from `base` whose opening turn is that message.
     ///
     /// The one verb behind "Address in chat…" on a pull-request review thread — the existing chat
-    /// on the PR's head branch, or a new one branched from that head. The draft is parked *before*
-    /// the selection moves so the composer already has it on its first frame. A creation failure
-    /// leaves the pane where it was and reports through `lastError`.
+    /// on the PR's head branch, or a new one branched from that head. The message is *sent*, not
+    /// parked in the composer: the handoff is itself the instruction, so it starts a turn exactly
+    /// as `newChatForPullRequest`'s generated prompts do, and the transcript renders it as a card
+    /// rather than as words the user appears to have typed. A creation failure leaves the pane
+    /// where it was and reports through `lastError`.
     ///
     /// Named `openChat` rather than `openSession` so it can't be read as a call form of the
     /// `openSession` *property* two hundred lines up.
     @discardableResult
     public func openChat(
         _ existing: SessionID?, orNewIn project: Project? = nil, base: GitRef? = nil,
-        prefillDraft: String
+        message: String
     ) async -> SessionID? {
         if let existing {
-            pendingComposerDrafts[existing] = prefillDraft
+            // Reveal first: the send may queue behind a turn already running in that chat, and the
+            // user should be watching the chat it lands in either way.
             openSessionID = existing
+            await recordPullRequestHandoff(in: existing, from: message)
+            await sendToSession(existing, message)
             return existing
         }
         guard let project else { return nil }
         do {
+            // `onRegistered` fires as soon as the chat is real and *before* its opening turn is
+            // prepared, so the pane shows it while the worktree is still being cut.
             let id = try await createSession(
-                in: project, title: RandomName.generate(), base: base)
-            pendingComposerDrafts[id] = prefillDraft
-            openSessionID = id
+                in: project, title: RandomName.generate(), prompt: message, base: base,
+                onRegistered: { [weak self] id in self?.openSessionID = id })
             return id
         } catch {
             lastError = "New session failed: \(error)"
             return nil
+        }
+    }
+
+    /// Record the pull-request handoff an outgoing message carries, if it carries one.
+    ///
+    /// Only needed for a message sent into a chat that *already exists* — "Address in chat…" picking
+    /// an open chat. A brand-new chat gets its handoff at creation, from the same marker, before its
+    /// first turn starts. A message with no marker (every ordinary one) leaves the chat alone, so a
+    /// chat that was opened for a pull request keeps that identity across later turns.
+    private func recordPullRequestHandoff(in sessionID: SessionID, from message: String) async {
+        guard let handoff = PullRequestHandoff.split(message)?.handoff else { return }
+        await mutateSession(sessionID) { controller in
+            await controller.setPullRequestHandoff(handoff)
         }
     }
 
@@ -5724,9 +6091,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         await branchNames(in: project, sort: nil)
     }
 
-    /// Local branches with the most recently committed-to first — the order the Version tab's
-    /// branch list folds against, so the handful it keeps while collapsed is "what I've been
-    /// working on" rather than whatever happens to sort first by name.
+    /// Local branches, most recently committed-to first — the order the Version tab lists a
+    /// project's branches in. A separate entry point from the unsorted `branches(in:)`, which feeds
+    /// the new-chat base-branch picker and `SessionDetailView` and must not be reordered.
     public func branchesByRecency(in project: Project) async -> [String] {
         await branchNames(in: project, sort: "-committerdate")
     }
@@ -7308,9 +7675,18 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 .joined(separator: "|")
             if contentionNoteSignatures[sessionID] != signature {
                 contentionNoteSignatures[sessionID] = signature
+                // No holder at all means nothing is *holding* the file — it's a §17.4 release
+                // fence: the release is published, but this device hasn't confirmed it has the
+                // landed content. `holderList`'s "another active chat" fallback sent the user
+                // hunting for a chat that doesn't exist, and for a File Locks card that (having
+                // no holder) is never drawn.
+                let blocker =
+                    holders.isEmpty
+                    ? "the landed version is still syncing to this device"
+                    : "held by \(Self.holderList(holders))"
                 await requester.note(
-                    "Waiting for access to \(Self.lockPathList(candidateFiles)) — held by "
-                        + "\(Self.holderList(holders)). Resumes automatically when that work lands; "
+                    "Waiting for access to \(Self.lockPathList(candidateFiles)) — \(blocker). "
+                        + "Resumes automatically when that work lands; "
                         + "the Control panel's File Locks section can release it manually.",
                     icon: "hourglass")
             }
@@ -8232,6 +8608,18 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     }
 
     private func reconcileLocks() async {
+        // Re-drive the §17.4 release fences first. Until this, the ONLY things that re-checked a
+        // parked fence were the node's producer start and a `.headAdvanced`/`.lockLedgerAdvanced`
+        // fold — so a fence that failed its inline check, on a device whose heads then went quiet,
+        // stayed parked indefinitely and blocked the path with no holder to show for it. This is
+        // its own slow backstop cadence (see `lockFenceRecheckInterval`), and it is free when
+        // nothing is fenced (`recheckFences` returns immediately on an empty table).
+        if lastLockFenceRecheck.map({ now().timeIntervalSince($0) >= lockFenceRecheckInterval })
+            ?? true
+        {
+            lastLockFenceRecheck = now()
+            await lockManager.recheckFences()
+        }
         for sid in await lockManager.sessionsHoldingLocks() {
             // Wire-arbitrated sessions (§17.5) hold locks HERE (this host is their authority)
             // but run — and land — on their own host, which detects the landing and proxies
@@ -8487,16 +8875,36 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// the API — in the Control activity feed, including failed attempts (a non-zero exit is itself
     /// worth surfacing). Reads (list/view/status) classify to nil and are skipped. No-op outside
     /// Nucleic Control. Unlike git ops there is no local lock/ship side effect: a remote PR merge
-    /// doesn't land local content, so this purely observes.
+    /// doesn't land local content. Successful writes notify open PR surfaces and refresh the
+    /// repository snapshot so the UI can catch up without waiting for its periodic poll.
     public func observeGhOp(sessionID: SessionID, argv: [String], exitCode: Int) async {
         guard let op = GhCommandSummary.classify(argv: argv) else { return }
         guard let controller = controllers[sessionID] else { return }
         let session = await controller.snapshot.session
-        guard projectsByID[session.projectID]?.isNucleicControlled == true else { return }
+        guard let project = projectsByID[session.projectID], project.isNucleicControlled else {
+            return
+        }
+        let observedAt = now()
         let event = GitInterceptorEvent(
             sessionID: sessionID, sessionTitle: session.title, tool: .gh, kind: op.kind,
-            label: op.label, symbol: op.symbol, isMerge: op.isMerge, exitCode: exitCode, at: now())
+            label: op.label, symbol: op.symbol, isMerge: op.isMerge, exitCode: exitCode,
+            at: observedAt)
         appendInterceptorEvent(event)
+        guard exitCode == 0 else { return }
+
+        // The shim reports only after `gh` exits, so there is no honest `.started` phase here.
+        // A numberless PR command or write through `gh api` remains repo-wide: an open detail page
+        // should still refresh rather than waiting for the minute poll merely because the command
+        // inferred its PR from the branch or encoded it in an arbitrary endpoint.
+        appendGitHubPullRequestMutationEvent(
+            mutationID: UUID(),
+            root: project.rootPath,
+            number: op.pullRequestNumber,
+            kind: op.kind,
+            issueCommentBody: op.issueCommentBody,
+            phase: .succeeded,
+            startedAt: observedAt)
+        await refreshGitHub(root: project.rootPath)
     }
 
     /// Append an interceptor-observed git op to the Control activity feed — newest-first, capped.
@@ -8968,7 +9376,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     public func forceReleaseLocks(_ sessionID: SessionID) async {
         lockLog.notice("LOCKTRACE manual releaseAll session=\(sessionID.rawValue, privacy: .public)")
         // Unfenced by design (the manual escape hatch), routed to the authority when the
-        // session's locks live on another host (§17.5).
+        // session's locks live on another host (§17.5). Unfenced also means this clears any
+        // §17.4 release fence the session left parked — the case where it holds nothing at all
+        // and the *fence* is what's blocking, which the button previously could not reach.
         await publishLockRelease(sessionID, paths: nil, requiredHeads: [])
     }
 
@@ -10298,6 +10708,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // it also steers update-on-grant, which reconciles against the ship target (§4.5).
             shipBranch: shipBranch,
             hydrangeaOriginDeviceID: hydrangeaOriginDeviceID,
+            // A chat opened *for* a pull request says so in its opening message's marker (the same
+            // one the transcript renders as a handoff card). Read here rather than after the fact
+            // so it is in place before the first turn starts: it supplies that turn's briefing and
+            // decides whether the run sees `nucleic_pull_request_review` at all.
+            pullRequestHandoff: PullRequestHandoff.split(trimmedPrompt)?.handoff,
             createdAt: now(), updatedAt: now())
 
         // Supervisor-side Orchestra channel: spawn workers, then drive them with supervise/reply.
@@ -10383,6 +10798,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             monitorEventSink: monitorEventSink(for: sessionID),
             knowledgeHandlers: knowledge.handlers,
             knowledgeDigestProvider: knowledge.digest,
+            pullRequestReviewHandlers: pullRequestReviewWiring(for: sessionID, in: project),
             claudeCredentialBroker: claudeCredentialBroker, now: now)
         controllers[sessionID] = controller
         sessionsCreatedThisRun.insert(sessionID)  // all its tool groups are live, never "history"
@@ -10549,6 +10965,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// supervisor's locks cover — the pre-scope behavior, kept so a supervisor that names no `files`
     /// still gets working workers rather than paralyzed ones.
     private var orchestraWorkerScopes: [SessionID: [OrchestraFileScope]] = [:]
+
+    /// The supervisor channel each live spawned worker reports to, keyed by WORKER session id — the
+    /// worker-side view of `orchestraCoordinators`, which is keyed by supervisor. It exists for the
+    /// one path that holds a worker id and nothing else: the `nucleic_monitor` sink waking a worker
+    /// whose watch just fired, which has to move it off "monitoring" before its turn starts. Set and
+    /// cleared alongside `orchestraWorkerScopes`, so it never outlives the run.
+    private var orchestraWorkerChannels: [SessionID: OrchestraWorkerCoordinator] = [:]
 
     /// The session that OWNS the file locks for edits made by `sessionID` (LOCKING §11.1).
     ///
@@ -10822,6 +11245,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // outstanding, so waiting on its sequence does not return after only the first step; the
         // queued mark is what keeps the UI from reporting an unstarted worker as working.
         orchestraWorkerScopes[workerID] = request.files
+        orchestraWorkerChannels[workerID] = coordinator
         orchestraQueuedWorkers.insert(workerID)
         await coordinator.register(
             workerID: workerID, task: request.task, batch: request.batch)
@@ -10942,6 +11366,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let briefedPrompt = briefing.isEmpty ? prompt : "\(briefing)\n\n\(prompt)"
         let coordinator = orchestraCoordinator(for: parent.id)
         orchestraWorkerScopes[workerID] = request.files
+        orchestraWorkerChannels[workerID] = coordinator
         // A re-bound worker parks on the same cap as a fresh one, and its session still carries the
         // *previous* turn's settled status until `sendInput` lands — so until it holds a slot it is
         // queued, not working (and not done either).
@@ -11139,6 +11564,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // The scope outlives nothing: once the worker's run is over it can't edit again, and a
             // stale entry would only refuse edits for a session id that no longer writes.
             orchestraWorkerScopes[workerID] = nil
+            orchestraWorkerChannels[workerID] = nil
             // Belt and braces for the paths that never reach `start` below (a cancelled park, an
             // early return): a worker that will never run must not be left described as queued.
             orchestraQueuedWorkers.remove(workerID)
@@ -11160,10 +11586,19 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // If the supervisor's run ends mid-turn, interrupt the worker: its result has nowhere to go,
         // so running on only burns tokens and the slot. The worker session survives (interrupted,
         // visible in the sidebar) for the user to inspect or resume.
+        //
+        // `joinSettled` — not `join` — because a turn that ended with a `nucleic_monitor` watch armed
+        // is not this worker's answer: it stopped in order to be woken when the watch fires, and what
+        // it was told to wait for lands in that later turn. Reporting there would give the supervisor
+        // a "done" written before the work, and in a sequence would start the next step on it. The
+        // worker stays outstanding — and, on its supervisor's channel, explicitly *monitoring* rather
+        // than working — until a turn ends with nothing armed.
         await withTaskCancellationHandler {
-            await controller.join()
+            _ = await controller.joinSettled {
+                await coordinator.setMonitoring(workerID: workerID, true)
+            }
         } onCancel: {
-            Task { await controller.interrupt() }
+            Task { await controller.cancelWorkerRun() }
         }
         let snapshot = await controller.snapshot
         let events = await controller.transcriptSoFar()
@@ -11217,6 +11652,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         defer {
             orchestraWorkerRunTasks[workerID] = nil
             orchestraWorkerScopes[workerID] = nil
+            orchestraWorkerChannels[workerID] = nil
             orchestraQueuedWorkers.remove(workerID)
         }
         guard await acquireOrchestraWorkerSlot() else {
@@ -11234,10 +11670,14 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 workerID: workerID, message: "Worker could not resume: \(error)")
             return
         }
+        // Same background-wait rule as a fresh worker: a recovered turn that arms a watch is still
+        // mid-answer, so follow it rather than report the pause as its result.
         await withTaskCancellationHandler {
-            await controller.join()
+            _ = await controller.joinSettled {
+                await coordinator.setMonitoring(workerID: workerID, true)
+            }
         } onCancel: {
-            Task { await controller.interrupt() }
+            Task { await controller.cancelWorkerRun() }
         }
         let snapshot = await controller.snapshot
         let events = await controller.transcriptSoFar().filter { $0.seq > baselineSeq }
@@ -11321,10 +11761,14 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         await controller.start(prompt: AgentInput(text: prompt))
         // Block until the worker's turn ends. If the parent's run ends first, our handler task is
         // cancelled — interrupt the worker rather than run on for a report nobody will read.
+        //
+        // A turn that ends with a `nucleic_monitor` watch armed doesn't end the wait: the worker
+        // stopped to be re-invoked when the watch fires, so its answer is still being written. This
+        // call returns what the worker means to say, not the pause it took to say it.
         await withTaskCancellationHandler {
-            await controller.join()
+            _ = await controller.joinSettled()
         } onCancel: {
-            Task { await controller.interrupt() }
+            Task { await controller.cancelWorkerRun() }
         }
         let snapshot = await controller.snapshot
         let events = await controller.transcriptSoFar()
@@ -12494,32 +12938,60 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
 
     /// Begin polling the Pro/Max subscription usage endpoint into `subscriptionUsage`, and
     /// grok's credit-balance endpoint into `grokUsage` (idempotent — the app calls it once at
-    /// launch). Queries once per wall-clock hour at minute 01. Recomputing the next boundary on
-    /// every pass keeps the schedule aligned after a delayed fetch or system sleep instead of
-    /// drifting by one hour from wake time. Both providers are polled on the same tick and each
-    /// tolerates its own failure, so a logged-out provider never stalls the other's gauge. The
-    /// Claude plan tier rides the same tick (it changes on the order of months, so it needs no
-    /// timer of its own) to tell Intelligence routing what those percentages are percentages of.
+    /// launch). Fetches **immediately**, then once per wall-clock hour at minute 01 — or sooner
+    /// when a failed fetch has a retry pending. Recomputing the next boundary on every pass keeps
+    /// the schedule aligned after a delayed fetch or system sleep instead of drifting by one hour
+    /// from wake time. Both providers are polled on the same tick and each tolerates its own
+    /// failure, so a logged-out provider never stalls the other's gauge. The Claude plan tier
+    /// rides the same tick (it changes on the order of months, so it needs no timer of its own)
+    /// to tell Intelligence routing what those percentages are percentages of.
+    ///
+    /// The first fetch is not deferred to the boundary because quota is a *routing input*, not
+    /// just a gauge: until it lands, `intelligenceRoutingLimits` reads the Claude lane as
+    /// entirely unconstrained. Waiting a median half hour for that at every launch (and every
+    /// update relaunch) is the bug this shape exists to prevent.
+    ///
+    /// There is deliberately no "skip a stale occurrence" guard. A sleeping Mac resumes well
+    /// after its missed boundary, and that wake is precisely when the cached reading is most
+    /// stale — skipping it cost a full hour per wake. `refreshSubscriptionUsage`'s own
+    /// `minInterval` throttle is what keeps the endpoint from being hammered.
     public func startQuotaPolling() {
         guard quotaPollTask == nil else { return }
         quotaPollTask = Task { [weak self] in
             while !Task.isCancelled {
-                let now = Date()
-                let scheduledDate = Self.nextQuotaPollDate(after: now)
-                let delay = scheduledDate.timeIntervalSince(now)
-                do { try await Task.sleep(for: .seconds(max(0, delay))) }
-                catch { return }
+                await self?.pollQuotaOnce()
                 guard !Task.isCancelled else { return }
-                // A sleeping Mac can resume well after a missed boundary. Skip that stale
-                // occurrence so every actual request still lands during a minute-01 window.
-                let wokeAt = Date()
-                guard wokeAt >= scheduledDate,
-                      wokeAt < scheduledDate.addingTimeInterval(60) else { continue }
-                await self?.refreshSubscriptionUsage()
-                await self?.refreshClaudeProfile()
-                await self?.refreshGrokUsage()
+                guard let delay = await self?.nextQuotaPollDelay() else { return }
+                do { try await Task.sleep(for: .seconds(delay)) }
+                catch { return }
             }
         }
+    }
+
+    /// One pass of the quota poll. A provider whose retry has come due bypasses the per-call
+    /// throttle: this attempt *is* the retry the loop woke up for, and a 30s retry landing inside
+    /// the 90s window would otherwise be dropped silently and slide to the hourly boundary —
+    /// reintroducing, in a smaller form, the hour-long blind spot this whole path exists to close.
+    /// The throttle still does its real job, which is coalescing the unscheduled refreshes that
+    /// per-turn rate-limit telemetry fires.
+    private func pollQuotaOnce() async {
+        let now = Date()
+        let usageRetryDue = usageRetryAt.map { $0 <= now } ?? false
+        let grokRetryDue = grokUsageRetryAt.map { $0 <= now } ?? false
+        await refreshSubscriptionUsage(minInterval: usageRetryDue ? 0 : 90)
+        await refreshClaudeProfile()
+        await refreshGrokUsage(minInterval: grokRetryDue ? 0 : 90)
+    }
+
+    /// How long the poll loop sleeps before its next pass: to the next minute-01 boundary, or to
+    /// the soonest pending failure retry if one falls earlier. Floored at a second so a retry
+    /// time already in the past can't spin the loop.
+    private func nextQuotaPollDelay() -> TimeInterval {
+        let now = Date()
+        let boundary = Self.nextQuotaPollDate(after: now)
+        let soonest = [boundary, usageRetryAt, grokUsageRetryAt]
+            .compactMap { $0 }.min() ?? boundary
+        return max(1, soonest.timeIntervalSince(now))
     }
 
     /// The first minute-01 boundary strictly after `date` in the current calendar.
@@ -12693,6 +13165,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 await self?.sweepCompressibleSessionStorage()
                 // …and retention over archived chats' data (a month at the shortest, opt-in).
                 await self?.sweepExpiredSessionData()
+                // …and reclaiming container rootfs clones, whose only other collection point is
+                // launch — so without this a Mac left open for a week frees nothing.
+                await self?.sweepIdleContainers()
                 try? await Task.sleep(for: self?.autoArchiveSweepInterval ?? .seconds(60))
             }
         }
@@ -12806,6 +13281,40 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             do { try await worktrees.reclaim(worktree, in: project, deletingBranch: deletesBranch) }
             catch { /* best-effort — leave it for the next sweep */ }
         }
+    }
+
+    /// One container-clone reclamation pass. A sandbox's rootfs clone is a multi-gigabyte cache: the
+    /// next turn recreates it from the image, so a chat nobody has touched in
+    /// `containerCloneRetentionInterval` doesn't need to keep paying for one. Until this existed the
+    /// *only* thing that ever collected a clone teardown had missed was launch reconcile, so a Mac
+    /// left open for a week reclaimed nothing at all and the misses accumulated.
+    ///
+    /// The keep-list rule lives in ``idleContainerKeepIDs(sessions:activeProjectIDs:busy:openSessionID:cutoff:)``.
+    /// The agent's throwaway `linux_container` boxes run on their own, much shorter clock inside
+    /// `ContainerManager.reclaimIdleClones` — they're where the disk actually goes.
+    ///
+    /// Candidates come from `database.loadAllSessions()` rather than `persistedSessionRecords` for
+    /// the reason `sweepArchivedWorktrees` documents: a session whose project was archived drops out
+    /// of that map and would otherwise be unreachable here forever.
+    ///
+    /// Setting both retention intervals to "Never" opts out entirely. Setting only the clone
+    /// interval to "Never" still lets scratch reclamation run and still collects residue left by an
+    /// archived or moved-away chat — "Never" means "don't reclaim a live chat's sandbox because it
+    /// went quiet", not "never free anything".
+    func sweepIdleContainers() async {
+        guard containerCloneRetentionInterval != nil || scratchContainerRetentionInterval != nil,
+              let containerManager
+        else { return }
+        let cutoff =
+            containerCloneRetentionInterval.map { now().addingTimeInterval(-$0) } ?? .distantPast
+        let activeProjectIDs = Set(projects.map(\.id))
+        let busy = Set(summaries.filter { $0.status.hasTurnInFlight }.map(\.id))
+        let allSessions = (try? await database.loadAllSessions()) ?? []
+        let keep = Self.idleContainerKeepIDs(
+            sessions: allSessions, activeProjectIDs: activeProjectIDs, busy: busy,
+            openSessionID: openSessionID, cutoff: cutoff)
+        await containerManager.reclaimIdleClones(
+            keepSessions: keep, scratchIdleRetention: scratchContainerRetentionInterval)
     }
 
     /// Archive listing itself decompresses the gzip stream, so bound both discovery and mutation.
@@ -13013,16 +13522,30 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     }
 
     /// Fetch subscription usage once, subject to throttling. Skips if a fetch ran within
-    /// `minInterval` (coalesces the per-turn refreshes that parallel sessions fire) or if
-    /// we're in a post-429 backoff. On a 429 it backs off for 5 minutes; any other
-    /// failure (logged out, offline, token expired, endpoint change) just leaves the last
-    /// good value in place. Nucleic refreshes the subscription token itself through the credential
-    /// broker before each fetch, so usage self-heals across token expiry without waiting on a
-    /// session turn or the external CLI.
+    /// `minInterval` (coalescing the per-turn refreshes that parallel sessions fire from
+    /// `rate_limit_event` telemetry) or if we're in a post-429 backoff.
+    ///
+    /// A failure never blanks the gauge — the last good value stands — but it is no longer
+    /// silent or terminal: every failure is logged and schedules an escalating retry
+    /// (`nextQuotaRetryDelay`) that the poll loop honors, and `lastUsageFetchAt` is rolled back
+    /// so the throttle can't suppress that retry. This matters beyond the card: with no usage,
+    /// `intelligenceRoutingLimits` reports the Claude lane as unconstrained, so a quota that
+    /// never arrives silently mis-routes rather than merely under-displaying.
+    ///
+    /// Two failures deliberately leave that ladder: a 429 holds off for `Retry-After` (or an
+    /// escalating interval), and a 401/403 holds off until re-login. Both set `usageBackoffUntil`
+    /// rather than a retry time, because that gate covers *every* entry point — including the
+    /// per-turn `rate_limit_event` refresh — and a ladder is the wrong response to a failure that
+    /// retrying can only deepen.
+    ///
+    /// Nucleic refreshes the subscription token itself through the credential broker before each
+    /// fetch, so usage self-heals across token expiry without waiting on a session turn or the
+    /// external CLI.
     public func refreshSubscriptionUsage(minInterval: TimeInterval = 90) async {
         let now = Date()
         if let backoff = usageBackoffUntil, now < backoff { return }
         if let last = lastUsageFetchAt, now.timeIntervalSince(last) < minInterval { return }
+        let previousAttemptAt = lastUsageFetchAt
         lastUsageFetchAt = now
         do {
             let before = subscriptionUsage
@@ -13034,6 +13557,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 subscriptionUsage = try await SubscriptionUsageFetcher.fetch()
             }
             usageBackoffUntil = nil
+            usageRetryAt = nil
+            usageRetryDelay = nil
+            usageRateLimitDelay = nil
+            lastUsageSuccessAt = Date()
+            // Log the recovery only on the transition, so a healthy hourly poll stays quiet.
+            if lastUsageFetchError != nil {
+                quotaLog.notice("claude usage recovered after failure")
+                lastUsageFetchError = nil
+            }
             // Paired phones mirror these gauges off the dashboard; re-push on change only,
             // so the steady-state poll doesn't re-send an identical hourly snapshot.
             if subscriptionUsage != before {
@@ -13044,8 +13576,59 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 refreshRemoteIntelligenceCatalog()
             }
         } catch {
-            if case SubscriptionUsageError.http(429) = error {
-                usageBackoffUntil = now.addingTimeInterval(300)
+            // Don't let the success-path throttle stand in for a failed attempt: restoring the
+            // previous stamp lets the scheduled retry actually run.
+            lastUsageFetchAt = previousAttemptAt
+            let summary = (error as? SubscriptionUsageError)?.summary ?? "\(error)"
+            lastUsageFetchError = summary
+            switch error {
+            case SubscriptionUsageError.rateLimited(let retryAfter):
+                // Rate-limited on the *usage* endpoint. Hold it off rather than escalating into
+                // it, and let the backoff double as the retry time.
+                let hold = Self.nextRateLimitBackoff(
+                    after: usageRateLimitDelay, retryAfter: retryAfter)
+                usageRateLimitDelay = hold
+                usageBackoffUntil = now.addingTimeInterval(hold)
+                usageRetryAt = now.addingTimeInterval(hold)
+                usageRetryDelay = nil
+                quotaLog.notice("""
+                    claude usage fetch rate-limited\
+                    \(retryAfter == nil ? "" : " (Retry-After honored)", privacy: .public); \
+                    retrying in \(Int(hold), privacy: .public)s \
+                    (gauge and routing hold last value)
+                    """)
+            case let usageError as SubscriptionUsageError where usageError.isUnauthorized:
+                // The credential was rejected, so this is an auth state, not a fault to retry
+                // through. Retrying is actively harmful here: the same dead token re-fired on the
+                // transient ladder is what turns a 401 into a 429, after which the *rate limit*
+                // becomes the visible error and hides the expired sign-in that actually caused it.
+                // Hold the endpoint off — which gates the per-turn telemetry refresh too, not just
+                // the poll loop — and let `loginClaude()` clear the hold when the user signs in.
+                usageBackoffUntil = now.addingTimeInterval(Self.quotaUnauthorizedHold)
+                usageRetryAt = nil
+                usageRetryDelay = nil
+                quotaLog.notice("""
+                    claude usage unauthorized: \(summary, privacy: .public); \
+                    not retrying until re-login (gauge and routing hold last value)
+                    """)
+            case SubscriptionUsageError.noToken:
+                // A configuration state, not a transient fault: no subscription credential exists
+                // (logged out, or billing through an API key). Fast retries would never find one.
+                // The hourly poll still runs, and `loginClaude()` kicks a refresh the moment a
+                // credential does appear.
+                usageRetryAt = nil
+                usageRetryDelay = nil
+                quotaLog.notice("claude usage unavailable: \(summary, privacy: .public)")
+            default:
+                let delay = Self.nextQuotaRetryDelay(after: usageRetryDelay)
+                usageRetryDelay = delay
+                usageRetryAt = now.addingTimeInterval(delay)
+                quotaLog.notice(
+                    """
+                    claude usage fetch failed: \(summary, privacy: .public); \
+                    retrying in \(Int(delay), privacy: .public)s \
+                    (gauge and routing hold last value)
+                    """)
             }
         }
     }
@@ -13070,34 +13653,81 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             profileBackoffUntil = nil
             // A tier change reweighs every in-band routing choice, so the rail has to re-resolve.
             if claudeProfile != before { refreshRemoteIntelligenceCatalog() }
-        } catch {
-            if case SubscriptionUsageError.http(429) = error {
-                profileBackoffUntil = now.addingTimeInterval(300)
+        } catch let error as SubscriptionUsageError {
+            // Same holds as usage, for the same reason: profile rides the *same* poll tick and the
+            // same token, so an un-held profile fetch keeps an expired credential knocking on the
+            // OAuth endpoints even while usage is correctly standing down — enough on its own to
+            // keep drawing the 429 that usage is waiting out.
+            switch error {
+            case .rateLimited(let retryAfter):
+                profileBackoffUntil = now.addingTimeInterval(
+                    Self.nextRateLimitBackoff(after: nil, retryAfter: retryAfter))
+            case _ where error.isUnauthorized:
+                profileBackoffUntil = now.addingTimeInterval(Self.quotaUnauthorizedHold)
+            default:
+                break
             }
+        } catch {
+            // Non-`SubscriptionUsageError` (transport) failures leave the last known plan in place;
+            // the half-hourly throttle is already the right pacing for a value that moves monthly.
         }
     }
 
-    /// Fetch Grok credit usage once, subject to the same throttling and post-429 backoff as
-    /// `refreshSubscriptionUsage` (with its own independent state). Grok reports no quota on its
-    /// stream, so polling this endpoint is the only way the gauge ever fills. Any failure — not
-    /// logged in, an API-key account with no credit allowance, offline, endpoint change — just
-    /// leaves the last good value in place, so the card never blanks on a transient error.
+    /// Fetch Grok credit usage once, subject to the same throttling, post-429 backoff and
+    /// escalating failure retry as `refreshSubscriptionUsage` (with its own independent state).
+    /// Grok reports no quota on its stream, so polling this endpoint is the only way the gauge
+    /// ever fills — and, as with Claude, a missing snapshot reads to the router as an
+    /// unconstrained lane. Any failure leaves the last good value in place, so the card never
+    /// blanks on a transient error. `.noToken` is treated as configuration rather than fault:
+    /// most installs have no Grok credential at all, and no amount of retrying invents one.
     public func refreshGrokUsage(minInterval: TimeInterval = 90) async {
         let now = Date()
         if let backoff = grokUsageBackoffUntil, now < backoff { return }
         if let last = lastGrokUsageFetchAt, now.timeIntervalSince(last) < minInterval { return }
+        let previousAttemptAt = lastGrokUsageFetchAt
         lastGrokUsageFetchAt = now
         do {
             let before = grokUsage
             grokUsage = try await GrokUsageFetcher.fetch()
             grokUsageBackoffUntil = nil
+            grokUsageRetryAt = nil
+            grokUsageRetryDelay = nil
+            grokUsageRateLimitDelay = nil
             if grokUsage != before {
                 broadcast(.dashboard(await dashboardSnapshot()))
                 refreshRemoteIntelligenceCatalog()
             }
         } catch {
-            if case GrokUsageError.http(429) = error {
-                grokUsageBackoffUntil = now.addingTimeInterval(300)
+            lastGrokUsageFetchAt = previousAttemptAt
+            switch error {
+            case GrokUsageError.http(429):
+                let hold = Self.nextRateLimitBackoff(
+                    after: grokUsageRateLimitDelay, retryAfter: nil)
+                grokUsageRateLimitDelay = hold
+                grokUsageBackoffUntil = now.addingTimeInterval(hold)
+                grokUsageRetryAt = now.addingTimeInterval(hold)
+                grokUsageRetryDelay = nil
+                quotaLog.notice(
+                    "grok usage fetch rate-limited; retrying in \(Int(hold), privacy: .public)s")
+            case GrokUsageError.http(401), GrokUsageError.http(403):
+                // As with Claude: a rejected credential is not retryable, and laddering into it
+                // is how a 401 becomes a 429. Hold off until the credential changes.
+                grokUsageBackoffUntil = now.addingTimeInterval(Self.quotaUnauthorizedHold)
+                grokUsageRetryAt = nil
+                grokUsageRetryDelay = nil
+                quotaLog.notice("grok usage unauthorized; not retrying until re-login")
+            case GrokUsageError.noToken:
+                grokUsageRetryAt = nil
+                grokUsageRetryDelay = nil
+            default:
+                let delay = Self.nextQuotaRetryDelay(after: grokUsageRetryDelay)
+                grokUsageRetryDelay = delay
+                grokUsageRetryAt = now.addingTimeInterval(delay)
+                quotaLog.notice(
+                    """
+                    grok usage fetch failed: \(String(describing: error), privacy: .public); \
+                    retrying in \(Int(delay), privacy: .public)s
+                    """)
             }
         }
     }
@@ -13156,7 +13786,16 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             }
             // The account-wide rate-limit window the CLI reports out of band: mirror the
             // latest one as the coarse fallback for the global quota indicator.
-            if case .rateLimit(let rl) = event.kind { latestRateLimit = rl }
+            if case .rateLimit(let rl) = event.kind {
+                latestRateLimit = rl
+                // A turn just moved the account's quota, so this is the moment the precise
+                // numbers are both stalest and most wanted — and if usage has been failing, the
+                // moment we most need to try again rather than wait out the hour. Detached so a
+                // network round-trip never sits in the batch-ingest transaction, and throttled by
+                // `refreshSubscriptionUsage`'s own `minInterval` so a burst of turns across
+                // parallel sessions still costs at most one fetch.
+                Task { [weak self] in await self?.refreshSubscriptionUsage() }
+            }
             // Codex reports its subscription window out of band: keep the freshest snapshot for
             // the Codex quota card, and re-push the
             // dashboard to paired phones only when it actually changed.
@@ -14869,7 +15508,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                         + target.resolution.reason)
                 let divider = "⇄ Context switched — \(offer.fromPurpose.displayName) → "
                     + "\(offer.toPurpose.displayName) · \(oldModel) (\(oldEffort)) → "
-                    + "\(target.resolution.model) (\(target.resolution.effort)) · handover brief above"
+                    + "\(target.resolution.model) (\(target.resolution.effort)) "
+                    + "· your next message carries the handover brief"
                 do {
                     try await controller.switchEngine(
                         to: target.resolution.model,
@@ -14883,8 +15523,14 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                     throw error
                 }
             }
-            let draft = contextSwitchStashedDrafts[sessionID]
-            try await controller.beginSwitchedTurn(handover: brief.markdown, userText: draft)
+            // The switch itself starts nothing. The brief is held on the session and folded into
+            // the backend prompt of whatever the user sends next — except that a draft they hit
+            // send on while the brief was being written already *is* that next message, so it
+            // fires now, carrying the brief exactly as any later message would.
+            await controller.setPendingHandover(brief.markdown)
+            if let draft = contextSwitchStashedDrafts[sessionID], !draft.isEmpty {
+                try await controller.sendInput(AgentInput(text: draft))
+            }
         } catch {
             guard contextSwitchPreparationTokens[sessionID] == token else { return }
             contextSwitchPreparationTokens[sessionID] = nil
@@ -15550,11 +16196,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// message transparently starts a fresh one. Re-checks the live state so a follow-up
     /// turn that began in the meantime isn't torn down, and drains the just-finished turn
     /// (waitForActive) before removing.
+    ///
+    /// Gates on `effectiveSandbox`, the same resolution the *spawn* path uses — the stored
+    /// `sandbox` alone reads `enabled == false` for a Nucleic Control project that only ticked
+    /// `perSessionContainers`, so such a chat got a container here that it could never release.
     private func releaseSandboxIfCompleted(_ sessionID: SessionID) async {
         guard let containerManager, let controller = controllers[sessionID] else { return }
         let session = await controller.snapshot.session
         guard session.lastTurnDisposition == .completed, session.status == .awaitingInput,
-              projectsByID[session.projectID]?.sandbox?.enabled == true
+              projectsByID[session.projectID]?.effectiveSandbox?.enabled == true
         else { return }
         if let name = await containerManager.teardown(sessionID, waitForActive: true) {
             reportSandboxCleanupFailures([name])
@@ -15600,9 +16250,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// most once per session. Uses the intelligence provider when it returns a name,
     /// else a deterministic heuristic from the message — so a chat always gets named,
     /// even with Intelligence off or the model unavailable.
-    private func maybeNameSession(_ id: SessionID, firstMessage: String) {
+    private func maybeNameSession(_ id: SessionID, firstMessage rawFirstMessage: String) {
         guard !namedSessions.contains(id) else { return }
         namedSessions.insert(id)
+        // A pull-request handoff carries a machine-readable marker line the transcript card
+        // decodes; the namer wants the prose under it, not the label.
+        let firstMessage = PullRequestHandoff.strip(rawFirstMessage)
         firstMessages[id] = firstMessage
         let intelligence = self.intelligence
         let ref = AFMSessionRef(id: id, title: summaries.first { $0.id == id }?.title ?? "")
@@ -15744,6 +16397,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // Every worker status transition can change the only visible row for its Orchestra tree,
         // not just approvalRequested/approvalResolved events.
         refreshWorkerAttention(from: summary.id)
+        refreshSidebarProjectOrderIfDue()
     }
 
     /// Upsert many summaries in a single observable update (one re-render), so a batch
@@ -15764,6 +16418,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             announceChatCue(summary)
         }
         summaries = merged
+        refreshSidebarProjectOrderIfDue()
     }
 
     // MARK: - Sync server lifecycle (iPhone remote access)
@@ -15775,9 +16430,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
 
     /// Frozen beside the paired-device path: existing shards already live under
     /// `<support>/carbon`, so both rollout owners resolve this value before startup.
+    ///
+    /// `HydrangeaStoreLocation` is what makes "existing" load-bearing — an install that already
+    /// has a store keeps it wherever it is, and only a brand-new one can land at the post-rename
+    /// path (SDK design §7.1). Until that flip is activated this is the `carbon/` path verbatim.
     var hydrangeaDurabilityStoreRoot: URL {
-        transcriptsDir.deletingLastPathComponent()
-            .appendingPathComponent("carbon", isDirectory: true)
+        HydrangeaStoreLocation
+            .resolve(applicationSupport: transcriptsDir.deletingLastPathComponent()).root
     }
 
     private func verifiedHydrangeaIdentity() -> DeviceIdentity? {
@@ -17170,7 +17829,12 @@ extension AppStore: SyncHostBridge {
             // ladder + resolved routes, routes a `startChat` that names a stop, and honors
             // `setSessionIntelligence`. Gated on the same Settings toggle the Mac's own rail is —
             // with routing off, the phone gets an empty catalog and keeps its manual pickers.
-            canRouteIntelligence: intelligenceRoutingEnabled)
+            canRouteIntelligence: intelligenceRoutingEnabled,
+            // A remote surface's own "start a chat here" as its own verb (SDK design §7.2(b)):
+            // every AppStore-backed host runs `startChatDirect` and answers it with the created
+            // session id or the real failure, instead of the silence the shared `startChat` frame
+            // gave a phone composer.
+            canStartChatDirect: true)
     }
 
     /// Mint a join code for a phone relaying "add a device to this mesh" (`ClientMsg
@@ -18336,25 +19000,68 @@ extension AppStore: SyncHostBridge {
     }
 
     public func startChat(_ request: StartChatRequest) async throws {
+        do {
+            _ = try await remoteStartChat(request)
+        } catch let wire as WireError {
+            throw wire
+        } catch {
+            // The legacy shared frame answers with nothing (SDK design §7.2), so a creation
+            // failure has nowhere to go but this Mac's own error surface, where
+            // `remoteStartChat` already put it. Swallowed to keep that arm's contract —
+            // `startChatDirect` is the verb that reports back.
+        }
+    }
+
+    public func startChatDirect(
+        _ request: StartChatRequest, requestID: String
+    ) async -> WireChatStarted {
+        do {
+            return WireChatStarted(
+                requestID: requestID, sessionID: try await remoteStartChat(request))
+        } catch let wire as WireError {
+            return WireChatStarted(requestID: requestID, error: wire.message)
+        } catch {
+            return WireChatStarted(requestID: requestID, error: "New chat failed: \(error)")
+        }
+    }
+
+    /// The body behind both remote start verbs — mesh dispatch (`ClientMsg.startChat`) and a
+    /// remote surface's own composer (`ClientMsg.startChatDirect`). Throws rather than swallowing,
+    /// because the direct verb owes the requester a real outcome: the Mac's own `startChat(in:)`
+    /// catches into `lastError`, which is what a *local* composer renders and what a remote surface
+    /// never sees. `lastError` is still set here, so a chat that failed to start from a phone is
+    /// visible on the Mac too.
+    private func remoteStartChat(_ request: StartChatRequest) async throws -> SessionID {
         guard let project = projectsByID[request.projectID] else {
             throw WireError(code: .unknownSession, message: "no such project")
         }
-        // reveal: false — a chat started from another device (phone composer, a peer Mac's
-        // unified sidebar) must not yank THIS Mac's open view over to it; the initiator sees
-        // the new row through the creation broadcast instead.
         // Attachment bytes the phone shipped along become host-side `PendingAttachment`s, which
         // `createSession` materializes into the new working tree and folds into the first prompt.
         let attachments = request.attachments.map {
             PendingAttachment(filename: $0.filename, data: $0.data)
         }
         let selection = await remoteStartSelection(request)
-        _ = await startChat(
-            in: project, message: request.message,
-            model: selection.model, effort: selection.effort, routing: selection.routing,
-            base: request.baseBranch.map { GitRef($0) }, useWorktree: request.useWorktree,
-            auto: request.auto, attachments: attachments, reveal: false,
-            hydrangeaOriginDeviceID: request.hydrangeaOriginDeviceID)
-        await pushDashboard()
+        do {
+            // Straight to `createSession` rather than through `startChat(in:)`: no reveal — a chat
+            // started from another device (phone composer, a peer Mac's unified sidebar) must not
+            // yank THIS Mac's open view over to it, and the initiator sees the new row through the
+            // creation broadcast instead — and no pending-stand-in bookkeeping, which belongs to
+            // the local composer that put one up.
+            let id = try await createSession(
+                in: project,
+                title: RandomName.generate(),
+                prompt: request.message.trimmingCharacters(in: .whitespacesAndNewlines),
+                base: request.baseBranch.map { GitRef($0) },
+                model: selection.model, effort: selection.effort, routing: selection.routing,
+                useWorktree: request.useWorktree, auto: request.auto,
+                attachments: attachments,
+                hydrangeaOriginDeviceID: request.hydrangeaOriginDeviceID)
+            await pushDashboard()
+            return id
+        } catch {
+            lastError = "New chat failed: \(error)"
+            throw error
+        }
     }
 
     /// Resolve what a remote-originated `startChat` actually runs. Current remotes send both the
@@ -18468,8 +19175,20 @@ extension AppStore: SyncHostBridge {
     public func setFavorite(_ id: SessionID, _ favorite: Bool) async throws {
         try await mutateSessionForRemote(id) { await $0.setFavorite(favorite) }
     }
+    /// A phone's (or peer Mac's) archive/unarchive. Routes through the *same* `setSessionArchived`
+    /// the Mac sidebar calls, for the same reason `markSessionDoneRemote` does: archiving isn't a
+    /// flag flip. It tears down the chat's container and VM, reaps the shared control box when the
+    /// last control chat leaves, and cascades to Orchestra workers — and unarchiving re-creates the
+    /// worktree. A bare `setArchived` did none of that, so every archive from a phone leaked the
+    /// chat's sandbox clones until the next launch reconcile (and, before the keep-list was
+    /// tightened, past that too). Same `.unknownSession` gate and post-hoc summary push as the
+    /// other remote session verbs.
     public func setArchived(_ id: SessionID, _ archived: Bool) async throws {
-        try await mutateSessionForRemote(id) { await $0.setArchived(archived) }
+        guard let controller = await ensureController(for: id, prioritizing: true) else {
+            throw WireError(code: .unknownSession, message: "no such session", sessionID: id)
+        }
+        await setSessionArchived(id, archived)
+        await pushSessionSummary(for: controller, id: id)
     }
     /// A phone's (or peer Mac's) "Mark Done". Routes through the *same* `markSessionDone` the Mac
     /// sidebar calls rather than a bare `setDisposition`, so a hand-mark from the phone finalizes
@@ -19964,6 +20683,11 @@ extension AppStore: SyncHostBridge {
         { [weak self] description, event in
             guard let self, let controller = self.controllers[sessionID] else { return }
             let header = "[Monitor: \(description)]"
+            // A spawned worker parked on its watch is *monitoring* to its supervisor; the watch
+            // firing puts it back to work, so move it off that state before the turn starts. Harmless
+            // for anything else — the map only holds live spawned workers.
+            await self.orchestraWorkerChannels[sessionID]?
+                .setMonitoring(workerID: sessionID, false)
             await controller.note("\(header)\n\(event)", icon: "binoculars")
             try? await controller.sendInput(
                 AgentInput(text: "\(header)\n\(event)"), echoToTranscript: false)
@@ -20380,6 +21104,91 @@ extension AppStore {
             lastError = "Open pull request failed: \(error)"
             return nil
         }
+    }
+
+    /// Start a chat **for** an existing pull request, linked to it, and open it.
+    ///
+    /// The inverse of `openPullRequest`, which opens a PR for a chat that already exists. Here the
+    /// PR comes first: the chat is cut from the pull request's head branch with its ship destination
+    /// pointed back at that same head (`Session.shipBranch`), so work the chat does merges onto the
+    /// pull request rather than off to the project default. The link itself is the ordinary
+    /// `setPullRequestInfo` the PR-create path writes, which is why several chats can name one PR
+    /// with no schema of their own: the join every reader already does (branch name, else persisted
+    /// number) simply finds more than one.
+    ///
+    /// - Parameters:
+    ///   - root: the project checkout the pull request belongs to.
+    ///   - pull: the pull request, as the caller already has it (a list snapshot is enough).
+    ///   - draft: builds the chat's opening prompt, told whether the head branch was actually
+    ///     available (see below). A nonempty prompt starts the chat immediately; empty leaves its
+    ///     composer blank.
+    /// - Returns: the new chat's id, or `nil` with `lastError` set.
+    @discardableResult
+    public func newChatForPullRequest(
+        root: String,
+        pull: GitHubPullRequest,
+        draft: @MainActor (_ headAvailableLocally: Bool) -> String = { _ in "" }
+    ) async -> SessionID? {
+        guard let project = projects.first(where: { $0.rootPath == root }) else {
+            lastError = "This pull request's repository isn't one of Nucleic's projects."
+            return nil
+        }
+        // The head branch may have been pushed since the last poll, so the ref this chat is about
+        // to be cut from can easily be newer than anything on disk. Best-effort: a fetch that fails
+        // (offline, no credentials) still leaves whatever the checkout already had.
+        _ = try? await GitRemoteManager().fetch("origin", in: root)
+
+        // A pull request from a fork has a head ref that is not on this repo's remote at all, so
+        // there is nothing local to branch from. Rather than fail, stand the chat on the base
+        // branch and tell `draft` so it can say so — reviewing a fork PR is still worth doing, and
+        // the ship override is dropped so the chat can never aim at a branch it isn't on.
+        let headAvailable = await gitRefResolves(pull.head.ref, in: root)
+        let base = GitRef(headAvailable ? pull.head.ref : pull.base.ref)
+
+        do {
+            let text = draft(headAvailable)
+            let sessionID = try await createSession(
+                in: project, title: RandomName.generate(), prompt: text, base: base,
+                shipBranch: headAvailable ? pull.head.ref : nil)
+            await mutateSession(sessionID) { controller in
+                await controller.setPullRequestInfo(
+                    url: self.pullRequestLinkURL(pull, root: root),
+                    number: pull.number,
+                    base: pull.base.ref)
+            }
+            openSessionID = sessionID
+            lastError = nil
+            return sessionID
+        } catch {
+            lastError = "New chat for #\(pull.number) failed: \(error)"
+            return nil
+        }
+    }
+
+    /// Whether `ref` names a commit this checkout can already reach — the question "can a worktree
+    /// be cut from it?". Remote-tracking refs count: `GitWorktreeManager.create` materializes a
+    /// local branch from `origin/<name>` when the bare name doesn't resolve.
+    private func gitRefResolves(_ ref: String, in root: String) async -> Bool {
+        let git = GitRunner()
+        for candidate in [ref, "origin/\(ref)"] {
+            let result = try? await git.run(
+                ["rev-parse", "--verify", "--quiet", "\(candidate)^{commit}"], in: root)
+            if result?.ok == true { return true }
+        }
+        return false
+    }
+
+    /// The web URL to persist on a chat linked to `pull`. GitHub sends `html_url` on every pull
+    /// payload; the fallback covers a decode that didn't carry it, so the link is never lost merely
+    /// because the URL was. An empty string when even the repo identity is unknown — the number is
+    /// what the join runs on, and `SessionPullRequestChip` already treats an unparseable URL as no
+    /// chip rather than a broken one.
+    private func pullRequestLinkURL(_ pull: GitHubPullRequest, root: String) -> String {
+        if let url = pull.htmlURL, !url.isEmpty { return url }
+        guard let repo = githubSnapshot(root: root)?.repoID, let base = repo.htmlURL else {
+            return ""
+        }
+        return base.appendingPathComponent("pull/\(pull.number)").absoluteString
     }
 
     /// The nvrsion-trunk counterpart to `openPullRequest`. A trunk session shares one checkout with

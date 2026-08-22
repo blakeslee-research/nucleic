@@ -5,6 +5,18 @@ import NucleicProtocol
 import FoundationNetworking
 #endif
 
+// os.Logger on Darwin; the stderr shim in PortableLogging.swift elsewhere.
+#if canImport(os)
+import os
+#endif
+
+/// Subscription-quota tracing (category "quota"). The usage endpoint is undocumented and
+/// unversioned, so every fetch failure is logged — a quota Nucleic can't read silently
+/// de-weights the Claude lane in Intelligence routing, which is exactly the failure that used
+/// to be invisible. Diagnose with
+/// `log show --last 6h --predicate 'subsystem == "com.nucleic" AND category == "quota"'`.
+let quotaLog = Logger(subsystem: "com.nucleic", category: "quota")
+
 /// One subscription rate-limit window from the usage endpoint.
 public struct UsageWindow: Sendable, Equatable {
     /// Percent of the window consumed, 0–100.
@@ -106,7 +118,38 @@ public enum SubscriptionUsageError: Error, Sendable {
     /// No Claude Code OAuth token in the keychain (logged out, or using an API key).
     case noToken
     case badResponse
+    /// The response parsed as JSON but carried no window this build recognizes — the shape
+    /// drifted. Deliberately an *error* rather than a `SubscriptionUsage` with five nil
+    /// windows: an empty success is stored, looks like data to `subscriptionUsage != nil`,
+    /// and then renders as the coarse "Quota OK" fallback with nothing to retry and nothing
+    /// to diagnose. As a failure it retries and it logs.
+    case noWindows
+    /// Rate-limited (429), carrying the server's own `Retry-After` when it sent one. Split out
+    /// from `.http` because guessing a hold interval is what makes a 429 stick: the endpoint
+    /// tells us how long it wants to be left alone, and honoring that beats any constant.
+    case rateLimited(retryAfter: TimeInterval?)
     case http(Int)
+
+    /// The credential was rejected (401/403). Not a transient fault — the same token retried
+    /// sooner just fails again, and repeated unauthenticated requests are precisely what earns
+    /// a 429 on top. Callers must hold off rather than re-fire a ladder.
+    public var isUnauthorized: Bool {
+        if case .http(let status) = self { return status == 401 || status == 403 }
+        return false
+    }
+
+    /// A short, stable label for logs and the usage card's error line. The auth cases name the
+    /// remedy instead of the status code: "HTTP 401" tells a user nothing they can act on.
+    public var summary: String {
+        switch self {
+        case .noToken: return "not signed in to Claude"
+        case .badResponse: return "unreadable response"
+        case .noWindows: return "no recognized usage windows in response"
+        case .rateLimited: return "rate-limited by Anthropic"
+        case .http(401), .http(403): return "Claude sign-in expired — sign in again"
+        case .http(let status): return "HTTP \(status)"
+        }
+    }
 }
 
 /// Fetches `SubscriptionUsage` from Anthropic's OAuth usage endpoint. `nonisolated`
@@ -158,8 +201,22 @@ public enum SubscriptionUsageFetcher {
 
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw SubscriptionUsageError.badResponse }
+        if http.statusCode == 429 {
+            throw SubscriptionUsageError.rateLimited(retryAfter: Self.retryAfter(http))
+        }
         guard http.statusCode == 200 else { throw SubscriptionUsageError.http(http.statusCode) }
         return data
+    }
+
+    /// `Retry-After` in delta-seconds, the form this endpoint sends. The HTTP-date form is
+    /// deliberately not parsed — it reads as nil and the caller falls back to its own escalating
+    /// hold, which is safer than mis-parsing a date into a bogus (or zero) interval.
+    private static func retryAfter(_ response: HTTPURLResponse) -> TimeInterval? {
+        guard let raw = response.value(forHTTPHeaderField: "Retry-After"),
+              let seconds = TimeInterval(raw.trimmingCharacters(in: .whitespaces)),
+              seconds > 0
+        else { return nil }
+        return seconds
     }
 
     /// Reads the access token from Nucleic's prompt-free credential store. On Linux the same
@@ -237,12 +294,17 @@ public enum SubscriptionUsageFetcher {
         func flatWindow(_ key: String) -> UsageWindow? {
             window(json[key] as? [String: Any])
         }
-        return SubscriptionUsage(
+        let usage = SubscriptionUsage(
             fiveHour: session?.window ?? flatWindow("five_hour"),
             sevenDay: weekly?.window ?? flatWindow("seven_day"),
             sevenDayFable: scopedWindow(containing: "fable") ?? flatWindow("seven_day_fable"),
             sevenDayOpus: scopedWindow(containing: "opus") ?? flatWindow("seven_day_opus"),
             sevenDaySonnet: scopedWindow(containing: "sonnet") ?? flatWindow("seven_day_sonnet"))
+        // Every subscription reports at least the rolling session window, so recovering none
+        // means the response shape moved out from under this parser — surface it instead of
+        // storing an all-nil snapshot that is indistinguishable from never having fetched.
+        guard usage.peakUtilization != nil else { throw SubscriptionUsageError.noWindows }
+        return usage
     }
 
     /// Pull the plan tier out of the profile response. The tier has been seen both at the root

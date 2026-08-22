@@ -177,7 +177,11 @@ struct SidebarControlPanel: View {
                 || file.waiters.contains { matchesQuery(q, sessionID: $0.sessionID, title: $0.title) }
         }
         let waiters = locks.waiters.filter { matchesQuery(q, sessionID: $0.sessionID, title: $0.title) }
-        return LockQueueSnapshot(files: files, waiters: waiters)
+        // Fenced paths have no session to match on — filter them by path. Dropping the field
+        // entirely (what this did before) is what made a fence-blocked file invisible: the panel
+        // showed no card at all for a path that was blocking every acquire on it.
+        let releasing = locks.releasing.filter { q.isEmpty || q.matches($0) }
+        return LockQueueSnapshot(files: files, waiters: waiters, releasing: releasing)
     }
 
     /// True when nothing is happening beyond the container itself — no locks, ships, or activity.
@@ -458,6 +462,24 @@ struct SidebarControlPanel: View {
             ForEach(queued + quiet) { lock in
                 row("lock.\(lock.id)") {
                     FileLockCard(lock: lock, onOpen: open, onRelease: release)
+                }
+            }
+        }
+        // Published-but-fenced releases (HYDRANGEA_SHARDING §17.4). Nobody holds these — the
+        // release is already in the ledger — but they block acquires exactly like a held lock
+        // until this device has the landed content, so a chat can sit "Waiting for access" on a
+        // path with no holder and no card. This is that card.
+        if !locks.releasing.isEmpty {
+            sectionTitle("releasing", "Syncing files")
+            ForEach(locks.releasing, id: \.self) { path in
+                row("releasing.\(path)") {
+                    ControlInfoRow(
+                        symbol: "arrow.triangle.2.circlepath",
+                        tint: .secondary,
+                        title: (path as NSString).lastPathComponent,
+                        subtitle: "releasing — syncing the landed version to this device",
+                        trailing: "blocked",
+                        onOpen: {})
                 }
             }
         }

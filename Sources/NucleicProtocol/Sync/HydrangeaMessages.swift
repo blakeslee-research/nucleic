@@ -7,8 +7,8 @@ import Foundation
 /// the host pushes ride the `.unknown` fallback but still need `SyncClient.Event` cases or a
 /// requester silently drops them.
 ///
-/// Like the transcript-sync fetch protocol, Hydrangea has its own format version, independent of
-/// `SyncProtocol.version` (which stays 1).
+/// Like transcript sync, Hydrangea has its own format version, independent of the negotiated
+/// `SyncProtocol` wire dialect.
 public enum HydrangeaFormat {
     public static let version = 1
     /// §8.3 flow control: a server keeps at most this many un-acked `hydrangeaShardData` frames

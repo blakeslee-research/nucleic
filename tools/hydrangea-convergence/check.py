@@ -81,6 +81,7 @@ PROTOCOL_FILES = (
     "Sync/TranscriptSyncMessages.swift",
     "Sync/TransferMessages.swift",
     "Sync/WireMessages.swift",
+    "Sync/WireDialect.swift",
     "Telemetry/Heartbeat.swift",
     "TokenCount.swift",
     "WindowsEnvironment.swift",
@@ -207,6 +208,7 @@ MESH_FILES = (
 MESH_TEST_FILES = (
     "CastSyncTests.swift",
     "CompositeSyncListenerTests.swift",
+    "DirectStartChatSyncTests.swift",
     "FilePairedDeviceStoreTests.swift",
     "HydrangeaWireLoopbackTests.swift",
     "MeshDispatchSyncTests.swift",
@@ -252,6 +254,7 @@ NODE_FILES = (
     "Persistence/HydrangeaPersistenceCoordinator.swift",
     "Persistence/HydrangeaPersistenceModels.swift",
     "Persistence/HydrangeaStartupGates.swift",
+    "Persistence/HydrangeaStoreLocation.swift",
     "Server/HydrangeaMirrorServing.swift",
     "Server/HydrangeaNodeTransferMirrorSource.swift",
     "Server/HydrangeaServerBridgeAdapter.swift",
@@ -269,6 +272,7 @@ NODE_TEST_FILES = (
     "HydrangeaPersistenceStartupGateTests.swift",
     "HydrangeaSessionAttributionTests.swift",
     "HydrangeaSettingsDTOCodingTests.swift",
+    "HydrangeaStoreLocationTests.swift",
     "HydrangeaNodeClientRaceTests.swift",
     "HydrangeaNodeCorrelationRaceTests.swift",
     "HydrangeaNodeDTOCodingTests.swift",
@@ -357,6 +361,13 @@ TREE_MAPPINGS = (
         "hydrangea/Sources/HydrangeaProtocol",
         "Sources/NucleicProtocol",
         PROTOCOL_FILES,
+        monorepo_ignored=(
+            # App-domain pull-request types. They live in NucleicProtocol only because the iOS
+            # remote links that module and renders its own cards — the same reason `ExitPlanMode`
+            # and `PlanReview` do. Nothing in them is mesh code, so they do not move to Hydrangea.
+            "PullRequestHandoff.swift",
+            "PullRequestReview.swift",
+        ),
     ),
     TreeMapping(
         "tailnet sources",
@@ -370,6 +381,11 @@ TREE_MAPPINGS = (
         "hydrangea/Tests/HydrangeaProtocolTests",
         "Tests/NucleicProtocolTests",
         PROTOCOL_TEST_FILES,
+        # Suites for the two app-domain sources ignored by the protocol source mapping above.
+        monorepo_ignored=(
+            "PullRequestHandoffTests.swift",
+            "PullRequestReviewTests.swift",
+        ),
         module_renames=PROTOCOL_RENAMES,
     ),
     TreeMapping(
@@ -661,6 +677,7 @@ PINNED_FILE_DIFFERENCES = {
             "HydrangeaPersistenceDocumentStoreTests.swift",
             "HydrangeaPersistenceStartupGateTests.swift",
             "HydrangeaSettingsDTOCodingTests.swift",
+            "HydrangeaStoreLocationTests.swift",
         )
     },
     (
@@ -1271,7 +1288,7 @@ PINNED_FILE_DIFFERENCES = {
 }
 
 EXPECTED_GROUP_COUNTS = {
-    "protocol sources": 69,
+    "protocol sources": 70,
     "tailnet sources": 4,
     "protocol tests": 32,
     "core sources": 14,
@@ -1279,11 +1296,11 @@ EXPECTED_GROUP_COUNTS = {
     "continuity sources": 10,
     "continuity tests": 7,
     "mesh sources": 20,
-    "mesh tests": 14,
+    "mesh tests": 15,
     "mirror sources": 2,
     "mirror tests": 1,
-    "node sources": 35,
-    "node tests": 24,
+    "node sources": 36,
+    "node tests": 25,
     "transfer sources": 12,
     "transfer tests": 4,
 }

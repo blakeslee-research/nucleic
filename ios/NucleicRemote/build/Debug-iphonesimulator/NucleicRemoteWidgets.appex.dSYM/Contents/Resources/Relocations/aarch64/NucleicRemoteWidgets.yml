@@ -1,0 +1,5 @@
+---
+triple:          'arm64-apple-darwin'
+binary-path:     '/Users/blakeslee/.nucleic/control/nucleic/.nucleic/worktrees/keen-drift-civet-zxez/ios/NucleicRemote/build/Debug-iphonesimulator/NucleicRemoteWidgets.appex/NucleicRemoteWidgets'
+relocations:     []
+...

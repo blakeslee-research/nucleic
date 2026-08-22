@@ -614,15 +614,33 @@ public actor ClaudeCodeBackend: AgentBackend {
         "BASH_MAX_TIMEOUT_MS": "270000",
     ]
 
+    /// Claude Code 2.1.236 introduced an undocumented, server-configured "batching reminder" which
+    /// it injects into the model context immediately after a tool-result message. For Fable 5 the
+    /// server-provided text begins "First privately list …"; Fable's own safeguard then rejects the
+    /// next request as `reasoning_extraction`. Orchestra makes this especially visible because each
+    /// `nucleic_supervise` response is a tool result, but neither Orchestra's prompt nor the tool
+    /// payload contains that instruction — the CLI adds it after receiving the payload.
+    ///
+    /// In 2.1.236–2.1.239, defining `CLAUDE_CODE_TOASTY_THIMBLE` to an empty value makes the CLI's
+    /// reminder resolver return no reminder and suppresses the attachment. Pin the empty override on
+    /// every Nucleic-launched Claude process so a server-side client-data assignment cannot inject an
+    /// instruction that the selected model refuses. This preserves the requested Fable model; it is
+    /// not fallback routing. An explicit ``RunSpec/extraEnv`` still wins for diagnostics.
+    static let batchingReminderEnv: [String: String] = [
+        "CLAUDE_CODE_TOASTY_THIMBLE": "",
+    ]
+
     /// The full environment pinned onto every spawned `claude` (host spawn or container exec): the MCP
     /// timeouts (connection, tool wall-clock, and tool idle), the background-wait ceiling, and the Bash
-    /// tool timeout. Both spawn sites start from this and then merge ``RunSpec/extraEnv`` (and,
-    /// host-side, the Managed Git env) on top, so a per-run override wins.
+    /// tool timeout, plus the suppression for Claude Code's conflicting post-tool batching reminder.
+    /// Both spawn sites start from this and then merge ``RunSpec/extraEnv`` (and, host-side, the
+    /// Managed Git env) on top, so a per-run override wins.
     static var pinnedChildEnv: [String: String] {
         mcpTimeoutEnv
             .merging(printBackgroundWaitEnv) { _, new in new }
             .merging(mcpToolIdleTimeoutEnv) { _, new in new }
             .merging(bashTimeoutEnv) { _, new in new }
+            .merging(batchingReminderEnv) { _, new in new }
     }
 
     /// How long a *containerized* run may produce NO stdout before it's declared a stalled spawn.
@@ -1197,6 +1215,13 @@ public actor ClaudeCodeBackend: AgentBackend {
         if let knowledge = run.knowledge {
             await server.registerKnowledge(token: token, handlers: knowledge)
         }
+        // Structured pull-request review: `nucleic_pull_request_review`. Present only when the app
+        // wired this run to a chat that was opened *for* a pull request, so the tool cannot exist
+        // somewhere there is nothing to review.
+        if let pullRequestReview = run.pullRequestReview {
+            await server.registerPullRequestReview(
+                token: token, handler: { review in await pullRequestReview.submit(review) })
+        }
         // Monitor bridge: `nucleic_monitor` — arm a background watch whose output re-invokes this
         // session as fresh turns (the working replacement for the blocked provider-native `Monitor`).
         // Present whenever the host wired an event sink. Capture how to spawn the watch in the same
@@ -1260,6 +1285,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             orchestraAskSupervisorHandler: resume.orchestraAskSupervisorHandler,
             meshMessaging: resume.meshMessaging,
             knowledge: resume.knowledge,
+            pullRequestReview: resume.pullRequestReview,
             monitorEventSink: resume.monitorEventSink,
             appendSystemPrompt: resume.appendSystemPrompt)
     }
@@ -1651,10 +1677,26 @@ public actor ClaudeCodeBackend: AgentBackend {
                 await server.registerGitReport(token: token) { [weak self] call in
                     Task { await self?.handleGitReport(call) }
                 }
+                // The *blocking* half of the same shim: before it writes a commit under the user's
+                // name or pushes one out, it asks here and waits (``GitPublishGate``).
+                await server.registerGitGate(token: token) { [weak self] call in
+                    guard let self else {
+                        return .deny(reason: "This Nucleic session has ended; nothing was committed.")
+                    }
+                    return await self.gateGitPublish(call)
+                }
                 // The sibling `gh` shim reports agentic GitHub actions (PR/release/API) to
                 // `POST /gh-event`. Same fire-and-forget contract as the git report.
                 await server.registerGhReport(token: token) { [weak self] call in
                     Task { await self?.handleGhReport(call) }
+                }
+                // The *blocking* half of the same shim: before it publishes anything the user's
+                // colleagues can read, it asks here and waits (``GitHubPublishGate``).
+                await server.registerGhGate(token: token) { [weak self] call in
+                    guard let self else {
+                        return .deny(reason: "This Nucleic session has ended; nothing was posted.")
+                    }
+                    return await self.gateGhPublish(call)
                 }
                 // The non-git command interceptor (shims + bash tracer) reports to `/command-event`
                 // under the same gate/token — every command the agent's shell ran, for the GUI feed
@@ -1812,6 +1854,11 @@ public actor ClaudeCodeBackend: AgentBackend {
             // per-project store). Gated on the same `run.knowledge` condition as the single
             // registration above, so the advertised set and the allowlist can never disagree.
             allowedTools += Self.knowledgeAllowedToolNames(for: run)
+            // Same deal for the pull-request review tool: it only writes drafts into the app's own
+            // pending-review store, and it exists at all only for a chat opened for a PR.
+            if run.pullRequestReview != nil {
+                allowedTools.append(MCPApprovalServer.qualifiedPullRequestReviewToolName)
+            }
             // Pre-allow `nucleic_monitor` so an arm request reaches our handler directly (it only
             // starts a benign, agent-chosen watch; the handler is the sole gate). Re-applied each
             // turn since the CLI doesn't persist `--allowedTools` across `--resume`.
@@ -2601,10 +2648,12 @@ public actor ClaudeCodeBackend: AgentBackend {
 
         // `AskUserQuestion` and `ExitPlanMode` collect deliberate user decisions rather than
         // merely gating an action. The former needs choices folded into `updatedInput`; the latter
-        // must let the user accept, reject, or return revision feedback. Neither may be answered by
-        // an old "allow always" rule or by Auto mode.
+        // must let the user accept, reject, or return revision feedback. A shell command that
+        // commits, pushes, or posts to GitHub joins them: it signs the user's name to something
+        // others read. None of the three may be answered by an old "allow always" rule or by Auto
+        // mode.
         let requiresExplicitUserDecision = NucleicApprovalPolicy.requiresExplicitUserDecision(
-            toolName: call.toolName)
+            toolName: call.toolName, input: call.input)
 
         // Always-rule short-circuit: auto-answer without surfacing (RUNTIME §5).
         if !requiresExplicitUserDecision,
@@ -5146,6 +5195,36 @@ public actor ClaudeCodeBackend: AgentBackend {
         guard let sessionID, let conflictCoordinator else { return }
         await conflictCoordinator.observeGhOp(
             sessionID: sessionID, argv: call.argv, exitCode: call.exitCode)
+    }
+
+    /// Decide whether the in-container `gh` shim may publish this command — the *blocking* seam
+    /// (`POST /gh-gate`) that stands in front of anything the user's colleagues would read. Reads
+    /// and non-publishing ops resolve `.allow` without prompting; a real publish surfaces an
+    /// approval card and suspends here until the user answers. See ``GitHubPublishGate``.
+    func gateGhPublish(_ call: MCPApprovalServer.GhGateCall) async
+        -> MCPApprovalServer.GhGateDecision
+    {
+        await GitHubPublishGate.decide(
+            call,
+            sessionID: sessionID ?? SessionID(rawValue: "unknown"),
+            approvals: approvals,
+            now: { self.configuration.now() },
+            emit: { self.emit($0, nativeType: nil) })
+    }
+
+    /// Decide whether the in-container `git` shim may commit or push — the sibling seam
+    /// (`POST /git-gate`) standing in front of anything that lands under the user's name. Reads and
+    /// non-writing ops resolve `.allow` without prompting; a commit or push surfaces an approval
+    /// card and suspends here until the user answers. See ``GitPublishGate``.
+    func gateGitPublish(_ call: MCPApprovalServer.GitGateCall) async
+        -> MCPApprovalServer.GitGateDecision
+    {
+        await GitPublishGate.decide(
+            call,
+            sessionID: sessionID ?? SessionID(rawValue: "unknown"),
+            approvals: approvals,
+            now: { self.configuration.now() },
+            emit: { self.emit($0, nativeType: nil) })
     }
 
     /// Forward a non-git command the interceptor reported (shim or bash tracer) to the host via

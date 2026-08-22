@@ -15,6 +15,7 @@ struct ToolCardPresentation: Sendable {
         case subagent
         case delegatedPlan
         case orchestraExchange
+        case pullRequestReview
     }
 
     enum Lifecycle: Sendable, Equatable {
@@ -99,6 +100,13 @@ struct ToolCardPresentation: Sendable {
         let kind: Kind
     }
 
+    /// A structured review filed from a chat opened for a pull request. The findings are the card;
+    /// the anchored ones are also sitting in the pull-request viewer as draft comments by the time
+    /// this renders, which is what the card's footnote says.
+    struct PullRequestReviewCardModel: Sendable {
+        let review: PullRequestReview
+    }
+
     struct Family: Sendable {
         let verb: String
         let fallbackLine: String
@@ -135,6 +143,7 @@ struct ToolCardPresentation: Sendable {
     let subagent: Subagent?
     let delegatedPlan: DelegatedPlan?
     let orchestraExchange: OrchestraExchange?
+    let pullRequestReview: PullRequestReviewCardModel?
     /// Markdown that is visible while the card is collapsed (plan/commit bodies).
     let alwaysVisibleMarkdown: [String]
 }
@@ -540,6 +549,7 @@ struct TranscriptCardPresentationBuilder {
         var subagent: ToolCardPresentation.Subagent?
         var delegatedPlan: ToolCardPresentation.DelegatedPlan?
         var orchestraExchange: ToolCardPresentation.OrchestraExchange?
+        var pullRequestReview: ToolCardPresentation.PullRequestReviewCardModel?
         var markdown: [String] = []
 
         if AskUserQuestion.matches(toolName: call.name),
@@ -560,6 +570,14 @@ struct TranscriptCardPresentationBuilder {
             // mount has to typeset; the body stays cold until the card is expanded. A plan without
             // a Goal section renders in full, and so is measured and prewarmed in full.
             markdown = [parsed.goal ?? parsed.markdown]
+        }
+        if kind == .generic, PullRequestReview.isReviewTool(call.name),
+           let parsed = PullRequestReview.review(from: call.input) {
+            kind = .pullRequestReview
+            pullRequestReview = .init(review: parsed)
+            // The summary is what the card shows collapsed, so it's the only Markdown worth
+            // typesetting up front; a finding's detail stays cold until its row is expanded.
+            markdown = [parsed.summary]
         }
         if kind == .generic, call.name == "Bash",
            let command = call.input["command"]?.stringValue,
@@ -635,6 +653,7 @@ struct TranscriptCardPresentationBuilder {
             subagent: subagent,
             delegatedPlan: delegatedPlan,
             orchestraExchange: orchestraExchange,
+            pullRequestReview: pullRequestReview,
             alwaysVisibleMarkdown: markdown)
     }
 
@@ -986,7 +1005,7 @@ struct TranscriptCardPresentationBuilder {
         let base: Int = switch kind {
         case .generic: 1
         case .hostExec, .gitCommit, .answeredQuestion, .plan: 3
-        case .orchestraExchange: 4
+        case .orchestraExchange, .pullRequestReview: 4
         case .subagent, .delegatedPlan: 5
         }
         return base + (hasOutput ? 1 : 0)

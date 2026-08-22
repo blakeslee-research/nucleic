@@ -587,6 +587,46 @@ struct ContainerSandboxTests {
         #expect(GitCommandSummary.classify(argv: ["frobnicate"]) == nil)
     }
 
+    /// The shim's whole value is the *order*: ask the host, then spawn git. A shim that ran the
+    /// commit first and reported it afterwards — which is what this replaced — puts the user's name
+    /// on history nobody approved, so the gate branch must sit ahead of every spawn of the user's
+    /// command, and every uncertain path must refuse rather than fall through to git.
+    @Test func gitInterceptorGatesCommitAndPushBeforeSpawningGit() throws {
+        let source = ContainerEngine.gitInterceptorSource
+
+        // The shim's coarse pre-filter is the host's gated set, spelled the same way — a subcommand
+        // that drifts out of here is never asked about at all.
+        let expected =
+            GitPublishGate.gatedSubcommands.sorted().map { "'\($0)'" }.joined(separator: ",")
+        #expect(source.contains("const GATED = new Set([\(expected)]);"))
+        #expect(source.contains("if (!sub || !GATED.has(sub) || !gateToken || !gateTarget) {"))
+
+        // Real git runs the user's command in exactly two places: the ungated fall-through (before
+        // the gate is ever consulted) and the branch the host allowed. `readGit` gathers card
+        // context through REAL_GIT directly and never runs what the agent typed.
+        let allow = try #require(source.range(of: "decision.decision === 'allow'"))
+        let ungated = try #require(source.range(of: "runAndReport(null)"))
+        let gated = try #require(source.range(of: "runAndReport(resolved.stdinBuf)"))
+        #expect(ungated.lowerBound < allow.lowerBound)
+        #expect(gated.lowerBound > allow.lowerBound)
+        // Definition + those two call sites, and nothing else.
+        #expect(source.components(separatedBy: "runAndReport(").count - 1 == 3)
+
+        // Everything else refuses without running git: a deny, a non-200, a lost or unparseable
+        // reply, an unreachable host, and the long wait for a person expiring.
+        #expect(source.contains("timeout: 900000"))
+        for closed in [
+            "blocked(decision.reason", "(HTTP ' + res.statusCode + ')", "reply was lost",
+            "gate is unreachable", "gate timed out",
+        ] {
+            #expect(source.contains(closed), "the gate must fail closed on: \(closed)")
+        }
+
+        // A reused container clone must be re-seeded with this shim rather than keeping the old
+        // report-only one, which would commit ungated forever.
+        #expect(ContainerEngine.seedRecipe >= 5)
+    }
+
     /// The git/gh interceptor env is always wired (the conflict/merge system depends on it), but the
     /// bash command tracer is opt-in: `BASH_ENV` (which activates the per-command DEBUG trap) and the
     /// command-hook vars appear only when `commandTracing` is on.
@@ -598,6 +638,9 @@ struct ContainerSandboxTests {
         // git/gh + session are always present.
         #expect(off["NUCLEIC_GIT_HOOK_URL"]?.contains("10.0.0.1:9099") == true)
         #expect(off["NUCLEIC_GH_HOOK_URL"]?.contains("10.0.0.1:9099") == true)
+        // …and so are the two gates, which the shims fall back to run-anyway behaviour without.
+        #expect(off["NUCLEIC_GIT_GATE_URL"]?.hasSuffix(MCPApprovalServer.gitGatePath) == true)
+        #expect(off["NUCLEIC_GH_GATE_URL"]?.hasSuffix(MCPApprovalServer.ghGatePath) == true)
         #expect(off["NUCLEIC_SESSION_ID"] == id.rawValue)
         #expect(off["NUCLEIC_SHELL_ENVIRONMENT_KIND"] == "agent")
         #expect(off["NUCLEIC_SHELL_ENVIRONMENT_ID"] == "agent")
@@ -969,6 +1012,74 @@ struct ContainerSandboxTests {
 
             let remaining = Set((try? FileManager.default.contentsOfDirectory(atPath: instancesDir.path)) ?? [])
             #expect(remaining == [live + ".ext4", live + ".seed"])
+        }
+    }
+
+    /// The periodic sweep can't name a live chat's scratch boxes from persisted state — after a
+    /// relaunch the manager's name map is empty while the clones are still on disk — so it keeps
+    /// them by prefix instead. A dead chat's boxes carry a different prefix and go.
+    @Test func reconcileDiskKeepsScratchClonesByPrefix() async throws {
+        try await withTempStorageRoot { engine, instancesDir in
+            let liveSession = SessionID(rawValue: "abcdef12-3456-7890-aaaa-bbbbbbbbbbbb")
+            let deadSession = SessionID(rawValue: "E621E1F8-C36C-495A-93FC-0C247A3E6E5F")
+            let liveScratch = ownedName(
+                ContainerManager.agentContainerPrefix(for: liveSession) + "build")
+            let deadScratch = ownedName(
+                ContainerManager.agentContainerPrefix(for: deadSession) + "build")
+            try FileManager.default.createDirectory(
+                at: instancesDir, withIntermediateDirectories: true)
+            for name in [liveScratch, deadScratch] {
+                try Data().write(to: instancesDir.appendingPathComponent(name + ".ext4"))
+                try Data("3".utf8).write(to: instancesDir.appendingPathComponent(name + ".seed"))
+            }
+
+            // Neither box is in the keep-list by *name* — only the live chat's prefix is.
+            await engine.reconcileDisk(
+                keepNames: [],
+                keepPrefixes: [ContainerManager.agentContainerPrefix(for: liveSession)])
+
+            let remaining = Set(
+                (try? FileManager.default.contentsOfDirectory(atPath: instancesDir.path)) ?? [])
+            #expect(remaining == [liveScratch + ".ext4", liveScratch + ".seed"])
+        }
+    }
+
+    /// An orphaned `.seed` is swept on its own, but the prefix keep has to cover that branch too —
+    /// otherwise a kept chat's box loses the sidecar that records which base recipe it was cloned
+    /// from while its `.ext4` survives.
+    @Test func reconcileDiskPrefixKeepCoversOrphanedSeeds() async throws {
+        try await withTempStorageRoot { engine, instancesDir in
+            let session = SessionID(rawValue: "abcdef12-3456-7890-aaaa-bbbbbbbbbbbb")
+            let name = ownedName(ContainerManager.agentContainerPrefix(for: session) + "build")
+            try FileManager.default.createDirectory(
+                at: instancesDir, withIntermediateDirectories: true)
+            try Data("3".utf8).write(to: instancesDir.appendingPathComponent(name + ".seed"))
+
+            await engine.reconcileDisk(
+                keepNames: [], keepPrefixes: [ContainerManager.agentContainerPrefix(for: session)])
+
+            let remaining = (try? FileManager.default.contentsOfDirectory(atPath: instancesDir.path)) ?? []
+            #expect(remaining == [name + ".seed"])
+        }
+    }
+
+    /// Launch reconcile passes no prefixes on purpose: a fresh process has no live guest, so the
+    /// scratch clones are pure disk. This pins that the prefix keep is opt-in rather than implicit.
+    @Test func reconcileDiskWithoutPrefixesDropsScratchClones() async throws {
+        try await withTempStorageRoot { engine, instancesDir in
+            let session = SessionID(rawValue: "abcdef12-3456-7890-aaaa-bbbbbbbbbbbb")
+            let sandbox = ContainerManager.containerName(for: session)  // already channel-tagged
+            let scratch = ownedName(ContainerManager.agentContainerPrefix(for: session) + "build")
+            try FileManager.default.createDirectory(
+                at: instancesDir, withIntermediateDirectories: true)
+            for name in [sandbox, scratch] {
+                try Data().write(to: instancesDir.appendingPathComponent(name + ".ext4"))
+            }
+
+            await engine.reconcileDisk(keepNames: [sandbox], keepPrefixes: [])
+
+            let remaining = (try? FileManager.default.contentsOfDirectory(atPath: instancesDir.path)) ?? []
+            #expect(remaining == [sandbox + ".ext4"])
         }
     }
 }

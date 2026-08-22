@@ -25,16 +25,18 @@ import NucleicProtocol
     }
 
     private func makePeerClient(
-        dialer: LoopbackPeerDialer, identity: DeviceIdentity = DeviceIdentity(),
+        dialer: any PeerDialer, identity: DeviceIdentity = DeviceIdentity(),
         store: any PairedDeviceStore = InMemoryPairedDeviceStore(), label: String = "Mac B",
-        discovery: (any PeerLANBrowsing)? = nil, directEnabled: Bool = false
+        discovery: (any PeerLANBrowsing)? = nil, directEnabled: Bool = false,
+        outboundProtocolVersion: Int = SyncProtocol.defaultOutboundVersion
     ) -> (client: PeerClient, identity: DeviceIdentity, store: any PairedDeviceStore) {
         let client = PeerClient(
             identity: identity, store: store, dialer: dialer,
             config: PeerClient.Config(
                 deviceID: identity.hostID, deviceLabel: label,
                 maxReconnectDelay: .milliseconds(50), idleRecheckDelay: .milliseconds(50),
-                directEnabled: directEnabled),
+                directEnabled: directEnabled,
+                outboundProtocolVersion: outboundProtocolVersion),
             discovery: discovery)
         return (client, identity, store)
     }
@@ -585,6 +587,67 @@ import NucleicProtocol
         await #expect(throws: PeerPairError.selfPairing) {
             try await b.pair(with: ownPayload.qrString())
         }
+    }
+
+    /// §7.2 / §7.4 step 1: a build that *emits* a newer dialect must still reach a host that
+    /// predates dialect negotiation, on both the pairing and the reconnect leg.
+    ///
+    /// Such a host rejects the plaintext preamble inside its own handshake stage, where no secure
+    /// session exists yet — so it cannot seal the `.protocolVersion` error it raises, and the
+    /// dialing side observes nothing but a closed channel. `LegacyOnlyPeerDialer` reproduces that
+    /// exactly. The redial therefore keys off "the handshake died while we offered better than
+    /// v1", not off a decoded rejection frame, which the deployed fleet never sends.
+    @Test func aNewerDialectFallsBackToV1AgainstAHostThatPredatesNegotiation() async throws {
+        let hostAddresses = PeerAddresses(lanHint: "mac-a.local:41000")
+        let bridge = FakeSyncBridge(localAddresses: hostAddresses)
+        let a = try await HostEnd(bridge: bridge)
+        let dialer = LegacyOnlyPeerDialer()  // admits v1 only, like the deployed fleet
+        dialer.route(host: "mac-a.local", to: a.listener)
+        let (b, bIdentity, bStore) = makePeerClient(
+            dialer: dialer, outboundProtocolVersion: SyncProtocol.version)
+        _ = await b.start()
+
+        let payload = await a.host.beginPairing(lanHost: "mac-a.local", lanPort: 41000)
+        // The ceremony completes even though its first attempt is refused pre-session.
+        try await b.pair(with: payload.qrString())
+        #expect(await bStore.all().first?.deviceID == a.identity.hostID)
+        #expect(await a.store.all().first?.deviceID == bIdentity.hostID)
+
+        // …and the IK reconnect leg makes the same fallback, so the peer ends up live.
+        let connected = await poll { (await b.presences()).filter(\.connected) }
+        #expect(connected.first?.deviceID == a.identity.hostID)
+
+        // Every attempt led with v2 and settled on v1, and the pairing leg alone proves the
+        // fallback is per-endpoint rather than a one-time global downgrade.
+        let offered = dialer.offeredVersions
+        #expect(offered.prefix(2) == [SyncProtocol.version, SyncProtocol.legacyVersion])
+        #expect(offered.contains(SyncProtocol.version))
+        #expect(offered.filter { $0 == SyncProtocol.legacyVersion }.count >= 2)
+
+        await b.stop()
+        await a.host.stop()
+    }
+
+    /// The fallback must not cost a dial on the overwhelmingly common path. A client already
+    /// emitting v1 has nothing to downgrade to, so `shouldRetryAtLegacyVersion()` stays false and
+    /// each endpoint is dialed exactly once — including when the failure is a genuine rejection.
+    @Test func aV1DialNeverSpendsAFallbackAttempt() async throws {
+        let bridge = FakeSyncBridge(localAddresses: PeerAddresses(lanHint: "mac-a.local:41000"))
+        let a = try await HostEnd(bridge: bridge)
+        let dialer = LegacyOnlyPeerDialer()
+        dialer.route(host: "mac-a.local", to: a.listener)
+        let (b, _, _) = makePeerClient(
+            dialer: dialer, outboundProtocolVersion: SyncProtocol.legacyVersion)
+        _ = await b.start()
+
+        let payload = await a.host.beginPairing(lanHost: "mac-a.local", lanPort: 41000)
+        try await b.pair(with: payload.qrString())
+        _ = await poll { (await b.presences()).filter(\.connected) }
+
+        #expect(dialer.offeredVersions.allSatisfy { $0 == SyncProtocol.legacyVersion })
+
+        await b.stop()
+        await a.host.stop()
     }
 
     @Test func garbageCodeIsRejectedWithoutDialing() async throws {

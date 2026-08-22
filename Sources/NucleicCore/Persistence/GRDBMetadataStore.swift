@@ -431,6 +431,20 @@ public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPer
             try db.execute(
                 sql: "ALTER TABLE project ADD COLUMN suppress_push_pr_prompt INTEGER NOT NULL DEFAULT 0;")
         }
+        migrator.registerMigration("v43-pending-handover") { db in
+            // Context Switch brief held for the user's next message. Durable so quitting between
+            // an accepted switch and that message doesn't hand the new engine an empty context.
+            try db.execute(sql: "ALTER TABLE session ADD COLUMN pending_handover TEXT;")
+        }
+        migrator.registerMigration("v44-pull-request-handoff") { db in
+            // The pull request a chat was opened *for* (`Session.pullRequestHandoff`). Durable
+            // because it is read on every turn, not just the first: it gates
+            // `nucleic_pull_request_review`, supplies that turn's briefing, and is one of the facts
+            // `PullRequestChatLinks` joins on — all three of which silently went missing across a
+            // relaunch while this lived only in memory. JSON keeps the shape additive. Chats
+            // created before this column exists read NULL, exactly as an ordinary chat does.
+            try db.execute(sql: "ALTER TABLE session ADD COLUMN pull_request_handoff TEXT;")
+        }
         return migrator
     }
 
@@ -947,6 +961,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
     var routed_level: Int?
     var routed_reason: String?
     var context_switch_muted: Bool
+    var pending_handover: String?
     var last_seq: Int64
     var revert_epoch: Int64
     var transcript_path: String
@@ -974,6 +989,9 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
     var pull_request_url: String?
     var pull_request_number: Int?
     var pull_request_base: String?
+    /// `PullRequestHandoff` as JSON (v44) — the PR this chat was opened *for*, as opposed to the
+    /// three columns above, which record a PR this chat's own work opened.
+    var pull_request_handoff: String?
     var summary: String?
     var keywords: String?
     var last_turn_disposition: String?
@@ -1007,6 +1025,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
         container["routed_level"] = routed_level
         container["routed_reason"] = routed_reason
         container["context_switch_muted"] = context_switch_muted
+        container["pending_handover"] = pending_handover
         container["last_seq"] = last_seq
         container["revert_epoch"] = revert_epoch
         container["transcript_path"] = transcript_path
@@ -1033,6 +1052,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
         container["pull_request_url"] = pull_request_url
         container["pull_request_number"] = pull_request_number
         container["pull_request_base"] = pull_request_base
+        container["pull_request_handoff"] = pull_request_handoff
         container["summary"] = summary
         container["keywords"] = keywords
         container["last_turn_disposition"] = last_turn_disposition
@@ -1069,6 +1089,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
         routed_level = s.routedLevel
         routed_reason = s.routedReason
         context_switch_muted = s.contextSwitchMuted
+        pending_handover = s.pendingHandover
         last_seq = Int64(s.lastSeq)
         revert_epoch = Int64(s.revertEpoch)
         transcript_path = s.transcriptPath
@@ -1096,6 +1117,9 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
         pull_request_url = s.pullRequestURL
         pull_request_number = s.pullRequestNumber
         pull_request_base = s.pullRequestBase
+        pull_request_handoff = s.pullRequestHandoff.flatMap {
+            (try? JSONEncoder().encode($0)).map { String(decoding: $0, as: UTF8.self) }
+        }
         summary = s.summary
         keywords = s.keywords
         last_turn_disposition = s.lastTurnDisposition?.rawValue
@@ -1138,6 +1162,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
             routedLevel: routed_level,
             routedReason: routed_reason,
             contextSwitchMuted: context_switch_muted,
+            pendingHandover: pending_handover,
             lastSeq: UInt64(max(0, last_seq)),
             revertEpoch: UInt64(max(0, revert_epoch)),
             transcriptPath: transcript_path,
@@ -1163,6 +1188,9 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
             pullRequestURL: pull_request_url,
             pullRequestNumber: pull_request_number,
             pullRequestBase: pull_request_base,
+            pullRequestHandoff: pull_request_handoff.flatMap { json in
+                try? JSONDecoder().decode(PullRequestHandoff.self, from: Data(json.utf8))
+            },
             summary: summary,
             keywords: keywords,
             lastTurnDisposition: last_turn_disposition.flatMap(TurnDisposition.init(rawValue:)),

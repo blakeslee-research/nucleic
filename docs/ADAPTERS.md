@@ -334,6 +334,27 @@ rather than at the top level. A *bare* `nucleic` is accepted only under a server
 project is itself named "nucleic", so matching a bare `name` could auto-allow an unrelated command
 approval.
 
+#### 2.4.2 The interaction tools are named in the developer instructions ✅
+
+Registration alone is not availability. A containerized Codex run gets the full `nucleic_*` surface
+(§2.4.1 wires it, `ClaudeCodeBackend.registerNucleicTools` registers it), so `nucleic_ask_user` was
+in `tools/list`, pre-approved, and un-gated — and Codex still ended turns with a question written in
+prose, which reaches nobody: the turn is over and nothing is waiting for a reply. Claude has
+`AskUserQuestion` as a *native* tool with standing instructions behind it; Codex has only whatever
+its tool list and our developer instructions say.
+
+`CodexRuntimeEnvironment.interactionContract` closes that gap: the containerized contract now ends
+with a paragraph stating that a question in the final message reaches nobody, and naming the tool
+that actually blocks for an answer — `nucleic_ask_user`, plus `nucleic_review_plan` for plan
+sign-off. The audience split matches the registration guard: a machine-spawned worker (marked by
+`RunSpec.orchestraAskSupervisorHandler`) is *not* registered for `nucleic_ask_user` and is pointed at
+`nucleic_ask_supervisor` instead, so the prompt never advertises a tool this run does not have.
+
+Host (unsandboxed) Codex runs are unchanged and still have **no** Nucleic MCP surface at all, so they
+have no question tool either — the standing "legacy host runs receive no Nucleic platform surface"
+decision (`SessionController.environmentSystemPrompt`), not a Codex-specific gap. Grok's host branch
+(`GrokACPBackend`, a loopback `MCPApprovalServer`) is the precedent if that is ever revisited.
+
 ### 2.5 Item/event mapping ✅
 
 Notifications are `{ "method": "...", "params": {...} }`; the per-item lifecycle is

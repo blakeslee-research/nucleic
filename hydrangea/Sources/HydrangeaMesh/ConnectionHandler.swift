@@ -18,6 +18,8 @@ actor ConnectionHandler {
     private weak var host: SyncHost?
 
     private var session: SecureSession?
+    private var protocolVersion = SyncProtocol.legacyVersion
+    private var wireDialect: HydrangeaWireDialect = .v1
     private var deviceID = ""
     private var grantedScope: DeviceScope = .approve
     /// What kind of device the authenticated peer is (mesh P4/P5). Recorded at hello so the
@@ -206,9 +208,11 @@ actor ConnectionHandler {
     private func handshake() async throws -> SecureSession {
         guard let preFrame = await nextFrame() else { throw SyncTransportError.connectionClosed }
         let preamble = try CBORDecoder().decode(HandshakePreamble.self, from: preFrame)
-        guard preamble.protocolVersion == SyncProtocol.version else {
+        guard let dialect = HydrangeaWireDialect(protocolVersion: preamble.protocolVersion) else {
             throw WireError(code: .protocolVersion, message: "handshake protocol mismatch")
         }
+        protocolVersion = preamble.protocolVersion
+        wireDialect = dialect
         deviceID = preamble.deviceID
 
         let driver: HandshakeDriver
@@ -253,7 +257,7 @@ actor ConnectionHandler {
         guard case .hello(let hello) = msg else {
             throw WireError(code: .malformed, message: "expected hello")
         }
-        guard hello.protocolVersion == SyncProtocol.version else {
+        guard hello.protocolVersion == protocolVersion else {
             throw WireError(code: .protocolVersion, message: "protocol mismatch")
         }
         // Channel gate: the remote must be built from a channel compatible with this host's
@@ -352,6 +356,7 @@ actor ConnectionHandler {
         let capabilities = await bridge.capabilities
         self.clientRoutesIntelligence = capabilities.canRouteIntelligence
         let welcome = Welcome(
+            protocolVersion: protocolVersion,
             grantedScope: grantedScope,
             host: await bridge.hostInfo,
             capabilities: capabilities,
@@ -573,9 +578,30 @@ actor ConnectionHandler {
                 // its fallback chain — and idempotency per requestID (a retried request acks
                 // the existing session) is what makes timeout-retry double-start-proof.
                 send(.chatStarted(await bridge.startChatAcknowledged(request, requestID: requestID)))
-            } else {
+            } else if wireDialect == .v1 {
+                // The v1-only legacy arm: this verb once carried the phone's remote-control start
+                // too, told apart from dispatch only by the missing id, and answered with nothing.
+                // v2 splits them (§7.2), so a nil id here means "an old peer's remote start".
                 await guardedCall { try await self.bridge.startChat(request) }
+            } else {
+                // v2 requires the id on this verb — the peer's encoder should have refused to
+                // build this frame, so say so rather than guessing which feature was meant.
+                send(.error(WireError(
+                    code: .malformed,
+                    message: "startChat requires a requestID on this protocol version; "
+                        + "use startChatDirect to start a chat here")))
             }
+        case .startChatDirect(let request):
+            guard requireControl() else { return }
+            // Remote control, not dispatch: the client is starting a chat on a host it already
+            // drives, so the "Accept Hydrangea-dispatched chats" gate doesn't apply — but the
+            // outcome still comes back correlated so the composer can render it.
+            guard let requestID = request.requestID else {
+                send(.error(WireError(
+                    code: .malformed, message: "startChatDirect requires a requestID")))
+                return
+            }
+            send(.chatStarted(await bridge.startChatDirect(request, requestID: requestID)))
         case .captureTodo(let request):
             guard requireControl() else { return }
             await guardedCall { try await self.bridge.captureTodo(request) }
@@ -1163,7 +1189,7 @@ actor ConnectionHandler {
 
     private func send(_ msg: HostMsg) {
         guard let session else { return }
-        if let frame = try? session.seal(msg) { connection.send(frame) }
+        if let frame = try? session.seal(msg, wireDialect: wireDialect) { connection.send(frame) }
     }
     private func sendIfPossible(_ msg: HostMsg) { send(msg) }
 

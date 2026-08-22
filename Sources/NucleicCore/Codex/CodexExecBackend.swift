@@ -306,8 +306,26 @@ public actor CodexExecBackend: AgentBackend {
                         await server.registerGitReport(token: token) { [weak self] call in
                             Task { await self?.handleGitReport(call) }
                         }
+                        // The *blocking* half of the same shim: before it writes a commit under the
+                        // user's name or pushes one out, it asks here (``GitPublishGate``).
+                        await server.registerGitGate(token: token) { [weak self] call in
+                            guard let self else {
+                                return .deny(
+                                    reason: "This Nucleic session has ended; nothing was committed.")
+                            }
+                            return await self.gateGitPublish(call)
+                        }
                         await server.registerGhReport(token: token) { [weak self] call in
                             Task { await self?.handleGhReport(call) }
+                        }
+                        // The *blocking* half of the same shim: before it publishes anything the
+                        // user's colleagues can read, it asks here and waits (``GitHubPublishGate``).
+                        await server.registerGhGate(token: token) { [weak self] call in
+                            guard let self else {
+                                return .deny(
+                                    reason: "This Nucleic session has ended; nothing was posted.")
+                            }
+                            return await self.gateGhPublish(call)
                         }
                         await server.registerCommandReport(token: token) { [weak self] call in
                             Task { await self?.handleCommandReport(call) }
@@ -559,6 +577,34 @@ public actor CodexExecBackend: AgentBackend {
         guard let sessionID, let conflictCoordinator else { return }
         await conflictCoordinator.observeGhOp(
             sessionID: sessionID, argv: call.argv, exitCode: call.exitCode)
+    }
+
+    /// Decide whether the in-container `gh` shim may publish this command — the *blocking* seam
+    /// (`POST /gh-gate`) that stands in front of anything the user's colleagues would read. Reads
+    /// and non-publishing ops resolve `.allow` without prompting; a real publish surfaces an
+    /// approval card and suspends here until the user answers. See ``GitHubPublishGate``.
+    func gateGhPublish(_ call: MCPApprovalServer.GhGateCall) async
+        -> MCPApprovalServer.GhGateDecision
+    {
+        await GitHubPublishGate.decide(
+            call,
+            sessionID: sessionID ?? SessionID(rawValue: "unknown"),
+            approvals: approvals,
+            now: { self.configuration.now() },
+            emit: { self.emit($0, nativeType: nil) })
+    }
+
+    /// Decide whether the in-container `git` shim may commit or push (`POST /git-gate`) — the
+    /// sibling of ``gateGhPublish(_:)``. See ``GitPublishGate``.
+    func gateGitPublish(_ call: MCPApprovalServer.GitGateCall) async
+        -> MCPApprovalServer.GitGateDecision
+    {
+        await GitPublishGate.decide(
+            call,
+            sessionID: sessionID ?? SessionID(rawValue: "unknown"),
+            approvals: approvals,
+            now: { self.configuration.now() },
+            emit: { self.emit($0, nativeType: nil) })
     }
 
     private func handleCommandReport(_ call: MCPApprovalServer.CommandReportCall) async {

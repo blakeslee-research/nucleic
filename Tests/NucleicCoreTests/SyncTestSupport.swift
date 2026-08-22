@@ -225,7 +225,14 @@ actor FakeSyncBridge: SyncHostBridge {
     var dashboard = DashboardSnapshot.empty
 
     func dashboardSnapshot() async -> DashboardSnapshot { dashboard }
-    func startChat(_ request: StartChatRequest) async throws { startedChats.append(request) }
+    /// When set, `startChat` throws it instead of recording — the remote-control failure the
+    /// direct-start verb has to render (an unknown project, say).
+    private var startChatError: WireError?
+    func setStartChatError(_ error: WireError?) { startChatError = error }
+    func startChat(_ request: StartChatRequest) async throws {
+        if let startChatError { throw startChatError }
+        startedChats.append(request)
+    }
     func captureTodo(_ request: CaptureTodoRequest) async throws { capturedTodos.append(request) }
     func dispatchTodo(_ id: TodoID, in projectID: ProjectID) async throws { dispatchedTodos.append((id, projectID)) }
     func remoteSetTodoStatus(_ id: TodoID, _ status: TodoStatus) async throws { todoStatuses.append((id, status)) }
@@ -343,6 +350,85 @@ final class LoopbackPeerDialer: PeerDialer, @unchecked Sendable {
         lock.withLock { channels.append(client) }
         listener.push(server)
         return client
+    }
+}
+
+/// Wraps a dialed channel to stand in for a host that predates wire-dialect negotiation (§7.2).
+///
+/// Such a host compares the plaintext `HandshakePreamble`'s version against its own single
+/// supported value and throws inside its *handshake* stage — before any secure session exists —
+/// so its `sendIfPossible(.error(…))` has nothing to seal the rejection with and the connection
+/// simply closes. Modeled exactly: an unaccepted version drops the frame and closes both ends
+/// without a reply. An accepted one forwards everything, so a real `SyncHost` serves the rest.
+final class LegacyPreambleGateChannel: FrameChannel, @unchecked Sendable {
+    private let inner: any FrameChannel
+    private let accepts: @Sendable (Int) -> Void
+    private let admitted: @Sendable (Int) -> Bool
+    private let lock = NSLock()
+    private var sawPreamble = false
+    private var rejected = false
+
+    init(
+        inner: any FrameChannel,
+        admitted: @escaping @Sendable (Int) -> Bool,
+        observe: @escaping @Sendable (Int) -> Void
+    ) {
+        self.inner = inner
+        self.admitted = admitted
+        self.accepts = observe
+    }
+
+    var peerDescription: String { inner.peerDescription }
+    var transport: SyncTransportHint? { inner.transport }
+    func frames() -> AsyncStream<Data> { inner.frames() }
+    func close() { inner.close() }
+
+    func send(_ frame: Data) {
+        let isPreamble = lock.withLock {
+            if sawPreamble { return false }
+            sawPreamble = true
+            return true
+        }
+        if isPreamble, let preamble = try? CBORDecoder().decode(
+            HandshakePreamble.self, from: frame)
+        {
+            accepts(preamble.protocolVersion)
+            guard admitted(preamble.protocolVersion) else {
+                lock.withLock { rejected = true }
+                inner.close()
+                return
+            }
+        }
+        guard !lock.withLock({ rejected }) else { return }
+        inner.send(frame)
+    }
+}
+
+/// A `LoopbackPeerDialer` whose channels only admit the wire dialects `admits` names, recording
+/// every version offered so a test can assert the dial sequence (`SyncProtocol` values).
+final class LegacyOnlyPeerDialer: PeerDialer, @unchecked Sendable {
+    let inner = LoopbackPeerDialer()
+    private let admits: Set<Int>
+    private let lock = NSLock()
+    private var versions: [Int] = []
+
+    init(admits: Set<Int> = [SyncProtocol.legacyVersion]) { self.admits = admits }
+
+    func route(host: String, to listener: ManualListener) { inner.route(host: host, to: listener) }
+
+    /// The `HandshakePreamble.protocolVersion` of every dial, in order.
+    var offeredVersions: [Int] { lock.withLock { versions } }
+
+    func dial(_ endpoint: PeerEndpoint) async throws -> any FrameChannel {
+        let channel = try await inner.dial(endpoint)
+        let admits = self.admits
+        let lock = self.lock
+        return LegacyPreambleGateChannel(
+            inner: channel,
+            admitted: { admits.contains($0) },
+            observe: { [weak self] version in
+                lock.withLock { self?.versions.append(version) }
+            })
     }
 }
 

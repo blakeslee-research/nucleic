@@ -36,15 +36,18 @@ lane (e.g. Sonnet 5/medium at Balanced).
    pattern): *"This is looking like frontend work — switch to Claude Sonnet 5 (Medium)?"*
    with **Switch** / **Not now**.
 3. **Hand over** — on accept, the **outgoing agent writes a handover brief** as one
-   machine-injected turn (its context is cache-hot; it knows its own decisions and dead
-   ends). The brief is plain portable Markdown — no reasoning traces, no harness-specific
-   artifacts — because the incoming model/harness processes context differently and must
-   not inherit the old model's internal residue.
-4. **Swap in place** — the same chat continues: the controller shuts the old engine down,
-   swaps in the new backend, clears `backendSessionID` so the next turn `start`s a fresh
-   native conversation (never `resume`s), and the first new-engine turn carries the
-   handover brief plus the user's pending prompt. One transcript, one worktree, one branch,
-   one diff — a divider note marks the seam.
+   machine-injected *private* turn (its context is cache-hot; it knows its own decisions
+   and dead ends). The brief is plain portable Markdown — no reasoning traces, no
+   harness-specific artifacts — because the incoming model/harness processes context
+   differently and must not inherit the old model's internal residue. Neither the prompt
+   nor the brief appears in the chat: it is a machine artifact for the next engine, not a
+   message the user asked for.
+4. **Swap in place, then wait** — the same chat continues: the controller shuts the old
+   engine down, swaps in the new backend, clears `backendSessionID` so the next turn
+   `start`s a fresh native conversation (never `resume`s), and **stops**. The brief is held
+   on the session (`pendingHandover`, durable) and folded into the backend prompt of the
+   next message the user sends. One transcript, one worktree, one branch, one diff — a
+   divider note marks the seam.
 
 ### 0.1 Confirmed product decisions (fixed)
 
@@ -54,6 +57,8 @@ lane (e.g. Sonnet 5/medium at Balanced).
 | Target selection | **Same Intelligence level.** Re-run `IntelligenceRouter.route` with the new purpose at the chat's existing `routedLevel`, `backendLock: nil` — the matrix cell supplies both model *and* its tuned effort (so "Deep backend = Sol/xhigh" becomes "Deep frontend = Opus/high", not Opus/xhigh). |
 | Handover author | **The outgoing agent**, via one injected turn — behind a pluggable seam (`HandoverComposer`, §5.4) so a different generator (side summarizer, dedicated model) can replace it later without touching the flow. Deterministic digest fallback always available. |
 | Handover timing | **On accept only.** No tokens are ever spent on offers the user declines. |
+| Handover visibility | **Invisible.** The brief never enters the transcript — not as assistant text, not as `runFinished.finalText`. It is a machine artifact for the incoming engine. |
+| Handover delivery | **Held for the next message.** Accepting a switch starts no turn: the brief waits on `Session.pendingHandover` (durable across relaunch) and is prepended to the backend prompt of the next message the user sends. A draft sent while the brief was being written *is* that next message and fires immediately. |
 | Detection points | **Both** draft-time (pre-send, debounced) and turn-end (prompt + reply prose). |
 | Eligibility | **Intelligence-routed chats only** (a live `RoutingNote`). A deliberate manual model pick — which already clears the routing note (`SessionController.setRoutingNote(nil)`) — is never second-guessed. Orchestra chats excluded. |
 | Sensitivity | **Single HIGH-confidence signal** fires the offer (draft or turn). The decline cooldown (§3.4) is the noise control. |
@@ -358,13 +363,14 @@ On **Switch**:
    (quota/degradation), show `.failed` with the reason; done.
 2. Phase → `.preparing`. Capture the pending draft (draft-triggered offers carry it
    already; also drain any composer text typed since).
-3. **Handover turn (old engine):** `controller.sendInput(AgentInput(text:
-   handoverBriefPrompt(for: target)), echoToTranscript: false)` — the
-   `deadWaitContinuationPrompt` shape: a machine-authored steering turn that never renders
-   as user text. The agent's *reply* — the brief itself — renders as a normal assistant
-   message: the old agent's visible sign-off. Full transparency, no hidden context.
-4. The coordinator watches the session's events (same seam as `classifyDisposition`) for
-   that turn's `runFinished`:
+3. **Handover turn (old engine):** `controller.beginPrivateTurn(AgentInput(text:
+   handoverBriefPrompt(for: target)))` — a machine-authored turn that is invisible on both
+   sides. The prompt never renders as user text, and the agent's *reply* — the brief
+   itself — is diverted to the caller instead of the canonical record: no seq, no JSONL,
+   no fan-out (§5.4). The transcript reads as if the switch simply happened.
+4. The composer reads that turn's events off the stream `beginPrivateTurn` returned
+   (returning it from the same actor hop that submits the turn is what removes the
+   attach-after-start race) and waits for its `runFinished`:
    - clean completion → brief = `HeuristicSummary.lastTurn(events).reply`;
    - **abort conditions** → interrupt + fallback (§5.2): a `toolCallStarted` during the
      handover turn (the prompt forbids tools; an agent that reaches for them anyway is
@@ -374,10 +380,21 @@ On **Switch**:
    `backendSessionID`/`nativeTranscriptPath` cleared, model/effort set, routing note
    rewritten, divider note ingested:
    `⇄ Context switched — Backend implementation → Frontend implementation ·
-   GPT-5.6 Sol (Extra) → Claude Sonnet 5 (Medium) · handover brief above`.
-6. **First new-engine turn:** `controller.beginSwitchedTurn(handover: brief, userText:
-   capturedDraft)` — ingests a visible `userText` event for the draft (if any), then
-   starts the turn with the *full* input:
+   GPT-5.6 Sol (Extra) → Claude Sonnet 5 (Medium) · your next message carries the handover
+   brief`.
+6. **Hold the brief:** `controller.setPendingHandover(brief)` — stored on
+   `Session.pendingHandover` and persisted. **Nothing runs.** The new engine sits idle and
+   the session settles to `.awaitingInput`; the divider note is the only thing the switch
+   adds to the chat. (A brief already pending from an earlier switch is *joined*, never
+   replaced — the second brief's author has seen none of the original work.)
+7. **The next message carries it.** `startConversationalTurn` — the single choke point
+   every turn passes through, so an immediate send and a `finishRun` queue flush behave
+   identically — folds a waiting brief into that turn's backend-bound input and clears it
+   (persisting the clear, so a relaunch can't re-send it). Only the *prompt* is wrapped:
+   the caller already echoed the user's own text, so the transcript shows what they typed
+   and nothing more. A draft the user sent while the card was `.preparing` is that next
+   message: `performContextSwitch` sends it right after `setPendingHandover`, so it fires
+   immediately, carrying the brief exactly as any later message would. The input is:
 
    ```
    You are taking over work in progress in this repository. A previous agent worked on
@@ -396,7 +413,7 @@ On **Switch**:
    (`SessionController.swift:1389+`). On Codex this is a fresh `thread/start`, which is
    also the only place Codex accepts a model, so the swap is correct there by
    construction.
-7. Phase cleared; composer returns to normal. The session's next turns run on the new
+8. Phase cleared; composer returns to normal. The session's next turns run on the new
    engine via ordinary resume.
 
 **Sends during `.preparing`:** the store stashes them onto the offer's captured draft
@@ -445,6 +462,35 @@ v1 ships `OutgoingAgentHandover` (§5.1-3/4, with the digest as its internal fal
 `IntelligenceProviding.generateText` / a one-shot `claude -p`
 (`AgentCLIIntelligenceBackend`, `Sources/NucleicCore/DelegatedIntelligence.swift:34`) with
 an `IntelligenceDelegation` twin template — deliberately not built in v1.
+
+### 5.4 Private turns (how the brief stays out of the record)
+
+`SessionController.beginPrivateTurn(_:)` submits a turn and returns an `AsyncStream` of its
+events to the caller alone. While it is in flight, `ingest` — the single-writer pipeline —
+diverts the turn's *prose* to that stream **before** anything can make it canonical: no
+`transcript.append` (so no seq, no JSONL), no `history.append`, no subscriber fan-out.
+
+The cut is by event kind, not by whole run:
+
+| Diverted (never canonical) | Recorded normally (and mirrored to the caller) |
+|---|---|
+| `assistantText`, `thinking`, `toolCallStarted`, `toolCallInputDelta`, `toolCallCompleted`, `toolResult`, `raw` | `usage`, `rateLimit`, `codexUsage`, `turnCompleted`, `runFinished`, `error`, `note`, approvals, `sessionStarted`, `fileChange` |
+
+Dropping the whole run would be wrong twice over: the tokens were really spent, so
+suppressing `usage`/`rateLimit`/`codexUsage` would silently falsify cost and quota
+accounting (and the `contextSwitchPreparationTokens` guards read them), and suppressing
+lifecycle events would leave the session unable to settle. `fileChange` is deliberately
+never suppressed — the truth about the worktree is not hidden, even though the brief
+prompt forbids tools. Skipping status derivation for the diverted kinds is safe:
+`SessionStatus.transition` maps every one of them to `.running`, which the session already
+is, and none of them stamp `updatedAt`.
+
+`RunFinished.finalText` is the second leak path — `TranscriptRenderIndex` turns it into a
+searchable excerpt and payload — so the canonical copy of the terminal event is rewritten
+with `finalText = nil` while the caller receives it intact (the abort ladder reads it as a
+fallback). One exception: an `.errored` outcome keeps its `finalText`, because there it is
+the harness's failure reason rather than agent prose, and both the transcript's auth-error
+banner and the fleet feed read it to explain what went wrong.
 
 ---
 
@@ -565,8 +611,12 @@ value through the existing `backendFactory` (`AppStore.swift:374`; the switch on
   clamped at the seam.
 - Handover flow with scripted fake backends: clean brief capture; each abort condition
   (tool call, approval, error, timeout) → digest fallback; stashed sends never reach the
-  old engine; `beginSwitchedTurn` echoes only the draft while the input carries the full
-  brief; post-swap turn takes the `RunSpec` (fresh-start) path and the *next* takes
+  old engine; the handover turn's prose reaches neither `transcriptSoFar()` nor the on-disk
+  JSONL while its `usage`/`runFinished` still reach the normal fan-out; accepting with no
+  draft starts zero runs and leaves `pendingHandover` readable back from
+  `GRDBMetadataStore`; the next ordinary send carries `--- HANDOVER BRIEF ---` in the
+  prompt while its `userText` event is only what the user typed, and the clear is
+  persisted; post-swap turn takes the `RunSpec` (fresh-start) path and the *next* takes
   `ResumeSpec` with the **new** `backendSessionID`.
 - Codex specificity: post-swap first turn is `thread/start` carrying the new model.
 
@@ -577,7 +627,10 @@ inside code blocks, reply questions ("should I also update the UI?" — a questi
 drift).
 
 **Manual (make build, run app):** create a routed backend chat → drift the draft → card
-appears pre-send → accept → watch brief + divider + fresh engine; decline/cooldown paths;
+appears pre-send → accept → confirm the divider is the *only* thing added (no brief text
+anywhere) and no turn starts → send the next message and confirm one fresh run on the new
+model that clearly has the prior context → repeat with a quit/relaunch between the switch
+and that message, which must not lose it; decline/cooldown paths;
 Codex→Claude and Claude→Codex both directions; a Control-project session with the
 per-backend container split on; iPhone shows the updated model/backend after a switch.
 
@@ -603,8 +656,10 @@ per-backend container split on; iPhone shows the updated model/backend after a s
   head is the real fix; until then the fixture set pins the worst cases and the heuristic
   layer's two-hit HIGH bar is the guard.
 - **The handover turn is a real agent turn**: it can ignore "no tools", stall, or write a
-  poor brief. Bounded by the abort ladder + digest fallback; quality is reviewable in the
-  transcript (the brief is visible). If field quality disappoints, the §5.4 seam is the
+  poor brief. Bounded by the abort ladder + digest fallback. Since the brief is private
+  (§5.4) a poor one is *not* reviewable in the transcript — the cost of keeping the chat
+  clean is that diagnosing brief quality means reading the incoming engine's first reply,
+  or instrumenting the composer. If field quality disappoints, the §5.3 seam is the
   designed replacement point.
 - **Handover cost is nonzero** (one old-model turn, cache-hot). Accepted per §0.1;
   surfaced honestly in the preparing copy.
@@ -627,12 +682,12 @@ per-backend container split on; iPhone shows the updated model/backend after a s
 
 | # | Item | Depends on | Deliverables |
 |---|---|---|---|
-| 1 | Core mutability + `switchEngine` | — | `Session.backend` → `private(set) var` (+ GRDB save path), `contextSwitchMuted` column, `SessionController.backend` → `var`, `switchEngine` + `beginSwitchedTurn`, revert clamp at the seam, unit tests |
+| 1 | Core mutability + `switchEngine` | — | `Session.backend` → `private(set) var` (+ GRDB save path), `contextSwitchMuted` column, `SessionController.backend` → `var`, `switchEngine` + `setPendingHandover`/`pendingHandover` (v43 column) consumed in `startConversationalTurn`, revert clamp at the seam, unit tests |
 | 2 | Offer model + resolution + throttle | — | `ContextSwitchOffer`, eligibility gate, `route(backendLock: nil)` target resolution + accept-time re-resolve, `ContextSwitchThrottle`, tests |
 | 3 | Turn-end drift watcher | 2 | prose extraction (code-strip, tail-bias) in `HeuristicSummary` style, `ingestUI` hook beside `classifyDisposition`, prompt-wins combination rule, fixtures + tests |
 | 3a | Reply lane onto AFM + cloud | 3, 10 | `classifyReplyPurpose` wire kind + reply-framed template twin, `IntelligenceProviding.classifyReplyPurpose` (nil default), AFM/delegated/cloud overrides, `ContextSwitchReplyClassifier` (AFM → cloud-when-unsure, `minReplyLength`), turn-end wiring, lane tests. Retired by item 10's trained model |
 | 4 | Draft-time watcher | 2 | `PromptPurposeService` instance in `SessionDetailView`, debounce reuse, offer/retract wiring |
-| 5 | Handover generation | 1, 2 | `handoverBriefPrompt`, `HandoverComposing` seam, `OutgoingAgentHandover` (abort ladder + 120 s bound) and `DigestHandover`, send-stash during `.preparing`, tests with fake backends |
+| 5 | Handover generation | 1, 2 | `handoverBriefPrompt`, `HandoverComposing` seam, `OutgoingAgentHandover` (abort ladder + 120 s bound) and `DigestHandover`, `SessionController.beginPrivateTurn` + `ingest` diversion (§5.4), send-stash during `.preparing`, tests with fake backends |
 | 6 | Accept orchestration | 1, 2, 5 | `AppStore.acceptContextSwitch/declineContextSwitch`, phase machine, divider + routing-note rewrite, container/quota/menu knock-on verifications (§6 list) |
 | 7 | `ContextSwitchBar` UI | 2 | card (offered/preparing/failed), reveal-slot integration + animations + slot ordering, ⋯ mute, Settings toggle |
 | 8 | Dark-ship + rollout | 3–7 | `nucleic.contextSwitchEnabled` default-false, local would-have-offered logging, canary review, default flip |

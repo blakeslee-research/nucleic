@@ -72,6 +72,10 @@ public actor SessionController {
     /// Supplied alongside ``knowledgeHandlers``; returns `nil` when the digest can't be read, which
     /// simply omits the section for that turn.
     private let knowledgeDigestProvider: KnowledgeDigestProvider?
+    /// Structured pull-request review bridge — exposed as `nucleic_pull_request_review` when
+    /// supplied. The app supplies it only for a chat opened *for* a pull request; every other chat
+    /// gets `nil` and never sees the tool.
+    private let pullRequestReviewHandlers: PullRequestReviewHandlers?
     /// App-wide serialized Claude OAuth broker. Nil in tests and host-only configurations.
     private let claudeCredentialBroker: ClaudeCredentialBroker?
 
@@ -89,6 +93,14 @@ public actor SessionController {
     private var activeStalls: [ProcessStallNote] = []
     private var history: [AgentEvent] = []
     private var subscribers: [UUID: AsyncStream<AgentEvent>.Continuation] = [:]
+    /// Fan-out for a *private* turn (see ``beginPrivateTurn``) — a machine-driven turn whose prose
+    /// must never reach the transcript. These subscribers see the turn's events verbatim; the
+    /// canonical pipeline sees only the parts that are safe to record.
+    private var privateRunSubscribers: [UUID: AsyncStream<AgentEvent>.Continuation] = [:]
+    /// True from the moment a private turn is submitted until its terminal event (or the close of
+    /// its run). While set, ``ingest`` diverts the turn's prose to `privateRunSubscribers` instead
+    /// of appending it to the canonical record.
+    private var privateRun = false
     private var runTask: Task<Void, Never>?
     /// Callers that care about the turn boundary rather than backend-stream teardown. Some harnesses
     /// emit `runFinished(.interrupted)` before their transport/process stream actually closes; an
@@ -98,6 +110,11 @@ public actor SessionController {
     /// History boundary for the currently consuming backend stream. An Orchestra worker's `join`
     /// uses it to ignore terminal events from earlier turns when that persisted worker is re-bound.
     private var currentRunHistoryStart = 0
+    /// Set when a worker's background wait (``joinSettled(onBackgroundWait:)``) must stop following
+    /// the session's watches: the supervisor's run ended, or the user stopped the watches by hand.
+    /// Either way no further turn is coming, so the parked join must settle on what it already has
+    /// rather than wait for a re-invocation that will never happen.
+    private var workerWaitAbandoned = false
     /// True while this actor is awaiting the shared credential broker before spawning a turn.
     /// Actor reentrancy means a second message can arrive during that await; it joins the ordinary
     /// pending queue instead of starting a second process with stale credentials.
@@ -151,6 +168,7 @@ public actor SessionController {
         monitorEventSink: MonitorEventSink? = nil,
         knowledgeHandlers: KnowledgeToolHandlers? = nil,
         knowledgeDigestProvider: KnowledgeDigestProvider? = nil,
+        pullRequestReviewHandlers: PullRequestReviewHandlers? = nil,
         claudeCredentialBroker: ClaudeCredentialBroker? = nil,
         initialHistory: [AgentEvent] = [],
         initialPendingApprovals: [ApprovalRequest] = [],
@@ -176,6 +194,7 @@ public actor SessionController {
         self.monitorEventSink = monitorEventSink
         self.knowledgeHandlers = knowledgeHandlers
         self.knowledgeDigestProvider = knowledgeDigestProvider
+        self.pullRequestReviewHandlers = pullRequestReviewHandlers
         self.claudeCredentialBroker = claudeCredentialBroker
         self.history = initialHistory  // replayed transcript for a resumed session
         self.latestContextSwitchDividerSeq = initialHistory.last(
@@ -267,27 +286,85 @@ public actor SessionController {
         }
     }
 
-    /// Replay events appended after a caller's captured history count, then stay attached for new
-    /// events if the controller is still live. This closes the otherwise unavoidable race between
-    /// starting a machine-injected turn and attaching a monitor: a very fast backend may finish
-    /// before the second actor hop, but its complete turn is still replayed here.
-    public func subscribe(afterHistoryCount count: Int) -> AsyncStream<AgentEvent> {
-        let id = UUID()
-        let start = min(max(0, count), history.count)
-        let replay = Array(history.dropFirst(start))
-        let ended = fanoutFinished
-        return AsyncStream { continuation in
-            for event in replay { continuation.yield(event) }
-            guard !ended else { return continuation.finish() }
-            subscribers[id] = continuation
-            continuation.onTermination = { [weak self] _ in
-                Task { await self?.removeSubscriber(id) }
-            }
+    private func removeSubscriber(_ id: UUID) {
+        subscribers[id] = nil
+    }
+
+    private func removePrivateSubscriber(_ id: UUID) {
+        privateRunSubscribers[id] = nil
+    }
+
+    /// Event kinds a private turn must not contribute to the canonical record: everything that
+    /// carries, or reconstructs, what the agent actually said or did. They are handed to the
+    /// private stream and dropped before `transcript.append`, so they never reach the JSONL, the
+    /// in-memory `history`, a mirror, or the ordinary fan-out.
+    ///
+    /// Deliberately *not* listed: `usage`/`rateLimit`/`codexUsage` (the tokens were really spent —
+    /// dropping them would silently falsify cost and quota accounting), lifecycle and error events
+    /// (the session must still settle), approvals, and `fileChange` (the truth about the worktree
+    /// is never suppressed, even though a private turn is prompted not to use tools).
+    private static func isPrivate(_ kind: AgentEvent.Kind) -> Bool {
+        switch kind {
+        case .assistantText, .thinking, .toolCallStarted, .toolCallInputDelta,
+            .toolCallCompleted, .toolResult, .raw:
+            return true
+        case .sessionStarted, .userText, .approvalRequested, .approvalResolved,
+            .turnCompleted, .runFinished, .error, .note, .fileChange, .usage,
+            .rateLimit, .codexUsage:
+            return false
         }
     }
 
-    private func removeSubscriber(_ id: UUID) {
-        subscribers[id] = nil
+    /// Run one machine-driven turn whose prose never enters the transcript, returning a stream of
+    /// the turn's events for the caller alone. Used by Context Switch to have the outgoing agent
+    /// write a handover brief: the chat must look untouched, so the prompt is not echoed (as with
+    /// any `echoToTranscript: false` send) *and* the reply is diverted here rather than appended.
+    ///
+    /// The stream is registered before the turn is submitted and returned from the same call, so
+    /// there is no window in which a very fast backend finishes before the caller attaches — the
+    /// race that a machine-injected turn plus a separate `subscribe()` would otherwise have.
+    ///
+    /// Throws if the controller is not between turns; the caller is expected to fall back to a
+    /// composition strategy that needs no turn.
+    public func beginPrivateTurn(_ input: AgentInput) async throws -> AsyncStream<AgentEvent> {
+        guard !switchingEngine else { throw EngineSwitchError.engineSwitchInProgress }
+        guard runTask == nil else { throw EngineSwitchError.runInFlight }
+        guard !preparingTurn else { throw EngineSwitchError.turnPreparationInProgress }
+        guard pendingQueue.isEmpty else { throw EngineSwitchError.queuedInput }
+        guard !session.status.isTerminal else { throw EngineSwitchError.terminalSession }
+
+        let id = UUID()
+        var continuation: AsyncStream<AgentEvent>.Continuation!
+        let stream = AsyncStream<AgentEvent> { continuation = $0 }
+        continuation.onTermination = { [weak self] _ in
+            Task { await self?.removePrivateSubscriber(id) }
+        }
+        privateRunSubscribers[id] = continuation
+        privateRun = true
+        do {
+            try await sendInput(input, echoToTranscript: false)
+        } catch {
+            endPrivateRun()
+            throw error
+        }
+        // `startConversationalTurn` can decline to start (terminal status, a turn that raced in).
+        // `endPrivateRun` runs before `finishRun` clears `runTask`, so a still-set `privateRun`
+        // with no run task means no turn was ever submitted — report that rather than handing
+        // back a stream that will never yield.
+        guard !privateRun || runTask != nil else {
+            endPrivateRun()
+            throw EngineSwitchError.runInFlight
+        }
+        return stream
+    }
+
+    /// Close out a private turn: stop diverting events and end the caller's stream. Idempotent —
+    /// it runs at the turn's terminal event and again as `finishRun`'s safety net, so a backend
+    /// stream that dies without one can never park the caller.
+    private func endPrivateRun() {
+        privateRun = false
+        for continuation in privateRunSubscribers.values { continuation.finish() }
+        privateRunSubscribers.removeAll()
     }
 
     /// Await the current run's completion. Ordinary sessions wait for the consume task and backend
@@ -300,6 +377,62 @@ public actor SessionController {
             return
         }
         await runTask?.value
+    }
+
+    /// Await a machine-spawned worker's run to **settle** — following it across every continuation a
+    /// `nucleic_monitor` watch drives — and return the turn that settled it.
+    ///
+    /// A worker owns one autonomous turn, and normally that turn's end is its answer. A turn that
+    /// ended with a watch still armed is the exception: the agent deliberately stopped in order to be
+    /// re-invoked when the watch fires, and the thing it was waiting for lands in that *later* turn.
+    /// Treating the first end as the worker's report would hand the supervisor an answer written
+    /// before the work it describes — "done" while the build it is watching is still running — and,
+    /// in a sequence, start the next step on that false premise. So the wait continues here: the
+    /// worker is monitoring rather than done, and only a turn that ends with nothing armed settles it.
+    ///
+    /// `onBackgroundWait` fires each time the run parks on a watch, before this call re-parks, so the
+    /// caller can say so on the supervisor's channel. Returns nil when the stream closed without a
+    /// terminal event, or when the wait was abandoned (``cancelWorkerRun()``,
+    /// ``stopBackgroundWatches()``) — the caller then reports whatever the transcript already holds.
+    public func joinSettled(
+        onBackgroundWait: @Sendable () async -> Void = {}
+    ) async -> RunFinished? {
+        workerWaitAbandoned = false
+        var finished: RunFinished?
+        if isOrchestraWorker, runTask != nil {
+            finished = await waitForTurnEnd(afterHistoryCount: currentRunHistoryStart)
+        } else {
+            await runTask?.value
+            finished = terminalOutcome(afterHistoryCount: currentRunHistoryStart)
+        }
+        while finished?.waitingOnBackground == true, !workerWaitAbandoned {
+            // Captured before the callback suspends this actor, so a watch that fires and completes
+            // its whole turn during that window is found in history rather than waited for twice.
+            let resumeFrom = history.count
+            await onBackgroundWait()
+            if workerWaitAbandoned { break }
+            finished = await waitForNextTurnEnd(afterHistoryCount: resumeFrom)
+        }
+        return finished
+    }
+
+    /// Stop following a worker's background wait and release the parked ``joinSettled(onBackgroundWait:)``.
+    /// Sets the abandon flag *before* resuming so a waiter released here can never re-park.
+    private func abandonWorkerWait() {
+        workerWaitAbandoned = true
+        resolveTurnEndWaiters(nil)
+    }
+
+    /// Cancel a spawned worker's run from the outside — its supervisor's turn ended, so nothing will
+    /// read its report. Interrupts a live turn; a worker parked in a background wait has no turn to
+    /// interrupt, so its watches are torn down and the wait released instead. Without that second
+    /// half the worker would hold its concurrency slot until a watch nobody is waiting on happened
+    /// to fire — or, for a persistent watch, forever.
+    public func cancelWorkerRun() async {
+        await backend.interrupt()
+        guard runTask == nil else { return }
+        _ = await backend.stopArmedMonitors()
+        abandonWorkerWait()
     }
 
     /// Await the current turn's canonical terminal event, without requiring the backend stream to
@@ -319,6 +452,30 @@ public actor SessionController {
             if let finished = terminalOutcome(afterHistoryCount: historyCount) {
                 continuation.resume(returning: finished)
             } else if runTask == nil {
+                continuation.resume(returning: nil)
+            } else {
+                turnEndWaiters[id] = continuation
+            }
+        }
+    }
+
+    /// Await the next canonical terminal event after `historyCount`, parking even when **no run is
+    /// in flight**. That is exactly the shape a background wait needs and the one `waitForTurnEnd`
+    /// refuses: the turn that armed the watch has already ended, and the run that answers it does
+    /// not exist until the watch fires. Returns nil only when the wait is abandoned
+    /// (``abandonWorkerWait()``) or a later run's stream dies without a terminal event.
+    private func waitForNextTurnEnd(afterHistoryCount historyCount: Int) async -> RunFinished? {
+        if let finished = terminalOutcome(afterHistoryCount: historyCount) { return finished }
+        if workerWaitAbandoned { return nil }
+
+        let id = UUID()
+        return await withCheckedContinuation {
+            (continuation: CheckedContinuation<RunFinished?, Never>) in
+            // Re-check inside registration for the same reason as `waitForTurnEnd`: all three
+            // operations serialize on this actor, so nothing can land between the scan and the park.
+            if let finished = terminalOutcome(afterHistoryCount: historyCount) {
+                continuation.resume(returning: finished)
+            } else if workerWaitAbandoned {
                 continuation.resume(returning: nil)
             } else {
                 turnEndWaiters[id] = continuation
@@ -500,7 +657,8 @@ public actor SessionController {
     }
 
     /// The system prompt appended to a run: the sandbox build guidance (when sandboxed), the
-    /// nvrsion version-control guidance (when this chat edits the shared trunk), the project
+    /// nvrsion version-control guidance (when this chat edits the shared trunk), the
+    /// pull-request briefing (when this chat was opened *for* a PR), the project
     /// knowledge-graph briefing (when this chat has a graph), and — for an Orchestra run — the
     /// standing prompt for its role (the supervisor's consent or the worker's briefing).
     /// Re-applied on every start / resume because the CLI doesn't persist
@@ -514,7 +672,7 @@ public actor SessionController {
         // environment; join them as the `environment` paragraph(s) the orchestration combiner
         // appends the role prompt after.
         let environment = [
-            environmentSystemPrompt, nvrsionSystemPrompt,
+            environmentSystemPrompt, nvrsionSystemPrompt, pullRequestSystemPrompt,
             Self.knowledgeSystemPrompt(briefing: knowledgeBriefing),
         ]
             .compactMap { $0 }
@@ -573,6 +731,149 @@ public actor SessionController {
             trunkBranch: project.nvrsion?.trunkBranch ?? ProjectNvrsion.defaultTrunkBranch)
     }
 
+    /// System-prompt guidance appended to a chat that was opened *for* a pull request, so the agent
+    /// knows what the chat is and where its output is going. `nil` for an ordinary chat.
+    ///
+    /// Re-applied every turn like the rest of this block: the context outlives the opening message,
+    /// and a follow-up turn ("what about the third one?") needs it as much as the first.
+    /// The review bridge for *this* turn: present only once the chat has been handed a pull
+    /// request. Read per turn rather than fixed at init because the handoff can arrive later —
+    /// "Address in chat…" into an already-open chat — and that chat's next turn should see the tool.
+    private var activePullRequestReviewHandlers: PullRequestReviewHandlers? {
+        session.pullRequestHandoff == nil ? nil : pullRequestReviewHandlers
+    }
+
+    private var pullRequestSystemPrompt: String? {
+        guard let handoff = session.pullRequestHandoff else { return nil }
+        return Self.pullRequestGuidance(
+            handoff: handoff, reviewToolAvailable: activePullRequestReviewHandlers != nil,
+            questionToolAvailable: !isOrchestraWorker)
+    }
+
+    /// The two option labels an address-feedback chat offers the user. Fixed strings rather than
+    /// something the model words per turn: the label is what comes back through the tool result, so
+    /// the paragraph telling the agent what to do with each answer can name the same string the
+    /// picker showed.
+    static let changeTheCodeChoice = "Change the code"
+    static let replyToTheReviewerChoice = "Reply to the reviewer"
+
+    /// The pull-request briefing text. Separated from `pullRequestSystemPrompt` so it can be
+    /// unit-tested without standing up a full controller.
+    ///
+    /// Two jobs. First, say what this chat is: the user is reading the answer next to the pull
+    /// request itself, not in an editor, and that changes what a useful answer looks like. Second,
+    /// stop the sign-off — an agent that ends "want me to fix these?" is offering a next step the
+    /// user has already decided on, and in a review chat it is offering the *wrong* one (the user's
+    /// next move is submitting a review, not authorizing edits).
+    ///
+    /// The two kinds want opposite things from the *first* turn, which is why they don't share a
+    /// paragraph. A review chat has one job and should do it: find things, file them, stop. An
+    /// "Address in chat…" chat is ambiguous by construction — a reviewer's comment can be answered
+    /// by changing the code *or* by explaining why it already does what they want, and only the
+    /// user knows which. So it investigates and puts that choice to them, rather than picking
+    /// (which, before this, meant silently editing and committing a branch the user hadn't decided
+    /// to touch).
+    ///
+    /// That choice is *asked with the question tool*, not written as prose. A prose question ends
+    /// the turn: the user has to read two paragraphs, work out which half they are agreeing to, and
+    /// type it back, and the agent then has to re-establish everything it had just worked out. The
+    /// same question through `nucleic_ask_user` renders as `AskUserQuestionBar` — two clickable
+    /// options, both selectable at once — and *blocks*, so the answer lands mid-turn and the work
+    /// continues where it left off. `questionToolAvailable` is false only for a machine-spawned
+    /// worker, which is registered for `nucleic_ask_supervisor` instead and has no user to click
+    /// anything; that run falls back to naming the two paths in prose.
+    static func pullRequestGuidance(
+        handoff: PullRequestHandoff, reviewToolAvailable: Bool, questionToolAvailable: Bool = true
+    ) -> String {
+        var lines: [String] = []
+        switch handoff.kind {
+        case .review:
+            lines.append("""
+                This chat was opened to review pull request #\(handoff.number) \
+                (`\(handoff.headRef)` → `\(handoff.baseRef)`), not to change it. Don't edit, \
+                commit, or push anything unless the user asks in a later message.
+                """)
+            if reviewToolAvailable {
+                lines.append("""
+                    Report what you find by calling `\(PullRequestReview.toolName)` rather than \
+                    writing the findings out as prose. Give each finding the file and 1-based line \
+                    it is about wherever you can: those become draft review comments pinned to \
+                    those lines in Nucleic's pull-request viewer, which is where the user acts on \
+                    them. A finding with no file or line is still recorded, it just can't be \
+                    pinned. Nothing is sent to GitHub — the user submits the review themselves — so \
+                    file what you actually believe rather than hedging. A short sentence of prose \
+                    around the call is fine; repeating the findings underneath it is not.
+                    """)
+            }
+            lines.append("""
+                End the turn when the substance ends. Don't close with next-step offers, follow-up \
+                suggestions, or "let me know if you'd like me to…" — the user came here from the \
+                pull request and already knows what they want next.
+                """)
+        case .addressFeedback, .reviewThread:
+            lines.append("""
+                This chat was opened to address review feedback on pull request #\(handoff.number) \
+                (`\(handoff.headRef)` → `\(handoff.baseRef)`). The user is reading your answer \
+                beside the pull request, and will take it back to the reviewer.
+                """)
+            lines.append("""
+                Work out what the feedback is asking for before doing anything about it\
+                \(handoff.location.map { ", starting from `\($0)`" } ?? ""). Read the code it is \
+                about and decide whether it is right, already handled, or a misreading. Do not \
+                edit, commit, or push before the user has picked a path — not even an obvious \
+                one-line fix. The user has not yet decided whether this comment is answered by \
+                changing the code or by replying to the reviewer, and a commit takes that decision \
+                away from them.
+                """)
+            if questionToolAvailable {
+                lines.append("""
+                    Once you know what you found, put the two concrete paths — change the code, or \
+                    reply to the reviewer — to the user by calling \
+                    `\(AskUserQuestion.nucleicToolName)`, not by asking in prose. Exactly one \
+                    question, `multiSelect` true so they can pick both, options labelled \
+                    "\(Self.changeTheCodeChoice)" and "\(Self.replyToTheReviewerChoice)", and each \
+                    option's description saying what you would concretely do if they pick it — the \
+                    fix you have in mind, and the point the reply would make. Put what you found in \
+                    the message before the call, kept to what the choice needs. The call blocks and \
+                    returns their selection, so carry straight on in the same turn with whichever \
+                    they picked — both, when they pick both.
+                    """)
+                lines.append("""
+                    Don't write that question out as prose as well, and don't end the turn on it: \
+                    a question in your final message reaches nobody, because the turn is over and \
+                    nothing is waiting for a reply. The vague "anything else?" sign-off stays off \
+                    too.
+                    """)
+            } else {
+                lines.append("""
+                    End the turn with what you found and the two concrete paths — change the code, \
+                    or reply to the reviewer — and stop there for the user to pick one. That \
+                    question is the point of the turn; it is not the vague "anything else?" \
+                    sign-off, which you should still leave off.
+                    """)
+            }
+            if reviewToolAvailable {
+                lines.append("""
+                    When the user picks "\(Self.replyToTheReviewerChoice)", file the reply with \
+                    `\(PullRequestReview.toolName)` (verdict `comment`) rather than writing it out \
+                    as prose: one finding carrying the reply, pinned to the file and 1-based line \
+                    the thread is about\(handoff.location.map { " (`\($0)`)" } ?? ""). That lands \
+                    it as a draft comment in Nucleic's pull-request viewer, which is where the \
+                    user edits and submits it. Nothing is sent to GitHub by the call. When they \
+                    pick "\(Self.changeTheCodeChoice)", do that as ordinary work — the tool is \
+                    for the reply, not for reporting a diff.
+                    """)
+            }
+            lines.append("""
+                If changing the code takes you as far as committing or pushing, each one stops for \
+                the user's approval with its message and its contents shown to them — carrying on \
+                in the same turn means waiting there, not skipping it. Write a message you would be \
+                willing to have read on the pull request, since that is where it will be read.
+                """)
+        }
+        return lines.joined(separator: "\n\n")
+    }
+
     /// The build-environment guidance text. Separated from `environmentSystemPrompt` so it can be
     /// unit-tested without standing up a full controller. Describes the container's own toolchain
     /// (Node/npm, Python/pip, make/gcc, and — since hydrangeaOS 26.07 — a Linux Swift toolchain at
@@ -611,6 +912,26 @@ public actor SessionController {
             worktree `destination`; it copies that one reviewed file into the environment without \
             running `cp` through `host_exec`. It never overwrites an existing destination, and each \
             call asks the user to approve the exact source and destination.
+
+            Publishing to GitHub stops for the user's approval. A `gh pr comment`, `gh pr review`, \
+            `gh issue create/comment`, a PR opened/edited/closed/merged, a release, or a write \
+            `gh api` pauses while the user reads exactly what would be posted, so expect the command \
+            to sit there for a while — that is the gate, not a hang. Reading (`gh pr view`, \
+            `gh pr diff`, `gh run list`) is not gated. Write the text you actually \
+            want published rather than a placeholder you plan to edit afterwards. If it is denied, \
+            do not retry it and do not route around it with `curl` — give the user the text you \
+            wanted to post (for a pull-request review, file it with `nucleic_pull_request_review` \
+            so it lands as a draft they can submit) and let them publish it themselves.
+
+            `git commit` and `git push` stop the same way, and for the same reason: the commit is \
+            authored under the user's name, and the push is what their colleagues read. Both pause \
+            with the message and what it covers in front of the user; the rest of git (`add`, \
+            `status`, `diff`, `log`, branches, worktrees) runs unattended. So commit deliberately — \
+            a message you would be willing to have read on the pull request, covering the change you \
+            actually made — rather than committing out of habit every few minutes. If one is \
+            denied, leave the work in the tree and tell the user what you would have committed and \
+            the message you wanted; don't look for another spelling of the same write, because a \
+            wrapper script, an absolute-path git, or writing refs by hand is refused the same way.
             """
         // macOS-VM guidance is appended (when the tool is exposed) after the host_exec/no-host_exec
         // body below, so the agent learns it has an isolated Mac available for end-to-end work.
@@ -1552,6 +1873,7 @@ public actor SessionController {
             orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
             meshMessaging: meshMessagingHandlers,
             knowledge: knowledgeHandlers,
+            pullRequestReview: activePullRequestReviewHandlers,
             monitorEventSink: monitorEventSink,
             appendSystemPrompt: appendedSystemPrompt(knowledgeBriefing: knowledgeBriefing))
         // The user's turn is already in the transcript (echoed above, before the preparation
@@ -1598,6 +1920,7 @@ public actor SessionController {
             orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
             meshMessaging: meshMessagingHandlers,
             knowledge: knowledgeHandlers,
+            pullRequestReview: activePullRequestReviewHandlers,
             monitorEventSink: monitorEventSink,
             appendSystemPrompt: appendedSystemPrompt(knowledgeBriefing: knowledgeBriefing))
         consume(backend.resume(spec), injectingUserChunk: nil)
@@ -1763,10 +2086,16 @@ public actor SessionController {
         let knowledgeBriefing = await knowledgeBriefingText()
         preparingTurn = false
         guard runTask == nil, !session.status.isTerminal else { return }
+        // An accepted Context Switch left a handover brief waiting rather than spending a turn on
+        // it. This is the one choke point every turn passes through — an immediate send and
+        // `finishRun`'s queue flush both land here — so the brief rides the next turn whichever way
+        // it arrives. Only the backend-bound prompt is wrapped: the caller has already echoed the
+        // user's own text, so the transcript shows what they typed and nothing else.
+        let prompt = await consumePendingHandover(wrapping: input)
         if let backendSessionID = session.backendSessionID {
             let spec = ResumeSpec(
                 sessionID: session.id, backendSessionID: backendSessionID,
-                worktree: worktreePath, prompt: input,
+                worktree: worktreePath, prompt: prompt,
                 model: session.model, effort: resolvedEffort, autoApprove: session.auto,
                 container: container, allowHostExec: allowsHostExec,
                 allowMacVMExec: allowsMacVMExec,
@@ -1785,13 +2114,14 @@ public actor SessionController {
                 orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
                 meshMessaging: meshMessagingHandlers,
                 knowledge: knowledgeHandlers,
+                pullRequestReview: activePullRequestReviewHandlers,
                 monitorEventSink: monitorEventSink,
                 appendSystemPrompt: appendedSystemPrompt(knowledgeBriefing: knowledgeBriefing))
             consume(backend.resume(spec), injectingUserChunk: nil)
         } else {
             // No turn has run yet → this message starts the session.
             let run = RunSpec(
-                sessionID: session.id, worktree: worktreePath, prompt: input,
+                sessionID: session.id, worktree: worktreePath, prompt: prompt,
                 model: session.model, effort: resolvedEffort,
                 autoApprove: session.auto, approvalPolicy: .interactive,
                 container: container, allowHostExec: allowsHostExec,
@@ -1811,6 +2141,7 @@ public actor SessionController {
                 orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
                 meshMessaging: meshMessagingHandlers,
                 knowledge: knowledgeHandlers,
+                pullRequestReview: activePullRequestReviewHandlers,
                 monitorEventSink: monitorEventSink,
                 appendSystemPrompt: appendedSystemPrompt(knowledgeBriefing: knowledgeBriefing))
             consume(backend.start(run), injectingUserChunk: nil)
@@ -1874,31 +2205,43 @@ public actor SessionController {
         try? await metadataStore?.saveSession(session)
     }
 
-    /// Start the first turn on a newly-swapped backend. Only the user's pending draft is echoed to
-    /// the transcript; the backend receives that text wrapped with the outgoing agent's handover.
-    /// Since `switchEngine` cleared `backendSessionID`, this takes the fresh `RunSpec` path. Later
-    /// ordinary sends resume the new native session as usual.
-    public func beginSwitchedTurn(handover: String, userText: String?) async throws {
-        guard conversational else { throw EngineSwitchError.notConversational }
-        guard runTask == nil else { throw EngineSwitchError.runInFlight }
-        guard !preparingTurn else { throw EngineSwitchError.turnPreparationInProgress }
-        guard pendingQueue.isEmpty else { throw EngineSwitchError.queuedInput }
-        guard !switchingEngine else { throw EngineSwitchError.engineSwitchInProgress }
-        guard !session.status.isTerminal else { throw EngineSwitchError.terminalSession }
-        guard session.backendSessionID == nil else {
-            throw EngineSwitchError.nativeSessionStillAttached
+    /// Hold the outgoing agent's handover brief for the user's next message. An accepted switch
+    /// deliberately starts nothing: the new engine is idle until the user speaks, and the brief is
+    /// invisible until then — `startConversationalTurn` folds it into that turn's backend prompt
+    /// (and only the prompt, so the transcript still shows just what the user typed).
+    ///
+    /// Durable, so quitting between the switch and the next message doesn't lose the context.
+    ///
+    /// A brief already waiting is **joined**, never replaced: a second switch before the user has
+    /// replied is authored by an engine that has seen nothing of the original work, so dropping the
+    /// first brief would throw that context away.
+    public func setPendingHandover(_ markdown: String) async {
+        let brief = markdown.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !brief.isEmpty else { return }
+        if let existing = session.pendingHandover, !existing.isEmpty {
+            session.pendingHandover = existing + "\n\n" + brief
+        } else {
+            session.pendingHandover = brief
         }
+        session.updatedAt = now()
+        try? await metadataStore?.saveSession(session)
+    }
 
-        let draft = userText.flatMap { $0.isEmpty ? nil : $0 }
-        let restartingAfterAutoship = session.lastEventWasAutoship
-        session.lastTurnDisposition = nil
-        if let draft {
-            session.lastUserMessageAt = now()
-            await ingest(synthetic(.userText(makeUserChunk(draft))))
+    /// Fold a waiting handover brief into the turn's backend-bound prompt and clear it. Non-text
+    /// parts (attachments) ride along untouched; the text parts are replaced by the wrapped prompt,
+    /// which already contains them via `switchedTurnPrompt`. A no-op when nothing is pending, which
+    /// is every ordinary turn.
+    private func consumePendingHandover(wrapping input: AgentInput) async -> AgentInput {
+        guard let handover = session.pendingHandover, !handover.isEmpty else { return input }
+        session.pendingHandover = nil
+        try? await metadataStore?.saveSession(session)
+        let wrapped = Self.switchedTurnPrompt(
+            handover: handover, userText: input.plainText.flatMap { $0.isEmpty ? nil : $0 })
+        var parts: [AgentInput.Part] = [.text(wrapped)]
+        parts += input.parts.filter {
+            if case .attachment = $0 { return true } else { return false }
         }
-        await startConversationalTurn(
-            AgentInput(text: Self.switchedTurnPrompt(handover: handover, userText: draft)),
-            restartingAfterAutoship: restartingAfterAutoship)
+        return AgentInput(parts: parts)
     }
 
     static func switchedTurnPrompt(handover: String, userText: String?) -> String {
@@ -2213,6 +2556,12 @@ public actor SessionController {
     /// is left alone.
     public func stopBackgroundWatches() async -> [String] {
         let stopped = await backend.stopArmedMonitors()
+        // For a spawned worker this is also the end of its run: its supervisor is parked in
+        // `joinSettled`, and with the watches gone nothing will start the turn that waiter is
+        // waiting for. Release it here or the worker stays "Monitoring…" to its supervisor forever.
+        // Only when no turn is in flight — a watch stopped mid-turn is settled by that turn's own
+        // terminal event, and resolving here would report the worker before it has finished talking.
+        if runTask == nil { abandonWorkerWait() }
         guard session.status == .awaitingInput,
               session.lastTurnDisposition == .waitingBackground
         else { return stopped }
@@ -2444,6 +2793,16 @@ public actor SessionController {
         session.pullRequestURL = url
         session.pullRequestNumber = number
         session.pullRequestBase = base
+        session.updatedAt = now()
+        try? await metadataStore?.saveSession(session)
+    }
+
+    /// Record that this chat was opened *for* a pull request — the handoff decoded from its opening
+    /// message. Distinct from ``setPullRequestInfo``, which records a PR this chat's own work
+    /// opened. Persisted because it is read on every turn: it gates `nucleic_pull_request_review`
+    /// and supplies the per-turn briefing that tells the agent what the chat is for.
+    public func setPullRequestHandoff(_ handoff: PullRequestHandoff) async {
+        session.pullRequestHandoff = handoff
         session.updatedAt = now()
         try? await metadataStore?.saveSession(session)
     }
@@ -2775,6 +3134,15 @@ public actor SessionController {
     }
 
     private func ingest(_ incoming: AgentEvent) async {
+        // A private turn (Context Switch's handover author) is diverted before anything can make it
+        // canonical: its prose is handed to the requesting caller and dropped here, so it never gets
+        // a seq, never reaches the JSONL or `history`, and never fans out. Skipping status
+        // derivation is safe — `SessionStatus.transition` maps every diverted kind to `.running`,
+        // which the session already is, and none of them restamp `updatedAt`.
+        if privateRun, Self.isPrivate(incoming.kind) {
+            for continuation in privateRunSubscribers.values { continuation.yield(incoming) }
+            return
+        }
         // A managed worker's interrupted turn is a failed delegated task, not a successful return.
         // Record that failure before the terminal event releases `join()`, so the Orchestra runner
         // reports `.failed` through its existing last-error path. Keep it recoverable: interruption
@@ -2787,7 +3155,16 @@ public actor SessionController {
                 recoverable: true, message: "The worker was interrupted before it completed."))))
         }
         let queuedEvent = eventMarkingQueuedInterruption(incoming)
-        let event = await eventMarkingLockWait(queuedEvent)
+        var event = await eventMarkingLockWait(queuedEvent)
+        // A private turn's non-diverted events (lifecycle, usage, errors) are recorded normally,
+        // but the caller still needs them verbatim, and the terminal event closes the turn out.
+        if privateRun {
+            for continuation in privateRunSubscribers.values { continuation.yield(event) }
+            if case .runFinished = event.kind {
+                event = Self.eventWithoutFinalText(event)
+                endPrivateRun()
+            }
+        }
         // 1. Canonical seq — the single serialization point (RUNTIME §2.1).
         let canonical: AgentEvent
         do {
@@ -2934,6 +3311,27 @@ public actor SessionController {
                 interruptionReason: .sendQueuedMessages)))
     }
 
+    /// Strip a private turn's final message before its terminal event becomes canonical.
+    /// `RunFinished.finalText` is the agent's last reply repeated — `TranscriptRenderIndex` turns
+    /// it into a searchable excerpt and payload — so leaving it would put the very prose the
+    /// diversion exists to hide back into the record. An `.errored` outcome is left intact: its
+    /// `finalText` is the harness's failure reason, not agent prose, and both the transcript's
+    /// auth-error banner and the fleet feed read it to explain what went wrong.
+    private static func eventWithoutFinalText(_ event: AgentEvent) -> AgentEvent {
+        guard case .runFinished(let finished) = event.kind,
+              finished.finalText != nil, finished.outcome != .errored
+        else { return event }
+        return AgentEvent(
+            sessionID: event.sessionID, seq: event.seq, at: event.at, backend: event.backend,
+            nativeType: event.nativeType,
+            kind: .runFinished(RunFinished(
+                outcome: finished.outcome, finalText: nil,
+                totalUsage: finished.totalUsage, durationMs: finished.durationMs,
+                waitingOnBackground: finished.waitingOnBackground,
+                waitingOnLock: finished.waitingOnLock,
+                interruptionReason: finished.interruptionReason)))
+    }
+
     /// A blocking edit gate can outlive the provider turn which called it. Convert that turn-end
     /// into the same structural background-wait signal used by `nucleic_monitor`; AppStore then
     /// suppresses Done/autoship/teardown while the lock queue watches for the availability edge.
@@ -2983,6 +3381,10 @@ public actor SessionController {
     }
 
     private func finishRun() async {
+        // Before `runTask` clears: a private turn whose stream died without a terminal event must
+        // still stop diverting and release its caller, and `beginPrivateTurn` reads the two
+        // together to tell "the turn never started" from "the turn already ended".
+        endPrivateRun()
         runTask = nil
         // A backend stream should carry its terminal event, but if an interrupted process exits
         // without one, preserve both lifecycle settlement and the queue-specific transcript label.

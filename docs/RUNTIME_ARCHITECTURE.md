@@ -81,7 +81,7 @@ writer. The transcript and UI always get the full firehose.
 | `GitWorktreeManager` | `actor` (conforms to `WorktreeManaging`) | Git/worktree ops; per-repo structural lock (WORKTREE_MANAGER §1). |
 | `MergeQueue` | `actor` | Autoship: serializes finished sessions' merges per target branch; FIFO + per-session dedupe; reports status (§3.1). |
 | `ProcessHost` | `actor` | Spawns/monitors child processes, line-buffered stdio, signal delivery, lifecycle. |
-| `ContainerManager` | `actor` | Sandbox lifecycle *policy*: per-container busy ref-counts, idle timers, teardown, shared-control-container naming. Drives `ContainerEngine`. |
+| `ContainerManager` | `actor` | Sandbox lifecycle *policy*: per-container busy ref-counts, idle timers, teardown, shared-control-container naming, and disk reclamation — `reconcile(activeSessions:)` at launch plus `reclaimIdleClones` on `AppStore`'s 60 s maintenance loop, which also collects an agent's throwaway `linux_container` boxes on their own shorter clock. Drives `ContainerEngine`. |
 | `ContainerEngine` | `actor` | In-process container runtime on Apple's `containerization` framework (the mechanism `ContainerManager` drives): one shared VM manager (bundled kernel + vminitd), image store, `vmnet` network, and a registry of live `LinuxContainer`s. Daemonless → VMs are bounded by the app process; `reconcile` is on-disk GC. An agent run is an `exec` whose vsock stdio is adapted to `ProcessHandle` (`ContainerizedProcessHandle`), so backends drive it exactly like a host spawn. |
 | `SyncHost` | `actor` (`Sync/SyncHost.swift`) | `SecureChannel`s to clients, subscription registry, per-subscriber broadcast/throttle. |
 | `PushRelayClient` | `actor` (`Sync/PushRelayClient.swift`) | Out-of-band notification of a backgrounded phone: posts APNs alert / Live Activity payloads through the edge worker (SYNC_PROTOCOL §6). There is no host-local notification service — the Mac's own attention-getting is the app UI. |
@@ -186,6 +186,44 @@ ACP:     session/request_permission ─┤
 The coordinator's in-memory always-rules are consulted *before* surfacing: a matching rule auto-resolves without ever
 emitting `approvalRequested` to humans (matching the normalized "always allow" semantics even
 where the CLI re-asks every time).
+
+---
+
+## 5.1 Worker turn boundaries vs. monitor mode
+
+A spawned Orchestra worker runs **one turn**, and its supervisor's `nucleic_worker` /
+`nucleic_supervise` call is parked on that turn's end. `nucleic_monitor` breaks the equivalence
+between "turn ended" and "worker reported": a worker that arms a watch ends its turn *in order to*
+be re-invoked when the watch fires, so the answer it was asked for lands in a later turn.
+
+The signal is already carried end-to-end — the backend sets `RunFinished.waitingOnBackground` from
+its armed-monitor set, which becomes `TurnDisposition.waitingBackground` on the session. Worker
+plumbing reads it in three places so no surface can call such a worker done:
+
+1. **The join.** `SessionController.joinSettled(onBackgroundWait:)` — used by all three worker
+   runners in place of `join()` — loops while the turn it just observed ended with a watch armed,
+   waiting for the next turn end instead of returning. Only a turn that ends with nothing armed
+   settles it. Two edges release the loop rather than park forever: `stopBackgroundWatches()` (the
+   user pressed stop, so no turn is coming) and `cancelWorkerRun()` (the supervisor's own run ended,
+   which also tears the watches down).
+2. **The supervisor's view.** `OrchestraWorkerCoordinator` carries a third worker state,
+   `monitoring`, between `running` and `done`. It counts as outstanding everywhere `running` does —
+   `runningCount()`, `isBatchComplete`, sequence advancement — and `nucleic_supervise` additionally
+   reports `remaining_monitoring` with a note, so a supervisor is told *why* nothing is landing
+   rather than inferring silence. `AppStore.orchestraWorkerChannels` (worker-keyed) lets the monitor
+   event sink clear the flag the moment a watch fires and the worker goes back to work.
+3. **The UI.** `WorkerRunState.monitoring` (from `.awaitingInput`/`.finished` +
+   `.waitingBackground`) reads "Monitoring", keeps the orchestra gold, and is **not** `isSettled` —
+   so the Workers panel, the transcript's plan card, and the composer's working bar all keep the
+   worker in flight.
+
+The failure this replaces: a worker parked on a watch was `.awaitingInput`, which the worker
+vocabulary mapped straight to Done. The supervisor was told the work had landed before it had, and
+a sequence started its next step on a report that did not exist.
+
+A *bounded* watch cannot strand a worker: when it exits, stalls, or is shut down it delivers a
+closing notice through the sink, which is a turn that ends with nothing armed. Only
+`persistent: true` parks indefinitely, which is what it is for.
 
 ---
 

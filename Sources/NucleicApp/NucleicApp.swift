@@ -247,6 +247,11 @@ struct NucleicApp: App {
             // Archived-chat retention (opt-in, "Never" default): deletes on an Optimized-storage
             // Mac, compresses on an All-Copies one — the role rides along for that branch.
             store.sessionDataRetentionInterval = SessionDataRetentionPolicy.stored.interval
+            // Container rootfs clones: pure cache, so these default ON (unlike chat data). Pushed
+            // at launch as well as from Settings, since the sweep runs whether or not the pane is
+            // ever opened.
+            store.containerCloneRetentionInterval = ContainerCloneRetentionPolicy.stored.interval
+            store.scratchContainerRetentionInterval = ScratchContainerRetentionPolicy.stored.interval
             store.setEnabledStatusProviders(StatusIndicatorSettings.storedEnabledProviders)
             // Hand the sync host the account-aware model/effort catalog so paired phones render
             // the same picker (including Sol's Pro-only level) as this Mac.
@@ -309,18 +314,26 @@ struct NucleicApp: App {
                         ModelCatalog.wireCatalog(codexPro: store.isCodexPro))
                 }
                 // The window is never narrower than what it is actually showing: the fixed
-                // sidebar, the chat's own floor, and one floor-width column for each side that
-                // currently has panels docked in it (`PanelWidthPolicy` derives all three, and
-                // explains why the columns count at their minimum rather than their live width).
-                // This is what makes the panels' bound reachable — with the row guaranteed to
-                // hold chat + columns, a divider can never be dragged over the transcript, and
-                // in the narrowest window it can't be dragged at all.
+                // sidebar, plus the wider of (the chat's floor with one floor-width column per
+                // docked side) and (the widest detail surface's own floor). `PanelWidthPolicy`
+                // derives all of it, and explains why the columns count at their minimum rather
+                // than their live width. This is what makes the panels' bound reachable — with
+                // the row guaranteed to hold chat + columns, a divider can never be dragged over
+                // the transcript.
                 //
-                // With no panels docked that comes to 806pt, so the common case still fits the
-                // ~1024×768 fallback framebuffer a macOS VM can present before it negotiates its
-                // real mode — the case the old flat 720 floor was chosen for. A window squeezed
-                // to the floor still reflows cleanly: the home dashboard stacks its cards past
-                // its 600pt threshold, and the chat degrades rather than breaking.
+                // It is also what keeps the sidebar at its pinned width. A window allowed below
+                // sidebar + pane makes AppKit find the shortfall somewhere, and it takes it from
+                // the sidebar: at the old 806pt floor the column rendered ~178 wide with its
+                // 306pt of content drawn over both edges, which is what ate the search and tab
+                // bars' side padding.
+                //
+                // With no panels docked this now comes to 1089pt, up from 806 — the home
+                // dashboard's composer row is simply wider than the chat's floor, and 806 was
+                // only ever enough for the chat. That no longer fits the ~1024×768 fallback
+                // framebuffer a macOS VM can present before it negotiates its real mode; on a
+                // display narrower than the minimum `WindowMinimumWidthConfigurator` caps the
+                // window to the visible frame rather than running it off the screen edge, and
+                // the layout degrades from there.
                 .frame(minWidth: windowMinimumWidth, minHeight: 480)
                 // `minWidth` bounds a resize but doesn't move a window that was already narrower
                 // when the minimum rose — docking a panel into an empty column. This grows it.

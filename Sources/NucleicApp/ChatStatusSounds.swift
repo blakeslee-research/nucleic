@@ -39,7 +39,7 @@ enum ChatStatusSounds {
     /// rather than the second silently no-op'ing on an already-playing shared instance.
     @MainActor
     static func play(_ sound: ChatStatusSound) {
-        guard !NotificationDoNotDisturb.isActive() else { return }
+        guard !NotificationDoNotDisturb.silences(.alertSounds) else { return }
         let (enabled, name): (Bool, String)
         switch sound {
         case .done: (enabled, name) = (playOnDone, doneSoundName)

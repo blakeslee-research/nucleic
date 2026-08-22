@@ -179,7 +179,9 @@ struct ChatInputField: NSViewRepresentable {
         context.coordinator.pendingAutoFocus = autoFocus
         scroll.onLayout = { [weak coordinator = context.coordinator] in
             coordinator?.recomputeHeight()
-            coordinator?.focusIfNeeded()
+            // Deliberately *not* `focusIfNeeded()`: this closure runs inside the window's
+            // display cycle, which is no place to change the first responder.
+            coordinator?.scheduleFocusIfNeeded()
         }
         apply(to: textView, coordinator: context.coordinator, forceStyle: true)
         context.coordinator.recomputeHeight()
@@ -289,6 +291,8 @@ struct ChatInputField: NSViewRepresentable {
         /// Coalesces TextKit fitting to the next run-loop turn. Native text insertion completes
         /// immediately; a burst of key events pays at most one `ensureLayout` pass per turn.
         private var heightRecomputeScheduled = false
+        /// Coalesces the auto-focus hop out of the layout pass; see `scheduleFocusIfNeeded()`.
+        private var focusHopScheduled = false
         /// Undo history private to this field, handed to the text view by `undoManager(for:)`.
         ///
         /// Left to itself an `NSTextView` registers its edits with the *window's* undo manager —
@@ -330,6 +334,30 @@ struct ChatInputField: NSViewRepresentable {
             guard pendingAutoFocus, let textView, let window = textView.window else { return }
             window.makeFirstResponder(textView)
             pendingAutoFocus = false
+        }
+
+        /// `focusIfNeeded()` from a context that may be inside the window's display cycle.
+        ///
+        /// `NSView.layout()` runs under `-[NSWindow displayIfNeeded]`, and changing the first
+        /// responder there re-enters AppKit in the middle of a pass it has not finished:
+        /// resigning and becoming first responder invalidates the text view's display, and the
+        /// SwiftUI focus handlers it can run are free to mutate the very hierarchy AppKit is
+        /// walking. That is how a view ends up dirtied against an ancestor it no longer has —
+        /// the shape of the `NSViewGetTransformToDescendant` assertion (an abort inside
+        /// `_updateLayerBackedness` → `-[NSTextView setNeedsDisplayInRect:]` → `_dirtyRect`)
+        /// seen in the 0.7.0 (985) crash report. One runloop hop puts the responder change back
+        /// outside the display cycle, where it belongs.
+        ///
+        /// Coalesced, and a no-op once focus has landed, so the layout passes that follow every
+        /// keystroke cost nothing.
+        func scheduleFocusIfNeeded() {
+            guard pendingAutoFocus, !focusHopScheduled else { return }
+            focusHopScheduled = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.focusHopScheduled = false
+                self.focusIfNeeded()
+            }
         }
 
         /// Report the fitted height: one line at rest, growing with the text, capped

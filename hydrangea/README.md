@@ -41,8 +41,10 @@ is specified in [`docs/HYDRANGEA_SDK_DESIGN.md`](docs/HYDRANGEA_SDK_DESIGN.md).
 - `swift package resolve`, `swift build`, `swift test`
 - Historical extraction baseline: 432 tests in 46 suites (348 tests / 36 suites in
   `HydrangeaProtocolTests`; 84 tests / 10 suites in `HydrangeaCoreTests`).
-- Current verified baseline: 575 tests in 65 suites, including 119 tests / 13 suites in
-  `HydrangeaMeshTests` and 24 tests / 6 suites in `HydrangeaNodeTests`.
+- Current verified baseline (2026-08-22): **826 tests in 100 suites**, green on Linux —
+  `HydrangeaProtocolTests` 353/36, `HydrangeaMeshTests` 146/16, `HydrangeaNodeTests` 136/24,
+  `HydrangeaCoreTests` 99/10, `HydrangeaTransferTests` 40/4, `HydrangeaMirrorTests` 28/3,
+  `HydrangeaContinuityTests` 24/7.
 - Suggested CI command, per monorepo convention: `swift test --disable-automatic-resolution`
 - `Package.resolved` is deliberately committed so that child-repository CI uses a pinned resolution.
 - The **`git` executable is a runtime requirement**: snapshot and restore shell out to `git`.
@@ -75,6 +77,21 @@ you can make to this repository.
 | The `carbon*` wire discriminator family — `fetchCarbonHeads`, `carbonShardData`, `carbonLockAcquire`, … | `MessageEnvelope` / `ProtocolJSON`, pinned by the ABI fixture corpus | A mesh split: old and new peers cannot decode each other. |
 | `covalenceOriginDeviceID`, with legacy decode fallback `carbonOriginDeviceID` | `Dashboard` / `TransferMessages` | Transferred sessions lose their origin attribution. |
 | `nucleic.covalenceSessionMirror` (UserDefaults key) | `HydrangeaSessionMirror` | Existing installs silently reset their mirror state. |
+| `nucleic.carbon.storageMode`, `.diskCapGiB`, `.snapshotSeconds`, `.relayAllowed`, `.paranoidMode` (UserDefaults keys) | `HydrangeaNodeSettings`, via the §6 import | Imported settings re-read as absent, so every install silently reverts to defaults. |
+| `<Application Support>/carbon/` (the durability store directory) | `HydrangeaStoreLocation`, `durabilityStoreRoot` | Every existing install loses its entire local store: shards, manifests, heads and node documents. |
+
+The last row is frozen differently from the others: it is never renamed in place. Installs that
+have it keep it permanently, and only installs with no store yet are given the newer
+`hydrangea/store/` path — `HydrangeaStoreLocation` picks between them at launch from what is on
+disk. Nothing is copied, aliased or dual-written, which is why a rollback can never find half a
+store. See §7.1.2 of [`docs/HYDRANGEA_SDK_DESIGN.md`](docs/HYDRANGEA_SDK_DESIGN.md).
+
+The HKDF row is likewise frozen forever *for existing bytes*, but is no longer a dead end for new
+ones: a sealed blob may now carry a cleartext, authenticated version envelope, and the newer
+`nucleic.hydrangea.*` schedule is reachable only through it. Legacy blobs have no envelope, so they
+keep deriving the v1 subkeys and are never re-encrypted. Reading both versions ships before writing
+either — an already-installed build cannot be taught the envelope after the fact — so nothing
+writes the new version until `HydrangeaCryptoFloor` says the whole fleet can read it (§7.1.1).
 
 The historical record of how these spellings came to be frozen is
 [`docs/BRANDING_LAYERS_PLAN.md`](docs/BRANDING_LAYERS_PLAN.md), kept here for exactly that reason.

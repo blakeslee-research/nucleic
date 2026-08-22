@@ -138,6 +138,74 @@ struct SubscriptionUsageTests {
         }
     }
 
+    /// A body that is valid JSON but carries no window this build recognizes — what an
+    /// unannounced reshape of the undocumented endpoint looks like — must fail rather than
+    /// parse to an all-nil snapshot. An empty success gets *stored*, so `subscriptionUsage`
+    /// goes non-nil while `peakUtilization` stays nil: every consumer's guard then reads it as
+    /// "no data" and the card falls back to the coarse "Quota OK", with nothing scheduled to
+    /// retry and nothing logged. As a thrown error it retries, it logs, and it shows.
+    @Test func responseWithNoRecognizedWindowsThrows() {
+        #expect(throws: SubscriptionUsageError.self) {
+            try SubscriptionUsageFetcher.parse(Data("""
+            { "usage_windows": [ { "name": "session", "used_pct": 38 } ] }
+            """.utf8))
+        }
+        // An empty limits array is the same failure, not an empty success.
+        #expect(throws: SubscriptionUsageError.self) {
+            try SubscriptionUsageFetcher.parse(Data(#"{ "limits": [] }"#.utf8))
+        }
+    }
+
+    /// Retry pacing after a failed fetch: 30s, doubling per consecutive failure, capped at ten
+    /// minutes. The cap matters more than the ramp — quota is a routing input, so an endpoint
+    /// that stays down must still be probed often enough that recovery is measured in minutes
+    /// rather than in the hourly poll's worst case.
+    @Test func quotaRetryDelayEscalatesAndCaps() {
+        #expect(AppStore.nextQuotaRetryDelay(after: nil) == 30)
+        #expect(AppStore.nextQuotaRetryDelay(after: 30) == 60)
+        #expect(AppStore.nextQuotaRetryDelay(after: 60) == 120)
+        #expect(AppStore.nextQuotaRetryDelay(after: 300) == 600)
+        #expect(AppStore.nextQuotaRetryDelay(after: 600) == 600)
+        // And a success resets the ramp, so the next incident starts at 30s again.
+        #expect(AppStore.nextQuotaRetryDelay(after: nil) == 30)
+    }
+
+    /// A rejected credential must never join the transient-failure ladder. Retrying a dead token
+    /// every 30s can't succeed, and the repeated unauthenticated requests are what earn a 429 on
+    /// top — after which the rate limit is the visible error and the expired sign-in that caused
+    /// it is hidden. Observed in the field: `invalid_grant: Refresh token expired` → two ladder
+    /// retries → HTTP 429 pinned for as long as the app stayed open.
+    @Test func rejectedCredentialsAreAuthFailuresNotRetryableFaults() {
+        #expect(SubscriptionUsageError.http(401).isUnauthorized)
+        #expect(SubscriptionUsageError.http(403).isUnauthorized)
+        #expect(!SubscriptionUsageError.http(500).isUnauthorized)
+        #expect(!SubscriptionUsageError.rateLimited(retryAfter: 30).isUnauthorized)
+        #expect(!SubscriptionUsageError.noToken.isUnauthorized)
+        // And the card names the remedy rather than the status code.
+        #expect(SubscriptionUsageError.http(401).summary == "Claude sign-in expired — sign in again")
+        #expect(SubscriptionUsageError.http(500).summary == "HTTP 500")
+    }
+
+    /// Rate-limit pacing: the server's `Retry-After` is authoritative when present, clamped so a
+    /// malformed or punitive header can't pin the gauge for a day; otherwise the hold escalates
+    /// rather than re-arming a constant, since a fixed hold is just a fixed rate of futile
+    /// requests renewing the limit it's waiting out.
+    @Test func rateLimitBackoffPrefersRetryAfterThenEscalates() {
+        typealias Backoff = AppStore
+        #expect(Backoff.nextRateLimitBackoff(after: nil, retryAfter: 120) == 120)
+        // Clamped at both ends.
+        #expect(Backoff.nextRateLimitBackoff(after: nil, retryAfter: 5) == 60)
+        #expect(Backoff.nextRateLimitBackoff(after: nil, retryAfter: 86_400) == 3600)
+        // A server value wins over wherever the local ladder had climbed to.
+        #expect(Backoff.nextRateLimitBackoff(after: 1200, retryAfter: 90) == 90)
+        // Without one, escalate 5m → 10m → 20m → capped at 30m.
+        #expect(Backoff.nextRateLimitBackoff(after: nil, retryAfter: nil) == 300)
+        #expect(Backoff.nextRateLimitBackoff(after: 300, retryAfter: nil) == 600)
+        #expect(Backoff.nextRateLimitBackoff(after: 600, retryAfter: nil) == 1200)
+        #expect(Backoff.nextRateLimitBackoff(after: 1200, retryAfter: nil) == 1800)
+        #expect(Backoff.nextRateLimitBackoff(after: 1800, retryAfter: nil) == 1800)
+    }
+
     /// The usage endpoint reports percentages but never says what they're percentages *of*;
     /// the sibling profile endpoint carries the tier. Parsed leniently — the field has appeared
     /// at the root and nested under `account`, in both spellings.

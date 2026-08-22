@@ -305,6 +305,43 @@ struct AppStoreTests {
         #expect(snapshot.session.routedReason?.contains("Remote Intelligence preview") == true)
     }
 
+    /// The remote surface's own start (`ClientMsg.startChatDirect`, SDK design §7.2(b)) answers
+    /// with the id of the session it actually created — the `SyncHostBridge` default can only say
+    /// "started", which is why `AppStore` overrides it.
+    @Test func directRemoteStartAnswersWithTheCreatedSession() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let project = try #require(await store.addProject(
+            name: "demo", rootPath: repo.root, defaultBranch: "main"))
+
+        let started = await store.startChatDirect(
+            StartChatRequest(projectID: project.id, message: "Start from the phone"),
+            requestID: "req-1")
+
+        #expect(started.requestID == "req-1")
+        #expect(started.error == nil)
+        let summary = try #require(store.summaries.first { $0.projectID == project.id })
+        #expect(started.sessionID == summary.id)
+    }
+
+    /// …and a start that can't happen comes back as a rendered failure rather than the silence the
+    /// v1 shared frame gave a phone composer.
+    @Test func directRemoteStartReportsAnUnknownProject() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+
+        let started = await store.startChatDirect(
+            StartChatRequest(projectID: ProjectID(rawValue: "gone"), message: "Start from the phone"),
+            requestID: "req-2")
+
+        #expect(started.requestID == "req-2")
+        #expect(started.sessionID == nil)
+        #expect(started.error == "no such project")
+        #expect(store.summaries.isEmpty)
+    }
+
     /// Async analogue of `waitFor`, for conditions that must hop to an actor (e.g. the
     /// `lockQueueSnapshot()` accessor) and so can't run in `waitFor`'s synchronous closure.
     private func waitForAsync(_ condition: @escaping () async -> Bool, timeoutMs: Int = 3000) async {

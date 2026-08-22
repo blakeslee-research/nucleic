@@ -19,6 +19,45 @@ import Testing
                 == "Commit: Render bash summary lines as inline Markdown (code spans)")
     }
 
+    /// Regression: the *other* commit form agents emit, where the message reaches git through
+    /// a substitution — `-m "$(cat <<'EOF' … EOF)"`. Read literally, the `-m` value titled the
+    /// commit `$(cat` and gave it a body of `)`, which is what the approval card showed.
+    @Test func commitMessageFromSubstitutedHeredoc() {
+        let command = """
+            git add -A && git commit -m "$(cat <<'EOF'
+            Fix the login crash
+
+            The retry loop never reset its counter.
+            EOF
+            )"
+            """
+        #expect(GitCommandSummary.summary(for: command) == "Commit: Fix the login crash")
+        let block = GitCommandSummary.block(for: command)
+        #expect(block?.commit?.subject == "Fix the login crash")
+        #expect(block?.commit?.body == "The retry loop never reset its counter.")
+        #expect(block?.steps.map(\.label) == ["Stage all changes", "Commit"])
+    }
+
+    /// A substitution with no heredoc behind it has no message to recover, so the commit reads
+    /// as a bare commit rather than printing the shell fragment.
+    @Test func commitMessageFromUnrecoverableSubstitution() {
+        #expect(GitCommandSummary.summary(for: #"git commit -m "$(date +%F)""#) == "Commit changes")
+        #expect(GitCommandSummary.summary(for: #"git commit -m "`git describe`""#) == "Commit changes")
+    }
+
+    /// A message that merely *embeds* a substitution still has words of its own worth showing.
+    @Test func commitMessageWithEmbeddedSubstitution() {
+        #expect(
+            GitCommandSummary.summary(for: #"git commit -m "Release $(cat VERSION)""#)
+                == "Commit: Release $(cat VERSION)")
+    }
+
+    /// Backslash-escaped spaces make one message, not three tokens (the subject used to clip
+    /// to `Fix\`).
+    @Test func commitMessageWithEscapedSpaces() {
+        #expect(GitCommandSummary.summary(for: #"git commit -m Fix\ the\ crash"#) == "Commit: Fix the crash")
+    }
+
     /// A long subject is clipped on a word boundary so the title stays glanceable.
     @Test func longCommitSubjectIsClipped() {
         let command = #"git commit -m "Render bash summary lines as inline Markdown code spans everywhere now""#

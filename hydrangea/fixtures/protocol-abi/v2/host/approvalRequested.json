@@ -1,0 +1,1 @@
+{"createdAt":1234.5,"id":"approval-1","input":{"command":"git status"},"risk":"execute","sessionID":"session-1","suggested":{"type":"allow"},"t":"approvalRequested","title":"Run command","toolCallID":"tool-1","toolName":"Bash"}

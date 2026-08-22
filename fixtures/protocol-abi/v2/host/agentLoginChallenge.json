@@ -1,0 +1,1 @@
+{"agentLogin":{"authorizeURL":"https://auth.example","capture":{"mode":"loopback","path":"/auth/callback","port":1455},"expiresAt":1234.5,"requestID":"request-1"},"t":"agentLoginChallenge"}

@@ -310,6 +310,7 @@ struct ControlSocketLimitPolicy: Sendable {
   var headerIdleTimeout: TimeAmount
   var bodyIdleTimeout: TimeAmount
   var outputIdleTimeout: TimeAmount
+  var requestTooLargeResponse: ControlSocketRejectionResponse
 
   static let approval = ControlSocketLimitPolicy(
     serviceConnections: 128,
@@ -323,7 +324,21 @@ struct ControlSocketLimitPolicy: Sendable {
     outputLowWatermark: 512 * 1024,
     headerIdleTimeout: .seconds(15),
     bodyIdleTimeout: .seconds(30),
-    outputIdleTimeout: .seconds(30))
+    outputIdleTimeout: .seconds(30),
+    requestTooLargeResponse: .plainRequestTooLarge)
+}
+
+struct ControlSocketRejectionResponse: Sendable {
+  let status: Int
+  let reason: String
+  let contentType: String?
+  let body: Data
+
+  static let plainRequestTooLarge = ControlSocketRejectionResponse(
+    status: 413,
+    reason: "Payload Too Large",
+    contentType: "text/plain; charset=utf-8",
+    body: Data("Request body too large.".utf8))
 }
 
 enum ControlSocketTimeout: Error, Equatable, Sendable {
@@ -907,19 +922,27 @@ private final class ControlSocketHTTPHandler: ChannelDuplexHandler, @unchecked S
       let declaredBodyBytes = headers["content-length"].flatMap(Int.init) ?? 0
       guard headerBytes <= policy.maximumHeaderBytes,
         headerBytes <= policy.maximumRequestBytes,
-        declaredBodyBytes >= 0,
-        declaredBodyBytes <= policy.maximumRequestBytes - headerBytes
+        declaredBodyBytes >= 0
       else {
         context.close(promise: nil)
         return
       }
-      let token = bearerToken(headers)
       let predecessor = lastResponse ?? context.eventLoop.makeSucceededFuture(())
       let completion = context.eventLoop.makePromise(of: Void.self)
       lastResponse = completion.futureResult
       let writer = ControlSocketResponseWriter(
         channel: context.channel, state: state,
         predecessor: predecessor, completion: completion)
+      guard declaredBodyBytes <= policy.maximumRequestBytes - headerBytes else {
+        currentRejected = true
+        reject(
+          writer: writer,
+          response: policy.requestTooLargeResponse,
+          retryAfter: false,
+          channel: context.channel)
+        return
+      }
+      let token = bearerToken(headers)
 
       guard admission.register(token: token, on: connectionID) else {
         currentRejected = true
@@ -1035,6 +1058,30 @@ private final class ControlSocketHTTPHandler: ChannelDuplexHandler, @unchecked S
         var headers = [("Content-Length", "0"), ("Connection", "close")]
         if retryAfter { headers.append(("Retry-After", "1")) }
         try? await writer.writeHead(status: status, reason: reason, headers: headers)
+        await writer.finish(close: true)
+      }
+    }
+  }
+
+  private func reject(
+    writer: ControlSocketResponseWriter,
+    response: ControlSocketRejectionResponse,
+    retryAfter: Bool,
+    channel: Channel
+  ) {
+    channel.setOption(ChannelOptions.autoRead, value: false).whenComplete { _ in
+      Task {
+        var headers = [
+          ("Content-Length", String(response.body.count)),
+          ("Connection", "close"),
+        ]
+        if let contentType = response.contentType {
+          headers.append(("Content-Type", contentType))
+        }
+        if retryAfter { headers.append(("Retry-After", "1")) }
+        try? await writer.writeHead(
+          status: response.status, reason: response.reason, headers: headers)
+        if !response.body.isEmpty { try? await writer.writeBody(response.body) }
         await writer.finish(close: true)
       }
     }

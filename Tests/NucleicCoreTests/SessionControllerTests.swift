@@ -13,6 +13,9 @@ private func makeController(
     effort: String? = nil,
     conversational: Bool = false,
     metadataStore: (any SessionMetadataStore)? = nil,
+    // Supplying this marks the run as a machine-spawned Orchestra worker — it is the sole
+    // discriminator `SessionController.isOrchestraWorker` reads.
+    orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
     now: @escaping @Sendable () -> Date = { fixedNow }
 ) throws -> (controller: SessionController, transcriptURL: URL, cleanup: @Sendable () -> Void) {
     let dir = (NSTemporaryDirectory() as NSString)
@@ -31,7 +34,8 @@ private func makeController(
     let controller = SessionController(
         session: session, backend: backend, transcript: writer,
         worktreeManager: worktreeManager, project: project, worktree: worktree,
-        metadataStore: metadataStore, conversational: conversational, now: now)
+        metadataStore: metadataStore, conversational: conversational,
+        orchestraAskSupervisorHandler: orchestraAskSupervisorHandler, now: now)
     return (controller, url, { try? FileManager.default.removeItem(atPath: dir) })
 }
 
@@ -46,6 +50,30 @@ private final class TickingClock: @unchecked Sendable {
         defer { lock.unlock() }
         current = current.addingTimeInterval(1)
         return current
+    }
+}
+
+/// A lock-guarded tally a `@Sendable` callback can bump and the test body can poll — enough to
+/// observe a background-wait callback firing without inventing a continuation handshake.
+private final class TestCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    var value: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return count
+    }
+    func bump() {
+        lock.lock()
+        count += 1
+        lock.unlock()
+    }
+    func waitForAtLeast(_ target: Int, timeoutMs: Int = 3000) async {
+        var elapsed = 0
+        while value < target, elapsed < timeoutMs {
+            try? await Task.sleep(for: .milliseconds(10))
+            elapsed += 10
+        }
     }
 }
 
@@ -596,6 +624,89 @@ struct SessionControllerTests {
         #expect(assistantTexts == ["First answer.", "Second answer."])
     }
 
+    @Test func workerJoinDoesNotSettleWhileABackgroundWatchIsArmed() async throws {
+        // A worker that armed a `nucleic_monitor` watch ends its turn to be re-invoked when the
+        // watch fires — it is monitoring, not done. `joinSettled` must follow it into that next
+        // turn, or the supervisor reads a half-written report and a sequence starts its next step.
+        // One turn per backend stream, as the real single-shot harness runs it: turn 1 ends with a
+        // watch armed and the stream closed, turn 2 is the resume the fired watch drives.
+        let turns = TestCounter()
+        let backend = ScriptedBackend { e, _ in
+            turns.bump()
+            e.emit(.sessionStarted(SessionStarted(
+                backendSessionID: "be", model: "m", cwd: "/tmp", toolNames: [])))
+            if turns.value == 1 {
+                e.emit(.assistantText(TextChunk(
+                    messageID: "a1", text: "Watching the build.", isPartial: false)))
+                e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                e.emit(.runFinished(RunFinished(outcome: .completed, waitingOnBackground: true)))
+            } else {
+                e.emit(.assistantText(TextChunk(
+                    messageID: "a2", text: "The build failed on step 3.", isPartial: false)))
+                e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                e.emit(.runFinished(RunFinished(outcome: .completed)))
+            }
+        }
+        let (controller, _, cleanup) = try makeController(
+            backend: backend, conversational: true,
+            orchestraAskSupervisorHandler: { _ in .unavailable(message: "no supervisor") })
+        defer { cleanup() }
+
+        await controller.start(prompt: AgentInput(text: "watch the build"))
+
+        let parked = TestCounter()
+        let returned = TestCounter()
+        let join = Task { () -> RunFinished? in
+            let finished = await controller.joinSettled { parked.bump() }
+            returned.bump()
+            return finished
+        }
+
+        // The monitor-armed turn parks the join and reports the pause to the caller.
+        await parked.waitForAtLeast(1)
+        #expect(await controller.snapshot.session.status == .awaitingInput)
+        try? await Task.sleep(for: .milliseconds(100))
+        #expect(returned.value == 0)
+
+        // The watch fires: the injected event starts the turn that actually reports.
+        try await controller.sendInput(AgentInput(text: "[Monitor] build FAILED"))
+        let finished = await join.value
+        #expect(finished?.outcome == .completed)
+        #expect(finished?.waitingOnBackground == false)
+        #expect(parked.value == 1)
+        #expect(turns.value == 2)
+
+        await controller.shutdown()
+    }
+
+    @Test func workerJoinIsReleasedWhenTheWatchIsTornDownWithNoTurnLeft() async throws {
+        // The other exit from monitor mode: the run is cancelled from the outside (the supervisor's
+        // own turn ended). There is no live turn to interrupt, so `cancelWorkerRun` stops the armed
+        // watches and releases the parked join instead of leaving it waiting on a turn that will
+        // never come.
+        let backend = ScriptedBackend { e, _ in
+            e.emit(.sessionStarted(SessionStarted(
+                backendSessionID: "be", model: "m", cwd: "/tmp", toolNames: [])))
+            e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+            e.emit(.runFinished(RunFinished(outcome: .completed, waitingOnBackground: true)))
+        }
+        let (controller, _, cleanup) = try makeController(
+            backend: backend, conversational: true,
+            orchestraAskSupervisorHandler: { _ in .unavailable(message: "no supervisor") })
+        defer { cleanup() }
+
+        await controller.start(prompt: AgentInput(text: "watch forever"))
+
+        let parked = TestCounter()
+        let join = Task { await controller.joinSettled { parked.bump() } }
+        await parked.waitForAtLeast(1)
+
+        await controller.cancelWorkerRun()
+        #expect(await join.value == nil)
+
+        await controller.shutdown()
+    }
+
     @Test func autoshipNoteIsMarkedLatestUntilSomethingElseHappens() async throws {
         // Drives the sidebar's autoship icon: an autoship merge-queue note becomes the
         // most recent event (flag set), and a later user message clears it.
@@ -919,9 +1030,14 @@ struct SessionControllerTests {
         #expect(persistedSwitch.model == "gpt-5.6-sol")
         #expect(persistedSwitch.effort == "xhigh")
 
+        // An accepted switch starts nothing: the brief waits (durably) for the next message.
         let brief = "API complete. Next, build the settings screen."
-        try await controller.beginSwitchedTurn(
-            handover: brief, userText: "Build the settings UI")
+        await controller.setPendingHandover(brief)
+        #expect(newBackend.lastRun == nil)
+        #expect(await controller.snapshot.session.pendingHandover == brief)
+        #expect(try await metadataStore.loadSession(id: switched.id)?.pendingHandover == brief)
+
+        try await controller.sendInput(AgentInput(text: "Build the settings UI"))
         await controller.join()
 
         let firstNewRun = try #require(newBackend.lastRun)
@@ -939,6 +1055,9 @@ struct SessionControllerTests {
         }
         #expect(visibleUserText == ["Implement the API", "Build the settings UI"])
         #expect(!visibleUserText.contains { $0.contains("HANDOVER BRIEF") })
+        // Consumed exactly once — and the clear is persisted, so a relaunch can't re-send it.
+        #expect(await controller.snapshot.session.pendingHandover == nil)
+        #expect(try await metadataStore.loadSession(id: switched.id)?.pendingHandover == nil)
         #expect(events.contains { event in
             if case .note(let note) = event.kind {
                 return note.text == divider && note.icon == "arrow.triangle.2.circlepath"
@@ -962,7 +1081,8 @@ struct SessionControllerTests {
         #expect(header.backend == .claudeCode)
     }
 
-    @Test func outgoingAgentHandoverCapturesVisibleToolFreeBrief() async throws {
+    @Test func outgoingAgentHandoverCapturesToolFreeBriefWithoutTouchingTranscript() async throws {
+        let briefText = "# Current state\n\nAPI work is complete. Next, build the settings UI."
         let turn = LockedBox(0)
         let backend = ScriptedBackend { emitter, _ in
             let current = turn.get() + 1
@@ -970,15 +1090,16 @@ struct SessionControllerTests {
             emitter.emit(.sessionStarted(SessionStarted(
                 backendSessionID: "old-native", model: "claude-opus-5", cwd: "/tmp",
                 toolNames: [])))
-            let reply = current == 1
-                ? "The API implementation is complete."
-                : "# Current state\n\nAPI work is complete. Next, build the settings UI."
+            let reply = current == 1 ? "The API implementation is complete." : briefText
+            emitter.emit(.thinking(TextChunk(
+                messageID: "think-\(current)", text: "pondering \(current)", isPartial: false)))
             emitter.emit(.assistantText(TextChunk(
                 messageID: "reply-\(current)", text: reply, isPartial: false)))
+            emitter.emit(.usage(Usage(inputTokens: 100 * current, outputTokens: current)))
             emitter.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
-            emitter.emit(.runFinished(RunFinished(outcome: .completed)))
+            emitter.emit(.runFinished(RunFinished(outcome: .completed, finalText: reply)))
         }
-        let (controller, _, cleanup) = try makeController(
+        let (controller, transcriptURL, cleanup) = try makeController(
             backend: backend, conversational: true)
         defer { cleanup() }
 
@@ -995,12 +1116,40 @@ struct SessionControllerTests {
         #expect(backend.lastResume?.prompt?.plainText?.contains(
             "Do not use any tools") == true)
         #expect(backend.lastResume?.prompt?.plainText?.contains("gpt-5.6-sol") == true)
-        let visibleUserText = await controller.transcriptSoFar().compactMap { event -> String? in
+
+        // Neither the machine prompt nor the brief it produced may reach the record: not the live
+        // transcript, and not the on-disk JSONL the render index reads back.
+        let after = await controller.transcriptSoFar()
+        let visibleUserText = after.compactMap { event -> String? in
             if case .userText(let chunk) = event.kind { return chunk.text }
             return nil
         }
         #expect(visibleUserText == ["Implement the API"])
+        #expect(after.allSatisfy { event in
+            switch event.kind {
+            case .assistantText(let chunk), .thinking(let chunk):
+                return !chunk.text.contains("build the settings UI")
+                    && chunk.text != "pondering 2"
+            case .runFinished(let finished):
+                return finished.finalText != briefText
+            default:
+                return true
+            }
+        })
+        // The tokens were really spent, so usage and lifecycle stay canonical — dropping the whole
+        // run would silently falsify cost accounting and the quota push.
+        #expect(after.contains { event in
+            if case .usage(let usage) = event.kind { return usage.inputTokens == 200 }
+            return false
+        })
+        #expect(after.filter { if case .runFinished = $0.kind { return true } else { return false } }
+            .count == 2)
+
         await controller.shutdown()
+        let onDisk = try String(contentsOf: transcriptURL, encoding: .utf8)
+        #expect(!onDisk.contains("build the settings UI"))
+        #expect(!onDisk.contains("pondering 2"))
+        #expect(onDisk.contains("The API implementation is complete."))
     }
 
     @Test func outgoingAgentHandoverAbortLadderUsesDigest() async throws {
@@ -1191,8 +1340,8 @@ struct SessionControllerTests {
             routingNote: RoutingNote(
                 purpose: .frontendImpl, level: .balanced, reason: "frontend"),
             dividerText: "⇄ Context switched — Backend → Frontend")
-        try await controller.beginSwitchedTurn(
-            handover: "Backend complete.", userText: "new prompt one")
+        await controller.setPendingHandover("Backend complete.")
+        try await controller.sendInput(AgentInput(text: "new prompt one"))
         await controller.join()
         try await controller.sendInput(AgentInput(text: "new prompt two"))
         await controller.join()

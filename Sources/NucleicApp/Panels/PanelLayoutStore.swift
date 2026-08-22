@@ -141,6 +141,19 @@ final class PanelLayoutStore {
         add(.plan, to: .right)
     }
 
+    /// Surface the open chat's pull request beside it — the chat-side half of a chat↔PR link,
+    /// docked once when a chat is started for a PR and user-controlled from then on. Like
+    /// ``revealPlan``, a panel already placed anywhere is left exactly where the user put it, and
+    /// no auto-hide bookkeeping is kept: this panel is only ever opened deliberately, so it is
+    /// only ever closed deliberately.
+    func revealPullRequest() {
+        let placed = PanelSlot.allCases.contains {
+            working.instances(in: $0).contains { $0.kind == .pullRequest }
+        }
+        guard !placed else { return }
+        add(.pullRequest, to: .right)
+    }
+
     /// Surface a Workers panel — used by the orchestration card's "view all" action, when a
     /// delegation plan spawned more workers than the card lists inline. One already placed anywhere is
     /// left where it is (it lists the open chat's workers on its own); otherwise a fresh one is docked

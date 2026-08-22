@@ -56,13 +56,15 @@ package actor HydrangeaTransferClaimAuthority {
         var leaseID: UUID?
     }
 
+    private typealias PendingContinuation = CheckedContinuation<(
+        HydrangeaTransferClaimLease, HydrangeaTransferClaimSnapshot
+    ), Error>
+
     private struct PendingWriter {
         let requestID: UUID
         let sessionID: SessionID
         let transferID: String
-        let continuation: CheckedContinuation<(
-            HydrangeaTransferClaimLease, HydrangeaTransferClaimSnapshot
-        ), Error>
+        let continuation: PendingContinuation
     }
 
     private var revision: UInt64 = 0
@@ -143,17 +145,8 @@ package actor HydrangeaTransferClaimAuthority {
         let requestID = UUID()
         let result: (HydrangeaTransferClaimLease, HydrangeaTransferClaimSnapshot) =
             try await withTaskCancellationHandler {
-                try await withCheckedThrowingContinuation { continuation in
-                    guard !Task.isCancelled else {
-                        continuation.resume(throwing: CancellationError())
-                        return
-                    }
-                    pendingWriters[sessionID, default: []].append(PendingWriter(
-                        requestID: requestID,
-                        sessionID: sessionID,
-                        transferID: transferID,
-                        continuation: continuation))
-                }
+                try await enqueueAndAwaitWriter(
+                    requestID: requestID, sessionID: sessionID, transferID: transferID)
             } onCancel: {
                 Task { await self.cancelPendingWriter(requestID) }
             }
@@ -189,6 +182,29 @@ package actor HydrangeaTransferClaimAuthority {
     /// admission to later durability readers for this session.
     package func hasPendingTransfer(sessionID: SessionID) -> Bool {
         !(pendingWriters[sessionID]?.isEmpty ?? true)
+    }
+
+    /// Queues this request and suspends until `grantNextWriterIfPossible` or
+    /// `cancelPendingWriter` resumes it. Kept out of `acquireTransfer`'s cancellation-handler
+    /// closure: nesting the continuation there crashes the 2026-07-14 6.4 snapshot's IRGen
+    /// ("Cannot dereference a null Type!") at -O with -enable-default-cmo.
+    private func enqueueAndAwaitWriter(
+        requestID: UUID,
+        sessionID: SessionID,
+        transferID: String
+    ) async throws -> (HydrangeaTransferClaimLease, HydrangeaTransferClaimSnapshot) {
+        try await withCheckedThrowingContinuation {
+            (continuation: PendingContinuation) in
+            guard !Task.isCancelled else {
+                continuation.resume(throwing: CancellationError())
+                return
+            }
+            pendingWriters[sessionID, default: []].append(PendingWriter(
+                requestID: requestID,
+                sessionID: sessionID,
+                transferID: transferID,
+                continuation: continuation))
+        }
     }
 
     private func grantWriter(

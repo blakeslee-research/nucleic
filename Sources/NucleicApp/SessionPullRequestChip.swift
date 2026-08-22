@@ -1,15 +1,17 @@
 import SwiftUI
 import NucleicCore
 
-/// Compact "#N" pull-request chip shown once a session has an open PR — either persisted on
-/// the session (`pullRequestURL`, set the moment `AppStore.openPullRequest` succeeds) or
-/// discovered live for its branch via `GitHubService`'s poll. Mirrors `StatusFeedIndicator`'s
+/// Compact "#N" pull-request chip shown once a session is linked to a PR — persisted on the
+/// session (`pullRequestURL`, set the moment `AppStore.openPullRequest` succeeds), carried by the
+/// handoff a chat opened *for* a PR was born with, or discovered live for its branch via
+/// `GitHubService`'s poll (see `PullRequestChatLinks`). Mirrors `StatusFeedIndicator`'s
 /// calm/attention coloring: click opens the in-app PR inspector; GitHub remains available from
 /// the secondary-click menu.
 struct SessionPullRequestChip: View {
     @Environment(AppStore.self) private var store
     @Environment(\.appPalette) private var palette
     @Environment(\.openURL) private var openURL
+    @Environment(PanelLayoutStore.self) private var panels
 
     let session: Session
     let project: Project
@@ -48,6 +50,15 @@ struct SessionPullRequestChip: View {
                 .foregroundStyle(tint(for: info.state))
                 .help(help(for: info))
                 .contextMenu {
+                    // The panel is the same view this chip's click puts up as a sheet, docked
+                    // beside the chat instead of over it — for reading a PR while working on it
+                    // rather than glancing at it. Only offered when we have a number, since
+                    // `PullRequestPanel` resolves by number.
+                    if info.number != nil {
+                        Button("Show in Panel", systemImage: "arrow.triangle.pull") {
+                            panels.revealPullRequest()
+                        }
+                    }
                     Button("Open on GitHub", systemImage: "arrow.up.forward.app") {
                         openURL(info.url)
                     }
@@ -62,42 +73,50 @@ struct SessionPullRequestChip: View {
         .onAppear { fetchPersistedSummaryIfNeeded() }
     }
 
-    /// Prefers the live-polled PR for this branch (richer state: draft/merged/closed); falls
-    /// back to what the session persisted at the moment it was opened, with a neutral tint
-    /// since we don't yet know whether it's still open.
+    /// Prefers the live-polled PR for this chat's branches (richer state: draft/merged/closed);
+    /// falls back to what the session persisted at the moment it was opened, with a neutral tint
+    /// since we don't yet know whether it's still open. Which branches and which persisted numbers
+    /// count is `PullRequestChatLinks`' business, so this chip and the PR viewer's Chats section
+    /// agree about whether the two are linked.
     private var resolvedInfo: PRInfo? {
-        if let branch = session.branch,
-           let live = store.githubPullRequest(forBranch: branch, root: project.rootPath),
-           let url = live.htmlURL.flatMap(URL.init(string:)) {
-            let state: PRState
-            if live.merged == true { state = .merged }
-            else if live.draft == true { state = .draft }
-            else if live.isOpen { state = .open }
-            else { state = .closed }
-            return PRInfo(url: url, number: live.number, state: state)
+        if let live = livePull, let url = live.htmlURL.flatMap(URL.init(string:)) {
+            return PRInfo(url: url, number: live.number, state: state(of: live))
         }
         if let fetchedSummary,
            let url = fetchedSummary.htmlURL.flatMap(URL.init(string:)) {
-            let state: PRState
-            if fetchedSummary.merged == true { state = .merged }
-            else if fetchedSummary.draft == true { state = .draft }
-            else if fetchedSummary.isOpen { state = .open }
-            else { state = .closed }
-            return PRInfo(url: url, number: fetchedSummary.number, state: state)
+            return PRInfo(url: url, number: fetchedSummary.number, state: state(of: fetchedSummary))
         }
-        guard let urlString = session.pullRequestURL, let url = URL(string: urlString) else { return nil }
-        return PRInfo(url: url, number: session.pullRequestNumber, state: .unknown)
+        // A chat opened *for* a PR carries the link in its handoff rather than in
+        // `pullRequestURL`, which records a PR this chat's own work opened.
+        let urlString = session.pullRequestURL ?? session.pullRequestHandoff?.url
+        guard let urlString, let url = URL(string: urlString) else { return nil }
+        return PRInfo(
+            url: url, number: PullRequestChatLinks.numbers(of: session).first, state: .unknown)
+    }
+
+    /// The PR the store's poll currently reports for a branch this chat is standing on or shipping
+    /// into, if any.
+    private var livePull: GitHubPullRequest? {
+        PullRequestChatLinks.branches(of: session)
+            .lazy
+            .compactMap { store.githubPullRequest(forBranch: $0, root: project.rootPath) }
+            .first
+    }
+
+    private func state(of pull: GitHubPullRequest) -> PRState {
+        if pull.merged == true { return .merged }
+        if pull.draft == true { return .draft }
+        return pull.isOpen ? .open : .closed
     }
 
     /// Snapshots only retain open PRs. A persisted PR therefore needs one small fetch to learn
     /// that it merged or closed, but never starts a second polling stream for a session row.
     private func fetchPersistedSummaryIfNeeded() {
         guard !fetchedPersistedSummary,
-              session.pullRequestNumber != nil,
-              !(session.branch.flatMap { store.githubPullRequest(forBranch: $0, root: project.rootPath) } != nil)
+              let number = PullRequestChatLinks.numbers(of: session).first,
+              livePull == nil
         else { return }
         fetchedPersistedSummary = true
-        let number = session.pullRequestNumber!
         Task {
             fetchedSummary = try? await store.githubPullRequestSummary(
                 root: project.rootPath, number: number)

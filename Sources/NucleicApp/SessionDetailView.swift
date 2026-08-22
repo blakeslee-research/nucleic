@@ -3461,10 +3461,22 @@ struct SessionDetailView: View {
                 .padding(.horizontal, hasComposerRevealContent ? 8 : 0)
                 .padding(.vertical, hasComposerRevealContent ? 8 : 0)
             }
-            .modifier(BoundedComposerReveal(maxHeight: max(0, maxHeight - composerChromeHeight)))
+            .modifier(BoundedComposerReveal(
+                maxHeight: max(0, maxHeight - composerChromeHeight),
+                animation: transcriptSettling ? nil : ComposerMotion.layout(reduceMotion)))
             // Keep the reveal slot at the composer's full width even when it has no child. Only
             // its height can now change, so the outer glass grows straight upward instead of the
             // request resolving from an intrinsic point into its final horizontal footprint.
+            //
+            // This slot MUST keep contributing its height to this VStack. Everything that makes a
+            // popup read as part of the composer is measured from this stack's height: the glass
+            // background and `glassEffect` shape drawn behind it, the card's shadow, the hit
+            // region the popup's own buttons live inside, and `floatingComposerHeight` — which is
+            // what reserves the transcript's tail inset and places its bottom fade. A zero-height
+            // slot (`frame(height: 0)`) leaves the popup painting over bare transcript, outside
+            // the glass and outside every hit-testable rectangle, so its buttons cannot be
+            // clicked. Keep composer chrome still by isolating the chrome's geometry (see
+            // `geometryGroup` on `composer` below), never by taking the popup out of the layout.
             .frame(maxWidth: .infinity, alignment: .bottom)
             // `BoundedComposerReveal` is a ScrollView, so it already clips cards moving through
             // this reveal viewport. An alpha mask here used to add an 8pt dissolve, but it also
@@ -3474,6 +3486,13 @@ struct SessionDetailView: View {
             .clipped()
             composer
                 .layoutPriority(1)
+                // The reveal slot above grows and collapses this stack on a spring, and an
+                // in-flight ancestor animation is resolved by every descendant that reads
+                // ancestor geometry — which is how the branch/status row came to launch up from
+                // below whenever a request opened the card. `geometryGroup` makes the chrome
+                // resolve its layout as one unit against its own frame, so the row stays put
+                // while the popup above it runs its reveal.
+                .geometryGroup()
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
                     composerChromeHeight = height
                 }
@@ -3828,14 +3847,6 @@ struct SessionDetailView: View {
                     await store.setOpenSessionAuto(true)
                 }
             }
-            // Words handed to this chat from outside it (today: "Address in chat…" on a pull-request
-            // review thread). They join whatever is already typed exactly as a stash pull does, and
-            // are never sent — the user reads the prompt and sends it themselves.
-            .task(id: pendingComposerDraftToken) {
-                guard let id = session?.id, let text = store.takePendingComposerDraft(for: id)
-                else { return }
-                appendPulledPrompt(text, to: &draft)
-            }
             .font(.callout)
             // The mode/model controls go inert (and dim) alongside the field in an
             // archived chat — only Unarchive stays live.
@@ -4008,17 +4019,6 @@ struct SessionDetailView: View {
         guard draft != text else { return }
         meshDraftEcho = text
         draft = text
-    }
-
-    /// Identity for the parked-draft pickup (`AppStore.pendingComposerDrafts`). Carries the parked
-    /// text as well as the chat, so a draft that arrives for the chat *already* on screen re-fires
-    /// the task rather than waiting for the next session switch; `nil` — the resting value — when
-    /// there is nothing waiting.
-    private var pendingComposerDraftToken: String? {
-        guard let id = session?.id, let parked = store.pendingComposerDraft(for: id) else {
-            return nil
-        }
-        return "\(id.rawValue)|\(parked)"
     }
 
     /// The live view of another device's in-progress draft for this chat, shown where the
@@ -5294,12 +5294,21 @@ struct WorkersWorkingBar: View {
     /// parallel work described a chain of five with one live step as six workers at once.
     private var headline: String {
         let waiting = progress.waiting > 0 ? ", \(progress.waiting) waiting" : ""
+        let monitoring = progress.monitoring > 0 ? ", \(progress.monitoring) monitoring" : ""
         switch progress.running {
         case 0:
-            return progress.waiting == 1
-                ? "A worker is queued" : "\(progress.waiting) workers are queued"
-        case 1: return "A worker is working" + waiting
-        default: return "\(progress.running) workers are working in parallel" + waiting
+            // Nothing executing, but the wave is still in flight — say which kind of pause it is
+            // rather than calling a worker parked on its own background watch "queued".
+            if progress.waiting == 0, progress.monitoring > 0 {
+                return progress.monitoring == 1
+                    ? "A worker is watching for events"
+                    : "\(progress.monitoring) workers are watching for events"
+            }
+            return (progress.waiting == 1
+                ? "A worker is queued" : "\(progress.waiting) workers are queued") + monitoring
+        case 1: return "A worker is working" + waiting + monitoring
+        default:
+            return "\(progress.running) workers are working in parallel" + waiting + monitoring
         }
     }
 
@@ -5569,6 +5578,44 @@ struct ApprovalBar: View {
         return .init(command: request.input["command"]?.stringValue ?? "", others: others)
     }
 
+    /// The publish a ``GitHubPublishGate`` request is holding, when this is one: the action label,
+    /// the exact `gh` command, and the text that would land on GitHub. Its own card, because the
+    /// *body* is the thing the user's colleagues would read and it has to be legible as prose
+    /// rather than as an escaped JSON string. Nil for any other tool.
+    private var githubPublish: GitHubPublishApprovalCard.Payload? {
+        guard request.toolName == GitHubPublishGate.qualifiedToolName else { return nil }
+        let bodies = (request.input["bodies"]?.arrayValue ?? [])
+            .compactMap(\.stringValue)
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        return .init(
+            label: request.input["label"]?.stringValue ?? request.title,
+            command: request.input["command"]?.stringValue ?? detail,
+            cwd: request.input["cwd"]?.stringValue,
+            bodies: bodies)
+    }
+
+    /// The commit or push a ``GitPublishGate`` request is holding, when this is one: what it would
+    /// write, the message that would land in history, the repo context the shim gathered, and the
+    /// exact `git` command. Its own card for the same reason as the GitHub one — the message is
+    /// what a colleague reads later, so it has to be legible as prose, not as escaped JSON.
+    private var gitPublish: GitPublishApprovalCard.Payload? {
+        guard request.toolName == GitPublishGate.qualifiedToolName else { return nil }
+        func text(_ key: String) -> String? {
+            guard let value = request.input[key]?.stringValue,
+                  !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            else { return nil }
+            return value
+        }
+        return .init(
+            label: request.title,
+            isPush: request.input["kind"]?.stringValue == "push",
+            force: request.input["force"]?.boolValue ?? false,
+            command: request.input["command"]?.stringValue ?? detail,
+            cwd: request.input["cwd"]?.stringValue,
+            message: text("message"),
+            context: text("context"))
+    }
+
     /// Whether this is a `mac_vm_request_operator` request — the agent asking the user to operate the
     /// session's macOS VM by hand (CAPTCHA / login). Rendered as its own card with an "Open viewer &
     /// help" action, rather than the raw `{"instructions": …}` JSON the generic detail box would show.
@@ -5608,7 +5655,8 @@ struct ApprovalBar: View {
     /// the source/destination card.
     private var showsCard: Bool {
         gitBlock != nil || shellBlock != nil || hostExecCommand != nil || hostCommandConflict != nil
-            || isOperatorAssist || planToApprove != nil
+            || isOperatorAssist || planToApprove != nil || githubPublish != nil
+            || gitPublish != nil
     }
 
     /// Kept separate from `planToApprove`: newer Claude builds may omit the Markdown from the
@@ -5654,7 +5702,7 @@ struct ApprovalBar: View {
                     // generic `mcp__…__host_exec · hostExec` line would only repeat it less legibly;
                     // the plan card likewise reads on its own without an "ExitPlanMode · readOnly" line.
                     if hostExecCommand == nil, hostCommandConflict == nil, !isOperatorAssist,
-                       planToApprove == nil {
+                       planToApprove == nil, githubPublish == nil, gitPublish == nil {
                         // The gate reads as what it grants — "macOS VM", "linux_container" —
                         // rather than as the `mcp__nucleic__…` wire name. The fully-qualified
                         // name stays one hover away, since this is the surface where knowing
@@ -5696,6 +5744,14 @@ struct ApprovalBar: View {
                     reasonAudit = await store.intelligence.auditHostExecReason(
                         command: hostExecCommand, reason: reason)
                 }
+            } else if let githubPublish {
+                // A `gh` publish held at the gate: show the action, the exact command, and the body
+                // as it will read on GitHub — this card is the last look before coworkers see it.
+                GitHubPublishApprovalCard(payload: githubPublish, tint: palette.attention)
+            } else if let gitPublish {
+                // A commit or push held at the gate: show the message that would land in history and
+                // what it covers, so the user reads it before their name is on it.
+                GitPublishApprovalCard(payload: gitPublish, tint: palette.attention)
             } else if isOperatorAssist {
                 // A `mac_vm_request_operator` call: the agent needs the user to operate the VM by hand.
                 // Show what to do + why, instead of the raw `{"instructions": …}` JSON; the buttons
@@ -5797,17 +5853,19 @@ struct ApprovalBar: View {
                 } else {
                     Button("Deny") { respond(.deny(reason: "Denied from Nucleic")) }
                     Spacer()
-                    if request.risk == .hostExec,
-                       request.toolName != MCPApprovalServer.qualifiedCopyArtifactToolName {
+                    if request.risk == .hostExec, !request.forbidsRememberedAllow {
                         // Host execution escapes the sandbox: the only "remember" option is a
                         // deliberate, session-scoped grant — never a blanket tool allow (HOST_EXEC).
                         Button("Allow for Session") { respond(.allowAlways(.session)) }
-                    } else if request.risk != .destructive,
-                              request.toolName != MCPApprovalServer.qualifiedCopyArtifactToolName {
+                    } else if request.risk != .destructive, !request.forbidsRememberedAllow {
                         // A destructive action (rm, force-push, reset --hard, …) offers no
                         // remembered allow: every one must be a deliberate, one-off approval,
-                        // never granted in a way that lets the next one through unseen. Host-file
-                        // imports follow the same one-off rule because each source path is distinct.
+                        // never granted in a way that lets the next one through unseen.
+                        // `forbidsRememberedAllow` carries the rest of that rule — host-file
+                        // imports, GitHub publishes, and commits/pushes, including the ones that
+                        // arrive as an ordinary Bash command — and is the same predicate
+                        // `ApprovalCoordinator` enforces, so this card can't offer a grant the
+                        // runtime would then ignore.
                         Button("Allow Always") { respond(.allowAlways(.toolName)) }
                     }
                     Button("Allow") { respond(.allow()) }
@@ -5842,6 +5900,219 @@ struct ApprovalBar: View {
     private func submitPlanRevision() {
         guard let reason = planRevisionReason(planRevision) else { return }
         respond(.deny(reason: reason))
+    }
+}
+
+/// Approval-time rendering for a held GitHub publish (``GitHubPublishGate``). The point of the gate
+/// is that the user reads what their coworkers would read, so the body is rendered as Markdown —
+/// the way GitHub will render it — above the literal `gh` command that is the ground truth for what
+/// the agent is actually about to do. A publish with no resolved body (a merge, a close) shows the
+/// command alone.
+private struct GitHubPublishApprovalCard: View {
+    struct Payload: Equatable {
+        let label: String
+        let command: String
+        let cwd: String?
+        /// The texts this command would publish, already capped by the in-container shim.
+        let bodies: [String]
+    }
+
+    let payload: Payload
+    let tint: Color
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: "paperplane.fill")
+                    .font(.callout)
+                    .foregroundStyle(tint)
+                    .frame(width: 16)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(payload.label)
+                        .font(.callout.weight(.semibold))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("This will be visible to anyone who can see the repository.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+            }
+
+            ForEach(Array(payload.bodies.enumerated()), id: \.offset) { _, body in
+                ScrollView(.vertical) {
+                    MarkdownText(markdown: body, bodySize: 13)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(8)
+                }
+                .frame(maxHeight: 260)
+                .scrollBounceBehavior(.basedOnSize)
+                .background(tint.opacity(0.06), in: .rect(cornerRadius: 8))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .strokeBorder(tint.opacity(0.15), lineWidth: 1))
+            }
+
+            if !payload.command.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Command")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Text(payload.command)
+                        .font(.caption.monospaced())
+                        .textSelection(.enabled)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    // Which checkout it runs in — `gh` resolves the repo from the cwd's remote, so
+                    // this is what decides *whose* repository the post lands on.
+                    if let cwd = payload.cwd, !cwd.isEmpty {
+                        Text("in \(cwd)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(tint.opacity(0.06), in: .rect(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(tint.opacity(0.15), lineWidth: 1))
+    }
+}
+
+/// Approval-time rendering for a held commit or push (``GitPublishGate``), the sibling of
+/// ``GitHubPublishApprovalCard``. What matters here is the message — it is authored under the
+/// user's name and read by everyone who later runs `git log` or opens the pull request it lands in
+/// — so it is shown verbatim, above the repo context the in-container shim gathered (the staged
+/// stat for a commit, the outgoing commits for a push) and the literal `git` command that is the
+/// ground truth for what will actually run.
+private struct GitPublishApprovalCard: View {
+    struct Payload: Equatable {
+        let label: String
+        let isPush: Bool
+        /// A push that rewrites or removes what is already on the remote (`--force`, `--delete`) —
+        /// the one push that can destroy a colleague's work instead of adding to it.
+        let force: Bool
+        let command: String
+        let cwd: String?
+        /// The commit message, when this is a commit and the shim could resolve it.
+        let message: String?
+        /// What the write covers: the staged file stat for a commit, the outgoing commit list for
+        /// a push. Already capped by the shim.
+        let context: String?
+    }
+
+    @Environment(\.appPalette) private var palette
+    let payload: Payload
+    let tint: Color
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: payload.isPush ? "arrow.up.circle.fill" : "checkmark.seal.fill")
+                    .font(.callout)
+                    .foregroundStyle(payload.force ? palette.danger : tint)
+                    .frame(width: 16)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(payload.label)
+                        .font(.callout.weight(.semibold))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(payload.force ? palette.danger : Color.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+            }
+
+            if let message = payload.message {
+                // Verbatim, not Markdown: this is what `git log` prints, wrapping and all.
+                labelled("Message") {
+                    ScrollView(.vertical) {
+                        Text(message)
+                            .font(.callout)
+                            .textSelection(.enabled)
+                            .multilineTextAlignment(.leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(8)
+                    }
+                    .frame(maxHeight: 220)
+                    .scrollBounceBehavior(.basedOnSize)
+                    .background(tint.opacity(0.06), in: .rect(cornerRadius: 8))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .strokeBorder(tint.opacity(0.15), lineWidth: 1))
+                }
+            }
+
+            if let context = payload.context {
+                labelled(payload.isPush ? "Commits to push" : "Staged changes") {
+                    ScrollView(.vertical) {
+                        Text(context)
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                            .multilineTextAlignment(.leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(8)
+                    }
+                    .frame(maxHeight: 180)
+                    .scrollBounceBehavior(.basedOnSize)
+                    .background(tint.opacity(0.06), in: .rect(cornerRadius: 8))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .strokeBorder(tint.opacity(0.15), lineWidth: 1))
+                }
+            }
+
+            if !payload.command.isEmpty {
+                labelled("Command") {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(payload.command)
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        // Which checkout it runs in — the same command means different history in
+                        // a different worktree.
+                        if let cwd = payload.cwd, !cwd.isEmpty {
+                            Text("in \(cwd)")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(tint.opacity(0.06), in: .rect(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(tint.opacity(0.15), lineWidth: 1))
+    }
+
+    /// Who ends up seeing this, in one line — the reason the gate exists, stated where the decision
+    /// is made rather than left for the user to infer from the command.
+    private var subtitle: String {
+        if payload.force {
+            return "Force push — this rewrites what is already on the remote, and can discard "
+                + "commits other people pushed."
+        }
+        return payload.isPush
+            ? "This goes to the remote, where anyone with access to the repository can see it."
+            : "This is authored under your name and read by anyone who runs git log."
+    }
+
+    @ViewBuilder
+    private func labelled(_ title: String, @ViewBuilder content: () -> some View) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+            content()
+        }
     }
 }
 
@@ -5943,6 +6214,10 @@ private struct ApprovalDetailHeightKey: PreferenceKey {
 /// scroll once it would crowd the pinned message composer out of the available pane height.
 struct BoundedComposerReveal: ViewModifier {
     let maxHeight: CGFloat
+    /// The spring this viewport opens and closes on. Nil while the transcript is still settling —
+    /// a card inherited from a reopened chat has to simply be there — and in tests, which measure
+    /// the resting height rather than the motion.
+    var animation: Animation?
     @State private var contentHeight: CGFloat = 0
 
     func body(content: Content) -> some View {
@@ -5962,6 +6237,13 @@ struct BoundedComposerReveal: ViewModifier {
         // a popup appears.
         .frame(height: ComposerRevealLayout.height(
             contentHeight: contentHeight, maxHeight: maxHeight))
+        // The card's slide is carried by the cluster's `.animation(_:value:)`, but this height is
+        // written back from a preference on a later pass, outside that transaction. Left to snap,
+        // the viewport would jump to its open size and the card would then slide up through empty
+        // glass. Re-animating it with the same spring keeps the opening edge travelling with the
+        // top of the card rising through it, which is what makes the card read as coming out from
+        // behind the composer instead of being uncovered by it.
+        .animation(animation, value: contentHeight)
         // Blockers and their actions are the bottom-most cards in this slot; when several popups
         // overflow together, open at that actionable end while still allowing upward scrolling.
         .defaultScrollAnchor(.bottom)

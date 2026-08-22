@@ -277,6 +277,25 @@ struct GitHubAPITests {
         #expect(second.title == "Ship it")
     }
 
+    @Test func successfulRepoWriteDropsConditionalReadsBeforeImmediateRefresh() async throws {
+        let comment = #"{"id":91,"body":"ship it","created_at":"2026-08-21T08:00:00Z"}"#
+        let fake = FakeTransport([
+            Canned(body: "[]", headers: ["ETag": "\"comments-before-write\""]),
+            Canned(status: 201, body: comment),
+            Canned(body: "[\(comment)]", headers: ["ETag": "\"comments-after-write\""]),
+        ])
+        let client = Self.client(fake)
+
+        #expect(try await client.listIssueComments(Self.repo, number: 7).isEmpty)
+        #expect(await client.cachedResponseCount == 1)
+        _ = try await client.createIssueComment(Self.repo, number: 7, body: "ship it")
+        #expect(await client.cachedResponseCount == 0)
+
+        let refreshed = try await client.listIssueComments(Self.repo, number: 7)
+        #expect(refreshed.map(\.id) == [91])
+        #expect(fake.request(2).value(forHTTPHeaderField: "If-None-Match") == nil)
+    }
+
     @Test func clearCachesDropsConditionalStateAndScopes() async throws {
         let fake = FakeTransport([
             Canned(

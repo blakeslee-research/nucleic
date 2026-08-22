@@ -57,7 +57,7 @@ final class ChatAlarm {
     /// Play one fresh copy of the alarm sound, holding the reference so `stop()` can cut it off
     /// the instant the user returns to the chat.
     private func ring() {
-        guard !NotificationDoNotDisturb.isActive() else { return }
+        guard !NotificationDoNotDisturb.silences(.escalatingAlarm) else { return }
         guard let sound = NSSound(named: NSSound.Name(ChatStatusSounds.alarmSoundName))?.copy() as? NSSound
         else { return }
         current = sound

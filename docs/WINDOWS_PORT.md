@@ -188,10 +188,11 @@ survive a broker restart — D13 Tier 2. Under Tier 1, which is what ships:
 - `WslcContainerEngine.ensureRunning` reads `containerState` first and only creates when the
   container is `absent`, so a vanished container is recreated on next use — it self-heals without
   a sweep.
-- `ContainerManager.reconcile(activeSessions:)` only forwards to `engine.reconcileDisk(keepNames:)`
-  anyway. It would not clear the manager's own stale bookkeeping (`physicalNames`, the `active`
-  refcounts), so it was never the right tool for "the mechanism restarted underneath us" even in
-  principle.
+- `ContainerManager.reconcile(activeSessions:)` only forwards to
+  `engine.reconcileDisk(keepNames:keepPrefixes:)` anyway (as does its periodic sibling
+  `reclaimIdleClones`). It would not clear the manager's own stale bookkeeping (`physicalNames`, the
+  `active` refcounts), so it was never the right tool for "the mechanism restarted underneath us"
+  even in principle.
 Revisit with Tier 2, where surviving containers make the reconcile meaningful again.
 
 **Item 14 (partial) — CI. WITHDRAWN, 2026-07-29 — see §14.0.** The authored

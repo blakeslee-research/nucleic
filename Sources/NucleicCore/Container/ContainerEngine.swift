@@ -234,6 +234,10 @@ public actor ContainerEngine {
     /// True while any cold start is in flight — the disk GC uses it to leave in-progress clone
     /// staging files alone.
     var isStarting: Bool { !starting.isEmpty }
+    /// Names whose start is in flight: staged on disk but not yet published in ``live``. The disk GC
+    /// unions these into its keep set, since deleting a clone in that window destroys a container
+    /// that is about to become live. `starting` itself stays private (it hands out join-able tasks).
+    var startingNames: Set<String> { Set(starting.keys) }
     /// Image pull+unpacks currently in flight, keyed by image ref — the same coalescing one level
     /// down, for the case ``starting`` can't cover: two *differently named* containers coming up
     /// cold on the same image would otherwise each download and unpack it into the one shared cache.

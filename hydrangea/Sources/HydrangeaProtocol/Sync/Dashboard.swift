@@ -205,11 +205,16 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
     /// Files/images attached to the opening message, carried as bytes for the host to materialize
     /// into the new session's working tree (see `AttachmentMaterializer`). Empty for a plain chat.
     public let attachments: [WireAttachment]
-    /// Mesh-dispatch correlation id. When present, a host advertising
-    /// `WireCapabilities.canAcknowledgeDispatch` answers with `HostMsg.chatStarted` carrying the
-    /// same id — and treats a REPEATED id as the same dispatch (ack the existing session, start
-    /// nothing), which is what makes timeout-retry safe. Optional/additive: an older host
-    /// ignores it (and simply never acks — such hosts aren't Mesh candidates).
+    /// Start-request correlation id: the host answers with `HostMsg.chatStarted` carrying the same
+    /// id, so the requester can render the outcome. The *verb* says what kind of start this is —
+    /// `ClientMsg.startChat` is mesh dispatch (a host advertising
+    /// `WireCapabilities.canAcknowledgeDispatch` treats a REPEATED id as the same dispatch: ack the
+    /// existing session, start nothing, which is what makes timeout-retry safe), while
+    /// `ClientMsg.startChatDirect` is a remote surface's own composer (gated on
+    /// `canStartChatDirect`, deliberately not idempotent). Required on both verbs in the v2 wire
+    /// dialect, and on `startChatDirect` in every dialect (SDK design §7.2(a)); optional in the
+    /// type only so a v1 peer's id-less `startChat` still decodes — that is the legacy shared arm,
+    /// which starts the chat and reports nothing back.
     public let requestID: String?
     /// Hydrangea: the device this chat was dispatched FROM when the user chose
     /// the "Hydrangea" run target. Non-nil ⇒ the session is *Hydrangea-managed*: the owning host keeps
@@ -293,9 +298,10 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
     }
 }
 
-/// The definitive outcome of a mesh-dispatched `startChat` (mesh dispatch), correlated by the
-/// request's `requestID`: the created (or already-created — idempotent retry) session id, or a
-/// human-readable failure. Sent only to the requester.
+/// The definitive outcome of a correlated start — a mesh-dispatched `ClientMsg.startChat` or a
+/// remote surface's own `ClientMsg.startChatDirect` — matched to the request by its `requestID`:
+/// the created (or already-created — idempotent dispatch retry) session id, or a human-readable
+/// failure. Sent only to the requester.
 public struct WireChatStarted: Sendable, Codable, Equatable {
     public let requestID: String
     public let sessionID: SessionID?

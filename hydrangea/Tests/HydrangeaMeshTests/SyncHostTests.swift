@@ -26,7 +26,8 @@ import HydrangeaProtocol
     /// Spin up host + client over an in-memory pipe and pair them, returning everything the
     /// test needs to drive the conversation.
     private func makePaired(
-        bridge: FakeSyncBridge, deviceID: String = "iphone-1", clientChannel: ReleaseChannel? = nil
+        bridge: FakeSyncBridge, deviceID: String = "iphone-1", clientChannel: ReleaseChannel? = nil,
+        protocolVersion: Int = SyncProtocol.defaultOutboundVersion
     ) async throws -> (host: SyncHost, hostIdentity: DeviceIdentity, client: SyncClient, recorder: EventRecorder, phone: DeviceIdentity) {
         let hostIdentity = DeviceIdentity()
         let phoneIdentity = DeviceIdentity()
@@ -40,10 +41,33 @@ import HydrangeaProtocol
         let client = SyncClient(
             channel: clientCh, identity: phoneIdentity, hostStaticKey: payload.hostStaticKey,
             mode: .pair(secret: payload.pairingSecret), deviceID: deviceID,
-            deviceLabel: "Andrew's iPhone", releaseChannel: clientChannel)
+            deviceLabel: "Andrew's iPhone", releaseChannel: clientChannel,
+            protocolVersion: protocolVersion)
         let recorder = EventRecorder()
         await recorder.consume(client.start())
         return (host, hostIdentity, client, recorder, phoneIdentity)
+    }
+
+    @Test func versionTwoNegotiatesHydrangeaDialectEndToEnd() async throws {
+        let bridge = FakeSyncBridge(sessions: [summary("s-v2")])
+        let paired = try await makePaired(
+            bridge: bridge, protocolVersion: HydrangeaWireDialect.v2.rawValue)
+
+        let ready = await paired.recorder.waitFor {
+            if case .ready = $0 { return true }
+            return false
+        }
+        guard case .ready(let welcome) = ready else { return }
+        #expect(welcome.protocolVersion == HydrangeaWireDialect.v2.rawValue)
+
+        await paired.client.send(.listSessions)
+        let sessions = await paired.recorder.waitFor {
+            if case .sessionList = $0 { return true }
+            return false
+        }
+        guard case .sessionList(let values) = sessions else { return }
+        #expect(values.map(\.sessionID.rawValue) == ["s-v2"])
+        await paired.host.stop()
     }
 
     @Test func relayMembershipPushedAfterHello() async throws {

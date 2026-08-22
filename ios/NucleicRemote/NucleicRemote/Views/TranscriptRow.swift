@@ -31,7 +31,14 @@ struct TranscriptRow: View {
     var body: some View {
         switch item.kind {
         case .message(let role, let text):
-            MessageBubble(role: role, text: text)
+            // A pull-request handoff is a prompt Nucleic sent *for* the user, so it reads as a card
+            // naming what was handed over rather than a bubble of words they appear to have typed.
+            // Mirrors the Mac's `case .userText` routing.
+            if role == .user, let handoff = PullRequestHandoff.split(text) {
+                PullRequestHandoffCard(handoff: handoff.handoff, body: handoff.body)
+            } else {
+                MessageBubble(role: role, text: text)
+            }
         case .thinking(let text):
             ThinkingRow(text: text)
         case .tool(let group):
@@ -46,6 +53,8 @@ struct TranscriptRow: View {
                 card
             } else if let plan = planCard(group) {
                 plan
+            } else if let review = pullRequestReviewCard(group) {
+                review
             } else if let card = gitCommitRowCard(group) {
                 card
             } else if group.isHostExec {
@@ -114,6 +123,16 @@ struct TranscriptRow: View {
     private func planCard(_ group: ToolGroup) -> ExitPlanModeCard? {
         guard group.isExitPlanMode, let plan = PlanReview.plan(from: group.input) else { return nil }
         return ExitPlanModeCard(plan: plan)
+    }
+
+    /// The findings an agent filed with `nucleic_pull_request_review`, rendered as a review card
+    /// rather than as the escaped-JSON blob the generic tool card would show — the phone echo of
+    /// the Mac's `pullRequestReview` presentation. Nil for any other tool, and for a call whose
+    /// arguments carry no review.
+    private func pullRequestReviewCard(_ group: ToolGroup) -> PullRequestReviewCard? {
+        guard PullRequestReview.isReviewTool(group.name),
+              let review = PullRequestReview.review(from: group.input) else { return nil }
+        return PullRequestReviewCard(review: review)
     }
 
     /// A git-commit `Bash` pipeline rendered as the structured commit card the Mac shows at the row

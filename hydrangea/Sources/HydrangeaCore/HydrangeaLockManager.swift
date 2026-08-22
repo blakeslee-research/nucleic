@@ -190,12 +190,26 @@ public actor HydrangeaLockManager {
         let continuation: CheckedContinuation<AcquireOutcome, Never>
     }
 
+    /// One published-but-fenced release (§17.4). Carries the releasing session, not just the
+    /// heads, mirroring the ledger fold's own `Fence`: the fence exists to keep un-landed content
+    /// from OTHER consumers of the path, and the session that authored the landing is not one of
+    /// them — see `isFree`.
+    private struct FencedRelease {
+        let session: SessionID
+        let heads: [HydrangeaHead]
+    }
+
     /// `(domain, path) → holder`. The authoritative lock table.
     private var holderOf: [LockKey: SessionID] = [:]
     /// Published-but-fenced releases (§17.4): the path's release is in the ledger, but this
-    /// device hasn't confirmed it holds the landed content yet. Blocks acquires exactly like
-    /// a held lock; cleared by `recheckFences()` once the fence is satisfied.
-    private var releasing: [LockKey: [HydrangeaHead]] = [:]
+    /// device hasn't confirmed it holds the landed content yet. Blocks acquires by any OTHER
+    /// session exactly like a held lock. Cleared three ways, matching the ledger fold: the fence
+    /// is satisfied (`recheckFences()`), the path is re-acquired (`grant`), or the same session
+    /// publishes an UNfenced release over it (lifecycle/manual — `release`/`releaseAll`).
+    private var releasing: [LockKey: FencedRelease] = [:]
+    /// Last logged set of unsatisfiable fenced paths, so the reconcile-cadence recheck records
+    /// every transition without repeating one line per pass while a fence stays stuck.
+    private var lastFenceStuckSignature: String?
     /// Reverse index for O(1) release.
     private var heldBySession: [SessionID: Set<LockKey>] = [:]
     /// FIFO waiter queue per domain, maintained with one-place demotion (LOCKING §4.3).
@@ -277,9 +291,17 @@ public actor HydrangeaLockManager {
         for k in dropped {
             holderOf[k] = nil
             remaining.remove(k)
-            // Pessimistic: block the path until the fence resolves (below). Cheap when the
-            // fence is trivially satisfied — the common, landing-host case.
-            if !requiredHeads.isEmpty { releasing[k] = requiredHeads }
+            if requiredHeads.isEmpty {
+                // Unfenced = the lifecycle/manual path. It drops any fence this session still has
+                // parked on the path, exactly as the ledger fold does on an unfenced `.released`
+                // ("observed everywhere at once"): otherwise a fence that never satisfies survives
+                // the escape hatch and keeps blocking a path with no holder left to release.
+                if releasing[k]?.session == session { releasing[k] = nil }
+            } else {
+                // Pessimistic: block the path until the fence resolves (below). Cheap when the
+                // fence is trivially satisfied — the common, landing-host case.
+                releasing[k] = FencedRelease(session: session, heads: requiredHeads)
+            }
         }
         heldBySession[session] = remaining.isEmpty ? nil : remaining
         lockLog.notice("LOCKTRACE release session=\(session.rawValue, privacy: .public) paths=\(dropped.map(\.path).sorted().joined(separator: ","), privacy: .public) remaining=\(remaining.count) fenced=\(requiredHeads.isEmpty ? 0 : 1)")
@@ -290,7 +312,12 @@ public actor HydrangeaLockManager {
                 requiredHeads: requiredHeads)
         }
         emitLockEvent(session, .released(dropped.map(\.path).sorted()))
-        if !requiredHeads.isEmpty { await resolveFences(for: Array(dropped)) }
+        if !requiredHeads.isEmpty {
+            // A parked fence keeps the table non-idle, so the reconcile driver must be watching it
+            // (it is the only thing that re-drives an unsatisfied fence on a cadence).
+            signalActivity()
+            await resolveFences(for: Array(dropped))
+        }
         for d in Set(dropped.map(\.domain)) { await poll(d) }
     }
 
@@ -301,11 +328,13 @@ public actor HydrangeaLockManager {
         var domains = Set<LockDomain>()
         var droppedKeys: [LockKey] = []
         if let keys = heldBySession[session] {
-            lockLog.notice("LOCKTRACE releaseAll session=\(session.rawValue, privacy: .public) paths=\(keys.map(\.path).sorted().joined(separator: ","), privacy: .public)")
+            lockLog.notice("LOCKTRACE releaseAll session=\(session.rawValue, privacy: .public) paths=\(keys.map(\.path).sorted().joined(separator: ","), privacy: .public) fenced=\(requiredHeads.isEmpty ? 0 : 1)")
             for k in keys {
                 holderOf[k] = nil
                 domains.insert(k.domain)
-                if !requiredHeads.isEmpty { releasing[k] = requiredHeads }
+                if !requiredHeads.isEmpty {
+                    releasing[k] = FencedRelease(session: session, heads: requiredHeads)
+                }
                 droppedKeys.append(k)
             }
             heldBySession[session] = nil
@@ -332,7 +361,25 @@ public actor HydrangeaLockManager {
             }
             domains.insert(d)
         }
-        if !requiredHeads.isEmpty { await resolveFences(for: droppedKeys) }
+        // The unfenced whole-session release IS the escape hatch (LOCKING §4.4 liveness comes from
+        // release/reap/manual-release): it must be able to clear the fences this session parked,
+        // including when it holds nothing at all — the state after a landing-driven `releaseAll`
+        // whose fence never satisfied. Deliberately after the ledger/queue work above, so the
+        // domains added here only widen the final poll: a local fence drop is not a ledger event
+        // (the release itself was published at stage 1) and must not fabricate one.
+        if requiredHeads.isEmpty {
+            let unfenced = releasing.filter { $0.value.session == session }.map(\.key)
+            if !unfenced.isEmpty {
+                lockLog.notice("LOCKTRACE releaseAll unfence session=\(session.rawValue, privacy: .public) paths=\(unfenced.map(\.path).sorted().joined(separator: ","), privacy: .public)")
+                for k in unfenced {
+                    releasing[k] = nil
+                    domains.insert(k.domain)
+                }
+            }
+        } else {
+            signalActivity()  // a parked fence keeps the table non-idle — keep the driver watching
+            await resolveFences(for: droppedKeys)
+        }
         for d in domains { await poll(d) }
     }
 
@@ -346,17 +393,40 @@ public actor HydrangeaLockManager {
             return
         }
         var verdicts: [[HydrangeaHead]: Bool] = [:]
+        var freed: [String] = []
+        var stuck: [String] = []
         for k in keys {
-            guard let heads = releasing[k] else { continue }
+            guard let fence = releasing[k] else { continue }
             let satisfied: Bool
-            if let known = verdicts[heads] {
+            if let known = verdicts[fence.heads] {
                 satisfied = known
             } else {
-                satisfied = await fenceCheck(heads)
-                verdicts[heads] = satisfied
+                satisfied = await fenceCheck(fence.heads)
+                verdicts[fence.heads] = satisfied
             }
             // Re-read: the map may have changed across the await (re-acquire cleared it).
-            if satisfied, releasing[k] != nil { releasing[k] = nil }
+            if satisfied {
+                if releasing[k] != nil {
+                    releasing[k] = nil
+                    freed.append(k.path)
+                }
+            } else {
+                stuck.append(k.path)
+            }
+        }
+        if !freed.isEmpty {
+            lockLog.notice("LOCKTRACE fence satisfied paths=\(freed.sorted().joined(separator: ","), privacy: .public)")
+        }
+        // Logged on TRANSITION only: `recheckFences()` runs on the reconcile cadence, so an
+        // unsatisfiable fence would otherwise emit one line every few seconds forever. A fence
+        // that stays stuck is invisible without this — the incident it was written for showed a
+        // chat waiting on a path with no holder, no card, and nothing in the archive to say why.
+        let signature = stuck.sorted().joined(separator: ",")
+        if signature != lastFenceStuckSignature {
+            lastFenceStuckSignature = stuck.isEmpty ? nil : signature
+            if !stuck.isEmpty {
+                lockLog.notice("LOCKTRACE fence UNSATISFIED paths=\(signature, privacy: .public) — acquires blocked until the landed content is here")
+            }
         }
     }
 
@@ -585,7 +655,12 @@ public actor HydrangeaLockManager {
     /// concurrently with the loop's idle check is always seen: the loop can never stop while a
     /// lock is held, which is what stranded locks (a held lock with no loop watching it for its
     /// landing) under the previous snapshot-based stop.
-    public func isIdle() -> Bool { holderOf.isEmpty && queues.isEmpty }
+    ///
+    /// A parked fence (§17.4) counts as not-idle for exactly the same reason: it blocks acquires
+    /// like a held lock, and the driver's pass is the only thing that re-drives it on a cadence.
+    /// Reporting idle for a table holding nothing *but* fences is what let an unsatisfiable fence
+    /// sit unre-checked until some unrelated head advance happened to pump it.
+    public func isIdle() -> Bool { holderOf.isEmpty && queues.isEmpty && releasing.isEmpty }
 
     /// The stream the host's reconcile loop parks on while idle. Yields once per grant/enqueue.
     /// `.bufferingNewest(1)` coalesces bursts into a single pending wake-up *and* guarantees a
@@ -661,10 +736,17 @@ public actor HydrangeaLockManager {
     }
 
     /// True when every path in `paths` is free in `domain` for `session`: no *other* session
-    /// holds an overlapping lock, no overlapping release is still fenced (`releasing` — the
+    /// holds an overlapping lock, no *other* session's release is still fenced (`releasing` — the
     /// content hasn't landed here yet, §17.4), and nothing reserved earlier in this pass
     /// overlaps. Overlap is directory-aware (`ConflictDetector.pathsOverlap`), so `src/`
     /// blocks `src/x.swift`.
+    ///
+    /// Both exemptions are the same rule — you cannot be blocked by yourself. The `holderOf` one
+    /// is re-entrancy (LOCKING §4.2); the `releasing` one is its §17.4 twin, and its absence was a
+    /// hang: a session whose autoship landing fenced its files could not re-acquire ANY of them,
+    /// so its next edit queued forever behind its own release with no holder to point at and no
+    /// card in the Control panel. The fence guards the handoff to a *different* consumer; the
+    /// session that authored the landing is on the device the content came from.
     private func isFree(
         _ paths: Set<String>, in domain: LockDomain, for session: SessionID,
         alsoBlockedBy reserved: Set<String> = []
@@ -673,7 +755,8 @@ public actor HydrangeaLockManager {
             for (key, holder) in holderOf where key.domain == domain && holder != session {
                 if ConflictDetector.pathsOverlap(key.path, p) { return false }
             }
-            for key in releasing.keys where key.domain == domain {
+            for (key, fence) in releasing
+            where key.domain == domain && fence.session != session {
                 if ConflictDetector.pathsOverlap(key.path, p) { return false }
             }
             for r in reserved where ConflictDetector.pathsOverlap(r, p) { return false }
@@ -686,6 +769,11 @@ public actor HydrangeaLockManager {
             let key = LockKey(domain: domain, path: p)
             holderOf[key] = session
             heldBySession[session, default: []].insert(key)
+            // A new holder supersedes any pending fence on the path — the same rule the ledger
+            // fold applies on `.acquired`. Only the fencing session can reach this while its own
+            // fence is parked (`isFree`), and its next release re-fences with fresh heads; leaving
+            // the stale entry would block every *other* session on a landing already superseded.
+            releasing[key] = nil
         }
         signalActivity()  // a lock is now held — wake the reconcile loop to watch for its landing
     }

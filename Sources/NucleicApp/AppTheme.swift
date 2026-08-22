@@ -286,11 +286,21 @@ enum ComposerMotion {
             : .spring(response: 0.36, dampingFraction: 0.86)
     }
 
+    /// Composer popups arrive and leave through the composer's own top edge. The reveal viewport
+    /// clips exactly at that edge, so translating a card by its full height parks it entirely
+    /// behind the composer: insertion rises out from behind the chrome, removal sinks back down
+    /// behind it. A card in the middle of the reveal stack is drawn before the cards below it, so
+    /// it also passes *behind* its neighbours on the way down rather than across them.
+    ///
+    /// No cross-fade: the card is a solid object sliding behind a solid edge, and fading it out
+    /// mid-travel reads as a dissolve that happens to drift instead. The clip does the hiding.
+    ///
+    /// This only reads as one moving object if the viewport opens and closes on the same spring as
+    /// the slide — `BoundedComposerReveal` animates its own height with `layout(_:)` for exactly
+    /// that reason. A snapping viewport would open onto empty glass and then fill.
     static func inputTransition(_ reduceMotion: Bool) -> AnyTransition {
         guard !reduceMotion else { return .opacity }
-        return .asymmetric(
-            insertion: .offset(y: 12).combined(with: .opacity),
-            removal: .offset(y: 8).combined(with: .opacity))
+        return .move(edge: .bottom)
     }
 }
 

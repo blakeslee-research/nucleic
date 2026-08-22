@@ -640,6 +640,10 @@ Lifecycle mirrors the container manager ([RUNTIME_ARCHITECTURE](RUNTIME_ARCHITEC
   reconcile. It is also the **restart half of the Done reap**: `AppStore.isLongDone` drops any chat
   that has been Done longer than the grace from the VM keep-list, so quitting during the grace window
   doesn't grant its clone permanent amnesty (every later launch would otherwise re-keep it).
+  Containers no longer stop at launch: `AppStore.sweepIdleContainers` runs `reclaimIdleClones` every
+  60 s against `containerCloneRetentionInterval` (6 h) and `scratchContainerRetentionInterval` (1 h),
+  so a long-running app reclaims container disk without a relaunch. VMs still have no periodic
+  equivalent — the Done reap plus the idle timer cover the cases that matter for a guest.
 - **Anti-nap.** While at least one VM is live **or the base is busy** (a build / provision / Recovery /
   app-injection pass — `baseIsBusy`), `MacVMEngine` holds a `ProcessInfo.beginActivity` assertion
   (`.userInitiatedAllowingIdleSystemSleep`, `.suddenTerminationDisabled`, `.automaticTerminationDisabled`)

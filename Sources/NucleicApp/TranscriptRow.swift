@@ -482,6 +482,8 @@ struct TranscriptRow: View, Equatable {
         } else if presentation == nil,
                   let card = answeredQuestionCard(call: call, result: result) {
             card
+        } else if let filed = presentation?.pullRequestReview {
+            PullRequestReviewCard(review: filed.review)
         } else if let exchange = presentation?.orchestraExchange {
             OrchestraExchangeCard(exchange: exchange)
         } else if let plan = presentation?.plan {
@@ -828,18 +830,28 @@ struct TranscriptRow: View, Equatable {
         case .sessionStarted(let s):
             label("play.circle", "Session started · \(s.model)", .secondary)
         case .userText(let chunk):
-            // Set the user's message apart from the surrounding turn with extra
-            // breathing room above and below the bubble. (NonResponsePadding adds
-            // the rest, since the user turn is also non-response text.)
-            UserMessageBubble(
-                text: chunk.text,
-                // Older builds copied the chat-creation decision onto every follow-up event.
-                // Canonical opening prompts are sequence 1, so suppress those stale duplicates
-                // when replaying an existing transcript as well as preventing new ones at write time.
-                routing: event.seq == 1 ? chunk.routing : nil,
-                worktreeRoot: store.openSession?.worktreePath,
-                onRevert: onRevert.map { revert in { revert(event.seq) } })
-                .padding(.vertical, 4)
+            // A prompt Nucleic sent *for* the user — the pull-request handoffs — reads as a card
+            // naming what was handed over, not as a bubble of words they appear to have typed.
+            // Every other message is an ordinary bubble.
+            if let handoff = PullRequestHandoff.split(chunk.text) {
+                PullRequestHandoffCard(
+                    handoff: handoff.handoff, body: handoff.body,
+                    onRevert: onRevert.map { revert in { revert(event.seq) } })
+                    .padding(.vertical, 4)
+            } else {
+                // Set the user's message apart from the surrounding turn with extra
+                // breathing room above and below the bubble. (NonResponsePadding adds
+                // the rest, since the user turn is also non-response text.)
+                UserMessageBubble(
+                    text: chunk.text,
+                    // Older builds copied the chat-creation decision onto every follow-up event.
+                    // Canonical opening prompts are sequence 1, so suppress those stale duplicates
+                    // when replaying an existing transcript as well as preventing new ones at write time.
+                    routing: event.seq == 1 ? chunk.routing : nil,
+                    worktreeRoot: store.openSession?.worktreePath,
+                    onRevert: onRevert.map { revert in { revert(event.seq) } })
+                    .padding(.vertical, 4)
+            }
         case .assistantText(let chunk) where !chunk.isPartial:
             // Only reached for replayed transcripts not run through the projection.
             MarkdownText(markdown: chunk.text).textSelection(.enabled)
@@ -3354,6 +3366,9 @@ private struct OrchestrationPlanCard: View {
         let resolved = workers.map { states[$0.sessionID] ?? .running }
         if resolved.contains(where: { if case .failed = $0 { true } else { false } }) { return .failed }
         if resolved.contains(where: { if case .running = $0 { true } else { false } }) { return .running }
+        // Same reason as the queued case below: a worker parked on a background watch hasn't
+        // reported, and the card falling through to Done would say the plan landed before it did.
+        if resolved.contains(where: \.isMonitoring) { return .monitoring }
         // A queued step hasn't reported, so the plan as a whole is still in flight — the card must
         // not fall through to Done just because nothing has started moving yet.
         if resolved.contains(where: \.isWaiting) { return .waiting }

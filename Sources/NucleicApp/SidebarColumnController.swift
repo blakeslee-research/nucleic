@@ -55,7 +55,9 @@ private enum FixedDividerCursorSuppressor {
 final class SidebarColumnController {
     /// Fixed sidebar width. Pinned as both the AppKit item's minimum and maximum thickness so
     /// the divider can't be dragged to resize the column.
-    static let defaultFixedWidth: CGFloat = 306
+    /// Approximately 5% wider than the previous 306pt width, giving sidebar labels and controls
+    /// a little more breathing room without materially changing the window's proportions.
+    static let defaultFixedWidth: CGFloat = 321
 
     /// The width for this particular split view. Settings uses a narrower column than the main
     /// application sidebar while retaining the same non-resizable behavior.

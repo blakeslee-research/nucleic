@@ -11,27 +11,78 @@ import Testing
 @Suite("Panel width policy")
 struct PanelWidthPolicyTests {
     private let chat = PanelWidthPolicy.chatMinimumWidth
+    private let surface = PanelWidthPolicy.detailSurfaceMinimumWidth
     private let floor = PanelWidthPolicy.panelMinimumWidth
     private let handle = PanelWidthPolicy.handleThickness
+    private let rail = PanelWidthPolicy.edgeRailThickness
+
+    /// What the sides take out of the pane before the chat sees any of it: a floor-width column
+    /// and its divider where panels are docked, the empty-region rail where they aren't.
+    private func sides(_ left: Bool, _ right: Bool) -> CGFloat {
+        (left ? floor + handle : rail) + (right ? floor + handle : rail)
+    }
 
     // MARK: - Window minimum
 
-    @Test("Window minimum is the sidebar, the chat, and one floor-width column per docked side")
-    func windowMinimumAddsUpPerDockedSide() {
+    @Test("Window minimum is the sidebar, the widest page in the pane, and the sides on top")
+    func windowMinimumAddsTheSidesToThePagesFloor() {
         let sidebar: CGFloat = 306
-        let bare = PanelWidthPolicy.windowMinimumWidth(
-            sidebarWidth: sidebar, hasLeftColumn: false, hasRightColumn: false)
-        let one = PanelWidthPolicy.windowMinimumWidth(
-            sidebarWidth: sidebar, hasLeftColumn: false, hasRightColumn: true)
-        let both = PanelWidthPolicy.windowMinimumWidth(
-            sidebarWidth: sidebar, hasLeftColumn: true, hasRightColumn: true)
+        let width = { (left: Bool, right: Bool) in
+            PanelWidthPolicy.windowMinimumWidth(
+                sidebarWidth: sidebar, hasLeftColumn: left, hasRightColumn: right)
+        }
 
-        #expect(bare == sidebar + chat)
-        #expect(one == bare + floor + handle)
-        #expect(both == bare + 2 * (floor + handle))
+        for (left, right) in [(false, false), (true, false), (false, true), (true, true)] {
+            #expect(width(left, right) == sidebar + max(chat, surface) + sides(left, right))
+        }
         // Which side is docked doesn't change the cost.
-        #expect(PanelWidthPolicy.windowMinimumWidth(
-            sidebarWidth: sidebar, hasLeftColumn: true, hasRightColumn: false) == one)
+        #expect(width(true, false) == width(false, true))
+        // Docking never *narrows* the window.
+        #expect(width(true, false) >= width(false, false))
+        #expect(width(true, true) >= width(true, false))
+    }
+
+    @Test("Docking a panel always widens the window by the panel's own cost")
+    func dockingAColumnAlwaysCostsTheWindowWidth() {
+        // The regression this whole fix is about. The columns used to be compared against the
+        // widest page's floor rather than added to it, and that floor is wider than the chat's
+        // floor and a column put together — so docking a panel raised the minimum by nothing, the
+        // window never grew to make room, and the panel's width came out of the chat instead.
+        let sidebar: CGFloat = 306
+        let width = { (left: Bool, right: Bool) in
+            PanelWidthPolicy.windowMinimumWidth(
+                sidebarWidth: sidebar, hasLeftColumn: left, hasRightColumn: right)
+        }
+        // A docked column costs its floor and divider, less the rail it replaces.
+        let cost = floor + handle - rail
+        #expect(cost > 0)
+        #expect(width(true, false) - width(false, false) == cost)
+        #expect(width(false, true) - width(false, false) == cost)
+        #expect(width(true, true) - width(false, false) == 2 * cost)
+    }
+
+    @Test("The chat's floor covers the composer row that sets it")
+    func chatFloorClearsTheComposerControlRow() {
+        // The row, from the chat's edge inward: reading inset, card inset, the fixed-size
+        // Auto/Merge/attach cluster, the Intelligence rail, the stash column, and back out again.
+        // A floor under this is a floor the composer card is drawn straight out of — which is how
+        // it ended up under the panel beside it, 500pt being some 76pt short.
+        #expect(chat >= 28 + 14 + 208 + 8 + 240 + 8 + 28 + 14 + 28)
+    }
+
+    @Test("The pane is never narrower than the widest page drawn in it")
+    func paneAlwaysClearsTheSurfaceFloor() {
+        // Whatever is docked, the window leaves the pane at least the home dashboard's floor —
+        // this is the guarantee that stops a page being laid out wider than its own bounds and
+        // drawn over both edges, and it holds without the sidebar giving up any of its width.
+        let sidebar: CGFloat = 306
+        for (left, right) in [(false, false), (true, false), (false, true), (true, true)] {
+            let window = PanelWidthPolicy.windowMinimumWidth(
+                sidebarWidth: sidebar, hasLeftColumn: left, hasRightColumn: right)
+            // Not just the pane: what is left of it once the columns and rails beside the page
+            // have been paid for. That remainder is the slot the page is actually drawn in.
+            #expect(window - sidebar - sides(left, right) >= surface)
+        }
     }
 
     // MARK: - Resolved widths
@@ -89,7 +140,8 @@ struct PanelWidthPolicyTests {
 
     @Test("One column gives back only what it has to")
     func singleColumnShrinksToFit() {
-        let container = chat + handle + 220
+        // The empty left side still costs its rail, so the budget is what's left after that too.
+        let container = chat + handle + rail + 220
         let widths = PanelWidthPolicy.columnWidths(container: container, left: nil, right: 400)
         #expect(widths.right == 220)
         #expect(widths.left == nil)
@@ -97,8 +149,8 @@ struct PanelWidthPolicyTests {
 
     // MARK: - Divider range
 
-    @Test("At the window's minimum a divider cannot be dragged at all")
-    func dividerIsPinnedAtTheWindowMinimum() {
+    @Test("At the window's minimum a divider still can't be dragged over the chat")
+    func dividerCannotReachTheChatAtTheWindowMinimum() {
         // The paneling area gets the window minus the fixed sidebar.
         let sidebar = CGFloat(306)
         for (left, right) in [(true, false), (false, true), (true, true)] {
@@ -107,21 +159,39 @@ struct PanelWidthPolicyTests {
             let container = window - sidebar
             let widths = PanelWidthPolicy.columnWidths(
                 container: container, left: left ? 280 : nil, right: right ? 280 : nil)
-            let range = PanelWidthPolicy.widthRange(
-                container: container, oppositeWidth: left && right ? widths.right : nil)
-            // Lower bound *is* the upper bound: nowhere to drag, so nothing to drag over the chat.
+            let opposite: CGFloat? = left && right ? widths.right : nil
+            let range = PanelWidthPolicy.widthRange(container: container, oppositeWidth: opposite)
+            let gutters = (left ? handle : rail) + (right ? handle : rail)
+
             #expect(range.lowerBound == floor)
-            #expect(range.upperBound == floor)
+            // Dragged as far as it goes, the column and its opposite still leave the chat whole.
+            #expect(container - gutters - range.upperBound - (opposite ?? 0) >= chat - 0.001)
         }
+    }
+
+    @Test("A pane area cut to chat plus both floors pins the dividers outright")
+    func dividerIsPinnedWhenThereIsNothingButFloors() {
+        // The dead end the policy intends: nowhere left to drag, so nothing to drag over the chat.
+        // This is now *narrower* than any window the minimum allows — the widest page's floor is
+        // wider than the chat's, so a legal window always has some slack — but it is the state the
+        // arithmetic has to survive, since a frame restored from a larger display can land here.
+        let container = chat + 2 * (floor + handle)
+        let widths = PanelWidthPolicy.columnWidths(container: container, left: 280, right: 280)
+        #expect(widths.left == floor)
+        #expect(widths.right == floor)
+        let range = PanelWidthPolicy.widthRange(container: container, oppositeWidth: widths.right)
+        #expect(range.lowerBound == floor)
+        #expect(range.upperBound == floor)
     }
 
     @Test("A divider can be dragged only up to the chat's floor")
     func dividerStopsAtTheChatsFloor() {
         let container: CGFloat = 1200
         let range = PanelWidthPolicy.widthRange(container: container, oppositeWidth: nil)
-        #expect(range.upperBound == container - handle - chat)
+        // One divider on this side, the empty-region rail on the other.
+        #expect(range.upperBound == container - handle - rail - chat)
         // Dragged to that bound, the chat is left exactly its minimum — not a point less.
-        #expect(container - handle - range.upperBound == chat)
+        #expect(container - handle - rail - range.upperBound == chat)
     }
 
     @Test("A divider's reach accounts for the column across from it")
@@ -184,9 +254,8 @@ struct PanelWidthPolicyTests {
                         hasRightColumn: right != nil) - sidebar + extra
                     let widths = PanelWidthPolicy.columnWidths(
                         container: container, left: left, right: right)
-                    let dividers = handle
-                        * CGFloat((left == nil ? 0 : 1) + (right == nil ? 0 : 1))
-                    let chatWidth = container - dividers
+                    let gutters = (left == nil ? rail : handle) + (right == nil ? rail : handle)
+                    let chatWidth = container - gutters
                         - (widths.left ?? 0) - (widths.right ?? 0)
                     #expect(chatWidth >= chat - 0.001)
                 }

@@ -29,7 +29,7 @@ struct SettingsView: View {
     /// never collapses on its own when the window narrows (see `SidebarColumnController`). Paired with
     /// `.toolbar(removing: .sidebarToggle)` below, which drops the manual collapse button — together
     /// they make the sidebar impossible to hide.
-    // The main-app sidebar is 306pt; Settings needs 30% less width (214.2pt).
+    // The main-app sidebar is 321pt; Settings needs 30% less width (224.7pt).
     @State private var sidebarColumn = SidebarColumnController(
         fixedWidth: SidebarColumnController.defaultFixedWidth * 0.7)
 
@@ -439,14 +439,15 @@ private struct AppearanceSettingsTab: View {
 
 /// Notifications: how a chat calls you back when it finishes or needs you — completion and blocked
 /// sounds, the escalating alarm, and Dock bouncing. Gathered from the old General tab into one pane
-/// since they're all facets of the same "get my attention" behavior.
+/// since they're all facets of the same "get my attention" behavior. Quiet hours sit here too, with
+/// their own per-kind selection of which of those alerts they actually silence.
 private struct NotificationSettingsTab: View {
     @AppStorage(ChatStatusSounds.playOnDoneKey) private var playDoneSound = true
     @AppStorage(ChatStatusSounds.playOnBlockedKey) private var playBlockedSound = true
     @AppStorage(ChatStatusSounds.escalatingAlarmKey) private var escalatingAlarm = false
     @AppStorage(DockBounce.enabledKey) private var bounceDock = true
-    @AppStorage(NotificationDoNotDisturb.remoteNotificationsKey) private var suppressRemoteNotifications = false
     @State private var quietHours: [NotificationDoNotDisturb.TimeRange] = []
+    @State private var silencedKinds: Set<NotificationDoNotDisturb.AlertKind> = []
 
     var body: some View {
         Form {
@@ -483,9 +484,17 @@ private struct NotificationSettingsTab: View {
                 Button("Add time range", systemImage: "plus") {
                     quietHours.append(.init(startMinutes: 22 * 60, endMinutes: 7 * 60))
                 }
+            }
 
-                Toggle("Apply Do Not Disturb to remote notifications", isOn: $suppressRemoteNotifications)
-                Text("During these hours, Nucleic silences local sounds and alarms. When enabled, it also silences alerting notifications sent to paired devices; background updates continue.")
+            Section("Silence During Quiet Hours") {
+                ForEach(NotificationDoNotDisturb.AlertKind.allCases) { kind in
+                    Toggle(kind.label, isOn: silenceBinding(kind))
+                    Text(kind.caption).settingsCaption()
+                }
+
+                Text(silencedKinds.isEmpty
+                     ? "Nothing is selected, so quiet hours currently silence nothing."
+                     : "Anything left off keeps alerting as usual during quiet hours.")
                     .settingsCaption()
             }
 
@@ -497,8 +506,35 @@ private struct NotificationSettingsTab: View {
             }
         }
         .formStyle(.grouped)
-        .onAppear { quietHours = NotificationDoNotDisturb.ranges() }
+        .onAppear {
+            quietHours = NotificationDoNotDisturb.ranges()
+            silencedKinds = NotificationDoNotDisturb.silencedKinds()
+        }
         .onChange(of: quietHours) { _, ranges in NotificationDoNotDisturb.save(ranges) }
+        .onChange(of: silencedKinds) { _, kinds in
+            NotificationDoNotDisturb.saveSilencedKinds(kinds)
+            // Cut off an alarm already sounding the moment the user opts it into quiet hours,
+            // rather than leaving it to ring out the rest of the current pulse.
+            if kinds.contains(.escalatingAlarm), NotificationDoNotDisturb.isActive() {
+                ChatAlarm.shared.setActive(false)
+            }
+        }
+    }
+
+    /// Per-kind toggle over the one stored selection. The `@State` set is the source of truth;
+    /// `.onChange` above persists it, so a flip here is a single write rather than one key per kind.
+    private func silenceBinding(
+        _ kind: NotificationDoNotDisturb.AlertKind
+    ) -> Binding<Bool> {
+        Binding(
+            get: { silencedKinds.contains(kind) },
+            set: { isOn in
+                if isOn {
+                    silencedKinds.insert(kind)
+                } else {
+                    silencedKinds.remove(kind)
+                }
+            })
     }
 
     private func timeBinding(
@@ -664,12 +700,25 @@ private struct GeneralSettingsTab: View {
 /// Sandbox containers: the app-wide container service and per-session sandbox containers (for
 /// non-control projects). Nucleic Control settings live in their own tab.
 private struct SandboxSettingsTab: View {
+    @Environment(AppStore.self) private var store
+
     @AppStorage(ContainerServiceSettings.sandboxByDefaultKey) private var sandboxByDefault = false
     @AppStorage(ContainerServiceSettings.hostExecEnabledKey) private var hostExecEnabled = true
     @AppStorage(ContainerServiceSettings.sessionContainerCPUsKey)
     private var sessionCPUs = ContainerServiceSettings.defaultContainerCPUs
     @AppStorage(ContainerServiceSettings.sessionContainerMemoryGiBKey)
     private var sessionMemoryGiB = ContainerServiceSettings.defaultContainerMemoryGiB
+    @AppStorage(ContainerCloneRetentionPolicy.storageKey)
+    private var cloneRetentionRaw = ContainerCloneRetentionPolicy.fallback.rawValue
+    @AppStorage(ScratchContainerRetentionPolicy.storageKey)
+    private var scratchRetentionRaw = ScratchContainerRetentionPolicy.fallback.rawValue
+
+    private var cloneRetentionPolicy: ContainerCloneRetentionPolicy {
+        ContainerCloneRetentionPolicy(rawValue: cloneRetentionRaw) ?? .fallback
+    }
+    private var scratchRetentionPolicy: ScratchContainerRetentionPolicy {
+        ScratchContainerRetentionPolicy(rawValue: scratchRetentionRaw) ?? .fallback
+    }
 
     /// A specific reason the in-process container runtime is unavailable on this machine, or `nil`
     /// when supported. `nil` until checked on first appearance; drives the "unsupported" hint.
@@ -698,6 +747,31 @@ private struct SandboxSettingsTab: View {
                 }
             }
             .task { unsupportedReason = ContainerEngine.unsupportedReason }
+
+            Section("Disk") {
+                Picker("Delete idle chat sandboxes", selection: $cloneRetentionRaw) {
+                    ForEach(ContainerCloneRetentionPolicy.allCases) { Text($0.label).tag($0.rawValue) }
+                }
+                Text(cloneRetentionPolicy == .never
+                    ? "Idle chat sandboxes are kept on disk indefinitely. They're still removed "
+                        + "when the chat is archived or deleted."
+                    : "A chat whose sandbox has sat unused for \(cloneRetentionPolicy.durationPhrase) "
+                        + "has its container filesystem deleted \u{2014} several gigabytes each. "
+                        + "Nothing about the chat is lost: the next turn rebuilds the sandbox from "
+                        + "the image. A chat that's mid-turn or open on screen is never touched.")
+                    .settingsCaption()
+
+                Picker("Delete idle agent scratch boxes", selection: $scratchRetentionRaw) {
+                    ForEach(ScratchContainerRetentionPolicy.allCases) { Text($0.label).tag($0.rawValue) }
+                }
+                Text(scratchRetentionPolicy == .never
+                    ? "Scratch boxes are kept for as long as their chat is, and removed with it."
+                    : "The throwaway containers agents create for builds and tests are deleted "
+                        + "after \(scratchRetentionPolicy.durationPhrase) idle. A task that spins up "
+                        + "several of these is usually where the disk goes; the agent recreates one "
+                        + "in seconds. Boxes running a background wait are left alone.")
+                    .settingsCaption()
+            }
 
             Section("New projects") {
                 Toggle("Sandbox new projects by default", isOn: $sandboxByDefault)
@@ -729,6 +803,14 @@ private struct SandboxSettingsTab: View {
             .opacity(0.5)
         }
         .formStyle(.grouped)
+        .onAppear { pushDefaults() }
+        .onChange(of: cloneRetentionRaw) { _, _ in pushDefaults() }
+        .onChange(of: scratchRetentionRaw) { _, _ in pushDefaults() }
+    }
+
+    private func pushDefaults() {
+        store.containerCloneRetentionInterval = cloneRetentionPolicy.interval
+        store.scratchContainerRetentionInterval = scratchRetentionPolicy.interval
     }
 }
 

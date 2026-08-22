@@ -14,6 +14,7 @@ enum PanelKind: String, Codable, CaseIterable, Identifiable, Hashable, Sendable 
     /// Frozen: `"nashViewer"` is persisted in saved panel layouts from before the rename.
     case hydrashellViewer = "nashViewer"
     case plan
+    case pullRequest
 
     var id: String { rawValue }
 
@@ -24,8 +25,9 @@ enum PanelKind: String, Codable, CaseIterable, Identifiable, Hashable, Sendable 
         case .terminal: "Terminal"
         case .vmMonitor: "VM Monitor"
         case .workers: "Workers"
-        case .hydrashellViewer: "hash Viewer"
+        case .hydrashellViewer: "Shell Viewer"
         case .plan: "Plan"
+        case .pullRequest: "Pull Request"
         }
     }
 
@@ -38,6 +40,7 @@ enum PanelKind: String, Codable, CaseIterable, Identifiable, Hashable, Sendable 
         case .workers: "person.2"
         case .hydrashellViewer: "waveform"
         case .plan: "list.bullet.clipboard"
+        case .pullRequest: "arrow.triangle.pull"
         }
     }
 }

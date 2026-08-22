@@ -707,27 +707,39 @@ public enum OrchestraWorkerEvent: Sendable, Equatable {
 public struct OrchestraBatchProgress: Sendable, Equatable {
     public let name: String
     public let running: Int
+    /// Workers of this batch parked between turns on a `nucleic_monitor` watch they armed. Counted
+    /// apart from `running` because the two call for different supervisor moves — a working worker
+    /// just needs time, a monitoring one is waiting on something outside itself — but they weigh the
+    /// same on `isComplete`: neither has reported.
+    public let monitoring: Int
     public let completed: Int
     public let failed: Int
 
-    public init(name: String, running: Int, completed: Int, failed: Int) {
+    public init(
+        name: String, running: Int, monitoring: Int = 0, completed: Int, failed: Int
+    ) {
         self.name = name
         self.running = running
+        self.monitoring = monitoring
         self.completed = completed
         self.failed = failed
     }
 
-    /// No workers of this batch are still running — every one has reported completed or failed.
-    public var isComplete: Bool { running == 0 }
+    /// No workers of this batch are still outstanding — every one has reported completed or failed.
+    public var isComplete: Bool { running == 0 && monitoring == 0 }
 
     public func jsonValue() -> JSONValue {
-        .object([
+        var object: [String: JSONValue] = [
             "batch": .string(name),
             "running": .number(Double(running)),
             "completed": .number(Double(completed)),
             "failed": .number(Double(failed)),
             "complete": .bool(isComplete),
-        ])
+        ]
+        // Present only when it happened, so an ordinary fan-out's result shape is unchanged and the
+        // key's presence is itself the signal that something is waiting on a watch.
+        if monitoring > 0 { object["monitoring"] = .number(Double(monitoring)) }
+        return .object(object)
     }
 }
 
@@ -742,7 +754,13 @@ public struct OrchestraBatchProgress: Sendable, Equatable {
 /// for learning something early. `awaitedBatchComplete` is what it should branch on.
 public struct OrchestraSuperviseResult: Sendable, Equatable {
     public let events: [OrchestraWorkerEvent]
+    /// Every worker that still owes a report, whether it is working or parked on a watch.
     public let remainingRunning: Int
+    /// The subset of `remainingRunning` sitting between turns on a `nucleic_monitor` watch it armed —
+    /// waiting to be re-invoked, not finished. It is here so a supervisor whose loop isn't landing
+    /// anything can tell "still thinking" from "waiting on the world", and so it never reads a worker
+    /// that stopped in order to be woken again as one that answered.
+    public let remainingMonitoring: Int
     public let batches: [OrchestraBatchProgress]
     /// The batch this call waited on, echoed back; `nil` when the call waited on any event at all.
     public let awaitedBatch: String?
@@ -752,12 +770,14 @@ public struct OrchestraSuperviseResult: Sendable, Equatable {
     public init(
         events: [OrchestraWorkerEvent],
         remainingRunning: Int,
+        remainingMonitoring: Int = 0,
         batches: [OrchestraBatchProgress] = [],
         awaitedBatch: String? = nil,
         awaitedBatchComplete: Bool? = nil
     ) {
         self.events = events
         self.remainingRunning = remainingRunning
+        self.remainingMonitoring = remainingMonitoring
         self.batches = batches
         self.awaitedBatch = awaitedBatch
         self.awaitedBatchComplete = awaitedBatchComplete
@@ -768,6 +788,17 @@ public struct OrchestraSuperviseResult: Sendable, Equatable {
             "events": .array(events.map { $0.jsonValue() }),
             "remaining_running": .number(Double(remainingRunning)),
         ]
+        // Same rule as a batch's `monitoring`: emitted only when something is actually parked on a
+        // watch, so the key appearing is the news. The note spells out what the supervisor must not
+        // do with it — a monitoring worker has not answered, so nothing downstream of it may start.
+        if remainingMonitoring > 0 {
+            object["remaining_monitoring"] = .number(Double(remainingMonitoring))
+            object["monitoring_note"] = .string(
+                "\(remainingMonitoring) of the remaining workers armed a background watch and are "
+                    + "waiting to be re-invoked when it fires. They have NOT reported: keep "
+                    + "supervising, and do not treat their work as done or start anything that "
+                    + "depends on it.")
+        }
         // Omitted entirely for an unbatched fan-out, so its result shape is unchanged.
         if !batches.isEmpty {
             object["batches"] = .array(batches.map { $0.jsonValue() })
@@ -1133,6 +1164,28 @@ enum NucleicApprovalPolicy {
         toolName == AskUserQuestion.toolName || PlanReview.isPlanTool(toolName)
     }
 
+    /// As ``requiresExplicitUserDecision(toolName:)``, plus the calls whose *content* — not the tool
+    /// they arrive on — is what has to be seen once, individually: a shell command that commits,
+    /// pushes, or posts to GitHub.
+    ///
+    /// The tool is Bash either way, so nothing about the name distinguishes `git status` from
+    /// `git push`. Without this, a "Allow Always" remembered from any harmless Bash call, or Auto
+    /// mode's blanket allow of `.execute`/`.network`, would put the user's name on a commit they
+    /// never saw. ``GitPublishGate`` and ``GitHubPublishGate`` still gate the write itself inside
+    /// the container; this keeps the *outer* permission request honest too, so the two layers fail
+    /// independently.
+    static func requiresExplicitUserDecision(toolName: String, input: JSONValue) -> Bool {
+        if requiresExplicitUserDecision(toolName: toolName) { return true }
+        // `CodexToolGate.classify` for the extraction only: it already knows every spelling of "run
+        // this shell command" the four backends produce (`Bash`, `shell`, `local_shell`,
+        // `unified_exec`, and text typed into a live shell via `write_stdin`) and every input shape
+        // they carry it in. Nothing about its lock arbitration is involved.
+        guard case .shell(let command) = CodexToolGate.classify(toolName: toolName, input: input)
+        else { return false }
+        return GitPublishGate.commandPublishes(command)
+            || GitHubPublishGate.commandPublishes(command)
+    }
+
     static func shouldAutoApprove(
         autoApprove: Bool, risk: Risk, requiresExplicitUserDecision: Bool = false
     ) -> Bool {
@@ -1217,6 +1270,10 @@ public struct RunSpec: Sendable {
     /// / `_get` / `_add` / `_edit` and routes them to this project's store; nil means the session has
     /// no project-backed knowledge graph and sees none of the four tools.
     public let knowledge: KnowledgeToolHandlers?
+    /// Structured pull-request review bridge. When present, the backend exposes
+    /// `nucleic_pull_request_review` and routes it to this chat's pull request; nil means the chat
+    /// was not opened for a pull request and never sees the tool.
+    public let pullRequestReview: PullRequestReviewHandlers?
     /// Monitor event delivery bridge. When present, the backend exposes the `nucleic_monitor` tool
     /// (a working replacement for the provider-native `Monitor`, which is blocked) and calls this
     /// sink to re-invoke the session whenever an armed monitor fires. See `MonitorEventSink`.
@@ -1253,6 +1310,7 @@ public struct RunSpec: Sendable {
         orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
         meshMessaging: MeshMessagingHandlers? = nil,
         knowledge: KnowledgeToolHandlers? = nil,
+        pullRequestReview: PullRequestReviewHandlers? = nil,
         monitorEventSink: MonitorEventSink? = nil,
         mcpConfigPath: URL? = nil,
         appendSystemPrompt: String? = nil,
@@ -1285,6 +1343,7 @@ public struct RunSpec: Sendable {
         self.orchestraAskSupervisorHandler = orchestraAskSupervisorHandler
         self.meshMessaging = meshMessaging
         self.knowledge = knowledge
+        self.pullRequestReview = pullRequestReview
         self.monitorEventSink = monitorEventSink
         self.mcpConfigPath = mcpConfigPath
         self.appendSystemPrompt = appendSystemPrompt
@@ -1354,6 +1413,9 @@ public struct ResumeSpec: Sendable {
     /// Project knowledge-graph bridge for this resumed turn, re-applied each turn (the CLI doesn't
     /// persist `--allowedTools` across `--resume`). See `RunSpec.knowledge`.
     public let knowledge: KnowledgeToolHandlers?
+    /// Structured pull-request review bridge for this resumed turn, re-applied each turn (the CLI
+    /// doesn't persist `--allowedTools` across `--resume`). See `RunSpec.pullRequestReview`.
+    public let pullRequestReview: PullRequestReviewHandlers?
     /// Monitor event delivery bridge for this resumed turn, re-applied each turn (the CLI doesn't
     /// persist `--allowedTools` across `--resume`). See `RunSpec.monitorEventSink`.
     public let monitorEventSink: MonitorEventSink?
@@ -1379,6 +1441,7 @@ public struct ResumeSpec: Sendable {
         orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
         meshMessaging: MeshMessagingHandlers? = nil,
         knowledge: KnowledgeToolHandlers? = nil,
+        pullRequestReview: PullRequestReviewHandlers? = nil,
         monitorEventSink: MonitorEventSink? = nil,
         appendSystemPrompt: String? = nil
     ) {
@@ -1408,6 +1471,7 @@ public struct ResumeSpec: Sendable {
         self.orchestraAskSupervisorHandler = orchestraAskSupervisorHandler
         self.meshMessaging = meshMessaging
         self.knowledge = knowledge
+        self.pullRequestReview = pullRequestReview
         self.monitorEventSink = monitorEventSink
         self.appendSystemPrompt = appendSystemPrompt
     }

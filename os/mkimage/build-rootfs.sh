@@ -110,7 +110,11 @@ export HYDRANGEAOS_TIER="$TIER" HYDRANGEAOS_VERSION="$VERSION" HYDRANGEAOS_ARCH=
        HYDRANGEAOS_CHANNEL="$CHANNEL" HYDRANGEAOS_SNAPSHOT="$SNAPSHOT" HYDRANGEAOS_SUITE="$SUITE" \
        HYDRANGEAOS_VARIANT="$VARIANT" HYDRANGEAOS_FLAVOR="$FLAVOR"
 
-HOOKS=()
+# Bind-mount a real /proc for the install (hooks/proc-mount.sh explains why mmdebstrap's
+# own chroot/mount/proc is not enough here). --setup-hook runs before any package is
+# downloaded, so systemd's postinst sees /proc; the matching unmount is the LAST
+# customize-hook below, so nothing is still mounted when mmdebstrap tars the tree.
+HOOKS=(--setup-hook="$OS_DIR/mkimage/hooks/proc-mount.sh mount"' "$1"')
 if [ "${#LATE_DEBS[@]}" -gt 0 ]; then
   LATE_ARGS=""
   for deb in "${LATE_DEBS[@]}"; do
@@ -122,6 +126,9 @@ if [ "${#LATE_DEBS[@]}" -gt 0 ]; then
   HOOKS+=(--customize-hook="rm -f$(printf ' "$1"%s' $LATE_ARGS)")
 fi
 HOOKS+=(--customize-hook="$OS_DIR/mkimage/hooks/00-identity.sh"' "$1"')
+# Must stay LAST: mmdebstrap runs customize-hooks in command-line order, and every hook
+# above still wants /proc (the late-package dpkg -i runs maintainer scripts too).
+HOOKS+=(--customize-hook="$OS_DIR/mkimage/hooks/proc-mount.sh unmount"' "$1"')
 
 echo "hydrangeaOS $VERSION/$CHANNEL: tier=$TIER arch=$ARCH snapshot=$SNAPSHOT pool=${POOL:-none}"
 mmdebstrap \
@@ -130,6 +137,7 @@ mmdebstrap \
   --keyring="$DEBIAN_KEYRING" \
   --include="$INCLUDE" \
   --aptopt='Acquire::Check-Valid-Until "false"' \
+  --skip=chroot/mount/proc \
   "${HOOKS[@]}" \
   "$SUITE" "$TAR" "${SOURCES[@]}"
 

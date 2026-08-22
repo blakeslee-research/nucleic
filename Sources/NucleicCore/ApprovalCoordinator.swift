@@ -49,9 +49,16 @@ public actor ApprovalCoordinator {
     /// remembered allow, even if a broader `.toolName` rule for the same tool exists:
     /// every destructive action must be a deliberate, one-off approval. This mirrors the
     /// UI, which offers no "Allow Always" on destructive requests.
+    ///
+    /// The same is true, for a different reason, of anything ``forbidsRememberedAllow(toolName:input:)``
+    /// names — above all a call that would commit, push, or post to GitHub. Those put the user's
+    /// name on something their colleagues read, and a rule remembered from an unrelated
+    /// `git status` must not stand in for their consent. The check lives here — rather than only at
+    /// the backends' call sites — because two of the four never compute it.
     public func cachedDecision(toolName: String, input: JSONValue) -> ApprovalResolved? {
         guard RiskClassifier.classify(toolName: toolName, input: input) != .destructive
         else { return nil }
+        guard !Self.forbidsRememberedAllow(toolName: toolName, input: input) else { return nil }
         guard alwaysRules.contains(where: { $0.matches(toolName: toolName, input: input) })
         else { return nil }
         return ApprovalResolved(
@@ -103,5 +110,33 @@ public actor ApprovalCoordinator {
                     id: id, decision: .deny(reason: reason), decidedBy: "system", decidedAt: now()))
         }
         pending.removeAll()
+    }
+}
+
+extension ApprovalCoordinator {
+    /// Whether a call may never be answered from — or turned into — a remembered allow.
+    ///
+    /// One rule, read from two ends: ``cachedDecision(toolName:input:)`` refuses to answer such a
+    /// call from an existing rule, and the approval card hides "Allow Always" / "Allow for Session"
+    /// so the user is never offered the button that would create one. They have to agree, or the
+    /// two drift and the UI starts promising a grant the runtime ignores.
+    ///
+    /// The cases: a host-file import (every source path is a different file), a GitHub publish
+    /// (every post is different words), a commit or push (every one puts the user's name on
+    /// something a colleague reads), and any shell command that does one of the latter two — which
+    /// arrives as an ordinary `Bash` request, so only its *content* gives it away.
+    public static func forbidsRememberedAllow(toolName: String, input: JSONValue) -> Bool {
+        if toolName == MCPApprovalServer.qualifiedCopyArtifactToolName { return true }
+        if toolName == GitHubPublishGate.qualifiedToolName { return true }
+        if toolName == GitPublishGate.qualifiedToolName { return true }
+        return NucleicApprovalPolicy.requiresExplicitUserDecision(toolName: toolName, input: input)
+    }
+}
+
+extension ApprovalRequest {
+    /// This request's answer to ``ApprovalCoordinator/forbidsRememberedAllow(toolName:input:)`` —
+    /// what the approval card reads to decide whether to offer a remembered allow at all.
+    public var forbidsRememberedAllow: Bool {
+        ApprovalCoordinator.forbidsRememberedAllow(toolName: toolName, input: input)
     }
 }

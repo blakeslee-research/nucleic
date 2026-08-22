@@ -463,7 +463,7 @@ public actor GrokBuildBackend: AgentBackend {
         }
 
         let requiresExplicitUserDecision = NucleicApprovalPolicy.requiresExplicitUserDecision(
-            toolName: toolName)
+            toolName: toolName, input: input)
         if !requiresExplicitUserDecision,
             let cached = await approvals.cachedDecision(toolName: toolName, input: input)
         {

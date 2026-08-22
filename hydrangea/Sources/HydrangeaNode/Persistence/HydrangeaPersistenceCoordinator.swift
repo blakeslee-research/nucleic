@@ -807,8 +807,8 @@ struct HydrangeaPersistenceRuntime: Sendable {
             for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         let paths = HydrangeaPersistencePaths(
-            durabilityStoreRoot: applicationSupport.appendingPathComponent(
-                "carbon", isDirectory: true))
+            durabilityStoreRoot: HydrangeaStoreLocation
+                .resolve(applicationSupport: applicationSupport).root)
         let markers = HydrangeaImportMarkerStore(url: paths.importMarkers)
         let legacyPairedDevicesURL = applicationSupport.appendingPathComponent(
             "paired-devices.json")

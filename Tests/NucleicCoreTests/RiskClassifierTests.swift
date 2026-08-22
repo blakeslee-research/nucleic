@@ -29,6 +29,58 @@ import Testing
         #expect(RiskClassifier.classify(toolName: toolName, input: input) == expected)
     }
 
+    private func risk(_ command: String) -> Risk {
+        RiskClassifier.classify(toolName: "Bash", input: ["command": .string(command)])
+    }
+
+    /// Regression: risk came from substring matching, so ordinary commands wore a `destructive`
+    /// badge — `git add -A` contains `dd `, `Perform cleanup` contains `rm `, `walkthrough`
+    /// contains `gh `. A badge that fires on everything is a badge people learn to ignore.
+    @Test func ordinaryCommandsAreNotDestructive() {
+        #expect(risk(#"git add -A && git commit -m "Fix the crash""#) == .execute)
+        #expect(risk(#"git commit -m "Perform cleanup of the cache""#) == .execute)
+        #expect(risk(#"grep -rn "confirm " Sources/"#) == .execute)
+        #expect(risk(#"echo "see the walkthrough for details""#) == .execute)
+        #expect(risk("swift build && swift test") == .execute)
+    }
+
+    /// A heredoc body is data, not commands: a commit message *about* a delete is not one.
+    @Test func heredocBodyIsNotClassified() {
+        let command = """
+            git commit -F - <<'EOF'
+            Remove the rm -rf fallback from the cleanup path
+            EOF
+            """
+        #expect(risk(command) == .execute)
+    }
+
+    /// The deletes that hide behind another program — the reason matching only a segment's
+    /// first word isn't enough.
+    @Test func destructiveThroughRunners() {
+        #expect(risk("git ls-files -z | xargs rm -f") == .destructive)
+        #expect(risk(#"find . -name "*.o" -exec rm {} \;"#) == .destructive)
+        #expect(risk("find /tmp/build -delete") == .destructive)
+        #expect(risk("timeout 30 rm -rf /tmp/x") == .destructive)
+        #expect(risk("for f in *.log; do rm -f $f; done") == .destructive)
+    }
+
+    @Test func destructiveStillFlagged() {
+        #expect(risk("git push origin main --force-with-lease") == .destructive)
+        #expect(risk("git clean -fdx") == .destructive)
+        #expect(risk("mkfs.ext4 /dev/sda1") == .destructive)
+        #expect(risk("/bin/rm -rf build") == .destructive)
+        #expect(risk("chmod -R 777 /srv") == .destructive)
+        #expect(risk(":(){ :|:& };:") == .destructive)
+        // Destructive outranks network wherever it sits in the chain.
+        #expect(risk("curl -s https://example.com/x && rm -rf cache") == .destructive)
+    }
+
+    @Test func networkStillFlagged() {
+        #expect(risk("gh pr list") == .network)
+        #expect(risk("git status && git fetch origin") == .network)
+        #expect(risk("pip3 install requests") == .network)
+    }
+
     @Test func titles() {
         // A bare command shows verbatim, but a recognized `rm` reads as a friendly,
         // destructiveness-flagged phrase (see ``ShellCommandSummary``).
