@@ -614,15 +614,33 @@ public actor ClaudeCodeBackend: AgentBackend {
         "BASH_MAX_TIMEOUT_MS": "270000",
     ]
 
+    /// Claude Code 2.1.236 introduced an undocumented, server-configured "batching reminder" which
+    /// it injects into the model context immediately after a tool-result message. For Fable 5 the
+    /// server-provided text begins "First privately list …"; Fable's own safeguard then rejects the
+    /// next request as `reasoning_extraction`. Orchestra makes this especially visible because each
+    /// `nucleic_supervise` response is a tool result, but neither Orchestra's prompt nor the tool
+    /// payload contains that instruction — the CLI adds it after receiving the payload.
+    ///
+    /// In 2.1.236–2.1.239, defining `CLAUDE_CODE_TOASTY_THIMBLE` to an empty value makes the CLI's
+    /// reminder resolver return no reminder and suppresses the attachment. Pin the empty override on
+    /// every Nucleic-launched Claude process so a server-side client-data assignment cannot inject an
+    /// instruction that the selected model refuses. This preserves the requested Fable model; it is
+    /// not fallback routing. An explicit ``RunSpec/extraEnv`` still wins for diagnostics.
+    static let batchingReminderEnv: [String: String] = [
+        "CLAUDE_CODE_TOASTY_THIMBLE": "",
+    ]
+
     /// The full environment pinned onto every spawned `claude` (host spawn or container exec): the MCP
     /// timeouts (connection, tool wall-clock, and tool idle), the background-wait ceiling, and the Bash
-    /// tool timeout. Both spawn sites start from this and then merge ``RunSpec/extraEnv`` (and,
-    /// host-side, the Managed Git env) on top, so a per-run override wins.
+    /// tool timeout, plus the suppression for Claude Code's conflicting post-tool batching reminder.
+    /// Both spawn sites start from this and then merge ``RunSpec/extraEnv`` (and, host-side, the
+    /// Managed Git env) on top, so a per-run override wins.
     static var pinnedChildEnv: [String: String] {
         mcpTimeoutEnv
             .merging(printBackgroundWaitEnv) { _, new in new }
             .merging(mcpToolIdleTimeoutEnv) { _, new in new }
             .merging(bashTimeoutEnv) { _, new in new }
+            .merging(batchingReminderEnv) { _, new in new }
     }
 
     /// How long a *containerized* run may produce NO stdout before it's declared a stalled spawn.
