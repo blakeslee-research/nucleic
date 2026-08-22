@@ -254,6 +254,7 @@ NODE_FILES = (
     "Persistence/HydrangeaPersistenceCoordinator.swift",
     "Persistence/HydrangeaPersistenceModels.swift",
     "Persistence/HydrangeaStartupGates.swift",
+    "Persistence/HydrangeaStoreLocation.swift",
     "Server/HydrangeaMirrorServing.swift",
     "Server/HydrangeaNodeTransferMirrorSource.swift",
     "Server/HydrangeaServerBridgeAdapter.swift",
@@ -271,6 +272,7 @@ NODE_TEST_FILES = (
     "HydrangeaPersistenceStartupGateTests.swift",
     "HydrangeaSessionAttributionTests.swift",
     "HydrangeaSettingsDTOCodingTests.swift",
+    "HydrangeaStoreLocationTests.swift",
     "HydrangeaNodeClientRaceTests.swift",
     "HydrangeaNodeCorrelationRaceTests.swift",
     "HydrangeaNodeDTOCodingTests.swift",
@@ -675,6 +677,7 @@ PINNED_FILE_DIFFERENCES = {
             "HydrangeaPersistenceDocumentStoreTests.swift",
             "HydrangeaPersistenceStartupGateTests.swift",
             "HydrangeaSettingsDTOCodingTests.swift",
+            "HydrangeaStoreLocationTests.swift",
         )
     },
     (
@@ -1296,8 +1299,8 @@ EXPECTED_GROUP_COUNTS = {
     "mesh tests": 15,
     "mirror sources": 2,
     "mirror tests": 1,
-    "node sources": 35,
-    "node tests": 24,
+    "node sources": 36,
+    "node tests": 25,
     "transfer sources": 12,
     "transfer tests": 4,
 }

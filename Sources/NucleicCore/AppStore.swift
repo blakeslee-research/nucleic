@@ -3292,8 +3292,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         }
         #endif
         let applicationSupportRoot = transcriptsDir.deletingLastPathComponent()
-        let hydrangeaRoot = transcriptsDir.deletingLastPathComponent()
-            .appendingPathComponent("carbon", isDirectory: true)
+        // Resolved once here and reused for every path below it: the store root must be the same
+        // answer for the dispatch store, the import markers and the persistence paths, and a
+        // second probe could disagree if the disk changed underneath us mid-launch.
+        let durabilityStoreRoot = HydrangeaStoreLocation
+            .resolve(applicationSupport: applicationSupportRoot).root
+        let hydrangeaRoot = durabilityStoreRoot
             .appendingPathComponent("hydrangea", isDirectory: true)
         let primaryDispatchStore = FileMeshDispatchStore(
             directory: hydrangeaRoot.appendingPathComponent("dispatch", isDirectory: true))
@@ -3318,8 +3322,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             legacySecretStore: SecretStores.default,
             nodeSecretStore: SecretStores.default,
             persistencePaths: HydrangeaPersistencePaths(
-                durabilityStoreRoot: applicationSupportRoot.appendingPathComponent(
-                    "carbon", isDirectory: true)),
+                durabilityStoreRoot: durabilityStoreRoot),
             legacyPairedDevicesURL: applicationSupportRoot.appendingPathComponent(
                 "paired-devices.json"),
             importMarkers: importMarkers,
@@ -16427,9 +16430,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
 
     /// Frozen beside the paired-device path: existing shards already live under
     /// `<support>/carbon`, so both rollout owners resolve this value before startup.
+    ///
+    /// `HydrangeaStoreLocation` is what makes "existing" load-bearing — an install that already
+    /// has a store keeps it wherever it is, and only a brand-new one can land at the post-rename
+    /// path (SDK design §7.1). Until that flip is activated this is the `carbon/` path verbatim.
     var hydrangeaDurabilityStoreRoot: URL {
-        transcriptsDir.deletingLastPathComponent()
-            .appendingPathComponent("carbon", isDirectory: true)
+        HydrangeaStoreLocation
+            .resolve(applicationSupport: transcriptsDir.deletingLastPathComponent()).root
     }
 
     private func verifiedHydrangeaIdentity() -> DeviceIdentity? {
