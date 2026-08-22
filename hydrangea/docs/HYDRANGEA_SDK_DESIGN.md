@@ -1459,8 +1459,45 @@ one place a wire break is already being paid for:
   Deciding (a) without (b) would silently route phone starts into the dispatch path and reopen
   exactly the authorization regression §5.6 rejected, so **they must be decided together.**
 
-Until then the branch structure at `ConnectionHandler.swift:569–578` is load-bearing and must stay
-byte-identical; only its acknowledged arm is re-pointed at the node.
+**Resolution (owner decision, 2026-08-22): required id + a dedicated verb — (a) and (b) both
+taken.** The pair was decided together, as §5.6 required, and is implemented.
+
+- **(a) is dialect-scoped, and lives on the *encode* side.** `StartChatRequest.requestID` keeps its
+  `String?` type — a v1 peer's id-less frame must still decode, and the field keeps its shape for
+  the monorepo twins — but the v2 encoder refuses to emit `startChat` without one
+  (`requireStartChatRequestID`, `MessageEnvelope.swift`, throwing `EncodingError.invalidValue`).
+  Encode is where the dialect is known: `Encoder.hydrangeaWireDialect` is already plumbed, and
+  there is no decoder-side dialect at all. `ConnectionHandler` re-checks on receipt and answers a
+  v2 id-less `startChat` with `WireError(.malformed)` — defense in depth against a peer that does
+  not enforce its own encoder, not a path our client can take (an encode throw inside
+  `SyncClient.send` is a silent drop, so the frame never leaves).
+- **(b) is a dedicated verb, `ClientMsg.startChatDirect`.** Remote control gets its own tag rather
+  than a mode discriminator, so the two features stop being told apart by the absence of a field.
+  It is answered with the existing `HostMsg.chatStarted(WireChatStarted)` — no new host case, one
+  new client case in the ABI corpus — carrying the created `sessionID` or a human-readable failure,
+  which is the "real result the phone can render" this decision asked for, in place of the silent
+  `guardedCall`. It runs the **control** path (`SyncHostBridge.startChatDirect(_:requestID:)`,
+  defaulted to `startChat` with its throw mapped into the outcome), so no dispatch-accept gate, no
+  idempotency ledger, and no `.dispatched` feed event — the authorization regression §5.6 rejected
+  cannot reappear. `AppStore` overrides the default to return the real session id, via a shared
+  `remoteStartChat` helper that both verbs run.
+- **The verb is additive and capability-gated, not dialect-gated.** `WireCapabilities
+  .canStartChatDirect` (omitted ⇒ false) is what a client checks before sending; an older host
+  throws on the unknown tag, exactly as `canRouteIntelligence` is gated. So the rendered outcome
+  ships *before* the Phase 8 cutover and does not wait on it: iOS `RemoteStore.startChat(in:)`
+  sends the direct verb to the owning connection when it advertises the flag and correlates the
+  reply through the same `chatStartedWaiters` mesh dispatch uses, falling back to the legacy frame
+  otherwise.
+- **The nil arm does not collapse — it becomes v1-only.** §7.2(a) as originally written expected
+  `if let requestID` at `ConnectionHandler.swift:571` to disappear. It cannot: v1 peers keep
+  sending id-less `startChat`, and that is still their remote-control start. The branch therefore
+  became three-way — acknowledged dispatch, the **v1-only** legacy remote start, and a v2
+  malformed-frame rejection — so the structure at `ConnectionHandler.swift:569–578` is no longer
+  byte-identical to Phase 6. Its acknowledged arm is unchanged and still node-re-pointed.
+
+What remains wire-breaking and unshipped is only the *emit* flip: until step 3 raises
+`PeerClient.Config.outboundProtocolVersion`, production connections negotiate v1, where an id-less
+`startChat` still encodes and still starts a chat.
 
 ### 7.3 Fixture corpus v2
 
@@ -1514,8 +1551,13 @@ extra dial.
 
 This is not the Phase 8 cutover. Before v2 becomes the outbound default, step 1 still requires the
 release-channel fleet gate and the independently reviewed crypto-marker/local dual-read/dual-write
-machinery and kill switches. The coupled `StartChatRequest` decisions in §7.2 also remain open.
-Until those land, ordinary production connections continue to emit v1.
+machinery and kill switches. Until those land, ordinary production connections continue to emit v1.
+
+**§7.2 start-verb slice (executed 2026-08-22).** The coupled `StartChatRequest` decisions are
+resolved and implemented (see the resolution block in §7.2): `requestID` is required on v2 encode,
+`ClientMsg.startChatDirect` carries remote-control starts and answers with `HostMsg.chatStarted`,
+and `WireCapabilities.canStartChatDirect` gates it. Both dialects' ABI corpora carry the new case.
+The v1 arm is untouched, so this slice ships ahead of the cutover rather than as part of it.
 
 ### 7.5 Rollback stance
 

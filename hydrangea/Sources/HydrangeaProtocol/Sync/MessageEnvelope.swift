@@ -14,7 +14,22 @@ public enum ClientMsg: Sendable, Equatable {
     case interrupt(SessionID)                 // scope ≥ control
     case ping
     // Control scope:
+    /// **Mesh dispatch**: place a chat on this host on another device's behalf, correlated by
+    /// `StartChatRequest.requestID` and answered with `HostMsg.chatStarted`. Subject to the
+    /// receiving host's "Accept Hydrangea-dispatched chats" gate.
+    ///
+    /// On a v1 connection this verb *also* carries the phone's remote-control "start a chat here"
+    /// — distinguished only by a nil `requestID`, which is the ambiguity §7.2(b) resolves. On a v2
+    /// connection `requestID` is **required** and this verb means dispatch and nothing else;
+    /// remote-control start has its own verb, `startChatDirect`.
     case startChat(StartChatRequest)
+    /// **Remote control**: "start a chat here", the phone's/peer-Mac's own composer action — a
+    /// different feature from dispatch with a different delegate, no dispatch-accept gate, and a
+    /// rendered outcome. Answered with `HostMsg.chatStarted` correlated by
+    /// `StartChatRequest.requestID` (required for this verb), where the v1 shared-frame arm
+    /// replied with nothing at all. Additive and capability-gated: send only when the host
+    /// advertised `WireCapabilities.canStartChatDirect`; an older host throws on the unknown tag.
+    case startChatDirect(StartChatRequest)
     case captureTodo(CaptureTodoRequest)
     case dispatchTodo(TodoID, ProjectID)
     case setTodoStatus(TodoID, TodoStatus)
@@ -540,6 +555,8 @@ extension ClientMsg: Codable {
         case "ping": self = .ping
         case "listDashboard": self = .listDashboard
         case "startChat": self = .startChat(try c.decode(StartChatRequest.self, forKey: .request))
+        case "startChatDirect":
+            self = .startChatDirect(try c.decode(StartChatRequest.self, forKey: .request))
         case "captureTodo": self = .captureTodo(try c.decode(CaptureTodoRequest.self, forKey: .request))
         case "dispatchTodo":
             self = .dispatchTodo(
@@ -726,7 +743,17 @@ extension ClientMsg: Codable {
         case .listDashboard:
             try c.encode("listDashboard", forKey: .t)
         case .startChat(let r):
+            // §7.2(a): on v2 the id is required, because the verb now means dispatch and nothing
+            // else — a dispatch with nothing to correlate can neither be acknowledged nor made
+            // idempotent. v1 still tolerates nil: that is the legacy shared-frame arm that
+            // `startChatDirect` replaces. The decoder stays permissive in both dialects.
+            if v2 { try requireStartChatRequestID(r, verb: "startChat", in: c) }
             try c.encode("startChat", forKey: .t); try c.encode(r, forKey: .request)
+        case .startChatDirect(let r):
+            // Required in every dialect: the id is what makes the reply renderable, and a direct
+            // start without one would just be v1's silent arm with extra steps.
+            try requireStartChatRequestID(r, verb: "startChatDirect", in: c)
+            try c.encode("startChatDirect", forKey: .t); try c.encode(r, forKey: .request)
         case .captureTodo(let r):
             try c.encode("captureTodo", forKey: .t); try c.encode(r, forKey: .request)
         case .dispatchTodo(let todo, let project):
@@ -1169,4 +1196,22 @@ extension HostMsg: Codable {
             try c.encode(tag, forKey: .t)
         }
     }
+}
+
+/// Enforce §7.2(a)'s "a start request carries its correlation id".
+///
+/// `StartChatRequest.requestID` stays optional in the *type* so a v1 peer's nil-id frame still
+/// decodes — the decode-both doctrine of §7 — and so the field keeps its shape for the monorepo
+/// twins. The requirement lives on the encode side instead, where the dialect is known.
+private func requireStartChatRequestID(
+    _ request: StartChatRequest, verb: String, in container: KeyedEncodingContainer<EnvelopeKey>
+) throws {
+    guard request.requestID == nil else { return }
+    throw EncodingError.invalidValue(
+        request,
+        EncodingError.Context(
+            codingPath: container.codingPath,
+            debugDescription:
+                "ClientMsg.\(verb) requires StartChatRequest.requestID; a remote-control start "
+                + "with no correlation id is the v1-only ClientMsg.startChat arm."))
 }

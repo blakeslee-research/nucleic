@@ -226,7 +226,14 @@ actor FakeSyncBridge: SyncHostBridge {
     var dashboard = DashboardSnapshot.empty
 
     func dashboardSnapshot() async -> DashboardSnapshot { dashboard }
-    func startChat(_ request: StartChatRequest) async throws { startedChats.append(request) }
+    /// When set, `startChat` throws it instead of recording — the remote-control failure the
+    /// direct-start verb has to render (an unknown project, say).
+    private var startChatError: WireError?
+    func setStartChatError(_ error: WireError?) { startChatError = error }
+    func startChat(_ request: StartChatRequest) async throws {
+        if let startChatError { throw startChatError }
+        startedChats.append(request)
+    }
     func captureTodo(_ request: CaptureTodoRequest) async throws { capturedTodos.append(request) }
     func dispatchTodo(_ id: TodoID, in projectID: ProjectID) async throws { dispatchedTodos.append((id, projectID)) }
     func remoteSetTodoStatus(_ id: TodoID, _ status: TodoStatus) async throws { todoStatuses.append((id, status)) }

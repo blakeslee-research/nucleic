@@ -295,6 +295,15 @@ public protocol SyncHostBridge: Sendable {
     /// advertise `canAcknowledgeDispatch`.
     func startChatAcknowledged(_ request: StartChatRequest, requestID: String) async -> WireChatStarted
 
+    /// Remote control: the client's *own* "start a chat here" (`ClientMsg.startChatDirect`), a
+    /// different feature from dispatch — no accept gate, not idempotent — that nonetheless answers
+    /// with the same correlated `WireChatStarted` so the surface can render "started" / "unknown
+    /// project" / the error instead of the silence the v1 shared frame gave it (SDK design §7.2(b)).
+    /// Defaulted to `startChat` with its throw mapped into the outcome, so every existing bridge
+    /// gets the verb for free — a bridge only needs its own implementation to report the created
+    /// `sessionID`.
+    func startChatDirect(_ request: StartChatRequest, requestID: String) async -> WireChatStarted
+
     // MARK: Remote agent sign-in (docs/REMOTE_AGENT_LOGIN.md)
     // All defaulted so bridges that don't broker sign-in keep compiling — they just shouldn't
     // advertise `canBrokerAgentLogin`.
@@ -411,6 +420,20 @@ extension SyncHostBridge {
         _ request: StartChatRequest, requestID: String
     ) async -> WireChatStarted {
         WireChatStarted(requestID: requestID, error: "This host can't accept mesh dispatches.")
+    }
+
+    public func startChatDirect(
+        _ request: StartChatRequest, requestID: String
+    ) async -> WireChatStarted {
+        do {
+            try await startChat(request)
+            // Started, but this bridge never learned the id — the outcome still beats silence.
+            return WireChatStarted(requestID: requestID)
+        } catch let wire as WireError {
+            return WireChatStarted(requestID: requestID, error: wire.message)
+        } catch {
+            return WireChatStarted(requestID: requestID, error: "\(error)")
+        }
     }
 
     public var syncedSettings: SyncedSettings { get async { .default } }

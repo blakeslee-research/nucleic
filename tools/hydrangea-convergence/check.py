@@ -208,6 +208,7 @@ MESH_FILES = (
 MESH_TEST_FILES = (
     "CastSyncTests.swift",
     "CompositeSyncListenerTests.swift",
+    "DirectStartChatSyncTests.swift",
     "FilePairedDeviceStoreTests.swift",
     "HydrangeaWireLoopbackTests.swift",
     "MeshDispatchSyncTests.swift",
@@ -1292,7 +1293,7 @@ EXPECTED_GROUP_COUNTS = {
     "continuity sources": 10,
     "continuity tests": 7,
     "mesh sources": 20,
-    "mesh tests": 14,
+    "mesh tests": 15,
     "mirror sources": 2,
     "mirror tests": 1,
     "node sources": 35,

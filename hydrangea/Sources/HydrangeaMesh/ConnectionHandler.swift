@@ -578,9 +578,30 @@ actor ConnectionHandler {
                 // its fallback chain — and idempotency per requestID (a retried request acks
                 // the existing session) is what makes timeout-retry double-start-proof.
                 send(.chatStarted(await bridge.startChatAcknowledged(request, requestID: requestID)))
-            } else {
+            } else if wireDialect == .v1 {
+                // The v1-only legacy arm: this verb once carried the phone's remote-control start
+                // too, told apart from dispatch only by the missing id, and answered with nothing.
+                // v2 splits them (§7.2), so a nil id here means "an old peer's remote start".
                 await guardedCall { try await self.bridge.startChat(request) }
+            } else {
+                // v2 requires the id on this verb — the peer's encoder should have refused to
+                // build this frame, so say so rather than guessing which feature was meant.
+                send(.error(WireError(
+                    code: .malformed,
+                    message: "startChat requires a requestID on this protocol version; "
+                        + "use startChatDirect to start a chat here")))
             }
+        case .startChatDirect(let request):
+            guard requireControl() else { return }
+            // Remote control, not dispatch: the client is starting a chat on a host it already
+            // drives, so the "Accept Hydrangea-dispatched chats" gate doesn't apply — but the
+            // outcome still comes back correlated so the composer can render it.
+            guard let requestID = request.requestID else {
+                send(.error(WireError(
+                    code: .malformed, message: "startChatDirect requires a requestID")))
+                return
+            }
+            send(.chatStarted(await bridge.startChatDirect(request, requestID: requestID)))
         case .captureTodo(let request):
             guard requireControl() else { return }
             await guardedCall { try await self.bridge.captureTodo(request) }

@@ -108,6 +108,7 @@ extension ProtocolJSON {
         case .interrupt: "interrupt"
         case .ping: "ping"
         case .startChat: "startChat"
+        case .startChatDirect: "startChatDirect"
         case .captureTodo: "captureTodo"
         case .dispatchTodo: "dispatchTodo"
         case .setTodoStatus: "setTodoStatus"

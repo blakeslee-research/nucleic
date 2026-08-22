@@ -269,6 +269,11 @@ import Testing
             baseBranch: "main", useWorktree: true, auto: true,
             attachments: [WireAttachment(filename: "bytes.bin", data: bytes)],
             requestID: "request-1", hydrangeaOriginDeviceID: "device-1")),
+        .startChatDirect(StartChatRequest(
+            projectID: pid, message: "start here", model: "claude-sonnet", effort: "high",
+            baseBranch: "main", useWorktree: true, auto: true,
+            attachments: [WireAttachment(filename: "bytes.bin", data: bytes)],
+            requestID: "request-2", hydrangeaOriginDeviceID: "device-1")),
         .captureTodo(CaptureTodoRequest(text: "Ship Windows", projectID: pid)),
         .dispatchTodo(todoID, pid),
         .setTodoStatus(todoID, .done),

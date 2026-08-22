@@ -17822,7 +17822,12 @@ extension AppStore: SyncHostBridge {
             // ladder + resolved routes, routes a `startChat` that names a stop, and honors
             // `setSessionIntelligence`. Gated on the same Settings toggle the Mac's own rail is —
             // with routing off, the phone gets an empty catalog and keeps its manual pickers.
-            canRouteIntelligence: intelligenceRoutingEnabled)
+            canRouteIntelligence: intelligenceRoutingEnabled,
+            // A remote surface's own "start a chat here" as its own verb (SDK design §7.2(b)):
+            // every AppStore-backed host runs `startChatDirect` and answers it with the created
+            // session id or the real failure, instead of the silence the shared `startChat` frame
+            // gave a phone composer.
+            canStartChatDirect: true)
     }
 
     /// Mint a join code for a phone relaying "add a device to this mesh" (`ClientMsg
@@ -18988,25 +18993,68 @@ extension AppStore: SyncHostBridge {
     }
 
     public func startChat(_ request: StartChatRequest) async throws {
+        do {
+            _ = try await remoteStartChat(request)
+        } catch let wire as WireError {
+            throw wire
+        } catch {
+            // The legacy shared frame answers with nothing (SDK design §7.2), so a creation
+            // failure has nowhere to go but this Mac's own error surface, where
+            // `remoteStartChat` already put it. Swallowed to keep that arm's contract —
+            // `startChatDirect` is the verb that reports back.
+        }
+    }
+
+    public func startChatDirect(
+        _ request: StartChatRequest, requestID: String
+    ) async -> WireChatStarted {
+        do {
+            return WireChatStarted(
+                requestID: requestID, sessionID: try await remoteStartChat(request))
+        } catch let wire as WireError {
+            return WireChatStarted(requestID: requestID, error: wire.message)
+        } catch {
+            return WireChatStarted(requestID: requestID, error: "New chat failed: \(error)")
+        }
+    }
+
+    /// The body behind both remote start verbs — mesh dispatch (`ClientMsg.startChat`) and a
+    /// remote surface's own composer (`ClientMsg.startChatDirect`). Throws rather than swallowing,
+    /// because the direct verb owes the requester a real outcome: the Mac's own `startChat(in:)`
+    /// catches into `lastError`, which is what a *local* composer renders and what a remote surface
+    /// never sees. `lastError` is still set here, so a chat that failed to start from a phone is
+    /// visible on the Mac too.
+    private func remoteStartChat(_ request: StartChatRequest) async throws -> SessionID {
         guard let project = projectsByID[request.projectID] else {
             throw WireError(code: .unknownSession, message: "no such project")
         }
-        // reveal: false — a chat started from another device (phone composer, a peer Mac's
-        // unified sidebar) must not yank THIS Mac's open view over to it; the initiator sees
-        // the new row through the creation broadcast instead.
         // Attachment bytes the phone shipped along become host-side `PendingAttachment`s, which
         // `createSession` materializes into the new working tree and folds into the first prompt.
         let attachments = request.attachments.map {
             PendingAttachment(filename: $0.filename, data: $0.data)
         }
         let selection = await remoteStartSelection(request)
-        _ = await startChat(
-            in: project, message: request.message,
-            model: selection.model, effort: selection.effort, routing: selection.routing,
-            base: request.baseBranch.map { GitRef($0) }, useWorktree: request.useWorktree,
-            auto: request.auto, attachments: attachments, reveal: false,
-            hydrangeaOriginDeviceID: request.hydrangeaOriginDeviceID)
-        await pushDashboard()
+        do {
+            // Straight to `createSession` rather than through `startChat(in:)`: no reveal — a chat
+            // started from another device (phone composer, a peer Mac's unified sidebar) must not
+            // yank THIS Mac's open view over to it, and the initiator sees the new row through the
+            // creation broadcast instead — and no pending-stand-in bookkeeping, which belongs to
+            // the local composer that put one up.
+            let id = try await createSession(
+                in: project,
+                title: RandomName.generate(),
+                prompt: request.message.trimmingCharacters(in: .whitespacesAndNewlines),
+                base: request.baseBranch.map { GitRef($0) },
+                model: selection.model, effort: selection.effort, routing: selection.routing,
+                useWorktree: request.useWorktree, auto: request.auto,
+                attachments: attachments,
+                hydrangeaOriginDeviceID: request.hydrangeaOriginDeviceID)
+            await pushDashboard()
+            return id
+        } catch {
+            lastError = "New chat failed: \(error)"
+            throw error
+        }
     }
 
     /// Resolve what a remote-originated `startChat` actually runs. Current remotes send both the

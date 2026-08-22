@@ -80,7 +80,8 @@ final class RemoteStore: ObservableObject {
         UserDefaults.standard.set(feedLastSeenAt, forKey: "nucleic.feed.lastSeenAt")
     }
 
-    /// In-flight mesh dispatches awaiting their `chatStarted` ack, keyed by requestID.
+    /// In-flight correlated starts awaiting their `chatStarted` outcome, keyed by requestID —
+    /// mesh dispatches and this device's own direct starts alike.
     private var chatStartedWaiters: [String: CheckedContinuation<WireChatStarted?, Never>] = [:]
 
     /// The latest runner-presence card per host (mesh dispatch), decoded from the merged cast
@@ -405,7 +406,16 @@ final class RemoteStore: ObservableObject {
     ) async -> WireChatStarted? {
         guard let requestID = request.requestID else { return nil }
         conn.send(.startChat(request))
-        return await withCheckedContinuation { continuation in
+        return await awaitChatStarted(requestID, timeout: timeout)
+    }
+
+    /// Park until a host answers a correlated start with `HostMsg.chatStarted`, or the wait lapses
+    /// (nil — the caller stays quiet rather than inventing a failure it didn't hear). Shared by
+    /// mesh dispatch and the direct remote start: one correlation, two verbs.
+    private func awaitChatStarted(
+        _ requestID: String, timeout: Duration
+    ) async -> WireChatStarted? {
+        await withCheckedContinuation { continuation in
             chatStartedWaiters[requestID] = continuation
             Task { @MainActor in
                 try? await Task.sleep(for: timeout)
@@ -2754,10 +2764,41 @@ final class RemoteStore: ObservableObject {
         // An attachment-only opening message is allowed — the host materializes the files into the
         // new working tree and uses their references as the first prompt.
         guard !text.isEmpty || !attachments.isEmpty else { return }
-        send(.startChat(StartChatRequest(
-            projectID: projectID, message: text, model: model, effort: effort,
-            baseBranch: baseBranch, useWorktree: useWorktree, auto: auto, attachments: attachments,
-            intelligence: intelligence)))
+        func request(id: String?) -> StartChatRequest {
+            StartChatRequest(
+                projectID: projectID, message: text, model: model, effort: effort,
+                baseBranch: baseBranch, useWorktree: useWorktree, auto: auto,
+                attachments: attachments, requestID: id, intelligence: intelligence)
+        }
+        // Remote control as its own verb (SDK design §7.2(b)): when the owning Mac advertises it,
+        // ask by `startChatDirect` and correlate the answer, so a start that fails — an unknown
+        // project, a worktree that wouldn't create — surfaces here instead of vanishing, and a
+        // start that works takes us into the new chat the way a mesh dispatch does.
+        if let conn = connection(owningProject: projectID), conn.connectivity.isLive,
+           conn.capabilities.canStartChatDirect
+        {
+            let requestID = UUID().uuidString
+            conn.send(.startChatDirect(request(id: requestID)))
+            Task { @MainActor in
+                // Generous, because the host answers only once the session is registered and a
+                // cold worktree can take a while; lapsing just means no render, never a false
+                // failure.
+                guard let outcome = await awaitChatStarted(requestID, timeout: .seconds(45))
+                else { return }
+                if let sessionID = outcome.sessionID {
+                    conn.send(.listSessions)
+                    route(to: sessionID)
+                } else if let failure = outcome.error {
+                    showError("\(conn.hostName): \(failure)", sessionID: nil)
+                }
+            }
+            return
+        }
+        // Pre-`canStartChatDirect` host (or nothing live yet, where `send` may hold the intent for
+        // the optimistic replay window): the legacy shared frame, which starts the chat and reports
+        // nothing back. Its nil `requestID` is what tells that host this is a remote start rather
+        // than a dispatch — the ambiguity §7.2 retires.
+        send(.startChat(request(id: nil)))
     }
 
     func captureTodo(_ text: String, projectID: ProjectID?) {
@@ -2967,8 +3008,10 @@ final class RemoteStore: ObservableObject {
              .requestSessionTransfer(let id, _):
             connection(owningSession: id)?.send(msg)
 
-        // Project-owning intents → the Mac that has this project.
-        case .startChat(let req):
+        // Project-owning intents → the Mac that has this project. (`startChat(in:)` sends the
+        // direct verb straight to that connection so it can hold the outcome waiter; owner-routing
+        // it here too keeps the two verbs interchangeable for any other caller.)
+        case .startChat(let req), .startChatDirect(let req):
             connection(owningProject: req.projectID)?.send(msg)
         case .dispatchTodo(_, let projectID):
             connection(owningProject: projectID)?.send(msg)
@@ -3161,7 +3204,10 @@ final class RemoteStore: ObservableObject {
             break  // Hydrangea replication: never issued from iOS (D13); inert in demo too.
         case .hydrangeaLockAcquire, .hydrangeaLockRelease:
             break  // Hydrangea locks (§17.5): phones never acquire (D13); inert in demo too.
-        case .startChat(let req):
+        // Both start verbs seed the same demo chat. In practice only the legacy one lands here —
+        // demo has no connections, so `startChat(in:)` can't take the direct path — and there's no
+        // socket to answer a correlated outcome on either.
+        case .startChat(let req), .startChatDirect(let req):
             demoStartChat(req)
         case .approvalRespond(let id, let decision):
             demoResolveApproval(id, decision)

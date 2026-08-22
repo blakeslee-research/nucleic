@@ -96,6 +96,11 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
     func startChat(_ request: StartChatRequest) async throws {
         try await hostBridge.startChat(request)
     }
+    func startChatDirect(
+        _ request: StartChatRequest, requestID: String
+    ) async -> WireChatStarted {
+        await hostBridge.startChatDirect(request, requestID: requestID)
+    }
     func captureTodo(_ request: CaptureTodoRequest) async throws {
         try await hostBridge.captureTodo(request)
     }
@@ -514,7 +519,8 @@ private extension WireCapabilities {
             canTransferOnRequest: transferEnabled && canTransferOnRequest,
             canServeHydrangea: canServeHydrangea,
             canMarkSessionDone: canMarkSessionDone,
-            canRouteIntelligence: canRouteIntelligence)
+            canRouteIntelligence: canRouteIntelligence,
+            canStartChatDirect: canStartChatDirect)
     }
 }
 

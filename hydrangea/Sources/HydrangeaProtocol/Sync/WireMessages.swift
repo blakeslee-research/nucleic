@@ -280,6 +280,14 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// gate of its own — it's an additive field on an existing verb, and an older host simply
     /// ignores it and starts the chat on its defaults. Omitted ⇒ `false`.
     public let canRouteIntelligence: Bool
+    /// Whether this host accepts `ClientMsg.startChatDirect` — a remote surface's own "start a chat
+    /// here" as its own verb, answered with `HostMsg.chatStarted` (SDK design §7.2(b)). A client
+    /// must not send it unless this is set; an older host throws on the unknown tag (same gating
+    /// contract as `canRouteIntelligence`) and must fall back to a nil-`requestID`
+    /// `ClientMsg.startChat`, which starts the chat but reports nothing back. Distinct from
+    /// `canAcknowledgeDispatch`, which gates *dispatch* — the same reply frame, a different
+    /// feature and delegate. Omitted ⇒ `false`.
+    public let canStartChatDirect: Bool
 
     public init(
         canModifyToolInput: Bool, allowAlwaysScopes: [AlwaysScope],
@@ -300,7 +308,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         canTransferOnRequest: Bool = false,
         canServeHydrangea: Bool = false,
         canMarkSessionDone: Bool = false,
-        canRouteIntelligence: Bool = false
+        canRouteIntelligence: Bool = false,
+        canStartChatDirect: Bool = false
     ) {
         self.canModifyToolInput = canModifyToolInput
         self.allowAlwaysScopes = allowAlwaysScopes
@@ -329,6 +338,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canServeHydrangea = canServeHydrangea
         self.canMarkSessionDone = canMarkSessionDone
         self.canRouteIntelligence = canRouteIntelligence
+        self.canStartChatDirect = canStartChatDirect
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -349,6 +359,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         case canServeHydrangeaV2 = "canServeHydrangea"
         case canMarkSessionDone
         case canRouteIntelligence
+        case canStartChatDirect
     }
 
     public init(from decoder: Decoder) throws {
@@ -403,6 +414,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
             try c.decodeIfPresent(Bool.self, forKey: .canMarkSessionDone) ?? false
         self.canRouteIntelligence =
             try c.decodeIfPresent(Bool.self, forKey: .canRouteIntelligence) ?? false
+        self.canStartChatDirect =
+            try c.decodeIfPresent(Bool.self, forKey: .canStartChatDirect) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -437,6 +450,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         }
         try c.encode(canMarkSessionDone, forKey: .canMarkSessionDone)
         try c.encode(canRouteIntelligence, forKey: .canRouteIntelligence)
+        try c.encode(canStartChatDirect, forKey: .canStartChatDirect)
     }
 }
 
