@@ -187,6 +187,27 @@ The coordinator's in-memory always-rules are consulted *before* surfacing: a mat
 emitting `approvalRequested` to humans (matching the normalized "always allow" semantics even
 where the CLI re-asks every time).
 
+### 5.1 Tools withheld from machine-spawned workers
+
+`RunSpec.orchestraAskSupervisorHandler` is the run's worker marker — the app injects it iff the
+session was spawned by another session, covering both Orchestra workers and the blocking
+`nucleic_worker` spawner an ordinary chat uses. Two capabilities are keyed off it, both because a
+worker owns exactly *one* autonomous turn with no human reading its chat:
+
+- `nucleic_ask_user` is replaced by `nucleic_ask_supervisor` (there is no user to ask).
+- **Background watches are withheld entirely** (`MonitorToolPolicy`). A watch is a promise to wake
+  the session in a *later* turn, but a worker's final message is delivered to its supervisor as its
+  report the moment the turn ends — a watch armed there fires into a chat nobody is waiting on,
+  after the worker has already answered. So `nucleic_monitor` is neither registered, advertised, nor
+  pre-allowed for a worker, and `ClaudeCodeBackend.handleApprovalCall` refuses the provider-native
+  `Monitor` *and* either spelling of `nucleic_monitor` ahead of the always-rule cache and Auto, with
+  a message telling the worker to **block inside its turn** instead of ending it. The tool is
+  withheld rather than left as a trap; the approval-time refusal is defense in depth for a worker
+  that calls it from memory anyway.
+
+Both follow the same rule: never advertise a tool the run was not registered for, and never leave a
+run holding a capability whose contract its lifecycle can't honor.
+
 ---
 
 ## 6. Resume wiring (start-up & on-demand)

@@ -60,9 +60,11 @@ public actor SessionController {
     /// `nucleic_subscribe_topic` on every run when supplied (the app supplies it only while the
     /// Settings toggle is on).
     private let meshMessagingHandlers: MeshMessagingHandlers?
-    /// Monitor event delivery sink (mesh-independent) — exposed as `nucleic_monitor` on every run
-    /// when supplied. The app supplies it unconditionally; the backend uses it to re-invoke this
-    /// session as a fresh turn when an armed monitor fires. See `MonitorEventSink`.
+    /// Monitor event delivery sink (mesh-independent) — exposed as `nucleic_monitor` when supplied,
+    /// except on a machine-spawned worker, which has no later turn for a watch to wake and must
+    /// block inside its own turn instead (`MonitorToolPolicy`). The app supplies the sink
+    /// unconditionally; the backend uses it to re-invoke this session as a fresh turn when an armed
+    /// monitor fires. See `MonitorEventSink`.
     private let monitorEventSink: MonitorEventSink?
     /// Project knowledge-graph tool bridge — exposed as `nucleic_knowledge_search` / `_get` /
     /// `_add` / `_edit` on every run when supplied. The app supplies it for any chat on a real,
