@@ -338,6 +338,57 @@ struct HydrangeaNodeLockAuthorityTests {
         #expect(await authority.remoteAuthority(projectUUID: projectUUID) == nil)
     }
 
+    @MainActor
+    @Test("§17.3 succession: a stamp from a device off the mesh roster is not the authority")
+    func authorityResolutionIgnoresAStampFromANonMember() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hydrangea-lock-succession-\(UUID().uuidString)",
+                isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let projectUUID = UUID()
+        let provider = HydrangeaOwnerDeviceIDProvider()
+        provider.install("host-A")
+        let box = HydrangeaDurabilityRuntimeBox()
+        try await box.installIfNeeded(
+            factory: .live, root: root, escrow: .none, ownerDeviceID: provider)
+        // The roster this host would dial a lock verb over, swapped per case below.
+        let roster = LockAuthorityRosterStub()
+        let authority = HydrangeaLockAuthority(
+            engine: HydrangeaLockManager(),
+            durability: NodeTestDurabilityDataSource(),
+            runtimeBox: box,
+            ownerDeviceIDProvider: provider,
+            knownMembers: { await roster.value() })
+        let service = try #require(await box.withRuntime { $0 } as? HydrangeaService)
+        _ = service.custody.ensureKey(for: projectUUID)
+        _ = try await service.lockLedger.append(
+            HydrangeaLockEvent(kind: .authorityChanged, deviceID: "host-B"),
+            project: HydrangeaManifest.ProjectRef(uuid: projectUUID),
+            ownerDeviceID: "host-B", generation: 1)
+
+        // Roster unknown (no committed server generation): keep the pre-existing fail-closed
+        // wait. Adopting here would hand a genuinely remote project's authority to this host
+        // during every startup race.
+        await roster.set(nil)
+        #expect(await authority.remoteAuthority(projectUUID: projectUUID) == "host-B")
+
+        // host-B is a paired member — offline is not gone, so §17.3's "unreachable ≠ dead" holds
+        // and this host still routes over the wire.
+        await roster.set(["host-B", "iphone-1"])
+        #expect(await authority.remoteAuthority(projectUUID: projectUUID) == "host-B")
+
+        // host-B is not on the roster: nothing will ever answer a §17.5 verb for it (PeerClient
+        // dials `liveClients`, which only ever contains paired devices). That is authority loss,
+        // not a partition — arbitrate locally rather than waiting forever.
+        await roster.set(["iphone-1"])
+        #expect(await authority.remoteAuthority(projectUUID: projectUUID) == nil)
+
+        // The degenerate mesh-of-one this bug actually bit: an empty roster and a stamp left by
+        // this machine's own previous host identity.
+        await roster.set([])
+        #expect(await authority.remoteAuthority(projectUUID: projectUUID) == nil)
+    }
+
     // MARK: - Ledger attribution (§17.2)
 
     @Test("the ledger project resolves live controller, then wire origin, then domain")
@@ -465,6 +516,16 @@ struct HydrangeaNodeLockAuthorityTests {
         #expect(await fixture.node.lockAcquire(request, from: "device-1") == .granted)
         #expect(await fixture.engine.heldPaths(session) == ["Sources"])
         #expect(await fixture.node.lockSessionIsRemote(session))
+
+        // The ledger stamp names a device that never paired with this host, so no §17.5 verb can
+        // ever reach it — §17.3 succession, not a partition (see the succession case above).
+        #expect(await fixture.node.lockRemoteAuthority(projectUUID: projectUUID) == nil)
+
+        // Put it on the roster and the same stamp resolves: an authority this host has paired with
+        // is routed to over the wire whether or not it is currently online (§17.3 "unreachable ≠
+        // dead" — which is exactly the case the succession check must NOT swallow).
+        await fixture.runtime.store(generation: 1)
+            .upsert(nodeTestDevice(id: "remote-authority"))
         #expect(await fixture.node.lockRemoteAuthority(projectUUID: projectUUID)
             == "remote-authority")
 
@@ -629,6 +690,15 @@ private func makeLockAuthorityNodeRoute(projectUUID: UUID) async -> LockAuthorit
         durability: durability,
         provider: provider,
         clock: clock)
+}
+
+/// A settable stand-in for the node's paired roster, so one test can walk the three answers the
+/// succession check distinguishes: unknown (nil), present, absent.
+private actor LockAuthorityRosterStub {
+    private var members: Set<String>?
+
+    func set(_ members: Set<String>?) { self.members = members }
+    func value() -> Set<String>? { members }
 }
 
 private func lockAuthorityUnderTest(

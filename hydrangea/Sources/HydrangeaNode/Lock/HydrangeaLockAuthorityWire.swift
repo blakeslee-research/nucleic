@@ -144,7 +144,8 @@ extension HydrangeaNode {
                 engine: serverDependencies.lockEngine,
                 durability: delegates.durability,
                 runtimeBox: durabilityRuntimeBox,
-                ownerDeviceIDProvider: serverDependencies.ownerDeviceIDProvider)
+                ownerDeviceIDProvider: serverDependencies.ownerDeviceIDProvider,
+                knownMembers: { [weak self] in await self?.lockAuthorityKnownMembers() ?? nil })
         lockAuthority = authority
         await authority.installCollaborators()
         await serverDependencies.lockEngine.recheckFences()
@@ -173,6 +174,23 @@ extension HydrangeaNode {
     public func lockRemoteAuthority(projectUUID: UUID) async -> String? {
         guard let lockAuthority else { return nil }
         return await lockAuthority.remoteAuthority(projectUUID: projectUUID)
+    }
+
+    /// The mesh devices a §17.5 lock verb could ever reach — the paired roster, which is the
+    /// superset `PeerClient` dials from (roster gossip auto-pins an unknown Mac member into this
+    /// same store before it can ever be dialed, so nothing reachable is missing from it).
+    ///
+    /// `nil` — no committed server generation — means "not knowable", NOT "no peers". The
+    /// distinction is the whole safety margin of the succession check in
+    /// `HydrangeaLockAuthority.remoteAuthority`: during the startup window before the server
+    /// commits, an empty answer would read as "no peer can own this" and hand a genuinely remote
+    /// project's authority to this host.
+    ///
+    /// Revoked devices are correctly absent: `store.all()` excludes tombstones, and a revoked peer
+    /// can no longer be dialed, so a ledger it stamped is exactly the authority-loss case.
+    func lockAuthorityKnownMembers() async -> Set<String>? {
+        guard let committed = currentCommittedServer() else { return nil }
+        return Set((await committed.store.all()).map(\.deviceID))
     }
 
     /// The §17.5 reap exemption, read by the app's two liveness sweeps (its lock reconcile and the
