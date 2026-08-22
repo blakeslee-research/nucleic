@@ -103,12 +103,11 @@ public final class HydrangeaService {
     /// The per-project lock ledger (§17.2) — this host appends as lock authority (§17.3).
     public private(set) lazy var lockLedger = HydrangeaLockLedger(
         store: store, keyProvider: { [custody] in custody.key(for: $0) })
-    /// The lock authority's fence stamp (§17.3). Rides the resuscitation generation once the
-    /// phase 4 fence ships; constant 1 until then, same as `ownerGeneration`.
-    private let authorityGeneration: UInt64 = 1
-    /// Projects whose ledger chain this launch has verified/bootstrapped (an
-    /// `authorityChanged` event opens a chain the first time a project locks, §17.3).
-    private var lockAuthorityBootstrapped: Set<UUID> = []
+    /// The lock authority's fence stamp, per project (§17.3), resolved once per launch by
+    /// `claimLockAuthority`. `1` for a chain this host opens or already owns; one above the
+    /// incumbent's when this host succeeds a prior authority, which is what makes the claim win
+    /// the §10 head-advance race. Rides the resuscitation generation once the phase 4 fence ships.
+    private var lockAuthorityGeneration: [UUID: UInt64] = [:]
 
     public init(
         root: URL, git: GitRunner = GitRunner(),
@@ -379,8 +378,8 @@ public final class HydrangeaService {
 
     /// Append one lock-table mutation to the owning project's ledger — the
     /// `HydrangeaLockManager.setLedgerAppend` collaborator, resolved per domain by `AppStore`.
-    /// Bootstraps the chain with an `authorityChanged` event the first time a project locks
-    /// this launch (§17.3). Pushes `onLockLedgerAdvanced` for mesh fan-out.
+    /// Claims the chain first (§17.3, see `claimLockAuthority`). Pushes `onLockLedgerAdvanced`
+    /// for mesh fan-out.
     public func appendLockEvent(
         _ record: HydrangeaLockLedgerRecord, project: ProjectInput, sessionDeviceID: String? = nil
     ) async {
@@ -389,33 +388,92 @@ public final class HydrangeaService {
         else { return }
         let ref = await projectRef(for: project)
         let device = ownerDeviceID()
-        if !lockAuthorityBootstrapped.contains(project.uuid) {
-            lockAuthorityBootstrapped.insert(project.uuid)
-            let chainKey = HydrangeaStreamKey(
-                projectUUID: project.uuid, stream: .lock, sessionID: nil)
-            if await store.heads(projectUUID: project.uuid)[chainKey] == nil {
-                _ = try? await lockLedger.append(
-                    HydrangeaLockEvent(kind: .authorityChanged, deviceID: device),
-                    project: ref, ownerDeviceID: device, generation: authorityGeneration)
-            }
-        }
+        var generation = await claimLockAuthority(for: project.uuid, ref: ref, device: device)
         let event = HydrangeaLockEvent(
             kind: record.kind, domainRef: record.domain.ref,
             sessionID: record.session?.rawValue, deviceID: sessionDeviceID ?? device,
             paths: record.paths,
             requiredHeads: record.requiredHeads.isEmpty ? nil : record.requiredHeads)
-        guard var head = try? await lockLedger.append(
-            event, project: ref, ownerDeviceID: device, generation: authorityGeneration)
-        else { return }
+        var head: HydrangeaHead
+        do {
+            head = try await lockLedger.append(
+                event, project: ref, ownerDeviceID: device, generation: generation)
+        } catch HydrangeaStoreError.staleHead {
+            // The chain advanced past our memoized generation — someone else claimed it. Re-read
+            // and retry once rather than dropping the event: silently losing a lock mutation
+            // desynchronizes every member's fold from this host's actual lock table.
+            lockAuthorityGeneration[project.uuid] = nil
+            generation = await claimLockAuthority(
+                for: project.uuid, ref: ref, device: device)
+            guard let retried = try? await lockLedger.append(
+                event, project: ref, ownerDeviceID: device, generation: generation)
+            else { return }
+            head = retried
+        } catch {
+            return
+        }
         // §17.2 compaction: every N appends, fold the chain into a `snapshot` event so replay
         // (and a joining member's backfill walk) stays bounded.
         if head.snapshotSeq.isMultiple(of: 64),
             let compacted = try? await lockLedger.compact(
-                project: ref, ownerDeviceID: device, generation: authorityGeneration)
+                project: ref, ownerDeviceID: device, generation: generation)
         {
             head = compacted
         }
         onLockLedgerAdvanced?(head)
+    }
+
+    /// Resolve — and if necessary take — this host's authority over `projectUUID`'s lock chain
+    /// (§17.3), returning the generation its appends ride. Memoized per launch: the answer can
+    /// only change through a mesh event, and re-reading the head on every append would put a
+    /// manifest decrypt in front of every lock mutation.
+    ///
+    /// Three cases, in the order they are decided:
+    ///
+    /// 1. **No chain.** Bootstrap: "the first host to open a session in the domain appends
+    ///    `authorityChanged(gen+1)` and becomes the authority". Generation 1.
+    /// 2. **This host's chain.** Keep writing at the generation the chain is already at; touching
+    ///    it would be a self-inflicted fence bump for no reader's benefit.
+    /// 3. **Another device's chain.** This host is arbitrating a domain a prior authority opened —
+    ///    reached only because `HydrangeaLockAuthority.remoteAuthority` answered `nil`, i.e. that
+    ///    device is not on the mesh roster and can never answer the §17.5 verbs. Succeed it: claim
+    ///    at `incumbent + 1`, which the §10 head-advance rule and `HydrangeaLockLedger.fold`'s
+    ///    generation fencing turn into a clean cutover (the incumbent's events become chain
+    ///    ancestors, its `authorityChanged` clears stale waiters, held locks and fences survive).
+    ///
+    /// Deliberately lazy rather than a startup sweep: the claim belongs at the first *grant*, so a
+    /// host that merely replicates a project's ledger without ever locking in it never takes an
+    /// authority it isn't using.
+    private func claimLockAuthority(
+        for projectUUID: UUID, ref: HydrangeaManifest.ProjectRef, device: String
+    ) async -> UInt64 {
+        if let known = lockAuthorityGeneration[projectUUID] { return known }
+        let chainKey = HydrangeaStreamKey(
+            projectUUID: projectUUID, stream: .lock, sessionID: nil)
+        guard let head = await store.heads(projectUUID: projectUUID)[chainKey] else {
+            lockAuthorityGeneration[projectUUID] = 1
+            _ = try? await lockLedger.append(
+                HydrangeaLockEvent(kind: .authorityChanged, deviceID: device),
+                project: ref, ownerDeviceID: device, generation: 1)
+            return 1
+        }
+        // An unreadable head (manifest not yet back-filled, key absent) carries no attribution, so
+        // it is handled like our own: writing at the generation already on the chain is what
+        // `append` accepts, whereas claiming on a chain we cannot even read would bump the fence
+        // on evidence we don't have.
+        guard let manifest = try? await store.manifest(
+                id: head.manifestID, projectUUID: projectUUID),
+            manifest.ownerDeviceID != device
+        else {
+            lockAuthorityGeneration[projectUUID] = head.ownerGeneration
+            return head.ownerGeneration
+        }
+        let generation = head.ownerGeneration + 1
+        lockAuthorityGeneration[projectUUID] = generation
+        _ = try? await lockLedger.append(
+            HydrangeaLockEvent(kind: .authorityChanged, deviceID: device),
+            project: ref, ownerDeviceID: device, generation: generation)
+        return generation
     }
 
     /// The locally-held ledger's fold (§17.2) — the lock viewer's mesh-side source and the

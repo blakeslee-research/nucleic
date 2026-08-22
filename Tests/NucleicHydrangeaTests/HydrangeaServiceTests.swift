@@ -38,6 +38,12 @@ struct HydrangeaServiceTests {
         try await f.sh(["init", "-b", "main"], in: f.repo)
         try await f.sh(["config", "user.name", "Fixture"], in: f.repo)
         try await f.sh(["config", "user.email", "fixture@test.local"], in: f.repo)
+        // A throwaway fixture repo must not inherit the developer's commit signing: an agent-backed
+        // signer (1Password, gpg-agent, a hardware key) fails or prompts in a test process, which
+        // fails the whole suite at `commit` for reasons that have nothing to do with what is under
+        // test.
+        try await f.sh(["config", "commit.gpgsign", "false"], in: f.repo)
+        try await f.sh(["config", "tag.gpgsign", "false"], in: f.repo)
         try f.write("README.md", "hydrangea service fixture\n", in: f.repo)
         try await f.sh(["add", "-A"], in: f.repo)
         try await f.sh(["commit", "-m", "init"], in: f.repo)
@@ -178,6 +184,96 @@ struct HydrangeaServiceTests {
             project: blocked)
         await service.tick(sessions: [session])
         #expect(await service.store.heads(projectUUID: blocked.uuid).isEmpty)
+    }
+
+    // MARK: - Lock-authority succession (§17.3)
+
+    @MainActor
+    @Test func appendingToAForeignChainClaimsAuthorityAtTheNextGeneration() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let service = makeService(f)  // ownerDeviceID: "host-A"
+        let project = HydrangeaService.ProjectInput(
+            uuid: projectUUID, rootPath: f.repo, defaultBranch: "main")
+        _ = service.custody.ensureKey(for: projectUUID)
+        let ref = HydrangeaManifest.ProjectRef(uuid: projectUUID)
+        let chainKey = HydrangeaStreamKey(
+            projectUUID: projectUUID, stream: .lock, sessionID: nil)
+
+        // A chain opened by a device this host is not, and which is not on its mesh — the shape a
+        // rotated host identity leaves behind. Its held lock is real state that must survive.
+        _ = try await service.lockLedger.append(
+            HydrangeaLockEvent(kind: .authorityChanged, deviceID: "ghost"),
+            project: ref, ownerDeviceID: "ghost", generation: 1)
+        _ = try await service.lockLedger.append(
+            HydrangeaLockEvent(
+                kind: .acquired, domainRef: "main", sessionID: "old", deviceID: "ghost",
+                paths: ["Sources"]),
+            project: ref, ownerDeviceID: "ghost", generation: 1)
+
+        // This host now arbitrates locally (its `remoteAuthority` answered nil, per the node
+        // suite) and records a grant. That append is what takes the chain over.
+        await service.appendLockEvent(
+            HydrangeaLockLedgerRecord(
+                kind: .acquired, domain: LockDomain("main"), session: SessionID(rawValue: "new"),
+                paths: ["Tests"]),
+            project: project)
+
+        let head = try #require(await service.store.heads(projectUUID: projectUUID)[chainKey])
+        #expect(head.ownerGeneration == 2)
+        let manifest = try await service.store.manifest(
+            id: head.manifestID, projectUUID: projectUUID)
+        #expect(manifest?.ownerDeviceID == "host-A")
+
+        // The cutover is clean, not destructive: the incumbent's held lock is still in the fold
+        // (its events are chain ancestors, §10) alongside this host's new one.
+        let fold = try #require(await service.lockFold(projectUUID: projectUUID))
+        #expect(fold.generation == 2)
+        #expect(fold.domains["main"]?.held["Sources"]?.sessionID == "old")
+        #expect(fold.domains["main"]?.held["Tests"]?.sessionID == "new")
+
+        // Claimed once, not once per append: a second event rides generation 2 rather than
+        // bumping the fence again.
+        await service.appendLockEvent(
+            HydrangeaLockLedgerRecord(
+                kind: .released, domain: LockDomain("main"), session: SessionID(rawValue: "new"),
+                paths: ["Tests"]),
+            project: project)
+        #expect(
+            await service.store.heads(projectUUID: projectUUID)[chainKey]?.ownerGeneration == 2)
+    }
+
+    @MainActor
+    @Test func appendingToThisHostsOwnChainDoesNotBumpTheGeneration() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let service = makeService(f)
+        let project = HydrangeaService.ProjectInput(
+            uuid: projectUUID, rootPath: f.repo, defaultBranch: "main")
+        _ = service.custody.ensureKey(for: projectUUID)
+        let chainKey = HydrangeaStreamKey(
+            projectUUID: projectUUID, stream: .lock, sessionID: nil)
+
+        // Bootstrap through the ordinary path, then append again across a "relaunch" (a second
+        // service over the same store, so nothing is memoized).
+        await service.appendLockEvent(
+            HydrangeaLockLedgerRecord(
+                kind: .acquired, domain: LockDomain("main"), session: SessionID(rawValue: "s1"),
+                paths: ["Sources"]),
+            project: project)
+        #expect(
+            await service.store.heads(projectUUID: projectUUID)[chainKey]?.ownerGeneration == 1)
+
+        let relaunched = makeService(f)
+        await relaunched.appendLockEvent(
+            HydrangeaLockLedgerRecord(
+                kind: .acquired, domain: LockDomain("main"), session: SessionID(rawValue: "s2"),
+                paths: ["Tests"]),
+            project: project)
+        // Same device ⇒ no succession: bumping here would be a self-inflicted fence churn that
+        // resets `ledgerSeq` on every launch.
+        #expect(
+            await relaunched.store.heads(projectUUID: projectUUID)[chainKey]?.ownerGeneration == 1)
     }
 
     // MARK: - Key custody

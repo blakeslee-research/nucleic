@@ -7648,14 +7648,25 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // it is the domain's authority — arbitration routes there over the wire and the local
         // manager stays out of it. The common case (this host owns the project) falls through
         // to the ordinary local path below.
+        //
+        // Re-resolved on every pass, because the answer is not fixed for the life of a wait: an
+        // authority can be superseded (§17.3 succession — it left the mesh, so nothing will ever
+        // answer for it) while a session is already parked on it. `proxyArbitrate` returns nil to
+        // say exactly that, and the loop either picks up the new authority or falls through to
+        // the local path below. Without this a session that parked before the succession would
+        // wait for a device that is gone until it was restarted.
         if let project = projectsByID[session.projectID],
-            let input = hydrangeaProjectInput(for: project),
-            let authority = await remoteLockAuthority(projectUUID: input.uuid)
+            let input = hydrangeaProjectInput(for: project)
         {
-            return await proxyArbitrate(
-                sessionID: holderID, controller: holder, projectUUID: input.uuid,
-                domain: domain, files: candidateFiles, authority: authority,
-                requesterID: sessionID, requester: requester, toolUseID: toolUseID)
+            while let authority = await remoteLockAuthority(projectUUID: input.uuid) {
+                if let outcome = await proxyArbitrate(
+                    sessionID: holderID, controller: holder, projectUUID: input.uuid,
+                    domain: domain, files: candidateFiles, authority: authority,
+                    requesterID: sessionID, requester: requester, toolUseID: toolUseID)
+                {
+                    return outcome
+                }
+            }
         }
 
         let willWait = await lockManager.wouldBlock(holderID, domain: domain, files: candidateFiles)
@@ -7768,11 +7779,14 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// closed). On grant, update-on-grant/re-ground run HERE against the session's own
     /// worktree (§17.4 soundness guarantees the merge source is present locally: this device
     /// could not have been granted without holding the landed content).
+    ///
+    /// Returns nil when `authority` stopped being the authority mid-wait (§17.3 succession) — the
+    /// caller re-resolves rather than this function guessing at the replacement.
     private func proxyArbitrate(
         sessionID: SessionID, controller: SessionController, projectUUID: UUID,
         domain: LockDomain, files: [String], authority: String,
         requesterID: SessionID, requester: SessionController, toolUseID: String?
-    ) async -> ArbitrationOutcome {
+    ) async -> ArbitrationOutcome? {
         var notedUnreachable = false
         defer {
             sessionsWaitingForAccess.remove(sessionID)
@@ -7841,6 +7855,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                         icon: "hourglass")
                 }
                 try? await Task.sleep(for: .seconds(3))
+                // Re-check *who* we are waiting for, not just whether it answered. A device that
+                // has left the mesh is never coming back to answer this, and §17.3 succeeds it
+                // rather than waiting; hand that decision back to the caller.
+                guard await remoteLockAuthority(projectUUID: projectUUID) == authority
+                else { return nil }
             }
         }
     }

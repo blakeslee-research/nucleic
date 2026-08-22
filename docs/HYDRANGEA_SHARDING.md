@@ -961,6 +961,19 @@ on the authority; §17.7). Concretely:
   for lock authority" — never fail-open (fail-open would permit a concurrent edit, the one
   thing the system exists to prevent). A mesh of one degenerates to today's fully local
   behavior with zero added latency (§17.4).
+- **Off the roster ≠ unreachable (implemented 2026-08-22).** The election above is not built
+  yet; what *is* built is the case it would otherwise leave wedged. Authority is resolved from
+  the ledger stamp **and** this host's paired roster: a stamp naming a device that is not a
+  member cannot be dialed at all (`PeerClient` sends §17.5 verbs to `liveClients`, which only
+  ever holds paired devices), so it is authority loss, not a partition, and this host succeeds
+  it — `HydrangeaService.claimLockAuthority` appends `authorityChanged` at `incumbent + 1` on
+  its first local grant, and the §10 head-advance rule makes the claim stick. A roster that is
+  not yet knowable (no committed server generation) keeps the fail-closed wait, so the startup
+  window can never hand away a live peer's authority. **This is not only a mesh case:** a host
+  whose own identity rotates orphans its own stamps, which is what made a single-Mac install
+  wait forever on itself. Identity stability is enforced separately, by the machine-anchored
+  secret in `KeychainOwnedAccess` — two builds of the app on one Mac share one data root, and
+  therefore must share one host ID.
 
 ### 17.4 The release fence — no device sees "released" before it has the files
 

@@ -1,6 +1,12 @@
 import Foundation
 import NucleicProtocol
 
+/// This host's mesh roster, for the §17.3 succession check: the device IDs that could ever answer
+/// a lock verb. `nil` means "not knowable right now" (no committed server generation) and is
+/// deliberately distinct from an empty set — unknown keeps today's fail-closed wait, empty is a
+/// positive statement that no peer exists.
+typealias HydrangeaLockAuthorityMembership = @Sendable () async -> Set<String>?
+
 /// Node-internal lock authority (HYDRANGEA_SHARDING §17.3/§17.5). Owns the remote-session
 /// bindings, answers the wire trio, installs the engine collaborators the node is responsible for,
 /// and appends the ledger.
@@ -23,6 +29,7 @@ actor HydrangeaLockAuthority {
     let durability: any HydrangeaDurabilityDataSource
     let runtimeBox: HydrangeaDurabilityRuntimeBox
     let ownerDeviceIDProvider: HydrangeaOwnerDeviceIDProvider
+    let knownMembers: HydrangeaLockAuthorityMembership
 
     /// Module-internal rather than `private` only because the wire trio lives in
     /// `HydrangeaLockAuthorityWire.swift`; nothing outside this actor mutates it.
@@ -32,12 +39,14 @@ actor HydrangeaLockAuthority {
         engine: HydrangeaLockManager,
         durability: any HydrangeaDurabilityDataSource,
         runtimeBox: HydrangeaDurabilityRuntimeBox,
-        ownerDeviceIDProvider: HydrangeaOwnerDeviceIDProvider
+        ownerDeviceIDProvider: HydrangeaOwnerDeviceIDProvider,
+        knownMembers: @escaping HydrangeaLockAuthorityMembership = { nil }
     ) {
         self.engine = engine
         self.durability = durability
         self.runtimeBox = runtimeBox
         self.ownerDeviceIDProvider = ownerDeviceIDProvider
+        self.knownMembers = knownMembers
     }
 
     // MARK: - Collaborator installation
@@ -96,12 +105,34 @@ actor HydrangeaLockAuthority {
     ///
     /// `withRuntime` (ungated), **not** `withProducingRuntime`: a host must be able to discover it
     /// is not the authority even while its own producer is stopped.
+    ///
+    /// ### Succession (§17.3 "authority loss")
+    ///
+    /// The stamp alone is not enough. A ledger owner that is **not on this host's mesh roster**
+    /// cannot ever answer the §17.5 verbs — `PeerClient.hydrangeaLockAcquire` dials
+    /// `liveClients[deviceID]`, and a device that was never paired is never in it — so reporting
+    /// it as the authority parks every acquire on a device that will not come back. That is not
+    /// the "unreachable ≠ dead" case the fail-closed rule protects; it is the authority-loss case,
+    /// and the spec's answer there is succession, not waiting.
+    ///
+    /// This arises without any mesh at all: a host whose own identity rotates (a reset, or two
+    /// builds of the app resolving `com.nucleic.host.identity` through different secret backends)
+    /// leaves its projects' ledgers stamped with a device ID nothing on the machine answers to.
+    /// The claim itself is appended lazily by `HydrangeaService.appendLockEvent`, at the first
+    /// local grant — see its succession note for why the two halves live apart.
+    ///
+    /// Membership is only consulted for a *foreign* stamp, and only decides `nil` when the roster
+    /// is actually knowable: `nil` from `knownMembers` (no committed server generation yet) keeps
+    /// the pre-existing wait, so a startup race can never hand authority to the wrong host.
     func remoteAuthority(projectUUID: UUID) async -> String? {
         let localDeviceID = ownerDeviceIDProvider.value()
-        return await runtimeBox.withRuntime { runtime in
+        let stamped = await runtimeBox.withRuntime { runtime in
             await runtime.remoteLockAuthority(
                 projectUUID: projectUUID, localDeviceID: localDeviceID)
         } ?? nil
+        guard let stamped else { return nil }
+        guard let members = await knownMembers() else { return stamped }
+        return members.contains(stamped) ? stamped : nil
     }
 
     /// Whether `sessionID` is a wire-arbitrated session this host is the authority for — the third

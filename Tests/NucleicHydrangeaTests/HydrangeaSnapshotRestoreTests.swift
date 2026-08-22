@@ -55,6 +55,7 @@ struct HydrangeaSnapshotRestoreTests {
         try await f.sh(["init", "-b", "main"], in: f.repoA)
         try await f.sh(["config", "user.name", "Fixture"], in: f.repoA)
         try await f.sh(["config", "user.email", "fixture@test.local"], in: f.repoA)
+        try await f.sh(["config", "commit.gpgsign", "false"], in: f.repoA)
         try f.write("README.md", "hello hydrangea\n", in: f.repoA)
         try f.write("doomed.txt", "this file will be deleted\n", in: f.repoA)
         try await f.sh(["add", "-A"], in: f.repoA)
@@ -120,6 +121,7 @@ struct HydrangeaSnapshotRestoreTests {
             in: f.root.path)
         try await f.sh(["config", "user.name", "Receiver"], in: f.repoB)
         try await f.sh(["config", "user.email", "receiver@test.local"], in: f.repoB)
+        try await f.sh(["config", "commit.gpgsign", "false"], in: f.repoB)
     }
 
     // MARK: - The headline round-trip

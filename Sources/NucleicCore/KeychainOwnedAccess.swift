@@ -50,16 +50,59 @@ enum KeychainOwnedAccess {
         return status != errSecMissingEntitlement
     }()
 
+    /// Accounts that identify the *machine* rather than a user credential, and so must resolve to
+    /// the same bytes for every Nucleic build installed on it.
+    ///
+    /// The backend a build reaches is a property of how it was signed: a Developer-ID build claims
+    /// the shared access group and uses the data-protection Keychain, an ad-hoc dev build cannot
+    /// and uses the 0600 file store. That is a fine split for a per-build credential and a
+    /// correctness bug for the host identity, because both builds open the *same* data root on
+    /// macOS (`NucleicPaths.dataRoot` is channel-shared here by design) — including the same
+    /// Hydrangea store, whose lock ledger is stamped with the writing device's host ID
+    /// (HYDRANGEA_SHARDING §17.2). Two identities over one ledger means each build reads the
+    /// other's stamp as a foreign, unreachable lock authority (§17.3) and every lock wedges.
+    ///
+    /// Worse, the split used to be self-perpetuating: the data-protection branch adopted the file
+    /// value and then *deleted* the file, so the next ad-hoc launch found nothing and minted a
+    /// fresh identity, which the next Developer-ID launch ignored (its Keychain item now existed).
+    /// Each round produced another orphaned device ID on the ledgers.
+    ///
+    /// For these accounts the file is therefore kept as a durable mirror of the Keychain value
+    /// rather than consumed by it: Keychain stays authoritative for builds that have one, the file
+    /// is written through on every resolution, and builds without a Keychain read the mirror. One
+    /// machine, one host identity, whichever build launched first.
+    private static let machineAnchoredAccounts: Set<String> = [HostIdentityStore.account]
+
+    private static func isMachineAnchored(_ identity: [String: Any]) -> Bool {
+        guard let account = identity[kSecAttrAccount as String] as? String else { return false }
+        return machineAnchoredAccounts.contains(account)
+    }
+
+    /// Bring the file mirror of a machine-anchored account in line with `data`. Never removes:
+    /// the mirror outliving a Keychain item is the point — it is what an ad-hoc build reads.
+    private static func syncMachineAnchor(_ identity: [String: Any], data: Data) {
+        guard isMachineAnchored(identity) else { return }
+        var anchor = identity
+        anchor.removeValue(forKey: kSecValueData as String)
+        guard FileStore.read(anchor) != data else { return }
+        _ = FileStore.write(anchor, data: data)
+    }
+
     /// Reads from the owned store, silently adopting an accessible legacy value when necessary.
     static func copyData(_ identity: [String: Any]) -> Data? {
         if dataProtectionAvailable {
-            if let data = rawRead(dataProtection(identity)) { return data }
+            if let data = rawRead(dataProtection(identity)) {
+                syncMachineAnchor(identity, data: data)
+                return data
+            }
             // A previous ad-hoc build may already have moved this item to the stable file store.
             if let data = FileStore.read(identity) {
                 var add = dataProtection(identity)
                 add[kSecValueData as String] = data
                 add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-                if SecItemAdd(add as CFDictionary, nil) == errSecSuccess {
+                if SecItemAdd(add as CFDictionary, nil) == errSecSuccess,
+                    !isMachineAnchored(identity)
+                {
                     FileStore.remove(identity)
                 }
                 return data
@@ -91,7 +134,9 @@ enum KeychainOwnedAccess {
     static func copyDataStatus(_ identity: [String: Any]) -> SecretStoreReadStatus {
         if dataProtectionAvailable {
             switch rawReadStatus(dataProtection(identity)) {
-            case .present(let data): return .present(data)
+            case .present(let data):
+                syncMachineAnchor(identity, data: data)
+                return .present(data)
             case .failure(let failure): return .failure(failure)
             case .absent: break
             }
@@ -104,7 +149,7 @@ enum KeychainOwnedAccess {
                 guard status == errSecSuccess else {
                     return keychainFailure(.write, status)
                 }
-                FileStore.remove(identity)
+                if !isMachineAnchored(identity) { FileStore.remove(identity) }
                 return .present(data)
             case .failure(let failure): return .failure(failure)
             case .absent: break
@@ -232,6 +277,9 @@ enum KeychainOwnedAccess {
             } else {
                 status = update
             }
+            // Keep the cross-build mirror current on writes too, not only on resolution — a reset
+            // that mints a new host identity must not leave an ad-hoc build reading the old one.
+            if status == errSecSuccess { syncMachineAnchor(identity, data: data) }
         } else {
             status = FileStore.write(identity, data: data) ? errSecSuccess : errSecIO
         }

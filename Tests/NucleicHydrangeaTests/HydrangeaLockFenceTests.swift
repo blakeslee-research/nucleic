@@ -169,6 +169,7 @@ struct HydrangeaLockFenceTests {
         try await git.checked(["init", "-b", "dev"], in: ownerRepo)
         try await git.checked(["config", "user.name", "Fixture"], in: ownerRepo)
         try await git.checked(["config", "user.email", "fixture@test.local"], in: ownerRepo)
+        try await git.checked(["config", "commit.gpgsign", "false"], in: ownerRepo)
         try Data("one\n".utf8).write(to: URL(fileURLWithPath: ownerRepo).appendingPathComponent("a.txt"))
         try await git.checked(["add", "-A"], in: ownerRepo)
         try await git.checked(["commit", "-m", "c1"], in: ownerRepo)
@@ -182,6 +183,7 @@ struct HydrangeaLockFenceTests {
         try await git.checked(["clone", "--branch", "dev", ownerRepo, memberRepo], in: root.path)
         try await git.checked(["config", "user.name", "Fixture"], in: memberRepo)
         try await git.checked(["config", "user.email", "fixture@test.local"], in: memberRepo)
+        try await git.checked(["config", "commit.gpgsign", "false"], in: memberRepo)
 
         // Owner lands c2 and produces the base-history manifest at the landing site (§6.6).
         try Data("two\n".utf8).write(to: URL(fileURLWithPath: ownerRepo).appendingPathComponent("b.txt"))
