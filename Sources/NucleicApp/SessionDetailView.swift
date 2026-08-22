@@ -5292,12 +5292,21 @@ struct WorkersWorkingBar: View {
     /// parallel work described a chain of five with one live step as six workers at once.
     private var headline: String {
         let waiting = progress.waiting > 0 ? ", \(progress.waiting) waiting" : ""
+        let monitoring = progress.monitoring > 0 ? ", \(progress.monitoring) monitoring" : ""
         switch progress.running {
         case 0:
-            return progress.waiting == 1
-                ? "A worker is queued" : "\(progress.waiting) workers are queued"
-        case 1: return "A worker is working" + waiting
-        default: return "\(progress.running) workers are working in parallel" + waiting
+            // Nothing executing, but the wave is still in flight — say which kind of pause it is
+            // rather than calling a worker parked on its own background watch "queued".
+            if progress.waiting == 0, progress.monitoring > 0 {
+                return progress.monitoring == 1
+                    ? "A worker is watching for events"
+                    : "\(progress.monitoring) workers are watching for events"
+            }
+            return (progress.waiting == 1
+                ? "A worker is queued" : "\(progress.waiting) workers are queued") + monitoring
+        case 1: return "A worker is working" + waiting + monitoring
+        default:
+            return "\(progress.running) workers are working in parallel" + waiting + monitoring
         }
     }
 

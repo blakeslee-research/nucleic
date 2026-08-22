@@ -14,11 +14,17 @@ import SwiftUI
 /// they have no session of ours to look at — but Working / Done / Failed is the same three-state
 /// question about them, and one word per state across both card kinds is the point.
 enum WorkerRunState: Equatable {
-    case waiting, running, done, failed
+    case waiting, running, monitoring, done, failed
 
     /// A worker session's lifecycle mapped onto the states. Workers run one turn: once
     /// that turn stops at `.awaitingInput`, the worker is done rather than an interactive chat
     /// waiting for another prompt.
+    ///
+    /// The exception is a turn that ended with a `nucleic_monitor` watch armed
+    /// (`TurnDisposition.waitingBackground`): the worker stopped *in order to* be re-invoked when
+    /// the watch fires, so its answer is still being written. Reading that stop as "Done" told the
+    /// panel — and, through the same vocabulary, the supervisor — that a worker had reported before
+    /// it had, which is why `.monitoring` is its own state rather than a flavour of `.done`.
     ///
     /// `isQueued` is the store's answer to "has this worker's turn actually begun?"
     /// (`AppStore.orchestraQueuedWorkers`) and outranks the session's own status, because a
@@ -28,7 +34,8 @@ enum WorkerRunState: Equatable {
         if isQueued { self = .waiting; return }
         switch summary.status {
         case .error, .interrupted: self = .failed
-        case .finished, .awaitingInput: self = .done
+        case .finished, .awaitingInput:
+            self = summary.disposition == .waitingBackground ? .monitoring : .done
         default: self = .running
         }
     }
@@ -37,6 +44,7 @@ enum WorkerRunState: Equatable {
         switch self {
         case .waiting: "Waiting"
         case .running: "Working"
+        case .monitoring: "Monitoring"
         case .done: "Done"
         case .failed: "Failed"
         }
@@ -47,22 +55,28 @@ enum WorkerRunState: Equatable {
     /// Queued: the worker exists and is going to run, but nothing of it is moving yet.
     var isWaiting: Bool { if case .waiting = self { true } else { false } }
 
+    /// Between turns on a background watch it armed. Not running — nothing of it is executing —
+    /// but emphatically not settled either: another turn is coming when the watch fires.
+    var isMonitoring: Bool { if case .monitoring = self { true } else { false } }
+
     /// Whether the worker has reported back, either way — the counterpart to `isRunning` that a
     /// progress count wants, since a waiting worker is neither running nor settled.
     var isSettled: Bool {
         switch self {
         case .done, .failed: true
-        case .waiting, .running: false
+        case .waiting, .running, .monitoring: false
         }
     }
 
     /// Status tint: done/failed reuse the shared palette so they match the rest of the app;
     /// a still-running worker glows in the orchestra gold, and a queued one is muted — it is
-    /// the one state where nothing is happening yet.
+    /// the one state where nothing is happening yet. Monitoring keeps the gold: it's a live
+    /// worker mid-answer, and tinting it like a settled one is the confusion this state exists
+    /// to prevent.
     func color(_ palette: AppPalette) -> Color {
         switch self {
         case .waiting: AppTheme.softText
-        case .running: AppTheme.orchestra
+        case .running, .monitoring: AppTheme.orchestra
         case .done: palette.success
         case .failed: palette.danger
         }
@@ -70,7 +84,8 @@ enum WorkerRunState: Equatable {
 }
 
 /// A small leading status glyph for a worker — a muted hourglass while it waits its turn, a
-/// gold spinner while it works, a green check or red cross once it settles.
+/// gold spinner while it works, gold binoculars while it sits on a watch, a green check or red
+/// cross once it settles.
 struct WorkerStatusGlyph: View {
     @Environment(\.appPalette) private var palette
     let state: WorkerRunState
@@ -80,6 +95,9 @@ struct WorkerStatusGlyph: View {
             switch state {
             case .waiting: Image(systemName: "hourglass").foregroundStyle(AppTheme.softText)
             case .running: ProgressView().controlSize(.mini).tint(AppTheme.orchestra)
+            // Static, unlike the working spinner: nothing is executing between watch events, and
+            // a spinner would claim otherwise. The same glyph the monitor's own notes carry.
+            case .monitoring: Image(systemName: "binoculars").foregroundStyle(AppTheme.orchestra)
             case .done: Image(systemName: "checkmark.circle.fill").foregroundStyle(palette.success)
             case .failed: Image(systemName: "xmark.octagon.fill").foregroundStyle(palette.danger)
             }
@@ -116,6 +134,10 @@ struct WorkerProgress: Equatable, Sendable {
     /// a spawn parked on the concurrency cap. Kept apart from `running` because conflating the
     /// two is what made a chain of five with one step live report six workers in parallel.
     var waiting = 0
+    /// Workers sitting between turns on a background watch they armed. Counted apart from both
+    /// `running` (nothing of them is executing) and `done` (another turn is coming), because
+    /// folding them into either is exactly the misreport this state exists to prevent.
+    var monitoring = 0
     var done = 0
     var failed = 0
     /// Workers blocked on the *user* — a pending approval or an unanswered question. They're
@@ -123,11 +145,12 @@ struct WorkerProgress: Equatable, Sendable {
     /// until someone looks at them, which is the one thing worth interrupting for.
     var blocked = 0
 
-    var total: Int { running + waiting + done + failed }
+    var total: Int { running + waiting + monitoring + done + failed }
     var settled: Int { done + failed }
     /// Whether anything is still in flight — the composer bar's whole reason to exist. A wave
-    /// whose only un-settled workers are queued is still in flight: the turn is blocked on them.
-    var isActive: Bool { running > 0 || waiting > 0 }
+    /// whose only un-settled workers are queued is still in flight: the turn is blocked on them,
+    /// and the same goes for one parked on a watch.
+    var isActive: Bool { running > 0 || waiting > 0 || monitoring > 0 }
 
     /// Completion as a 0…1 fraction for a determinate bar. Nil when there's nothing to report,
     /// so the caller shows a spinner rather than an empty bar.
@@ -142,6 +165,7 @@ struct WorkerProgress: Equatable, Sendable {
         var parts: [String] = []
         if running > 0 { parts.append("\(running) working") }
         if waiting > 0 { parts.append("\(waiting) waiting") }
+        if monitoring > 0 { parts.append("\(monitoring) monitoring") }
         if done > 0 { parts.append("\(done) done") }
         if failed > 0 { parts.append("\(failed) failed") }
         if parts.isEmpty { parts.append("no workers") }
@@ -157,6 +181,7 @@ struct WorkerProgress: Equatable, Sendable {
                 running += 1
                 if summary.needsAttention { blocked += 1 }
             case .waiting: waiting += 1
+            case .monitoring: monitoring += 1
             case .done: done += 1
             case .failed: failed += 1
             }
@@ -185,11 +210,12 @@ struct WorkerProgress: Equatable, Sendable {
     {
         let sorted = summaries.sorted { $0.createdAt < $1.createdAt }
         // A queued worker keeps the wave alive as much as a running one: a chain whose live step
-        // has just reported, with the next not yet started, is still a wave in flight.
+        // has just reported, with the next not yet started, is still a wave in flight. So does one
+        // parked on a watch — it hasn't reported, it's waiting to be woken.
         guard !sorted.isEmpty,
             sorted.contains(where: {
                 let state = WorkerRunState(summary: $0, isQueued: queued.contains($0.id))
-                return state.isRunning || state.isWaiting
+                return state.isRunning || state.isWaiting || state.isMonitoring
             })
         else { return WorkerProgress() }
 

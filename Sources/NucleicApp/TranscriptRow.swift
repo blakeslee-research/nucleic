@@ -3366,6 +3366,9 @@ private struct OrchestrationPlanCard: View {
         let resolved = workers.map { states[$0.sessionID] ?? .running }
         if resolved.contains(where: { if case .failed = $0 { true } else { false } }) { return .failed }
         if resolved.contains(where: { if case .running = $0 { true } else { false } }) { return .running }
+        // Same reason as the queued case below: a worker parked on a background watch hasn't
+        // reported, and the card falling through to Done would say the plan landed before it did.
+        if resolved.contains(where: \.isMonitoring) { return .monitoring }
         // A queued step hasn't reported, so the plan as a whole is still in flight — the card must
         // not fall through to Done just because nothing has started moving yet.
         if resolved.contains(where: \.isWaiting) { return .waiting }

@@ -122,6 +122,35 @@ struct WorkerProgressTests {
         #expect(WorkerRunState(summary: worker("f", status: .interrupted, createdAt: 0)) == .failed)
     }
 
+    /// A turn that stopped with a `nucleic_monitor` watch armed is the one `.awaitingInput` stop
+    /// that is *not* Done: the worker stopped in order to be woken when the watch fires, so its
+    /// answer is still coming. Reading it as Done is what let a supervisor act on a report that
+    /// hadn't been written.
+    @Test func monitoringStopIsNotDone() {
+        let watching = worker(
+            "watch", status: .awaitingInput, disposition: .waitingBackground, createdAt: 0)
+        #expect(WorkerRunState(summary: watching) == .monitoring)
+        #expect(WorkerRunState(summary: watching).label == "Monitoring")
+        #expect(!WorkerRunState(summary: watching).isSettled)
+        #expect(!WorkerRunState(summary: watching).isRunning)
+        #expect(WorkerRunState(summary: watching).isMonitoring)
+        // A worker that hasn't started yet is Waiting even if its last turn armed a watch — the
+        // queued set outranks the disposition just as it outranks the status.
+        #expect(WorkerRunState(summary: watching, isQueued: true) == .waiting)
+
+        // And the wave it belongs to is still in flight, with the watcher counted apart from both
+        // the workers executing and the ones that reported.
+        let done = worker("done", status: .finished, disposition: .completed, createdAt: 1)
+        let progress = WorkerProgress.currentWave([watching, done])
+        #expect(progress.isActive)
+        #expect(progress.monitoring == 1)
+        #expect(progress.running == 0)
+        #expect(progress.done == 1)
+        #expect(progress.total == 2)
+        #expect(progress.settled == 1)
+        #expect(progress.summary == "1 monitoring · 1 done")
+    }
+
     /// A worker whose turn hasn't started is Waiting, whatever its session says. `createSession`
     /// stamps a worker `.running` at creation even under `startRun: false`, so the store's queued
     /// set — not the status — is what separates a gated sequence step or a cap-parked spawn from

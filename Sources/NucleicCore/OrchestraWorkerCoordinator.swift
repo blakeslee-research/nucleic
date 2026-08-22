@@ -12,7 +12,15 @@ import Foundation
 /// suspend/resume primitives mirror `AppStore.acquireOrchestraWorkerSlot`: a `withCheckedContinuation`
 /// registered synchronously on the actor before the caller suspends, resumed later from another call.
 actor OrchestraWorkerCoordinator {
-    private enum WorkerState { case running, done }
+    /// A worker is `running` while its turn is in flight, `monitoring` while it sits between turns
+    /// waiting for a `nucleic_monitor` watch it armed, and `done` once it has reported. The middle
+    /// state exists because it is emphatically *not* `done`: the worker stopped in order to be woken
+    /// again, its answer hasn't been written yet, and a supervisor told otherwise would step a
+    /// sequence forward on a report from before the work. Everything that asks "is this worker still
+    /// outstanding?" — `runningCount`, `isBatchComplete`, `reassign` — treats it exactly like
+    /// `running`; only the counts the supervisor reads apart tell the two apart, so it can see *why*
+    /// a batch it is parked on isn't landing.
+    private enum WorkerState { case running, monitoring, done }
 
     private struct WorkerHandle {
         let task: String
@@ -82,7 +90,7 @@ actor OrchestraWorkerCoordinator {
     /// reassigned, and a running worker has contributed to no tally yet, so the old batch's history
     /// stays true and the new batch's counts start from this worker's own outcome.
     func reassign(workerID: SessionID, batch: String) -> Bool {
-        guard var handle = handles[workerID], handle.state == .running else { return false }
+        guard var handle = handles[workerID], handle.state != .done else { return false }
         if batchTallies[batch] == nil {
             batchTallies[batch] = BatchTally()
             batchOrder.append(batch)
@@ -94,6 +102,16 @@ actor OrchestraWorkerCoordinator {
         // firing, so re-evaluate it now rather than leaving it hanging until unrelated work reports.
         wakeSuperviseWaiters()
         return true
+    }
+
+    /// Record whether a live worker is parked on a `nucleic_monitor` watch between turns rather than
+    /// working. Called by the worker's run task when its turn ends with a watch still armed, and
+    /// again (with `false`) when a watch fires and wakes it. A worker that has already reported is
+    /// left alone: a late edge must never resurrect a `done` handle into the outstanding set.
+    func setMonitoring(workerID: SessionID, _ monitoring: Bool) {
+        guard var handle = handles[workerID], handle.state != .done else { return }
+        handle.state = monitoring ? .monitoring : .running
+        handles[workerID] = handle
     }
 
     /// The worker finished successfully — surface its final output as a `completed` event.
@@ -225,6 +243,7 @@ actor OrchestraWorkerCoordinator {
         return OrchestraSuperviseResult(
             events: drained,
             remainingRunning: runningCount(),
+            remainingMonitoring: monitoringCount(),
             batches: batchProgress(),
             awaitedBatch: batch,
             awaitedBatchComplete: batch.map { isBatchComplete($0) })
@@ -243,23 +262,27 @@ actor OrchestraWorkerCoordinator {
         return isBatchComplete(batch)
     }
 
-    /// A batch is complete once none of its workers is still running. A batch that was dispatched and
-    /// has already been fully drained is complete too (its handles were pruned) — so a second wait on
-    /// it returns at once instead of parking on work that will never report again. A name that was
-    /// never dispatched is *not* complete; see ``readyToReturn(awaiting:)``.
+    /// A batch is complete once none of its workers is still outstanding — neither running nor parked
+    /// on a watch. A batch that was dispatched and has already been fully drained is complete too (its
+    /// handles were pruned) — so a second wait on it returns at once instead of parking on work that
+    /// will never report again. A name that was never dispatched is *not* complete; see
+    /// ``readyToReturn(awaiting:)``.
     private func isBatchComplete(_ batch: String) -> Bool {
         guard batchTallies[batch] != nil else { return false }
-        return !handles.values.contains { $0.batch == batch && $0.state == .running }
+        return !handles.values.contains { $0.batch == batch && $0.state != .done }
     }
 
     /// Per-batch progress in dispatch order: live workers from `handles`, cumulative outcomes from
     /// `batchTallies` (which survive drain-time pruning).
     private func batchProgress() -> [OrchestraBatchProgress] {
         batchOrder.map { name in
-            let running = handles.values.filter { $0.batch == name && $0.state == .running }.count
+            let live = handles.values.filter { $0.batch == name }
             let tally = batchTallies[name] ?? BatchTally()
             return OrchestraBatchProgress(
-                name: name, running: running, completed: tally.completed, failed: tally.failed)
+                name: name,
+                running: live.filter { $0.state == .running }.count,
+                monitoring: live.filter { $0.state == .monitoring }.count,
+                completed: tally.completed, failed: tally.failed)
         }
     }
 
@@ -297,8 +320,16 @@ actor OrchestraWorkerCoordinator {
 
     // MARK: Helpers
 
+    /// Every worker that still owes the supervisor a report — working *or* parked on a watch. This is
+    /// the number `supervise` loops on, so a monitoring worker keeps the supervisor in its loop rather
+    /// than letting it conclude the fan-out is over.
     private func runningCount() -> Int {
-        handles.values.filter { $0.state == .running }.count
+        handles.values.filter { $0.state != .done }.count
+    }
+
+    /// The subset of those that are parked on a `nucleic_monitor` watch between turns.
+    private func monitoringCount() -> Int {
+        handles.values.filter { $0.state == .monitoring }.count
     }
 
     private func enqueue(_ event: OrchestraWorkerEvent) {

@@ -60,11 +60,9 @@ public actor SessionController {
     /// `nucleic_subscribe_topic` on every run when supplied (the app supplies it only while the
     /// Settings toggle is on).
     private let meshMessagingHandlers: MeshMessagingHandlers?
-    /// Monitor event delivery sink (mesh-independent) — exposed as `nucleic_monitor` when supplied,
-    /// except on a machine-spawned worker, which has no later turn for a watch to wake and must
-    /// block inside its own turn instead (`MonitorToolPolicy`). The app supplies the sink
-    /// unconditionally; the backend uses it to re-invoke this session as a fresh turn when an armed
-    /// monitor fires. See `MonitorEventSink`.
+    /// Monitor event delivery sink (mesh-independent) — exposed as `nucleic_monitor` on every run
+    /// when supplied. The app supplies it unconditionally; the backend uses it to re-invoke this
+    /// session as a fresh turn when an armed monitor fires. See `MonitorEventSink`.
     private let monitorEventSink: MonitorEventSink?
     /// Project knowledge-graph tool bridge — exposed as `nucleic_knowledge_search` / `_get` /
     /// `_add` / `_edit` on every run when supplied. The app supplies it for any chat on a real,
@@ -112,6 +110,11 @@ public actor SessionController {
     /// History boundary for the currently consuming backend stream. An Orchestra worker's `join`
     /// uses it to ignore terminal events from earlier turns when that persisted worker is re-bound.
     private var currentRunHistoryStart = 0
+    /// Set when a worker's background wait (``joinSettled(onBackgroundWait:)``) must stop following
+    /// the session's watches: the supervisor's run ended, or the user stopped the watches by hand.
+    /// Either way no further turn is coming, so the parked join must settle on what it already has
+    /// rather than wait for a re-invocation that will never happen.
+    private var workerWaitAbandoned = false
     /// True while this actor is awaiting the shared credential broker before spawning a turn.
     /// Actor reentrancy means a second message can arrive during that await; it joins the ordinary
     /// pending queue instead of starting a second process with stale credentials.
@@ -376,6 +379,62 @@ public actor SessionController {
         await runTask?.value
     }
 
+    /// Await a machine-spawned worker's run to **settle** — following it across every continuation a
+    /// `nucleic_monitor` watch drives — and return the turn that settled it.
+    ///
+    /// A worker owns one autonomous turn, and normally that turn's end is its answer. A turn that
+    /// ended with a watch still armed is the exception: the agent deliberately stopped in order to be
+    /// re-invoked when the watch fires, and the thing it was waiting for lands in that *later* turn.
+    /// Treating the first end as the worker's report would hand the supervisor an answer written
+    /// before the work it describes — "done" while the build it is watching is still running — and,
+    /// in a sequence, start the next step on that false premise. So the wait continues here: the
+    /// worker is monitoring rather than done, and only a turn that ends with nothing armed settles it.
+    ///
+    /// `onBackgroundWait` fires each time the run parks on a watch, before this call re-parks, so the
+    /// caller can say so on the supervisor's channel. Returns nil when the stream closed without a
+    /// terminal event, or when the wait was abandoned (``cancelWorkerRun()``,
+    /// ``stopBackgroundWatches()``) — the caller then reports whatever the transcript already holds.
+    public func joinSettled(
+        onBackgroundWait: @Sendable () async -> Void = {}
+    ) async -> RunFinished? {
+        workerWaitAbandoned = false
+        var finished: RunFinished?
+        if isOrchestraWorker, runTask != nil {
+            finished = await waitForTurnEnd(afterHistoryCount: currentRunHistoryStart)
+        } else {
+            await runTask?.value
+            finished = terminalOutcome(afterHistoryCount: currentRunHistoryStart)
+        }
+        while finished?.waitingOnBackground == true, !workerWaitAbandoned {
+            // Captured before the callback suspends this actor, so a watch that fires and completes
+            // its whole turn during that window is found in history rather than waited for twice.
+            let resumeFrom = history.count
+            await onBackgroundWait()
+            if workerWaitAbandoned { break }
+            finished = await waitForNextTurnEnd(afterHistoryCount: resumeFrom)
+        }
+        return finished
+    }
+
+    /// Stop following a worker's background wait and release the parked ``joinSettled(onBackgroundWait:)``.
+    /// Sets the abandon flag *before* resuming so a waiter released here can never re-park.
+    private func abandonWorkerWait() {
+        workerWaitAbandoned = true
+        resolveTurnEndWaiters(nil)
+    }
+
+    /// Cancel a spawned worker's run from the outside — its supervisor's turn ended, so nothing will
+    /// read its report. Interrupts a live turn; a worker parked in a background wait has no turn to
+    /// interrupt, so its watches are torn down and the wait released instead. Without that second
+    /// half the worker would hold its concurrency slot until a watch nobody is waiting on happened
+    /// to fire — or, for a persistent watch, forever.
+    public func cancelWorkerRun() async {
+        await backend.interrupt()
+        guard runTask == nil else { return }
+        _ = await backend.stopArmedMonitors()
+        abandonWorkerWait()
+    }
+
     /// Await the current turn's canonical terminal event, without requiring the backend stream to
     /// close. Returns `nil` when the stream closes without one (the same malformed-stream fallback
     /// `finishRun` already handles). `historyCount` closes the subscribe-after-start race: a very
@@ -393,6 +452,30 @@ public actor SessionController {
             if let finished = terminalOutcome(afterHistoryCount: historyCount) {
                 continuation.resume(returning: finished)
             } else if runTask == nil {
+                continuation.resume(returning: nil)
+            } else {
+                turnEndWaiters[id] = continuation
+            }
+        }
+    }
+
+    /// Await the next canonical terminal event after `historyCount`, parking even when **no run is
+    /// in flight**. That is exactly the shape a background wait needs and the one `waitForTurnEnd`
+    /// refuses: the turn that armed the watch has already ended, and the run that answers it does
+    /// not exist until the watch fires. Returns nil only when the wait is abandoned
+    /// (``abandonWorkerWait()``) or a later run's stream dies without a terminal event.
+    private func waitForNextTurnEnd(afterHistoryCount historyCount: Int) async -> RunFinished? {
+        if let finished = terminalOutcome(afterHistoryCount: historyCount) { return finished }
+        if workerWaitAbandoned { return nil }
+
+        let id = UUID()
+        return await withCheckedContinuation {
+            (continuation: CheckedContinuation<RunFinished?, Never>) in
+            // Re-check inside registration for the same reason as `waitForTurnEnd`: all three
+            // operations serialize on this actor, so nothing can land between the scan and the park.
+            if let finished = terminalOutcome(afterHistoryCount: historyCount) {
+                continuation.resume(returning: finished)
+            } else if workerWaitAbandoned {
                 continuation.resume(returning: nil)
             } else {
                 turnEndWaiters[id] = continuation
@@ -2473,6 +2556,12 @@ public actor SessionController {
     /// is left alone.
     public func stopBackgroundWatches() async -> [String] {
         let stopped = await backend.stopArmedMonitors()
+        // For a spawned worker this is also the end of its run: its supervisor is parked in
+        // `joinSettled`, and with the watches gone nothing will start the turn that waiter is
+        // waiting for. Release it here or the worker stays "Monitoring…" to its supervisor forever.
+        // Only when no turn is in flight — a watch stopped mid-turn is settled by that turn's own
+        // terminal event, and resolving here would report the worker before it has finished talking.
+        if runTask == nil { abandonWorkerWait() }
         guard session.status == .awaitingInput,
               session.lastTurnDisposition == .waitingBackground
         else { return stopped }

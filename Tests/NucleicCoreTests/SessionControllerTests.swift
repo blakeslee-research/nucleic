@@ -13,6 +13,9 @@ private func makeController(
     effort: String? = nil,
     conversational: Bool = false,
     metadataStore: (any SessionMetadataStore)? = nil,
+    // Supplying this marks the run as a machine-spawned Orchestra worker — it is the sole
+    // discriminator `SessionController.isOrchestraWorker` reads.
+    orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
     now: @escaping @Sendable () -> Date = { fixedNow }
 ) throws -> (controller: SessionController, transcriptURL: URL, cleanup: @Sendable () -> Void) {
     let dir = (NSTemporaryDirectory() as NSString)
@@ -31,7 +34,8 @@ private func makeController(
     let controller = SessionController(
         session: session, backend: backend, transcript: writer,
         worktreeManager: worktreeManager, project: project, worktree: worktree,
-        metadataStore: metadataStore, conversational: conversational, now: now)
+        metadataStore: metadataStore, conversational: conversational,
+        orchestraAskSupervisorHandler: orchestraAskSupervisorHandler, now: now)
     return (controller, url, { try? FileManager.default.removeItem(atPath: dir) })
 }
 
@@ -46,6 +50,30 @@ private final class TickingClock: @unchecked Sendable {
         defer { lock.unlock() }
         current = current.addingTimeInterval(1)
         return current
+    }
+}
+
+/// A lock-guarded tally a `@Sendable` callback can bump and the test body can poll — enough to
+/// observe a background-wait callback firing without inventing a continuation handshake.
+private final class TestCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    var value: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return count
+    }
+    func bump() {
+        lock.lock()
+        count += 1
+        lock.unlock()
+    }
+    func waitForAtLeast(_ target: Int, timeoutMs: Int = 3000) async {
+        var elapsed = 0
+        while value < target, elapsed < timeoutMs {
+            try? await Task.sleep(for: .milliseconds(10))
+            elapsed += 10
+        }
     }
 }
 
@@ -594,6 +622,89 @@ struct SessionControllerTests {
             return nil
         }
         #expect(assistantTexts == ["First answer.", "Second answer."])
+    }
+
+    @Test func workerJoinDoesNotSettleWhileABackgroundWatchIsArmed() async throws {
+        // A worker that armed a `nucleic_monitor` watch ends its turn to be re-invoked when the
+        // watch fires — it is monitoring, not done. `joinSettled` must follow it into that next
+        // turn, or the supervisor reads a half-written report and a sequence starts its next step.
+        // One turn per backend stream, as the real single-shot harness runs it: turn 1 ends with a
+        // watch armed and the stream closed, turn 2 is the resume the fired watch drives.
+        let turns = TestCounter()
+        let backend = ScriptedBackend { e, _ in
+            turns.bump()
+            e.emit(.sessionStarted(SessionStarted(
+                backendSessionID: "be", model: "m", cwd: "/tmp", toolNames: [])))
+            if turns.value == 1 {
+                e.emit(.assistantText(TextChunk(
+                    messageID: "a1", text: "Watching the build.", isPartial: false)))
+                e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                e.emit(.runFinished(RunFinished(outcome: .completed, waitingOnBackground: true)))
+            } else {
+                e.emit(.assistantText(TextChunk(
+                    messageID: "a2", text: "The build failed on step 3.", isPartial: false)))
+                e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                e.emit(.runFinished(RunFinished(outcome: .completed)))
+            }
+        }
+        let (controller, _, cleanup) = try makeController(
+            backend: backend, conversational: true,
+            orchestraAskSupervisorHandler: { _ in .unavailable(message: "no supervisor") })
+        defer { cleanup() }
+
+        await controller.start(prompt: AgentInput(text: "watch the build"))
+
+        let parked = TestCounter()
+        let returned = TestCounter()
+        let join = Task { () -> RunFinished? in
+            let finished = await controller.joinSettled { parked.bump() }
+            returned.bump()
+            return finished
+        }
+
+        // The monitor-armed turn parks the join and reports the pause to the caller.
+        await parked.waitForAtLeast(1)
+        #expect(await controller.snapshot.session.status == .awaitingInput)
+        try? await Task.sleep(for: .milliseconds(100))
+        #expect(returned.value == 0)
+
+        // The watch fires: the injected event starts the turn that actually reports.
+        try await controller.sendInput(AgentInput(text: "[Monitor] build FAILED"))
+        let finished = await join.value
+        #expect(finished?.outcome == .completed)
+        #expect(finished?.waitingOnBackground == false)
+        #expect(parked.value == 1)
+        #expect(turns.value == 2)
+
+        await controller.shutdown()
+    }
+
+    @Test func workerJoinIsReleasedWhenTheWatchIsTornDownWithNoTurnLeft() async throws {
+        // The other exit from monitor mode: the run is cancelled from the outside (the supervisor's
+        // own turn ended). There is no live turn to interrupt, so `cancelWorkerRun` stops the armed
+        // watches and releases the parked join instead of leaving it waiting on a turn that will
+        // never come.
+        let backend = ScriptedBackend { e, _ in
+            e.emit(.sessionStarted(SessionStarted(
+                backendSessionID: "be", model: "m", cwd: "/tmp", toolNames: [])))
+            e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+            e.emit(.runFinished(RunFinished(outcome: .completed, waitingOnBackground: true)))
+        }
+        let (controller, _, cleanup) = try makeController(
+            backend: backend, conversational: true,
+            orchestraAskSupervisorHandler: { _ in .unavailable(message: "no supervisor") })
+        defer { cleanup() }
+
+        await controller.start(prompt: AgentInput(text: "watch forever"))
+
+        let parked = TestCounter()
+        let join = Task { await controller.joinSettled { parked.bump() } }
+        await parked.waitForAtLeast(1)
+
+        await controller.cancelWorkerRun()
+        #expect(await join.value == nil)
+
+        await controller.shutdown()
     }
 
     @Test func autoshipNoteIsMarkedLatestUntilSomethingElseHappens() async throws {

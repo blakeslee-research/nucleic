@@ -1376,10 +1376,8 @@ import Testing
                 "jsonrpc": "2.0", "id": 2, "method": "tools/call",
                 "params": ["name": "nucleic_monitor", "arguments": ["command": "tail -f log"]],
             ], port: port, token: "plain")
-        let refusal = refused.body?["result"]?["content"]?[0]?["text"]?.stringValue
-        #expect(refusal?.contains("may not be used in this session") == true)
-        // The refusal names the recourse, so an agent that needs to wait doesn't just retry.
-        #expect(refusal?.contains("block on it inside this turn") == true)
+        #expect(refused.body?["result"]?["content"]?[0]?["text"]?.stringValue
+            == "Monitoring is not available in this session.")
 
         // Token with a monitor handler: tool is advertised and the args thread through untouched.
         await server.register(token: "mon") { _ in .deny(message: "n/a") }

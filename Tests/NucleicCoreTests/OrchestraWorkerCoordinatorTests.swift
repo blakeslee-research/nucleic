@@ -251,6 +251,89 @@ struct OrchestraWorkerCoordinatorTests {
         #expect(!json.contains("awaited_batch"))
     }
 
+    // MARK: - Monitor mode
+
+    /// A worker parked on a `nucleic_monitor` watch has *not* reported: it stays outstanding in
+    /// `remaining_running`, and the result names the pause explicitly so the supervisor knows why
+    /// nothing is landing rather than reading the silence as completion.
+    @Test func monitoringWorkerStaysOutstandingAndIsNamedInTheResult() async {
+        let coord = OrchestraWorkerCoordinator()
+        let w = worker("w1")
+        await coord.register(workerID: w, task: "watch the build")
+        await coord.setMonitoring(workerID: w, true)
+
+        // Something else has to release the wait, since a worker going quiet on a watch raises no
+        // event — register a second worker and complete it.
+        let other = worker("w2")
+        await coord.register(workerID: other, task: "scan")
+        await coord.complete(workerID: other, model: "m", output: "done")
+
+        let result = await coord.supervise()
+        #expect(result.remainingRunning == 1)
+        #expect(result.remainingMonitoring == 1)
+        let json = result.wireJSON()
+        #expect(json.contains("remaining_monitoring"))
+        #expect(json.contains("monitoring_note"))
+    }
+
+    /// The bug this state exists for: a batch whose last worker is sitting on a watch must not read
+    /// as complete, or a sequence gated on that batch would start its next step on a report that
+    /// hasn't been written yet.
+    @Test func monitoringWorkerKeepsItsBatchIncomplete() async {
+        let coord = OrchestraWorkerCoordinator()
+        let w = worker("w1")
+        await coord.register(workerID: w, task: "watch CI", batch: "verify")
+        await coord.setMonitoring(workerID: w, true)
+
+        #expect(await coord.isBatchCompleteForTesting("verify") == false)
+        #expect(await coord.needsSupervision())
+
+        // The watch fires: back to work, still not complete.
+        await coord.setMonitoring(workerID: w, false)
+        #expect(await coord.isBatchCompleteForTesting("verify") == false)
+
+        await coord.complete(workerID: w, model: "m", output: "green")
+        #expect(await coord.isBatchCompleteForTesting("verify"))
+        let result = await coord.supervise(batch: "verify")
+        #expect(result.remainingMonitoring == 0)
+        #expect(result.batches.first?.monitoring == 0)
+        #expect(!result.wireJSON().contains("remaining_monitoring"))
+    }
+
+    /// Batch progress separates the two live states, so a batch with one worker executing and one on
+    /// a watch reports both rather than folding the watcher into either "running" or the tally.
+    @Test func batchProgressCountsMonitoringApartFromRunning() async {
+        let coord = OrchestraWorkerCoordinator()
+        let busy = worker("busy"), watching = worker("watching")
+        await coord.register(workerID: busy, task: "build", batch: "verify")
+        await coord.register(workerID: watching, task: "watch", batch: "verify")
+        await coord.setMonitoring(workerID: watching, true)
+
+        await coord.complete(workerID: busy, model: "m", output: "ok")
+        let result = await coord.supervise()
+        let verify = result.batches.first { $0.name == "verify" }
+        #expect(verify?.running == 0)
+        #expect(verify?.monitoring == 1)
+        #expect(verify?.completed == 1)
+        #expect(verify?.isComplete == false)
+    }
+
+    /// A worker that already reported can't be dragged back into monitoring by a late sink callback —
+    /// its terminal state is final.
+    @Test func setMonitoringIgnoresSettledAndUnknownWorkers() async {
+        let coord = OrchestraWorkerCoordinator()
+        await coord.setMonitoring(workerID: worker("ghost"), true)  // no crash, no phantom handle
+
+        let w = worker("w1")
+        await coord.register(workerID: w, task: "scan")
+        await coord.complete(workerID: w, model: "m", output: "done")
+        await coord.setMonitoring(workerID: w, true)
+
+        let result = await coord.supervise()
+        #expect(result.remainingRunning == 0)
+        #expect(result.remainingMonitoring == 0)
+    }
+
     // MARK: - Reassignment
 
     /// Re-planning mid-fan-out: a still-running worker moves to another batch, and from then on it

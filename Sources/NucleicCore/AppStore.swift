@@ -10963,6 +10963,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// still gets working workers rather than paralyzed ones.
     private var orchestraWorkerScopes: [SessionID: [OrchestraFileScope]] = [:]
 
+    /// The supervisor channel each live spawned worker reports to, keyed by WORKER session id — the
+    /// worker-side view of `orchestraCoordinators`, which is keyed by supervisor. It exists for the
+    /// one path that holds a worker id and nothing else: the `nucleic_monitor` sink waking a worker
+    /// whose watch just fired, which has to move it off "monitoring" before its turn starts. Set and
+    /// cleared alongside `orchestraWorkerScopes`, so it never outlives the run.
+    private var orchestraWorkerChannels: [SessionID: OrchestraWorkerCoordinator] = [:]
+
     /// The session that OWNS the file locks for edits made by `sessionID` (LOCKING §11.1).
     ///
     /// For an Orchestra worker that is the supervisor at the root of its spawn lineage: the whole
@@ -11235,6 +11242,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // outstanding, so waiting on its sequence does not return after only the first step; the
         // queued mark is what keeps the UI from reporting an unstarted worker as working.
         orchestraWorkerScopes[workerID] = request.files
+        orchestraWorkerChannels[workerID] = coordinator
         orchestraQueuedWorkers.insert(workerID)
         await coordinator.register(
             workerID: workerID, task: request.task, batch: request.batch)
@@ -11355,6 +11363,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let briefedPrompt = briefing.isEmpty ? prompt : "\(briefing)\n\n\(prompt)"
         let coordinator = orchestraCoordinator(for: parent.id)
         orchestraWorkerScopes[workerID] = request.files
+        orchestraWorkerChannels[workerID] = coordinator
         // A re-bound worker parks on the same cap as a fresh one, and its session still carries the
         // *previous* turn's settled status until `sendInput` lands — so until it holds a slot it is
         // queued, not working (and not done either).
@@ -11552,6 +11561,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // The scope outlives nothing: once the worker's run is over it can't edit again, and a
             // stale entry would only refuse edits for a session id that no longer writes.
             orchestraWorkerScopes[workerID] = nil
+            orchestraWorkerChannels[workerID] = nil
             // Belt and braces for the paths that never reach `start` below (a cancelled park, an
             // early return): a worker that will never run must not be left described as queued.
             orchestraQueuedWorkers.remove(workerID)
@@ -11573,10 +11583,19 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // If the supervisor's run ends mid-turn, interrupt the worker: its result has nowhere to go,
         // so running on only burns tokens and the slot. The worker session survives (interrupted,
         // visible in the sidebar) for the user to inspect or resume.
+        //
+        // `joinSettled` — not `join` — because a turn that ended with a `nucleic_monitor` watch armed
+        // is not this worker's answer: it stopped in order to be woken when the watch fires, and what
+        // it was told to wait for lands in that later turn. Reporting there would give the supervisor
+        // a "done" written before the work, and in a sequence would start the next step on it. The
+        // worker stays outstanding — and, on its supervisor's channel, explicitly *monitoring* rather
+        // than working — until a turn ends with nothing armed.
         await withTaskCancellationHandler {
-            await controller.join()
+            _ = await controller.joinSettled {
+                await coordinator.setMonitoring(workerID: workerID, true)
+            }
         } onCancel: {
-            Task { await controller.interrupt() }
+            Task { await controller.cancelWorkerRun() }
         }
         let snapshot = await controller.snapshot
         let events = await controller.transcriptSoFar()
@@ -11630,6 +11649,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         defer {
             orchestraWorkerRunTasks[workerID] = nil
             orchestraWorkerScopes[workerID] = nil
+            orchestraWorkerChannels[workerID] = nil
             orchestraQueuedWorkers.remove(workerID)
         }
         guard await acquireOrchestraWorkerSlot() else {
@@ -11647,10 +11667,14 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 workerID: workerID, message: "Worker could not resume: \(error)")
             return
         }
+        // Same background-wait rule as a fresh worker: a recovered turn that arms a watch is still
+        // mid-answer, so follow it rather than report the pause as its result.
         await withTaskCancellationHandler {
-            await controller.join()
+            _ = await controller.joinSettled {
+                await coordinator.setMonitoring(workerID: workerID, true)
+            }
         } onCancel: {
-            Task { await controller.interrupt() }
+            Task { await controller.cancelWorkerRun() }
         }
         let snapshot = await controller.snapshot
         let events = await controller.transcriptSoFar().filter { $0.seq > baselineSeq }
@@ -11734,10 +11758,14 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         await controller.start(prompt: AgentInput(text: prompt))
         // Block until the worker's turn ends. If the parent's run ends first, our handler task is
         // cancelled — interrupt the worker rather than run on for a report nobody will read.
+        //
+        // A turn that ends with a `nucleic_monitor` watch armed doesn't end the wait: the worker
+        // stopped to be re-invoked when the watch fires, so its answer is still being written. This
+        // call returns what the worker means to say, not the pause it took to say it.
         await withTaskCancellationHandler {
-            await controller.join()
+            _ = await controller.joinSettled()
         } onCancel: {
-            Task { await controller.interrupt() }
+            Task { await controller.cancelWorkerRun() }
         }
         let snapshot = await controller.snapshot
         let events = await controller.transcriptSoFar()
@@ -20600,6 +20628,11 @@ extension AppStore: SyncHostBridge {
         { [weak self] description, event in
             guard let self, let controller = self.controllers[sessionID] else { return }
             let header = "[Monitor: \(description)]"
+            // A spawned worker parked on its watch is *monitoring* to its supervisor; the watch
+            // firing puts it back to work, so move it off that state before the turn starts. Harmless
+            // for anything else — the map only holds live spawned workers.
+            await self.orchestraWorkerChannels[sessionID]?
+                .setMonitoring(workerID: sessionID, false)
             await controller.note("\(header)\n\(event)", icon: "binoculars")
             try? await controller.sendInput(
                 AgentInput(text: "\(header)\n\(event)"), echoToTranscript: false)

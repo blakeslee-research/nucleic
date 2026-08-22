@@ -757,12 +757,6 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// spawner is temporarily unavailable, so the mode fails closed) and for a Control-project run
     /// with the blocking worker spawner.
     private var blockNativeSubagentSpawns = false
-    /// When set, every monitor tool — the provider-native `Monitor` and `nucleic_monitor` — is
-    /// refused for this run. True for a machine-spawned worker, which owns a single autonomous turn
-    /// and so has no later turn a watch could wake; it must block inside its turn instead. The tool
-    /// is also withheld from the advertised set, so this is the defense-in-depth half of
-    /// ``MonitorToolPolicy`` for a worker that calls it from memory anyway.
-    private var blockMonitorTools = false
     /// Set once the user picks "Allow for this session" on a `host_exec` prompt, so further host
     /// commands this session run without re-prompting (HOST_EXEC). Auto-approve never sets this —
     /// only an explicit user choice does. Persists across turns (actor lives for the session).
@@ -1212,12 +1206,10 @@ public actor ClaudeCodeBackend: AgentBackend {
         }
         // Monitor bridge: `nucleic_monitor` — arm a background watch whose output re-invokes this
         // session as fresh turns (the working replacement for the blocked provider-native `Monitor`).
-        // Present whenever the host wired an event sink AND this run is not a machine-spawned worker
-        // — a worker has no later turn for a watch to wake and must block inside its own turn
-        // instead (``MonitorToolPolicy``). Capture how to spawn the watch in the same environment as
-        // the agent's Bash tool (its container when sandboxed, else the host worktree) —
-        // `activeContainerName` is already resolved (the container was brought up before this).
-        if MonitorToolPolicy.monitorAvailable(to: run), let sink = run.monitorEventSink {
+        // Present whenever the host wired an event sink. Capture how to spawn the watch in the same
+        // environment as the agent's Bash tool (its container when sandboxed, else the host worktree)
+        // — `activeContainerName` is already resolved (the container was brought up before this).
+        if let sink = run.monitorEventSink {
             monitorEventSink = sink
             monitorSpawnContext = MonitorSpawnContext(
                 containerName: activeContainerName,
@@ -1517,7 +1509,6 @@ public actor ClaudeCodeBackend: AgentBackend {
         self.reportedBackgroundWaitCutoff = false
         self.autoApprove = run.autoApprove
         self.blockNativeSubagentSpawns = NativeSubagentPolicy.applies(to: run)
-        self.blockMonitorTools = MonitorToolPolicy.isManagedWorker(run)
 
         do {
             // 0. Resolve the approval server for this run. Sessions that share a Nucleic Control
@@ -1851,11 +1842,9 @@ public actor ClaudeCodeBackend: AgentBackend {
                 allowedTools.append(MCPApprovalServer.qualifiedPullRequestReviewToolName)
             }
             // Pre-allow `nucleic_monitor` so an arm request reaches our handler directly (it only
-            // starts a benign, agent-chosen watch; the handler is the sole gate). Gated on the same
-            // condition as the single registration above, so the advertised set and the allowlist
-            // can never disagree — a worker gets neither. Re-applied each turn since the CLI doesn't
-            // persist `--allowedTools` across `--resume`.
-            if MonitorToolPolicy.monitorAvailable(to: run) {
+            // starts a benign, agent-chosen watch; the handler is the sole gate). Re-applied each
+            // turn since the CLI doesn't persist `--allowedTools` across `--resume`.
+            if run.monitorEventSink != nil {
                 allowedTools.append(MCPApprovalServer.qualifiedMonitorToolName)
             }
             if !allowedTools.isEmpty {
@@ -2521,15 +2510,6 @@ public actor ClaudeCodeBackend: AgentBackend {
             return .deny(message: denial)
         }
 
-        // A machine-spawned worker gets no background watch at all — native or Nucleic's. Its single
-        // autonomous turn ends with its report going to the supervisor, so nothing reads a later
-        // wake; a worker that must wait has to block inside the turn (``MonitorToolPolicy``). Ahead
-        // of the steer-to-`nucleic_monitor` denial below, which would be the wrong advice here, and
-        // ahead of the always-rule cache and Auto so neither can wave a monitor through.
-        if blockMonitorTools, MonitorToolPolicy.isMonitorTool(call.toolName) {
-            return .deny(message: MonitorToolPolicy.workerDenial)
-        }
-
         // Block the provider-native `Monitor` tool. It can't work under Nucleic's single-shot turn
         // model: each turn is one foreground `claude -p` process that exits at end of turn, so there
         // is no harness loop to re-invoke the agent when a monitor fires — and because Nucleic pins
@@ -2537,7 +2517,7 @@ public actor ClaudeCodeBackend: AgentBackend {
         // would hang the turn forever at wind-down. Steer to `nucleic_monitor`, whose watch the host
         // owns across turns and delivers as fresh turns. Fall back to foreground-wait guidance if the
         // replacement isn't wired for this session.
-        if call.toolName == MonitorToolPolicy.nativeMonitorToolName {
+        if call.toolName == "Monitor" {
             if monitorEventSink != nil {
                 return .deny(message:
                     "The native Monitor tool doesn't work here: this environment runs each turn as a "

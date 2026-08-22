@@ -4267,16 +4267,7 @@ public actor MCPApprovalServer {
 
             case Self.monitorToolName:
                 guard let monitorHandler = monitorHandlers[token] else {
-                    // Unregistered means the tool was never advertised for this session — either no
-                    // event sink, or this run is a machine-spawned worker (``MonitorToolPolicy``).
-                    // Both leave the caller with the same recourse, so say it rather than letting a
-                    // bare "not available" read as a transient failure worth retrying.
-                    return toolResult(
-                        id: id,
-                        text: "Monitoring may not be used in this session. If you must wait for "
-                            + "something, block on it inside this turn — a foreground command that "
-                            + "exits when the condition is met — rather than ending your turn "
-                            + "expecting to be woken up.")
+                    return toolResult(id: id, text: "Monitoring is not available in this session.")
                 }
                 let ws = arguments?["ws"]
                 let call = MonitorCall(

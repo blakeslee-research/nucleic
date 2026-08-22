@@ -187,26 +187,43 @@ The coordinator's in-memory always-rules are consulted *before* surfacing: a mat
 emitting `approvalRequested` to humans (matching the normalized "always allow" semantics even
 where the CLI re-asks every time).
 
-### 5.1 Tools withheld from machine-spawned workers
+---
 
-`RunSpec.orchestraAskSupervisorHandler` is the run's worker marker — the app injects it iff the
-session was spawned by another session, covering both Orchestra workers and the blocking
-`nucleic_worker` spawner an ordinary chat uses. Two capabilities are keyed off it, both because a
-worker owns exactly *one* autonomous turn with no human reading its chat:
+## 5.1 Worker turn boundaries vs. monitor mode
 
-- `nucleic_ask_user` is replaced by `nucleic_ask_supervisor` (there is no user to ask).
-- **Background watches are withheld entirely** (`MonitorToolPolicy`). A watch is a promise to wake
-  the session in a *later* turn, but a worker's final message is delivered to its supervisor as its
-  report the moment the turn ends — a watch armed there fires into a chat nobody is waiting on,
-  after the worker has already answered. So `nucleic_monitor` is neither registered, advertised, nor
-  pre-allowed for a worker, and `ClaudeCodeBackend.handleApprovalCall` refuses the provider-native
-  `Monitor` *and* either spelling of `nucleic_monitor` ahead of the always-rule cache and Auto, with
-  a message telling the worker to **block inside its turn** instead of ending it. The tool is
-  withheld rather than left as a trap; the approval-time refusal is defense in depth for a worker
-  that calls it from memory anyway.
+A spawned Orchestra worker runs **one turn**, and its supervisor's `nucleic_worker` /
+`nucleic_supervise` call is parked on that turn's end. `nucleic_monitor` breaks the equivalence
+between "turn ended" and "worker reported": a worker that arms a watch ends its turn *in order to*
+be re-invoked when the watch fires, so the answer it was asked for lands in a later turn.
 
-Both follow the same rule: never advertise a tool the run was not registered for, and never leave a
-run holding a capability whose contract its lifecycle can't honor.
+The signal is already carried end-to-end — the backend sets `RunFinished.waitingOnBackground` from
+its armed-monitor set, which becomes `TurnDisposition.waitingBackground` on the session. Worker
+plumbing reads it in three places so no surface can call such a worker done:
+
+1. **The join.** `SessionController.joinSettled(onBackgroundWait:)` — used by all three worker
+   runners in place of `join()` — loops while the turn it just observed ended with a watch armed,
+   waiting for the next turn end instead of returning. Only a turn that ends with nothing armed
+   settles it. Two edges release the loop rather than park forever: `stopBackgroundWatches()` (the
+   user pressed stop, so no turn is coming) and `cancelWorkerRun()` (the supervisor's own run ended,
+   which also tears the watches down).
+2. **The supervisor's view.** `OrchestraWorkerCoordinator` carries a third worker state,
+   `monitoring`, between `running` and `done`. It counts as outstanding everywhere `running` does —
+   `runningCount()`, `isBatchComplete`, sequence advancement — and `nucleic_supervise` additionally
+   reports `remaining_monitoring` with a note, so a supervisor is told *why* nothing is landing
+   rather than inferring silence. `AppStore.orchestraWorkerChannels` (worker-keyed) lets the monitor
+   event sink clear the flag the moment a watch fires and the worker goes back to work.
+3. **The UI.** `WorkerRunState.monitoring` (from `.awaitingInput`/`.finished` +
+   `.waitingBackground`) reads "Monitoring", keeps the orchestra gold, and is **not** `isSettled` —
+   so the Workers panel, the transcript's plan card, and the composer's working bar all keep the
+   worker in flight.
+
+The failure this replaces: a worker parked on a watch was `.awaitingInput`, which the worker
+vocabulary mapped straight to Done. The supervisor was told the work had landed before it had, and
+a sequence started its next step on a report that did not exist.
+
+A *bounded* watch cannot strand a worker: when it exits, stalls, or is shut down it delivers a
+closing notice through the sink, which is a turn that ends with nothing armed. Only
+`persistent: true` parks indefinitely, which is what it is for.
 
 ---
 

@@ -178,54 +178,6 @@ struct OrchestrationModeTests {
         #expect(NativeSubagentPolicy.grokLaunchArguments(for: run).isEmpty)
     }
 
-    // MARK: - Monitor availability
-
-    /// A machine-spawned worker owns one autonomous turn, so a background watch has no later turn to
-    /// wake: `nucleic_monitor` is withheld from it even though the app wires the sink for every
-    /// session, and the refusal points at blocking inside the turn.
-    @Test func machineSpawnedWorkersGetNoBackgroundWatch() {
-        let sink: MonitorEventSink = { _, _ in }
-        let worker = RunSpec(
-            sessionID: SessionID(rawValue: "orchestra-worker"), worktree: "/repo",
-            prompt: AgentInput(parts: []),
-            orchestraAskSupervisorHandler: { _ in .unavailable(message: "n/a") },
-            monitorEventSink: sink)
-
-        #expect(MonitorToolPolicy.isManagedWorker(worker))
-        #expect(!MonitorToolPolicy.monitorAvailable(to: worker))
-
-        let denial = MonitorToolPolicy.workerDenial
-        #expect(denial.contains("may not be used in your current context"))
-        #expect(denial.contains("BLOCK on it inside this turn"))
-
-        // Both the native tool and either spelling of the Nucleic one are caught, since an
-        // unadvertised MCP tool a worker calls from memory still reaches the permission path.
-        #expect(MonitorToolPolicy.isMonitorTool("Monitor"))
-        #expect(MonitorToolPolicy.isMonitorTool("nucleic_monitor"))
-        #expect(MonitorToolPolicy.isMonitorTool("mcp__nucleic__nucleic_monitor"))
-        #expect(!MonitorToolPolicy.isMonitorTool("Bash"))
-    }
-
-    /// The supervisor is an ordinary user-facing chat: it keeps its watch, and so does a plain chat.
-    /// Only the absence of a sink takes it away.
-    @Test func supervisorsAndOrdinaryChatsKeepTheirBackgroundWatch() {
-        let sink: MonitorEventSink = { _, _ in }
-        let supervisor = RunSpec(
-            sessionID: SessionID(rawValue: "orchestra-supervisor"), worktree: "/repo",
-            prompt: AgentInput(parts: []), orchestraActive: true, monitorEventSink: sink)
-        let ordinary = RunSpec(
-            sessionID: SessionID(rawValue: "ordinary"), worktree: "/repo",
-            prompt: AgentInput(parts: []), monitorEventSink: sink)
-        let unwired = RunSpec(
-            sessionID: SessionID(rawValue: "unwired"), worktree: "/repo",
-            prompt: AgentInput(parts: []))
-
-        #expect(!MonitorToolPolicy.isManagedWorker(supervisor))
-        #expect(MonitorToolPolicy.monitorAvailable(to: supervisor))
-        #expect(MonitorToolPolicy.monitorAvailable(to: ordinary))
-        #expect(!MonitorToolPolicy.monitorAvailable(to: unwired))
-    }
-
     // MARK: - Unattended hang policy
 
     /// Both Orchestra sides run with no one watching their transcript, so a confirmed-hung host
