@@ -1,8 +1,10 @@
 # Hydrangea SDK — Architecture & Migration Design
 
-Status: APPROVED working design — decisions 1–23 approved 2026-08-12; amendments and open-question resolutions through 2026-08-14 approved by owner. API surfaces in §3 are sketches, not frozen signatures.
+Status: APPROVED working design — decisions 1–23 approved 2026-08-12; amendments and open-question resolutions through 2026-08-22 approved by owner. API surfaces in §3 are sketches, not frozen signatures. Two things in this document are still genuinely undecided: the `carbon/` store-directory rename (the second REVIEW in §7.1, phase-9 work — every other REVIEW block carries its resolution inline), and licensing (§8.1, the last item in §9's open-questions list). Per-phase execution status is recorded in the phase that carries it.
 
-This document specifies how the `hydrangea/` package grows from today's extracted foundation (protocol + durability + continuity, 432 tests green on Linux) into the complete Hydrangea SDK: the single in-process library that owns the mesh runtime, durability, continuity, transfer, mirroring, dispatch, identity, and — eventually — the cloud services and a standalone daemon. Nucleic (the app) keeps the GUI and agent-backend integration and consumes the SDK like any other client.
+This document specifies how the `hydrangea/` package grows into the complete Hydrangea SDK: the single in-process library that owns the mesh runtime, durability, continuity, transfer, mirroring, dispatch, identity, and — eventually — the cloud services and a standalone daemon. Nucleic (the app) keeps the GUI and agent-backend integration and consumes the SDK like any other client.
+
+It was written against the phase-0 foundation (protocol + durability + continuity, 432 tests green on Linux) and is no longer describing a future for most of that: the package now ships eight modules — `HydrangeaProtocol`, `HydrangeaCore`, `HydrangeaContinuity`, `HydrangeaMesh`, `HydrangeaMirror`, `HydrangeaNode`, `HydrangeaTailnet`, `HydrangeaTransfer` — with 810 tests green on Linux. Read the phase table in §9 as a mix of shipped and pending work, not a plan; during the parallel period the monorepo keeps byte-convergent twins of the moved files (`tools/hydrangea-convergence/check.py`), and `hydrangea/` is authoritative for anything that has moved.
 
 ## Contents
 
