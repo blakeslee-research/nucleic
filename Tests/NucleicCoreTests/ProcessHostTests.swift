@@ -161,12 +161,15 @@ import Testing
 
     /// Claude Code 2.1.236+ can inject a server-configured batching reminder after tool results. The
     /// Fable-specific reminder asks the model to "privately list" its next steps, which Fable then
-    /// rejects as reasoning extraction. An explicitly present empty override disables that hidden
-    /// attachment without changing models or enabling fallback routing.
+    /// rejects as reasoning extraction. Claude's resolver recognizes `0` as boolean false; keeping
+    /// the sentinel non-empty also ensures process-launch layers cannot discard it as an empty env
+    /// entry. This disables the attachment without changing models or enabling fallback routing.
     @Test func fableConflictingBatchingReminderIsDisabled() {
         #expect(Set(ClaudeCodeBackend.batchingReminderEnv.keys) == ["CLAUDE_CODE_TOASTY_THIMBLE"])
-        #expect(ClaudeCodeBackend.batchingReminderEnv["CLAUDE_CODE_TOASTY_THIMBLE"] == "")
-        #expect(ClaudeCodeBackend.pinnedChildEnv["CLAUDE_CODE_TOASTY_THIMBLE"] == "")
+        let override = ClaudeCodeBackend.batchingReminderEnv["CLAUDE_CODE_TOASTY_THIMBLE"]
+        #expect(override == "0")
+        #expect(override?.isEmpty == false)
+        #expect(ClaudeCodeBackend.pinnedChildEnv["CLAUDE_CODE_TOASTY_THIMBLE"] == "0")
     }
 
     /// The background-wait cutoff detector matches the CLI's actual warning (so the loss is surfaced)
