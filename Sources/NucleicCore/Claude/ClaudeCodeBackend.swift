@@ -621,13 +621,16 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// `nucleic_supervise` response is a tool result, but neither Orchestra's prompt nor the tool
     /// payload contains that instruction — the CLI adds it after receiving the payload.
     ///
-    /// In 2.1.236–2.1.239, defining `CLAUDE_CODE_TOASTY_THIMBLE` to an empty value makes the CLI's
-    /// reminder resolver return no reminder and suppresses the attachment. Pin the empty override on
-    /// every Nucleic-launched Claude process so a server-side client-data assignment cannot inject an
-    /// instruction that the selected model refuses. This preserves the requested Fable model; it is
-    /// not fallback routing. An explicit ``RunSpec/extraEnv`` still wins for diagnostics.
+    /// In Claude Code 2.1.236+ (verified through 2.1.241), the resolver treats `0` as an explicit
+    /// boolean-false override and returns no reminder. Keep this value non-empty: an earlier empty
+    /// override was present in Nucleic's launch dictionary but was not reliable across real container
+    /// process launches, and a fresh Fable session consequently received the reminder again. Pin the
+    /// non-empty override on every Nucleic-launched Claude process so a server-side client-data
+    /// assignment cannot inject an instruction that the selected model refuses. This preserves the
+    /// requested Fable model; it is not fallback routing. An explicit ``RunSpec/extraEnv`` still wins
+    /// for diagnostics.
     static let batchingReminderEnv: [String: String] = [
-        "CLAUDE_CODE_TOASTY_THIMBLE": "",
+        "CLAUDE_CODE_TOASTY_THIMBLE": "0",
     ]
 
     /// The full environment pinned onto every spawned `claude` (host spawn or container exec): the MCP
