@@ -1666,6 +1666,39 @@ naming `carbon` directly. `HydrangeaCryptoFloor.raised` and
 unchanged; both sides of each are covered by tests (17 new across the two suites) and the
 convergence gate is clean at 278 files.
 
+**Local dual-read/dual-write slice (executed 2026-08-24, activation deliberately not started).**
+Step 1's three local spelling migrations now ship dark behind independent compile-time switches.
+`HydrangeaProjectKeyServiceMigration` can enumerate the frozen `nucleic.carbon.projectKey` service,
+copy each account into the current service without removing the source, verify both services
+byte-for-byte, and write legacy-first to both; the Security adapter remains Darwin-only while the
+coordinator and its failure paths are proven on Linux through an injected store. Recovery prefers
+the current service only for accounts whose copy has passed byte-verification, and every
+prepare/recover/escrow span is serialized under a per-account operation lock — the adversarial
+review found a stale preparation snapshot able to race an escrow and overwrite an advanced legacy
+item, so enumeration now discovers account names only and legacy is re-read under that lock; a
+failed read against the current service clears the account's verified mark and leaves it
+legacy-only. `HydrangeaSnapshotter` can transactionally maintain or delete both carbon- and
+hydrangea-spelled anchor refs and can select `nucleic-hydrangea-index` while cleaning the obsolete
+scratch file, but its resolver is deliberately *legacy-authoritative* rather than
+current-then-legacy: the same review showed a current-first read could resurrect a snapshot that a
+kill-switch-down window had staled or deleted, so the carbon ref wins when present, a
+hydrangea-only ref is treated as untrusted residue and resolves to nil, and a code comment marks
+the future carbon-ref retirement as the point where new-then-old ordering becomes correct. This
+matches step 3's "legacy-authoritative recovery active".
+`HydrangeaProjectKeyServiceMigration.newServiceActivated`,
+`HydrangeaSnapshotRefMigration.dualMaintenanceActivated`, and
+`HydrangeaScratchIndexMigration.newNameActivated` are all `false`, so production still touches
+exactly the v1 Keychain items, refs, and scratch filename, and the dormant behavior is
+byte-identical to before; the post-flip behavior is covered through explicit activation overrides.
+The Linux suite went from 826 to 851 tests across 100 suites, the convergence gate is 278 PASS / 0
+DRIFT, and both ABI corpora are byte-unchanged. No production path currently reads anchor refs, and
+`dropAnchorRefs` still has no production archive caller; this slice completes the compatibility
+machinery without introducing either new field behavior. If the ref switch is lowered after an
+activated trial, hydrangea-spelled refs may remain as inert GC anchors and reconverge on the next
+activated touch. With this slice, every code clause of step 1 carries an executed record, leaving
+the release-channel fleet decode gate as the only outstanding step-1/step-2 item before step 3's
+emit flip.
+
 ### 7.5 Rollback stance
 
 Every activation is individually reversible: decode-both stays, old Keychain entries and old

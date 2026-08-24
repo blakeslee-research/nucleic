@@ -113,6 +113,23 @@ struct HydrangeaSnapshotRestoreTests {
         return id
     }
 
+    private func anchorRef(
+        current: Bool, sessionID: String, leaf: HydrangeaAnchorRefLeaf
+    ) -> String {
+        "refs/nucleic/\(current ? "hydrangea" : "carbon")/\(sessionID)/\(leaf.rawValue)"
+    }
+
+    private func refValue(_ ref: String, in repoPath: String, git: GitRunner) async throws
+        -> String?
+    {
+        let result = try await git.run(["rev-parse", "--verify", "--quiet", ref], in: repoPath)
+        if result.ok { return result.stdout.trimmingCharacters(in: .whitespacesAndNewlines) }
+        if result.status == 1 { return nil }
+        throw GitError.commandFailed(
+            command: "git rev-parse --verify --quiet \(ref)", status: result.status,
+            stderr: result.stderr)
+    }
+
     /// A receiver that holds ONLY origin's objects (single-branch clone of main) — restoring
     /// here is the honest device-died scenario AND proves the thin packs complete (§16).
     private func cloneReceiver(_ f: Fixture) async throws {
@@ -234,6 +251,265 @@ struct HydrangeaSnapshotRestoreTests {
         // Archive drops the scratch index along with the anchor refs.
         await snapshotter.dropAnchorRefs(sessionID: ctx.sessionID, repoPath: f.sessionWT)
         #expect(!FileManager.default.fileExists(atPath: scratch))
+    }
+
+    // MARK: - Dormant local-ABI spelling migrations
+
+    @Test func localABISwitchesStartDown() {
+        #expect(HydrangeaProjectKeyServiceMigration.newServiceActivated == false)
+        #expect(HydrangeaSnapshotRefMigration.dualMaintenanceActivated == false)
+        #expect(HydrangeaScratchIndexMigration.newNameActivated == false)
+    }
+
+    @Test func dormantSnapshotUsesOnlyFrozenRefsAndScratchName() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
+        let (baseSHA, ctx) = try await populateSession(f)
+        let legacyWT = anchorRef(current: false, sessionID: ctx.sessionID, leaf: .wt)
+        let legacyIDX = anchorRef(current: false, sessionID: ctx.sessionID, leaf: .idx)
+        let currentWT = anchorRef(current: true, sessionID: ctx.sessionID, leaf: .wt)
+        let currentIDX = anchorRef(current: true, sessionID: ctx.sessionID, leaf: .idx)
+        try await f.sh(["update-ref", currentWT, baseSHA], in: f.sessionWT)
+
+        _ = try await produce(f, ctx, baseSHA: baseSHA, snapshotter: snapshotter)
+        let gitDir = try await f.sh(["rev-parse", "--absolute-git-dir"], in: f.sessionWT)
+        let legacyScratch = (gitDir as NSString).appendingPathComponent("nucleic-carbon-index")
+        let currentScratch = (gitDir as NSString).appendingPathComponent(
+            "nucleic-hydrangea-index")
+
+        #expect(try await refValue(legacyWT, in: f.sessionWT, git: f.git) != nil)
+        #expect(try await refValue(legacyIDX, in: f.sessionWT, git: f.git) != nil)
+        #expect(try await refValue(currentWT, in: f.sessionWT, git: f.git) == baseSHA)
+        #expect(try await refValue(currentIDX, in: f.sessionWT, git: f.git) == nil)
+        #expect(FileManager.default.fileExists(atPath: legacyScratch))
+        #expect(FileManager.default.fileExists(atPath: currentScratch) == false)
+
+        await snapshotter.dropAnchorRefs(sessionID: ctx.sessionID, repoPath: f.sessionWT)
+        #expect(try await refValue(legacyWT, in: f.sessionWT, git: f.git) == nil)
+        #expect(try await refValue(legacyIDX, in: f.sessionWT, git: f.git) == nil)
+        #expect(try await refValue(currentWT, in: f.sessionWT, git: f.git) == baseSHA)
+    }
+
+    @Test func activatedSnapshotMaintainsBothRefSpellingsOnEveryUpdate() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let snapshotter = HydrangeaSnapshotter(
+            store: store, keyProvider: { [key] _ in key },
+            dualRefMaintenanceActivated: true)
+        let (baseSHA, ctx) = try await populateSession(f)
+        let legacyWT = anchorRef(current: false, sessionID: ctx.sessionID, leaf: .wt)
+        let legacyIDX = anchorRef(current: false, sessionID: ctx.sessionID, leaf: .idx)
+        let currentWT = anchorRef(current: true, sessionID: ctx.sessionID, leaf: .wt)
+        let currentIDX = anchorRef(current: true, sessionID: ctx.sessionID, leaf: .idx)
+
+        _ = try await produce(f, ctx, baseSHA: baseSHA, snapshotter: snapshotter)
+        let firstWT = try #require(
+            try await refValue(legacyWT, in: f.sessionWT, git: f.git))
+        #expect(try await refValue(currentWT, in: f.sessionWT, git: f.git) == firstWT)
+        #expect(
+            try await refValue(currentIDX, in: f.sessionWT, git: f.git)
+                == refValue(legacyIDX, in: f.sessionWT, git: f.git))
+
+        try f.write("README.md", "dual ref second tick\n", in: f.sessionWT)
+        guard case .snapshotted = try await snapshotter.snapshotWorktree(ctx) else {
+            Issue.record("expected activated second snapshot")
+            return
+        }
+        let secondWT = try #require(
+            try await refValue(legacyWT, in: f.sessionWT, git: f.git))
+        #expect(secondWT != firstWT)
+        #expect(try await refValue(currentWT, in: f.sessionWT, git: f.git) == secondWT)
+        #expect(
+            try await refValue(currentIDX, in: f.sessionWT, git: f.git)
+                == refValue(legacyIDX, in: f.sessionWT, git: f.git))
+    }
+
+    @Test func activatedDropDeletesBothRefSpellings() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let snapshotter = HydrangeaSnapshotter(
+            store: store, keyProvider: { [key] _ in key },
+            dualRefMaintenanceActivated: true)
+        let (baseSHA, ctx) = try await populateSession(f)
+        _ = try await produce(f, ctx, baseSHA: baseSHA, snapshotter: snapshotter)
+
+        await snapshotter.dropAnchorRefs(sessionID: ctx.sessionID, repoPath: f.sessionWT)
+
+        for current in [false, true] {
+            for leaf in HydrangeaAnchorRefLeaf.allCases {
+                #expect(try await refValue(
+                    anchorRef(current: current, sessionID: ctx.sessionID, leaf: leaf),
+                    in: f.sessionWT, git: f.git) == nil)
+            }
+        }
+    }
+
+    @Test func reactivatedRefResolverKeepsLegacyAuthoritativeAfterDownWindowUpdate()
+        async throws
+    {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let active = HydrangeaSnapshotter(
+            store: store, keyProvider: { [key] _ in key },
+            dualRefMaintenanceActivated: true)
+        let (baseSHA, ctx) = try await populateSession(f)
+        let legacyWT = anchorRef(current: false, sessionID: ctx.sessionID, leaf: .wt)
+        let currentWT = anchorRef(current: true, sessionID: ctx.sessionID, leaf: .wt)
+
+        _ = try await produce(f, ctx, baseSHA: baseSHA, snapshotter: active)
+        let activatedCommit = try #require(
+            try await refValue(currentWT, in: f.sessionWT, git: f.git))
+        #expect(try await refValue(legacyWT, in: f.sessionWT, git: f.git) == activatedCommit)
+
+        let dormant = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
+        try f.write("README.md", "down-window legacy update\n", in: f.sessionWT)
+        guard case .snapshotted = try await dormant.snapshotWorktree(ctx) else {
+            Issue.record("expected dormant snapshot")
+            return
+        }
+        let legacyAdvanced = try #require(
+            try await refValue(legacyWT, in: f.sessionWT, git: f.git))
+        #expect(legacyAdvanced != activatedCommit)
+        #expect(try await refValue(currentWT, in: f.sessionWT, git: f.git) == activatedCommit)
+        #expect(try await active.anchorCommit(
+            sessionID: ctx.sessionID, leaf: .wt, repoPath: f.sessionWT) == legacyAdvanced)
+    }
+
+    @Test func reactivatedRefResolverDoesNotResurrectAfterDownWindowDeletion() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let active = HydrangeaSnapshotter(
+            store: store, keyProvider: { [key] _ in key },
+            dualRefMaintenanceActivated: true)
+        let (baseSHA, ctx) = try await populateSession(f)
+        let legacyWT = anchorRef(current: false, sessionID: ctx.sessionID, leaf: .wt)
+        let currentWT = anchorRef(current: true, sessionID: ctx.sessionID, leaf: .wt)
+        _ = try await produce(f, ctx, baseSHA: baseSHA, snapshotter: active)
+        let activatedCommit = try #require(
+            try await refValue(currentWT, in: f.sessionWT, git: f.git))
+
+        let dormant = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
+        await dormant.dropAnchorRefs(sessionID: ctx.sessionID, repoPath: f.sessionWT)
+
+        #expect(try await refValue(legacyWT, in: f.sessionWT, git: f.git) == nil)
+        #expect(try await refValue(currentWT, in: f.sessionWT, git: f.git) == activatedCommit)
+        #expect(try await active.anchorCommit(
+            sessionID: ctx.sessionID, leaf: .wt, repoPath: f.sessionWT) == nil)
+    }
+
+    @Test func refRollbackResidueIsIgnoredDownAndReconvergesOnNextActivatedTouch() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let dormant = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
+        let (baseSHA, ctx) = try await populateSession(f)
+        let legacyWT = anchorRef(current: false, sessionID: ctx.sessionID, leaf: .wt)
+        let currentWT = anchorRef(current: true, sessionID: ctx.sessionID, leaf: .wt)
+        try await f.sh(["update-ref", currentWT, baseSHA], in: f.sessionWT)
+
+        _ = try await produce(f, ctx, baseSHA: baseSHA, snapshotter: dormant)
+        let dormantCommit = try #require(
+            try await refValue(legacyWT, in: f.sessionWT, git: f.git))
+        #expect(try await refValue(currentWT, in: f.sessionWT, git: f.git) == baseSHA)
+        #expect(try await dormant.anchorCommit(
+            sessionID: ctx.sessionID, leaf: .wt, repoPath: f.sessionWT) == dormantCommit)
+
+        let active = HydrangeaSnapshotter(
+            store: store, keyProvider: { [key] _ in key },
+            dualRefMaintenanceActivated: true)
+        try f.write("README.md", "reactivated ref touch\n", in: f.sessionWT)
+        guard case .snapshotted = try await active.snapshotWorktree(ctx) else {
+            Issue.record("expected reactivated snapshot")
+            return
+        }
+        let reconciled = try #require(
+            try await refValue(legacyWT, in: f.sessionWT, git: f.git))
+        #expect(reconciled != dormantCommit)
+        #expect(try await refValue(currentWT, in: f.sessionWT, git: f.git) == reconciled)
+    }
+
+    @Test func activatedScratchIndexUsesNewNameAndCleansLegacy() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let snapshotter = HydrangeaSnapshotter(
+            store: store, keyProvider: { [key] _ in key },
+            newScratchIndexNameActivated: true)
+        let (baseSHA, ctx) = try await populateSession(f)
+        let gitDir = try await f.sh(["rev-parse", "--absolute-git-dir"], in: f.sessionWT)
+        let legacy = (gitDir as NSString).appendingPathComponent("nucleic-carbon-index")
+        let current = (gitDir as NSString).appendingPathComponent("nucleic-hydrangea-index")
+        _ = FileManager.default.createFile(atPath: legacy, contents: Data("old".utf8))
+        _ = FileManager.default.createFile(atPath: legacy + ".lock", contents: Data())
+
+        _ = try await produce(f, ctx, baseSHA: baseSHA, snapshotter: snapshotter)
+
+        #expect(FileManager.default.fileExists(atPath: legacy) == false)
+        #expect(FileManager.default.fileExists(atPath: legacy + ".lock") == false)
+        #expect(FileManager.default.fileExists(atPath: current))
+        _ = FileManager.default.createFile(atPath: legacy, contents: Data())
+        _ = FileManager.default.createFile(atPath: legacy + ".lock", contents: Data())
+        _ = FileManager.default.createFile(atPath: current + ".lock", contents: Data())
+
+        await snapshotter.dropAnchorRefs(sessionID: ctx.sessionID, repoPath: f.sessionWT)
+        for path in [legacy, legacy + ".lock", current, current + ".lock"] {
+            #expect(FileManager.default.fileExists(atPath: path) == false)
+        }
+    }
+
+    @Test func refAndScratchActivationsAreIndependent() async throws {
+        let refsFixture = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: refsFixture.root) }
+        let refsStore = makeStore(refsFixture)
+        let refsSnapshotter = HydrangeaSnapshotter(
+            store: refsStore, keyProvider: { [key] _ in key },
+            dualRefMaintenanceActivated: true,
+            newScratchIndexNameActivated: false)
+        let (refsBase, refsContext) = try await populateSession(refsFixture)
+        _ = try await produce(
+            refsFixture, refsContext, baseSHA: refsBase, snapshotter: refsSnapshotter)
+        let refsGitDir = try await refsFixture.sh(
+            ["rev-parse", "--absolute-git-dir"], in: refsFixture.sessionWT)
+        #expect(try await refValue(
+            anchorRef(current: true, sessionID: refsContext.sessionID, leaf: .wt),
+            in: refsFixture.sessionWT, git: refsFixture.git) != nil)
+        #expect(FileManager.default.fileExists(
+            atPath: (refsGitDir as NSString).appendingPathComponent("nucleic-carbon-index")))
+        #expect(FileManager.default.fileExists(
+            atPath: (refsGitDir as NSString).appendingPathComponent(
+                "nucleic-hydrangea-index")) == false)
+
+        let scratchFixture = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: scratchFixture.root) }
+        let scratchStore = makeStore(scratchFixture)
+        let scratchSnapshotter = HydrangeaSnapshotter(
+            store: scratchStore, keyProvider: { [key] _ in key },
+            dualRefMaintenanceActivated: false,
+            newScratchIndexNameActivated: true)
+        let (scratchBase, scratchContext) = try await populateSession(scratchFixture)
+        _ = try await produce(
+            scratchFixture, scratchContext, baseSHA: scratchBase,
+            snapshotter: scratchSnapshotter)
+        let scratchGitDir = try await scratchFixture.sh(
+            ["rev-parse", "--absolute-git-dir"], in: scratchFixture.sessionWT)
+        #expect(try await refValue(
+            anchorRef(current: false, sessionID: scratchContext.sessionID, leaf: .wt),
+            in: scratchFixture.sessionWT, git: scratchFixture.git) != nil)
+        #expect(try await refValue(
+            anchorRef(current: true, sessionID: scratchContext.sessionID, leaf: .wt),
+            in: scratchFixture.sessionWT, git: scratchFixture.git) == nil)
+        #expect(FileManager.default.fileExists(
+            atPath: (scratchGitDir as NSString).appendingPathComponent(
+                "nucleic-hydrangea-index")))
+        #expect(FileManager.default.fileExists(
+            atPath: (scratchGitDir as NSString).appendingPathComponent(
+                "nucleic-carbon-index")) == false)
     }
 
     @Test func hiddenAnchorRefsSurviveGC() async throws {

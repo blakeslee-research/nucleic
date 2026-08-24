@@ -262,6 +262,271 @@ public enum HydrangeaCryptoFloor {
     public static let capabilityKey = "canOpenSealedV2"
 }
 
+/// Dormant local-ABI migration from the frozen Carbon Keychain service spelling. The
+/// coordinator is platform-neutral so every ordering and failure path is testable on Linux;
+/// only the Security adapter below knows how the items are actually stored.
+public enum HydrangeaProjectKeyServiceMigration {
+    /// Flipped by the SDK cutover, not by runtime configuration. While false, no current-service
+    /// query or migration pass is started and the legacy Keychain code below remains the path.
+    public static let newServiceActivated = false
+
+    struct Item: Sendable, Equatable {
+        let account: String
+        let data: Data
+    }
+
+    struct Store: @unchecked Sendable {
+        let read: (_ service: String, _ account: String?) throws -> [Item]
+        let replace: (_ service: String, _ account: String, _ data: Data) throws -> Void
+    }
+
+    enum Failure: Error, Sendable, Equatable {
+        case enumeration(service: String)
+        case malformedItem(service: String, account: String)
+        case distinctValues(service: String, account: String)
+        case read(service: String, account: String)
+        case write(service: String, account: String)
+        case verification(service: String, account: String)
+
+        var serviceAndAccount: (service: String, account: String)? {
+            switch self {
+            case .enumeration:
+                return nil
+            case .malformedItem(let service, let account),
+                 .distinctValues(let service, let account),
+                 .read(let service, let account),
+                 .write(let service, let account),
+                 .verification(let service, let account):
+                return (service, account)
+            }
+        }
+    }
+
+    struct Report: Sendable, Equatable {
+        let verifiedAccounts: [String]
+        let failures: [Failure]
+    }
+
+    /// Verification state is process-local on purpose: every active launch recopies and verifies
+    /// legacy-authoritative items before any account is allowed to prefer the current service.
+    final class Coordinator: @unchecked Sendable {
+        private let legacyService: String
+        private let currentService: String
+        private let store: Store
+        private let stateLock = NSLock()
+        private var verifiedAccounts: Set<String> = []
+        private var accountLocks: [String: NSLock] = [:]
+
+        init(legacyService: String, currentService: String, store: Store) {
+            self.legacyService = legacyService
+            self.currentService = currentService
+            self.store = store
+        }
+
+        func isVerified(_ account: String) -> Bool {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return verifiedAccounts.contains(account)
+        }
+
+        func prepare(activated: Bool = true) -> Report {
+            guard activated else { return Report(verifiedAccounts: [], failures: []) }
+            replaceVerifiedAccounts(with: [])
+
+            let legacyItems: [Item]
+            do {
+                legacyItems = try store.read(legacyService, nil)
+            } catch {
+                return Report(
+                    verifiedAccounts: [], failures: [.enumeration(service: legacyService)])
+            }
+
+            let grouped = Dictionary(grouping: legacyItems, by: \.account)
+            var verified: [String] = []
+            var failures: [Failure] = []
+            for account in grouped.keys.sorted() {
+                guard let items = grouped[account] else { continue }
+                if let failure = prepareAccount(account, enumeratedItems: items) {
+                    failures.append(failure)
+                } else {
+                    verified.append(account)
+                }
+            }
+            return Report(verifiedAccounts: verified, failures: failures)
+        }
+
+        func recover(account: String, activated: Bool = true) throws -> Data? {
+            let operationLock = lockForAccount(account)
+            operationLock.lock()
+            defer { operationLock.unlock() }
+            guard activated else { return try uniqueValue(in: legacyService, account: account) }
+            if isVerified(account) {
+                do {
+                    if let current = try uniqueValue(in: currentService, account: account) {
+                        return current
+                    }
+                } catch {
+                    markUnsafe(account)
+                    throw error
+                }
+            }
+            return try uniqueValue(in: legacyService, account: account)
+        }
+
+        /// Active writes are deliberately legacy-first. A failure before the current replace
+        /// leaves the fleet writer authoritative; a later preparation pass repairs any stale
+        /// current item from that source.
+        func escrow(_ data: Data, account: String, activated: Bool = true) throws {
+            let operationLock = lockForAccount(account)
+            operationLock.lock()
+            defer { operationLock.unlock() }
+            guard activated else {
+                try store.replace(legacyService, account, data)
+                return
+            }
+
+            markUnsafe(account)
+            try store.replace(legacyService, account, data)
+            guard try serviceContainsOnly(legacyService, account: account, expected: data) else {
+                throw Failure.verification(service: legacyService, account: account)
+            }
+            try store.replace(currentService, account, data)
+            guard try serviceContainsOnly(legacyService, account: account, expected: data) else {
+                throw Failure.verification(service: legacyService, account: account)
+            }
+            guard try serviceContainsOnly(currentService, account: account, expected: data) else {
+                throw Failure.verification(service: currentService, account: account)
+            }
+            markVerified(account)
+        }
+
+        /// Enumeration discovers account names only. Once this account's operation lock is held,
+        /// legacy is re-read so an escrow or v1 writer that advanced it after enumeration cannot
+        /// be overwritten by stale snapshot bytes.
+        private func prepareAccount(_ account: String, enumeratedItems: [Item]) -> Failure? {
+            let operationLock = lockForAccount(account)
+            operationLock.lock()
+            defer { operationLock.unlock() }
+            markUnsafe(account)
+
+            let enumeratedValues = Set(enumeratedItems.map(\.data))
+            guard enumeratedValues.count == 1, let enumeratedValue = enumeratedValues.first else {
+                return .distinctValues(service: legacyService, account: account)
+            }
+            guard enumeratedValue.count == 32 else {
+                return .malformedItem(service: legacyService, account: account)
+            }
+
+            let legacyItems: [Item]
+            do {
+                legacyItems = try store.read(legacyService, account)
+            } catch {
+                return .read(service: legacyService, account: account)
+            }
+            guard !legacyItems.isEmpty else {
+                return .verification(service: legacyService, account: account)
+            }
+            guard legacyItems.allSatisfy({ $0.account == account }) else {
+                return .malformedItem(service: legacyService, account: account)
+            }
+            let legacyValues = Set(legacyItems.map(\.data))
+            guard legacyValues.count == 1, let source = legacyValues.first else {
+                return .distinctValues(service: legacyService, account: account)
+            }
+            guard source.count == 32 else {
+                return .malformedItem(service: legacyService, account: account)
+            }
+
+            let currentItems: [Item]
+            do {
+                currentItems = try store.read(currentService, account)
+            } catch {
+                return .read(service: currentService, account: account)
+            }
+            if !currentItems.isEmpty
+                && currentItems.allSatisfy({ $0.account == account && $0.data == source })
+            {
+                // Already copied. Still re-read both services below before trusting it.
+            } else {
+                do {
+                    try store.replace(currentService, account, source)
+                } catch {
+                    return .write(service: currentService, account: account)
+                }
+            }
+
+            do {
+                guard try serviceContainsOnly(
+                    legacyService, account: account, expected: source)
+                else {
+                    return .verification(service: legacyService, account: account)
+                }
+            } catch {
+                return .read(service: legacyService, account: account)
+            }
+            do {
+                guard try serviceContainsOnly(
+                    currentService, account: account, expected: source)
+                else {
+                    return .verification(service: currentService, account: account)
+                }
+            } catch {
+                return .read(service: currentService, account: account)
+            }
+            markVerified(account)
+            return nil
+        }
+
+        private func uniqueValue(in service: String, account: String) throws -> Data? {
+            let items = try store.read(service, account)
+            guard !items.isEmpty else { return nil }
+            guard items.allSatisfy({ $0.account == account }) else {
+                throw Failure.malformedItem(service: service, account: account)
+            }
+            let values = Set(items.map(\.data))
+            guard values.count == 1 else {
+                throw Failure.distinctValues(service: service, account: account)
+            }
+            return values.first
+        }
+
+        private func serviceContainsOnly(
+            _ service: String, account: String, expected: Data
+        ) throws -> Bool {
+            let items = try store.read(service, account)
+            return !items.isEmpty
+                && items.allSatisfy({ $0.account == account && $0.data == expected })
+        }
+
+        private func markVerified(_ account: String) {
+            stateLock.lock()
+            verifiedAccounts.insert(account)
+            stateLock.unlock()
+        }
+
+        private func markUnsafe(_ account: String) {
+            stateLock.lock()
+            verifiedAccounts.remove(account)
+            stateLock.unlock()
+        }
+
+        private func replaceVerifiedAccounts(with accounts: Set<String>) {
+            stateLock.lock()
+            verifiedAccounts = accounts
+            stateLock.unlock()
+        }
+
+        private func lockForAccount(_ account: String) -> NSLock {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            if let lock = accountLocks[account] { return lock }
+            let lock = NSLock()
+            accountLocks[account] = lock
+            return lock
+        }
+    }
+}
+
 #if canImport(Security)
 import Security
 
@@ -277,9 +542,138 @@ public enum HydrangeaKeyEscrow {
     /// Frozen: the Keychain service name every already-escrowed project key is filed under.
     /// Respelling it hides those items and a replacement Mac recovers nothing.
     public static let service = "nucleic.carbon.projectKey"
+    public static let currentService = "nucleic.hydrangea.projectKey"
+
+    private static let migrationCoordinator = HydrangeaProjectKeyServiceMigration.Coordinator(
+        legacyService: service,
+        currentService: currentService,
+        store: HydrangeaProjectKeyServiceMigration.Store(
+            read: { service, account in try readItems(service: service, account: account) },
+            replace: { service, account, data in
+                try replaceItem(service: service, account: account, data: data)
+            }))
+
+    /// Synchronous by design; the durability startup seam schedules this on a detached utility
+    /// task. Reports are logged as counts only so account names and key bytes never escape.
+    public static func prepareMigration(
+        activated: Bool = HydrangeaProjectKeyServiceMigration.newServiceActivated
+    ) {
+        guard activated else { return }
+        let report = migrationCoordinator.prepare()
+        if !report.failures.isEmpty {
+            NSLog(
+                "Hydrangea project-key migration verified %d account(s), failed %d account(s)",
+                report.verifiedAccounts.count, report.failures.count)
+        }
+    }
 
     public static func escrow(_ key: HydrangeaCrypto.ProjectKey, projectUUID: UUID) throws {
+        try escrow(
+            key, projectUUID: projectUUID,
+            activated: HydrangeaProjectKeyServiceMigration.newServiceActivated)
+    }
+
+    public static func escrow(
+        _ key: HydrangeaCrypto.ProjectKey, projectUUID: UUID, activated: Bool
+    ) throws {
+        guard activated else {
+            let account = projectUUID.uuidString
+            var query: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: service,
+                kSecAttrAccount as String: account,
+                kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
+            ]
+            SecItemDelete(query as CFDictionary)
+            query[kSecAttrSynchronizable as String] = true
+            query[kSecValueData as String] = key.bytes
+            query[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+            let status = SecItemAdd(query as CFDictionary, nil)
+            guard status == errSecSuccess else { throw HydrangeaEscrowError.keychain(status) }
+            return
+        }
+
         let account = projectUUID.uuidString
+        do {
+            try migrationCoordinator.escrow(key.bytes, account: account)
+        } catch let failure as HydrangeaProjectKeyServiceMigration.Failure {
+            throw verificationError(for: failure, fallbackAccount: account)
+        }
+    }
+
+    public static func recover(projectUUID: UUID) throws -> HydrangeaCrypto.ProjectKey? {
+        try recover(
+            projectUUID: projectUUID,
+            activated: HydrangeaProjectKeyServiceMigration.newServiceActivated)
+    }
+
+    public static func recover(projectUUID: UUID, activated: Bool) throws
+        -> HydrangeaCrypto.ProjectKey?
+    {
+        guard activated else {
+            let query: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: service,
+                kSecAttrAccount as String: projectUUID.uuidString,
+                kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
+                kSecReturnData as String: true,
+            ]
+            var out: CFTypeRef?
+            let status = SecItemCopyMatching(query as CFDictionary, &out)
+            if status == errSecItemNotFound { return nil }
+            guard status == errSecSuccess, let data = out as? Data else {
+                throw HydrangeaEscrowError.keychain(status)
+            }
+            return try HydrangeaCrypto.ProjectKey(bytes: data)
+        }
+
+        let account = projectUUID.uuidString
+        do {
+            guard let data = try migrationCoordinator.recover(account: account) else { return nil }
+            return try HydrangeaCrypto.ProjectKey(bytes: data)
+        } catch let failure as HydrangeaProjectKeyServiceMigration.Failure {
+            throw verificationError(for: failure, fallbackAccount: account)
+        }
+    }
+
+    private static func readItems(service: String, account: String?) throws
+        -> [HydrangeaProjectKeyServiceMigration.Item]
+    {
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
+            kSecMatchLimit as String: kSecMatchLimitAll,
+            kSecReturnAttributes as String: true,
+            kSecReturnData as String: true,
+        ]
+        if let account { query[kSecAttrAccount as String] = account }
+        var out: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &out)
+        if status == errSecItemNotFound { return [] }
+        guard status == errSecSuccess else { throw HydrangeaEscrowError.keychain(status) }
+        let dictionaries: [[String: Any]]
+        if let many = out as? [[String: Any]] {
+            dictionaries = many
+        } else if let one = out as? [String: Any] {
+            dictionaries = [one]
+        } else {
+            throw HydrangeaEscrowError.verificationFailed(
+                service: service, account: account ?? "<unknown>")
+        }
+        return try dictionaries.map { item in
+            guard let itemAccount = item[kSecAttrAccount as String] as? String,
+                let data = item[kSecValueData as String] as? Data
+            else {
+                throw HydrangeaEscrowError.verificationFailed(
+                    service: service, account: account ?? "<unknown>")
+            }
+            return HydrangeaProjectKeyServiceMigration.Item(
+                account: itemAccount, data: data)
+        }
+    }
+
+    private static func replaceItem(service: String, account: String, data: Data) throws {
         var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -288,31 +682,23 @@ public enum HydrangeaKeyEscrow {
         ]
         SecItemDelete(query as CFDictionary)
         query[kSecAttrSynchronizable as String] = true
-        query[kSecValueData as String] = key.bytes
+        query[kSecValueData as String] = data
         query[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
         let status = SecItemAdd(query as CFDictionary, nil)
         guard status == errSecSuccess else { throw HydrangeaEscrowError.keychain(status) }
     }
 
-    public static func recover(projectUUID: UUID) throws -> HydrangeaCrypto.ProjectKey? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: projectUUID.uuidString,
-            kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
-            kSecReturnData as String: true,
-        ]
-        var out: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &out)
-        if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let data = out as? Data else {
-            throw HydrangeaEscrowError.keychain(status)
-        }
-        return try HydrangeaCrypto.ProjectKey(bytes: data)
+    private static func verificationError(
+        for failure: HydrangeaProjectKeyServiceMigration.Failure,
+        fallbackAccount: String
+    ) -> HydrangeaEscrowError {
+        let target = failure.serviceAndAccount ?? (currentService, fallbackAccount)
+        return .verificationFailed(service: target.service, account: target.account)
     }
 }
 
 public enum HydrangeaEscrowError: Error, Equatable {
     case keychain(OSStatus)
+    case verificationFailed(service: String, account: String)
 }
 #endif

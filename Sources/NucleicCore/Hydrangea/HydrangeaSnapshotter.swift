@@ -1,6 +1,21 @@
 import Foundation
 import NucleicProtocol
 
+public enum HydrangeaSnapshotRefMigration {
+    /// Flipped only at the local-ABI cutover. While false, snapshots touch carbon refs only.
+    public static let dualMaintenanceActivated = false
+}
+
+public enum HydrangeaScratchIndexMigration {
+    /// Independent from ref maintenance so each local spelling can be trialed and rolled back.
+    public static let newNameActivated = false
+}
+
+enum HydrangeaAnchorRefLeaf: String, CaseIterable, Sendable {
+    case wt
+    case idx
+}
+
 /// The owner-side Hydrangea producer (docs/HYDRANGEA_SHARDING.md §6): captures a live session
 /// worktree's uncommitted state (two trees, D10), the branch history origin doesn't have, and
 /// the agent CLI's native transcript — as thin incremental packs / byte segments, sharded into
@@ -57,6 +72,8 @@ public actor HydrangeaSnapshotter {
     private let git: GitRunner
     private let store: HydrangeaShardStore
     private let keyProvider: HydrangeaShardStore.KeyProvider
+    private let dualRefMaintenanceActivated: Bool
+    private let newScratchIndexNameActivated: Bool
 
     /// Fixed plumbing identity (§6.1): snapshot commits are never shown, never pushed, and
     /// must not ride the user's identity or the Managed-Git signing path.
@@ -69,11 +86,15 @@ public actor HydrangeaSnapshotter {
 
     public init(
         git: GitRunner = GitRunner(), store: HydrangeaShardStore,
-        keyProvider: @escaping HydrangeaShardStore.KeyProvider
+        keyProvider: @escaping HydrangeaShardStore.KeyProvider,
+        dualRefMaintenanceActivated: Bool = HydrangeaSnapshotRefMigration.dualMaintenanceActivated,
+        newScratchIndexNameActivated: Bool = HydrangeaScratchIndexMigration.newNameActivated
     ) {
         self.git = git
         self.store = store
         self.keyProvider = keyProvider
+        self.dualRefMaintenanceActivated = dualRefMaintenanceActivated
+        self.newScratchIndexNameActivated = newScratchIndexNameActivated
     }
 
     // MARK: - worktreeSnapshot (§6.1)
@@ -164,15 +185,9 @@ public actor HydrangeaSnapshotter {
             idxArgs += ["-m", "hydrangea idx snapshot seq=\(seq)"]
             idxCommit = try await git.checked(idxArgs, in: wt, env: env)
         }
-        // Frozen: `refs/nucleic/carbon/…` is on-disk state in the user's own repos. Respelling it
-        // strands every anchor ref an existing session already wrote — `dropAnchorRefs` would
-        // stop finding them and the objects would never be reclaimed.
-        try await git.checked(
-            ["update-ref", "refs/nucleic/carbon/\(context.sessionID)/wt", wtCommit], in: wt)
-        if let idxCommit {
-            try await git.checked(
-                ["update-ref", "refs/nucleic/carbon/\(context.sessionID)/idx", idxCommit], in: wt)
-        }
+        try await updateAnchorRefs(
+            sessionID: context.sessionID, wtCommit: wtCommit, idxCommit: idxCommit,
+            repoPath: wt)
 
         // 6. Thin incremental pack: exactly the new objects. The `^branchTip` negative is safe
         //    because the history stream (§6.6) independently shards the tip's objects — the D1
@@ -300,12 +315,16 @@ public actor HydrangeaSnapshotter {
     /// snapshot objects, and the session's persistent scratch index (its worktree usually goes
     /// with the session, but `repoPath` may outlive it).
     public func dropAnchorRefs(sessionID: String, repoPath: String) async {
-        for leaf in ["wt", "idx"] {
-            _ = try? await git.run(
-                ["update-ref", "-d", "refs/nucleic/carbon/\(sessionID)/\(leaf)"], in: repoPath)
-        }
-        if let scratch = try? await scratchIndexPath(worktree: repoPath) {
-            try? FileManager.default.removeItem(atPath: scratch)
+        try? await deleteAnchorRefs(sessionID: sessionID, repoPath: repoPath)
+        guard let gitDir = try? await absoluteGitDirectory(worktree: repoPath) else { return }
+        let legacy = (gitDir as NSString).appendingPathComponent("nucleic-carbon-index")
+        if newScratchIndexNameActivated {
+            let current = (gitDir as NSString).appendingPathComponent("nucleic-hydrangea-index")
+            for path in [legacy, legacy + ".lock", current, current + ".lock"] {
+                try? FileManager.default.removeItem(atPath: path)
+            }
+        } else {
+            try? FileManager.default.removeItem(atPath: legacy)
         }
     }
 
@@ -314,11 +333,107 @@ public actor HydrangeaSnapshotter {
     /// Where the persistent scratch index for `worktree` lives: inside that worktree's own git
     /// dir (`.git/worktrees/<name>/` for a linked worktree), so it is per-session, invisible to
     /// porcelain (the §16 producer invariant), and reclaimed by `git worktree remove`. Losing
-    /// the file is harmless — the next tick re-seeds and pays one full re-hash. The filename keeps
-    /// its old spelling so an in-flight session's index isn't abandoned mid-run.
-    private func scratchIndexPath(worktree: String) async throws -> String {
-        let gitDir = try await git.checked(["rev-parse", "--absolute-git-dir"], in: worktree)
-        return (gitDir as NSString).appendingPathComponent("nucleic-carbon-index")
+    /// the file is harmless — the next tick re-seeds and pays one full re-hash.
+    func scratchIndexPath(worktree: String) async throws -> String {
+        let gitDir = try await absoluteGitDirectory(worktree: worktree)
+        let legacy = (gitDir as NSString).appendingPathComponent("nucleic-carbon-index")
+        guard newScratchIndexNameActivated else { return legacy }
+        try? FileManager.default.removeItem(atPath: legacy)
+        try? FileManager.default.removeItem(atPath: legacy + ".lock")
+        return (gitDir as NSString).appendingPathComponent("nucleic-hydrangea-index")
+    }
+
+    /// Internal resolver for the first future anchor-ref reader. Carbon remains authoritative
+    /// throughout dual maintenance: a hydrangea-only ref may be stale residue from a down-window
+    /// update or deletion and must never resurrect a snapshot. The future carbon-ref retirement
+    /// step is where this deliberately flips to current-then-legacy. A missing legacy ref is
+    /// absence; an unexpected Git failure remains an error.
+    func anchorCommit(
+        sessionID: String, leaf: HydrangeaAnchorRefLeaf, repoPath: String
+    ) async throws -> String? {
+        return try await resolveAnchorRef(
+            legacyAnchorRef(sessionID: sessionID, leaf: leaf), repoPath: repoPath)
+    }
+
+    private func legacyAnchorRef(sessionID: String, leaf: HydrangeaAnchorRefLeaf) -> String {
+        "refs/nucleic/carbon/\(sessionID)/\(leaf.rawValue)"
+    }
+
+    private func currentAnchorRef(sessionID: String, leaf: HydrangeaAnchorRefLeaf) -> String {
+        "refs/nucleic/hydrangea/\(sessionID)/\(leaf.rawValue)"
+    }
+
+    private func updateAnchorRefs(
+        sessionID: String, wtCommit: String, idxCommit: String?, repoPath: String
+    ) async throws {
+        guard dualRefMaintenanceActivated else {
+            try await git.checked(
+                ["update-ref", legacyAnchorRef(sessionID: sessionID, leaf: .wt), wtCommit],
+                in: repoPath)
+            if let idxCommit {
+                try await git.checked(
+                    ["update-ref", legacyAnchorRef(sessionID: sessionID, leaf: .idx), idxCommit],
+                    in: repoPath)
+            }
+            return
+        }
+
+        var commands = [
+            "update \(legacyAnchorRef(sessionID: sessionID, leaf: .wt)) \(wtCommit)",
+            "update \(currentAnchorRef(sessionID: sessionID, leaf: .wt)) \(wtCommit)",
+        ]
+        if let idxCommit {
+            commands.append(
+                "update \(legacyAnchorRef(sessionID: sessionID, leaf: .idx)) \(idxCommit)")
+            commands.append(
+                "update \(currentAnchorRef(sessionID: sessionID, leaf: .idx)) \(idxCommit)")
+        }
+        try await runAnchorRefTransaction(commands, repoPath: repoPath)
+    }
+
+    private func deleteAnchorRefs(sessionID: String, repoPath: String) async throws {
+        guard dualRefMaintenanceActivated else {
+            for leaf in HydrangeaAnchorRefLeaf.allCases {
+                _ = try? await git.run(
+                    ["update-ref", "-d", legacyAnchorRef(sessionID: sessionID, leaf: leaf)],
+                    in: repoPath)
+            }
+            return
+        }
+
+        var commands: [String] = []
+        for leaf in HydrangeaAnchorRefLeaf.allCases {
+            commands.append("delete \(legacyAnchorRef(sessionID: sessionID, leaf: leaf))")
+            commands.append("delete \(currentAnchorRef(sessionID: sessionID, leaf: leaf))")
+        }
+        try await runAnchorRefTransaction(commands, repoPath: repoPath)
+    }
+
+    private func resolveAnchorRef(_ ref: String, repoPath: String) async throws -> String? {
+        let result = try await git.run(["rev-parse", "--verify", "--quiet", ref], in: repoPath)
+        if result.ok { return result.stdout.trimmingCharacters(in: .whitespacesAndNewlines) }
+        if result.status == 1 { return nil }
+        throw GitError.commandFailed(
+            command: "git rev-parse --verify --quiet \(ref)", status: result.status,
+            stderr: result.stderr)
+    }
+
+    private func runAnchorRefTransaction(_ commands: [String], repoPath: String) async throws {
+        let transactionFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hydrangea-update-ref-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: transactionFile) }
+        let input = (["start"] + commands + ["prepare", "commit"]).joined(separator: "\n") + "\n"
+        try Data(input.utf8).write(to: transactionFile)
+        let result = try await git.runRedirected(
+            ["update-ref", "--stdin"], in: repoPath, stdinFile: transactionFile)
+        guard result.ok else {
+            throw GitError.commandFailed(
+                command: "git update-ref --stdin", status: result.status, stderr: result.stderr)
+        }
+    }
+
+    private func absoluteGitDirectory(worktree: String) async throws -> String {
+        try await git.checked(["rev-parse", "--absolute-git-dir"], in: worktree)
     }
 
     private func packObjects(revs: [String], in repoPath: String) async throws -> Data {

@@ -2,24 +2,38 @@ import Foundation
 import NucleicProtocol
 
 struct HydrangeaDurabilityEscrowSeam: Sendable {
+    var prepareProjectKeyServiceMigration: (@Sendable () -> Void)?
     var escrow: (@Sendable (HydrangeaCrypto.ProjectKey, UUID) throws -> Void)?
     var recover: (@Sendable (UUID) throws -> HydrangeaCrypto.ProjectKey?)?
 
-    static let live: HydrangeaDurabilityEscrowSeam = {
+    static let live = makeLive(
+        projectKeyServiceActivated: HydrangeaProjectKeyServiceMigration.newServiceActivated)
+
+    static func makeLive(projectKeyServiceActivated: Bool) -> HydrangeaDurabilityEscrowSeam {
         #if canImport(Security)
         return HydrangeaDurabilityEscrowSeam(
+            prepareProjectKeyServiceMigration: projectKeyServiceActivated
+                ? {
+                    Task.detached(priority: .utility) {
+                        HydrangeaKeyEscrow.prepareMigration(activated: true)
+                    }
+                }
+                : nil,
             escrow: { key, uuid in
-                try HydrangeaKeyEscrow.escrow(key, projectUUID: uuid)
+                try HydrangeaKeyEscrow.escrow(
+                    key, projectUUID: uuid, activated: projectKeyServiceActivated)
             },
             recover: { uuid in
-                try HydrangeaKeyEscrow.recover(projectUUID: uuid)
+                try HydrangeaKeyEscrow.recover(
+                    projectUUID: uuid, activated: projectKeyServiceActivated)
             })
         #else
         return .none
         #endif
-    }()
+    }
 
-    static let none = HydrangeaDurabilityEscrowSeam(escrow: nil, recover: nil)
+    static let none = HydrangeaDurabilityEscrowSeam(
+        prepareProjectKeyServiceMigration: nil, escrow: nil, recover: nil)
 }
 
 /// Synchronous identity seam used by owner-stamping core code. The unchecked conformance is
@@ -129,6 +143,7 @@ actor HydrangeaDurabilityRuntimeBox {
         ownerDeviceID: HydrangeaOwnerDeviceIDProvider
     ) async throws {
         guard runtime == nil else { return }
+        escrow.prepareProjectKeyServiceMigration?()
         runtime = try await factory.makeRuntime(root, escrow, ownerDeviceID)
         self.ownerDeviceID = ownerDeviceID
     }

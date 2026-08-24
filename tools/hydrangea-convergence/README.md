@@ -32,7 +32,7 @@ consumer, node-hosting edges, repository's `HydrangeaCore` dependency, and all f
 imports.
 These are byte-pinned rather than broad rewrites. In particular, this avoids rewriting the
 `HydrangeaNode` type when its same-named package module becomes `NucleicCore`. Together with the
-mesh-test and ABI masks, the inventory is 41 pinned differences across 40 files.
+mesh-test and ABI masks, the inventory is 72 pinned differences across 70 files.
 
 Run it from anywhere in the checkout:
 
@@ -40,7 +40,7 @@ Run it from anywhere in the checkout:
 python3 tools/hydrangea-convergence/check.py
 ```
 
-A converged tree exits zero after printing a `PASS` line for each of the currently 275 mapped
+A converged tree exits zero after printing a `PASS` line for each of the currently 278 mapped
 files; the checker's summary is authoritative. Drift exits nonzero and includes a normalized
 unified diff for every affected file.
 
@@ -63,9 +63,9 @@ two trees at runtime. Its current shared mappings are:
 | `Tests/HydrangeaMeshTests` | 15 explicitly scoped files from `Tests/NucleicCoreTests` | 15 |
 | `Sources/HydrangeaTransfer` | `Sources/NucleicCore/Transfer` | 12 |
 | `Tests/HydrangeaTransferTests` | 4 explicitly scoped files from `Tests/NucleicCoreTests` | 4 |
-| `Sources/HydrangeaNode` | `Sources/NucleicCore/Node` | 35 |
-| `Tests/HydrangeaNodeTests` | `Tests/NucleicHydrangeaTests/Node` | 24 |
-| **Total** |  | **275 (currently; checker summary authoritative)** |
+| `Sources/HydrangeaNode` | `Sources/NucleicCore/Node` | 36 |
+| `Tests/HydrangeaNodeTests` | `Tests/NucleicHydrangeaTests/Node` | 25 |
+| **Total** |  | **278 (currently; checker summary authoritative)** |
 
 The protocol source root has two monorepo-side ignores: `PullRequestHandoff.swift` and
 `PullRequestReview.swift`, with their two suites ignored in the protocol test root. These are
@@ -94,10 +94,10 @@ monorepo-side ignore because non-transfer callers still require its original, wh
 loopback, claim-race, DTO-coding, and real-git repository suites and scans the Hydrangea side for
 unmapped additions.
 
-The Node source root maps all thirty-five implementation and contract files, including six client
+The Node source root maps all thirty-six implementation and contract files, including six client
 implementation files, the durability data-source contract, two files under `Durability/`, and
 three files under `Server/`. Its sole package-side exclusion is `Support/LegacyNodePaths.swift`, a
-documented compatibility shim. The Node test root maps all twenty-four files, including the client,
+documented compatibility shim. The Node test root maps all twenty-five files, including the client,
 outbound-pairing, correlation, and replication-producer race gates, and scans both sides
 exhaustively. The
 broader `HydrangeaCoreTests` ↔ `NucleicHydrangeaTests` mapping excludes only the nested `Node/`

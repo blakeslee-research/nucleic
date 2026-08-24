@@ -7,6 +7,32 @@ import HydrangeaCore
 
 @Suite("HydrangeaNode checkpoint-2c replication producer gate")
 struct HydrangeaNodeReplicationProducerRaceTests {
+    @Test func projectKeyMigrationPreparationIsScheduledOncePerRuntimeInstall() async throws {
+        let provider = HydrangeaOwnerDeviceIDProvider()
+        let durability = await MainActor.run {
+            NodeTestDurabilityRuntime(ownerDeviceID: provider)
+        }
+        let order = ProjectKeyMigrationPreparationProbe()
+        let factory = HydrangeaDurabilityRuntimeFactory { _, _, _ in
+            order.record("factory")
+            return durability
+        }
+        let escrow = HydrangeaDurabilityEscrowSeam(
+            prepareProjectKeyServiceMigration: { order.record("prepare") },
+            escrow: nil,
+            recover: nil)
+        let box = HydrangeaDurabilityRuntimeBox()
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hydrangea-runtime-\(UUID().uuidString)")
+
+        try await box.installIfNeeded(
+            factory: factory, root: root, escrow: escrow, ownerDeviceID: provider)
+        try await box.installIfNeeded(
+            factory: factory, root: root, escrow: escrow, ownerDeviceID: provider)
+
+        #expect(order.snapshot() == ["prepare", "factory"])
+    }
+
     @Test("P1: lifecycle keeps one producer, observer, and replication owner")
     func lifecycleMaintainsSingleProducerObserverAndReplicationOwner() async throws {
         let projectUUID = UUID()
@@ -306,4 +332,21 @@ private func nodeTestHead(projectUUID: UUID, snapshotSeq: UInt64) -> HydrangeaHe
         manifestID: "manifest-\(snapshotSeq)",
         ownerGeneration: 1,
         snapshotSeq: snapshotSeq)
+}
+
+private final class ProjectKeyMigrationPreparationProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private var events: [String] = []
+
+    func record(_ event: String) {
+        lock.lock()
+        events.append(event)
+        lock.unlock()
+    }
+
+    func snapshot() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return events
+    }
 }
