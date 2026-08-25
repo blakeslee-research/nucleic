@@ -296,6 +296,41 @@ import NucleicProtocol
         await a.host.stop()
     }
 
+    /// Fleet-gate ingestion, dial side (SDK design §7.1.1, §7.4 steps 2/5). The host's `Welcome`
+    /// carries the capability and the dialing Mac must write it to the **durable** row, because
+    /// the gate asks whether a device *has been seen* advertising a v2 opener. A readout that
+    /// only held while the peer was connected would answer a different and useless question —
+    /// a Mac that is off today is exactly the one whose shards would be stranded.
+    @Test func outboundWelcomeRecordsPeerWireObservation() async throws {
+        let bridge = FakeSyncBridge(
+            capabilities: WireCapabilities(
+                canModifyToolInput: true, allowAlwaysScopes: [], canOpenSealedV2: true),
+            releaseChannel: .canary,
+            localAddresses: PeerAddresses(lanHint: "mac-a.local:41000"))
+        let a = try await HostEnd(bridge: bridge)
+        let dialer = LoopbackPeerDialer()
+        dialer.route(host: "mac-a.local", to: a.listener)
+        let (b, _, bStore) = makePeerClient(dialer: dialer)
+        _ = await b.start()
+        try await b.pair(with: (await a.host.beginPairing(
+            lanHost: "mac-a.local", lanPort: 41000)).qrString())
+
+        let pinned = await poll {
+            (await bStore.all()).filter { $0.wireObservation?.canOpenSealedV2At != nil }
+        }
+        let observation = try #require(pinned.first?.wireObservation)
+        #expect(observation.lastAdvertisedCanOpenSealedV2)
+        #expect(observation.maxDecodableWireDialect == SyncProtocol.version)
+        // Ceiling and selection are deliberately separate fields: this run negotiates the legacy
+        // dialect while the host can decode v2, and collapsing them would report the fleet as
+        // v1-only forever — the exact reading §7.4 step 2 needs to be able to disprove.
+        #expect(observation.negotiatedWireDialect == SyncProtocol.defaultOutboundVersion)
+        #expect(observation.channel == .canary)
+
+        await b.stop()
+        await a.host.stop()
+    }
+
     /// `listPeers` is sent only when the welcome advertised `canListPeers` — the capability
     /// gate that keeps a new verb off old hosts.
     @Test func listPeersFollowsTheAdvertisedCapability() async throws {

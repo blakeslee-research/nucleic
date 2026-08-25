@@ -286,6 +286,21 @@ actor ConnectionHandler {
         let peerCaps = PeerCapabilities(
             canHost: hello.clientCaps?.canHost ?? false,
             canRunAgents: hello.clientCaps?.canRunAgents ?? false)
+        // Fleet-gate evidence (SDK design §7.1.1, §7.4 steps 2/5). This is the only site that
+        // refreshes a host's durable row for an *inbound* peer, and it sees nothing but
+        // `hello.clientCaps` — which is exactly why the capability rides `WireClientCapabilities`
+        // and not only `WireCapabilities`. Recorded, never acted on: nothing in this slice reads it
+        // as a gate, and the crypto floor stays down until the owner raises it deliberately.
+        // A client that sends no `clientCaps` at all is a pre-mesh build, hence the v1 ceiling.
+        let advertisesSealedV2 = hello.clientCaps?.canOpenSealedV2 ?? false
+        let peerObservation = PeerWireObservation(
+            canOpenSealedV2At: advertisesSealedV2 ? now : nil,
+            lastAdvertisedCanOpenSealedV2: advertisesSealedV2,
+            maxDecodableWireDialect: hello.clientCaps?.maxDecodableWireDialect
+                ?? HydrangeaWireDialect.v1.rawValue,
+            negotiatedWireDialect: hello.protocolVersion,
+            channel: hello.channel,
+            observedAt: now)
         if let existing = await store.device(deviceID) {
             // The deviceID is the client's plaintext preamble claim; only the pinned static key
             // is authenticated. A reconnect (IK) already proved key possession above, but a
@@ -318,6 +333,10 @@ actor ConnectionHandler {
             } else {
                 updated.addresses = existing.addresses
             }
+            // Sticky per `PeerWireObservation.merge` — a peer that rolls back to a build with no
+            // v2 opener is reported as regressed, not silently erased (§7.1.1 "has been seen").
+            updated.wireObservation =
+                (existing.wireObservation ?? PeerWireObservation()).merging(peerObservation)
             await store.upsert(updated)
             grantedScope = existing.scope
         } else {
@@ -336,7 +355,8 @@ actor ConnectionHandler {
                 deviceID: deviceID, label: hello.deviceLabel,
                 staticPublicKey: session!.remoteStaticKey, scope: grantedScope,
                 pushToken: hello.pushToken, pairedAt: now, lastSeenAt: now,
-                kind: peerKind, capabilities: peerCaps, addresses: hello.addresses))
+                kind: peerKind, capabilities: peerCaps, addresses: hello.addresses,
+                wireObservation: peerObservation))
             await host?.didPair()  // pairing consumed; host can drop the QR
         }
         await bridge.meshPeersChanged()

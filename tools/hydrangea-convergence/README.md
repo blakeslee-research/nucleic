@@ -40,7 +40,7 @@ Run it from anywhere in the checkout:
 python3 tools/hydrangea-convergence/check.py
 ```
 
-A converged tree exits zero after printing a `PASS` line for each of the currently 278 mapped
+A converged tree exits zero after printing a `PASS` line for each of the currently 286 mapped
 files; the checker's summary is authoritative. Drift exits nonzero and includes a normalized
 unified diff for every affected file.
 
@@ -65,7 +65,15 @@ two trees at runtime. Its current shared mappings are:
 | `Tests/HydrangeaTransferTests` | 4 explicitly scoped files from `Tests/NucleicCoreTests` | 4 |
 | `Sources/HydrangeaNode` | `Sources/NucleicCore/Node` | 36 |
 | `Tests/HydrangeaNodeTests` | `Tests/NucleicHydrangeaTests/Node` | 25 |
-| **Total** |  | **278 (currently; checker summary authoritative)** |
+| `Sources/HydrangeaRemoteProjection` | The 5 SPM-target sources of `ios/NucleicRemote/NucleicRemote/Views/Transcript` | 5 |
+| `Tests/HydrangeaRemoteProjectionTests` | `Tests/NucleicRemoteProjectionTests` | 3 |
+| **Total** |  | **286 (currently; checker summary authoritative)** |
+
+The projection source root is the only mapping whose monorepo side is an app-UI directory rather
+than a target root: that folder is the iOS app's transcript view directory, and only five of its
+files form the `NucleicRemoteProjection` SPM target. The other ten are SwiftUI cards, named as
+monorepo-side ignores; that list must stay identical to the `exclude:` list on the root
+`Package.swift` projection target, so a new sibling card fails this gate until it is classified.
 
 The protocol source root has two monorepo-side ignores: `PullRequestHandoff.swift` and
 `PullRequestReview.swift`, with their two suites ignored in the protocol test root. These are

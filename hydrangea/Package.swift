@@ -86,6 +86,14 @@ let hydrangeaNodeTarget: Target = .target(
         "HydrangeaMirror",
     ])
 
+// The remote transcript projection and its flat render-diff ABI: pure Foundation +
+// HydrangeaProtocol model folding, with no UI framework and no conditional compilation.
+// Positioned here ahead of Phase 13; the monorepo's NucleicRemoteProjection target stays
+// live and unchanged, and the convergence gate maps both copies.
+let remoteProjectionTarget: Target = .target(
+    name: "HydrangeaRemoteProjection",
+    dependencies: ["HydrangeaProtocol"])
+
 let protocolTestsTarget: Target = .testTarget(
     name: "HydrangeaProtocolTests",
     dependencies: ["HydrangeaProtocol"])
@@ -123,6 +131,10 @@ let hydrangeaTransferTestsTarget: Target = .testTarget(
     name: "HydrangeaTransferTests",
     dependencies: ["HydrangeaTransfer", "HydrangeaProtocol", "HydrangeaCore"])
 
+let remoteProjectionTestsTarget: Target = .testTarget(
+    name: "HydrangeaRemoteProjectionTests",
+    dependencies: ["HydrangeaRemoteProjection", "HydrangeaProtocol"])
+
 let package = Package(
     name: "Hydrangea",
     platforms: [.macOS("27.0"), .iOS("18.1")],
@@ -135,6 +147,7 @@ let package = Package(
         .library(name: "HydrangeaContinuity", targets: ["HydrangeaContinuity"]),
         .library(name: "HydrangeaTransfer", targets: ["HydrangeaTransfer"]),
         .library(name: "HydrangeaNode", targets: ["HydrangeaNode"]),
+        .library(name: "HydrangeaRemoteProjection", targets: ["HydrangeaRemoteProjection"]),
     ],
     dependencies: [
         .package(url: "https://github.com/apple/swift-crypto.git", from: "3.0.0"),
@@ -152,6 +165,7 @@ let package = Package(
         hydrangeaMirrorTarget,
         hydrangeaContinuityTarget,
         hydrangeaNodeTarget,
+        remoteProjectionTarget,
         protocolTestsTarget,
         hydrangeaTestsTarget,
         hydrangeaContinuityTestsTarget,
@@ -159,6 +173,7 @@ let package = Package(
         hydrangeaNodeTestsTarget,
         hydrangeaMirrorTestsTarget,
         hydrangeaTransferTestsTarget,
+        remoteProjectionTestsTarget,
     ] + (tailscaleKitAvailable
         ? [.binaryTarget(
             name: "TailscaleKit",

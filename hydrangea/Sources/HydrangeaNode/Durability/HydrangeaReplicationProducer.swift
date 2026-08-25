@@ -453,6 +453,35 @@ public extension HydrangeaNode {
         }
         await transferClaimAuthority.releaseDurabilityCapture(capture)
     }
+
+    /// Session archive/delete (§7.3 rule 6): drop the session's hidden anchor refs so the repo's
+    /// own `git gc` can reclaim its snapshot objects. Local-only by construction — anchor refs
+    /// are written solely by the producer pass, so only the owning device ever has any and there
+    /// is nothing to fan out over the mesh. A phone or peer Mac archiving lands on
+    /// `AppStore.setArchived`, which routes to that device's own retire.
+    ///
+    /// Unlike `captureDurabilitySession` this cannot re-query `capturableSessions()` for the
+    /// path — a retired session is exactly the one that batch excludes — so `repoPath` comes
+    /// from the caller.
+    ///
+    /// Skips (rather than waits) when a session move holds the transfer writer, and is dropped
+    /// when production has stopped accepting; both are collected by the archived-worktree
+    /// sweep's catch-up, which is what makes skipping safe rather than a permanent leak.
+    func retireDurabilitySession(_ sessionID: String, repoPath: String) async {
+        let transferSessionID = SessionID(rawValue: sessionID)
+        let capture = await transferClaimAuthority.acquireDurabilityCapture(
+            sessionIDs: [transferSessionID])
+        guard capture.sessionIDs.contains(transferSessionID) else {
+            await transferClaimAuthority.releaseDurabilityCapture(capture)
+            return
+        }
+        // The producing gate, not the plain one: ref deletion isn't an owner-stamping write, but
+        // it is a git transaction that must not outlive `stopSyncServer`.
+        _ = await durabilityRuntimeBox.withProducingRuntime { runtime in
+            await runtime.retireSession(sessionID, repoPath: repoPath)
+        }
+        await transferClaimAuthority.releaseDurabilityCapture(capture)
+    }
 }
 
 private extension HydrangeaDurabilityAnnouncement {

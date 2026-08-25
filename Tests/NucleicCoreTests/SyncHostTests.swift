@@ -70,6 +70,45 @@ import NucleicProtocol
         await paired.host.stop()
     }
 
+    /// Fleet-gate ingestion, accept side (SDK design §7.1.1, §7.4 steps 2/5) — and the case that
+    /// justifies carrying the capability on `WireClientCapabilities` and not on `WireCapabilities`
+    /// alone. A host never sees a dialing peer's `Welcome`; `Hello` is the only thing that reaches
+    /// it. Put the field only on the answer and this row can never be filled from an inbound
+    /// connection, so every peer that only ever dials in reads as unattested forever — and the
+    /// gate would then be understating the fleet rather than overstating it, which is the failure
+    /// direction that silently keeps the floor down.
+    @Test func inboundHelloRecordsPeerWireObservation() async throws {
+        let store = InMemoryPairedDeviceStore()
+        let host = SyncHost(
+            identity: DeviceIdentity(), bridge: FakeSyncBridge(sessions: []), store: store)
+        let (clientCh, serverCh) = MemoryChannel.pair()
+        try await host.start(listener: OneShotListener(serverCh))
+        let payload = await host.beginPairing()
+
+        let client = SyncClient(
+            channel: clientCh, identity: DeviceIdentity(), hostStaticKey: payload.hostStaticKey,
+            mode: .pair(secret: payload.pairingSecret), deviceID: "mac-b", deviceLabel: "Mac B",
+            releaseChannel: .beta,
+            clientCaps: WireClientCapabilities(mesh: 1, canOpenSealedV2: true),
+            protocolVersion: HydrangeaWireDialect.v2.rawValue)
+        let recorder = EventRecorder()
+        await recorder.consume(client.start())
+        _ = await recorder.waitFor {
+            if case .ready = $0 { return true }
+            return false
+        }
+
+        let pinned = await poll { (await store.all()).filter { $0.deviceID == "mac-b" } }
+        let observation = try #require(pinned.first?.wireObservation)
+        #expect(observation.canOpenSealedV2At != nil)
+        #expect(observation.lastAdvertisedCanOpenSealedV2)
+        #expect(observation.maxDecodableWireDialect == SyncProtocol.version)
+        #expect(observation.negotiatedWireDialect == HydrangeaWireDialect.v2.rawValue)
+        #expect(observation.channel == .beta)
+
+        await host.stop()
+    }
+
     @Test func relayMembershipPushedAfterHello() async throws {
         // With a minter installed (the relay method is on), every registered device gets a
         // relayMembership push bound to its own deviceID — how pre-relay pairings adopt the

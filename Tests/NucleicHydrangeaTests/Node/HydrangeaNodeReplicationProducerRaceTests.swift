@@ -322,6 +322,87 @@ struct HydrangeaNodeReplicationProducerRaceTests {
 
         await node.stop()
     }
+
+    // MARK: - Archive-time retirement (§7.4)
+
+    /// The archive seam takes the same producing gate a capture does — so ref deletion is
+    /// drained by `stop` rather than outliving `stopSyncServer` — and forwards the app-supplied
+    /// `repoPath` verbatim, because a retired session is exactly the one `capturableSessions()`
+    /// no longer reports.
+    @Test("P4: retire routes through the producing gate with the caller's path")
+    func retireRoutesThroughTheProducingGateWithTheAppSuppliedPath() async throws {
+        let provider = HydrangeaOwnerDeviceIDProvider()
+        let durability = await MainActor.run {
+            NodeTestDurabilityRuntime(ownerDeviceID: provider)
+        }
+        let runtime = NodeTestRuntime(
+            durabilityRuntimeFactory: NodeTestDurabilityFactoryProbe(runtime: durability).factory,
+            ownerDeviceIDProvider: provider)
+        let node = runtime.makeNode(enabled: [.lan])
+        await node.start()
+
+        await node.retireDurabilitySession("archived-1", repoPath: "/tmp/project/worktree")
+        await node.retireDurabilitySession("archived-2", repoPath: "/tmp/project")
+
+        #expect(await durability.retireCalls() == [
+            .init(sessionID: "archived-1", repoPath: "/tmp/project/worktree"),
+            .init(sessionID: "archived-2", repoPath: "/tmp/project"),
+        ])
+        // It went through the *producing* gate, so it is enrolled in the same drain a tick is.
+        #expect(await durability.snapshot().maximumConcurrentProducingOperations == 1)
+        #expect(await durability.snapshot().ticks == 0)  // and it is not a capture
+
+        await node.stop()
+    }
+
+    /// A session move holds the transfer writer; the capture lease is refused, so the retire
+    /// skips rather than blocking the archive behind a transfer. Safe only because the
+    /// archived-worktree sweep re-attempts it later — asserted at the app layer.
+    @Test("P4: retire skips while a transfer writer holds the session")
+    func retireIsSkippedWhileATransferWriterHoldsTheSession() async throws {
+        let provider = HydrangeaOwnerDeviceIDProvider()
+        let durability = await MainActor.run {
+            NodeTestDurabilityRuntime(ownerDeviceID: provider)
+        }
+        let runtime = NodeTestRuntime(
+            durabilityRuntimeFactory: NodeTestDurabilityFactoryProbe(runtime: durability).factory,
+            ownerDeviceIDProvider: provider)
+        let node = runtime.makeNode(enabled: [.lan])
+        await node.start()
+
+        await nodeTestHoldTransferWriter(
+            node.transferClaimAuthority, sessionID: "moving-session")
+
+        await node.retireDurabilitySession("moving-session", repoPath: "/tmp/project")
+        #expect(await durability.retireCalls().isEmpty)
+
+        // An unrelated session in the same node is unaffected.
+        await node.retireDurabilitySession("other-session", repoPath: "/tmp/project")
+        #expect(await durability.retireCalls().map(\.sessionID) == ["other-session"])
+
+        await node.stop()
+    }
+
+    /// Once production stops accepting, the retire is dropped rather than queued — and, being a
+    /// producing operation, it can no longer be started after `stop` has drained.
+    @Test("P4: retire is dropped once production stops accepting")
+    func retireIsDroppedOnceProductionStopsAccepting() async throws {
+        let provider = HydrangeaOwnerDeviceIDProvider()
+        let durability = await MainActor.run {
+            NodeTestDurabilityRuntime(ownerDeviceID: provider)
+        }
+        let runtime = NodeTestRuntime(
+            durabilityRuntimeFactory: NodeTestDurabilityFactoryProbe(runtime: durability).factory,
+            ownerDeviceIDProvider: provider)
+        let node = runtime.makeNode(enabled: [.lan])
+        await node.start()
+        await node.retireDurabilitySession("before-stop", repoPath: "/tmp/project")
+        await node.stop()
+
+        await node.retireDurabilitySession("after-stop", repoPath: "/tmp/project")
+
+        #expect(await durability.retireCalls().map(\.sessionID) == ["before-stop"])
+    }
 }
 
 private func nodeTestHead(projectUUID: UUID, snapshotSeq: UInt64) -> HydrangeaHead {

@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import NucleicProtocol
 
 @testable import NucleicCore
 
@@ -114,6 +115,29 @@ struct HydrangeaCryptoTests {
     @Test func theCryptoFloorStartsDown() {
         #expect(HydrangeaCryptoFloor.raised == false)
         #expect(HydrangeaCryptoFloor.current == .v1)
+    }
+
+    /// `capabilityKey` and the wire spelling are one fact stored in two files, and nothing but
+    /// this test holds them together.
+    ///
+    /// `WireCapabilities` lives in the protocol module, which cannot see `HydrangeaCryptoFloor`
+    /// (the dependency runs the other way), so its `CodingKeys` must spell the string literally.
+    /// A rename on either side would compile perfectly and quietly stop the fleet gate from ever
+    /// observing anything — every peer would read as "cannot open v2" forever, which looks exactly
+    /// like a fleet that simply hasn't updated. This suite is the right home because it is the one
+    /// that can import both modules.
+    @Test func capabilityKeyIsTheEncodedWireSpelling() throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let hostJSON = String(decoding: try encoder.encode(
+            WireCapabilities(
+                canModifyToolInput: true, allowAlwaysScopes: [], canOpenSealedV2: true)),
+            as: UTF8.self)
+        #expect(hostJSON.contains("\"\(HydrangeaCryptoFloor.capabilityKey)\":true"))
+
+        let clientJSON = String(decoding: try encoder.encode(
+            WireClientCapabilities(canOpenSealedV2: true)), as: UTF8.self)
+        #expect(clientJSON.contains("\"\(HydrangeaCryptoFloor.capabilityKey)\":true"))
     }
 
     /// The default `seal` is byte-for-byte the legacy shape — no envelope, no behavior change

@@ -2033,8 +2033,30 @@ actor NodeTestDurabilityDataSource: HydrangeaDurabilityDataSource {
     }
 }
 
+/// Installs a durable *active* transfer writer for `sessionID`, so the claim authority refuses a
+/// durability capture lease for it — the "a session move is in progress" precondition. Lives here
+/// rather than in the test file so exercising it does not drag the transfer module's imports into
+/// a file whose monorepo twin has them collapsed into `NucleicCore`.
+func nodeTestHoldTransferWriter(
+    _ authority: HydrangeaTransferClaimAuthority, sessionID: String
+) async {
+    let at = Date(timeIntervalSince1970: 1_800_000_000)
+    _ = await authority.bootstrap(from: [
+        SessionTransferLock(
+            transferID: "node-test-transfer", sessionID: SessionID(rawValue: sessionID),
+            direction: .outbound, peerDeviceID: "host-B", state: .streaming,
+            createdAt: at, updatedAt: at)
+    ])
+}
+
 @MainActor
 final class NodeTestDurabilityRuntime: HydrangeaDurabilityRuntime, @unchecked Sendable {
+    /// One `retireSession` the node facade routed through the producing gate.
+    struct RetireCall: Sendable, Equatable {
+        let sessionID: String
+        let repoPath: String
+    }
+
     struct Snapshot: Sendable, Equatable {
         let ticks: Int
         let tickSessions: [[HydrangeaService.SessionInput]]
@@ -2070,6 +2092,7 @@ final class NodeTestDurabilityRuntime: HydrangeaDurabilityRuntime, @unchecked Se
     private var tickSessions: [[HydrangeaService.SessionInput]] = []
     private var tickProjects: [[HydrangeaService.ProjectInput]] = []
     private var tickOwnerDeviceIDs: [String?] = []
+    private var retires: [RetireCall] = []
     private var producingOperations = 0
     private var maximumConcurrentProducingOperations = 0
     private var activations = 0
@@ -2125,6 +2148,16 @@ final class NodeTestDurabilityRuntime: HydrangeaDurabilityRuntime, @unchecked Se
         defer { endProducing() }
         tickSessions.append([session])
     }
+
+    func retireSession(_ sessionID: String, repoPath: String) async {
+        beginProducing()
+        defer { endProducing() }
+        retires.append(RetireCall(sessionID: sessionID, repoPath: repoPath))
+    }
+
+    /// Read separately from `snapshot()` so the `Snapshot` struct — and every existing
+    /// assertion that builds one — stays exactly as it was.
+    func retireCalls() -> [RetireCall] { retires }
 
     func activateReplication(transport: HydrangeaSyncCoordinator.PeerTransport) {
         replicationTransport = transport

@@ -141,6 +141,7 @@ HydrangeaProtocol            wire layer: CBOR, Noise, framing, envelope, relay/d
         │
 HydrangeaTransfer            session copy/import engine (→ Protocol, Core)
 HydrangeaMirror              transcript mirror store + sync (→ Protocol, Core)
+HydrangeaRemoteProjection    remote transcript projection + render-diff ABI (→ Protocol)
         ▲
         │
 HydrangeaNode                the facade (§3): owns persistence, wires Mesh ↔ Core ↔
@@ -148,7 +149,8 @@ HydrangeaNode                the facade (§3): owns persistence, wires Mesh ↔ 
     │       │                (depends on every library target above)
     │   HydrangeaDaemon      executable `hydrangead` (§4/§5.10)
     │
-HydrangeaProtocolC           C ABI for the Windows host (→ HydrangeaProtocol)
+HydrangeaProtocolC           C ABI for the Windows host (→ HydrangeaProtocol,
+                             HydrangeaRemoteProjection — see §5.12)
 ```
 
 Layering rules: `HydrangeaMesh` stays below `HydrangeaCore` — it moves frames and answers
@@ -1233,6 +1235,25 @@ app (its own child repo, `nucleic-windows`) repoints its build at this package.
 > moves into hydrangea before phase 13, rather than slimming `HydrangeaProtocolC` to protocol-only
 > exports.
 
+**As-built (pre-Phase-13 positioning, 2026-08-24).** The move landed as a copy under §5's standing
+exception, not a move-and-delete: hydrangea gained `HydrangeaRemoteProjection` (all five sources and
+all three test suites of the monorepo target — the literal required surface is only
+`TranscriptProjectionABI`, but its compile closure pulls in the projector and the remaining two
+files are the same pure Foundation+protocol kind, so target identity stayed 1:1 rather than
+inventing a partial-target carve-out), the monorepo `NucleicRemoteProjection` target stayed live and
+unchanged, `NucleicProtocolC` was not touched, and no consumer repointed imports; Phase 13 remains
+gated on Phase 8. The pair is unusual twice over: the monorepo side is the iOS app's
+`Views/Transcript` directory (compiled by both the Xcode app and a path-based SwiftPM target with an
+explicit `sources:` allowlist — the convergence mapping names the ten sibling SwiftUI cards as
+ignores, a list that must stay identical to `Package.swift`'s `exclude:` list), and §8.2's authority
+now covers files the iOS app compiles: a transcript-projection fix lands in hydrangea first. All
+eight files are Foundation+protocol only, so the Linux suite absorbed the tests unchanged; the
+copies differ from their origins by import lines alone, keeping the pair at zero
+`PINNED_FILE_DIFFERENCES` (their doc comments retain monorepo names as provenance text). The gate
+grew 278 → 286 mapped pairs across 17 groups. Disposition at the flip: this pair survives §8.3 (the
+monorepo copy is live iOS app source using the module's internal types) and is deleted at Phase 12,
+when the iOS app consumes the package and the moved types go public.
+
 ## 6. Persistence design
 
 ### 6.1 Node-owned store
@@ -1699,6 +1720,76 @@ activated touch. With this slice, every code clause of step 1 carries an execute
 the release-channel fleet decode gate as the only outstanding step-1/step-2 item before step 3's
 emit flip.
 
+**Fleet-gate instrumentation slice (executed 2026-08-25).** Step 2's release-channel fleet gate and
+step 5's floor raise are now measurable rather than merely specified, without either being
+activated. Hosts advertise `WireCapabilities.canOpenSealedV2` (omitted ⇒ `false`), keyed by the
+existing `HydrangeaCryptoFloor.capabilityKey` constant, which until now had no reader and no
+writer. The bit also rides `WireClientCapabilities`, because a mesh connection is asymmetric — the
+dialer sends `Hello`, the receiver answers `Welcome` — so a Mac that is only ever dialed could
+otherwise never attest its dialer, and the gap would land on precisely the long-offline device
+§7.1.1 protects. **Amendment to §7.2: capabilities now also carry a decode ceiling.** §7.4 step 2
+asks that every participating release channel can decode both dialects, but nothing on the wire
+reported decode ability: `HandshakePreamble` emits `defaultOutboundVersion` by design, and
+`Hello`/`Welcome` carry the *selected* version — all pinned at 1 until step 3, so "highest offered
+dialect" would read 1 for every device forever. Both capability structs therefore also carry
+`maxDecodableWireDialect` (`SyncProtocol.version`; omitted ⇒ 1, the correct reading for every
+deployed peer). It reports the ceiling and does not raise the offer;
+`PeerClient.Config.outboundProtocolVersion` remains step 3's sole knob. Both observations are
+recorded durably per paired device (`PairedDevice.wireObservation`), alongside the peer's release
+channel and last negotiated dialect; the `canOpenSealedV2` timestamp is sticky — §7.1.1 says "has
+been seen advertising" — and a device that later stops advertising is reported as *regressed*
+rather than silently erased, with a single recency-guarded merge rule serving both ingestion sides.
+`HydrangeaServerDiagnostics` gains a typed `HydrangeaFleetGateSummary` answering the two gates
+separately as coverage counts naming unattested devices — crypto-floor readiness over
+shard-holding devices, decode readiness over every paired device, per release channel — and a gate
+passes only with no unattested *and* no regressed device. Per-channel rows are read through a
+three-state `Gate.Status` instead: a channel carrying only phones has no crypto floor to clear, so
+it reports `notApplicable` rather than a standing failure nobody can act on. The summary is
+necessary but not sufficient: it enumerates paired devices only; §7.1.1's deliberate owner action
+is unchanged. The node capability overlay advertises `canOpenSealedV2` truthfully itself
+(`HydrangeaServerBridgeAdapter.replacingNodeCapabilities` forces it `true`, since `HydrangeaNode`
+links the v2 opener), so an embedder cannot flap a capable host into `regressed` by forgetting a
+literal — `AppStore`'s bridge now carries a comment where that literal would have gone; the
+memberwise default stays `false` because protocol-only clients (the phone) genuinely cannot open
+sealed v2. Nothing reads either field as a gate; `HydrangeaCryptoFloor.raised` and the emit default
+are unchanged. Both ABI corpora regenerate for the two unconditionally-emitted keys —
+`v{1,2}/host/welcome.*` and `v2/client/hello.*`, six files per tree — per the §7.2 start-verb
+slice's additive-evolution precedent; `v1/client/hello.*` carries no capability blob and is
+unchanged.
+
+**Archive retirement slice (executed 2026-08-25, owner decision 2026-08-24).** Both closing
+statements of the previous slice held only until this one. `dropAnchorRefs` now has production
+callers; and while no production path yet *resolves* an anchor ref — `anchorCommit` is still
+test-only — the capture path now depends on the anchor commits themselves, probing them by SHA.
+Session archive, session delete, and project delete retire a session's durability state — `AppStore`
+→ `HydrangeaNode.retireDurabilitySession` → `HydrangeaService.retireSession` → `dropAnchorRefs` —
+deleting the hidden anchor refs and scratch index so the repo's own `git gc` can reclaim snapshot
+objects; with ref dual-maintenance down that deletes the carbon spelling, and both spellings in one
+transaction once step 3 activates it. This is deliberate new field behavior shipped without a
+switch: the §7.4 switches gate ABI spellings, and nothing here renames anything; no user-visible
+state is destroyed, because `HydrangeaRestore` replays every chain from the shard store and reads
+no anchor ref. The retire is best-effort and fire-and-forget (archive never awaits git), idempotent,
+a no-op for never-snapshotted sessions, skipped while a transfer writer holds the session, and
+countermanded by an archive-generation token when an unarchive lands before the queued work runs;
+an archived-worktree-sweep catch-up retires every archived session (regardless of completion state)
+once per launch, backfilling archives that predate this slice and collecting every skip path —
+disabled only when worktree cleanup is set to Never. Production now depends on the previous anchor
+commits still existing: `snapshotWorktree` probes them with `cat-file -e` and restarts the chain
+(`parentManifest` nil, one non-thin pack) when they are gone, because a post-gc unarchive would
+otherwise fail every tick and be swallowed as `.clean` forever. A capture racing a retire is
+bounded by a per-session retire epoch, baselined at produce entry and re-checked before the anchor
+write, after it (with a compensating delete — sound because the epoch bump precedes the delete),
+and between manifest store and head announcement; three narrow tails that full closure would need
+per-session produce/retire mutual exclusion to remove are documented in-code as accepted residue,
+including that an orphaned manifest persists as unreferenced store data (the package has no
+production GC pass today). Anchor-ref names are now guarded — a two-rule character/casing whitelist
+making every accepted ID's case-fold class a singleton (canonical uppercase UUIDs, the only shape
+production mints, pass unchanged) — and the activated transaction uses NUL-terminated
+`update-ref --stdin -z`, closing a newline-injection hole the dual-write slice's machinery carried
+while dormant. The same slice repaired a defect that slice shipped: its escrow-seam closure was not
+`@Sendable`, breaking the macOS build under `canImport(Security)` where Linux-only verification
+never compiled it.
+
 ### 7.5 Rollback stance
 
 Every activation is individually reversible: decode-both stays, old Keychain entries and old
@@ -1717,7 +1808,7 @@ and proof that it cannot orphan an old install or user repository; it is outside
 | Ancient user repo restored years later | Snapshot refs unresolvable | Old-ref read fallback is permanent, not windowed. |
 | Rollback after local renames | Store/keys "missing" on the old build | Copy-not-move and verified dual-write for Keychain and every imported source; store-directory activation remains blocked on a cross-platform rollback design. |
 | Corpus regeneration "fixing" a failing test | Evidence of a breaking change erased | v1 corpus immutable by policy (README already states this); v2 additions reviewed against v1 diffs. |
-| Pinned old builds (MDM/canary floors) | Cutover gate never passes | Floor measured per release channel; the gate waits on the slowest supported channel, not calendar time. |
+| Pinned old builds (MDM/canary floors) | Cutover gate never passes | Floor measured per release channel; the gate waits on the slowest supported channel, not calendar time. That per-channel measurement is now instrumented rather than manual: `HydrangeaFleetGateSummary` groups the per-device wire observations by release channel (§7.4, fleet-gate instrumentation slice). |
 
 ## 8. Repo rollout
 
@@ -1801,6 +1892,9 @@ transfer, mirror, dispatch):
 1. Monorepo deletes `Sources/NucleicProtocol`, `Sources/NucleicTailnet`,
    `Sources/NucleicCore/Hydrangea`, `Sources/NucleicCore/Cast`, the moved `Sync/`, `Transfer/`,
    `Mirror/` files, and `Tests/NucleicProtocolTests` + `Tests/NucleicHydrangeaTests`.
+   `NucleicRemoteProjection` is deliberately **not** in that list: its monorepo copy is live iOS
+   app source under `ios/NucleicRemote/.../Views/Transcript` using the module's internal types, so
+   it survives this flip and is deleted at Phase 12 instead (§5.12 as-built).
 2. The app consumes the package as a SwiftPM **path dependency on `hydrangea/`** — the projected
    prefix stays the single source of truth, cross-cutting changes stay atomic in the monorepo,
    and the projection keeps carrying them to the child. Switching to an external URL/tag

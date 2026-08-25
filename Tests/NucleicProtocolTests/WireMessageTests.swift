@@ -424,6 +424,144 @@ import Testing
         #expect(decoded.canUpdateAddresses == false)
     }
 
+    // MARK: Fleet gate — sealed-v2 readiness and decode ceiling (SDK design §7.1.1, §7.4)
+
+    /// Both fleet-gate fields survive a `Welcome` round trip, and — unlike the frozen
+    /// `canServeCarbon`/`canMirrorCarbon` pair — they carry **identically in both dialects**.
+    /// A dialect-conditional encoding here would make the gate's own reading depend on which
+    /// dialect the connection happened to negotiate, which is precisely backwards: the gate exists
+    /// to decide whether the dialect may be raised at all.
+    @Test func welcomeCapabilitiesAdvertiseSealedV2AndDecodeCeiling() throws {
+        let caps = WireCapabilities(
+            canModifyToolInput: true, allowAlwaysScopes: [],
+            canOpenSealedV2: true, maxDecodableWireDialect: HydrangeaWireDialect.v2.rawValue)
+        for dialect: HydrangeaWireDialect in [.v1, .v2] {
+            let decoded = try CBORDecoder().decode(
+                WireCapabilities.self,
+                from: CBOREncoder(wireDialect: dialect).encode(caps))
+            #expect(decoded.canOpenSealedV2 == true)
+            #expect(decoded.maxDecodableWireDialect == HydrangeaWireDialect.v2.rawValue)
+
+            // …and the keys are genuinely on the wire under these spellings, not merely
+            // reconstructible. The crypto floor's `capabilityKey` names this exact string.
+            let json = try ProtocolJSON.makeEncoder(wireDialect: dialect).encode(caps)
+            let text = String(decoding: json, as: UTF8.self)
+            #expect(text.contains("\"canOpenSealedV2\":true"))
+            #expect(text.contains("\"maxDecodableWireDialect\":2"))
+        }
+    }
+
+    /// The same two fields on the `Hello` side. They ride *both* structs because a mesh connection
+    /// is asymmetric — the dialer sends `Hello` and only the receiver answers `Welcome` — so a Mac
+    /// that is only ever dialed could otherwise never attest its dialer, and the blind spot would
+    /// land on exactly the long-offline device §7.1.1 is written to protect.
+    @Test func helloClientCapabilitiesAdvertiseSealedV2AndDecodeCeiling() throws {
+        let caps = WireClientCapabilities(
+            canOpenSealedV2: true, maxDecodableWireDialect: HydrangeaWireDialect.v2.rawValue)
+        for dialect: HydrangeaWireDialect in [.v1, .v2] {
+            let decoded = try CBORDecoder().decode(
+                WireClientCapabilities.self,
+                from: CBOREncoder(wireDialect: dialect).encode(caps))
+            #expect(decoded.canOpenSealedV2 == true)
+            #expect(decoded.maxDecodableWireDialect == HydrangeaWireDialect.v2.rawValue)
+        }
+    }
+
+    /// **The deployed-peer case.** A `Welcome` encoded by a build that predates the fleet gate
+    /// carries neither key, and must decode as "cannot" rather than throwing — absence has to be
+    /// indistinguishable from an explicit `false`, because every peer in the field today is
+    /// absent. The decode ceiling defaults to `1`, not to `SyncProtocol.version`: a peer that
+    /// never mentioned a ceiling is a peer from before ceilings existed, and reading the *local*
+    /// build's ceiling onto a remote row would silently pass a gate nobody attested.
+    @Test func absentCapabilityKeysDecodeAsUnsupported() throws {
+        struct PreGateCaps: Encodable {
+            let canModifyToolInput = true
+            let allowAlwaysScopes: [AlwaysScope] = []
+        }
+        let decoded = try CBORDecoder().decode(
+            WireCapabilities.self, from: CBOREncoder().encode(PreGateCaps()))
+        #expect(decoded.canOpenSealedV2 == false)
+        #expect(decoded.maxDecodableWireDialect == HydrangeaWireDialect.v1.rawValue)
+
+        // Same through JSON, which is the encoding the ABI corpus pins.
+        let json = Data(#"{"canModifyToolInput":true,"allowAlwaysScopes":[]}"#.utf8)
+        let fromJSON = try ProtocolJSON.makeDecoder().decode(WireCapabilities.self, from: json)
+        #expect(fromJSON.canOpenSealedV2 == false)
+        #expect(fromJSON.maxDecodableWireDialect == HydrangeaWireDialect.v1.rawValue)
+    }
+
+    /// The `Hello` half of the deployed-peer case.
+    @Test func absentClientCapabilityKeysDecodeAsUnsupported() throws {
+        struct PreGateClientCaps: Encodable { let canSyncRoster = true }
+        let decoded = try CBORDecoder().decode(
+            WireClientCapabilities.self, from: CBOREncoder().encode(PreGateClientCaps()))
+        #expect(decoded.canOpenSealedV2 == false)
+        #expect(decoded.maxDecodableWireDialect == HydrangeaWireDialect.v1.rawValue)
+    }
+
+    /// Confirmation is **sticky**; the current advertisement is not.
+    ///
+    /// §7.1.1 asks whether a device "has been seen" advertising a v2 opener, so an affirmative
+    /// observation must survive the peer going offline, or being observed by a build that briefly
+    /// failed to ask. But a peer that rolls back to a build without the opener has genuinely
+    /// regressed, and erasing that would be worse than either — hence two fields: the sticky
+    /// timestamp answers the gate, the live flag surfaces the rollback.
+    @Test func wireObservationMergeIsStickyAcrossRegression() {
+        let confirmedAt = Date(timeIntervalSince1970: 1_700_000_000)
+        var row = PeerWireObservation()
+        row.merge(PeerWireObservation(
+            lastAdvertisedCanOpenSealedV2: true,
+            maxDecodableWireDialect: 2, negotiatedWireDialect: 1,
+            channel: .canary, observedAt: confirmedAt))
+        #expect(row.canOpenSealedV2At == confirmedAt)
+        #expect(row.lastAdvertisedCanOpenSealedV2)
+
+        // The peer downgrades: still paired, still talking, no longer advertising.
+        let laterAt = confirmedAt.addingTimeInterval(3600)
+        row.merge(PeerWireObservation(
+            lastAdvertisedCanOpenSealedV2: false,
+            maxDecodableWireDialect: 1, negotiatedWireDialect: 1,
+            channel: .canary, observedAt: laterAt))
+        #expect(row.canOpenSealedV2At == confirmedAt)   // retained, not cleared
+        #expect(row.lastAdvertisedCanOpenSealedV2 == false)
+        #expect(row.maxDecodableWireDialect == 1)       // live fact, tracks the build
+        #expect(row.observedAt == laterAt)
+
+        // An observation that omits a fact leaves the recorded one alone rather than blanking it.
+        // It carries no `observedAt` either, and that is not evidence of age, so it still applies.
+        row.merge(PeerWireObservation(lastAdvertisedCanOpenSealedV2: false))
+        #expect(row.channel == .canary)
+        #expect(row.observedAt == laterAt)
+        #expect(row.canOpenSealedV2At == confirmedAt)
+
+        // A late-delivered *older* handshake. Both ingestion paths write this record, and a
+        // reconnect can land them out of order; without the recency guard this stale frame would
+        // overwrite the live fields with what the peer looked like an hour ago — which here would
+        // read as a rollback undone, and in the mirror case rewinds a healthy peer into the gate's
+        // `regressed` list. The fleet would appear to move while nothing moved at all.
+        row.merge(PeerWireObservation(
+            lastAdvertisedCanOpenSealedV2: true,
+            maxDecodableWireDialect: 2, negotiatedWireDialect: 2,
+            channel: .release, observedAt: confirmedAt))
+        #expect(row.lastAdvertisedCanOpenSealedV2 == false)  // the newer downgrade still stands
+        #expect(row.maxDecodableWireDialect == 1)
+        #expect(row.channel == .canary)
+        #expect(row.observedAt == laterAt)
+        #expect(row.canOpenSealedV2At == confirmedAt)   // the sticky date never moves backwards
+
+        // The guard is one-directional: a genuinely newer frame writes through exactly as before,
+        // so a peer that upgrades back is seen to upgrade rather than being pinned to its worst day.
+        let latestAt = laterAt.addingTimeInterval(3600)
+        row.merge(PeerWireObservation(
+            lastAdvertisedCanOpenSealedV2: true,
+            maxDecodableWireDialect: 2, negotiatedWireDialect: 2,
+            channel: .canary, observedAt: latestAt))
+        #expect(row.lastAdvertisedCanOpenSealedV2)
+        #expect(row.maxDecodableWireDialect == 2)
+        #expect(row.observedAt == latestAt)
+        #expect(row.canOpenSealedV2At == latestAt)      // …and forwards, it does move
+    }
+
     // MARK: Mesh P5 — session transfer
 
     private var transferOffer: TransferOffer {

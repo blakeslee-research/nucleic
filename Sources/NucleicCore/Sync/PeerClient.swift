@@ -163,7 +163,14 @@ public actor PeerClient {
                 // Hydrangea replication (HYDRANGEA_SHARDING §5.1): Macs + runners mirror; alwaysOn
                 // marks pinned members (runners default true — D4).
                 canMirrorHydrangea: mirrorsHydrangea,
-                alwaysOn: alwaysOn)
+                alwaysOn: alwaysOn,
+                // Fleet-gate evidence (SDK design §7.1.1, §7.4 step 5). A Mac links
+                // `HydrangeaCore`, so it genuinely can open a v2-sealed blob and says so. This
+                // gates no verb and does not raise the floor — it only lets the owner see, per
+                // device, whether raising it later would strand anyone. `maxDecodableWireDialect`
+                // is left at its default (`SyncProtocol.version`), which is the honest answer for
+                // whatever protocol build this binary links.
+                canOpenSealedV2: true)
         }
     }
 
@@ -1038,7 +1045,11 @@ public actor PeerClient {
             // seed the token is only pushed *on* a live connection — a chicken-and-egg that strands
             // the runner paired-but-never-connected, so mesh dispatch never sees it and the chat
             // parks forever. That push refreshes this token (bound to our real id) once we're up.
-            relayMembershipToken: payload.relayMembershipToken, relayURL: payload.relayURL)
+            relayMembershipToken: payload.relayMembershipToken, relayURL: payload.relayURL,
+            // Seed the fleet-gate record at pairing rather than waiting for the first reconnect,
+            // so a peer paired once and never dialed again is still counted (§7.1.1). This is the
+            // one site that otherwise discards the received `WireCapabilities` wholesale.
+            wireObservation: Self.observation(from: welcome, at: now))
         // This is the persistence race boundary used by HydrangeaNode teardown. Cancellation
         // before it writes no pin; cancellation after it starts lets this old generation finish.
         try Task.checkCancellation()
@@ -1530,10 +1541,27 @@ public actor PeerClient {
     }
 
     /// Refresh the stored record from a live welcome: newest name + addresses win.
+    /// The fleet-gate observation carried by a host's `Welcome` (SDK design §7.1.1, §7.4 steps
+    /// 2/5) — the outbound mirror of what `ConnectionHandler` records for an inbound `Hello`.
+    /// Both sides fold it in through `PeerWireObservation.merge`, so the sticky/regression rules
+    /// live in exactly one place and two Macs cannot compute different answers.
+    static func observation(from welcome: Welcome, at now: Date) -> PeerWireObservation {
+        PeerWireObservation(
+            canOpenSealedV2At: welcome.capabilities.canOpenSealedV2 ? now : nil,
+            lastAdvertisedCanOpenSealedV2: welcome.capabilities.canOpenSealedV2,
+            maxDecodableWireDialect: welcome.capabilities.maxDecodableWireDialect,
+            negotiatedWireDialect: welcome.protocolVersion,
+            channel: welcome.channel,
+            observedAt: now)
+    }
+
     private func refreshRecord(deviceID: String, welcome: Welcome) async {
         guard var record = await store.device(deviceID) else { return }
         record.label = welcome.host.hostName
-        record.lastSeenAt = Date()
+        let now = Date()
+        record.lastSeenAt = now
+        record.wireObservation = (record.wireObservation ?? PeerWireObservation())
+            .merging(Self.observation(from: welcome, at: now))
         if let fresh = welcome.addresses, !fresh.isEmpty {
             // Merge per-field, don't replace: a welcome sent while the peer's tailnet node is still
             // coming up carries a LAN-only snapshot, and a blob-replace would wipe the tailnet IP we

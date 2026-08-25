@@ -15,7 +15,7 @@ struct HydrangeaDurabilityEscrowSeam: Sendable {
         #if canImport(Security)
         return HydrangeaDurabilityEscrowSeam(
             prepareProjectKeyServiceMigration: projectKeyServiceActivated
-                ? {
+                ? { @Sendable in
                     Task.detached(priority: .utility) {
                         HydrangeaKeyEscrow.prepareMigration(activated: true)
                     }
@@ -79,6 +79,10 @@ protocol HydrangeaDurabilityRuntime: AnyObject, Sendable {
         now: Date
     ) async
     func tickSession(_ session: HydrangeaService.SessionInput) async
+    /// Session archive/delete (§7.3 rule 6). `repoPath` is caller-supplied because a retired
+    /// session is by definition absent from `capturableSessions()`, so there is nothing left to
+    /// resolve it from — the same shape as `produceBaseHistoryNow`'s app-supplied inputs.
+    func retireSession(_ sessionID: String, repoPath: String) async
     func activateReplication(transport: HydrangeaSyncCoordinator.PeerTransport)
     func deactivateReplication()
     func reconcile(peers: [String]) async

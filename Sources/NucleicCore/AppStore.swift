@@ -5327,6 +5327,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             }
             try? await database.deleteSession(id: session.id)
             try? await hydrangeaNode?.removeSessionAttribution(sessionID: session.id)
+            // This cascade deliberately doesn't route through `deleteSession`, so it needs its
+            // own retire or a deleted project leaks every chat's anchor refs. Aimed at the
+            // project root — `discard` above just removed the checkout, and the earlier spelling
+            // resolved the worktree path before that discard and then handed the retire a dead
+            // directory, so every ref it was meant to drop survived the project's deletion.
+            retireHydrangeaAnchorRefs(sessionID: session.id, repoPath: project.rootPath)
             // Deleting the project is permanent for its chats too — drop each one's transcript
             // files (and compressed archive, if the storage sweep packed it away) plus any
             // local Hydrangea-mirror copy, same as a direct `deleteSession`.
@@ -12698,6 +12704,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     }
 
     public func setSessionArchived(_ id: SessionID, _ archived: Bool) async {
+        // Before the first await, so an unarchive can countermand a retire this method already
+        // queued (see `sessionArchiveGeneration`).
+        sessionArchiveGeneration[id, default: 0] &+= 1
+        let archiveGeneration = sessionArchiveGeneration[id] ?? 0
         await mutateSession(id) { await $0.setArchived(archived) }
         if archived {
             autoshipPRSuggestions.removeAll(sessionID: id)
@@ -12712,6 +12722,26 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 reportVMCleanupFailure(vmName)
             }
             await reapSharedControlContainerIfUnused()
+            // …and its Hydrangea producer state. Archiving already stops future capture passes
+            // (`hydrangeaCapturableSessionInputs` filters archived chats), but it never retired
+            // what earlier passes left behind: the hidden anchor refs that keep every snapshot
+            // object — and, under the branch-deleting policy, the chat's old branch tip —
+            // reachable in the project repo forever. Dropping them lets the repo's own `git gc`
+            // reclaim that space. No snapshots are lost: the authoritative copies are in the
+            // shard store and restore replays chains from there, never from these refs.
+            //
+            // Deliberately last, deliberately unchecked, and deliberately not awaited: this is
+            // best-effort disk hygiene, so archive must not fail — or wait on git — because it
+            // didn't work. Anything skipped here (a session move holding the transfer writer,
+            // production already stopping) is collected by `sweepArchivedWorktrees`' catch-up.
+            // Archive is the one flow that still aims at the worktree: unlike a delete, the
+            // checkout is still there, and retiring through it reclaims the scratch index too.
+            if let session = persistedSessionRecords[id],
+                let repoPath = hydrangeaRetireRepoPath(for: session)
+            {
+                retireHydrangeaAnchorRefs(
+                    sessionID: id, repoPath: repoPath, archiveGeneration: archiveGeneration)
+            }
             // Orchestra cascade: putting a supervisor away puts its (still-active) workers away
             // too — they're reachable only through its Workers panel, so left active they'd
             // keep counting toward active-chat rollups and holding containers. Recursive for a
@@ -12755,6 +12785,85 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                     + "chat's original base commit."
             }
         } catch { lastError = "Couldn't re-create the worktree for this chat: \(error)" }
+    }
+
+    /// Where to aim a Hydrangea retire for `session` (HYDRANGEA_SDK_DESIGN §7.4). Anchor refs live
+    /// in the project repo's shared `refs/nucleic/*` namespace, so they resolve from the session
+    /// worktree or the project root equally — but the per-session scratch index lives in the
+    /// *worktree's* own git dir, so prefer the worktree while it's still on disk and that gets
+    /// reclaimed with it. Falls back to the project root once a delete or the archived-worktree
+    /// sweep has taken the checkout away, which is the case that matters most: `refs/nucleic/*`
+    /// survive `git worktree remove`, so those are exactly the sessions whose refs have been
+    /// pinning snapshot objects with nothing left to reclaim them.
+    private func hydrangeaRetireRepoPath(for session: Session) -> String? {
+        if let path = session.worktreePath, !path.isEmpty,
+            FileManager.default.fileExists(atPath: path)
+        {
+            return path
+        }
+        return project(session.projectID)?.rootPath
+    }
+
+    /// The delete flows' variant: always the project root, never the worktree. Deleting a chat
+    /// *removes* its checkout, so a retire aimed at that path either loses a race with `discard`
+    /// or is handed a directory that is already gone — it then fails, silently (best-effort by
+    /// design), and the refs it existed to drop leak forever. The project root is not a fallback
+    /// here but the correct target: `refs/nucleic/*` are repository-wide and resolve from it
+    /// identically, and the one thing the worktree path would have bought — reclaiming that
+    /// worktree's scratch index — is moot, because `discard` takes the whole git dir with it.
+    private func hydrangeaRetireProjectRoot(for session: Session) -> String? {
+        project(session.projectID)?.rootPath
+    }
+
+    /// Per-session archive-state counter, bumped at the *entry* of every `setSessionArchived` call
+    /// — in both directions and before that method's first await. A retire ordered by one archive
+    /// carries the value it saw; any later archive-state change for that session (the unarchive
+    /// that makes it live again, a re-archive that orders a retire of its own) moves the counter
+    /// and the earlier task stands down. Bounded like `hydrangeaSweptRetiredSessions`: one small
+    /// entry per session whose archive state changed this launch.
+    private var sessionArchiveGeneration: [SessionID: UInt64] = [:]
+
+    /// Fire the Hydrangea anchor-ref retire for `sessionID` without waiting on it (§7.4).
+    ///
+    /// Deliberately unstructured: the retire is a handful of sequential git invocations, each
+    /// carrying `GitRunner`'s multi-minute wall-clock bound, so on a pathological repo awaiting it
+    /// inline would freeze archive or delete — a direct UI action — for as long as git took. It is
+    /// best-effort disk hygiene; nothing downstream reads its result, and anything it drops is
+    /// collected by `sweepArchivedWorktrees`' catch-up on this or a later launch. The node itself
+    /// bounds the work: `retireDurabilitySession` skips when a transfer writer holds the session
+    /// and is refused outright once production stops accepting, so this can't outlive the server.
+    ///
+    /// `archiveGeneration` is the archive call site's state token, and only that call site passes
+    /// one. Archive is *reversible*, so an unwitnessed task is a hazard the delete flows don't
+    /// share: archive-then-immediately-unarchive would drop the anchor refs of a session that is
+    /// live again by the time the task runs. Passing the generation makes the task check, on the
+    /// MainActor before the facade is invoked at all, that no later archive-state change has
+    /// superseded it and that the session still exists and is still archived.
+    ///
+    /// The generation, not just the archived flag, is what makes that check work. Both live on the
+    /// MainActor, and the queued task is *ahead of* an unarchive issued right after the archive
+    /// returns — so by the time the unarchive reaches the state the task reads, the task has long
+    /// since run. `sessionArchiveGeneration` is bumped synchronously at `setSessionArchived`'s
+    /// entry, before its first await, which is early enough to countermand a task already queued.
+    private func retireHydrangeaAnchorRefs(
+        sessionID: SessionID, repoPath: String, archiveGeneration: UInt64? = nil
+    ) {
+        let node = hydrangeaNode
+        Task { @MainActor in
+            // ACCEPTED RESIDUE: an unarchive landing *after* this check, while the git work is
+            // running, still drops the refs of a session that is live again. Bounded and
+            // self-healing rather than closed, because closing it means holding the session
+            // against archive-state change across a multi-minute git run: this session's next
+            // capture finds its anchor objects gone, and `previousAnchorsExist` restarts the
+            // chain instead of building on them (the same path the post-retire re-anchor tests
+            // cover). Nothing is lost — the shard store, not these refs, is authoritative.
+            if let archiveGeneration {
+                guard self.sessionArchiveGeneration[sessionID] == archiveGeneration,
+                    let record = self.persistedSessionRecords[sessionID], record.archived
+                else { return }
+            }
+            await node?.retireDurabilitySession(sessionID.rawValue, repoPath: repoPath)
+        }
     }
 
     /// Cascade re-target (LOCKING §5.2): when a parent session is removed, re-point each child's
@@ -12810,6 +12919,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             await deleteSession(workerID)
         }
         await cascadeChildren(of: id)  // re-target nested children before this parent goes away
+        // Captured here because the DB row is gone by the time the retire runs below; only the
+        // session's project is read from it, since the retire aims at the project root (see
+        // `hydrangeaRetireProjectRoot`) rather than the checkout `discard` is about to remove.
+        let hydrangeaRetireRecord = persistedSessionRecords[id]
         if let controller = controllers[id] {
             do { try await controller.discard(force: true) }
             catch { lastError = "Delete failed: \(error)" }
@@ -12850,6 +12963,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         autoshipPRSuggestions.removeAll(sessionID: id)
         try? await database.deleteSession(id: id)
         try? await hydrangeaNode?.removeSessionAttribution(sessionID: id)
+        // Same anchor-ref drop as archive, but permanent — there's no un-archive to come back
+        // for, so nothing will ever re-anchor these objects. Aimed at the project root, because
+        // `discard` above has taken the checkout away; best-effort and unawaited, like the rest
+        // of the teardown.
+        if let hydrangeaRetirePath = hydrangeaRetireRecord.flatMap(
+            hydrangeaRetireProjectRoot(for:))
+        {
+            retireHydrangeaAnchorRefs(sessionID: id, repoPath: hydrangeaRetirePath)
+        }
         // Delete is permanent — drop the transcript files (jsonl + render sidecars + agent home),
         // the compressed archive if the storage sweep packed them away, and any Hydrangea-mirror
         // copy this Mac cached from a peer; none is reachable once the DB row is gone. In-flight
@@ -13242,6 +13364,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         }
     }
 
+    /// Sessions whose anchor refs this launch's sweep has already retired. In memory and per
+    /// launch on purpose: the point is only to stop the sweep re-running the same git work every
+    /// pass for the lifetime of the process, and a fresh launch re-trying costs one cheap
+    /// no-op per archived chat while giving any failed retire a natural second chance. Persisting
+    /// it would buy nothing and would need a schema.
+    private var hydrangeaSweptRetiredSessions: Set<SessionID> = []
+
     /// One archived-worktree cleanup pass. Reclaims the worktree checkout of every **Done**
     /// chat (``Session/isCompleted`` — a finished run, or a last turn classified `.completed`)
     /// that has stayed archived longer than `archivedWorktreeCleanupInterval`, freeing the disk
@@ -13278,6 +13407,32 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let allSessions = (try? await database.loadAllSessions()) ?? []
         let deletesBranch = archivedWorktreeCleanupDeletesBranch
         for session in allSessions {
+            // Hydrangea retire catch-up. Archive retires a chat's anchor refs as it happens, but
+            // that only fires on the transition: every chat archived before that shipped still
+            // pins its snapshot objects, and so does one whose archive-time retire was skipped
+            // (a session move held the transfer writer) or dropped (production was stopping).
+            //
+            // Deliberately ahead of the reclaim guard below and deliberately NOT subject to it:
+            // ref retirement is not worktree cleanup and shares none of its conditions. Inheriting
+            // `isCompleted || movedToDeviceID != nil` meant an archived chat that ended mid-turn —
+            // which keeps its checkout on purpose — leaked its refs permanently, as did any chat
+            // the transfer-writer gate skipped at archive time. Inheriting the checkout/branch
+            // requirements would have excluded exactly the chats whose worktree is already gone,
+            // which is the leaking case this exists for: `refs/nucleic/*` survive
+            // `git worktree remove`. So the gate here is only "archived, and not mid-transfer".
+            //
+            // `hydrangeaSweptRetiredSessions` keeps one pass per session per launch: the retire
+            // is idempotent, but it is still git processes, and re-running it every minute
+            // forever for every archived chat a Mac has ever had is a cost with no payoff. A
+            // retire that failed retries on the next launch, which is the right cadence for
+            // something whose failure mode is "some objects stay reachable a while longer".
+            if session.archived, !transferring.contains(session.id),
+                !hydrangeaSweptRetiredSessions.contains(session.id),
+                let repoPath = hydrangeaRetireRepoPath(for: session)
+            {
+                hydrangeaSweptRetiredSessions.insert(session.id)
+                retireHydrangeaAnchorRefs(sessionID: session.id, repoPath: repoPath)
+            }
             guard !transferring.contains(session.id),
                   session.archived, let archivedAt = session.archivedAt, archivedAt <= cutoff,
                   session.isCompleted || session.movedToDeviceID != nil,
@@ -17853,6 +18008,15 @@ extension AppStore: SyncHostBridge {
             // every AppStore-backed host runs `startChatDirect` and answers it with the created
             // session id or the real failure, instead of the silence the shared `startChat` frame
             // gave a phone composer.
+            // Fleet-gate evidence (SDK design §7.1.1, §7.4 step 5) is deliberately *not* restated
+            // here. `canOpenSealedV2` is a fact about the binary that serves the Welcome rather
+            // than a policy this bridge picks, and every host built from here goes out through
+            // `HydrangeaServerBridgeAdapter.replacingNodeCapabilities`, which forces it true
+            // because that module links `HydrangeaCore`. A literal here would be the line an
+            // adopter copies — and a line an adopter can copy is one they can forget, at which
+            // point a host that genuinely opens v2 advertises `false` and flaps itself into the
+            // gate's `regressed` list. The memberwise default stays `false` for the mirror-image
+            // reason: on a build that truly cannot open v2 (iOS, `nucleic-smoke`) silence is true.
             canStartChatDirect: true)
     }
 

@@ -417,4 +417,180 @@ struct HydrangeaServiceTests {
         // RFC 4122 version/variant bits so the value round-trips as a real UUID everywhere.
         #expect(a.uuidString.split(separator: "-")[2].first == "4")
     }
+
+    // MARK: - Archive-time retirement (§7.4)
+
+    /// `retireSession` is the seam the app's archive path calls. It must drop the anchor refs
+    /// at the caller-supplied path AND forget the session's cadence bookkeeping, which is keyed
+    /// by raw session ID and otherwise never pruned.
+    @MainActor
+    @Test func retireDropsAnchorRefsAndClearsPerSessionCadenceState() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let service = makeService(f)
+        let session = try await makeSession(f)
+        let startedAt = Date(timeIntervalSince1970: 1_800_000_000)
+
+        await service.tick(sessions: [session], now: startedAt)
+        let key = HydrangeaStreamKey(
+            projectUUID: projectUUID, stream: .worktreeSnapshot, sessionID: "svc-1")
+        let first = await service.store.heads(projectUUID: projectUUID)[key]
+        #expect(first != nil)
+        let anchored = try await f.git.run(
+            ["rev-parse", "--verify", "--quiet", "refs/nucleic/carbon/svc-1/wt"], in: f.sessionWT)
+        #expect(anchored.ok)  // precondition: the refs this retire must reclaim exist
+
+        await service.retireSession("svc-1", repoPath: f.sessionWT)
+
+        for leaf in ["wt", "idx"] {
+            let after = try await f.git.run(
+                ["rev-parse", "--verify", "--quiet", "refs/nucleic/carbon/svc-1/\(leaf)"],
+                in: f.sessionWT)
+            #expect(after.ok == false)
+        }
+        // Cadence state forgotten: a plain tick at the SAME `now` that was just gated by the
+        // cadence window now captures immediately, because `lastTicked` no longer has an entry.
+        try f.write("work.txt", "edited after the retire\n", in: f.sessionWT)
+        await service.tick(sessions: [session], now: startedAt)
+        let second = await service.store.heads(projectUUID: projectUUID)[key]
+        #expect(second != first)
+    }
+
+    /// A produce already in flight when the retire lands must not undo it. The abort arm used to
+    /// record a no-op and fall through to `cadences[sessionID] = cadence`, which put the session
+    /// straight back in the wheel a moment after `retireSession` took it out — and nothing would
+    /// ever have removed it again, because the chat is archived and no further tick reaches it.
+    @MainActor
+    @Test func aRetireDuringAnInFlightProduceLeavesNoCadenceEntry() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let arm = f.root.appendingPathComponent("arm").path
+        let parked = f.root.appendingPathComponent("parked").path
+        let release = f.root.appendingPathComponent("release").path
+        let shim = f.root.appendingPathComponent("git-shim.sh").path
+        // Parks the first `commit-tree` AFTER the test arms it, so the warm-up tick below runs
+        // to completion and only the second capture straddles the retire.
+        try Data(
+            """
+            #!/bin/sh
+            for a in "$@"; do
+              if [ "$a" = "commit-tree" ] && [ -e "\(arm)" ] && [ ! -e "\(parked)" ]; then
+                : > "\(parked)"
+                while [ ! -e "\(release)" ]; do sleep 0.02; done
+              fi
+            done
+            exec git "$@"
+            """.utf8
+        ).write(to: URL(fileURLWithPath: shim))
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: shim)
+
+        let service = HydrangeaService(
+            root: f.hydrangeaRoot, git: GitRunner(executable: shim), ownerDeviceID: { "host-A" })
+        let session = try await makeSession(f)
+        let startedAt = Date(timeIntervalSince1970: 1_800_000_000)
+
+        await service.tick(sessions: [session], now: startedAt)
+        #expect(await service.hasCadenceEntry(sessionID: "svc-1"))  // in the wheel
+
+        _ = FileManager.default.createFile(atPath: arm, contents: Data())
+        try f.write("work.txt", "more uncommitted work\n", in: f.sessionWT)
+        let straggler = Task { @MainActor in
+            await service.tick(sessions: [session], now: startedAt.addingTimeInterval(3600))
+        }
+        while !FileManager.default.fileExists(atPath: parked) {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        await service.retireSession("svc-1", repoPath: f.sessionWT)
+        #expect(await service.hasCadenceEntry(sessionID: "svc-1") == false)
+
+        _ = FileManager.default.createFile(atPath: release, contents: Data())
+        await straggler.value
+        // The straggler saw `.abortedSessionRetired` and wrote nothing back.
+        #expect(await service.hasCadenceEntry(sessionID: "svc-1") == false)
+    }
+
+    /// The window *before* the worktree capture even starts. `produce` ships the session-branch
+    /// history first (the D1 coupling), and that packs and shards — long enough for a retire to
+    /// land inside it. A baseline read at `snapshotWorktree`'s own entry would already include
+    /// that retire and the capture would sail through every epoch check, re-anchoring a chat being
+    /// put away; the baseline belongs at `produce`'s entry instead.
+    @MainActor
+    @Test func aRetireDuringTheHistoryCaptureStopsTheWorktreePass() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let arm = f.root.appendingPathComponent("arm").path
+        let parked = f.root.appendingPathComponent("parked").path
+        let release = f.root.appendingPathComponent("release").path
+        let shim = f.root.appendingPathComponent("git-shim.sh").path
+        // Parks the first armed `pack-objects`. With the branch tip moved below, that is the
+        // *history* pack — `snapshotHistory` runs before `snapshotWorktree` ever gets a turn.
+        try Data(
+            """
+            #!/bin/sh
+            for a in "$@"; do
+              if [ "$a" = "pack-objects" ] && [ -e "\(arm)" ] && [ ! -e "\(parked)" ]; then
+                : > "\(parked)"
+                while [ ! -e "\(release)" ]; do sleep 0.02; done
+              fi
+            done
+            exec git "$@"
+            """.utf8
+        ).write(to: URL(fileURLWithPath: shim))
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: shim)
+
+        let service = HydrangeaService(
+            root: f.hydrangeaRoot, git: GitRunner(executable: shim), ownerDeviceID: { "host-A" })
+        let session = try await makeSession(f)
+        let startedAt = Date(timeIntervalSince1970: 1_800_000_000)
+
+        await service.tick(sessions: [session], now: startedAt)
+        let anchored = try await f.git.run(
+            ["rev-parse", "--verify", "--quiet", "refs/nucleic/carbon/svc-1/wt"], in: f.sessionWT)
+        #expect(anchored.ok)  // precondition: the warm-up pass anchored
+
+        // Move the tip so the second pass has history to ship, and leave the worktree dirty so it
+        // has a snapshot to take as well.
+        try f.write("shipped.txt", "committed work\n", in: f.sessionWT)
+        try await f.sh(["add", "-A"], in: f.sessionWT)
+        try await f.sh(["commit", "-m", "move the tip"], in: f.sessionWT)
+        try f.write("work.txt", "more uncommitted work\n", in: f.sessionWT)
+
+        _ = FileManager.default.createFile(atPath: arm, contents: Data())
+        let straggler = Task { @MainActor in
+            await service.tick(sessions: [session], now: startedAt.addingTimeInterval(3600))
+        }
+        while !FileManager.default.fileExists(atPath: parked) {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        // Parked inside the history pack — the worktree capture has not begun.
+        await service.retireSession("svc-1", repoPath: f.sessionWT)
+        _ = FileManager.default.createFile(atPath: release, contents: Data())
+        await straggler.value
+
+        for leaf in ["wt", "idx"] {
+            let after = try await f.git.run(
+                ["rev-parse", "--verify", "--quiet", "refs/nucleic/carbon/svc-1/\(leaf)"],
+                in: f.sessionWT)
+            #expect(after.ok == false)  // not re-anchored by the straggling capture
+        }
+        #expect(await service.hasCadenceEntry(sessionID: "svc-1") == false)
+    }
+
+    /// Retiring a session that never produced must not throw or wedge the service.
+    @MainActor
+    @Test func retireOfAnUnknownSessionIsHarmless() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let service = makeService(f)
+        let session = try await makeSession(f)
+
+        await service.retireSession("never-seen", repoPath: f.repo)
+        await service.retireSession("never-seen", repoPath: f.repo)
+
+        // The service is still live and still produces for a real session.
+        await service.tick(sessions: [session])
+        let key = HydrangeaStreamKey(
+            projectUUID: projectUUID, stream: .worktreeSnapshot, sessionID: "svc-1")
+        #expect(await service.store.heads(projectUUID: projectUUID)[key] != nil)
+    }
 }

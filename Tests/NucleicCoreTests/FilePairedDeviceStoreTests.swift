@@ -33,6 +33,57 @@ import NucleicProtocol
         #expect(loaded == device("iphone-1"))
     }
 
+    /// The fleet gate's whole value is that it survives a peer going quiet — §7.1.1 asks whether
+    /// a device "has been seen" advertising a v2 opener, not whether it is connected now. That
+    /// only holds if the observation is durable, so this pins the write/read cycle rather than
+    /// trusting the in-memory row.
+    @Test func wireObservationSurvivesWriteReadCycle() async throws {
+        let url = tempURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+
+        let observedAt = Date(timeIntervalSince1970: 1_700_000_900)
+        var device = device("mac-1")
+        device.wireObservation = PeerWireObservation(
+            canOpenSealedV2At: observedAt, lastAdvertisedCanOpenSealedV2: true,
+            maxDecodableWireDialect: HydrangeaWireDialect.v2.rawValue,
+            negotiatedWireDialect: HydrangeaWireDialect.v1.rawValue,
+            channel: .canary, observedAt: observedAt)
+
+        let store = FilePairedDeviceStore(url: url)
+        await store.upsert(device)
+
+        let reopened = await FilePairedDeviceStore(url: url).device("mac-1")
+        #expect(reopened?.wireObservation?.canOpenSealedV2At == observedAt)
+        #expect(reopened?.wireObservation?.lastAdvertisedCanOpenSealedV2 == true)
+        #expect(reopened?.wireObservation?.maxDecodableWireDialect == 2)
+        #expect(reopened?.wireObservation?.negotiatedWireDialect == 1)
+        #expect(reopened?.wireObservation?.channel == .canary)
+    }
+
+    /// Forward compatibility with every store file already on disk. `PairedDevice` decodes with a
+    /// hand-written `init(from:)`, so a missing key would throw rather than default — and this
+    /// file predates the fleet gate on every host in the fleet. A throw here would degrade the
+    /// whole store to empty (see `corruptFileDegradesToEmpty`), silently unpairing every device.
+    @Test func storeFileWithoutWireObservationLoadsAsNeverObserved() async throws {
+        let url = tempURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+        // Written by hand rather than by encoding today's type: the point is a payload from a
+        // build that had no such field, which today's encoder can no longer produce.
+        let key = Data(repeating: 0xAB, count: 32).base64EncodedString()
+        let legacy = """
+        [{"deviceID":"iphone-1","label":"iPhone","staticPublicKey":"\(key)",\
+        "scope":"control","pairedAt":1700000000}]
+        """
+        try Data(legacy.utf8).write(to: url)
+
+        let loaded = await FilePairedDeviceStore(url: url).device("iphone-1")
+        #expect(loaded != nil)
+        #expect(loaded?.wireObservation == nil)
+    }
+
     @Test func removeIsPersisted() async throws {
         let url = tempURL()
         defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }

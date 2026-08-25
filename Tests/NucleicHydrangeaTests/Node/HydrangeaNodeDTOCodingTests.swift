@@ -88,7 +88,7 @@ struct HydrangeaNodeDTOCodingTests {
 
         try expectCoding(
             pairedDevice,
-            pinned: #"{"addresses":{"lanHint":"studio.local:9443","relayRoomID":"room-1","tailnet":"100.64.0.1","updatedAt":"2024-01-02T03:04:05Z"},"capabilities":{"canHost":true,"canRunAgents":true},"deviceID":"device-1","kind":"mac","label":"Travel Mac","lastSeenAt":"2024-01-02T03:05:05Z","pairedAt":"2024-01-02T03:04:05Z","pushToken":"push-token","relayMembershipToken":"relay-token","relayURL":"https://relay.example.test","scope":"control","staticPublicKey":"AQID"}"#)
+            pinned: #"{"addresses":{"lanHint":"studio.local:9443","relayRoomID":"room-1","tailnet":"100.64.0.1","updatedAt":"2024-01-02T03:04:05Z"},"capabilities":{"canHost":true,"canRunAgents":true},"deviceID":"device-1","kind":"mac","label":"Travel Mac","lastSeenAt":"2024-01-02T03:05:05Z","pairedAt":"2024-01-02T03:04:05Z","pushToken":"push-token","relayMembershipToken":"relay-token","relayURL":"https://relay.example.test","scope":"control","staticPublicKey":"AQID","wireObservation":{"canOpenSealedV2At":"2024-01-02T03:04:05Z","channel":"canary","lastAdvertisedCanOpenSealedV2":true,"maxDecodableWireDialect":2,"negotiatedWireDialect":1,"observedAt":"2024-01-02T03:05:05Z"}}"#)
     }
 
     @Test func diagnosticDTOsHavePinnedStableJSON() throws {
@@ -124,7 +124,7 @@ struct HydrangeaNodeDTOCodingTests {
             pairedDevices: [])
         try expectCoding(
             diagnostics,
-            pinned: #"{"activeTransports":["lan"],"enabledTransports":["lan","relay"],"lastError":{"code":"transportFailed","message":"relay unavailable"},"pairedDevices":[],"state":"running","transportRows":[{"changedAt":"2024-01-02T03:04:05Z","loginURL":"https://login.example.test","message":"retrying","state":"degraded","transport":"relay"}]}"#)
+            pinned: #"{"activeTransports":["lan"],"enabledTransports":["lan","relay"],"fleetGate":{"byChannel":[],"cryptoFloor":{"applicable":0,"confirmed":0,"regressed":[],"unattested":[]},"decodeGate":{"applicable":0,"confirmed":0,"regressed":[],"unattested":[]},"unknownChannel":0},"lastError":{"code":"transportFailed","message":"relay unavailable"},"pairedDevices":[],"state":"running","transportRows":[{"changedAt":"2024-01-02T03:04:05Z","loginURL":"https://login.example.test","message":"retrying","state":"degraded","transport":"relay"}]}"#)
 
         try expectCoding(
             HydrangeaNode.Event.inboundPairingClosed(
@@ -329,7 +329,7 @@ struct HydrangeaNodeDTOCodingTests {
             releaseChannel: .canary)
         try expectCoding(
             snapshot,
-            pinned: #"{"capabilities":{"allowAlwaysScopes":["session"],"canAcknowledgeDispatch":false,"canBrokerAgentLogin":false,"canCast":false,"canCreateProjects":false,"canDelegateIntelligence":false,"canDirectConnect":false,"canFetchDiff":false,"canListPeers":false,"canMarkSessionDone":false,"canMintPairingCode":false,"canModifyToolInput":true,"canPushLiveActivity":false,"canPushToStartLiveActivity":false,"canReceiveForegroundState":false,"canReceiveSealedCredentials":false,"canReceiveSessionTransfer":false,"canResolveProcessStall":false,"canRevokeCredentials":false,"canRouteIntelligence":false,"canServeCarbon":false,"canStartChatDirect":false,"canStreamComposer":false,"canSyncRoster":false,"canSyncSettings":false,"canSyncTranscripts":false,"canTransferOnRequest":false,"canUpdateAddresses":false},"hostInfo":{"hostID":"host-1","hostName":"Studio"},"hostKind":"mac","intelligenceCatalog":{"defaultLevel":3,"levels":[],"orchestraAvailable":false,"orchestraBlurb":"","orchestraDisplayName":"Orchestra","routes":[]},"modelCatalog":{"effortDisplayNames":{},"fallbackEffort":"high","fallbackModel":"","groups":[],"orchestraRequiresControlNote":"Requires Nucleic Control","orchestraSentinel":"orchestra"},"releaseChannel":"canary"}"#)
+            pinned: #"{"capabilities":{"allowAlwaysScopes":["session"],"canAcknowledgeDispatch":false,"canBrokerAgentLogin":false,"canCast":false,"canCreateProjects":false,"canDelegateIntelligence":false,"canDirectConnect":false,"canFetchDiff":false,"canListPeers":false,"canMarkSessionDone":false,"canMintPairingCode":false,"canModifyToolInput":true,"canOpenSealedV2":false,"canPushLiveActivity":false,"canPushToStartLiveActivity":false,"canReceiveForegroundState":false,"canReceiveSealedCredentials":false,"canReceiveSessionTransfer":false,"canResolveProcessStall":false,"canRevokeCredentials":false,"canRouteIntelligence":false,"canServeCarbon":false,"canStartChatDirect":false,"canStreamComposer":false,"canSyncRoster":false,"canSyncSettings":false,"canSyncTranscripts":false,"canTransferOnRequest":false,"canUpdateAddresses":false,"maxDecodableWireDialect":2},"hostInfo":{"hostID":"host-1","hostName":"Studio"},"hostKind":"mac","intelligenceCatalog":{"defaultLevel":3,"levels":[],"orchestraAvailable":false,"orchestraBlurb":"","orchestraDisplayName":"Orchestra","routes":[]},"modelCatalog":{"effortDisplayNames":{},"fallbackEffort":"high","fallbackModel":"","groups":[],"orchestraRequiresControlNote":"Requires Nucleic Control","orchestraSentinel":"orchestra"},"releaseChannel":"canary"}"#)
 
         try expectCoding(
             HydrangeaTranscriptBatch(header: nil, revertEpoch: 4, events: []),
@@ -449,6 +449,93 @@ struct HydrangeaNodeDTOCodingTests {
             lockOwnerSessionID: nil)
     }
 
+    // MARK: Fleet gate (SDK design §7.1.1, §7.4)
+
+    /// The per-device evidence survives the node's DTO boundary intact. It is carried, never
+    /// recomputed here — the aggregate readout is only as honest as this projection.
+    @Test func pairedDeviceDTORoundTripsWireObservation() throws {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+
+        let decoded = try decoder.decode(
+            HydrangeaPairedDevice.self, from: encoder.encode(pairedDevice))
+        #expect(decoded.wireObservation?.canOpenSealedV2At == instant)
+        #expect(decoded.wireObservation?.lastAdvertisedCanOpenSealedV2 == true)
+        #expect(decoded.wireObservation?.maxDecodableWireDialect == 2)
+        #expect(decoded.wireObservation?.channel == .canary)
+
+        // A row written before the fleet gate shipped carries no observation and must load as
+        // never-observed rather than throwing — the store predates the field by every release.
+        let legacy = """
+        {"deviceID":"d","label":"L","staticPublicKey":"AQID","scope":"control",\
+        "pairedAt":"2024-01-02T03:04:05Z","kind":"mac","capabilities":{"canHost":true,\
+        "canRunAgents":true}}
+        """
+        let old = try decoder.decode(HydrangeaPairedDevice.self, from: Data(legacy.utf8))
+        #expect(old.wireObservation == nil)
+    }
+
+    /// The aggregate is derived from the rows, sorted, and stable.
+    ///
+    /// Sorting is not cosmetic here: `unattested` is the list an owner reads to decide whether
+    /// raising the crypto floor would strand someone, and `byChannel` is an array precisely
+    /// because a `[ReleaseChannel: Gate]` neither encodes as a JSON object nor orders
+    /// deterministically. An unstable encoding would churn every diagnostics export.
+    @Test func serverDiagnosticsRoundTripsFleetGateSummary() throws {
+        let confirmed = device("m-confirmed", kind: .mac, observation: PeerWireObservation(
+            canOpenSealedV2At: instant, lastAdvertisedCanOpenSealedV2: true,
+            maxDecodableWireDialect: 2, channel: .release, observedAt: instant))
+        let silent = device("m-silent", kind: .mac, observation: nil)
+        // Deliberately inserted before `m-silent` so a passing `unattested` assertion proves the
+        // sort rather than the insertion order.
+        let alsoSilent = device("m-also-silent", kind: .mac, observation: PeerWireObservation(
+            maxDecodableWireDialect: 1, channel: .canary, observedAt: instant))
+
+        let diagnostics = HydrangeaServerDiagnostics(
+            state: .running,
+            enabledTransports: [.lan],
+            activeTransports: [.lan],
+            transportRows: [],
+            pairedDevices: [confirmed, silent, alsoSilent])
+
+        let gate = diagnostics.fleetGate
+        #expect(gate.cryptoFloor.applicable == 3)
+        #expect(gate.cryptoFloor.confirmed == 1)
+        #expect(gate.cryptoFloor.unattested == ["m-also-silent", "m-silent"])
+        #expect(gate.cryptoFloor.passes == false)
+        #expect(gate.decodeGate.confirmed == 1)
+        // `byChannel` covers only devices whose channel was observed; `m-silent` has none.
+        #expect(gate.byChannel.map(\.channel) == [.canary, .release])
+        #expect(gate.unknownChannel == 1)
+
+        // The derived summary reaches the exported artifact…
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let text = String(decoding: try encoder.encode(diagnostics), as: UTF8.self)
+        #expect(text.contains(#""unattested":["m-also-silent","m-silent"]"#))
+
+        // …and a decoded snapshot recomputes it from its own device list rather than trusting the
+        // encoded copy, so a snapshot can never disagree with the rows it carries.
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let round = try decoder.decode(
+            HydrangeaServerDiagnostics.self, from: Data(text.utf8))
+        #expect(round == diagnostics)
+        #expect(round.fleetGate == gate)
+    }
+
+    private func device(
+        _ id: String, kind: PeerKind, observation: PeerWireObservation?
+    ) -> HydrangeaPairedDevice {
+        HydrangeaPairedDevice(
+            deviceID: id, label: id, staticPublicKey: Data([1]), scope: .control,
+            pairedAt: instant, kind: kind, capabilities: .hostAndAgents,
+            wireObservation: observation)
+    }
+
     private var pairedDevice: HydrangeaPairedDevice {
         HydrangeaPairedDevice(
             deviceID: "device-1",
@@ -466,7 +553,14 @@ struct HydrangeaNodeDTOCodingTests {
                 relayRoomID: "room-1",
                 updatedAt: instant),
             relayMembershipToken: "relay-token",
-            relayURL: "https://relay.example.test")
+            relayURL: "https://relay.example.test",
+            wireObservation: PeerWireObservation(
+                canOpenSealedV2At: instant,
+                lastAdvertisedCanOpenSealedV2: true,
+                maxDecodableWireDialect: HydrangeaWireDialect.v2.rawValue,
+                negotiatedWireDialect: HydrangeaWireDialect.v1.rawValue,
+                channel: .canary,
+                observedAt: instant.addingTimeInterval(60)))
     }
 
     private var clientPeer: MeshPeer {
