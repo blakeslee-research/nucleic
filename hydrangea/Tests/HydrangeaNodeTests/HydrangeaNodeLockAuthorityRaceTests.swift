@@ -188,6 +188,7 @@ private actor LockRaceDataSource: HydrangeaDurabilityDataSource {
 
     func capturableSessions() async -> [HydrangeaService.SessionInput] { [] }
     func projectInputs() async -> [HydrangeaService.ProjectInput] { [] }
+    func retentionInventory() async -> [HydrangeaRetentionProjectInventory] { [] }
 
     func lockContexts() async -> [HydrangeaLockContext] {
         lockContextCalls += 1

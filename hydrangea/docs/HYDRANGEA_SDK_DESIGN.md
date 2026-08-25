@@ -1790,6 +1790,45 @@ while dormant. The same slice repaired a defect that slice shipped: its escrow-s
 `@Sendable`, breaking the macOS build under `canImport(Security)` where Linux-only verification
 never compiled it.
 
+**Shard-store garbage-collection slice, stage 1 (executed 2026-08-25; activation staged,
+owner-gated).** The previous slice's closing note — that an orphaned manifest persists because the
+package has no production GC pass — is what this one answers. The store's test-only
+`collectGarbage`, whose bucket-based K-retention deleted `parentManifest` ancestors that
+`HydrangeaRestore` and replication still walk (an expectation its own unit test pinned, asserting
+the four oldest of a twelve-deep chain gone at K = 8), is replaced by a graph-based, fail-closed
+collector with a production scheduler. Reachability marks from every `heads.json` head through
+transitive `parentManifest` closures to shards, with every reachable shard's content verified
+against its `blobID` before any deletion is planned; an unreadable or undecryptable manifest, one
+sealed for another project, an incomplete or hash-failing head closure, an unreadable `heads.json`,
+or any enumeration error blocks the entire project pass with a typed `HydrangeaGCOutcome` and
+`blockedReason` and zero deletions, and a missing project key skips it the same way — the old
+skip-and-sweep escalation of one corrupt manifest into data loss (`else { continue }`, then sweep
+everything unmarked) is gone. `HydrangeaNode` schedules at most one due project per ten-second
+durability turn, hourly per project, first attempt five minutes after start with device-stable
+FNV-1a jitter over a five-minute window, rotating a cursor past busy projects so none starves the
+rest, stopped and drained with the other production operations. Per-project activity leases
+(`withProjectActivity`, a counted lease read synchronously on the store actor) held across every
+complete multi-call store operation — the three snapshot captures, both restores, lock-ledger
+append and fold, chain sync, lock-fence application — keep the collector off in-flight work;
+`sweepMinAge` stays 48 h as an mtime AGE floor only, and the previously never-reclaimed quarantine
+directory is swept after 14 days with its own counters. Deletion failures are counted and sampled,
+and a manifest whose deletion fails protects its shards for the pass; manifests sweep before
+shards; usage caches invalidate on deletion. Typed per-project reports and a
+`HydrangeaGarbageCollectionDiagnostics` snapshot ride the diagnostics API alongside
+`durabilitySnapshot()`. Activation is a launch-snapshotted internal mode
+(`HydrangeaGarbageCollectionActivation.shippingMode`, snapshotted into
+`HydrangeaNodeServerDependencies`) shipping compile-time `reportOnly` — the planner runs and
+reports but deletes nothing; `orphanOnly` (which would reclaim the archive-retirement race's
+unreferenced manifests past the floor) and `full` await deliberate owner activation, and `full`
+additionally blocks before planning on a deferred follow-up slice carrying the retained-restore-root
+head vocabulary, decode capability, and periodic self-contained producer checkpoints that make
+K-pruning safe fleet-wide — no wire, ABI, or corpus byte changed in this slice. Archived sessions'
+reachable chains are never collected, superseding [HYDRANGEA_SHARDING.md](HYDRANGEA_SHARDING.md)
+§7.3's archive-grace deletion rule. Review hardened the write side too: `advanceHead` now loads
+heads strictly (only genuine absence reads as empty; a transient read failure can no longer
+authorize persisting a truncated map that silently erases durable roots) and publishes the heads
+cache only after persistence succeeds.
+
 ### 7.5 Rollback stance
 
 Every activation is individually reversible: decode-both stays, old Keychain entries and old
@@ -2077,12 +2116,16 @@ originals and conclude the retirement is incomplete:
 recorded here because neither is retirement work: (1) **RESOLVED 2026-08-18:** the six
 `SyncHostBridge` hydrangea defaults were deleted and every conformer now supplies explicit live or
 inert witnesses, so dropping the app's node-backed implementations is a compile-time failure; and
-(2) the Orchestra
+(2) **RESOLVED 2026-08-18:** the Orchestra
 `AppStoreTests.supervisorRow*` pair (`supervisorRowSignalsAttentionWhileItsWorkerIsBlocked()`,
-which hangs deterministically, and `supervisorRowRollsUpEveryWorkerAttentionState()`, which fails)
-is a **pre-existing defect unrelated to this work** — introduced 2026-08-07 by merge `76b8cd06d5`,
-with `git diff 774bbee8d..HEAD -- Tests/NucleicCoreTests/AppStoreTests.swift` empty across the
-whole retirement — and is owed to its own owner, not to this phase.
+which hung deterministically, and `supervisorRowRollsUpEveryWorkerAttentionState()`, which failed)
+was a pre-existing defect unrelated to this work — introduced 2026-08-07 by merge `76b8cd06d5` —
+and was repaired, test-only, by `e865fbe81e`: the hang was a self-deadlocking
+`awaitOpenSessionSettled` on a gate the test itself held shut, replaced by a transcript-readiness
+wait; the failure was a fixture ending on a clean `.completed` outcome, which production
+deliberately stamps Done and short-circuits past disposition classification, replaced by
+`.maxTurns`. Re-verified 2026-08-25: the suite completes without wedging (~82–86 s, three
+consecutive runs).
 
 **2a — node-owned server.**
 

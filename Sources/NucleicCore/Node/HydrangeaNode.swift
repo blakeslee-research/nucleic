@@ -104,6 +104,10 @@ public actor HydrangeaNode {
     /// remote session's origin. nil until then, which the lock routing reads as "fail closed".
     var lockAuthority: HydrangeaLockAuthority?
     var handledDurabilityAnnouncements: Set<HydrangeaDurabilityAnnouncementKey> = []
+    static let garbageCollectionInterval: TimeInterval = 3600
+    static let garbageCollectionInitialDelay: TimeInterval = 5 * 60
+    static let garbageCollectionJitterWindow: UInt64 = 5 * 60
+    var garbageCollectionState = HydrangeaGarbageCollectionScheduleState()
 
     var diagnosticState: HydrangeaServerState = .off
     var diagnosticActiveTransports: Set<ListenerTransport> = []
@@ -172,6 +176,9 @@ public actor HydrangeaNode {
             initialSnapshot: initialDiagnostics,
             initialClientSnapshot: initialClientDiagnostics,
             initialDurabilitySnapshot: initialDurabilityDiagnostics,
+            initialGarbageCollectionSnapshot: HydrangeaGarbageCollectionDiagnostics(
+                mode: dependencies.garbageCollectionMode,
+                intervalSeconds: Self.garbageCollectionInterval),
             durabilityRuntimeBox: durabilityRuntimeBox,
             persistenceCoordinator: persistenceCoordinator,
             dispatchStore: delegates.dispatch?.dispatchStore,

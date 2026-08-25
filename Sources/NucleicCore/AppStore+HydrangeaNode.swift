@@ -504,6 +504,30 @@ extension AppStore: HydrangeaDurabilityDataSource {
         hydrangeaDurabilityProjectInputs()
     }
 
+    public func retentionInventory() async -> [HydrangeaRetentionProjectInventory] {
+        let persistedProjects = (projects + archivedProjects).sorted {
+            $0.id.rawValue < $1.id.rawValue
+        }
+        var rows: [HydrangeaRetentionProjectInventory] = []
+        rows.reserveCapacity(persistedProjects.count)
+        for project in persistedProjects {
+            let projectUUID = UUID(uuidString: project.id.rawValue)
+                ?? HydrangeaService.derivedUUID(fromLegacyID: project.id.rawValue)
+            let projectLifecycle: HydrangeaRetentionProjectInventory.Lifecycle =
+                project.isArchived ? .archived : .active
+            let persistedSessions = await sessions(for: project.id)
+            rows.append(.init(
+                projectUUID: projectUUID,
+                lifecycle: projectLifecycle,
+                sessions: persistedSessions.map {
+                    .init(
+                        sessionID: $0.id.rawValue,
+                        lifecycle: ($0.archived || project.isArchived) ? .archived : .active)
+                }))
+        }
+        return rows.sorted { $0.projectUUID.uuidString < $1.projectUUID.uuidString }
+    }
+
     public func lockContexts() async -> [HydrangeaLockContext] {
         await hydrangeaLockContextBatch()
     }

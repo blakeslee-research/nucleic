@@ -34,15 +34,47 @@ public actor HydrangeaShardStore {
 
     private let root: URL
     private let keyProvider: KeyProvider
-    /// heads.json contents per project, loaded lazily and kept authoritative in memory.
+    /// Read-through convenience cache for ordinary head queries. GC and head mutations bypass it
+    /// so a stale or failed read can never become destructive authority.
     private var headsCache: [UUID: [HydrangeaStreamKey: HydrangeaHead]] = [:]
     /// Last computed ``usage(project:now:)`` per project, with when it was walked — see
     /// ``usageCacheTTL``. Purely a rate limiter on the directory walk; never a source of truth.
     private var usageCache: [UUID: (usage: HydrangeaStoreUsage, computedAt: Date)] = [:]
+    /// Counted across complete multi-call operations. The increment/check contain no suspension
+    /// point, so either an operation has acquired its lease or GC has begun its synchronous pass.
+    private var projectActivityCounts: [UUID: Int] = [:]
+    private let removeItem: @Sendable (URL) throws -> Void
+    private let writeHeads: @Sendable (Data, URL) throws -> Void
 
     public init(root: URL, keyProvider: @escaping KeyProvider) {
         self.root = root
         self.keyProvider = keyProvider
+        self.removeItem = { try FileManager.default.removeItem(at: $0) }
+        self.writeHeads = { try Self.atomicWrite($0, to: $1) }
+    }
+
+    /// Deterministic deletion seam for collector failure tests. Production uses the public init.
+    init(
+        root: URL,
+        keyProvider: @escaping KeyProvider,
+        removeItem: @escaping @Sendable (URL) throws -> Void
+    ) {
+        self.root = root
+        self.keyProvider = keyProvider
+        self.removeItem = removeItem
+        self.writeHeads = { try Self.atomicWrite($0, to: $1) }
+    }
+
+    /// Deterministic heads persistence seam for cache-publication failure tests.
+    init(
+        root: URL,
+        keyProvider: @escaping KeyProvider,
+        writeHeads: @escaping @Sendable (Data, URL) throws -> Void
+    ) {
+        self.root = root
+        self.keyProvider = keyProvider
+        self.removeItem = { try FileManager.default.removeItem(at: $0) }
+        self.writeHeads = writeHeads
     }
 
     // MARK: - Shards
@@ -104,7 +136,9 @@ public actor HydrangeaShardStore {
     /// only to a strictly higher `(ownerGeneration, snapshotSeq)`. A stale-generation manifest
     /// may be *stored* (as a chain ancestor) but can never become a head.
     public func advanceHead(_ head: HydrangeaHead) throws {
-        var heads = loadHeads(head.key.projectUUID)
+        // Mutations always start from the durable map. A convenience-read cache entry must never
+        // authorize replacing a heads file that is currently unreadable or malformed.
+        var heads = try loadHeadsStrict(head.key.projectUUID)
         if let current = heads[head.key] {
             let advances =
                 head.ownerGeneration > current.ownerGeneration
@@ -115,95 +149,222 @@ public actor HydrangeaShardStore {
             }
         }
         heads[head.key] = head
-        headsCache[head.key.projectUUID] = heads
         try persistHeads(heads, projectUUID: head.key.projectUUID)
+        // Publish only committed state. A failed atomic write leaves both disk and cache unchanged.
+        headsCache[head.key.projectUUID] = heads
     }
 
     // MARK: - GC (spec §7.3 — mirror-autonomous, pure local rules, no delete verbs anywhere)
 
+    /// Hold a counted activity lease across a complete operation that may make several store calls.
+    /// GC observes the count synchronously on this actor and skips rather than racing a partial write.
+    public func withProjectActivity<Result: Sendable>(
+        project: UUID,
+        operation: @escaping @Sendable () async throws -> Result
+    ) async rethrows -> Result {
+        projectActivityCounts[project, default: 0] += 1
+        defer {
+            let remaining = projectActivityCounts[project, default: 1] - 1
+            projectActivityCounts[project] = remaining == 0 ? nil : remaining
+        }
+        return try await operation()
+    }
+
     public func collectGarbage(
-        project: UUID, policy: HydrangeaRetention
-    ) throws -> HydrangeaGCReport {
-        let fm = FileManager.default
-        var report = HydrangeaGCReport()
-        let heads = loadHeads(project)
+        project: UUID,
+        policy: HydrangeaRetention = HydrangeaRetention(),
+        mode: HydrangeaGCMode = .reportOnly,
+        now: Date = Date()
+    ) -> HydrangeaGCProjectReport {
+        var report = HydrangeaGCProjectReport(
+            projectUUID: project, mode: mode, outcome: mode == .reportOnly ? .reportOnly : .completed,
+            startedAt: now, completedAt: now)
 
-        // Without the key we cannot tell which shards are reachable — retain everything.
-        // (Unless the whole project is unretained, where reachability is irrelevant.)
-        let key = keyProvider(project)
-        if key == nil && !policy.projectUnretained { return report }
+        if projectActivityCounts[project, default: 0] > 0 {
+            report.outcome = .skippedBusy
+            return report
+        }
+        if mode == .full {
+            report.outcome = .blockedRetentionCapability
+            report.blockedReason = .init(code: .retentionCapabilityUnavailable)
+            return report
+        }
+        guard let key = keyProvider(project) else {
+            report.outcome = .skippedKeyMissing
+            report.blockedReason = .init(code: .keyMissing)
+            return report
+        }
 
-        var retainedManifestIDs = Set<String>()
-        var markedShardIDs = Set<String>()
-
-        if !policy.projectUnretained, let key {
-            let crypto = HydrangeaCrypto(projectKey: key)
-            // Decrypt every held manifest and bucket into chains.
-            var chains: [HydrangeaStreamKey: [(id: String, manifest: HydrangeaManifest)]] = [:]
-            for url in blobFiles(in: manifestsDir(project)) {
-                guard let blob = try? Data(contentsOf: url),
-                    HydrangeaCrypto.blobID(blob) == url.lastPathComponent,
-                    let m = try? HydrangeaManifest.open(blob, with: crypto)
-                else { continue }  // unreadable ⇒ handled by the sweep's age floor below
-                let chainKey = HydrangeaStreamKey(
-                    projectUUID: project, stream: m.stream, sessionID: m.sessionID)
-                chains[chainKey, default: []].append((url.lastPathComponent, m))
+        let crypto = HydrangeaCrypto(projectKey: key)
+        let manifestURLs: [URL]
+        let shardURLs: [URL]
+        let quarantineURLs: [URL]
+        do {
+            manifestURLs = try garbageCollectionBlobFiles(in: manifestsDir(project))
+                .sorted { $0.path < $1.path }
+            shardURLs = try garbageCollectionBlobFiles(in: objectsDir(project))
+                .sorted { $0.path < $1.path }
+            quarantineURLs = try (
+                garbageCollectionQuarantineFiles(in: manifestsDir(project))
+                    + garbageCollectionQuarantineFiles(in: objectsDir(project))
+            ).sorted { $0.path < $1.path }
+        } catch {
+            report.outcome = .blockedStoreUnreadable
+            report.blockedReason = .init(code: .storeUnreadable)
+            return report
+        }
+        var manifests: [String: (url: URL, manifest: HydrangeaManifest)] = [:]
+        for url in manifestURLs {
+            let id = url.lastPathComponent
+            guard let blob = try? Data(contentsOf: url),
+                  HydrangeaCrypto.blobID(blob) == id,
+                  let manifest = try? HydrangeaManifest.open(blob, with: crypto),
+                  manifest.project.uuid == project
+            else {
+                report.outcome = .blockedUnreadableManifest
+                report.blockedReason = .init(code: .unreadableManifest, manifestID: id)
+                return report
             }
+            manifests[id] = (url, manifest)
+        }
 
-            for (chainKey, entries) in chains {
-                let dropped = chainKey.sessionID.map { policy.droppedSessionIDs.contains($0) } ?? false
-                if dropped { continue }  // rule 3: ended session past grace ⇒ chain unretained
-                switch chainKey.stream {
-                case .worktreeSnapshot:
-                    // Rule 1: last K of the highest observed generation; lower-generation
-                    // chains ride along until the session ends (they anchor thin-pack bases).
-                    let maxGen = entries.map(\.manifest.ownerGeneration).max() ?? 0
-                    let current = entries.filter { $0.manifest.ownerGeneration == maxGen }
-                        .sorted { $0.manifest.snapshotSeq < $1.manifest.snapshotSeq }
-                    let kept =
-                        current.suffix(max(policy.snapshotManifestsPerChain, 1))
-                        + entries.filter { $0.manifest.ownerGeneration < maxGen }
-                    for e in kept { retainedManifestIDs.insert(e.id) }
-                    for e in kept { for s in e.manifest.shards { markedShardIDs.insert(s.id) } }
-                case .history, .nativeTranscript, .lock:
-                    // Entire chains while the session/project is retained.
-                    for e in entries { retainedManifestIDs.insert(e.id) }
-                    for e in entries { for s in e.manifest.shards { markedShardIDs.insert(s.id) } }
+        guard let heads = garbageCollectionHeads(project) else {
+            report.outcome = .blockedHeadsUnreadable
+            report.blockedReason = .init(code: .headsUnreadable)
+            return report
+        }
+
+        // Stage 1 has exactly one root set: every current local head. Walk every parentManifest
+        // transitively. Session lifecycle never weakens this reachability rule.
+        var reachedManifestIDs = Set<String>()
+        var reachedShardIDs = Set<String>()
+        var pending = heads.values.map(\.manifestID).sorted(by: >)
+        while let id = pending.popLast() {
+            guard let entry = manifests[id] else {
+                report.outcome = .blockedIncompleteHead
+                report.blockedReason = .init(code: .incompleteHead, manifestID: id)
+                return report
+            }
+            guard reachedManifestIDs.insert(id).inserted else { continue }
+            for shard in entry.manifest.shards {
+                let shardURL = blobURL(shard.id, in: objectsDir(project))
+                guard let values = try? shardURL.resourceValues(
+                          forKeys: [.isRegularFileKey]),
+                      values.isRegularFile == true,
+                      let blob = try? Data(contentsOf: shardURL),
+                      HydrangeaCrypto.blobID(blob) == shard.id
+                else {
+                    report.outcome = .blockedIncompleteHead
+                    report.blockedReason = .init(code: .incompleteHead, manifestID: id)
+                    return report
                 }
+                reachedShardIDs.insert(shard.id)
             }
+            if let parent = entry.manifest.parentManifest { pending.append(parent) }
+        }
 
-            // Belt-and-braces: a current head's manifest (and its shards) is never collected,
-            // even if a policy quirk excluded it — a gossiped head must stay honest.
-            for head in heads.values {
-                if retainedManifestIDs.contains(head.manifestID) { continue }
-                retainedManifestIDs.insert(head.manifestID)
-                if let m = try? HydrangeaManifest.open(
-                    Data(contentsOf: blobURL(head.manifestID, in: manifestsDir(project))),
-                    with: HydrangeaCrypto(projectKey: key))
-                {
-                    for s in m.shards { markedShardIDs.insert(s.id) }
+        struct Candidate {
+            let url: URL
+            let id: String
+            let bytes: UInt64
+        }
+        func agedCandidate(_ url: URL, cutoff: Date) -> Candidate? {
+            guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+                  let mtime = attributes[.modificationDate] as? Date,
+                  mtime < cutoff
+            else { return nil }
+            let bytes = (attributes[.size] as? NSNumber)?.uint64Value ?? 0
+            return Candidate(url: url, id: url.lastPathComponent, bytes: bytes)
+        }
+
+        let sweepCutoff = now.addingTimeInterval(-policy.sweepMinAge)
+        let manifestCandidates = manifestURLs.compactMap { url -> Candidate? in
+            guard !reachedManifestIDs.contains(url.lastPathComponent) else { return nil }
+            return agedCandidate(url, cutoff: sweepCutoff)
+        }
+        let manifestCandidateIDs = Set(manifestCandidates.map(\.id))
+
+        // A manifest that remains after this pass must retain every shard it references. This
+        // includes young orphans and, below, any eligible orphan whose deletion fails.
+        var protectedShardIDs = reachedShardIDs
+        for (id, entry) in manifests where !manifestCandidateIDs.contains(id) {
+            for shard in entry.manifest.shards { protectedShardIDs.insert(shard.id) }
+        }
+
+        report.manifestFilesEligible = manifestCandidates.count
+        report.manifestBytesEligible = manifestCandidates.reduce(0) { $0 + $1.bytes }
+
+        let shardCandidates = shardURLs.compactMap { url -> Candidate? in
+            guard !protectedShardIDs.contains(url.lastPathComponent) else { return nil }
+            return agedCandidate(url, cutoff: sweepCutoff)
+        }
+        let quarantineCutoff = now.addingTimeInterval(-policy.quarantineMinAge)
+        let quarantineCandidates = quarantineURLs.compactMap {
+            agedCandidate($0, cutoff: quarantineCutoff)
+        }
+
+        if mode == .reportOnly {
+            report.shardFilesEligible = shardCandidates.count
+            report.shardBytesEligible = shardCandidates.reduce(0) { $0 + $1.bytes }
+            report.quarantineFilesEligible = quarantineCandidates.count
+            report.quarantineBytesEligible = quarantineCandidates.reduce(0) { $0 + $1.bytes }
+            return report
+        }
+
+        var deletedAnything = false
+        func recordFailure(_ candidate: Candidate, kind: HydrangeaGCDeletionFailure.Kind, _ error: Error) {
+            report.deletionFailures += 1
+            guard report.deletionFailureSamples.count < HydrangeaGCProjectReport.maximumFailureSamples
+            else { return }
+            report.deletionFailureSamples.append(.init(
+                kind: kind, fileID: candidate.id, message: String(describing: error)))
+        }
+
+        // Manifests first: interruption can leave harmless orphan shards, never a manifest whose
+        // payload this pass already removed. A failed manifest delete dynamically protects shards.
+        for candidate in manifestCandidates {
+            do {
+                try removeItem(candidate.url)
+                deletedAnything = true
+                report.manifestFilesRemoved += 1
+                report.manifestBytesRemoved += candidate.bytes
+            } catch {
+                recordFailure(candidate, kind: .manifest, error)
+                if let manifest = manifests[candidate.id]?.manifest {
+                    for shard in manifest.shards { protectedShardIDs.insert(shard.id) }
                 }
             }
         }
 
-        // Sweep, oldest-first is irrelevant — only the age floor matters: never delete a blob
-        // younger than the floor (protects shards that landed before their manifest).
-        let cutoff = Date().addingTimeInterval(-policy.sweepMinAge)
-        func sweep(_ dir: URL, retained: Set<String>, counting: WritableKeyPath<HydrangeaGCReport, Int>) {
-            for url in blobFiles(in: dir) {
-                guard !retained.contains(url.lastPathComponent) else { continue }
-                guard let mtime = try? fm.attributesOfItem(atPath: url.path)[.modificationDate]
-                    as? Date, mtime < cutoff
-                else { continue }
-                let size = (try? fm.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
-                if (try? fm.removeItem(at: url)) != nil {
-                    report[keyPath: counting] += 1
-                    report.bytesReclaimed += size
-                }
+        let actionableShardCandidates = shardCandidates.filter {
+            !protectedShardIDs.contains($0.id)
+        }
+        report.shardFilesEligible = actionableShardCandidates.count
+        report.shardBytesEligible = actionableShardCandidates.reduce(0) { $0 + $1.bytes }
+        for candidate in actionableShardCandidates {
+            do {
+                try removeItem(candidate.url)
+                deletedAnything = true
+                report.shardFilesRemoved += 1
+                report.shardBytesRemoved += candidate.bytes
+            } catch {
+                recordFailure(candidate, kind: .shard, error)
             }
         }
-        sweep(manifestsDir(project), retained: retainedManifestIDs, counting: \.manifestsRemoved)
-        sweep(objectsDir(project), retained: markedShardIDs, counting: \.shardsRemoved)
+
+        report.quarantineFilesEligible = quarantineCandidates.count
+        report.quarantineBytesEligible = quarantineCandidates.reduce(0) { $0 + $1.bytes }
+        for candidate in quarantineCandidates {
+            do {
+                try removeItem(candidate.url)
+                deletedAnything = true
+                report.quarantineFilesRemoved += 1
+                report.quarantineBytesRemoved += candidate.bytes
+            } catch {
+                recordFailure(candidate, kind: .quarantine, error)
+            }
+        }
+        if deletedAnything { usageCache[project] = nil }
         return report
     }
 
@@ -291,7 +452,7 @@ public actor HydrangeaShardStore {
         }
         let dst = blobURL(expectedID, in: dir)
         if FileManager.default.fileExists(atPath: dst.path) { return }  // idempotent
-        try atomicWrite(ciphertext, to: dst)
+        try Self.atomicWrite(ciphertext, to: dst)
     }
 
     private func verifiedRead(id: String, in dir: URL) -> Data? {
@@ -314,7 +475,7 @@ public actor HydrangeaShardStore {
 
     /// Temp-in-destination-directory + fsync + `rename(2)`: a crash leaves either the old
     /// state or the new file, never a partial blob under its content address.
-    private func atomicWrite(_ data: Data, to url: URL) throws {
+    private static func atomicWrite(_ data: Data, to url: URL) throws {
         let dir = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let tmp = dir.appendingPathComponent(".tmp-\(UUID().uuidString)")
@@ -364,15 +525,49 @@ public actor HydrangeaShardStore {
             .appendingPathComponent(id)
     }
 
-    /// All blob files under a fan-out directory, skipping `quarantine/` and temp residue.
-    private func blobFiles(in dir: URL) -> [URL] {
-        let fm = FileManager.default
-        let fanouts = (try? fm.contentsOfDirectory(
-            at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
-        return fanouts.filter { $0.lastPathComponent != "quarantine" }.flatMap { sub in
-            (try? fm.contentsOfDirectory(
-                at: sub, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
-        }.filter { !$0.lastPathComponent.hasPrefix(".tmp-") }
+    /// Strictly enumerate a live fan-out for GC. A genuinely absent directory is an empty store;
+    /// every other root or child enumeration failure aborts the project before planning begins.
+    private func garbageCollectionBlobFiles(in dir: URL) throws -> [URL] {
+        do {
+            let values = try dir.resourceValues(forKeys: [.isDirectoryKey])
+            guard values.isDirectory == true else {
+                throw HydrangeaStoreError.io("GC fan-out root is not a directory: \(dir.path)")
+            }
+        } catch {
+            guard isMissingFileError(error) else { throw error }
+            return []
+        }
+        // After the root has been observed, even ENOENT is an enumeration race and blocks.
+        let fanouts = try FileManager.default.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+        var files: [URL] = []
+        for sub in fanouts where sub.lastPathComponent != "quarantine" {
+            let values = try sub.resourceValues(forKeys: [.isDirectoryKey])
+            guard values.isDirectory == true else {
+                throw HydrangeaStoreError.io("GC fan-out is not a directory: \(sub.path)")
+            }
+            files += try FileManager.default.contentsOfDirectory(
+                at: sub, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+        }
+        return files.filter { !$0.lastPathComponent.hasPrefix(".tmp-") }
+    }
+
+    private func garbageCollectionQuarantineFiles(in dir: URL) throws -> [URL] {
+        let quarantine = dir.appendingPathComponent("quarantine", isDirectory: true)
+        do {
+            let values = try quarantine.resourceValues(forKeys: [.isDirectoryKey])
+            guard values.isDirectory == true else {
+                throw HydrangeaStoreError.io(
+                    "GC quarantine root is not a directory: \(quarantine.path)")
+            }
+        } catch {
+            guard isMissingFileError(error) else { throw error }
+            return []
+        }
+        // After the root has been observed, even ENOENT is an enumeration race and blocks.
+        return try FileManager.default.contentsOfDirectory(
+            at: quarantine, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+            .filter { !$0.lastPathComponent.hasPrefix(".tmp-") }
     }
 
     // MARK: - Heads persistence
@@ -383,14 +578,60 @@ public actor HydrangeaShardStore {
 
     private func loadHeads(_ uuid: UUID) -> [HydrangeaStreamKey: HydrangeaHead] {
         if let cached = headsCache[uuid] { return cached }
-        var map: [HydrangeaStreamKey: HydrangeaHead] = [:]
-        if let data = try? Data(contentsOf: headsURL(uuid)),
-            let list = try? JSONDecoder().decode([HydrangeaHead].self, from: data)
-        {
-            for head in list { map[head.key] = head }
+        do {
+            let map = try loadHeadsStrict(uuid)
+            headsCache[uuid] = map
+            return map
+        } catch {
+            // Preserve the convenience API's historic empty result. Strict loading already turns
+            // genuine absence into a cacheable empty map; errors reach here and are never cached.
+            return [:]
         }
-        headsCache[uuid] = map
-        return map
+    }
+
+    /// Durable source of truth for GC and every head mutation. An absent file is a valid empty
+    /// root set; read, decode, project-validation, and duplicate-key failures all throw.
+    private func loadHeadsStrict(
+        _ uuid: UUID
+    ) throws -> [HydrangeaStreamKey: HydrangeaHead] {
+        do {
+            let data = try Data(contentsOf: headsURL(uuid))
+            let list = try JSONDecoder().decode([HydrangeaHead].self, from: data)
+            var map: [HydrangeaStreamKey: HydrangeaHead] = [:]
+            for head in list {
+                guard head.key.projectUUID == uuid else {
+                    throw HydrangeaStoreError.io("heads.json contains another project")
+                }
+                guard map[head.key] == nil else {
+                    throw HydrangeaStoreError.io("heads.json contains a duplicate stream key")
+                }
+                map[head.key] = head
+            }
+            return map
+        } catch {
+            if isMissingFileError(error) { return [:] }
+            throw error
+        }
+    }
+
+    private func garbageCollectionHeads(
+        _ uuid: UUID
+    ) -> [HydrangeaStreamKey: HydrangeaHead]? {
+        try? loadHeadsStrict(uuid)
+    }
+
+    private func isMissingFileError(_ error: Error) -> Bool {
+        func isMissing(_ error: NSError) -> Bool {
+            if error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError {
+                return true
+            }
+            if error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) { return true }
+            if let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError {
+                return isMissing(underlying)
+            }
+            return false
+        }
+        return isMissing(error as NSError)
     }
 
     private func persistHeads(_ heads: [HydrangeaStreamKey: HydrangeaHead], projectUUID: UUID) throws {
@@ -400,31 +641,36 @@ public actor HydrangeaShardStore {
             ($0.key.stream.rawValue, $0.key.sessionID ?? "")
                 < ($1.key.stream.rawValue, $1.key.sessionID ?? "")
         }
-        try atomicWrite(try encoder.encode(list), to: headsURL(projectUUID))
+        try writeHeads(try encoder.encode(list), headsURL(projectUUID))
     }
 }
 
-/// What a GC pass may treat as unretained (spec §7.3). Rules 3–4 (session end + grace,
-/// ex-replica grace) are decided by the caller — the store never interprets session state.
+/// Stage-1 age floors plus compatibility inputs retained for existing callers and full-mode tests.
+/// The reachability planner intentionally ignores the first three fields; K/lifecycle/replica-set
+/// pruning remains capability-gated, and `.full` blocks before planning until that capability ships.
 public struct HydrangeaRetention: Sendable {
-    /// Rule 1: K snapshot manifests kept per (sessionID, highest observed generation).
+    /// Deferred full-mode input: K snapshot manifests per chain.
     public var snapshotManifestsPerChain: Int
-    /// Rule 3: sessions whose end-of-life grace has expired — their chains are unretained.
+    /// Deferred full-mode input: sessions whose end-of-life grace expired.
     public var droppedSessionIDs: Set<String>
-    /// Rule 4: this member left the project's replica set and the 14-day grace has expired.
+    /// Deferred full-mode input: this member's replica-set grace expired.
     public var projectUnretained: Bool
-    /// Rule 5: never delete a blob younger than this (protects shards that landed before
+    /// Never delete a live blob younger than this (protects shards that landed before
     /// their manifest). Default 48 h.
     public var sweepMinAge: TimeInterval
+    /// Quarantine is not reachable content, but its residue is retained for diagnosis for 14 days.
+    public var quarantineMinAge: TimeInterval
 
     public init(
         snapshotManifestsPerChain: Int = 8, droppedSessionIDs: Set<String> = [],
-        projectUnretained: Bool = false, sweepMinAge: TimeInterval = 48 * 3600
+        projectUnretained: Bool = false, sweepMinAge: TimeInterval = 48 * 3600,
+        quarantineMinAge: TimeInterval = 14 * 24 * 3600
     ) {
         self.snapshotManifestsPerChain = snapshotManifestsPerChain
         self.droppedSessionIDs = droppedSessionIDs
         self.projectUnretained = projectUnretained
         self.sweepMinAge = sweepMinAge
+        self.quarantineMinAge = quarantineMinAge
     }
 }
 
@@ -457,13 +703,107 @@ public struct HydrangeaStoreUsage: Codable, Sendable, Equatable {
     }
 }
 
-public struct HydrangeaGCReport: Sendable, Equatable {
-    public var manifestsRemoved = 0
-    public var shardsRemoved = 0
-    public var bytesReclaimed = 0
-
-    public init() {}
+public enum HydrangeaGCMode: String, Codable, Sendable, Equatable {
+    case reportOnly
+    case orphanOnly
+    case full
 }
+
+/// Ship-dark activation. A node snapshots this value into its durability lifecycle at launch.
+public enum HydrangeaGarbageCollectionActivation {
+    public static let shippingMode: HydrangeaGCMode = .reportOnly
+}
+
+public enum HydrangeaGCOutcome: String, Codable, Sendable, Equatable {
+    case completed
+    case reportOnly
+    case skippedBusy
+    case skippedKeyMissing
+    case blockedHeadsUnreadable
+    case blockedStoreUnreadable
+    case blockedUnreadableManifest
+    case blockedIncompleteHead
+    case blockedRetentionCapability
+}
+
+public struct HydrangeaGCBlockedReason: Codable, Sendable, Equatable {
+    public enum Code: String, Codable, Sendable, Equatable {
+        case keyMissing
+        case headsUnreadable
+        case storeUnreadable
+        case unreadableManifest
+        case incompleteHead
+        case retentionCapabilityUnavailable
+    }
+
+    public var code: Code
+    public var manifestID: String?
+
+    public init(code: Code, manifestID: String? = nil) {
+        self.code = code
+        self.manifestID = manifestID
+    }
+}
+
+public struct HydrangeaGCDeletionFailure: Codable, Sendable, Equatable {
+    public enum Kind: String, Codable, Sendable, Equatable {
+        case manifest
+        case shard
+        case quarantine
+    }
+
+    public var kind: Kind
+    public var fileID: String
+    public var message: String
+
+    public init(kind: Kind, fileID: String, message: String) {
+        self.kind = kind
+        self.fileID = fileID
+        self.message = message
+    }
+}
+
+public struct HydrangeaGCProjectReport: Codable, Sendable, Equatable {
+    public static let maximumFailureSamples = 8
+
+    public var projectUUID: UUID
+    public var mode: HydrangeaGCMode
+    public var outcome: HydrangeaGCOutcome
+    public var startedAt: Date
+    public var completedAt: Date
+    public var manifestFilesEligible = 0
+    public var manifestBytesEligible: UInt64 = 0
+    public var manifestFilesRemoved = 0
+    public var manifestBytesRemoved: UInt64 = 0
+    public var shardFilesEligible = 0
+    public var shardBytesEligible: UInt64 = 0
+    public var shardFilesRemoved = 0
+    public var shardBytesRemoved: UInt64 = 0
+    public var quarantineFilesEligible = 0
+    public var quarantineBytesEligible: UInt64 = 0
+    public var quarantineFilesRemoved = 0
+    public var quarantineBytesRemoved: UInt64 = 0
+    public var deletionFailures = 0
+    public var deletionFailureSamples: [HydrangeaGCDeletionFailure] = []
+    public var blockedReason: HydrangeaGCBlockedReason?
+
+    public init(
+        projectUUID: UUID,
+        mode: HydrangeaGCMode,
+        outcome: HydrangeaGCOutcome,
+        startedAt: Date,
+        completedAt: Date
+    ) {
+        self.projectUUID = projectUUID
+        self.mode = mode
+        self.outcome = outcome
+        self.startedAt = startedAt
+        self.completedAt = completedAt
+    }
+}
+
+@available(*, deprecated, renamed: "HydrangeaGCProjectReport")
+public typealias HydrangeaGCReport = HydrangeaGCProjectReport
 
 public enum HydrangeaStoreError: Error {
     case idMismatch(expected: String, actual: String)

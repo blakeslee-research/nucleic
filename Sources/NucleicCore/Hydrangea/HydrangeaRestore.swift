@@ -42,6 +42,17 @@ public struct HydrangeaRestore: Sendable {
         projectRepoPath: String, projectUUID: UUID, sessionID: String,
         at worktreePath: String, manifestID: String? = nil
     ) async throws -> RestoredSession {
+        try await store.withProjectActivity(project: projectUUID) { [self] in
+            try await materializeWorktreeWithActivity(
+                projectRepoPath: projectRepoPath, projectUUID: projectUUID,
+                sessionID: sessionID, at: worktreePath, manifestID: manifestID)
+        }
+    }
+
+    private func materializeWorktreeWithActivity(
+        projectRepoPath: String, projectUUID: UUID, sessionID: String,
+        at worktreePath: String, manifestID: String?
+    ) async throws -> RestoredSession {
         let crypto = try crypto(projectUUID)
 
         // Step 2: select the snapshot manifest + verify chain integrity by walking to a start.
@@ -118,6 +129,15 @@ public struct HydrangeaRestore: Sendable {
     /// caller falls back to fresh context.
     @discardableResult
     public func restoreNativeTranscript(
+        projectUUID: UUID, sessionID: String, to fileURL: URL
+    ) async throws -> String? {
+        try await store.withProjectActivity(project: projectUUID) { [self] in
+            try await restoreNativeTranscriptWithActivity(
+                projectUUID: projectUUID, sessionID: sessionID, to: fileURL)
+        }
+    }
+
+    private func restoreNativeTranscriptWithActivity(
         projectUUID: UUID, sessionID: String, to fileURL: URL
     ) async throws -> String? {
         let crypto = try crypto(projectUUID)

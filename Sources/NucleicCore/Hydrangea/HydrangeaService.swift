@@ -649,6 +649,18 @@ public final class HydrangeaService {
             peers: peerRows.sorted { $0.deviceID < $1.deviceID })
     }
 
+    /// One production Stage-1 project pass. Lifecycle rows select the project in the node; the
+    /// collector itself deliberately applies only head reachability until full mode is capable.
+    public func collectGarbage(
+        projectUUID: UUID, mode: HydrangeaGCMode, now: Date
+    ) async -> HydrangeaGCProjectReport {
+        await store.collectGarbage(
+            project: projectUUID,
+            policy: HydrangeaRetention(),
+            mode: mode,
+            now: now)
+    }
+
     // MARK: - Serving (the SyncHostBridge surface)
 
     /// A stable UUID for a legacy non-UUID project id: the first 16 bytes of its SHA-256,

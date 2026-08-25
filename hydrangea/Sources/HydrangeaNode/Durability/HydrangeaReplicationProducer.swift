@@ -275,6 +275,7 @@ extension HydrangeaNode {
         let epoch = nextDurabilityProducerGenerationID
         activeDurabilityProducerGenerationID = epoch
         await durabilityRuntimeBox.startProducing()
+        resolveGarbageCollectionDeadline()
         await activateLockAuthority()
         let announcements = durabilityAnnouncementIngress.begin(epoch: epoch)
         durabilityAnnouncementPumpTask = Task { [weak self] in
@@ -355,6 +356,83 @@ extension HydrangeaNode {
             replicationGenerationID: currentReplicationGeneration?.generationID,
             lastTickAt: now,
             lastError: nil)
+        await runGarbageCollectionIfDue(epoch: epoch)
+    }
+
+    private func runGarbageCollectionIfDue(epoch: UInt64) async {
+        resolveGarbageCollectionDeadline()
+        guard activeDurabilityProducerGenerationID == epoch,
+              let firstEligibleAt = garbageCollectionState.firstEligibleAt
+        else { return }
+        let now = serverDependencies.clock.now()
+        guard now >= firstEligibleAt else { return }
+
+        let inventory = await delegates.durability.retentionInventory()
+        guard activeDurabilityProducerGenerationID == epoch,
+              serverDependencies.ownerDeviceIDProvider.isResolved()
+        else { return }
+        let dueRows = inventory.sorted {
+            $0.projectUUID.uuidString < $1.projectUUID.uuidString
+        }.filter { row in
+                guard let lastAttempt = garbageCollectionState.lastAttemptByProject[row.projectUUID]
+                else { return true }
+                return now.timeIntervalSince(lastAttempt) >= Self.garbageCollectionInterval
+            }
+        let due: HydrangeaRetentionProjectInventory?
+        if let cursor = garbageCollectionState.lastConsideredProjectUUID {
+            due = dueRows.first { $0.projectUUID.uuidString > cursor.uuidString } ?? dueRows.first
+        } else {
+            due = dueRows.first
+        }
+        guard let due else { return }
+
+        garbageCollectionState.diagnosticLastAttemptAt = now
+        let report = await durabilityRuntimeBox.withProducingRuntime { [mode = serverDependencies.garbageCollectionMode] runtime in
+            await runtime.collectGarbage(projectUUID: due.projectUUID, mode: mode, now: now)
+        }
+        guard let report else { return }
+        // Advance even for `skippedBusy`: the project remains due and will be retried after the
+        // cursor gives every other due project one turn, rather than starving higher UUIDs.
+        garbageCollectionState.lastConsideredProjectUUID = due.projectUUID
+        garbageCollectionState.reportsByProject[due.projectUUID] = report
+        if report.outcome != .skippedBusy {
+            garbageCollectionState.lastAttemptByProject[due.projectUUID] = now
+        }
+        if report.outcome == .completed || report.outcome == .reportOnly {
+            garbageCollectionState.diagnosticLastCompletedAt = report.completedAt
+        }
+        await publishGarbageCollectionDiagnostics()
+    }
+
+    private func publishGarbageCollectionDiagnostics() async {
+        await diagnostics.replaceGarbageCollectionSnapshot(.init(
+            mode: serverDependencies.garbageCollectionMode,
+            intervalSeconds: Self.garbageCollectionInterval,
+            lastAttemptAt: garbageCollectionState.diagnosticLastAttemptAt,
+            lastCompletedAt: garbageCollectionState.diagnosticLastCompletedAt,
+            projects: Array(garbageCollectionState.reportsByProject.values)))
+    }
+
+    private func resolveGarbageCollectionDeadline() {
+        if garbageCollectionState.startedAt == nil {
+            garbageCollectionState.startedAt = serverDependencies.clock.now()
+        }
+        guard garbageCollectionState.firstEligibleAt == nil,
+              let startedAt = garbageCollectionState.startedAt,
+              let deviceID = serverDependencies.ownerDeviceIDProvider.value()
+        else { return }
+        garbageCollectionState.firstEligibleAt = startedAt.addingTimeInterval(
+            Self.garbageCollectionInitialDelay + Self.garbageCollectionJitter(deviceID: deviceID))
+    }
+
+    static func garbageCollectionJitter(deviceID: String) -> TimeInterval {
+        // Stable FNV-1a rather than Swift's per-process-randomized Hasher.
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for byte in deviceID.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1_099_511_628_211
+        }
+        return TimeInterval(hash % garbageCollectionJitterWindow)
     }
 
     func receiveDurabilityAnnouncement(_ announcement: HydrangeaDurabilityAnnouncement) async {

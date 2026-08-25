@@ -43,10 +43,10 @@ is specified in [`docs/HYDRANGEA_SDK_DESIGN.md`](docs/HYDRANGEA_SDK_DESIGN.md).
 - `swift package resolve`, `swift build`, `swift test`
 - Historical extraction baseline: 432 tests in 46 suites (348 tests / 36 suites in
   `HydrangeaProtocolTests`; 84 tests / 10 suites in `HydrangeaCoreTests`).
-- Current verified baseline (2026-08-25): **932 tests in 104 suites**, green on Linux. The
+- Current verified baseline (2026-08-25): **957 tests in 104 suites**, green on Linux. The
   `HydrangeaRemoteProjection` slice contributes 47 tests in 3 suites
   (`IncrementalProjectionEquivalenceTests` 23, `ToolPresentationTests` 14,
-  `TranscriptDisplayRowsTests` 10); the remaining 885 tests in 101 suites are the pre-existing
+  `TranscriptDisplayRowsTests` 10); the remaining 910 tests in 101 suites are the pre-existing
   targets. The older per-target split (2026-08-22, at 826 tests in 100 suites) was
   `HydrangeaProtocolTests` 353/36, `HydrangeaMeshTests` 146/16, `HydrangeaNodeTests` 136/24,
   `HydrangeaCoreTests` 99/10, `HydrangeaTransferTests` 40/4, `HydrangeaMirrorTests` 28/3,

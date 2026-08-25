@@ -325,6 +325,211 @@ struct HydrangeaNodeReplicationProducerRaceTests {
         await node.stop()
     }
 
+    @Test("GC cadence: delayed jittered start, one due project per turn, hourly retry")
+    func garbageCollectionCadenceIsFairAndPerProject() async throws {
+        let first = UUID(uuidString: "11111111-1111-1111-1111-111111111111")!
+        let second = UUID(uuidString: "22222222-2222-2222-2222-222222222222")!
+        let date = NodeTestDateProbe(Date(timeIntervalSince1970: 1_800_000_000))
+        let clock = NodeTestClockProbe()
+        let provider = HydrangeaOwnerDeviceIDProvider()
+        let dataSource = NodeTestDurabilityDataSource(retentionRows: [
+            .init(projectUUID: second, lifecycle: .archived, sessions: [
+                .init(sessionID: "archived", lifecycle: .archived)
+            ]),
+            .init(projectUUID: first, lifecycle: .active, sessions: []),
+        ])
+        let durability = await MainActor.run {
+            NodeTestDurabilityRuntime(ownerDeviceID: provider)
+        }
+        let runtime = NodeTestRuntime(
+            durabilityDataSource: dataSource,
+            durabilityRuntimeFactory: NodeTestDurabilityFactoryProbe(runtime: durability).factory,
+            garbageCollectionMode: .orphanOnly,
+            now: { date.now() },
+            ownerDeviceIDProvider: provider,
+            timeoutClock: clock)
+        let node = runtime.makeNode(enabled: [])
+        await node.start()
+        await clock.waitUntilSleeping(duration: .seconds(10))
+        let deviceID = try #require(provider.value())
+        let firstDue = Date(timeIntervalSince1970: 1_800_000_000).addingTimeInterval(
+            HydrangeaNode.garbageCollectionInitialDelay
+                + HydrangeaNode.garbageCollectionJitter(deviceID: deviceID))
+
+        date.set(firstDue.addingTimeInterval(-1))
+        await releaseProducerTurn(clock)
+        await durability.tickEntered.waitUntilCount(1)
+        #expect(await durability.garbageCollectionCalls().isEmpty)
+
+        date.set(firstDue)
+        await releaseProducerTurn(clock)
+        await durability.garbageCollectionOutcomeRecorded.waitUntilCount(1)
+        while await node.diagnostics.garbageCollectionSnapshot().projects.count != 1 {
+            await Task.yield()
+        }
+        #expect(await durability.garbageCollectionCalls().map(\.projectUUID) == [first])
+
+        await releaseProducerTurn(clock)
+        await durability.garbageCollectionOutcomeRecorded.waitUntilCount(2)
+        while await node.diagnostics.garbageCollectionSnapshot().projects.count != 2 {
+            await Task.yield()
+        }
+        #expect(await durability.garbageCollectionCalls().map(\.projectUUID) == [first, second])
+
+        date.set(firstDue.addingTimeInterval(HydrangeaNode.garbageCollectionInterval - 1))
+        await releaseProducerTurn(clock)
+        await durability.tickEntered.waitUntilCount(4)
+        #expect(await durability.garbageCollectionCalls().count == 2)
+
+        date.set(firstDue.addingTimeInterval(HydrangeaNode.garbageCollectionInterval))
+        await releaseProducerTurn(clock)
+        await durability.garbageCollectionOutcomeRecorded.waitUntilCount(3)
+        while await node.diagnostics.garbageCollectionSnapshot().lastAttemptAt
+            != firstDue.addingTimeInterval(HydrangeaNode.garbageCollectionInterval)
+        {
+            await Task.yield()
+        }
+        #expect(await durability.garbageCollectionCalls().map(\.projectUUID) == [first, second, first])
+        let diagnostics = await node.diagnostics.garbageCollectionSnapshot()
+        #expect(diagnostics.mode == .orphanOnly)
+        #expect(diagnostics.projects.map(\.projectUUID) == [first, second])
+        await node.stop()
+    }
+
+    @Test("GC cadence: busy projects retry on the next producer turn")
+    func garbageCollectionBusySkipRetriesLater() async throws {
+        let projectUUID = UUID()
+        let date = NodeTestDateProbe(Date(timeIntervalSince1970: 1_800_000_000))
+        let clock = NodeTestClockProbe()
+        let provider = HydrangeaOwnerDeviceIDProvider()
+        let dataSource = NodeTestDurabilityDataSource(retentionRows: [
+            .init(projectUUID: projectUUID, lifecycle: .active, sessions: [])
+        ])
+        let durability = await MainActor.run {
+            NodeTestDurabilityRuntime(
+                ownerDeviceID: provider,
+                garbageCollectionOutcomes: [.skippedBusy, .reportOnly])
+        }
+        let runtime = NodeTestRuntime(
+            durabilityDataSource: dataSource,
+            durabilityRuntimeFactory: NodeTestDurabilityFactoryProbe(runtime: durability).factory,
+            now: { date.now() },
+            ownerDeviceIDProvider: provider,
+            timeoutClock: clock)
+        let node = runtime.makeNode(enabled: [])
+        await node.start()
+        await clock.waitUntilSleeping(duration: .seconds(10))
+        let deviceID = try #require(provider.value())
+        date.set(Date(timeIntervalSince1970: 1_800_000_000).addingTimeInterval(
+            HydrangeaNode.garbageCollectionInitialDelay
+                + HydrangeaNode.garbageCollectionJitter(deviceID: deviceID)))
+
+        await releaseProducerTurn(clock)
+        await durability.garbageCollectionOutcomeRecorded.waitUntilCount(1)
+        await releaseProducerTurn(clock)
+        await durability.garbageCollectionOutcomeRecorded.waitUntilCount(2)
+        while await node.diagnostics.garbageCollectionSnapshot().projects.first?.outcome
+            != .reportOnly
+        {
+            await Task.yield()
+        }
+
+        #expect(await durability.garbageCollectionCalls().count == 2)
+        #expect(await node.diagnostics.garbageCollectionSnapshot().projects.first?.outcome
+            == .reportOnly)
+        await node.stop()
+    }
+
+    @Test("GC cadence: a perpetually busy project cannot starve later due projects")
+    func garbageCollectionBusySkipRotatesToTheNextDueProject() async throws {
+        let first = UUID(uuidString: "11111111-1111-1111-1111-111111111111")!
+        let second = UUID(uuidString: "22222222-2222-2222-2222-222222222222")!
+        let date = NodeTestDateProbe(Date(timeIntervalSince1970: 1_800_000_000))
+        let clock = NodeTestClockProbe()
+        let provider = HydrangeaOwnerDeviceIDProvider()
+        let dataSource = NodeTestDurabilityDataSource(retentionRows: [
+            .init(projectUUID: second, lifecycle: .active, sessions: []),
+            .init(projectUUID: first, lifecycle: .active, sessions: []),
+        ])
+        let durability = await MainActor.run {
+            NodeTestDurabilityRuntime(
+                ownerDeviceID: provider,
+                garbageCollectionOutcomes: [.skippedBusy, .reportOnly, .skippedBusy])
+        }
+        let runtime = NodeTestRuntime(
+            durabilityDataSource: dataSource,
+            durabilityRuntimeFactory: NodeTestDurabilityFactoryProbe(runtime: durability).factory,
+            now: { date.now() },
+            ownerDeviceIDProvider: provider,
+            timeoutClock: clock)
+        let node = runtime.makeNode(enabled: [])
+        await node.start()
+        await clock.waitUntilSleeping(duration: .seconds(10))
+        let deviceID = try #require(provider.value())
+        date.set(Date(timeIntervalSince1970: 1_800_000_000).addingTimeInterval(
+            HydrangeaNode.garbageCollectionInitialDelay
+                + HydrangeaNode.garbageCollectionJitter(deviceID: deviceID)))
+
+        for count in 1...3 {
+            await releaseProducerTurn(clock)
+            await durability.garbageCollectionOutcomeRecorded.waitUntilCount(count)
+        }
+        await clock.waitUntilSleeping(duration: .seconds(10))
+
+        #expect(await durability.garbageCollectionCalls().map(\.projectUUID)
+            == [first, second, first])
+        #expect(await durability.recordedGarbageCollectionReports().map(\.outcome)
+            == [.skippedBusy, .reportOnly, .skippedBusy])
+        #expect(await node.diagnostics.garbageCollectionSnapshot().projects.map(\.projectUUID)
+            == [first, second])
+        await node.stop()
+    }
+
+    @Test("GC lifecycle: stop drains an admitted pass and cancels new attempts")
+    func garbageCollectionStopDrainsAdmittedPass() async throws {
+        let projectUUID = UUID()
+        let date = NodeTestDateProbe(Date(timeIntervalSince1970: 1_800_000_000))
+        let clock = NodeTestClockProbe()
+        let gate = NodeTestSuspensionGate()
+        let provider = HydrangeaOwnerDeviceIDProvider()
+        let dataSource = NodeTestDurabilityDataSource(retentionRows: [
+            .init(projectUUID: projectUUID, lifecycle: .active, sessions: [])
+        ])
+        let durability = await MainActor.run {
+            NodeTestDurabilityRuntime(
+                ownerDeviceID: provider,
+                garbageCollectionGate: gate)
+        }
+        let runtime = NodeTestRuntime(
+            durabilityDataSource: dataSource,
+            durabilityRuntimeFactory: NodeTestDurabilityFactoryProbe(runtime: durability).factory,
+            now: { date.now() },
+            ownerDeviceIDProvider: provider,
+            timeoutClock: clock)
+        let node = runtime.makeNode(enabled: [])
+        await node.start()
+        await clock.waitUntilSleeping(duration: .seconds(10))
+        let deviceID = try #require(provider.value())
+        date.set(Date(timeIntervalSince1970: 1_800_000_000).addingTimeInterval(
+            HydrangeaNode.garbageCollectionInitialDelay
+                + HydrangeaNode.garbageCollectionJitter(deviceID: deviceID)))
+        await clock.waitUntilSleeping(duration: .seconds(10))
+        await clock.releaseOne(duration: .seconds(10))
+        await durability.garbageCollectionEntered.waitUntilCount()
+
+        let stopped = NodeTestCompletionProbe()
+        let stop = Task {
+            await node.stop()
+            await stopped.record()
+        }
+        for _ in 0..<20 { await Task.yield() }
+        #expect(await stopped.count() == 0)
+        await gate.release()
+        await stop.value
+        #expect(await stopped.count() == 1)
+        #expect(await durability.garbageCollectionCalls().count == 1)
+    }
+
     // MARK: - Archive-time retirement (§7.4)
 
     /// The archive seam takes the same producing gate a capture does — so ref deletion is
@@ -404,6 +609,30 @@ struct HydrangeaNodeReplicationProducerRaceTests {
         await node.retireDurabilitySession("after-stop", repoPath: "/tmp/project")
 
         #expect(await durability.retireCalls().map(\.sessionID) == ["before-stop"])
+    }
+}
+
+private func releaseProducerTurn(_ clock: NodeTestClockProbe) async {
+    await clock.waitUntilSleeping(duration: .seconds(10))
+    await clock.releaseOne(duration: .seconds(10))
+}
+
+private final class NodeTestDateProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Date
+
+    init(_ value: Date) { self.value = value }
+
+    func now() -> Date {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func set(_ value: Date) {
+        lock.lock()
+        self.value = value
+        lock.unlock()
     }
 }
 

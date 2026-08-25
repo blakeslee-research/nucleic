@@ -176,6 +176,50 @@ struct HydrangeaNodeDTOCodingTests {
             pinned: #"{"blocked":[{"reason":"shallow clone","uuid":"11111111-2222-3333-4444-555555555555"}],"peers":[{"behind":0,"caughtUp":1,"deviceID":"peer-1","reported":true}],"projects":[{"heads":[{"key":{"projectUUID":"11111111-2222-3333-4444-555555555555","sessionID":"session-1","stream":"history"},"keyMissing":false,"manifestID":"manifest-1","ownerGeneration":2,"snapshotSeq":3}],"usage":{"bytes":4,"manifestCount":2,"quarantinedCount":3,"shardCount":1},"uuid":"11111111-2222-3333-4444-555555555555"}]}"#)
     }
 
+    @Test func garbageCollectionDiagnosticsRoundTripInDeterministicProjectOrder() throws {
+        let laterUUID = UUID(uuidString: "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF")!
+        var later = HydrangeaGCProjectReport(
+            projectUUID: laterUUID,
+            mode: .orphanOnly,
+            outcome: .completed,
+            startedAt: instant,
+            completedAt: instant)
+        later.manifestFilesEligible = 2
+        later.manifestBytesEligible = 20
+        later.manifestFilesRemoved = 1
+        later.manifestBytesRemoved = 10
+        later.deletionFailures = 1
+        later.deletionFailureSamples = [
+            .init(kind: .manifest, fileID: "manifest-2", message: "busy")
+        ]
+        let earlier = HydrangeaGCProjectReport(
+            projectUUID: requestID,
+            mode: .orphanOnly,
+            outcome: .blockedIncompleteHead,
+            startedAt: instant,
+            completedAt: instant)
+        let diagnostics = HydrangeaGarbageCollectionDiagnostics(
+            mode: .orphanOnly,
+            intervalSeconds: 3600,
+            lastAttemptAt: instant,
+            lastCompletedAt: instant,
+            projects: [later, earlier])
+
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let first = try encoder.encode(diagnostics)
+        let second = try encoder.encode(diagnostics)
+        #expect(first == second)
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decoded = try decoder.decode(
+            HydrangeaGarbageCollectionDiagnostics.self, from: first)
+        #expect(decoded == diagnostics)
+        #expect(decoded.projects.map(\.projectUUID) == [requestID, laterUUID])
+    }
+
     @Test func clientDTOsHavePinnedStableJSON() throws {
         let project = HydrangeaService.ProjectInput(
             uuid: requestID,

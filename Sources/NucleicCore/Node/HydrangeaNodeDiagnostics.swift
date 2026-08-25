@@ -471,12 +471,70 @@ public protocol HydrangeaSessionDiagnosticsProviding: Sendable {
     func hydrangeaSessionDiagnosticsSnapshot() async -> [HydrangeaSessionDiagnostic]
 }
 
+public struct HydrangeaGarbageCollectionDiagnostics: Codable, Sendable, Equatable {
+    public var mode: HydrangeaGCMode
+    public var intervalSeconds: TimeInterval
+    public var lastAttemptAt: Date?
+    public var lastCompletedAt: Date?
+    public var projects: [HydrangeaGCProjectReport]
+
+    public init(
+        mode: HydrangeaGCMode,
+        intervalSeconds: TimeInterval,
+        lastAttemptAt: Date? = nil,
+        lastCompletedAt: Date? = nil,
+        projects: [HydrangeaGCProjectReport] = []
+    ) {
+        self.mode = mode
+        self.intervalSeconds = intervalSeconds
+        self.lastAttemptAt = lastAttemptAt
+        self.lastCompletedAt = lastCompletedAt
+        self.projects = projects.sorted { $0.projectUUID.uuidString < $1.projectUUID.uuidString }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case mode, intervalSeconds, lastAttemptAt, lastCompletedAt, projects
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            mode: try container.decode(HydrangeaGCMode.self, forKey: .mode),
+            intervalSeconds: try container.decode(TimeInterval.self, forKey: .intervalSeconds),
+            lastAttemptAt: try container.decodeIfPresent(Date.self, forKey: .lastAttemptAt),
+            lastCompletedAt: try container.decodeIfPresent(Date.self, forKey: .lastCompletedAt),
+            projects: try container.decode([HydrangeaGCProjectReport].self, forKey: .projects))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(mode, forKey: .mode)
+        try container.encode(intervalSeconds, forKey: .intervalSeconds)
+        try container.encodeIfPresent(lastAttemptAt, forKey: .lastAttemptAt)
+        try container.encodeIfPresent(lastCompletedAt, forKey: .lastCompletedAt)
+        try container.encode(
+            projects.sorted { $0.projectUUID.uuidString < $1.projectUUID.uuidString },
+            forKey: .projects)
+    }
+}
+
+struct HydrangeaGarbageCollectionScheduleState {
+    var startedAt: Date?
+    var firstEligibleAt: Date?
+    var lastAttemptByProject: [UUID: Date] = [:]
+    var lastConsideredProjectUUID: UUID?
+    var reportsByProject: [UUID: HydrangeaGCProjectReport] = [:]
+    var diagnosticLastAttemptAt: Date?
+    var diagnosticLastCompletedAt: Date?
+}
+
 /// Actor-backed read-only diagnostics facade for independently observable server, client, and
 /// durability lifecycles plus operation-shaped store reads.
 public actor HydrangeaDiagnostics {
     private var server: HydrangeaServerDiagnostics
     private var client: HydrangeaClientDiagnostics
     private var durability: HydrangeaDurabilityDiagnostics
+    private var garbageCollection: HydrangeaGarbageCollectionDiagnostics
     private var durabilityPeers: [String] = []
     private let durabilityRuntimeBox: HydrangeaDurabilityRuntimeBox
     private let persistenceCoordinator: HydrangeaPersistenceCoordinator
@@ -487,6 +545,7 @@ public actor HydrangeaDiagnostics {
         initialSnapshot: HydrangeaServerDiagnostics,
         initialClientSnapshot: HydrangeaClientDiagnostics,
         initialDurabilitySnapshot: HydrangeaDurabilityDiagnostics,
+        initialGarbageCollectionSnapshot: HydrangeaGarbageCollectionDiagnostics,
         durabilityRuntimeBox: HydrangeaDurabilityRuntimeBox,
         persistenceCoordinator: HydrangeaPersistenceCoordinator,
         dispatchStore: (any MeshDispatchPersisting)?,
@@ -495,6 +554,7 @@ public actor HydrangeaDiagnostics {
         self.server = initialSnapshot
         self.client = initialClientSnapshot
         self.durability = initialDurabilitySnapshot
+        self.garbageCollection = initialGarbageCollectionSnapshot
         self.durabilityRuntimeBox = durabilityRuntimeBox
         self.persistenceCoordinator = persistenceCoordinator
         self.dispatchStore = dispatchStore
@@ -517,6 +577,10 @@ public actor HydrangeaDiagnostics {
     }
 
     public func durabilitySnapshot() -> HydrangeaDurabilityDiagnostics { durability }
+
+    public func garbageCollectionSnapshot() -> HydrangeaGarbageCollectionDiagnostics {
+        garbageCollection
+    }
 
     public func persistenceStatuses() async -> [HydrangeaPersistenceGateSnapshot] {
         await persistenceCoordinator.statuses()
@@ -581,6 +645,12 @@ public actor HydrangeaDiagnostics {
 
     func replaceDurabilitySnapshot(_ snapshot: HydrangeaDurabilityDiagnostics) {
         durability = snapshot
+    }
+
+    func replaceGarbageCollectionSnapshot(
+        _ snapshot: HydrangeaGarbageCollectionDiagnostics
+    ) {
+        garbageCollection = snapshot
     }
 
     func replaceDurabilityPeers(_ peers: [String]) {

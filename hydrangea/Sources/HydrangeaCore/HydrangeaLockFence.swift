@@ -124,6 +124,15 @@ public struct HydrangeaLockFence: Sendable {
     /// whose tip is already present (a present commit implies its closure is present in a
     /// full clone — everything older was applied or produced here).
     private func applyChain(upTo headID: String, projectUUID: UUID, repoPath: String) async -> Bool {
+        await store.withProjectActivity(project: projectUUID) { [self] in
+            await applyChainWithActivity(
+                upTo: headID, projectUUID: projectUUID, repoPath: repoPath)
+        }
+    }
+
+    private func applyChainWithActivity(
+        upTo headID: String, projectUUID: UUID, repoPath: String
+    ) async -> Bool {
         guard let key = keyProvider(projectUUID) else { return false }
         let crypto = HydrangeaCrypto(projectKey: key)
         let restore = HydrangeaRestore(git: git, store: store, keyProvider: keyProvider)

@@ -164,6 +164,10 @@ struct HydrangeaNodeServerDependencies: Sendable {
     /// re-entrancy work, so a second instance would deadlock two Orchestra siblings under one
     /// supervisor. Deliberately undefaulted: a default would let "forgot to inject" compile silently.
     var lockEngine: HydrangeaLockManager
+    /// Snapshotted with the node's dependencies; changing the compile-time default takes effect
+    /// only for newly constructed nodes.
+    var garbageCollectionMode: HydrangeaGCMode =
+        HydrangeaGarbageCollectionActivation.shippingMode
 
     static func live(
         hostObservation: any HydrangeaHostObservationDelegate,

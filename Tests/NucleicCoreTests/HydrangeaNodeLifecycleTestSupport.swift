@@ -258,6 +258,12 @@ final class AppNodeDurabilityRuntime: HydrangeaDurabilityRuntime, @unchecked Sen
         let repoPath: String
     }
 
+    struct GarbageCollectionCall: Sendable, Equatable {
+        let projectUUID: UUID
+        let mode: HydrangeaGCMode
+        let now: Date
+    }
+
     struct Snapshot: Sendable, Equatable {
         let ticks: Int
         let tickSessions: [[HydrangeaService.SessionInput]]
@@ -295,6 +301,7 @@ final class AppNodeDurabilityRuntime: HydrangeaDurabilityRuntime, @unchecked Sen
     private var tickProjects: [[HydrangeaService.ProjectInput]] = []
     private var tickOwnerDeviceIDs: [String?] = []
     private var retires: [RetireCall] = []
+    private var garbageCollections: [GarbageCollectionCall] = []
     private var activations = 0
     private var deactivations = 0
     private var reconciles: [[String]] = []
@@ -357,6 +364,24 @@ final class AppNodeDurabilityRuntime: HydrangeaDurabilityRuntime, @unchecked Sen
     /// Read separately from `snapshot()` so the `Snapshot` struct — and every existing
     /// assertion that builds one — stays exactly as it was.
     func retireCalls() -> [RetireCall] { retires }
+
+    func collectGarbage(
+        projectUUID: UUID,
+        mode: HydrangeaGCMode,
+        now: Date
+    ) async -> HydrangeaGCProjectReport {
+        beginProducing()
+        defer { endProducing() }
+        garbageCollections.append(.init(projectUUID: projectUUID, mode: mode, now: now))
+        return HydrangeaGCProjectReport(
+            projectUUID: projectUUID,
+            mode: mode,
+            outcome: mode == .reportOnly ? .reportOnly : .completed,
+            startedAt: now,
+            completedAt: now)
+    }
+
+    func garbageCollectionCalls() -> [GarbageCollectionCall] { garbageCollections }
 
     func activateReplication(transport: HydrangeaSyncCoordinator.PeerTransport) {
         replicationTransport = transport

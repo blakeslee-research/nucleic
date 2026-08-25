@@ -107,6 +107,9 @@ protocol HydrangeaDurabilityRuntime: AnyObject, Sendable {
     ) async -> HydrangeaHead?
     func lockFold(projectUUID: UUID) async -> HydrangeaLockFold?
     func storeSnapshot(peers: [String]) async -> HydrangeaStoreSnapshot
+    func collectGarbage(
+        projectUUID: UUID, mode: HydrangeaGCMode, now: Date
+    ) async -> HydrangeaGCProjectReport
 }
 
 struct HydrangeaDurabilityRuntimeFactory: Sendable {

@@ -367,6 +367,7 @@ actor NodeTestCastMigrationPort: HydrangeaNodeCastMigrationPort {
 struct NodeTestEmptyDurabilityDataSource: HydrangeaDurabilityDataSource {
     func capturableSessions() async -> [HydrangeaService.SessionInput] { [] }
     func projectInputs() async -> [HydrangeaService.ProjectInput] { [] }
+    func retentionInventory() async -> [HydrangeaRetentionProjectInventory] { [] }
 
     func lockContexts() async -> [HydrangeaLockContext] { [] }
 
@@ -460,6 +461,7 @@ actor NodeTestClockProbe {
     }
     private var sleepers: [UUID: Sleeper] = [:]
     private var arrivalWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
+    private var durationArrivalWaiters: [(Duration, CheckedContinuation<Void, Never>)] = []
     private var cancellationWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
 
     func sleep(_ duration: Duration) async throws {
@@ -472,6 +474,9 @@ actor NodeTestClockProbe {
                 let ready = arrivalWaiters.filter { started >= $0.0 }
                 arrivalWaiters.removeAll { started >= $0.0 }
                 for (_, waiter) in ready { waiter.resume() }
+                let durationReady = durationArrivalWaiters.filter { duration == $0.0 }
+                durationArrivalWaiters.removeAll { duration == $0.0 }
+                for (_, waiter) in durationReady { waiter.resume() }
             }
         } onCancel: {
             Task { await self.cancel(id) }
@@ -481,6 +486,11 @@ actor NodeTestClockProbe {
     func waitUntilSleeping(_ count: Int = 1) async {
         guard started < count else { return }
         await withCheckedContinuation { arrivalWaiters.append((count, $0)) }
+    }
+
+    func waitUntilSleeping(duration: Duration) async {
+        guard !sleepers.values.contains(where: { $0.duration == duration }) else { return }
+        await withCheckedContinuation { durationArrivalWaiters.append((duration, $0)) }
     }
 
     func waitUntilCancelled(_ count: Int = 1) async {
@@ -1387,6 +1397,8 @@ final class NodeTestRuntime: HydrangeaNodeMigrationHook, @unchecked Sendable {
     private let relayInitialFailure: String?
     private let durabilityDataSource: any HydrangeaDurabilityDataSource
     private let durabilityRuntimeFactory: HydrangeaDurabilityRuntimeFactory
+    private let garbageCollectionMode: HydrangeaGCMode
+    private let now: @Sendable () -> Date
     private let persistenceRuntime: HydrangeaPersistenceRuntime
     private let hostBridge: (any SyncHostBridge)?
     private let dispatchDelegate: (any HydrangeaDispatchDelegate)?
@@ -1421,6 +1433,11 @@ final class NodeTestRuntime: HydrangeaNodeMigrationHook, @unchecked Sendable {
         durabilityDataSource: any HydrangeaDurabilityDataSource =
             NodeTestEmptyDurabilityDataSource(),
         durabilityRuntimeFactory: HydrangeaDurabilityRuntimeFactory = .live,
+        garbageCollectionMode: HydrangeaGCMode =
+            HydrangeaGarbageCollectionActivation.shippingMode,
+        now: @escaping @Sendable () -> Date = {
+            Date(timeIntervalSince1970: 1_704_164_645)
+        },
         persistenceRuntime: HydrangeaPersistenceRuntime = .nodeTest,
         ownerDeviceIDProvider: HydrangeaOwnerDeviceIDProvider =
             HydrangeaOwnerDeviceIDProvider(),
@@ -1439,6 +1456,8 @@ final class NodeTestRuntime: HydrangeaNodeMigrationHook, @unchecked Sendable {
         self.relayInitialFailure = relayInitialFailure
         self.durabilityDataSource = durabilityDataSource
         self.durabilityRuntimeFactory = durabilityRuntimeFactory
+        self.garbageCollectionMode = garbageCollectionMode
+        self.now = now
         self.persistenceRuntime = persistenceRuntime
         self.ownerDeviceIDProvider = ownerDeviceIDProvider
         self.lockEngine = lockEngine
@@ -1452,7 +1471,7 @@ final class NodeTestRuntime: HydrangeaNodeMigrationHook, @unchecked Sendable {
     }
 
     func makeNode(enabled: Set<ListenerTransport>) -> HydrangeaNode {
-        let dependencies = HydrangeaNodeServerDependencies(
+        var dependencies = HydrangeaNodeServerDependencies(
             identityLoader: HydrangeaNodeIdentityLoader(
                 load: { [self, identity] in
                     if suspension == .identityLoad { await gate.wait() }
@@ -1495,7 +1514,7 @@ final class NodeTestRuntime: HydrangeaNodeMigrationHook, @unchecked Sendable {
                 },
                 stopHost: { [self] host in recordHostStop(host) }),
             clock: HydrangeaNodeClock(
-                now: { Date(timeIntervalSince1970: 1_704_164_645) },
+                now: now,
                 sleep: { [timeoutClock, probedSleepDurations] duration in
                     if let timeoutClock, probedSleepDurations?.contains(duration) ?? true {
                         try await timeoutClock.sleep(duration)
@@ -1530,6 +1549,7 @@ final class NodeTestRuntime: HydrangeaNodeMigrationHook, @unchecked Sendable {
             transferStagingRoot: FileManager.default.temporaryDirectory
                 .appendingPathComponent("hydrangea-node-test-transfers", isDirectory: true),
             lockEngine: lockEngine)
+        dependencies.garbageCollectionMode = garbageCollectionMode
         let node = HydrangeaNode(
             configuration: Self.configuration(enabled: enabled),
             delegates: HydrangeaNode.Delegates(
@@ -1958,6 +1978,7 @@ actor NodeTestDurabilityDataSource: HydrangeaDurabilityDataSource {
 
     private var sessions: [HydrangeaService.SessionInput]
     private var projects: [HydrangeaService.ProjectInput]
+    private var retentionRows: [HydrangeaRetentionProjectInventory]
     private let sessionGate: NodeTestSuspensionGate?
     private let projectGate: NodeTestSuspensionGate?
     private var sessionCalls = 0
@@ -1970,11 +1991,13 @@ actor NodeTestDurabilityDataSource: HydrangeaDurabilityDataSource {
     init(
         sessions: [HydrangeaService.SessionInput] = [],
         projects: [HydrangeaService.ProjectInput] = [],
+        retentionRows: [HydrangeaRetentionProjectInventory] = [],
         sessionGate: NodeTestSuspensionGate? = nil,
         projectGate: NodeTestSuspensionGate? = nil
     ) {
         self.sessions = sessions
         self.projects = projects
+        self.retentionRows = retentionRows
         self.sessionGate = sessionGate
         self.projectGate = projectGate
     }
@@ -1991,6 +2014,10 @@ actor NodeTestDurabilityDataSource: HydrangeaDurabilityDataSource {
         let captured = projects
         if let projectGate { await projectGate.wait() }
         return captured
+    }
+
+    func retentionInventory() async -> [HydrangeaRetentionProjectInventory] {
+        retentionRows
     }
 
     func lockContexts() async -> [HydrangeaLockContext] {
@@ -2018,6 +2045,10 @@ actor NodeTestDurabilityDataSource: HydrangeaDurabilityDataSource {
     ) {
         self.sessions = sessions
         self.projects = projects
+    }
+
+    func stage(retentionRows: [HydrangeaRetentionProjectInventory]) {
+        self.retentionRows = retentionRows
     }
 
     func stage(lockContexts: [HydrangeaLockContext]) {
@@ -2055,6 +2086,11 @@ func nodeTestHoldTransferWriter(
 
 @MainActor
 final class NodeTestDurabilityRuntime: HydrangeaDurabilityRuntime, @unchecked Sendable {
+    struct GarbageCollectionCall: Sendable, Equatable {
+        let projectUUID: UUID
+        let mode: HydrangeaGCMode
+        let now: Date
+    }
     /// One `retireSession` the node facade routed through the producing gate.
     struct RetireCall: Sendable, Equatable {
         let sessionID: String
@@ -2087,11 +2123,14 @@ final class NodeTestDurabilityRuntime: HydrangeaDurabilityRuntime, @unchecked Se
     let reconcileEntered = NodeTestCounterSignal()
     let observeEntered = NodeTestCounterSignal()
     let baseProduceEntered = NodeTestCounterSignal()
+    let garbageCollectionEntered = NodeTestCounterSignal()
+    let garbageCollectionOutcomeRecorded = NodeTestCounterSignal()
     private let ownerDeviceID: HydrangeaOwnerDeviceIDProvider
     private let tickGate: NodeTestSuspensionGate?
     private let observeGate: NodeTestSuspensionGate?
     private let baseProduceGate: NodeTestSuspensionGate?
     private let emittedHead: HydrangeaHead?
+    private let garbageCollectionGate: NodeTestSuspensionGate?
     private var ticks = 0
     private var tickSessions: [[HydrangeaService.SessionInput]] = []
     private var tickProjects: [[HydrangeaService.ProjectInput]] = []
@@ -2112,18 +2151,25 @@ final class NodeTestDurabilityRuntime: HydrangeaDurabilityRuntime, @unchecked Se
     private var manifestsServed = 0
     private var shardsServed = 0
     private var baseProductions = 0
+    private var garbageCollections: [GarbageCollectionCall] = []
+    private var garbageCollectionReports: [HydrangeaGCProjectReport] = []
+    private var garbageCollectionOutcomes: [HydrangeaGCOutcome]
 
     init(
         ownerDeviceID: HydrangeaOwnerDeviceIDProvider,
         tickGate: NodeTestSuspensionGate? = nil,
         observeGate: NodeTestSuspensionGate? = nil,
         baseProduceGate: NodeTestSuspensionGate? = nil,
+        garbageCollectionGate: NodeTestSuspensionGate? = nil,
+        garbageCollectionOutcomes: [HydrangeaGCOutcome] = [.reportOnly],
         emittedHead: HydrangeaHead? = nil
     ) {
         self.ownerDeviceID = ownerDeviceID
         self.tickGate = tickGate
         self.observeGate = observeGate
         self.baseProduceGate = baseProduceGate
+        self.garbageCollectionGate = garbageCollectionGate
+        self.garbageCollectionOutcomes = garbageCollectionOutcomes
         self.emittedHead = emittedHead
     }
 
@@ -2290,6 +2336,30 @@ final class NodeTestDurabilityRuntime: HydrangeaDurabilityRuntime, @unchecked Se
                     caughtUp: 0,
                     behind: 0)
             })
+    }
+
+    func collectGarbage(
+        projectUUID: UUID, mode: HydrangeaGCMode, now: Date
+    ) async -> HydrangeaGCProjectReport {
+        beginProducing()
+        defer { endProducing() }
+        garbageCollections.append(.init(projectUUID: projectUUID, mode: mode, now: now))
+        await garbageCollectionEntered.record()
+        if let garbageCollectionGate { await garbageCollectionGate.wait() }
+        let outcome = garbageCollectionOutcomes.isEmpty
+            ? (mode == .reportOnly ? .reportOnly : .completed)
+            : garbageCollectionOutcomes.removeFirst()
+        let report = HydrangeaGCProjectReport(
+            projectUUID: projectUUID, mode: mode, outcome: outcome,
+            startedAt: now, completedAt: now)
+        garbageCollectionReports.append(report)
+        await garbageCollectionOutcomeRecorded.record()
+        return report
+    }
+
+    func garbageCollectionCalls() -> [GarbageCollectionCall] { garbageCollections }
+    func recordedGarbageCollectionReports() -> [HydrangeaGCProjectReport] {
+        garbageCollectionReports
     }
 
     func snapshot() -> Snapshot {

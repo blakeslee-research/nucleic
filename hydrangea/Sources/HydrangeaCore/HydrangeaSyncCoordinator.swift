@@ -173,6 +173,12 @@ public actor HydrangeaSyncCoordinator {
     }
 
     private func runChainSync(target: HydrangeaHead, holders: [String]) async {
+        await store.withProjectActivity(project: target.key.projectUUID) { [self] in
+            await runChainSyncWithActivity(target: target, holders: holders)
+        }
+    }
+
+    private func runChainSyncWithActivity(target: HydrangeaHead, holders: [String]) async {
         let projectUUID = target.key.projectUUID
         guard let key = keyProvider(projectUUID) else { return }
         let crypto = HydrangeaCrypto(projectKey: key)

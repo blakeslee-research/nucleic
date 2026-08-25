@@ -132,10 +132,20 @@ public actor HydrangeaSnapshotter {
     public func snapshotWorktree(
         _ context: SessionContext, expectedEpoch: UInt64? = nil
     ) async throws -> Outcome {
+        // Preserve the retire baseline at this operation's entry, before acquiring the store lease.
+        let epoch = expectedEpoch ?? retireEpoch[context.sessionID, default: 0]
+        return try await store.withProjectActivity(project: context.project.uuid) { [self] in
+            try await snapshotWorktreeWithActivity(context, expectedEpoch: epoch)
+        }
+    }
+
+    private func snapshotWorktreeWithActivity(
+        _ context: SessionContext, expectedEpoch: UInt64
+    ) async throws -> Outcome {
         // Read before the first suspension point, so it is atomic against a `dropAnchorRefs`
         // that lands while this pass is in flight (both run on this actor, which interleaves
         // only at awaits). Re-checked immediately before the anchor write below.
-        let epoch = expectedEpoch ?? retireEpoch[context.sessionID, default: 0]
+        let epoch = expectedEpoch
         let wt = context.worktreePath
         let projectUUID = context.project.uuid
         guard let key = keyProvider(projectUUID) else {
@@ -287,9 +297,9 @@ public actor HydrangeaSnapshotter {
         // suspends for a long time, and a retire landing in it has already deleted the anchors.
         // Persisting now would leave a manifest whose `wtCommitSHA`/`idxCommitSHA` name commits
         // nothing pins — a doomed chain link the next capture would try to build on. Aborting
-        // here leaves at worst orphaned shard bytes, which stay in the store as unreferenced data
-        // (nothing collects them today — see the note below), and the `previousAnchorsExist` probe
-        // restarts the chain if those objects really did go away.
+        // here leaves at worst orphaned shard bytes. The GC planner identifies and reports those
+        // bytes; deletion waits for the owner to activate orphan-only mode. The
+        // `previousAnchorsExist` probe restarts the chain if those objects really did go away.
         guard retireEpoch[context.sessionID, default: 0] == epoch else {
             try? await deleteAnchorRefs(sessionID: context.sessionID, repoPath: wt)
             return .abortedSessionRetired
@@ -302,15 +312,10 @@ public actor HydrangeaSnapshotter {
         // restarts the chain. An *announced* head is the opposite: it is what replicates, and what
         // a restore of an archived chat would land on.
         //
-        // Inert is not the same as collected. Nothing reclaims that orphan: this package has no
-        // production garbage-collection pass — `HydrangeaShardStore.collectGarbage` exists, but it
-        // is called only from tests, and its retention rules (keep K manifests per chain, and
-        // never touch a blob younger than `sweepMinAge`, 48 h by default) would not necessarily
-        // drop this manifest even if a caller appeared. So the orphaned manifest and
-        // its shards persist in the store indefinitely as unreferenced data — at most one per
-        // occurrence of an extremely rare race — until such a pass exists. Accepted deliberately:
-        // wiring production GC is a feature of its own, and bytes nothing points at cost storage
-        // and nothing else.
+        // Inert is not the same as deleted. Production now runs the graph planner, which reports
+        // this unreachable manifest and its shards after the 48-hour floor. Shipping mode remains
+        // report-only; reclamation begins only when the owner activates orphan-only mode. Until
+        // then the residue costs storage and nothing else.
         let manifestID = try await putManifest(manifest, crypto: crypto)
         guard retireEpoch[context.sessionID, default: 0] == epoch else {
             try? await deleteAnchorRefs(sessionID: context.sessionID, repoPath: wt)
@@ -338,6 +343,19 @@ public actor HydrangeaSnapshotter {
     public func snapshotHistory(
         project: HydrangeaManifest.ProjectRef, sessionID: String?, repoPath: String, ref: String,
         baseSHA: String? = nil, originSafeSHA: String?, ownerDeviceID: String,
+        ownerGeneration: UInt64
+    ) async throws -> String? {
+        try await store.withProjectActivity(project: project.uuid) { [self] in
+            try await snapshotHistoryWithActivity(
+                project: project, sessionID: sessionID, repoPath: repoPath, ref: ref,
+                baseSHA: baseSHA, originSafeSHA: originSafeSHA, ownerDeviceID: ownerDeviceID,
+                ownerGeneration: ownerGeneration)
+        }
+    }
+
+    private func snapshotHistoryWithActivity(
+        project: HydrangeaManifest.ProjectRef, sessionID: String?, repoPath: String, ref: String,
+        baseSHA: String?, originSafeSHA: String?, ownerDeviceID: String,
         ownerGeneration: UInt64
     ) async throws -> String? {
         let projectUUID = project.uuid
@@ -385,6 +403,15 @@ public actor HydrangeaSnapshotter {
     /// shrunken file (the CLI rewrote/compacted it) emits a rebase manifest — offset 0, whole
     /// file, chain restart. Returns nil when the file hasn't grown.
     public func snapshotNativeTranscript(
+        context: SessionContext, fileURL: URL, backendSessionID: String
+    ) async throws -> String? {
+        try await store.withProjectActivity(project: context.project.uuid) { [self] in
+            try await snapshotNativeTranscriptWithActivity(
+                context: context, fileURL: fileURL, backendSessionID: backendSessionID)
+        }
+    }
+
+    private func snapshotNativeTranscriptWithActivity(
         context: SessionContext, fileURL: URL, backendSessionID: String
     ) async throws -> String? {
         let projectUUID = context.project.uuid
