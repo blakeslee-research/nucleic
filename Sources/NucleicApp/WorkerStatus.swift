@@ -29,7 +29,10 @@ enum WorkerRunState: Equatable {
     /// `isQueued` is the store's answer to "has this worker's turn actually begun?"
     /// (`AppStore.orchestraQueuedWorkers`) and outranks the session's own status, because a
     /// prepared worker is stamped `.running` from creation — a sequence step gated on its
-    /// predecessor and a spawn parked on the concurrency cap both look mid-turn otherwise.
+    /// predecessor and a spawn parked on the concurrency cap both look mid-turn otherwise. That
+    /// map is in-memory, so it is empty after a relaunch; a worker the previous process left behind
+    /// reads `.failed` instead, because `AppStore.isOrphanedOrchestraWorker` settles it
+    /// `.interrupted` at launch rather than leaving it to masquerade as a finished run.
     init(summary: SessionSummary, isQueued: Bool = false) {
         if isQueued { self = .waiting; return }
         switch summary.status {

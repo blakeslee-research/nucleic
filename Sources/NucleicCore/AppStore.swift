@@ -245,12 +245,11 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
     /// `AskUserQuestion` — the `pendingQuestionCount` analogue for `workerApprovalCount`, so a
     /// supervisor's row can name the block a question rather than a plain approval.
     public var workerQuestionCount: Int?
-    /// How many workers in this chat's spawn tree currently need the user, regardless of how the
-    /// block was raised. The sidebar hides workers, so their attention is projected onto its row.
+    /// How many workers in this chat's spawn tree currently need the *user* — an approval or
+    /// question routed up to them, or an autoship failure. The sidebar hides workers, so their
+    /// attention is projected onto its row. A worker that merely stopped between turns is excluded
+    /// (see `AppStore.applyingWorkerAttention(to:)`): the user has no surface to resolve it.
     public var workerAttentionCount: Int = 0
-    /// The subset whose ended turn is still awaiting disposition classification. Alarm edge
-    /// detection defers these just as it does an unclassified main-session turn.
-    public var workerPendingAttentionCount: Int = 0
     public var auto: Bool
     /// The session's selected reasoning effort, or the orchestra sentinel when orchestration
     /// mode is on — raw per-session state (not default-resolved), so `nil` means the chat
@@ -3552,17 +3551,34 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         var pending: [Session] = []
         var eagerRecoveryIDs: Set<SessionID> = []
         var normalized: Set<SessionID> = []  // status was reset → persist without transcript I/O
+        var interruptedWorkerIDs: Set<SessionID> = []
         for var session in allSessions
         where controllers[session.id] == nil && activeProjectIDs.contains(session.projectID)
             // A session moved to another Mac (mesh P5) is a tombstone — never rebuild a live,
             // runnable controller for it, or a relaunch would resurrect it on the source.
             && session.movedToDeviceID == nil {
             let statusBeforeRecovery = session.status
-            // A session that was mid-run when the app last quit has no live process now;
-            // make it resumable rather than stuck "running". The interrupted turn's outcome
-            // is unknown, so drop any stale disposition — but a session already idle at
-            // awaitingInput keeps its classification.
-            if !session.status.isTerminal && session.status != .awaitingInput {
+            if Self.isOrphanedOrchestraWorker(session) {
+                // An Orchestra worker is driven by a detached run task that cannot outlive the
+                // process owning it, so at launch NO worker is mid-turn however its row reads.
+                // Settling it `.awaitingInput` like a top-level chat (below) would invent a state
+                // only a composer could clear — and a worker chat has none — nor can anything
+                // classify a disposition for it, since `setDisposition(.completed)` is reachable
+                // only from the run task that just died. The result was a worker described three
+                // contradictory ways at once and forever: "Awaiting input" in its header, "Done" in
+                // the Workers panel, "Worker Needs You" on its supervisor's row, with nothing behind
+                // any of them. `.interrupted` is the word all three surfaces already agree on, it's
+                // terminal so a later launch leaves it alone, and `rebindOrchestraWorker` still
+                // accepts it — so the supervisor can resume the worker with its context intact.
+                session.status = .interrupted
+                session.lastTurnDisposition = nil
+                normalized.insert(session.id)
+                interruptedWorkerIDs.insert(session.id)
+            } else if !session.status.isTerminal && session.status != .awaitingInput {
+                // A session that was mid-run when the app last quit has no live process now;
+                // make it resumable rather than stuck "running". The interrupted turn's outcome
+                // is unknown, so drop any stale disposition — but a session already idle at
+                // awaitingInput keeps its classification.
                 session.status = .awaitingInput
                 session.lastTurnDisposition = nil
                 normalized.insert(session.id)
@@ -3577,6 +3593,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 eagerRecoveryIDs.insert(session.id)
             }
         }
+        // Handed to `recoverInterruptedOrchestraSupervisors()` in the maintenance tail below, once
+        // locks are reconciled — a recovery turn may start real work in the supervisor's checkout.
+        pendingOrchestraRecovery += pending.filter { interruptedWorkerIDs.contains($0.id) }
         persistedSessionRecords.merge(
             Dictionary(uniqueKeysWithValues: ownedSessions.map { ($0.id, $0) })) { _, new in new }
         for session in pending {
@@ -3656,6 +3675,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             await reconstructLocks()
             // Commit any uncommitted residue a crash left on an nvrsion trunk (NVRSION §8).
             await reconcileNvrsionTrunks()
+            // Hand any Orchestra workers this launch interrupted back to their supervisors. After
+            // the lock rebuild: a recovery turn can re-dispatch work into the supervisor's checkout.
+            await recoverInterruptedOrchestraSupervisors()
             // Backfill the omnisearch keyword index for pre-existing chats that don't have one yet
             // — a low-priority pass on the AFM queue, behind all user-facing soft-AI work.
             backfillSessionKeywords()
@@ -3674,6 +3696,24 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // `diffStat` covers working-tree residue; `ahead` covers already-committed work that has
         // not landed in the parent. Either can imply launch-time lock ownership.
         return (session.diffStat?.filesChanged ?? 0) > 0 || (session.ahead ?? 0) > 0
+    }
+
+    /// Launch classifier for an Orchestra worker the previous process left behind. Every part of a
+    /// worker's lifecycle — its run task, its coordinator, `orchestraQueuedWorkers` — is in-memory
+    /// and dies with the process, so a persisted worker row that does not already read as finished
+    /// describes a run nothing is driving. That covers every shape the orphan takes, and all of them
+    /// are equally unreachable: prepared-but-never-started (`.running`, no events), killed mid-turn
+    /// (`.running`), parked on a background watch that died with it (`.awaitingInput` +
+    /// `.waitingBackground`), and one already flattened to a bare `.awaitingInput` by a launch that
+    /// predates this fix — which this predicate migrates on sight.
+    ///
+    /// A worker that genuinely reported before the quit is `.awaitingInput` + `.completed` (or
+    /// terminal outright) and is deliberately excluded: its result stands and its supervisor may
+    /// still re-bind it for a follow-up task.
+    nonisolated static func isOrphanedOrchestraWorker(_ session: Session) -> Bool {
+        guard session.spawnedBySessionID != nil else { return false }
+        guard !session.status.isTerminal else { return false }
+        return session.lastTurnDisposition != .completed
     }
 
     /// Orchestra orphan sweep: a worker whose supervisor no longer exists — deleted before
@@ -3696,6 +3736,114 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         for orphanID in orphanedWorkerIDs {
             await deleteSession(orphanID)
         }
+    }
+
+    /// Orchestra workers this launch settled `.interrupted` (`isOrphanedOrchestraWorker`), held for
+    /// `recoverInterruptedOrchestraSupervisors()`. Rows are the post-normalization copies, so
+    /// `lastSeq` still reports how far each worker actually got.
+    @ObservationIgnored private var pendingOrchestraRecovery: [Session] = []
+
+    /// Hand every interrupted worker back to the agent that dispatched it. A worker is unreachable
+    /// by the user *by design* — no composer, no controls — so nothing but its supervisor can decide
+    /// what an abandoned delegation should become, and the supervisor cannot notice on its own: its
+    /// coordinator died with the process, so `nucleic_supervise` truthfully reports nothing
+    /// outstanding and the plan it was running simply stops. Give it the facts in a silent steering
+    /// turn (the `deadWaitContinuationPrompt` precedent) and let it re-bind, re-dispatch, or archive.
+    ///
+    /// Self-limiting: `.interrupted` is terminal, so the next launch classifies none of these
+    /// workers again and the pass finds an empty set. The state transition *is* the guard — no
+    /// "already recovered" flag to persist, and a crash during recovery just retries next launch.
+    private func recoverInterruptedOrchestraSupervisors() async {
+        let workers = pendingOrchestraRecovery
+        pendingOrchestraRecovery = []
+        guard !workers.isEmpty else { return }
+        let interruptedIDs = Set(workers.map(\.id))
+        var bySupervisor: [SessionID: [Session]] = [:]
+        for worker in workers {
+            // A worker that spawned workers of its own is itself interrupted here, and briefing it
+            // would resume a worker outside any supervisor's control. Roll its orphans up to the
+            // lineage root instead — a user-started chat, so never a member of this set.
+            guard let supervisorID = worker.spawnedBySessionID else { continue }
+            let target = interruptedIDs.contains(supervisorID)
+                ? worker.rootSpawnedBySessionID : supervisorID
+            guard let target, !interruptedIDs.contains(target) else { continue }
+            bySupervisor[target, default: []].append(worker)
+        }
+        for (supervisorID, group) in bySupervisor {
+            await briefOrchestraSupervisorOnRestart(supervisorID, interrupted: group)
+        }
+    }
+
+    private func briefOrchestraSupervisorOnRestart(
+        _ supervisorID: SessionID, interrupted workers: [Session]
+    ) async {
+        var record = persistedSessionRecords[supervisorID]
+        if record == nil { record = try? await database.loadSession(id: supervisorID) }
+        // A supervisor the user deleted, archived, or moved to another Mac is not resumed: the
+        // delete cascade or the destination Mac owns those workers now.
+        guard let record, !record.archived, record.movedToDeviceID == nil else { return }
+        guard let controller = await ensureController(for: supervisorID, prioritizing: true)
+        else { return }
+        let snapshot = await controller.snapshot
+        // Something already restarted this chat (an eager recovery, the user opening it and
+        // typing). Recovery never interrupts a live turn; the next launch is not needed either,
+        // because a running supervisor can see the interrupted rows through `nucleic_supervise`.
+        guard snapshot.isBetweenTurns, snapshot.pendingApprovals.isEmpty else { return }
+
+        let plural = workers.count == 1 ? "worker was" : "workers were"
+        await controller.note(
+            "Restart recovery — \(workers.count) \(plural) interrupted when Nucleic last quit.",
+            icon: "arrow.clockwise")
+        try? await controller.sendInput(
+            AgentInput(text: Self.orchestraRestartRecoveryBrief(workers)),
+            echoToTranscript: false)
+    }
+
+    /// The recovery brief. Facts only, in the vocabulary of the tools that can act on them — what
+    /// each worker was for, how far it got, and the two moves available — with the decision left
+    /// entirely to the supervisor, which is the only party that knows what the work was for.
+    static func orchestraRestartRecoveryBrief(_ workers: [Session]) -> String {
+        let lines = workers
+            .sorted { ($0.orchestraTask ?? $0.title) < ($1.orchestraTask ?? $1.title) }
+            .map { worker -> String in
+                var parts: [String] = ["- \(worker.id.rawValue) — “\(worker.orchestraTask ?? worker.title)”"]
+                if let model = worker.model { parts.append("model \(model)") }
+                if let sequence = worker.orchestraSequence {
+                    parts.append(
+                        "step \(sequence.step) of \(sequence.count) in sequence “\(sequence.name)”")
+                } else if let batch = worker.orchestraBatch {
+                    parts.append("in batch “\(batch.name)”")
+                }
+                parts.append(
+                    worker.lastSeq == 0
+                        ? "never started — no work was done"
+                        : "was mid-turn — its chat holds whatever it had produced")
+                return parts.joined(separator: " · ")
+            }
+            .joined(separator: "\n")
+        let plural = workers.count == 1 ? "worker" : "workers"
+        return """
+            [Nucleic] Restart recovery. Nucleic quit while \(workers.count) of your Orchestra \
+            \(plural) had work outstanding, and a worker's run cannot outlive the app that started \
+            it, so all of them are now stopped and marked Failed:
+
+            \(lines)
+
+            Their coordinator did not survive the restart either, so `nucleic_supervise` will \
+            report nothing outstanding for them — this brief is the only notice you get, and \
+            nobody else can act on it: worker chats are not user-operable, so whatever you do not \
+            resume here simply never happens.
+
+            Two moves are available per worker. To CONTINUE one, call `nucleic_worker` with its \
+            `worker_id` above and `task` set to the SAME task label quoted above (a different \
+            label is refused) — it resumes that worker's own chat with its full context intact, so \
+            re-send the prompt for the part that still needs doing. To ABANDON one, call \
+            `archive_subsession` with its id; start a fresh `nucleic_worker` if the work is still \
+            needed. A worker that never started is usually cheapest to simply re-dispatch.
+
+            Decide for each, then carry on with what you were doing. Tell the user briefly what you \
+            resumed and what you dropped.
+            """
     }
 
     /// GC the two per-session environment stores orphaned by a previous run/crash: sandbox
@@ -3803,6 +3951,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // Reclaim ephemeral scratch dirs left orphaned by a crash / unclean close.
             self.sweepOrphanedScratchDirs()
             await self.reconcileSessionEnvironments(persistedSessions: allSessions)
+            // Hand any Orchestra workers this launch interrupted back to their supervisors. Behind
+            // the lock gate awaited above: a recovery turn can re-dispatch work into the checkout,
+            // and behind the orphan sweep, which may delete a whole abandoned worker lineage.
+            await self.recoverInterruptedOrchestraSupervisors()
             // Backfill the omnisearch keyword index for pre-existing chats that don't have one
             // yet — a low-priority pass on the AFM queue, behind all user-facing soft-AI work.
             self.backfillSessionKeywords()
@@ -12092,9 +12244,17 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         for sessionID in Set(sessionIDs.compactMap { $0 }) { refreshWorkerAttention(of: sessionID) }
     }
 
-    /// Apply the complete attention state of a chat's worker tree to its summary. Approval cards
-    /// are visibility-filtered so an answer clears the parent immediately, while non-approval
-    /// states use the same status/disposition rules as a top-level chat.
+    /// Apply the attention state of a chat's worker tree to its summary. Approval cards are
+    /// visibility-filtered so an answer clears the parent immediately.
+    ///
+    /// Deliberately narrower than a top-level chat's rule: a supervisor row says "Worker Needs You"
+    /// only for states the user can actually resolve from the supervisor's own composer — an
+    /// approval or question routed up to them, or an autoship failure they can act on. A worker
+    /// merely sitting at `.awaitingInput` is *not* one of those: a worker chat has no composer, and
+    /// nothing the user can reach continues it. Counting that state lit the supervisor
+    /// indefinitely with no way to clear it (the stuck-worker bug); a worker that stops needing its
+    /// supervisor's *agent* is the supervisor agent's problem, surfaced through `nucleic_supervise`
+    /// and startup recovery, not the user's.
     private func applyingWorkerAttention(to summary: SessionSummary) -> SessionSummary {
         var updated = summary
         let workers = workerSummaries(for: summary.id)
@@ -12105,23 +12265,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         updated.workerAttentionCount = workers.filter { worker in
             if workersWithVisibleApprovals.contains(worker.id) { return true }
             if worker.autoShipFailed || worker.autoShipConflict { return true }
-            switch worker.status {
-            case .awaitingApproval:
-                // A just-answered request stays in the controller until the backend round-trip
-                // completes. Do not keep the supervisor lit during that window; a status-only
-                // awaiting-approval state still counts defensively.
-                return worker.pendingApprovalCount == 0
-            case .awaitingInput:
-                return worker.disposition != .completed
-                    && worker.disposition != .waitingBackground
-            default:
-                return false
-            }
-        }.count
-        updated.workerPendingAttentionCount = workers.filter { worker in
-            worker.status == .awaitingInput && worker.disposition == nil
-                && worker.pendingApprovalCount == 0
-                && !worker.autoShipFailed && !worker.autoShipConflict
+            // A just-answered request stays in the controller until the backend round-trip
+            // completes. Do not keep the supervisor lit during that window; a status-only
+            // awaiting-approval state still counts defensively.
+            if worker.status == .awaitingApproval { return worker.pendingApprovalCount == 0 }
+            return false
         }.count
         return updated
     }
@@ -15358,8 +15506,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let ownPending = s.status == .awaitingInput && s.disposition == nil
             && s.pendingApprovalCount == 0 && !s.autoShipFailed && !s.autoShipConflict
         let ownSettled = s.needsOwnAttention && !ownPending
-        let workerSettled = s.workerApprovalCount > 0
-            || s.workerAttentionCount > s.workerPendingAttentionCount
+        // Worker attention is only ever raised for states that are actionable the moment they
+        // appear (approvals, questions, autoship failures), so any of it is settled by definition.
+        let workerSettled = s.workerApprovalCount > 0 || s.workerAttentionCount > 0
         if !ownSettled && !workerSettled {
             return .pending
         }
