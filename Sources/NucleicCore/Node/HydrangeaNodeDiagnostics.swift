@@ -102,6 +102,245 @@ public struct HydrangeaTransportHealthRow: Codable, Sendable, Equatable {
     }
 }
 
+/// The mesh lifecycle and transport rollup rendered above the detailed peer and graph snapshots.
+public struct MeshStatus: Codable, Sendable, Equatable {
+    public let state: HydrangeaServerState
+    public let enabledTransports: Set<ListenerTransport>
+    public let activeTransports: Set<ListenerTransport>
+    public let transportRows: [HydrangeaTransportHealthRow]
+    public let connectedPeerCount: Int
+    public let totalPeerCount: Int
+    public let connectedControllerCount: Int
+    public let pairedDeviceCount: Int
+
+    public init(
+        state: HydrangeaServerState,
+        enabledTransports: Set<ListenerTransport>,
+        activeTransports: Set<ListenerTransport>,
+        transportRows: [HydrangeaTransportHealthRow],
+        connectedPeerCount: Int,
+        totalPeerCount: Int,
+        connectedControllerCount: Int,
+        pairedDeviceCount: Int
+    ) {
+        self.state = state
+        self.enabledTransports = enabledTransports
+        self.activeTransports = activeTransports
+        self.transportRows = transportRows
+        self.connectedPeerCount = connectedPeerCount
+        self.totalPeerCount = totalPeerCount
+        self.connectedControllerCount = connectedControllerCount
+        self.pairedDeviceCount = pairedDeviceCount
+    }
+
+    static func connectedPeerUnionCount(
+        inboundConnectedDeviceIDs: Set<String>, meshPeers: [MeshPeer]
+    ) -> Int {
+        inboundConnectedDeviceIDs.union(
+            meshPeers.filter(\.connected).map(\.deviceID)
+        ).count
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case state, enabledTransports, activeTransports, transportRows
+        case connectedPeerCount, totalPeerCount, connectedControllerCount, pairedDeviceCount
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            state: try container.decode(HydrangeaServerState.self, forKey: .state),
+            enabledTransports: Set(try container.decode(
+                [ListenerTransport].self, forKey: .enabledTransports)),
+            activeTransports: Set(try container.decode(
+                [ListenerTransport].self, forKey: .activeTransports)),
+            transportRows: try container.decode(
+                [HydrangeaTransportHealthRow].self, forKey: .transportRows),
+            connectedPeerCount: try container.decode(Int.self, forKey: .connectedPeerCount),
+            totalPeerCount: try container.decode(Int.self, forKey: .totalPeerCount),
+            connectedControllerCount: try container.decode(
+                Int.self, forKey: .connectedControllerCount),
+            pairedDeviceCount: try container.decode(Int.self, forKey: .pairedDeviceCount))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(state, forKey: .state)
+        try container.encode(
+            ListenerTransport.allCases.filter(enabledTransports.contains),
+            forKey: .enabledTransports)
+        try container.encode(
+            ListenerTransport.allCases.filter(activeTransports.contains),
+            forKey: .activeTransports)
+        try container.encode(transportRows, forKey: .transportRows)
+        try container.encode(connectedPeerCount, forKey: .connectedPeerCount)
+        try container.encode(totalPeerCount, forKey: .totalPeerCount)
+        try container.encode(connectedControllerCount, forKey: .connectedControllerCount)
+        try container.encode(pairedDeviceCount, forKey: .pairedDeviceCount)
+    }
+}
+
+/// One in-flight transfer row, promoted from the viewer's durable `SessionTransferLock` reading.
+public struct TransferDiagnostic: Codable, Sendable, Equatable, Identifiable {
+    public enum Direction: String, Codable, Sendable, Equatable, CaseIterable {
+        case outbound
+        case inbound
+    }
+
+    public enum Status: String, Codable, Sendable, Equatable, CaseIterable {
+        case offering
+        case streaming
+        case awaitingReady
+        case tombstoned
+        case committed
+        case staging
+        case ready
+        case activated
+
+        public var isActive: Bool {
+            switch self {
+            case .committed, .activated: false
+            default: true
+            }
+        }
+    }
+
+    public var id: String { transferID }
+
+    public let transferID: String
+    public let sessionID: SessionID
+    public let direction: Direction
+    public let peerDeviceID: String
+    public let status: Status
+    public let createdAt: Date
+    public let updatedAt: Date
+
+    public init(
+        transferID: String,
+        sessionID: SessionID,
+        direction: Direction,
+        peerDeviceID: String,
+        status: Status,
+        createdAt: Date,
+        updatedAt: Date
+    ) {
+        self.transferID = transferID
+        self.sessionID = sessionID
+        self.direction = direction
+        self.peerDeviceID = peerDeviceID
+        self.status = status
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case transferID, sessionID, direction, peerDeviceID, status, createdAt, updatedAt
+    }
+}
+
+/// The Systems panel's terse Hydrangea facts without collapsing distinct repair paths into one
+/// health enum. Counts deliberately preserve the store snapshot's raw sidebar inputs.
+public struct HydrangeaHealthSummary: Codable, Sendable, Equatable {
+    public let meshState: HydrangeaServerState
+    public let activeTransports: Set<ListenerTransport>
+    public let connectedPeerCount: Int
+    public let totalPeerCount: Int
+    public let connectedControllerCount: Int
+    public let pairedDeviceCount: Int
+    public let blockedProjectCount: Int
+    public let missingKeyProjectCount: Int
+    public let quarantinedItemCount: Int
+    /// False while the durability runtime cannot serve a snapshot; its zero counts are unknown,
+    /// not evidence that the live store is empty.
+    public let storeAvailable: Bool
+    public let isStoreEmpty: Bool
+    public let emptyProjectCount: Int
+    public let projectCount: Int
+    public let shardCount: Int
+
+    public init(
+        meshState: HydrangeaServerState,
+        activeTransports: Set<ListenerTransport>,
+        connectedPeerCount: Int,
+        totalPeerCount: Int,
+        connectedControllerCount: Int,
+        pairedDeviceCount: Int,
+        blockedProjectCount: Int,
+        missingKeyProjectCount: Int,
+        quarantinedItemCount: Int,
+        storeAvailable: Bool,
+        isStoreEmpty: Bool,
+        emptyProjectCount: Int,
+        projectCount: Int,
+        shardCount: Int
+    ) {
+        self.meshState = meshState
+        self.activeTransports = activeTransports
+        self.connectedPeerCount = connectedPeerCount
+        self.totalPeerCount = totalPeerCount
+        self.connectedControllerCount = connectedControllerCount
+        self.pairedDeviceCount = pairedDeviceCount
+        self.blockedProjectCount = blockedProjectCount
+        self.missingKeyProjectCount = missingKeyProjectCount
+        self.quarantinedItemCount = quarantinedItemCount
+        self.storeAvailable = storeAvailable
+        self.isStoreEmpty = isStoreEmpty
+        self.emptyProjectCount = emptyProjectCount
+        self.projectCount = projectCount
+        self.shardCount = shardCount
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case meshState, activeTransports, connectedPeerCount, totalPeerCount
+        case connectedControllerCount, pairedDeviceCount, blockedProjectCount
+        case missingKeyProjectCount, quarantinedItemCount, storeAvailable, isStoreEmpty
+        case emptyProjectCount, projectCount, shardCount
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            meshState: try container.decode(HydrangeaServerState.self, forKey: .meshState),
+            activeTransports: Set(try container.decode(
+                [ListenerTransport].self, forKey: .activeTransports)),
+            connectedPeerCount: try container.decode(Int.self, forKey: .connectedPeerCount),
+            totalPeerCount: try container.decode(Int.self, forKey: .totalPeerCount),
+            connectedControllerCount: try container.decode(
+                Int.self, forKey: .connectedControllerCount),
+            pairedDeviceCount: try container.decode(Int.self, forKey: .pairedDeviceCount),
+            blockedProjectCount: try container.decode(Int.self, forKey: .blockedProjectCount),
+            missingKeyProjectCount: try container.decode(
+                Int.self, forKey: .missingKeyProjectCount),
+            quarantinedItemCount: try container.decode(
+                Int.self, forKey: .quarantinedItemCount),
+            storeAvailable: try container.decode(Bool.self, forKey: .storeAvailable),
+            isStoreEmpty: try container.decode(Bool.self, forKey: .isStoreEmpty),
+            emptyProjectCount: try container.decode(Int.self, forKey: .emptyProjectCount),
+            projectCount: try container.decode(Int.self, forKey: .projectCount),
+            shardCount: try container.decode(Int.self, forKey: .shardCount))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(meshState, forKey: .meshState)
+        try container.encode(
+            ListenerTransport.allCases.filter(activeTransports.contains),
+            forKey: .activeTransports)
+        try container.encode(connectedPeerCount, forKey: .connectedPeerCount)
+        try container.encode(totalPeerCount, forKey: .totalPeerCount)
+        try container.encode(connectedControllerCount, forKey: .connectedControllerCount)
+        try container.encode(pairedDeviceCount, forKey: .pairedDeviceCount)
+        try container.encode(blockedProjectCount, forKey: .blockedProjectCount)
+        try container.encode(missingKeyProjectCount, forKey: .missingKeyProjectCount)
+        try container.encode(quarantinedItemCount, forKey: .quarantinedItemCount)
+        try container.encode(storeAvailable, forKey: .storeAvailable)
+        try container.encode(isStoreEmpty, forKey: .isStoreEmpty)
+        try container.encode(emptyProjectCount, forKey: .emptyProjectCount)
+        try container.encode(projectCount, forKey: .projectCount)
+        try container.encode(shardCount, forKey: .shardCount)
+    }
+}
+
 /// A stable, serializable node-level failure. Per-listener failures remain on their health rows;
 /// this value describes only why the server generation as a whole could not run.
 public struct HydrangeaNodeFailure: Error, Codable, Sendable, Equatable {
@@ -254,11 +493,16 @@ public struct HydrangeaFleetGateSummary: Codable, Sendable, Equatable {
         public let channel: ReleaseChannel
         public let cryptoFloor: Gate
         public let decodeGate: Gate
+        public let retainedRestoreRoots: Gate
 
-        public init(channel: ReleaseChannel, cryptoFloor: Gate, decodeGate: Gate) {
+        public init(
+            channel: ReleaseChannel, cryptoFloor: Gate, decodeGate: Gate,
+            retainedRestoreRoots: Gate
+        ) {
             self.channel = channel
             self.cryptoFloor = cryptoFloor
             self.decodeGate = decodeGate
+            self.retainedRestoreRoots = retainedRestoreRoots
         }
     }
 
@@ -266,6 +510,9 @@ public struct HydrangeaFleetGateSummary: Codable, Sendable, Equatable {
     public let cryptoFloor: Gate
     /// §7.4 step 2 — can every device that participates in the wire *decode* both dialects?
     public let decodeGate: Gate
+    /// Can every device that could be holding shards honor a *pinned retained restore root* —
+    /// i.e. restore from a root the retention ledger has pinned rather than silently collecting it?
+    public let retainedRestoreRoots: Gate
     /// Per-channel breakdown, sorted by `ReleaseChannel.rawValue`. An array rather than a
     /// dictionary on purpose: a `[ReleaseChannel: Gate]` does not encode as a JSON object (Swift
     /// emits alternating key/value arrays for non-`CodingKeyRepresentable` keys) and its ordering
@@ -275,11 +522,12 @@ public struct HydrangeaFleetGateSummary: Codable, Sendable, Equatable {
     public let unknownChannel: Int
 
     public init(
-        cryptoFloor: Gate, decodeGate: Gate,
+        cryptoFloor: Gate, decodeGate: Gate, retainedRestoreRoots: Gate,
         byChannel: [ChannelGate], unknownChannel: Int
     ) {
         self.cryptoFloor = cryptoFloor
         self.decodeGate = decodeGate
+        self.retainedRestoreRoots = retainedRestoreRoots
         self.byChannel = byChannel
         self.unknownChannel = unknownChannel
     }
@@ -322,9 +570,26 @@ public struct HydrangeaFleetGateSummary: Codable, Sendable, Equatable {
         }
     }
 
+    /// The retained-restore-roots denominator: **every paired device that is not a known iPhone**,
+    /// online or offline.
+    ///
+    /// Deliberately *broader* than `cryptoFloor`'s `kind.canOwnSessions` filter, and the difference
+    /// is the whole point. `canOwnSessions` is an allowlist — `.mac` and `.cloud` — so a device of
+    /// a kind this build has never heard of falls silently out of the denominator. For the crypto
+    /// floor that is survivable; for a pinned restore root it is not, because the device most
+    /// likely to still be holding shards under an old retention contract is exactly the one running
+    /// a build (or reporting a kind) that predates this gate. Dropping it would let the gate read
+    /// green while an old shard holder quietly cannot honor a pinned root. So the filter is a
+    /// denylist instead: only `.iphone` is excluded, and only because iOS holds no shards at all
+    /// and can therefore advertise `false` truthfully forever — counting it would make the gate
+    /// unpassable for as long as any phone stays paired.
+    private static func holdsRetainedRoots(_ row: Row) -> Bool { row.kind != .iphone }
+
     public init(rows: [Row]) {
         self.cryptoFloor = Gate.cryptoFloor(over: rows.filter { $0.kind.canOwnSessions })
         self.decodeGate = Gate.decode(over: rows)
+        self.retainedRestoreRoots = Gate.retainedRestoreRoots(
+            over: rows.filter(Self.holdsRetainedRoots))
         self.byChannel = Dictionary(grouping: rows.compactMap { row in
             row.observation?.channel.map { (channel: $0, row: row) }
         }, by: { $0.channel })
@@ -334,7 +599,9 @@ public struct HydrangeaFleetGateSummary: Codable, Sendable, Equatable {
                 return ChannelGate(
                     channel: channel,
                     cryptoFloor: Gate.cryptoFloor(over: scoped.filter { $0.kind.canOwnSessions }),
-                    decodeGate: Gate.decode(over: scoped))
+                    decodeGate: Gate.decode(over: scoped),
+                    retainedRestoreRoots: Gate.retainedRestoreRoots(
+                        over: scoped.filter(Self.holdsRetainedRoots)))
             }
         self.unknownChannel = rows.filter { $0.observation?.channel == nil }.count
     }
@@ -357,6 +624,32 @@ private extension HydrangeaFleetGateSummary.Gate {
                 .filter {
                     $0.observation?.canOpenSealedV2At != nil
                         && $0.observation?.lastAdvertisedCanOpenSealedV2 == false
+                }
+                .map(\.deviceID).sorted(),
+            oldestConfirmation: confirmedAt.min())
+    }
+
+    /// Retained restore roots: confirmation is the *sticky* `canRestoreHydrangeaRetainedRootsV1At`,
+    /// on exactly the `cryptoFloor` model and for the same reason — a shard holder that attested
+    /// last month and has been closed in a bag since still counts, because the question is whether
+    /// the device "has been seen" able to honor a pinned root, not whether it answered just now.
+    /// Regression stays separate: a sticky date with a `false` live advertisement is a rollback to
+    /// a build that cannot honor the pin *today*, which is the tense a retention decision runs in.
+    static func retainedRestoreRoots(
+        over rows: [HydrangeaFleetGateSummary.Row]
+    ) -> HydrangeaFleetGateSummary.Gate {
+        let confirmedAt = rows.compactMap { $0.observation?.canRestoreHydrangeaRetainedRootsV1At }
+        return .init(
+            applicable: rows.count,
+            confirmed: confirmedAt.count,
+            unattested: rows
+                .filter { $0.observation?.canRestoreHydrangeaRetainedRootsV1At == nil }
+                .map(\.deviceID).sorted(),
+            regressed: rows
+                .filter {
+                    $0.observation?.canRestoreHydrangeaRetainedRootsV1At != nil
+                        && $0.observation?
+                            .lastAdvertisedCanRestoreHydrangeaRetainedRootsV1 == false
                 }
                 .map(\.deviceID).sorted(),
             oldestConfirmation: confirmedAt.min())
@@ -472,28 +765,89 @@ public protocol HydrangeaSessionDiagnosticsProviding: Sendable {
 }
 
 public struct HydrangeaGarbageCollectionDiagnostics: Codable, Sendable, Equatable {
+    /// What the most recent pass was *authorized* to do, and what it did with that (Stage 2b).
+    ///
+    /// Additive and purely diagnostic — nothing reads it back to decide anything. It exists
+    /// because `projects` cannot answer the two questions an owner actually has while full mode
+    /// is still dark: "could this host authorize a `.full` pass at all?", and when it could not,
+    /// "which devices are holding it back?" A report can only say the pass was unauthorized; it
+    /// cannot say why, because by then the policy that was never built is not there to ask.
+    public struct FullModePolicyStatus: Codable, Sendable, Equatable {
+        /// The project the pass this status describes covered — one pass collects one project, so
+        /// this is what pairs the status with its row in `projects`.
+        public var projectUUID: UUID
+        /// Whether a policy was constructible, i.e. whether the retained-restore-roots fleet gate
+        /// passed. False means the store was handed nil and refused to plan, deleting nothing.
+        public var constructible: Bool
+        /// The fleet view the policy quoted. Present only when one was constructed.
+        public var fleetSnapshotAt: Date?
+        /// The digest of the roster that authorized it. Present only when one was constructed.
+        public var rosterDigest: String?
+        /// The gate's denominator at capture time: every paired non-iPhone device. Zero is the
+        /// vacuous case, which never authorizes.
+        public var applicableDeviceCount: Int
+        /// Why the gate did not pass — named rather than counted, because "which ones?" is the
+        /// question an owner can act on. Both are empty when it did pass.
+        public var unattestedDeviceIDs: [String]
+        public var regressedDeviceIDs: [String]
+        /// The pass's own account of itself, copied from its report so an authorization and its
+        /// outcome can be read together. Nil for a mode that writes none.
+        public var fullMode: HydrangeaGCFullModeDetail?
+
+        public init(
+            projectUUID: UUID,
+            constructible: Bool,
+            fleetSnapshotAt: Date? = nil,
+            rosterDigest: String? = nil,
+            applicableDeviceCount: Int = 0,
+            unattestedDeviceIDs: [String] = [],
+            regressedDeviceIDs: [String] = [],
+            fullMode: HydrangeaGCFullModeDetail? = nil
+        ) {
+            self.projectUUID = projectUUID
+            self.constructible = constructible
+            self.fleetSnapshotAt = fleetSnapshotAt
+            self.rosterDigest = rosterDigest
+            self.applicableDeviceCount = applicableDeviceCount
+            self.unattestedDeviceIDs = unattestedDeviceIDs.sorted()
+            self.regressedDeviceIDs = regressedDeviceIDs.sorted()
+            self.fullMode = fullMode
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case projectUUID, constructible, fleetSnapshotAt, rosterDigest
+            case applicableDeviceCount, unattestedDeviceIDs, regressedDeviceIDs, fullMode
+        }
+    }
+
     public var mode: HydrangeaGCMode
     public var intervalSeconds: TimeInterval
     public var lastAttemptAt: Date?
     public var lastCompletedAt: Date?
     public var projects: [HydrangeaGCProjectReport]
+    /// Nil until a pass has run since launch. Replaced wholesale by each pass rather than
+    /// accumulated: it describes the last authorization, not a history of them.
+    public var lastFullModePolicy: FullModePolicyStatus?
 
     public init(
         mode: HydrangeaGCMode,
         intervalSeconds: TimeInterval,
         lastAttemptAt: Date? = nil,
         lastCompletedAt: Date? = nil,
-        projects: [HydrangeaGCProjectReport] = []
+        projects: [HydrangeaGCProjectReport] = [],
+        lastFullModePolicy: FullModePolicyStatus? = nil
     ) {
         self.mode = mode
         self.intervalSeconds = intervalSeconds
         self.lastAttemptAt = lastAttemptAt
         self.lastCompletedAt = lastCompletedAt
         self.projects = projects.sorted { $0.projectUUID.uuidString < $1.projectUUID.uuidString }
+        self.lastFullModePolicy = lastFullModePolicy
     }
 
     private enum CodingKeys: String, CodingKey {
         case mode, intervalSeconds, lastAttemptAt, lastCompletedAt, projects
+        case lastFullModePolicy
     }
 
     public init(from decoder: Decoder) throws {
@@ -503,7 +857,11 @@ public struct HydrangeaGarbageCollectionDiagnostics: Codable, Sendable, Equatabl
             intervalSeconds: try container.decode(TimeInterval.self, forKey: .intervalSeconds),
             lastAttemptAt: try container.decodeIfPresent(Date.self, forKey: .lastAttemptAt),
             lastCompletedAt: try container.decodeIfPresent(Date.self, forKey: .lastCompletedAt),
-            projects: try container.decode([HydrangeaGCProjectReport].self, forKey: .projects))
+            projects: try container.decode([HydrangeaGCProjectReport].self, forKey: .projects),
+            // Absent in anything an older build wrote, which is the additive part: such a snapshot
+            // decodes with no authorization recorded rather than failing.
+            lastFullModePolicy: try container.decodeIfPresent(
+                FullModePolicyStatus.self, forKey: .lastFullModePolicy))
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -515,6 +873,7 @@ public struct HydrangeaGarbageCollectionDiagnostics: Codable, Sendable, Equatabl
         try container.encode(
             projects.sorted { $0.projectUUID.uuidString < $1.projectUUID.uuidString },
             forKey: .projects)
+        try container.encodeIfPresent(lastFullModePolicy, forKey: .lastFullModePolicy)
     }
 }
 
@@ -526,6 +885,55 @@ struct HydrangeaGarbageCollectionScheduleState {
     var reportsByProject: [UUID: HydrangeaGCProjectReport] = [:]
     var diagnosticLastAttemptAt: Date?
     var diagnosticLastCompletedAt: Date?
+}
+
+private struct HydrangeaLiveMeshDiagnostics: Sendable {
+    let mesh: MeshStatus
+    let peers: [MeshPeer]
+    let graph: MeshGraph
+}
+
+private final class HydrangeaLiveMeshDiagnosticsProvider: @unchecked Sendable {
+    typealias Snapshot = @Sendable () async -> HydrangeaLiveMeshDiagnostics
+    typealias TransferSnapshot = @Sendable () async -> [TransferDiagnostic]
+
+    private let lock = NSLock()
+    private var snapshot: Snapshot?
+    private var transferSnapshot: TransferSnapshot?
+
+    func install(
+        _ snapshot: @escaping Snapshot,
+        transferSnapshot: @escaping TransferSnapshot
+    ) {
+        lock.lock()
+        self.snapshot = snapshot
+        self.transferSnapshot = transferSnapshot
+        lock.unlock()
+    }
+
+    func installTransfer(_ transferSnapshot: @escaping TransferSnapshot) {
+        lock.lock()
+        self.transferSnapshot = transferSnapshot
+        lock.unlock()
+    }
+
+    func current() -> Snapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let snapshot else {
+            preconditionFailure("Hydrangea live diagnostics provider was not installed")
+        }
+        return snapshot
+    }
+
+    func currentTransfer() -> TransferSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let transferSnapshot else {
+            preconditionFailure("Hydrangea transfer diagnostics provider was not installed")
+        }
+        return transferSnapshot
+    }
 }
 
 /// Actor-backed read-only diagnostics facade for independently observable server, client, and
@@ -540,6 +948,11 @@ public actor HydrangeaDiagnostics {
     private let persistenceCoordinator: HydrangeaPersistenceCoordinator
     private let dispatchStore: (any MeshDispatchPersisting)?
     private let sessionDiagnosticsProvider: (any HydrangeaSessionDiagnosticsProviding)?
+    private let hostObservation: any HydrangeaHostObservationDelegate
+    private nonisolated let liveMeshProvider = HydrangeaLiveMeshDiagnosticsProvider()
+    private var summaryMeshSnapshotProvider: (@Sendable () async -> MeshStatus)?
+    private var summaryStoreSnapshotProvider:
+        (@Sendable () async -> HydrangeaStoreSnapshot?)?
 
     init(
         initialSnapshot: HydrangeaServerDiagnostics,
@@ -549,7 +962,8 @@ public actor HydrangeaDiagnostics {
         durabilityRuntimeBox: HydrangeaDurabilityRuntimeBox,
         persistenceCoordinator: HydrangeaPersistenceCoordinator,
         dispatchStore: (any MeshDispatchPersisting)?,
-        sessionDiagnosticsProvider: (any HydrangeaSessionDiagnosticsProviding)?
+        sessionDiagnosticsProvider: (any HydrangeaSessionDiagnosticsProviding)?,
+        hostObservation: any HydrangeaHostObservationDelegate
     ) {
         self.server = initialSnapshot
         self.client = initialClientSnapshot
@@ -559,6 +973,48 @@ public actor HydrangeaDiagnostics {
         self.persistenceCoordinator = persistenceCoordinator
         self.dispatchStore = dispatchStore
         self.sessionDiagnosticsProvider = sessionDiagnosticsProvider
+        self.hostObservation = hostObservation
+    }
+
+    fileprivate nonisolated func installLiveMeshProvider(
+        _ snapshot: @escaping HydrangeaLiveMeshDiagnosticsProvider.Snapshot,
+        transferSnapshot: @escaping HydrangeaLiveMeshDiagnosticsProvider.TransferSnapshot
+    ) {
+        liveMeshProvider.install(snapshot, transferSnapshot: transferSnapshot)
+    }
+
+    nonisolated func installTransferDiagnosticsProvider(
+        _ snapshot: @escaping @Sendable () async -> [TransferDiagnostic]
+    ) {
+        liveMeshProvider.installTransfer(snapshot)
+    }
+
+    private func liveMeshSnapshot() async -> HydrangeaLiveMeshDiagnostics {
+        await liveMeshProvider.current()()
+    }
+
+    func installSummarySnapshotProviders(
+        mesh: @escaping @Sendable () async -> MeshStatus,
+        store: @escaping @Sendable () async -> HydrangeaStoreSnapshot?
+    ) {
+        summaryMeshSnapshotProvider = mesh
+        summaryStoreSnapshotProvider = store
+    }
+
+    public var mesh: MeshStatus {
+        get async { await liveMeshSnapshot().mesh }
+    }
+
+    public var selfHost: HostInfo {
+        get async { await hostObservation.hostSnapshot().hostInfo }
+    }
+
+    public var peers: [MeshPeer] {
+        get async { await liveMeshSnapshot().peers }
+    }
+
+    public var graph: MeshGraph {
+        get async { await liveMeshSnapshot().graph }
     }
 
     public func serverSnapshot() -> HydrangeaServerDiagnostics {
@@ -635,6 +1091,43 @@ public actor HydrangeaDiagnostics {
         await sessionDiagnosticsProvider?.hydrangeaSessionDiagnosticsSnapshot() ?? []
     }
 
+    public func transferDiagnostics() async -> [TransferDiagnostic] {
+        await liveMeshProvider.currentTransfer()()
+    }
+
+    public func summary() async -> HydrangeaHealthSummary {
+        let mesh: MeshStatus
+        if let summaryMeshSnapshotProvider {
+            mesh = await summaryMeshSnapshotProvider()
+        } else {
+            mesh = await liveMeshSnapshot().mesh
+        }
+        let store: HydrangeaStoreSnapshot?
+        if let summaryStoreSnapshotProvider {
+            store = await summaryStoreSnapshotProvider()
+        } else {
+            let peers = durabilityPeers
+            store = await durabilityRuntimeBox.withRuntime { runtime in
+                await runtime.storeSnapshot(peers: peers)
+            }
+        }
+        return HydrangeaHealthSummary(
+            meshState: mesh.state,
+            activeTransports: mesh.activeTransports,
+            connectedPeerCount: mesh.connectedPeerCount,
+            totalPeerCount: mesh.totalPeerCount,
+            connectedControllerCount: mesh.connectedControllerCount,
+            pairedDeviceCount: mesh.pairedDeviceCount,
+            blockedProjectCount: store?.blocked.count ?? 0,
+            missingKeyProjectCount: store?.projects.filter(\.keyMissing).count ?? 0,
+            quarantinedItemCount: store?.totalQuarantined ?? 0,
+            storeAvailable: store != nil,
+            isStoreEmpty: store?.projects.isEmpty ?? false,
+            emptyProjectCount: store?.projects.filter { $0.usage.shardCount == 0 }.count ?? 0,
+            projectCount: store?.projects.count ?? 0,
+            shardCount: store?.totalShards ?? 0)
+    }
+
     func replaceServerSnapshot(_ snapshot: HydrangeaServerDiagnostics) {
         server = snapshot
     }
@@ -655,6 +1148,96 @@ public actor HydrangeaDiagnostics {
 
     func replaceDurabilityPeers(_ peers: [String]) {
         durabilityPeers = peers
+    }
+}
+
+extension HydrangeaNode {
+    nonisolated func installLiveDiagnosticsProvider(
+        transferSnapshot: @escaping @Sendable () async -> [TransferDiagnostic]
+    ) {
+        diagnostics.installLiveMeshProvider { [weak self] in
+            guard let self else {
+                return HydrangeaLiveMeshDiagnostics(
+                    mesh: MeshStatus(
+                        state: .off,
+                        enabledTransports: [],
+                        activeTransports: [],
+                        transportRows: [],
+                        connectedPeerCount: 0,
+                        totalPeerCount: 0,
+                        connectedControllerCount: 0,
+                        pairedDeviceCount: 0),
+                    peers: [],
+                    graph: MeshGraph())
+            }
+            return await self.liveMeshDiagnosticsSnapshot()
+        } transferSnapshot: {
+            await transferSnapshot()
+        }
+    }
+
+    private func liveMeshDiagnosticsSnapshot() async -> HydrangeaLiveMeshDiagnostics {
+        let peers = (peerSnapshot?.peers ?? []).sorted { $0.deviceID < $1.deviceID }
+        let hostSnapshot = await delegates.hostObservation.hostSnapshot()
+        let inbound: Set<String>
+        if let server = currentCommittedServer() {
+            inbound = await server.host.connectedDeviceIDs()
+        } else {
+            inbound = []
+        }
+        let devices = pairedDeviceSnapshot.map {
+            MeshGraphDevice(
+                deviceID: $0.deviceID,
+                label: $0.label,
+                kind: $0.kind,
+                lastSeenAt: $0.lastSeenAt)
+        }
+        let graphPeers = peers.map {
+            MeshGraphPeer(
+                deviceID: $0.deviceID,
+                label: $0.label,
+                kind: $0.kind,
+                connected: $0.connected,
+                transport: $0.transport,
+                remotePeers: $0.remotePeers,
+                canReceiveSessionTransfer: $0.canReceiveSessionTransfer,
+                lastError: $0.lastError)
+        }
+        let peerByID = Dictionary(
+            peers.map { ($0.deviceID, $0) }, uniquingKeysWith: { first, _ in first })
+        let deviceByID = Dictionary(
+            pairedDeviceSnapshot.map { ($0.deviceID, $0) },
+            uniquingKeysWith: { first, _ in first })
+        let presenceByHost = runnerPresenceByHost
+        let graph = MeshGraph.build(
+            selfID: hostSnapshot.hostInfo.hostID,
+            selfName: hostSnapshot.hostInfo.hostName,
+            peers: graphPeers,
+            presenceByHost: presenceByHost,
+            devices: devices,
+            inbound: inbound,
+            hostLabel: { hostID in
+                if hostID == hostSnapshot.hostInfo.hostID {
+                    return hostSnapshot.hostInfo.hostName
+                }
+                if let label = peerByID[hostID]?.label, !label.isEmpty { return label }
+                if let name = presenceByHost[hostID]?.hostName, !name.isEmpty { return name }
+                if let label = deviceByID[hostID]?.label, !label.isEmpty { return label }
+                return String(hostID.prefix(8))
+            })
+        let controllerIDs = Set(
+            pairedDeviceSnapshot.filter { !$0.kind.canOwnSessions }.map(\.deviceID))
+        let mesh = MeshStatus(
+            state: diagnosticState,
+            enabledTransports: configuration.transports.enabled,
+            activeTransports: diagnosticActiveTransports,
+            transportRows: diagnosticRows,
+            connectedPeerCount: MeshStatus.connectedPeerUnionCount(
+                inboundConnectedDeviceIDs: inbound, meshPeers: peers),
+            totalPeerCount: peers.count,
+            connectedControllerCount: inbound.intersection(controllerIDs).count,
+            pairedDeviceCount: pairedDeviceSnapshot.count)
+        return HydrangeaLiveMeshDiagnostics(mesh: mesh, peers: peers, graph: graph)
     }
 }
 

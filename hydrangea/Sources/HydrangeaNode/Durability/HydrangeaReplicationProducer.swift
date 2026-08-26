@@ -387,10 +387,20 @@ extension HydrangeaNode {
         guard let due else { return }
 
         garbageCollectionState.diagnosticLastAttemptAt = now
-        let report = await durabilityRuntimeBox.withProducingRuntime { [mode = serverDependencies.garbageCollectionMode] runtime in
-            await runtime.collectGarbage(projectUUID: due.projectUUID, mode: mode, now: now)
+        let run = await durabilityRuntimeBox.withProducingRuntime { [mode = serverDependencies.garbageCollectionMode] runtime in
+            // Construct the authorization only after the runtime has admitted this producing
+            // operation, immediately before the actor-isolated pass. No intervening await can
+            // carry a fleet snapshot across a lifecycle or runtime change.
+            let authorization = await self.garbageCollectionFullModeAuthorization(
+                for: due, now: now)
+            let report = await runtime.collectGarbage(
+                projectUUID: due.projectUUID, mode: mode, now: now,
+                fullModePolicy: authorization.policy)
+            return GarbageCollectionRun(report: report, authorization: authorization)
         }
-        guard let report else { return }
+        guard let run else { return }
+        let report = run.report
+        let authorization = run.authorization
         // Advance even for `skippedBusy`: the project remains due and will be retried after the
         // cursor gives every other due project one turn, rather than starving higher UUIDs.
         garbageCollectionState.lastConsideredProjectUUID = due.projectUUID
@@ -401,16 +411,128 @@ extension HydrangeaNode {
         if report.outcome == .completed || report.outcome == .reportOnly {
             garbageCollectionState.diagnosticLastCompletedAt = report.completedAt
         }
-        await publishGarbageCollectionDiagnostics()
+        await publishGarbageCollectionDiagnostics(
+            fullModePolicy: authorization.status(
+                projectUUID: due.projectUUID, fullMode: report.fullMode))
     }
 
-    private func publishGarbageCollectionDiagnostics() async {
+    /// One pass's `.full` authorization: the policy the store will be given, plus the gate reading
+    /// that produced it, kept together so the diagnostics can explain a nil policy rather than
+    /// just report one.
+    struct GarbageCollectionAuthorization: Sendable {
+        /// Nil means this host declined to authorize. That is not an error path — the store turns
+        /// it into a zero-deletion refusal, which is the whole point of the capability.
+        var policy: HydrangeaGCFullModePolicy?
+        /// The retained-restore-roots gate as of the same fleet read.
+        var gate: HydrangeaFleetGateSummary.Gate
+
+        func status(
+            projectUUID: UUID, fullMode: HydrangeaGCFullModeDetail?
+        ) -> HydrangeaGarbageCollectionDiagnostics.FullModePolicyStatus {
+            .init(
+                projectUUID: projectUUID,
+                constructible: policy != nil,
+                fleetSnapshotAt: policy?.fleetSnapshotAt,
+                rosterDigest: policy?.rosterDigest,
+                applicableDeviceCount: gate.applicable,
+                unattestedDeviceIDs: gate.unattested,
+                regressedDeviceIDs: gate.regressed,
+                fullMode: fullMode)
+        }
+    }
+
+    private struct GarbageCollectionRun: Sendable {
+        var report: HydrangeaGCProjectReport
+        var authorization: GarbageCollectionAuthorization
+    }
+
+    /// Build the Stage-2b `.full` capability for one due project, or decline.
+    ///
+    /// Fail-closed by construction. Every field of `HydrangeaGCFullModePolicy` has to be
+    /// answerable, so the only way out of here with a policy is a retained-restore-roots gate that
+    /// is genuinely passing — zero unattested, zero regressed, over a non-empty denominator. There
+    /// is deliberately no partial or optimistic form: a host that cannot vouch for the fleet hands
+    /// the store nil and gets the unauthorized outcome it had before Stage 2b.
+    func garbageCollectionFullModeAuthorization(
+        for row: HydrangeaRetentionProjectInventory, now: Date
+    ) async -> GarbageCollectionAuthorization {
+        // One snapshot, read once. The gate and the roster it is a verdict about must be the same
+        // fleet view; two hops could tear between them and produce a digest naming a roster the
+        // gate never actually cleared.
+        let server = await diagnostics.serverSnapshot()
+        guard let localDeviceID = serverDependencies.ownerDeviceIDProvider.value() else {
+            return .init(
+                policy: nil,
+                gate: HydrangeaFleetGateSummary(
+                    pairedDevices: server.pairedDevices).retainedRestoreRoots)
+        }
+        return Self.garbageCollectionFullModeAuthorization(
+            pairedDevices: server.pairedDevices, localDeviceID: localDeviceID,
+            row: row, now: now)
+    }
+
+    /// The pure half, so the policy rules can be exercised over a device list without a node.
+    static func garbageCollectionFullModeAuthorization(
+        pairedDevices: [HydrangeaPairedDevice],
+        localDeviceID: String,
+        row: HydrangeaRetentionProjectInventory,
+        now: Date
+    ) -> GarbageCollectionAuthorization {
+        let gate = HydrangeaFleetGateSummary(pairedDevices: pairedDevices).retainedRestoreRoots
+        // `passes` already rules out the vacuous case (`applicable == 0` is `.notApplicable`, not
+        // a pass), so an empty fleet declines here rather than authorizing deletion on the
+        // strength of having nobody to ask.
+        guard gate.passes else { return .init(policy: nil, gate: gate) }
+        let roster = Self.retainedRestoreRootsRoster(pairedDevices)
+        // The roster and the gate's denominator are two derivations of one rule. They cannot
+        // disagree today; if a later change makes them, the authorization is no longer trustworthy
+        // and declining is the only safe reading — we must not guess which one was right.
+        guard !roster.isEmpty, roster.count == gate.applicable else {
+            return .init(policy: nil, gate: gate)
+        }
+        return .init(
+            policy: HydrangeaGCFullModePolicy(
+                fleetSnapshotAt: now,
+                rosterDigest: HydrangeaGCFullModePolicy.rosterDigest(for: roster),
+                applicableDeviceIDs: roster,
+                localDeviceID: localDeviceID,
+                projectLifecycle: .init(row.lifecycle),
+                // The inventory batch is complete by contract, archived rows included, so an
+                // absent session is genuinely unknown rather than merely unlisted — which is what
+                // lets the store treat `unknown` as "retire nothing" instead of a lookup failure.
+                sessionLifecycles: row.sessions.map {
+                    .init(sessionID: $0.sessionID, lifecycle: .init($0.lifecycle))
+                },
+                snapshotManifestsPerChain: HydrangeaRetention().snapshotManifestsPerChain),
+            gate: gate)
+    }
+
+    /// The retained-restore-roots denominator as device IDs — sorted, deduplicated.
+    ///
+    /// Membership is *defined* by `HydrangeaFleetGateSummary`, not restated here: a one-device
+    /// summary reports `retainedRestoreRoots.applicable == 1` exactly when that device is in the
+    /// denominator. Asking the gate device by device costs a handful of struct builds and makes it
+    /// impossible for the roster a policy names and the gate that authorizes it to drift apart.
+    /// That matters because the denominator is a deliberate *denylist* — only iPhones are out, so
+    /// a device of a kind this build has never heard of stays in — and a local copy of the rule is
+    /// exactly how it would quietly become an allowlist the next time a kind was added.
+    static func retainedRestoreRootsRoster(_ devices: [HydrangeaPairedDevice]) -> [String] {
+        func inDenominator(_ device: HydrangeaPairedDevice) -> Bool {
+            HydrangeaFleetGateSummary(pairedDevices: [device]).retainedRestoreRoots.applicable == 1
+        }
+        return Set(devices.filter(inDenominator).map(\.deviceID)).sorted()
+    }
+
+    private func publishGarbageCollectionDiagnostics(
+        fullModePolicy: HydrangeaGarbageCollectionDiagnostics.FullModePolicyStatus? = nil
+    ) async {
         await diagnostics.replaceGarbageCollectionSnapshot(.init(
             mode: serverDependencies.garbageCollectionMode,
             intervalSeconds: Self.garbageCollectionInterval,
             lastAttemptAt: garbageCollectionState.diagnosticLastAttemptAt,
             lastCompletedAt: garbageCollectionState.diagnosticLastCompletedAt,
-            projects: Array(garbageCollectionState.reportsByProject.values)))
+            projects: Array(garbageCollectionState.reportsByProject.values),
+            lastFullModePolicy: fullModePolicy))
     }
 
     private func resolveGarbageCollectionDeadline() {
@@ -568,5 +690,20 @@ private extension HydrangeaDurabilityAnnouncement {
         case .head: .hydrangeaHeadAdvanced(head)
         case .lockLedger: .hydrangeaLockLedgerAdvanced(head)
         }
+    }
+}
+
+private extension HydrangeaGCFullModePolicy.Lifecycle {
+    /// The store mirrors the durability inventory's lifecycle vocabulary case for case but cannot
+    /// import it — the store file is shared with a package whose core module has no node
+    /// dependency — so the crossing happens here, by raw value, as that type's doc comment
+    /// prescribes.
+    ///
+    /// A raw value this build cannot map degrades to `.unknown`, which retires nothing, rather
+    /// than to `.active`. The fallback should be unreachable while both enums carry the same three
+    /// cases; it is written down anyway because the failure it prevents — a future lifecycle
+    /// silently reading as active — is a deletion, and deletions do not get a second chance.
+    init(_ lifecycle: HydrangeaRetentionProjectInventory.Lifecycle) {
+        self = HydrangeaGCFullModePolicy.Lifecycle(rawValue: lifecycle.rawValue) ?? .unknown
     }
 }

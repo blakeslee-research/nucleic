@@ -89,7 +89,8 @@ import NucleicProtocol
             channel: clientCh, identity: DeviceIdentity(), hostStaticKey: payload.hostStaticKey,
             mode: .pair(secret: payload.pairingSecret), deviceID: "mac-b", deviceLabel: "Mac B",
             releaseChannel: .beta,
-            clientCaps: WireClientCapabilities(mesh: 1, canOpenSealedV2: true),
+            clientCaps: WireClientCapabilities(
+                mesh: 1, canOpenSealedV2: true, canRestoreHydrangeaRetainedRootsV1: true),
             protocolVersion: HydrangeaWireDialect.v2.rawValue)
         let recorder = EventRecorder()
         await recorder.consume(client.start())
@@ -102,6 +103,12 @@ import NucleicProtocol
         let observation = try #require(pinned.first?.wireObservation)
         #expect(observation.canOpenSealedV2At != nil)
         #expect(observation.lastAdvertisedCanOpenSealedV2)
+        // The retention capability rides the same `Hello` for the same asymmetry reason, and is
+        // ingested by the same sticky rule — a peer that only ever dials in must still be able to
+        // attest that it honors pinned restore roots, or a deletion gate reads it as unattested
+        // forever and collects the manifests an older-generation restore needs.
+        #expect(observation.canRestoreHydrangeaRetainedRootsV1At != nil)
+        #expect(observation.lastAdvertisedCanRestoreHydrangeaRetainedRootsV1)
         #expect(observation.maxDecodableWireDialect == SyncProtocol.version)
         #expect(observation.negotiatedWireDialect == HydrangeaWireDialect.v2.rawValue)
         #expect(observation.channel == .beta)

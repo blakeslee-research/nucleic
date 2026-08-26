@@ -1061,4 +1061,923 @@ struct HydrangeaSnapshotRestoreTests {
             }
         }
     }
+
+    // MARK: - Stage 2a producer checkpoints (§10)
+
+    /// This project's on-disk store directory — `heads.json` and `retention-roots.json` live
+    /// here. Tests that need to *plant* a pre-Stage-2a state edit these files directly and then
+    /// build a fresh store, because a live one caches both.
+    private func projectDir(_ f: Fixture) -> URL {
+        f.storeRoot.appendingPathComponent(projectUUID.uuidString)
+    }
+
+    private func worktreeKey(_ sessionID: String) -> HydrangeaStreamKey {
+        HydrangeaStreamKey(
+            projectUUID: projectUUID, stream: .worktreeSnapshot, sessionID: sessionID)
+    }
+
+    /// Rewrite `heads.json` through `transform` and remove the retention ledger beside it —
+    /// exactly the shape a store written by a build that predates the vocabulary has on disk.
+    private func plantHeads(
+        _ f: Fixture, _ transform: ([HydrangeaHead]) -> [HydrangeaHead]
+    ) throws {
+        let url = projectDir(f).appendingPathComponent("heads.json")
+        let heads = try JSONDecoder().decode([HydrangeaHead].self, from: Data(contentsOf: url))
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        try encoder.encode(transform(heads)).write(to: url, options: .atomic)
+        try? FileManager.default.removeItem(
+            at: projectDir(f).appendingPathComponent("retention-roots.json"))
+    }
+
+    private func retainedRecord(
+        _ ledger: HydrangeaRetentionLedger?, _ key: HydrangeaStreamKey, _ manifestID: String
+    ) -> HydrangeaRetainedRootRecord? {
+        ledger?[key]?.ledger.first { $0.root.manifestID == manifestID }
+    }
+
+    /// A chain whose head says nothing about what it retains is a chain nobody has checkpointed:
+    /// what it keeps reachable is *unknown*, and unknown never expires on its own. So the next
+    /// tick cuts a checkpoint — deliberately even with a spotless worktree, because a quiet
+    /// session otherwise never reaches a path that produces anything and would stay unknown for
+    /// as long as it stayed quiet.
+    @Test func aLegacyChainIsCheckpointedOnTheNextTickEvenWhenClean() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let (baseSHA, ctx) = try await populateSession(f)
+        let legacyStore = makeStore(f)
+        let firstID = try await produce(
+            f, ctx, baseSHA: baseSHA,
+            snapshotter: HydrangeaSnapshotter(
+                store: legacyStore, keyProvider: { [key] _ in key }))
+
+        try plantHeads(f) { heads in
+            heads.map {
+                HydrangeaHead(
+                    key: $0.key, manifestID: $0.manifestID, ownerGeneration: $0.ownerGeneration,
+                    snapshotSeq: $0.snapshotSeq, keyMissing: $0.keyMissing, retention: nil)
+            }
+        }
+        // Nothing left for a dirty check to find: only the unknown chain can trigger this.
+        try await f.sh(["add", "-A"], in: f.sessionWT)
+        try await f.sh(["commit", "-m", "land everything"], in: f.sessionWT)
+
+        let store = makeStore(f)
+        let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
+        let outcome = try await snapshotter.snapshotWorktree(ctx)
+        guard case .snapshotted(let secondID) = outcome else {
+            Issue.record("expected a forced initial checkpoint, got \(outcome)")
+            return
+        }
+        let second = try #require(try await store.manifest(id: secondID, projectUUID: projectUUID))
+        #expect(second.parentManifest == nil)  // self-contained
+        #expect(second.snapshotSeq == 2)  // …but the sequence continues
+
+        let wtKey = worktreeKey(ctx.sessionID)
+        let head = try #require(await store.heads(projectUUID: projectUUID)[wtKey])
+        #expect(head.manifestID == secondID)
+        #expect(head.retention?.v == HydrangeaHeadRetention.version)
+        // …and it *says so on the wire*. A pin only this member knows about protects only this
+        // member: every mirror learns the segment is deliberately severed from the head it syncs,
+        // and one that never hears it would eventually reclaim what this one is holding.
+        #expect(head.retention?.retainedRestoreRoots.map(\.manifestID) == [firstID])
+        #expect(
+            head.retention?.retainedRestoreRoots.first?.successorCheckpointManifestID == secondID)
+
+        // The segment this cut loose is pinned, and names the checkpoint that cut it — both
+        // halves of what a later restore or GC pass needs to tell "pinned" from "unreachable".
+        let record = try #require(
+            retainedRecord(await store.retentionLedger(project: projectUUID), wtKey, firstID))
+        #expect(record.state == .active)
+        #expect(record.root.snapshotSeq == 1)
+        #expect(record.root.successorCheckpointManifestID == secondID)
+
+        // One-shot by construction: the head written above speaks the vocabulary, so the next
+        // clean tick is as free as it ever was.
+        #expect(try await snapshotter.snapshotWorktree(ctx) == .clean)
+
+        // And the claim does not lapse the moment the chain resumes. A chained head re-advertises
+        // the ledger's advertised set, so the severed root keeps being gossiped until this
+        // producer deliberately drops it — a mirror that syncs only this later head still learns
+        // the segment is held.
+        try f.write("README.md", "an ordinary edit after the checkpoint\n", in: f.sessionWT)
+        guard case .snapshotted(let thirdID) = try await snapshotter.snapshotWorktree(ctx) else {
+            Issue.record("expected an ordinary chained snapshot after the checkpoint")
+            return
+        }
+        let third = try #require(try await store.manifest(id: thirdID, projectUUID: projectUUID))
+        #expect(third.parentManifest == secondID)
+        let chained = try #require(await store.heads(projectUUID: projectUUID)[wtKey])
+        #expect(chained.retention?.retainedRestoreRoots.map(\.manifestID) == [firstID])
+        #expect(
+            chained.retention?.retainedRestoreRoots.first?.successorCheckpointManifestID
+                == secondID)
+    }
+
+    /// The cadence is counted in manifests and never in wall time, so a session that snapshots
+    /// twice a minute and one that snapshots twice a day get their self-contained restore point
+    /// at the same segment depth. Measured on what precedes the capture, so the manifest that
+    /// *reaches* the depth still chains and the one after it is cut.
+    @Test func periodicCheckpointsCutExactlyAtTheSegmentDepth() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
+        let (baseSHA, ctx) = try await populateSession(f)
+        _ = try await produce(f, ctx, baseSHA: baseSHA, snapshotter: snapshotter)
+
+        func capture(_ n: Int) async throws -> HydrangeaManifest {
+            try f.write("churn.txt", "tick \(n)\n", in: f.sessionWT)
+            let outcome = try await snapshotter.snapshotWorktree(ctx)
+            guard case .snapshotted(let id) = outcome else {
+                Issue.record("expected a snapshot on tick \(n), got \(outcome)")
+                throw HydrangeaRestoreError.noSnapshotForSession(ctx.sessionID)
+            }
+            return try #require(try await store.manifest(id: id, projectUUID: projectUUID))
+        }
+
+        let depth = HydrangeaSnapshotter.checkpointSegmentDepth
+        #expect(depth == 32)  // the owner-approved Stage 2a cadence
+        for n in 2..<depth { _ = try await capture(n) }
+        // depth-1 links behind it is one short: still a chained manifest.
+        let atDepth = try await capture(depth)
+        #expect(atDepth.parentManifest != nil)
+        #expect(atDepth.snapshotSeq == UInt64(depth))
+        // One deeper, and the segment is cut.
+        let checkpoint = try await capture(depth + 1)
+        #expect(checkpoint.parentManifest == nil)
+        #expect(checkpoint.snapshotSeq == UInt64(depth + 1))
+        // …and the count restarts from it, rather than firing on every tick from here on.
+        #expect(try await capture(depth + 2).parentManifest != nil)
+    }
+
+    /// The anchor-loss restart (a chat un-archived after the repo's own gc reclaimed what the
+    /// dropped refs pinned) was already parentless; what is new is that it commits through the
+    /// retained-root transaction, so the segment it abandons is recorded rather than merely
+    /// orphaned.
+    @Test func anAnchorLossRestartIsCommittedAsACheckpointWithItsSeveredRoot() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
+        let (baseSHA, ctx) = try await populateSession(f)
+        let firstID = try await produce(f, ctx, baseSHA: baseSHA, snapshotter: snapshotter)
+        let first = try #require(try await store.manifest(id: firstID, projectUUID: projectUUID))
+
+        await snapshotter.dropAnchorRefs(sessionID: ctx.sessionID, repoPath: f.sessionWT)
+        try await f.sh(["reflog", "expire", "--expire=now", "--all"], in: f.repoA)
+        try await f.sh(["gc", "--prune=now", "--quiet"], in: f.repoA)
+        let goneResult = try await f.git.run(
+            ["cat-file", "-e", try #require(first.wtCommitSHA) + "^{commit}"], in: f.sessionWT)
+        #expect(goneResult.ok == false)  // precondition: the anchor really is gone
+
+        try f.write("README.md", "changed after the anchors went away\n", in: f.sessionWT)
+        let outcome = try await snapshotter.snapshotWorktree(ctx)
+        guard case .snapshotted(let secondID) = outcome else {
+            Issue.record("expected a restart capture, got \(outcome)")
+            return
+        }
+        let second = try #require(try await store.manifest(id: secondID, projectUUID: projectUUID))
+        #expect(second.parentManifest == nil)
+        #expect(second.snapshotSeq == first.snapshotSeq + 1)
+
+        let wtKey = worktreeKey(ctx.sessionID)
+        #expect(
+            await store.heads(projectUUID: projectUUID)[wtKey]?.retention?.v
+                == HydrangeaHeadRetention.version)
+        let record = try #require(
+            retainedRecord(await store.retentionLedger(project: projectUUID), wtKey, firstID))
+        #expect(record.state == .active)
+        #expect(record.root.successorCheckpointManifestID == secondID)
+
+        // Ordering, asserted where a test can see it: the root is on *disk*, not merely in a
+        // cache, by the time the head is visible. The transaction writes `retention-roots.json`
+        // before `heads.json` and throws rather than proceeding when it cannot, and the producer
+        // propagates that throw — see `anUnreadableRetentionLedgerStopsTheCaptureWithoutAdvancing`
+        // for the other half, that a failed transaction moves no head at all.
+        let onDisk = try JSONDecoder().decode(
+            HydrangeaRetentionLedger.self,
+            from: Data(
+                contentsOf: projectDir(f).appendingPathComponent("retention-roots.json")))
+        #expect(retainedRecord(onDisk, wtKey, firstID)?.state == .active)
+
+        // The other half of the same ordering, and the half that leaves the machine: `heads.json`
+        // is what gossip serves, so the assertion has to be *there* — not merely in the ledger a
+        // mirror never sees. What this member promises itself and what it tells the mesh are the
+        // same sentence.
+        let storedHeads = try JSONDecoder().decode(
+            [HydrangeaHead].self,
+            from: Data(contentsOf: projectDir(f).appendingPathComponent("heads.json")))
+        let storedHead = try #require(storedHeads.first { $0.key == wtKey })
+        #expect(storedHead.manifestID == secondID)
+        #expect(storedHead.retention?.retainedRestoreRoots.map(\.manifestID) == [firstID])
+        #expect(
+            storedHead.retention?.retainedRestoreRoots.first?.successorCheckpointManifestID
+                == secondID)
+        #expect(onDisk[wtKey]?.advertisedRoots == [firstID])
+    }
+
+    /// Fail closed: a ledger this member cannot read is not an empty one, and a checkpoint whose
+    /// retention never reached disk is precisely the state that would let a later pass delete the
+    /// root it severed. So the capture stops — no head, no advance — and the service ticks past
+    /// it with ordinary backoff.
+    @Test func anUnreadableRetentionLedgerStopsTheCaptureWithoutAdvancing() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
+        let (baseSHA, ctx) = try await populateSession(f)
+        _ = try await produce(f, ctx, baseSHA: baseSHA, snapshotter: snapshotter)
+
+        let wtKey = worktreeKey(ctx.sessionID)
+        let before = try #require(await store.heads(projectUUID: projectUUID)[wtKey])
+        // An unrecognised vocabulary version: readable JSON this member must not interpret.
+        try Data(#"{"v":99,"streams":[]}"#.utf8).write(
+            to: projectDir(f).appendingPathComponent("retention-roots.json"), options: .atomic)
+
+        try f.write("README.md", "edited while the ledger is unreadable\n", in: f.sessionWT)
+        await #expect(throws: (any Error).self) {
+            _ = try await snapshotter.snapshotWorktree(ctx)
+        }
+        #expect(await store.heads(projectUUID: projectUUID)[wtKey] == before)
+    }
+
+    /// A chained advance is not a checkpoint, but it still has to say what it keeps: dropping the
+    /// assertion between checkpoints would read as "nothing is pinned here" and license deleting
+    /// the roots an earlier checkpoint promised to hold. Roots go out sorted, so two members
+    /// retaining the same set gossip the same bytes.
+    @Test func aChainedAdvanceCarriesTheAdvertisedRootsForwardSorted() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let (baseSHA, ctx) = try await populateSession(f)
+        let firstStore = makeStore(f)
+        let firstID = try await produce(
+            f, ctx, baseSHA: baseSHA,
+            snapshotter: HydrangeaSnapshotter(
+                store: firstStore, keyProvider: { [key] _ in key }))
+
+        // Two roots, declared out of order. The vocabulary asserts nothing about whether a root
+        // names a manifest this member holds, and adoption preserves what a head declares rather
+        // than auditing it, so fabricated ids are the honest fixture here.
+        let deeper = HydrangeaRetainedRestoreRoot(
+            manifestID: String(repeating: "a", count: 64), ownerGeneration: 1, snapshotSeq: 7,
+            successorCheckpointManifestID: firstID)
+        let shallower = HydrangeaRetainedRestoreRoot(
+            manifestID: String(repeating: "b", count: 64), ownerGeneration: 1, snapshotSeq: 3,
+            successorCheckpointManifestID: firstID)
+        let wtKey = worktreeKey(ctx.sessionID)
+        try plantHeads(f) { heads in
+            heads.map { head in
+                guard head.key == wtKey else { return head }
+                return HydrangeaHead(
+                    key: head.key, manifestID: head.manifestID,
+                    ownerGeneration: head.ownerGeneration, snapshotSeq: head.snapshotSeq,
+                    keyMissing: head.keyMissing,
+                    retention: HydrangeaHeadRetention(
+                        retainedRestoreRoots: [deeper, shallower]))
+            }
+        }
+
+        let store = makeStore(f)
+        let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
+        try f.write("README.md", "an ordinary edit on a known chain\n", in: f.sessionWT)
+        let outcome = try await snapshotter.snapshotWorktree(ctx)
+        guard case .snapshotted(let secondID) = outcome else {
+            Issue.record("expected an ordinary chained snapshot, got \(outcome)")
+            return
+        }
+        let second = try #require(try await store.manifest(id: secondID, projectUUID: projectUUID))
+        #expect(second.parentManifest == firstID)  // a known chain is not checkpointed
+
+        let head = try #require(await store.heads(projectUUID: projectUUID)[wtKey])
+        #expect(
+            head.retention?.retainedRestoreRoots.map(\.manifestID)
+                == [shallower.manifestID, deeper.manifestID])
+    }
+
+    @Test func aLegacyWriterGapFallsBackToThePreviousHeadsOwnAssertion() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let cut = try await checkpointedSession(f, makeStore(f))
+        let misleading = HydrangeaRetainedRestoreRoot(
+            manifestID: String(repeating: "c", count: 64), ownerGeneration: 1,
+            snapshotSeq: 999, successorCheckpointManifestID: cut.checkpointID)
+        try plantLedger(f) { ledger in
+            var ledger = ledger
+            let key = worktreeKey(cut.ctx.sessionID)
+            var page = ledger[key] ?? HydrangeaRetentionStreamLedger(key: key)
+            page.legacyWriterGap = true
+            page.advertisedRoots = [misleading.manifestID]
+            page.record(misleading, as: .active)
+            ledger.upsert(page)
+            return ledger
+        }
+
+        let store = makeStore(f)
+        let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
+        try f.write("gap-fallback.txt", "ordinary chained capture\n", in: f.sessionWT)
+        guard case .snapshotted = try await snapshotter.snapshotWorktree(cut.ctx) else {
+            Issue.record("expected a chained snapshot")
+            return
+        }
+
+        let head = try #require(
+            await store.heads(projectUUID: projectUUID)[worktreeKey(cut.ctx.sessionID)])
+        #expect(head.retention?.retainedRestoreRoots.map(\.manifestID) == [cut.rootID])
+    }
+
+    /// A checkpoint is self-contained *within its stream*: it keeps `-p branchTip` and the
+    /// `^branchTip` negative, so it is the whole worktree and index delta against the tip and no
+    /// larger — restorable on a receiver holding only the origin objects, conditional as ever on
+    /// the history stream that independently ships the tip.
+    @Test func aCheckpointHeadRestoresStageIdenticalOnAFreshClone() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let (baseSHA, ctx) = try await populateSession(f)
+        _ = try await produce(
+            f, ctx, baseSHA: baseSHA,
+            snapshotter: HydrangeaSnapshotter(
+                store: makeStore(f), keyProvider: { [key] _ in key }))
+        try plantHeads(f) { heads in
+            heads.map {
+                HydrangeaHead(
+                    key: $0.key, manifestID: $0.manifestID, ownerGeneration: $0.ownerGeneration,
+                    snapshotSeq: $0.snapshotSeq, keyMissing: $0.keyMissing, retention: nil)
+            }
+        }
+
+        let store = makeStore(f)
+        let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
+        try f.write("README.md", "hello hydrangea — checkpointed\n", in: f.sessionWT)
+        try f.write("late.txt", "written just before the checkpoint\n", in: f.sessionWT)
+        let outcome = try await snapshotter.snapshotWorktree(ctx)
+        guard case .snapshotted(let checkpointID) = outcome else {
+            Issue.record("expected a checkpoint, got \(outcome)")
+            return
+        }
+        #expect(
+            try await store.manifest(id: checkpointID, projectUUID: projectUUID)?.parentManifest
+                == nil)
+
+        try await cloneReceiver(f)
+        let restore = HydrangeaRestore(store: store, keyProvider: { [key] _ in key })
+        _ = try await restore.materializeWorktree(
+            projectRepoPath: f.repoB, projectUUID: projectUUID, sessionID: ctx.sessionID,
+            at: f.restoredWT)
+        #expect(
+            try await f.fingerprint(of: f.restoredWT, branch: ctx.branch)
+                == f.fingerprint(of: f.sessionWT, branch: ctx.branch))
+    }
+
+    /// Stage 2a checkpoints the worktree stream and nothing else. The other producer streams are
+    /// never severed and have no roots to pin, so their heads stay retention-`nil` — the maximal
+    /// reading, "unknown", which licenses no deletion — rather than claiming an empty set nobody
+    /// asked them for.
+    @Test func onlyTheWorktreeStreamAdvertisesRetention() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
+        let (baseSHA, ctx) = try await populateSession(f)
+        _ = try await produce(f, ctx, baseSHA: baseSHA, snapshotter: snapshotter)
+        let native = f.root.appendingPathComponent("native.jsonl")
+        try Data("line-1\n".utf8).write(to: native)
+        _ = try await snapshotter.snapshotNativeTranscript(
+            context: ctx, fileURL: native, backendSessionID: "backend-1")
+
+        let heads = await store.heads(projectUUID: projectUUID)
+        #expect(
+            heads[worktreeKey(ctx.sessionID)]?.retention?.v == HydrangeaHeadRetention.version)
+        for stream in [HydrangeaStreamKind.history, .nativeTranscript] {
+            let key = HydrangeaStreamKey(
+                projectUUID: projectUUID, stream: stream, sessionID: ctx.sessionID)
+            #expect(heads[key] != nil)
+            #expect(heads[key]?.retention == nil)
+        }
+    }
+
+    /// The native transcript's own restart — a shrunken file, rebased to offset 0 — is a
+    /// different mechanism that happens to share a shape, and checkpointing must not have
+    /// reached it: still parentless, still retention-`nil`, still round-trips.
+    @Test func aNativeTranscriptRebaseIsUntouchedByCheckpointing() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
+        let (baseSHA, ctx) = try await populateSession(f)
+        _ = try await produce(f, ctx, baseSHA: baseSHA, snapshotter: snapshotter)
+
+        let native = f.root.appendingPathComponent("native.jsonl")
+        let restoredFile = f.root.appendingPathComponent("native-restored.jsonl")
+        try Data("line-1\nline-2\n".utf8).write(to: native)
+        let abandonedID = try #require(
+            try await snapshotter.snapshotNativeTranscript(
+                context: ctx, fileURL: native, backendSessionID: "backend-1"))
+        // Shorter than what was already shipped — the CLI compacted the file.
+        try Data("compacted\n".utf8).write(to: native)
+        let rebaseID = try #require(
+            try await snapshotter.snapshotNativeTranscript(
+                context: ctx, fileURL: native, backendSessionID: "backend-1"))
+
+        let rebase = try #require(try await store.manifest(id: rebaseID, projectUUID: projectUUID))
+        #expect(rebase.parentManifest == nil)
+        #expect(rebase.segmentOffset == 0)
+        #expect(rebase.snapshotSeq == 2)
+        let transcriptKey = HydrangeaStreamKey(
+            projectUUID: projectUUID, stream: .nativeTranscript, sessionID: ctx.sessionID)
+        let head = try #require(await store.heads(projectUUID: projectUUID)[transcriptKey])
+        #expect(head.manifestID == rebaseID)
+        #expect(head.retention == nil)
+        let ledger = try #require(await store.retentionLedger(project: projectUUID))
+        #expect(ledger[transcriptKey] == nil)
+
+        // Adoption is worktree-only in Stage 2a. The transcript's parentless shrink rebase
+        // deliberately abandons its old segment, which must remain a Stage-1 GC candidate.
+        let report = await store.collectGarbage(
+            project: projectUUID, policy: HydrangeaRetention(sweepMinAge: 0), mode: .reportOnly,
+            now: Date().addingTimeInterval(3600))
+        #expect(report.outcome == .reportOnly)
+        #expect(report.manifestFilesEligible == 1)
+        #expect(await store.manifestBlob(id: abandonedID, projectUUID: projectUUID) != nil)
+
+        let restore = HydrangeaRestore(store: store, keyProvider: { [key] _ in key })
+        #expect(
+            try await restore.restoreNativeTranscript(
+                projectUUID: projectUUID, sessionID: ctx.sessionID, to: restoredFile)
+                == "backend-1")
+        #expect(try Data(contentsOf: restoredFile) == Data("compacted\n".utf8))
+    }
+
+    // MARK: - Stage 2a restore points (§10)
+
+    private func makeRestore(_ store: HydrangeaShardStore) -> HydrangeaRestore {
+        HydrangeaRestore(store: store, keyProvider: { [key] _ in key })
+    }
+
+    /// A second receiver holding ONLY origin's objects, at a path of the caller's choosing.
+    /// Restoring two different points of one session needs two repos: a branch name cannot be
+    /// checked out into two worktrees of the same clone.
+    private func receiverClone(_ f: Fixture, at path: String) async throws {
+        try await f.sh(
+            ["clone", "--quiet", "--single-branch", "--branch", "main", f.repoA, path],
+            in: f.root.path)
+        try await f.sh(["config", "user.name", "Receiver"], in: path)
+        try await f.sh(["config", "user.email", "receiver@test.local"], in: path)
+        try await f.sh(["config", "commit.gpgsign", "false"], in: path)
+    }
+
+    /// Rewrite `retention-roots.json` through `transform`, leaving `heads.json` exactly as it is
+    /// — the point is to vary what the *ledger* says about roots the head has already stopped
+    /// advertising, which is where every state other than `.active` lives. A reconcile re-declares
+    /// what the head still advertises and leaves the rest of the page alone.
+    private func plantLedger(
+        _ f: Fixture, _ transform: (HydrangeaRetentionLedger) -> HydrangeaRetentionLedger
+    ) throws {
+        let url = projectDir(f).appendingPathComponent("retention-roots.json")
+        let ledger = try JSONDecoder().decode(
+            HydrangeaRetentionLedger.self, from: Data(contentsOf: url))
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        try encoder.encode(transform(ledger)).write(to: url, options: .atomic)
+    }
+
+    /// Pin one root in the ledger, with (`held`) or without a manifest behind it. Discovery
+    /// probes reachability and deliberately not the whole closure — the closure audit belongs to
+    /// `materializeWorktree`, which fails typed rather than half-restoring — so a shardless stub
+    /// is the honest minimum for testing what the ledger alone decides.
+    @discardableResult
+    private func plantRoot(
+        _ f: Fixture, _ store: HydrangeaShardStore, sessionID: String, seq: UInt64,
+        gen: UInt64 = 1, state: HydrangeaRetainedRootState, successor: String, held: Bool = true
+    ) async throws -> String {
+        var pinned = String(format: "%064llx", seq)
+        if held {
+            let manifest = HydrangeaManifest(
+                project: projectRef(), stream: .worktreeSnapshot, sessionID: sessionID,
+                ownerDeviceID: "host-A", ownerGeneration: gen, snapshotSeq: seq,
+                payloadKind: .gitPack, shards: [], createdAtMs: seq)
+            let sealed = try manifest.sealed(with: HydrangeaCrypto(projectKey: key))
+            try await store.putManifest(
+                ciphertext: sealed.ciphertext, expectedID: sealed.id, projectUUID: projectUUID)
+            pinned = sealed.id
+        }
+        let manifestID = pinned
+        try plantLedger(f) { ledger in
+            var ledger = ledger
+            let streamKey = worktreeKey(sessionID)
+            var page = ledger[streamKey] ?? HydrangeaRetentionStreamLedger(key: streamKey)
+            page.ledger.append(
+                HydrangeaRetainedRootRecord(
+                    root: HydrangeaRetainedRestoreRoot(
+                        manifestID: manifestID, ownerGeneration: gen, snapshotSeq: seq,
+                        successorCheckpointManifestID: successor),
+                    state: state))
+            ledger.upsert(page)
+            return ledger
+        }
+        return manifestID
+    }
+
+    /// Produce a session, then sever it. The anchor-loss restart is the deterministic way to cut
+    /// a checkpoint in a single tick — the periodic cut needs `checkpointSegmentDepth` of them —
+    /// and it commits through exactly the same retained-root transaction.
+    private func checkpointedSession(
+        _ f: Fixture, _ store: HydrangeaShardStore
+    ) async throws -> (
+        ctx: HydrangeaSnapshotter.SessionContext, rootID: String, checkpointID: String,
+        rootPrint: String
+    ) {
+        let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
+        let (baseSHA, ctx) = try await populateSession(f)
+        let rootID = try await produce(f, ctx, baseSHA: baseSHA, snapshotter: snapshotter)
+        let rootPrint = try await f.fingerprint(of: f.sessionWT, branch: ctx.branch)
+
+        await snapshotter.dropAnchorRefs(sessionID: ctx.sessionID, repoPath: f.sessionWT)
+        try await f.sh(["reflog", "expire", "--expire=now", "--all"], in: f.repoA)
+        try await f.sh(["gc", "--prune=now", "--quiet"], in: f.repoA)
+        try f.write("README.md", "changed after the anchors went away\n", in: f.sessionWT)
+        // An untracked file too: porcelain=v2 reports an unstaged edit by its HEAD and index
+        // hashes and never by the working-tree content, so a README rewrite alone leaves the two
+        // points' fingerprints identical and the round-trip below would prove nothing.
+        try f.write("after-the-cut.txt", "written after the anchors went away\n", in: f.sessionWT)
+        let outcome = try await snapshotter.snapshotWorktree(ctx)
+        guard case .snapshotted(let checkpointID) = outcome else {
+            Issue.record("expected a checkpoint capture, got \(outcome)")
+            throw HydrangeaRestoreError.noSnapshotForSession(ctx.sessionID)
+        }
+        return (ctx, rootID, checkpointID, rootPrint)
+    }
+
+    /// The list a restore browser draws: the live head first, then every segment a checkpoint
+    /// severed and the ledger still pins, newest first. A retained point is a *locator* — it
+    /// carries no retention of its own, because being restorable asserts nothing about what
+    /// anyone keeps — and it names the checkpoint that cut it loose.
+    @Test func restorePointsListTheCurrentHeadAndEveryPinnedSegmentNewestFirst() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let cut = try await checkpointedSession(f, store)
+
+        let points = try await makeRestore(store).restorePoints(
+            projectUUID: projectUUID, sessionID: cut.ctx.sessionID)
+        #expect(points.count == 2)
+        #expect(points[0].isCurrent)
+        #expect(points[0].head.manifestID == cut.checkpointID)
+        #expect(points[0].checkpointManifestID == cut.checkpointID)
+        #expect(points[1].isCurrent == false)
+        #expect(points[1].head.manifestID == cut.rootID)
+        #expect(points[1].checkpointManifestID == cut.checkpointID)
+        #expect(points[1].head.key == worktreeKey(cut.ctx.sessionID))
+        #expect(points[1].head.retention == nil)
+        #expect(points[0].head.snapshotSeq > points[1].head.snapshotSeq)
+    }
+
+    @Test func restorePointDiscoveryLeavesHeadsAndLedgerByteIdentical() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let cut = try await checkpointedSession(f, makeStore(f))
+        let headsURL = projectDir(f).appendingPathComponent("heads.json")
+        let ledgerURL = projectDir(f).appendingPathComponent("retention-roots.json")
+
+        // Plant the old-writer round-trip shape that reconciliation would repair by writing.
+        let heads = try JSONDecoder().decode(
+            [HydrangeaHead].self, from: Data(contentsOf: headsURL)).map { head in
+                guard head.key == worktreeKey(cut.ctx.sessionID) else { return head }
+                return HydrangeaHead(
+                    key: head.key, manifestID: head.manifestID,
+                    ownerGeneration: head.ownerGeneration, snapshotSeq: head.snapshotSeq,
+                    keyMissing: head.keyMissing, retention: nil)
+            }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        try encoder.encode(heads).write(to: headsURL, options: .atomic)
+        let headsBefore = try Data(contentsOf: headsURL)
+        let ledgerBefore = try Data(contentsOf: ledgerURL)
+
+        let points = try await makeRestore(makeStore(f)).restorePoints(
+            projectUUID: projectUUID, sessionID: cut.ctx.sessionID)
+        #expect(points.map(\.head.manifestID) == [cut.checkpointID, cut.rootID])
+        #expect(try Data(contentsOf: headsURL) == headsBefore)
+        #expect(try Data(contentsOf: ledgerURL) == ledgerBefore)
+    }
+
+    /// K bounds the *routine* points — this generation's periodic checkpoints, of which a long
+    /// session accumulates many and the newest are the ones anyone reaches for. It deliberately
+    /// does not bound an archived root (an earlier owner generation: the device that died) or a
+    /// permanent one (`legacyPreserved`: adopted from a build that could not say what it kept).
+    /// Those are rare and irreplaceable, and eliding them would quietly answer "gone".
+    @Test func restorePointsAreBoundedAtTheActiveGenerationLimitButKeepArchivedAndPermanentRoots()
+        async throws
+    {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let cut = try await checkpointedSession(f, makeStore(f))
+        let planting = makeStore(f)
+        for seq in UInt64(100)...UInt64(111) {
+            try await plantRoot(
+                f, planting, sessionID: cut.ctx.sessionID, seq: seq, state: .active,
+                successor: cut.checkpointID)
+        }
+        let archived = try await plantRoot(
+            f, planting, sessionID: cut.ctx.sessionID, seq: 50, gen: 0, state: .active,
+            successor: cut.checkpointID)
+        let permanent = try await plantRoot(
+            f, planting, sessionID: cut.ctx.sessionID, seq: 200, state: .legacyPreserved,
+            successor: cut.checkpointID)
+
+        #expect(HydrangeaRestore.defaultRestorePointLimit == 8)
+        let points = try await makeRestore(makeStore(f)).restorePoints(
+            projectUUID: projectUUID, sessionID: cut.ctx.sessionID)
+        // K = 8 active-generation manifests total: 1 current + 7 roots, then both unbounded.
+        #expect(points.count == 10)
+        #expect(points[0].head.manifestID == cut.checkpointID)
+        #expect(
+            points[1...7].map { $0.head.snapshotSeq } == [111, 110, 109, 108, 107, 106, 105])
+        #expect(points[8].head.manifestID == permanent)
+        #expect(points[9].head.manifestID == archived)
+        #expect(points[9].head.ownerGeneration == 0)
+
+        // The bound is the caller's to tighten, and tightening it still cannot elide those two.
+        let tight = try await makeRestore(makeStore(f)).restorePoints(
+            projectUUID: projectUUID, sessionID: cut.ctx.sessionID, limit: 2)
+        #expect(tight.count == 4)
+        #expect(tight.map { $0.head.manifestID }.contains(permanent))
+        #expect(tight.map { $0.head.manifestID }.contains(archived))
+    }
+
+    /// The full-mode K unit is manifests, not only ledger roots. Once a live segment itself holds
+    /// K snapshots, retirement may drop every boundary root, but discovery must still expose all K
+    /// live manifests and the explicit older-target path must restore any one of them.
+    @Test func restorePointsEnumerateKLiveSegmentManifestsAfterBoundaryRetirement() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let cut = try await checkpointedSession(f, store)
+        let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
+        var liveIDs = [cut.checkpointID]
+        var fingerprints: [String: String] = [
+            cut.checkpointID: try await f.fingerprint(of: f.sessionWT, branch: cut.ctx.branch)
+        ]
+        for depth in 2...HydrangeaRetention.defaultSnapshotManifestsPerChain {
+            try f.write(
+                "live-\(depth).txt", "live checkpoint segment depth \(depth)\n",
+                in: f.sessionWT)
+            guard case .snapshotted(let id) = try await snapshotter.snapshotWorktree(cut.ctx) else {
+                Issue.record("expected live-segment snapshot at depth \(depth)")
+                return
+            }
+            liveIDs.append(id)
+            fingerprints[id] = try await f.fingerprint(
+                of: f.sessionWT, branch: cut.ctx.branch)
+        }
+
+        let restore = makeRestore(store)
+        let before = try await restore.restorePoints(
+            projectUUID: projectUUID, sessionID: cut.ctx.sessionID)
+        #expect(before.count == HydrangeaRetention.defaultSnapshotManifestsPerChain)
+        #expect(before.map(\.head.manifestID) == liveIDs.reversed())
+
+        let now = Date().addingTimeInterval(3600)
+        let devices = ["fleet-mac"]
+        let report = await store.collectGarbage(
+            project: projectUUID, policy: HydrangeaRetention(sweepMinAge: 0),
+            mode: .full, now: now,
+            fullModePolicy: HydrangeaGCFullModePolicy(
+                fleetSnapshotAt: now,
+                rosterDigest: HydrangeaGCFullModePolicy.rosterDigest(for: devices),
+                applicableDeviceIDs: devices,
+                localDeviceID: "host-A",
+                projectLifecycle: .active,
+                sessionLifecycles: [.init(sessionID: cut.ctx.sessionID, lifecycle: .active)],
+                snapshotManifestsPerChain:
+                    HydrangeaRetention.defaultSnapshotManifestsPerChain))
+        #expect(report.outcome == .completed)
+        #expect(report.fullMode?.kProtectedManifests
+            == HydrangeaRetention.defaultSnapshotManifestsPerChain)
+        let ledger = try #require(await store.retentionLedger(project: projectUUID))
+        #expect(try #require(ledger[worktreeKey(cut.ctx.sessionID)]).ledger
+            .allSatisfy { $0.state == .retired })
+
+        let after = try await restore.restorePoints(
+            projectUUID: projectUUID, sessionID: cut.ctx.sessionID)
+        #expect(after.count == HydrangeaRetention.defaultSnapshotManifestsPerChain)
+        #expect(after.map(\.head.manifestID) == liveIDs.reversed())
+        #expect(after.filter(\.isCurrent).count == 1)
+        #expect(after.allSatisfy { $0.checkpointManifestID == cut.checkpointID })
+
+        let olderID = liveIDs[3]
+        try await cloneReceiver(f)
+        _ = try await restore.materializeWorktree(
+            projectRepoPath: f.repoB, projectUUID: projectUUID,
+            sessionID: cut.ctx.sessionID, at: f.restoredWT, manifestID: olderID)
+        #expect(try await f.fingerprint(of: f.restoredWT, branch: cut.ctx.branch)
+            == fingerprints[olderID])
+    }
+
+    /// `.retired` is the one state that licenses deletion, so a retired root is a closure this
+    /// member has stopped promising and must not be offered as somewhere to go back to.
+    /// `.retirementEligible` has *not* been retired — the handshake is a later stage's — and is
+    /// still offered. A root pinned in the ledger whose manifest this member does not hold is not
+    /// a restore point here either: offering it would only move the failure to after the user
+    /// picked it.
+    @Test func aRetiredRootIsNotARestorePointAndNeitherIsOneWeDoNotHold() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let cut = try await checkpointedSession(f, makeStore(f))
+        let planting = makeStore(f)
+        let retired = try await plantRoot(
+            f, planting, sessionID: cut.ctx.sessionID, seq: 300, state: .retired,
+            successor: cut.checkpointID)
+        let eligible = try await plantRoot(
+            f, planting, sessionID: cut.ctx.sessionID, seq: 301, state: .retirementEligible,
+            successor: cut.checkpointID)
+        let unheld = try await plantRoot(
+            f, planting, sessionID: cut.ctx.sessionID, seq: 302, state: .active,
+            successor: cut.checkpointID, held: false)
+
+        let ids = try await makeRestore(makeStore(f)).restorePoints(
+            projectUUID: projectUUID, sessionID: cut.ctx.sessionID
+        ).map { $0.head.manifestID }
+        #expect(ids.contains(eligible))
+        #expect(ids.contains(cut.rootID))
+        #expect(!ids.contains(retired))
+        #expect(!ids.contains(unheld))
+    }
+
+    /// Fail closed. A ledger this member cannot read is not an empty one, and answering "here is
+    /// what you can still get back" with a *shorter* list than the truth is indistinguishable
+    /// from lost history — it invites giving up on a session that is in fact intact.
+    @Test func anUnreadableRetentionLedgerFailsDiscoveryClosed() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let cut = try await checkpointedSession(f, makeStore(f))
+        try Data(#"{"v":99,"streams":[]}"#.utf8).write(
+            to: projectDir(f).appendingPathComponent("retention-roots.json"), options: .atomic)
+
+        let restore = makeRestore(makeStore(f))
+        await #expect(throws: (any Error).self) {
+            _ = try await restore.restorePoints(
+                projectUUID: projectUUID, sessionID: cut.ctx.sessionID)
+        }
+    }
+
+    /// A store that has never checkpointed has no ledger, and discovery adopts nothing to give
+    /// itself one: it offers exactly the current head — exactly what a build predating the
+    /// vocabulary could restore.
+    @Test func aLedgerlessStoreOffersExactlyTheCurrentHead() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let cut = try await checkpointedSession(f, makeStore(f))
+        try plantHeads(f) { $0 }  // strips nothing, but removes the ledger beside heads.json
+
+        let store = makeStore(f)
+        let points = try await makeRestore(store).restorePoints(
+            projectUUID: projectUUID, sessionID: cut.ctx.sessionID)
+        #expect(points.count == 1)
+        #expect(points[0].isCurrent)
+        #expect(points[0].head.manifestID == cut.checkpointID)
+        #expect(await store.retentionLedger(project: projectUUID) == nil)
+    }
+
+    // MARK: - Restoring a retained root
+
+    /// The headline: a segment a checkpoint severed restores its own worktree bytes, stage for
+    /// stage, on a receiver holding only origin's objects — which is only possible because every
+    /// history closure goes in ahead of it. A checkpoint is parentless but still *thin against
+    /// the branch tip*, so a restore that applied only the selected segment would leave
+    /// `index-pack --fix-thin` without its bases.
+    @Test func aRetainedRootRestoresItsOwnWorktreeBytesWithEveryHistoryClosureApplied()
+        async throws
+    {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let cut = try await checkpointedSession(f, store)
+        let headPrint = try await f.fingerprint(of: f.sessionWT, branch: cut.ctx.branch)
+        #expect(headPrint != cut.rootPrint)  // precondition: the two points really differ
+
+        // The current head, on one fresh clone.
+        try await cloneReceiver(f)
+        let atHead = try await makeRestore(store).materializeWorktree(
+            projectRepoPath: f.repoB, projectUUID: projectUUID, sessionID: cut.ctx.sessionID,
+            at: f.restoredWT)
+        #expect(atHead.branch == cut.ctx.branch)
+        #expect(try await f.fingerprint(of: f.restoredWT, branch: cut.ctx.branch) == headPrint)
+
+        // The retained root, on another.
+        let repoC = f.root.appendingPathComponent("repoC").path
+        let wtC = f.root.appendingPathComponent("wt-root").path
+        try await receiverClone(f, at: repoC)
+        let atRoot = try await makeRestore(store).materializeWorktree(
+            projectRepoPath: repoC, projectUUID: projectUUID, sessionID: cut.ctx.sessionID,
+            at: wtC, manifestID: cut.rootID)
+        #expect(atRoot.branch == cut.ctx.branch)
+        #expect(try await f.fingerprint(of: wtC, branch: cut.ctx.branch) == cut.rootPrint)
+        #expect(
+            try Data(contentsOf: URL(fileURLWithPath: wtC).appendingPathComponent("README.md"))
+                == Data("hello hydrangea — modified, unstaged\n".utf8))
+        // What the checkpoint captured is *not* here: this really is the older segment, not the
+        // current head wearing an older manifest id.
+        #expect(
+            !FileManager.default.fileExists(
+                atPath: URL(fileURLWithPath: wtC).appendingPathComponent("after-the-cut.txt")
+                    .path))
+        #expect(
+            FileManager.default.fileExists(
+                atPath: URL(fileURLWithPath: f.restoredWT)
+                    .appendingPathComponent("after-the-cut.txt").path))
+    }
+
+    @Test func aBrokenRetainedHistoryClosureDoesNotBlockAnUnrelatedTarget() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let cut = try await checkpointedSession(f, store)
+        let missingShardID = String(repeating: "b", count: 64)
+        let broken = HydrangeaManifest(
+            project: projectRef(), stream: .history, sessionID: cut.ctx.sessionID,
+            ownerDeviceID: "host-A", ownerGeneration: 1, snapshotSeq: 999,
+            payloadKind: .gitPack,
+            shards: [.init(id: missingShardID, byteCount: 1)], createdAtMs: 999)
+        let sealed = try broken.sealed(with: HydrangeaCrypto(projectKey: key))
+        try await store.putManifest(
+            ciphertext: sealed.ciphertext, expectedID: sealed.id, projectUUID: projectUUID)
+        try plantLedger(f) { ledger in
+            var ledger = ledger
+            let historyKey = HydrangeaStreamKey(
+                projectUUID: projectUUID, stream: .history, sessionID: cut.ctx.sessionID)
+            var page = ledger[historyKey] ?? HydrangeaRetentionStreamLedger(key: historyKey)
+            page.record(
+                HydrangeaRetainedRestoreRoot(
+                    manifestID: sealed.id, ownerGeneration: 1, snapshotSeq: 999,
+                    successorCheckpointManifestID: cut.checkpointID),
+                as: .legacyPreserved)
+            ledger.upsert(page)
+            return ledger
+        }
+
+        try await cloneReceiver(f)
+        _ = try await makeRestore(makeStore(f)).materializeWorktree(
+            projectRepoPath: f.repoB, projectUUID: projectUUID, sessionID: cut.ctx.sessionID,
+            at: f.restoredWT, manifestID: cut.rootID)
+        #expect(
+            try await f.fingerprint(of: f.restoredWT, branch: cut.ctx.branch) == cut.rootPrint)
+    }
+
+    /// A target whose closure this store cannot complete fails *typed*, and fails before the
+    /// first pack lands — never a worktree built from part of a snapshot, which is the one
+    /// outcome a restore may not produce.
+    @Test func aRestoreTargetWithAnIncompleteClosureFailsTypedAndLeavesNoWorktree() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let cut = try await checkpointedSession(f, store)
+        let root = try #require(try await store.manifest(id: cut.rootID, projectUUID: projectUUID))
+        let shardID = try #require(root.shards.first?.id)
+
+        // The root's payload goes missing — a partial mirror, a half-finished backfill.
+        try FileManager.default.removeItem(
+            at: projectDir(f).appendingPathComponent("objects")
+                .appendingPathComponent(String(shardID.prefix(2)))
+                .appendingPathComponent(shardID))
+
+        try await cloneReceiver(f)
+        let restore = makeRestore(makeStore(f))
+        await #expect(throws: HydrangeaRestoreError.missingShard(shardID)) {
+            _ = try await restore.materializeWorktree(
+                projectRepoPath: f.repoB, projectUUID: projectUUID,
+                sessionID: cut.ctx.sessionID, at: f.restoredWT, manifestID: cut.rootID)
+        }
+        #expect(!FileManager.default.fileExists(atPath: f.restoredWT))
+    }
+
+    /// An explicitly older target reads the ledger, so an unreadable one fails it closed for the
+    /// same reason discovery fails: a root we cannot enumerate is one we cannot promise a base
+    /// for. The current head is untouched by any of it — restoring what this member is holding
+    /// right now never consults retention, and a damaged ledger must not take it away.
+    @Test func anOlderRestoreFailsClosedWhenTheLedgerIsUnreadableAndTheHeadStillRestores()
+        async throws
+    {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let cut = try await checkpointedSession(f, makeStore(f))
+        let headPrint = try await f.fingerprint(of: f.sessionWT, branch: cut.ctx.branch)
+        try Data(#"{"v":99,"streams":[]}"#.utf8).write(
+            to: projectDir(f).appendingPathComponent("retention-roots.json"), options: .atomic)
+
+        let repoC = f.root.appendingPathComponent("repoC").path
+        try await receiverClone(f, at: repoC)
+        let restore = makeRestore(makeStore(f))
+        await #expect(throws: (any Error).self) {
+            _ = try await restore.materializeWorktree(
+                projectRepoPath: repoC, projectUUID: projectUUID, sessionID: cut.ctx.sessionID,
+                at: f.root.appendingPathComponent("wt-root").path, manifestID: cut.rootID)
+        }
+
+        try await cloneReceiver(f)
+        _ = try await makeRestore(makeStore(f)).materializeWorktree(
+            projectRepoPath: f.repoB, projectUUID: projectUUID, sessionID: cut.ctx.sessionID,
+            at: f.restoredWT)
+        #expect(try await f.fingerprint(of: f.restoredWT, branch: cut.ctx.branch) == headPrint)
+    }
 }

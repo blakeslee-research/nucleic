@@ -279,6 +279,148 @@ struct HydrangeaDispatchSeamTests {
 
 @Suite("HydrangeaDiagnostics dispatch facade")
 struct HydrangeaDiagnosticsDispatchTests {
+    @Test("mesh, host, peers, graph, transfers, and summary expose node-owned truth")
+    func promotedDiagnosticsReadNodeState() async {
+        let runtime = NodeTestRuntime(
+            durabilityRuntimeFactory: .nodeTestInert,
+            dispatchDelegate: FakeDispatchDelegate())
+        let node = runtime.makeNode(enabled: [.lan])
+
+        #expect(await node.diagnostics.selfHost
+            == HostInfo(hostID: "node-test-host", hostName: "Node Test Host"))
+        #expect(await node.diagnostics.mesh.state == .off)
+
+        await node.start()
+        await runtime.clientCommitSignal.waitUntilCount()
+        runtime.client(generation: 1).emitPresence([
+            PeerClient.PeerPresence(
+                deviceID: "peer-a",
+                label: "Peer A",
+                connected: true,
+                canReceiveSessionTransfer: true),
+        ])
+        while await node.diagnostics.clientSnapshot().peerCount != 1 { await Task.yield() }
+
+        let mesh = await node.diagnostics.mesh
+        #expect(mesh.state == .running)
+        #expect(mesh.connectedPeerCount == 1)
+        #expect(mesh.totalPeerCount == 1)
+        #expect(await node.diagnostics.peers.map(\.deviceID) == ["peer-a"])
+        let graph = await node.diagnostics.graph
+        #expect(graph.nodes.contains { $0.id == "node-test-host" && $0.isSelf })
+        #expect(graph.nodes.contains { $0.id == "peer-a" && $0.online })
+        #expect(graph.edges.contains {
+            $0.from == "node-test-host" && $0.to == "peer-a" && $0.online
+        })
+        #expect(await node.diagnostics.transferDiagnostics().isEmpty)
+
+        let summary = await node.diagnostics.summary()
+        #expect(summary.meshState == .running)
+        #expect(summary.connectedPeerCount == 1)
+        #expect(summary.totalPeerCount == 1)
+        #expect(!summary.storeAvailable)
+        #expect(summary.blockedProjectCount == 0)
+        #expect(summary.missingKeyProjectCount == 0)
+        #expect(summary.quarantinedItemCount == 0)
+        #expect(!summary.isStoreEmpty)
+        #expect(summary.emptyProjectCount == 0)
+        #expect(summary.projectCount == 0)
+        #expect(summary.shardCount == 0)
+
+        await node.stop()
+    }
+
+    @Test("connected peer count is the inbound and outbound device union")
+    func connectedPeerCountUsesDeviceUnion() {
+        let peers = [
+            MeshPeer(deviceID: "both", label: "Both", kind: .mac, connected: true),
+            MeshPeer(deviceID: "outbound", label: "Outbound", kind: .mac, connected: true),
+            MeshPeer(deviceID: "offline", label: "Offline", kind: .mac, connected: false),
+        ]
+
+        #expect(MeshStatus.connectedPeerUnionCount(
+            inboundConnectedDeviceIDs: ["both", "inbound"], meshPeers: peers) == 3)
+    }
+
+    @Test("summary pins each sidebar count and distinguishes unavailable from empty")
+    func summaryPreservesDistinctSidebarInputs() async {
+        let node = NodeTestRuntime(
+            durabilityRuntimeFactory: .nodeTestInert,
+            dispatchDelegate: FakeDispatchDelegate()
+        ).makeNode(enabled: [])
+        let mesh = MeshStatus(
+            state: .running,
+            enabledTransports: [.lan, .relay],
+            activeTransports: [.lan],
+            transportRows: [],
+            connectedPeerCount: 5,
+            totalPeerCount: 8,
+            connectedControllerCount: 6,
+            pairedDeviceCount: 7)
+        let store = distinctDiagnosticsSummaryStoreSnapshot()
+
+        await node.diagnostics.installSummarySnapshotProviders(
+            mesh: { mesh }, store: { store })
+        let populated = await node.diagnostics.summary()
+        #expect(populated.connectedPeerCount == 5)
+        #expect(populated.totalPeerCount == 8)
+        #expect(populated.connectedControllerCount == 6)
+        #expect(populated.pairedDeviceCount == 7)
+        #expect(populated.storeAvailable)
+        #expect(populated.blockedProjectCount == 2)
+        #expect(populated.missingKeyProjectCount == 3)
+        #expect(populated.quarantinedItemCount == 11)
+        #expect(!populated.isStoreEmpty)
+        #expect(populated.emptyProjectCount == 1)
+        #expect(populated.projectCount == 4)
+        #expect(populated.shardCount == 17)
+
+        await node.diagnostics.installSummarySnapshotProviders(
+            mesh: { mesh }, store: { .init(projects: [], blocked: [], peers: []) })
+        let empty = await node.diagnostics.summary()
+        #expect(empty.storeAvailable)
+        #expect(empty.isStoreEmpty)
+        #expect(empty.blockedProjectCount == 0)
+        #expect(empty.missingKeyProjectCount == 0)
+        #expect(empty.quarantinedItemCount == 0)
+        #expect(empty.emptyProjectCount == 0)
+        #expect(empty.projectCount == 0)
+        #expect(empty.shardCount == 0)
+    }
+
+    @Test("transfer diagnostic bridge enums remain raw-value complete")
+    func transferDiagnosticBridgeParity() {
+        #expect(HydrangeaNode.transferDiagnosticDirectionSourceRawValues
+            == Set(TransferDiagnostic.Direction.allCases.map(\.rawValue)))
+        #expect(HydrangeaNode.transferDiagnosticStatusSourceRawValues
+            == Set(TransferDiagnostic.Status.allCases.map(\.rawValue)))
+    }
+
+    @Test("transfer diagnostics preserve persistence ordering")
+    func transferDiagnosticsPreserveProviderOrder() async {
+        let node = NodeTestRuntime().makeNode(enabled: [])
+        let newer = TransferDiagnostic(
+            transferID: "newer",
+            sessionID: SessionID(rawValue: "session-newer"),
+            direction: .outbound,
+            peerDeviceID: "peer-newer",
+            status: .streaming,
+            createdAt: Date(timeIntervalSince1970: 20),
+            updatedAt: Date(timeIntervalSince1970: 20))
+        let older = TransferDiagnostic(
+            transferID: "older",
+            sessionID: SessionID(rawValue: "session-older"),
+            direction: .inbound,
+            peerDeviceID: "peer-older",
+            status: .staging,
+            createdAt: Date(timeIntervalSince1970: 10),
+            updatedAt: Date(timeIntervalSince1970: 10))
+        node.diagnostics.installTransferDiagnosticsProvider { [newer, older] }
+
+        #expect(await node.diagnostics.transferDiagnostics().map(\.transferID)
+            == ["newer", "older"])
+    }
+
     @Test("dispatchQueue returns the durable store ordering")
     func dispatchQueueReturnsStoreRows() async throws {
         let store = InMemoryMeshDispatchStore()

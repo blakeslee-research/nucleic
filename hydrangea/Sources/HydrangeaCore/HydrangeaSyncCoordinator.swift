@@ -139,6 +139,35 @@ public actor HydrangeaSyncCoordinator {
     /// simply never gossiped to us; that is "nothing reported", not "holds nothing".
     public func peerHeadState() -> [String: [HydrangeaStreamKey: HydrangeaHead]] { peerHeads }
 
+    // MARK: - Retained roots (§10)
+
+    /// Why a head that declares retained restore roots was **not** adopted. Every case leaves this
+    /// member on its previous head, which it can still serve in full — the §5.3 honest-head rule
+    /// applies to a head's retention claim exactly as it applies to its chain.
+    public enum RetainedRootBlock: Sendable, Equatable {
+        /// A declared root's manifest closure could not be completed from any holder.
+        case rootUnavailable(String)
+        /// The closure landed, but a shard it names did not.
+        case rootShardsUnavailable(String)
+        /// §8.4: the root's payload exceeds the relay limit and only relay peers can serve it.
+        /// Retried on the next reconcile, like any deferred chain.
+        case rootAwaitingDirectLink(String)
+        /// The head declared a root we cannot even address — an empty id, or the same id twice.
+        /// Unfetchable by construction, and treated as such rather than skipped.
+        case malformedRoot(String)
+    }
+
+    private var retainedRootBlockReasons: [HydrangeaStreamKey: RetainedRootBlock] = [:]
+
+    /// Streams whose incoming head carried a retention claim this member could not make good on,
+    /// and so did not adopt. Read-only and visible on purpose: "we are behind because a retained
+    /// root is missing" is a different operational fact from "we are behind", and silently
+    /// looking stale is how a lost retained segment stays unnoticed until someone needs it.
+    /// A key clears the moment a later pass adopts that stream's head.
+    public func retainedRootBlocks() -> [HydrangeaStreamKey: RetainedRootBlock] {
+        retainedRootBlockReasons
+    }
+
     // MARK: - Chain sync
 
     private func recordPeerHead(_ head: HydrangeaHead, peer: String) {
@@ -183,53 +212,162 @@ public actor HydrangeaSyncCoordinator {
         guard let key = keyProvider(projectUUID) else { return }
         let crypto = HydrangeaCrypto(projectKey: key)
 
+        // §10: a head that declares retained restore roots claims more than its own chain. Those
+        // roots come **first** — every root's manifest closure, then every root's shards — because
+        // adopting this head republishes the claim, and a member that gossips a retention it
+        // cannot serve is exactly the dishonest head §5.3 forbids. A root we cannot complete
+        // blocks the advance outright: we stay on our previous head, which we can still serve.
+        if let retention = Self.prefetchRetention(target) {
+            guard await syncRetainedRoots(
+                retention, target: target, crypto: crypto, holders: holders)
+            else { return }
+        }
+        retainedRootBlockReasons.removeValue(forKey: target.key)
+
         // Walk parentManifest links from the target until we reach a manifest we hold (or the
         // chain start), collecting the missing segment newest→oldest.
+        guard let segment = await fetchSegment(
+            from: target.manifestID, projectUUID: projectUUID, crypto: crypto, holders: holders)
+        else { return }  // chain incomplete — retry on a later pass/reconcile
+
+        // §8.4 relay policy: if every serving peer is relay-class and any manifest's payload
+        // exceeds the limit, defer the chain until a direct path exists.
+        if await relayDefersPayload(of: segment, holders: holders) {
+            deferredAwaitingDirect.insert(target.key)
+            return
+        }
+        deferredAwaitingDirect.remove(target.key)
+
+        // Fetch missing shards oldest→newest, then advance the head last (honest-head rule).
+        // Plain `advanceHead` on purpose: it folds the head's retention into this member's own
+        // ledger, so what we now promise to keep matches what we just made ourselves able to serve.
+        guard await holdShards(of: segment, projectUUID: projectUUID, holders: holders) else {
+            return
+        }
+        try? await store.advanceHead(target)
+    }
+
+    /// Fetch every declared root's closure and shards, before the current head's are even asked
+    /// for. Returns false — with a recorded `RetainedRootBlock` — when any root cannot be made
+    /// good on, which is the caller's signal not to advance the head.
+    ///
+    /// Roots are walked in the order the producer emitted them (ascending by
+    /// `(ownerGeneration, snapshotSeq, manifestID)`) and deliberately **not** re-sorted here: the
+    /// gossiped order is the producer's assertion, and a receiver that reorders it makes two
+    /// members' ledgers disagree about a claim they were both handed identically.
+    private func syncRetainedRoots(
+        _ retention: HydrangeaHeadRetention, target: HydrangeaHead, crypto: HydrangeaCrypto,
+        holders: [String]
+    ) async -> Bool {
+        let projectUUID = target.key.projectUUID
+        var closures: [(root: String, entries: [(id: String, manifest: HydrangeaManifest)])] = []
+        var declared = Set<String>()
+
+        // (a) every advertised retained-root manifest closure.
+        for root in retention.retainedRestoreRoots {
+            let id = root.manifestID
+            guard !id.isEmpty, declared.insert(id).inserted else {
+                return block(target.key, .malformedRoot(id))
+            }
+            guard let closure = await fetchSegment(
+                from: id, projectUUID: projectUUID, crypto: crypto, holders: holders)
+            else { return block(target.key, .rootUnavailable(id)) }
+            guard !closure.isEmpty else {
+                // The walk stops at the first manifest we already hold, so a root we hold yields
+                // an empty closure — but holding a manifest says nothing about holding the shards
+                // it names, so re-open it locally and let (b) check them.
+                guard let blob = await store.manifestBlob(id: id, projectUUID: projectUUID),
+                    let manifest = try? HydrangeaManifest.open(blob, with: crypto)
+                else { return block(target.key, .rootUnavailable(id)) }
+                closures.append((id, [(id, manifest)]))
+                continue
+            }
+            closures.append((id, closure))
+        }
+
+        // (b) every shard in those closures. §8.4 applies to a root's payload as much as to a
+        // chain's: a relay-only path defers (and retries on reconcile) rather than failing.
+        for closure in closures {
+            if await relayDefersPayload(of: closure.entries, holders: holders) {
+                deferredAwaitingDirect.insert(target.key)
+                return block(target.key, .rootAwaitingDirectLink(closure.root))
+            }
+            guard await holdShards(of: closure.entries, projectUUID: projectUUID, holders: holders)
+            else { return block(target.key, .rootShardsUnavailable(closure.root)) }
+        }
+        return true
+    }
+
+    /// The retention that gives this coordinator something extra to pre-fetch. This answers only
+    /// “is there anything to fetch before the head?” — not whether the head licenses deletion;
+    /// the store's recognised-retention rule is deliberately broader and owns that decision. Nil covers
+    /// three genuinely different things that all mean "take the pre-retention path unchanged": a
+    /// legacy head with no retention at all, a head speaking a vocabulary version we do not
+    /// recognise (unknown is never "empty"), and an explicit known-empty assertion — which we do
+    /// understand, and which asks us to fetch nothing extra.
+    private static func prefetchRetention(_ head: HydrangeaHead) -> HydrangeaHeadRetention? {
+        guard let retention = head.retention, retention.v == HydrangeaHeadRetention.version,
+            !retention.retainedRestoreRoots.isEmpty
+        else { return nil }
+        return retention
+    }
+
+    private func block(_ key: HydrangeaStreamKey, _ reason: RetainedRootBlock) -> Bool {
+        retainedRootBlockReasons[key] = reason
+        return false
+    }
+
+    /// Walk `parentManifest` links from `head` until we reach a manifest we hold (or the chain
+    /// start), persisting each fetched manifest blob with a verified put and collecting the
+    /// missing segment newest→oldest. Nil means no holder could complete the walk.
+    private func fetchSegment(
+        from head: String, projectUUID: UUID, crypto: HydrangeaCrypto, holders: [String]
+    ) async -> [(id: String, manifest: HydrangeaManifest)]? {
         var segment: [(id: String, manifest: HydrangeaManifest)] = []
-        var cursor: String? = target.manifestID
+        var cursor: String? = head
         while let id = cursor {
             if await store.manifestBlob(id: id, projectUUID: projectUUID) != nil { break }
             guard let blob = await fetchManifestBlob(
                 id: id, projectUUID: projectUUID, holders: holders),
                 let manifest = try? HydrangeaManifest.open(blob, with: crypto)
-            else { return }  // chain incomplete — retry on a later pass/reconcile
+            else { return nil }
             // Persist the manifest blob now (verified put); the HEAD advances only after the
             // whole segment's shards are held (§8.2 step 3).
             guard (try? await store.putManifest(
                 ciphertext: blob, expectedID: id, projectUUID: projectUUID)) != nil
-            else { return }
+            else { return nil }
             segment.append((id, manifest))
             cursor = manifest.parentManifest
         }
+        return segment
+    }
 
-        // §8.4 relay policy: if every serving peer is relay-class and any manifest's payload
-        // exceeds the limit, defer the chain until a direct path exists.
+    /// §8.4: true when a segment's payload exceeds the relay limit and no holder is direct-class.
+    private func relayDefersPayload(
+        of segment: [(id: String, manifest: HydrangeaManifest)], holders: [String]
+    ) async -> Bool {
         let oversize = segment.contains {
             $0.manifest.shards.reduce(UInt64(0)) { $0 + $1.byteCount } > relayPayloadLimit
         }
-        if oversize {
-            var anyDirect = false
-            for holder in holders {
-                if await transport.transportClass(holder) == .direct {
-                    anyDirect = true
-                    break
-                }
-            }
-            if !anyDirect {
-                deferredAwaitingDirect.insert(target.key)
-                return
-            }
+        guard oversize else { return false }
+        for holder in holders {
+            if await transport.transportClass(holder) == .direct { return false }
         }
-        deferredAwaitingDirect.remove(target.key)
+        return true
+    }
 
-        // Fetch missing shards oldest→newest, then advance the head last (honest-head rule).
+    /// Fetch a segment's missing shards oldest→newest. False the moment one cannot be served.
+    private func holdShards(
+        of segment: [(id: String, manifest: HydrangeaManifest)], projectUUID: UUID,
+        holders: [String]
+    ) async -> Bool {
         for (_, manifest) in segment.reversed() {
             let missing = await store.missingShards(for: manifest)
             guard await fetchShards(missing, projectUUID: projectUUID, holders: holders) else {
-                return
+                return false
             }
         }
-        try? await store.advanceHead(target)
+        return true
     }
 
     private func fetchManifestBlob(

@@ -171,7 +171,12 @@ public actor PeerClient {
                 // device, whether raising it later would strand anyone. `maxDecodableWireDialect`
                 // is left at its default (`SyncProtocol.version`), which is the honest answer for
                 // whatever protocol build this binary links.
-                canOpenSealedV2: true)
+                canOpenSealedV2: true,
+                // Same kind of fact, same reason to state it here: a Mac/cloud build links the
+                // retained-root machinery, so it genuinely can honor a pinned restore root and
+                // says so. Protocol-only clients (iOS, `nucleic-smoke`) construct their own
+                // `WireClientCapabilities` and keep the honest-false memberwise default.
+                canRestoreHydrangeaRetainedRootsV1: true)
         }
     }
 
@@ -1550,6 +1555,10 @@ public actor PeerClient {
         PeerWireObservation(
             canOpenSealedV2At: welcome.capabilities.canOpenSealedV2 ? now : nil,
             lastAdvertisedCanOpenSealedV2: welcome.capabilities.canOpenSealedV2,
+            canRestoreHydrangeaRetainedRootsV1At:
+                welcome.capabilities.canRestoreHydrangeaRetainedRootsV1 ? now : nil,
+            lastAdvertisedCanRestoreHydrangeaRetainedRootsV1:
+                welcome.capabilities.canRestoreHydrangeaRetainedRootsV1,
             maxDecodableWireDialect: welcome.capabilities.maxDecodableWireDialect,
             negotiatedWireDialect: welcome.protocolVersion,
             channel: welcome.channel,

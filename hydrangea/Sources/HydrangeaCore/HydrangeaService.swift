@@ -314,11 +314,23 @@ public final class HydrangeaService {
         }
 
         var cadence = cadence(for: session.sessionID)
-        switch (try? await snapshotter.snapshotWorktree(context, expectedEpoch: retireBaseline))
+        // The worktree capture now runs inside the §10 Stage-2a checkpoint transaction: a pass that
+        // owes a checkpoint adopts the retention ledger first, cuts a parentless manifest, and
+        // commits the new head together with the root it severs — or throws. That throw lands here,
+        // deliberately as a no-op tick with ordinary backoff, exactly like the git failures this
+        // `try?` has always absorbed: nothing was announced, no head moved, and the chain is
+        // untouched, which is the guarantee that matters. It is not promoted to `recordActivity` —
+        // a project whose ledger is durably unreadable would then spin the producer hot instead of
+        // ticking quietly past it, and there is nothing for it to come back fast *for*.
+        let worktreeOutcome =
+            (try? await snapshotter.snapshotWorktree(context, expectedEpoch: retireBaseline))
             ?? .clean
-        {
+        switch worktreeOutcome {
         case .snapshotted:
             cadence.recordSnapshot()
+            // Reads the head back from the store, so whatever retention the capture attached to it
+            // — an advertised root set carried forward, or a checkpoint's declaration — is what
+            // gossips, with no second source of truth to drift from.
             await announceHead(
                 stream: .worktreeSnapshot, sessionID: session.sessionID,
                 project: session.project.uuid)
@@ -649,16 +661,23 @@ public final class HydrangeaService {
             peers: peerRows.sorted { $0.deviceID < $1.deviceID })
     }
 
-    /// One production Stage-1 project pass. Lifecycle rows select the project in the node; the
-    /// collector itself deliberately applies only head reachability until full mode is capable.
+    /// One production project pass. Lifecycle rows select the project in the node; `fullModePolicy`
+    /// carries the Stage-2b capability that authorizes retirement, and is forwarded verbatim —
+    /// this seam decides nothing, so a `.full` pass with a nil policy reaches the store's refusal
+    /// rather than being quietly downgraded here.
+    ///
+    /// `HydrangeaRetention()` stays a default: the planner ignores its first three fields in every
+    /// mode (K and lifecycle come from the policy), and only its age floors still apply.
     public func collectGarbage(
-        projectUUID: UUID, mode: HydrangeaGCMode, now: Date
+        projectUUID: UUID, mode: HydrangeaGCMode, now: Date,
+        fullModePolicy: HydrangeaGCFullModePolicy? = nil
     ) async -> HydrangeaGCProjectReport {
         await store.collectGarbage(
             project: projectUUID,
             policy: HydrangeaRetention(),
             mode: mode,
-            now: now)
+            now: now,
+            fullModePolicy: fullModePolicy)
     }
 
     // MARK: - Serving (the SyncHostBridge surface)
