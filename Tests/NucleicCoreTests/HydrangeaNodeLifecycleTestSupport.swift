@@ -368,7 +368,8 @@ final class AppNodeDurabilityRuntime: HydrangeaDurabilityRuntime, @unchecked Sen
     func collectGarbage(
         projectUUID: UUID,
         mode: HydrangeaGCMode,
-        now: Date
+        now: Date,
+        fullModePolicy: HydrangeaGCFullModePolicy?
     ) async -> HydrangeaGCProjectReport {
         beginProducing()
         defer { endProducing() }

@@ -1972,6 +1972,129 @@ an omission caused by staleness or a generation handover is not distinguishable 
 withdrawal, and the under-claim would read as consent. And the ex-replica rule stays blocked
 pending authoritative replica-set membership.
 
+**Shard-store garbage-collection slice, stage 2b (executed 2026-08-26; deletion still
+unactivated).** Stage 2a closed by naming three constraints on the deferred full-mode planner. This
+slice is that planner, and answers all three. `.full` no longer blocks unconditionally before
+planning — it blocks unless *authorized*, and the authorization is a typed, per-pass capability
+rather than a build-time promise.
+
+**The capability.** `HydrangeaGCFullModePolicy` is one pass's licence: not durable state, not a
+setting, snapshotted from a fleet view and discarded when the pass returns. It is deliberately
+*complete* — the planner infers no missing field, so a caller that cannot answer every one of them
+must not construct it at all. It pins `retainedRootFormatVersion` to
+`HydrangeaHeadRetention.version` (a policy quoting another vocabulary describes roots whose states
+this build cannot read as it means them); it carries `fleetSnapshotAt`, refused past the named
+`fullModePolicyMaxAge` of 15 minutes, because a carried capability is a verdict about a fleet that
+has since moved; a `rosterDigest` that the *store* recomputes from `applicableDeviceIDs` through
+the one shared `HydrangeaGCFullModePolicy.rosterDigest(for:)` recipe, which owns sorting and
+deduplication so no caller can fork it; a non-empty `applicableDeviceIDs`, since an empty roster
+authorizes on behalf of nobody, which reads identically to authorizing on behalf of everybody; the
+`localDeviceID` whose heads this member may shorten; a project lifecycle and a complete per-session
+lifecycle batch, in which an unlisted session is `unknown` and never `active`; and K. Node-side it
+is built *only* when the retained-restore-roots fleet gate genuinely passes — zero unattested,
+zero regressed, over a non-empty denominator — and only inside `withProducingRuntime`'s closure,
+immediately before the actor-isolated pass, so no intervening await can carry a snapshot across a
+lifecycle or runtime change. The roster is not a restatement of the gate's rule but a
+device-by-device interrogation of `HydrangeaFleetGateSummary` itself, and the authorization
+declines outright if roster size and gate denominator ever disagree: the denominator is a
+deliberate *denylist* (only known iPhones are out, so an unfamiliar device kind stays in), and a
+local copy of that rule is exactly how it would quietly become an allowlist. The runtime protocol
+spells `fullModePolicy` as a required argument rather than a defaulted one, because a conformer
+that omitted it would downgrade an authorized pass to an unauthorized one with nothing failing;
+only the public `HydrangeaService` seam defaults it, and forwards verbatim — it decides nothing, so
+a nil policy reaches the store's refusal instead of being downgraded at the seam. The lifecycle
+vocabulary is mirrored rather than shared (the store file is compiled into a package with no node
+dependency) and crosses by raw value with an explicit `?? .unknown`, so a lifecycle a future build
+adds retires nothing rather than reading as active.
+
+**The three constraints.** Store-rule recognition is now structurally enforced rather than merely
+promised: `prefetchRetention` is `private` to `HydrangeaSyncCoordinator`, so the planner cannot
+reach the predicate that answers nil for an explicit known-empty claim, and calls
+`recognisedRetention` everywhere. Retirement is re-derived structurally, at plan time, from
+checkpoint-segment coverage of K, with the recorded `.retirementEligible` state carrying no weight
+of its own: `segmentManifestCount` walks a segment tip back along `parentManifest` to the parentless
+checkpoint that opened it, capped by the coverage still owed so every walk is bounded by K rather
+than by the age of the chain, and head and boundary walks share **one** visited set per stream so a
+manifest cannot be counted toward K twice. The live segment's own manifests count — §7.3 rule 1
+bounds manifests per chain, not checkpoints — so a stream already holding K needs no boundary root
+at all; otherwise boundary segments are taken newest-first until K is covered, and only what is left
+over retires. And the ex-replica rule stays blocked: `projectUnretained` under `.full` is an input
+to a typed refusal, never to a plan, because the caller is asserting a fact no source in this build
+can confirm.
+
+**The floor, and who may lower it.** Everything before the planner is the unconditional reachability
+floor that runs in every mode: nothing reachable from a current head or a non-retired ledger root is
+ever a candidate, and only a root transitioning to `.retired` lowers that. Retirement is
+author-only. A head another device authored is never retired and never rewritten — rewriting a
+peer-folded head at the same tuple would fork the head bytes across the fleet — so a mirror
+continues to mark and never to withdraw. Roots stay permanent for the pass when they are
+`legacyPreserved`, when they belong to an owner generation the current head has left behind (another
+device's history, which a local bound has no standing to shorten), when the stream carries the
+sticky `legacyWriterGap`, when the session is not known-active, when the stream is not a current
+worktree stream, or when the head's assertion is unrecognised.
+
+**The transaction.** Retirement is persisted before a single candidate is computed, and
+`commitRetentionTransaction` is now direction-aware. Additive paths keep Stage 2a's ledger-first
+order; the retirement path reverses it, withdrawing the head assertion first and marking the ledger
+records `.retired` second, so that a tear on *either* path can only over-retain and self-heals on
+the next pass. Caches publish only after both writes land and are dropped after any failure. A
+failed transaction stops the pass as `blockedRetentionMetadata` / `retentionTransitionFailed` rather
+than computing candidates against a licence that never reached disk; when it succeeds, the marks are
+rebuilt from the post-transaction roots, which are a strict subset of closures already verified
+complete, so no new gap can appear. The withdrawal is a same-tuple local rewrite, so it reaches
+mirrors only on the owner's next real advance — `advanceHead`'s strictly-higher
+`(ownerGeneration, snapshotSeq)` rule is unchanged, and until then every mirror keeps pinning what
+it adopted. Manifests still sweep before shards, deletion failures still protect their shards for
+the pass, and the 48 h / 14 d age floors are untouched.
+
+**What a pass says about itself.** A new `blockedRetentionMetadata` outcome covers every policy the
+build cannot act on as written, distinct from `blockedRetentionCapability`, which now means only
+that no policy was supplied. `HydrangeaGCFullModeDetail` rides `.full` reports (additive; nil for
+every other mode) with a `ready` / `partiallyBlocked` / `blocked*` status — the global gates
+(`blockedFleetCapability`, `blockedHeadVocabulary`, `blockedCheckpointCoverage`, `blockedLifecycle`,
+`blockedReplicaState`, and a failed transaction's `blockedRetentionLedger`) distinguished from
+per-stream blockers that only partially stop a pass — plus counts of head roots, marked and
+permanent roots, segments examined, K-protected manifests, and the slice of the eligible set
+attributable to retirement rather than to the orphan floor. Seven refusal codes join
+`HydrangeaGCBlockedReason`, including `retentionFleetRosterDigestMismatch` and
+`retentionFleetSnapshotStale`. Because these vocabularies cross a diagnostics boundary that older
+and newer builds both read, `HydrangeaGCOutcome`, `HydrangeaGCBlockedReason.Code` and
+`HydrangeaGCFullModeDetail.Status` all decode leniently to a `.unknown` case instead of failing the
+whole snapshot, and `HydrangeaGarbageCollectionDiagnostics` gains an additive `lastFullModePolicy`:
+whether a policy was constructible at all, the fleet view and roster digest it quoted, and — named,
+not counted — the unattested and regressed devices holding the gate back, which is the only question
+an owner can act on while a report can say merely that the pass was unauthorized.
+
+**Restore points realigned.** `HydrangeaRestore.restorePoints` now enumerates the live segment's
+manifests, not just its head, and walks each retained boundary root's segment the same way the
+planner counts it — so discovery and retention measure the same unit and a full pass can never
+collapse the list below K. `defaultRestorePointLimit` is no longer an independent literal but
+`HydrangeaRetention.defaultSnapshotManifestsPerChain`, the single shipped K that policy construction
+also reads; archived-generation and `legacyPreserved` roots remain exempt from the bound, the
+current head remains at index 0 even for a zero limit, and the strict ledger read still mutates
+nothing.
+
+**Posture.** `HydrangeaGarbageCollectionActivation.shippingMode` is still compile-time
+`.reportOnly`, and `reportOnly` and `orphanOnly` ignore the policy entirely — their candidate sets
+are Stage 2a's, byte for byte — so **zero deletions remain possible in the shipped configuration**.
+What changed is that `.full` is now implementable and fleet-gated rather than unconditionally
+blocked: activating it consists of flipping that one constant, after which the runtime supplies a
+policy only while the retained-restore-roots gate holds and the store refuses every pass it does
+not, which remains a deliberate owner action and not a rollout. Two adversarial review rounds drove
+the hardenings — a deletion-safety pass (author-only retirement, the direction-aware transaction,
+the shared visited set, the roster/gate disagreement decline) and a conformance pass (the required
+protocol argument, the raw-value lifecycle fallback, lenient `.unknown` decoding). The Linux suites
+are green in both trees (407 tests / 38 suites for the monorepo `NucleicHydrangeaTests`, 1058 / 106
+for the child package's full run) and the convergence gate is 286 PASS / 0 DRIFT at landing. The
+consolidated Darwin pass (macOS 27.0, Xcode 27.0, Swift 6.4, run on the host toolchain) is green
+and covered Stage 2a plus this slice: a clean full monorepo `--build-tests` compile
+including the Darwin-only `NucleicCoreTests` target, 786 tests across the
+`NucleicHydrangeaTests` + `NucleicProtocolTests` filters, 69 tests across the Darwin-only mesh
+suites (`SyncHostTests` / `PeerClientTests` / `FilePairedDeviceStoreTests`, with this slice's
+capability tests executing under the Apple SDK for the first time), and the child package's full
+1054-test run — 1,909 Darwin tests, zero failures, zero compile errors; the `578d54295` class of
+Linux-invisible mac break did not recur.
+
 ### 7.5 Rollback stance
 
 Every activation is individually reversible: decode-both stays, old Keychain entries and old

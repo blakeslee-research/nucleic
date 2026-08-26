@@ -740,13 +740,10 @@ struct HydrangeaSyncCoordinatorTests {
         #expect(await a.store.retentionLedger(project: projectUUID) == nil)
     }
 
-    /// Retirement, propagated. The owner drops a root by omitting it from a later head; the mirror
-    /// learns that the same way it learned the pin — by folding the head it synced. And the root
-    /// stops being *advertised* without stopping being *held*: `retirementEligible` is the state
-    /// for "the policy that pinned this expired", not for "delete it", and Stage 2a deletes
-    /// nothing on the strength of it. A mirror that reclaimed here would be deciding a retirement
-    /// the handshake has not made.
-    @Test func aLaterSyncedHeadRetiresARootOnTheMirrorWithoutDroppingIt() async throws {
+    /// A same-tuple owner rewrite is deliberately local: the mirror's monotonic fence rejects it.
+    /// Withdrawal propagates only on the owner's next real advance, when folding the higher tuple
+    /// moves the omitted root to `retirementEligible` without losing any bytes.
+    @Test func withdrawalReachesAMirrorOnlyOnTheOwnersNextRealAdvance() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let mesh = Mesh()
@@ -757,14 +754,25 @@ struct HydrangeaSyncCoordinatorTests {
         let severed = try await putWorktreeManifest(on: owner.store, seq: 1)
         try await owner.store.advanceHead(severed.manifest.head(manifestID: severed.manifestID))
         let checkpoint = try await putWorktreeManifest(on: owner.store, seq: 2)
-        try await owner.store.advanceHeadWithRetention(
-            retentionHead(
-                manifestID: checkpoint.manifestID, seq: 2,
-                roots: [retainedRoot(severed.manifestID, seq: 1, successor: checkpoint.manifestID)]
-            ))
-        await a.coordinator.observeHeadAdvanced(
-            try #require(await owner.store.heads(projectUUID: projectUUID)[worktreeKey]),
-            from: "owner")
+        let claimed = retentionHead(
+            manifestID: checkpoint.manifestID, seq: 2,
+            roots: [retainedRoot(severed.manifestID, seq: 1, successor: checkpoint.manifestID)])
+        try await owner.store.advanceHeadWithRetention(claimed)
+        await a.coordinator.observeHeadAdvanced(claimed, from: "owner")
+
+        // This is the exact head-byte shape full-mode retirement writes on the owner: same tuple,
+        // smaller assertion. It is not a new mesh event and must not re-fold on a mirror.
+        let sameTupleWithdrawal = retentionHead(
+            manifestID: checkpoint.manifestID, seq: 2, roots: [])
+        await a.coordinator.observeHeadAdvanced(sameTupleWithdrawal, from: "owner")
+        #expect(await a.store.heads(projectUUID: projectUUID)[worktreeKey] == claimed)
+        let beforeAdvance = try #require(
+            await a.store.retentionLedger(project: projectUUID)?[worktreeKey])
+        #expect(beforeAdvance.advertisedRoots == [severed.manifestID])
+        #expect(beforeAdvance.ledger.first { $0.root.manifestID == severed.manifestID }?.state
+            == .active)
+        #expect(await a.store.manifestBlob(
+            id: severed.manifestID, projectUUID: projectUUID) != nil)
 
         // The next checkpoint keeps the head it severs — it must — and lets the older root go.
         let third = try await putWorktreeManifest(on: owner.store, seq: 3)
@@ -784,8 +792,8 @@ struct HydrangeaSyncCoordinatorTests {
         #expect(
             stream.ledger.first { $0.root.manifestID == checkpoint.manifestID }?.state == .active)
 
-        // Still marked, so still not a candidate — the dropped root's segment is exactly as safe
-        // as it was before the omission.
+        // Still marked, so still not a candidate — the withdrawn root's segment is exactly as
+        // safe as it was before the higher-tuple omission.
         let orphan = try await putOrphanShard(on: a.store, payload: "mirror orphan after retire")
         let report = await sweepingGC(a.store, mode: .reportOnly)
         #expect(report.manifestFilesEligible == 0)

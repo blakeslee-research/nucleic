@@ -169,10 +169,11 @@ public struct HydrangeaRestore: Sendable {
 
     // MARK: - §10 restore points
 
-    /// How many *active-generation* worktree restore points one stream offers beyond its current
-    /// head. Bounding the list is a UI promise, not a retention one: the ledger keeps what it
-    /// keeps, and `restorePoints` never lets a bound hide an archived or permanent root.
-    public static let defaultRestorePointLimit = 8
+    /// The planner's K is also the browser's active-generation bound: every manifest counted as
+    /// coverage must remain discoverable as a restore point. Archived and permanent roots remain
+    /// unbounded below this limit.
+    public static let defaultRestorePointLimit =
+        HydrangeaRetention.defaultSnapshotManifestsPerChain
 
     /// Every snapshot of `sessionID` this member can restore *right now*, newest first, with the
     /// current head always at index 0 (§10).
@@ -200,43 +201,101 @@ public struct HydrangeaRestore: Sendable {
         let key = HydrangeaStreamKey(
             projectUUID: projectUUID, stream: .worktreeSnapshot, sessionID: sessionID)
         guard let current = await store.heads(projectUUID: projectUUID)[key] else { return [] }
-        let head = HydrangeaRestorePoint(
-            head: current, isCurrent: true, checkpointManifestID: current.manifestID)
-        // Fail closed on unreadable; nil means genuinely absent. This strict read never mutates.
-        guard let ledger = try await store.readRetentionLedger(project: projectUUID) else {
-            return [head]
+        // The live segment is newest-first from the head to the parentless checkpoint that opened
+        // it. Every point in that segment names that start as `checkpointManifestID`; only the
+        // actual head is current. Keep the head even for a caller-supplied zero limit, preserving
+        // the API's long-standing "current at index 0" guarantee.
+        let liveChain = try await chain(from: current.manifestID, projectUUID: projectUUID)
+        var liveNewest: [(id: String, manifest: HydrangeaManifest)] = []
+        for entry in liveChain.reversed() {
+            guard entry.manifest.ownerGeneration == current.ownerGeneration,
+                  entry.manifest.project.uuid == projectUUID,
+                  entry.manifest.stream == .worktreeSnapshot,
+                  entry.manifest.sessionID == sessionID
+            else { break }
+            liveNewest.append(entry)
+        }
+        let liveCheckpointID = liveNewest.last?.id ?? current.manifestID
+        let activeLimit = max(1, limit)
+        var seenManifestIDs = Set<String>()
+        var active: [HydrangeaRestorePoint] = []
+        for (index, entry) in liveNewest.enumerated() where active.count < activeLimit {
+            guard seenManifestIDs.insert(entry.id).inserted else { continue }
+            active.append(Self.restorePoint(
+                key: key, id: entry.id, manifest: entry.manifest,
+                keyMissing: current.keyMissing, isCurrent: index == 0,
+                checkpointManifestID: liveCheckpointID))
         }
 
-        // A root the producer pinned but this member does not hold is not a restore point *here*
-        // — one existence check, never a closure audit. The audit belongs to `materializeWorktree`,
-        // which fails typed rather than half-restoring; offering a point we cannot complete would
-        // only move that failure later, after the user has picked it.
-        var active: [HydrangeaRestorePoint] = []
+        // Fail closed on unreadable; nil means genuinely absent. This strict read never mutates.
+        guard let ledger = try await store.readRetentionLedger(project: projectUUID) else {
+            return active
+        }
+
+        // Routine boundary roots contribute every held manifest in their checkpoint segment,
+        // newest-first, just as the full-mode planner counts them toward K. A missing ancestor
+        // stops discovery for that segment but does not hide its held newer points; the explicit
+        // older-target path performs the required closure audit before applying any bytes.
         var preserved: [HydrangeaRestorePoint] = []
         for record in Self.retainedRecords(of: ledger[key])
         where record.root.manifestID != current.manifestID {
             let root = record.root
-            guard
-                await store.manifestBlob(id: root.manifestID, projectUUID: projectUUID) != nil
-            else { continue }
-            let point = HydrangeaRestorePoint(
-                head: HydrangeaHead(
-                    key: key, manifestID: root.manifestID, ownerGeneration: root.ownerGeneration,
-                    snapshotSeq: root.snapshotSeq, keyMissing: current.keyMissing,
-                    retention: nil),
-                isCurrent: false, checkpointManifestID: root.successorCheckpointManifestID)
             // Archived (an older owner generation) and permanent (`legacyPreserved`) roots are
             // the ones a user reaches for after a device swap or a legacy adoption — they are
             // rare, they are not replaceable, and they are never what a "keep it short" bound
             // is for. Only this generation's routine checkpoints compete for the K slots.
             if record.state == .legacyPreserved || root.ownerGeneration != current.ownerGeneration
             {
-                preserved.append(point)
-            } else {
-                active.append(point)
+                guard await store.manifestBlob(
+                    id: root.manifestID, projectUUID: projectUUID) != nil
+                else { continue }
+                preserved.append(HydrangeaRestorePoint(
+                    head: HydrangeaHead(
+                        key: key, manifestID: root.manifestID,
+                        ownerGeneration: root.ownerGeneration, snapshotSeq: root.snapshotSeq,
+                        keyMissing: current.keyMissing, retention: nil),
+                    isCurrent: false,
+                    checkpointManifestID: root.successorCheckpointManifestID))
+                continue
+            }
+            var cursor: String? = root.manifestID
+            var walked = Set<String>()
+            while let id = cursor, active.count < activeLimit,
+                  walked.insert(id).inserted
+            {
+                guard let manifest = try await store.manifest(
+                    id: id, projectUUID: projectUUID)
+                else { break }
+                guard manifest.ownerGeneration == current.ownerGeneration,
+                      manifest.project.uuid == projectUUID,
+                      manifest.stream == .worktreeSnapshot,
+                      manifest.sessionID == sessionID
+                else { break }
+                if seenManifestIDs.insert(id).inserted {
+                    active.append(Self.restorePoint(
+                        key: key, id: id, manifest: manifest,
+                        keyMissing: current.keyMissing, isCurrent: false,
+                        checkpointManifestID: root.successorCheckpointManifestID))
+                }
+                cursor = manifest.parentManifest
             }
         }
-        return [head] + active.prefix(max(0, limit)) + preserved
+        return active + preserved
+    }
+
+    private static func restorePoint(
+        key: HydrangeaStreamKey,
+        id: String,
+        manifest: HydrangeaManifest,
+        keyMissing: Bool,
+        isCurrent: Bool,
+        checkpointManifestID: String
+    ) -> HydrangeaRestorePoint {
+        HydrangeaRestorePoint(
+            head: HydrangeaHead(
+                key: key, manifestID: id, ownerGeneration: manifest.ownerGeneration,
+                snapshotSeq: manifest.snapshotSeq, keyMissing: keyMissing, retention: nil),
+            isCurrent: isCurrent, checkpointManifestID: checkpointManifestID)
     }
 
     /// One ledger page's non-retired records, newest first. `.retired` is the single state that
@@ -345,8 +404,8 @@ public struct HydrangeaRestore: Sendable {
     }
 }
 
-/// One snapshot a member is able to restore a session from (§10) — the current head, or a segment
-/// a checkpoint severed and the retention ledger still pins.
+/// One snapshot a member is able to restore a session from (§10) — the current head, an ancestor
+/// in its live checkpoint segment, or a manifest in a segment the retention ledger still pins.
 ///
 /// `head` is a **locator**, not a head this member holds: for a retained root it is synthesized
 /// from the ledger record and carries `retention: nil`, because a restore point asserts nothing
@@ -358,7 +417,8 @@ public struct HydrangeaRestorePoint: Sendable, Equatable {
     /// This is the stream's live head — the point a restore with no explicit manifest lands on.
     public let isCurrent: Bool
     /// The checkpoint that severed this segment, so a caller can say *which* cut a point sits
-    /// behind. For the current head this is its own manifest id: nothing has severed it yet.
+    /// behind. For every point in the live segment (including the current head), this is the
+    /// parentless checkpoint manifest that opened that segment.
     public let checkpointManifestID: String
 
     public init(head: HydrangeaHead, isCurrent: Bool, checkpointManifestID: String) {

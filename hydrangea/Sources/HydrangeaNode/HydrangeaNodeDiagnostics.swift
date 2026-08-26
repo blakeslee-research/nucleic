@@ -767,28 +767,89 @@ public protocol HydrangeaSessionDiagnosticsProviding: Sendable {
 }
 
 public struct HydrangeaGarbageCollectionDiagnostics: Codable, Sendable, Equatable {
+    /// What the most recent pass was *authorized* to do, and what it did with that (Stage 2b).
+    ///
+    /// Additive and purely diagnostic — nothing reads it back to decide anything. It exists
+    /// because `projects` cannot answer the two questions an owner actually has while full mode
+    /// is still dark: "could this host authorize a `.full` pass at all?", and when it could not,
+    /// "which devices are holding it back?" A report can only say the pass was unauthorized; it
+    /// cannot say why, because by then the policy that was never built is not there to ask.
+    public struct FullModePolicyStatus: Codable, Sendable, Equatable {
+        /// The project the pass this status describes covered — one pass collects one project, so
+        /// this is what pairs the status with its row in `projects`.
+        public var projectUUID: UUID
+        /// Whether a policy was constructible, i.e. whether the retained-restore-roots fleet gate
+        /// passed. False means the store was handed nil and refused to plan, deleting nothing.
+        public var constructible: Bool
+        /// The fleet view the policy quoted. Present only when one was constructed.
+        public var fleetSnapshotAt: Date?
+        /// The digest of the roster that authorized it. Present only when one was constructed.
+        public var rosterDigest: String?
+        /// The gate's denominator at capture time: every paired non-iPhone device. Zero is the
+        /// vacuous case, which never authorizes.
+        public var applicableDeviceCount: Int
+        /// Why the gate did not pass — named rather than counted, because "which ones?" is the
+        /// question an owner can act on. Both are empty when it did pass.
+        public var unattestedDeviceIDs: [String]
+        public var regressedDeviceIDs: [String]
+        /// The pass's own account of itself, copied from its report so an authorization and its
+        /// outcome can be read together. Nil for a mode that writes none.
+        public var fullMode: HydrangeaGCFullModeDetail?
+
+        public init(
+            projectUUID: UUID,
+            constructible: Bool,
+            fleetSnapshotAt: Date? = nil,
+            rosterDigest: String? = nil,
+            applicableDeviceCount: Int = 0,
+            unattestedDeviceIDs: [String] = [],
+            regressedDeviceIDs: [String] = [],
+            fullMode: HydrangeaGCFullModeDetail? = nil
+        ) {
+            self.projectUUID = projectUUID
+            self.constructible = constructible
+            self.fleetSnapshotAt = fleetSnapshotAt
+            self.rosterDigest = rosterDigest
+            self.applicableDeviceCount = applicableDeviceCount
+            self.unattestedDeviceIDs = unattestedDeviceIDs.sorted()
+            self.regressedDeviceIDs = regressedDeviceIDs.sorted()
+            self.fullMode = fullMode
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case projectUUID, constructible, fleetSnapshotAt, rosterDigest
+            case applicableDeviceCount, unattestedDeviceIDs, regressedDeviceIDs, fullMode
+        }
+    }
+
     public var mode: HydrangeaGCMode
     public var intervalSeconds: TimeInterval
     public var lastAttemptAt: Date?
     public var lastCompletedAt: Date?
     public var projects: [HydrangeaGCProjectReport]
+    /// Nil until a pass has run since launch. Replaced wholesale by each pass rather than
+    /// accumulated: it describes the last authorization, not a history of them.
+    public var lastFullModePolicy: FullModePolicyStatus?
 
     public init(
         mode: HydrangeaGCMode,
         intervalSeconds: TimeInterval,
         lastAttemptAt: Date? = nil,
         lastCompletedAt: Date? = nil,
-        projects: [HydrangeaGCProjectReport] = []
+        projects: [HydrangeaGCProjectReport] = [],
+        lastFullModePolicy: FullModePolicyStatus? = nil
     ) {
         self.mode = mode
         self.intervalSeconds = intervalSeconds
         self.lastAttemptAt = lastAttemptAt
         self.lastCompletedAt = lastCompletedAt
         self.projects = projects.sorted { $0.projectUUID.uuidString < $1.projectUUID.uuidString }
+        self.lastFullModePolicy = lastFullModePolicy
     }
 
     private enum CodingKeys: String, CodingKey {
         case mode, intervalSeconds, lastAttemptAt, lastCompletedAt, projects
+        case lastFullModePolicy
     }
 
     public init(from decoder: Decoder) throws {
@@ -798,7 +859,11 @@ public struct HydrangeaGarbageCollectionDiagnostics: Codable, Sendable, Equatabl
             intervalSeconds: try container.decode(TimeInterval.self, forKey: .intervalSeconds),
             lastAttemptAt: try container.decodeIfPresent(Date.self, forKey: .lastAttemptAt),
             lastCompletedAt: try container.decodeIfPresent(Date.self, forKey: .lastCompletedAt),
-            projects: try container.decode([HydrangeaGCProjectReport].self, forKey: .projects))
+            projects: try container.decode([HydrangeaGCProjectReport].self, forKey: .projects),
+            // Absent in anything an older build wrote, which is the additive part: such a snapshot
+            // decodes with no authorization recorded rather than failing.
+            lastFullModePolicy: try container.decodeIfPresent(
+                FullModePolicyStatus.self, forKey: .lastFullModePolicy))
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -810,6 +875,7 @@ public struct HydrangeaGarbageCollectionDiagnostics: Codable, Sendable, Equatabl
         try container.encode(
             projects.sorted { $0.projectUUID.uuidString < $1.projectUUID.uuidString },
             forKey: .projects)
+        try container.encodeIfPresent(lastFullModePolicy, forKey: .lastFullModePolicy)
     }
 }
 

@@ -307,6 +307,116 @@ struct HydrangeaNodeDTOCodingTests {
         #expect(decoded.projects.map(\.projectUUID) == [requestID, laterUUID])
     }
 
+    /// The Stage-2b authorization status, in both of its states. `projects` is left empty on
+    /// purpose: what these pin is the *new* key and its nesting, and a full report inlined here
+    /// would bury that in a hundred characters of counters that another test already covers.
+    @Test func garbageCollectionFullModePolicyStatusHasPinnedStableJSON() throws {
+        // Declined. Nothing about the fleet view is present, because there was no fleet view to
+        // quote — but the devices holding the gate shut are named, which is the actionable part.
+        try expectCoding(
+            HydrangeaGarbageCollectionDiagnostics(
+                mode: .orphanOnly,
+                intervalSeconds: 3600,
+                lastAttemptAt: instant,
+                lastCompletedAt: instant,
+                lastFullModePolicy: .init(
+                    projectUUID: requestID,
+                    constructible: false,
+                    applicableDeviceCount: 3,
+                    // Deliberately unsorted: the initializer sorts, so the pin is stable no
+                    // matter what order the gate happened to report them in.
+                    unattestedDeviceIDs: ["mac-b", "mac-a"],
+                    regressedDeviceIDs: ["mac-c"])),
+            pinned: #"{"intervalSeconds":3600,"lastAttemptAt":"2024-01-02T03:04:05Z","lastCompletedAt":"2024-01-02T03:04:05Z","lastFullModePolicy":{"applicableDeviceCount":3,"constructible":false,"projectUUID":"11111111-2222-3333-4444-555555555555","regressedDeviceIDs":["mac-c"],"unattestedDeviceIDs":["mac-a","mac-b"]},"mode":"orphanOnly","projects":[]}"#)
+
+        var detail = HydrangeaGCFullModeDetail(
+            status: .ready,
+            formatVersion: HydrangeaHeadRetention.version,
+            fleetSnapshotAt: instant,
+            rosterDigest: "roster-digest")
+        detail.currentHeadRoots = 3
+        detail.retainedRestoreRoots = 4
+        detail.permanentRoots = 1
+        detail.checkpointSegments = 2
+        detail.kProtectedManifests = 8
+        detail.fullManifestFilesEligible = 5
+        detail.fullManifestBytesEligible = 50
+        detail.fullShardFilesEligible = 6
+        detail.fullShardBytesEligible = 60
+
+        // Constructed, with the pass's own account of itself nested inside — an authorization and
+        // its outcome are only useful read together.
+        try expectCoding(
+            HydrangeaGarbageCollectionDiagnostics(
+                mode: .full,
+                intervalSeconds: 3600,
+                lastAttemptAt: instant,
+                lastCompletedAt: instant,
+                lastFullModePolicy: .init(
+                    projectUUID: requestID,
+                    constructible: true,
+                    fleetSnapshotAt: instant,
+                    rosterDigest: "roster-digest",
+                    applicableDeviceCount: 2,
+                    fullMode: detail)),
+            pinned: #"{"intervalSeconds":3600,"lastAttemptAt":"2024-01-02T03:04:05Z","lastCompletedAt":"2024-01-02T03:04:05Z","lastFullModePolicy":{"applicableDeviceCount":2,"constructible":true,"fleetSnapshotAt":"2024-01-02T03:04:05Z","fullMode":{"checkpointSegments":2,"currentHeadRoots":3,"fleetSnapshotAt":"2024-01-02T03:04:05Z","formatVersion":1,"fullManifestBytesEligible":50,"fullManifestFilesEligible":5,"fullShardBytesEligible":60,"fullShardFilesEligible":6,"kProtectedManifests":8,"permanentRoots":1,"retainedRestoreRoots":4,"rosterDigest":"roster-digest","status":"ready"},"projectUUID":"11111111-2222-3333-4444-555555555555","regressedDeviceIDs":[],"rosterDigest":"roster-digest","unattestedDeviceIDs":[]},"mode":"full","projects":[]}"#)
+    }
+
+    /// Diagnostics cross the SDK/app version boundary. Future enum values must preserve the rest
+    /// of the snapshot rather than making an otherwise useful diagnostic unreadable.
+    @Test func garbageCollectionDiagnosticsDecodeFutureEnumValuesLeniently() throws {
+        var report = HydrangeaGCProjectReport(
+            projectUUID: requestID, mode: .full, outcome: .completed,
+            startedAt: instant, completedAt: instant)
+        report.blockedReason = .init(code: .headsUnreadable)
+        report.fullMode = .init(status: .ready)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        var json = try #require(String(data: encoder.encode(
+            HydrangeaGarbageCollectionDiagnostics(
+                mode: .full, intervalSeconds: 3600, projects: [report])), encoding: .utf8))
+        json = json.replacingOccurrences(
+            of: #""outcome":"completed""#, with: #""outcome":"futureOutcome""#)
+        json = json.replacingOccurrences(
+            of: #""code":"headsUnreadable""#, with: #""code":"futureReason""#)
+        json = json.replacingOccurrences(
+            of: #""status":"ready""#, with: #""status":"futureStatus""#)
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decoded = try decoder.decode(
+            HydrangeaGarbageCollectionDiagnostics.self, from: Data(json.utf8))
+        let decodedReport = try #require(decoded.projects.first)
+        #expect(decodedReport.outcome == .unknown)
+        #expect(decodedReport.blockedReason?.code == .unknown)
+        #expect(decodedReport.fullMode?.status == .unknown)
+    }
+
+    /// The additive half: a snapshot written before Stage 2b has no `lastFullModePolicy` at all,
+    /// and has to decode as "no authorization recorded" rather than fail. Getting this wrong would
+    /// make a stored diagnostic from the previous build unreadable, which is a worse outcome than
+    /// the missing field it is about.
+    @Test func garbageCollectionDiagnosticsDecodeWithoutAFullModePolicy() throws {
+        let legacy = #"{"intervalSeconds":3600,"lastAttemptAt":"2024-01-02T03:04:05Z","lastCompletedAt":"2024-01-02T03:04:05Z","mode":"orphanOnly","projects":[]}"#
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decoded = try decoder.decode(
+            HydrangeaGarbageCollectionDiagnostics.self, from: Data(legacy.utf8))
+
+        #expect(decoded.lastFullModePolicy == nil)
+        #expect(decoded == HydrangeaGarbageCollectionDiagnostics(
+            mode: .orphanOnly,
+            intervalSeconds: 3600,
+            lastAttemptAt: instant,
+            lastCompletedAt: instant))
+        // Re-encoding omits the key rather than writing a null, so a round trip through this build
+        // leaves an older build's snapshot byte-for-byte as it found it.
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        #expect(String(data: try encoder.encode(decoded), encoding: .utf8) == legacy)
+    }
+
     @Test func clientDTOsHavePinnedStableJSON() throws {
         let project = HydrangeaService.ProjectInput(
             uuid: requestID,

@@ -661,16 +661,23 @@ public final class HydrangeaService {
             peers: peerRows.sorted { $0.deviceID < $1.deviceID })
     }
 
-    /// One production Stage-1 project pass. Lifecycle rows select the project in the node; the
-    /// collector itself deliberately applies only head reachability until full mode is capable.
+    /// One production project pass. Lifecycle rows select the project in the node; `fullModePolicy`
+    /// carries the Stage-2b capability that authorizes retirement, and is forwarded verbatim —
+    /// this seam decides nothing, so a `.full` pass with a nil policy reaches the store's refusal
+    /// rather than being quietly downgraded here.
+    ///
+    /// `HydrangeaRetention()` stays a default: the planner ignores its first three fields in every
+    /// mode (K and lifecycle come from the policy), and only its age floors still apply.
     public func collectGarbage(
-        projectUUID: UUID, mode: HydrangeaGCMode, now: Date
+        projectUUID: UUID, mode: HydrangeaGCMode, now: Date,
+        fullModePolicy: HydrangeaGCFullModePolicy? = nil
     ) async -> HydrangeaGCProjectReport {
         await store.collectGarbage(
             project: projectUUID,
             policy: HydrangeaRetention(),
             mode: mode,
-            now: now)
+            now: now,
+            fullModePolicy: fullModePolicy)
     }
 
     // MARK: - Serving (the SyncHostBridge surface)

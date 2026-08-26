@@ -2090,6 +2090,9 @@ final class NodeTestDurabilityRuntime: HydrangeaDurabilityRuntime, @unchecked Se
         let projectUUID: UUID
         let mode: HydrangeaGCMode
         let now: Date
+        /// Recorded, not just accepted: "the scheduler builds a fresh policy for every pass" is
+        /// only observable by comparing what arrived across calls, so the stub has to keep it.
+        let fullModePolicy: HydrangeaGCFullModePolicy?
     }
     /// One `retireSession` the node facade routed through the producing gate.
     struct RetireCall: Sendable, Equatable {
@@ -2339,11 +2342,13 @@ final class NodeTestDurabilityRuntime: HydrangeaDurabilityRuntime, @unchecked Se
     }
 
     func collectGarbage(
-        projectUUID: UUID, mode: HydrangeaGCMode, now: Date
+        projectUUID: UUID, mode: HydrangeaGCMode, now: Date,
+        fullModePolicy: HydrangeaGCFullModePolicy?
     ) async -> HydrangeaGCProjectReport {
         beginProducing()
         defer { endProducing() }
-        garbageCollections.append(.init(projectUUID: projectUUID, mode: mode, now: now))
+        garbageCollections.append(.init(
+            projectUUID: projectUUID, mode: mode, now: now, fullModePolicy: fullModePolicy))
         await garbageCollectionEntered.record()
         if let garbageCollectionGate { await garbageCollectionGate.wait() }
         let outcome = garbageCollectionOutcomes.isEmpty

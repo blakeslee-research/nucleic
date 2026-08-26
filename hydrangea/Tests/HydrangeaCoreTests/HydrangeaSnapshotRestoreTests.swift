@@ -1688,21 +1688,90 @@ struct HydrangeaSnapshotRestoreTests {
         #expect(HydrangeaRestore.defaultRestorePointLimit == 8)
         let points = try await makeRestore(makeStore(f)).restorePoints(
             projectUUID: projectUUID, sessionID: cut.ctx.sessionID)
-        // 1 current + 8 of the 13 active-generation roots + both of the unbounded ones.
-        #expect(points.count == 11)
+        // K = 8 active-generation manifests total: 1 current + 7 roots, then both unbounded.
+        #expect(points.count == 10)
         #expect(points[0].head.manifestID == cut.checkpointID)
         #expect(
-            points[1...8].map { $0.head.snapshotSeq } == [111, 110, 109, 108, 107, 106, 105, 104])
-        #expect(points[9].head.manifestID == permanent)
-        #expect(points[10].head.manifestID == archived)
-        #expect(points[10].head.ownerGeneration == 0)
+            points[1...7].map { $0.head.snapshotSeq } == [111, 110, 109, 108, 107, 106, 105])
+        #expect(points[8].head.manifestID == permanent)
+        #expect(points[9].head.manifestID == archived)
+        #expect(points[9].head.ownerGeneration == 0)
 
         // The bound is the caller's to tighten, and tightening it still cannot elide those two.
         let tight = try await makeRestore(makeStore(f)).restorePoints(
             projectUUID: projectUUID, sessionID: cut.ctx.sessionID, limit: 2)
-        #expect(tight.count == 5)
+        #expect(tight.count == 4)
         #expect(tight.map { $0.head.manifestID }.contains(permanent))
         #expect(tight.map { $0.head.manifestID }.contains(archived))
+    }
+
+    /// The full-mode K unit is manifests, not only ledger roots. Once a live segment itself holds
+    /// K snapshots, retirement may drop every boundary root, but discovery must still expose all K
+    /// live manifests and the explicit older-target path must restore any one of them.
+    @Test func restorePointsEnumerateKLiveSegmentManifestsAfterBoundaryRetirement() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let cut = try await checkpointedSession(f, store)
+        let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
+        var liveIDs = [cut.checkpointID]
+        var fingerprints: [String: String] = [
+            cut.checkpointID: try await f.fingerprint(of: f.sessionWT, branch: cut.ctx.branch)
+        ]
+        for depth in 2...HydrangeaRetention.defaultSnapshotManifestsPerChain {
+            try f.write(
+                "live-\(depth).txt", "live checkpoint segment depth \(depth)\n",
+                in: f.sessionWT)
+            guard case .snapshotted(let id) = try await snapshotter.snapshotWorktree(cut.ctx) else {
+                Issue.record("expected live-segment snapshot at depth \(depth)")
+                return
+            }
+            liveIDs.append(id)
+            fingerprints[id] = try await f.fingerprint(
+                of: f.sessionWT, branch: cut.ctx.branch)
+        }
+
+        let restore = makeRestore(store)
+        let before = try await restore.restorePoints(
+            projectUUID: projectUUID, sessionID: cut.ctx.sessionID)
+        #expect(before.count == HydrangeaRetention.defaultSnapshotManifestsPerChain)
+        #expect(before.map(\.head.manifestID) == liveIDs.reversed())
+
+        let now = Date().addingTimeInterval(3600)
+        let devices = ["fleet-mac"]
+        let report = await store.collectGarbage(
+            project: projectUUID, policy: HydrangeaRetention(sweepMinAge: 0),
+            mode: .full, now: now,
+            fullModePolicy: HydrangeaGCFullModePolicy(
+                fleetSnapshotAt: now,
+                rosterDigest: HydrangeaGCFullModePolicy.rosterDigest(for: devices),
+                applicableDeviceIDs: devices,
+                localDeviceID: "host-A",
+                projectLifecycle: .active,
+                sessionLifecycles: [.init(sessionID: cut.ctx.sessionID, lifecycle: .active)],
+                snapshotManifestsPerChain:
+                    HydrangeaRetention.defaultSnapshotManifestsPerChain))
+        #expect(report.outcome == .completed)
+        #expect(report.fullMode?.kProtectedManifests
+            == HydrangeaRetention.defaultSnapshotManifestsPerChain)
+        let ledger = try #require(await store.retentionLedger(project: projectUUID))
+        #expect(try #require(ledger[worktreeKey(cut.ctx.sessionID)]).ledger
+            .allSatisfy { $0.state == .retired })
+
+        let after = try await restore.restorePoints(
+            projectUUID: projectUUID, sessionID: cut.ctx.sessionID)
+        #expect(after.count == HydrangeaRetention.defaultSnapshotManifestsPerChain)
+        #expect(after.map(\.head.manifestID) == liveIDs.reversed())
+        #expect(after.filter(\.isCurrent).count == 1)
+        #expect(after.allSatisfy { $0.checkpointManifestID == cut.checkpointID })
+
+        let olderID = liveIDs[3]
+        try await cloneReceiver(f)
+        _ = try await restore.materializeWorktree(
+            projectRepoPath: f.repoB, projectUUID: projectUUID,
+            sessionID: cut.ctx.sessionID, at: f.restoredWT, manifestID: olderID)
+        #expect(try await f.fingerprint(of: f.restoredWT, branch: cut.ctx.branch)
+            == fingerprints[olderID])
     }
 
     /// `.retired` is the one state that licenses deletion, so a retired root is a closure this

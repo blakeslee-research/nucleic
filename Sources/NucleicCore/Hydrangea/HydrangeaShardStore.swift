@@ -325,11 +325,16 @@ public actor HydrangeaShardStore {
         return try await operation()
     }
 
+    /// - Parameter fullModePolicy: The capability-gated Stage-2b input. `reportOnly` and
+    ///   `orphanOnly` ignore it entirely — their candidate sets are Stage 2a's, byte for byte —
+    ///   and `.full` refuses to plan without it, so a caller that cannot vouch for the fleet
+    ///   snapshot simply passes nil and gets the unauthorized outcome it had before.
     public func collectGarbage(
         project: UUID,
         policy: HydrangeaRetention = HydrangeaRetention(),
         mode: HydrangeaGCMode = .reportOnly,
-        now: Date = Date()
+        now: Date = Date(),
+        fullModePolicy: HydrangeaGCFullModePolicy? = nil
     ) -> HydrangeaGCProjectReport {
         var report = HydrangeaGCProjectReport(
             projectUUID: project, mode: mode, outcome: mode == .reportOnly ? .reportOnly : .completed,
@@ -339,10 +344,31 @@ public actor HydrangeaShardStore {
             report.outcome = .skippedBusy
             return report
         }
+        // Full mode's admission gate, decided before a single byte of the store is read so that
+        // every refusal below is provably zero-deletion. A nil policy keeps the pre-Stage-2b
+        // outcome exactly: the capability is what authorizes planning, and its absence is not a
+        // metadata defect but simply an unauthorized caller.
+        var fullModeDetail: HydrangeaGCFullModeDetail?
         if mode == .full {
-            report.outcome = .blockedRetentionCapability
-            report.blockedReason = .init(code: .retentionCapabilityUnavailable)
-            return report
+            guard let fullModePolicy else {
+                report.outcome = .blockedRetentionCapability
+                report.blockedReason = .init(code: .retentionCapabilityUnavailable)
+                report.fullMode = HydrangeaGCFullModeDetail(status: .blockedFleetCapability)
+                return report
+            }
+            if let refusal = Self.fullModeRefusal(
+                fullModePolicy, retention: policy, now: now)
+            {
+                report.outcome = .blockedRetentionMetadata
+                report.blockedReason = .init(code: refusal.code)
+                report.fullMode = refusal.detail
+                return report
+            }
+            fullModeDetail = HydrangeaGCFullModeDetail(
+                status: .ready,
+                formatVersion: fullModePolicy.retainedRootFormatVersion,
+                fleetSnapshotAt: fullModePolicy.fleetSnapshotAt,
+                rosterDigest: fullModePolicy.rosterDigest)
         }
         guard let key = keyProvider(project) else {
             report.outcome = .skippedKeyMissing
@@ -452,6 +478,63 @@ public actor HydrangeaShardStore {
             return report
         }
 
+        // Stage 2b, full mode only. Everything above is the unconditional reachability floor:
+        // nothing reachable from a current head or a non-retired ledger root is a candidate in
+        // *any* mode. The only thing that lowers that floor is a root transitioning to `retired`,
+        // and the transition below is derived structurally, committed durably, and only then
+        // allowed to change what the mark phase reaches.
+        var preRetirementManifestIDs = Set<String>()
+        var preRetirementShardIDs = Set<String>()
+        if mode == .full, let fullModePolicy {
+            preRetirementManifestIDs = reachedManifestIDs
+            preRetirementShardIDs = reachedShardIDs
+            let plan = Self.structuralRetirementPlan(
+                ledger: retentionLedger, heads: heads, manifests: manifests, policy: fullModePolicy)
+            var detail = fullModeDetail ?? HydrangeaGCFullModeDetail(status: .ready)
+            detail.status = plan.status
+            detail.currentHeadRoots = heads.count
+            detail.retainedRestoreRoots = plan.markedRoots
+            detail.permanentRoots = plan.permanentRoots
+            detail.checkpointSegments = plan.segments
+            detail.kProtectedManifests = plan.kProtected
+            fullModeDetail = detail
+
+            if let retiredLedger = plan.ledger, let retiredHeads = plan.heads {
+                // Retirement is the inverse of an additive checkpoint transaction: withdraw the
+                // head assertion first, then retire the ledger records. A tear therefore leaves
+                // an already-withdrawn head over-pinned by the old ledger, never an advertised
+                // root that the ledger has stopped marking.
+                do {
+                    try commitRetentionTransaction(
+                        heads: retiredHeads, ledger: retiredLedger, projectUUID: project,
+                        direction: .retirement)
+                } catch {
+                    detail.status = .blockedRetentionLedger
+                    report.outcome = .blockedRetentionMetadata
+                    report.blockedReason = .init(code: .retentionTransitionFailed)
+                    report.fullMode = detail
+                    return report
+                }
+                reachedManifestIDs.removeAll()
+                reachedShardIDs.removeAll()
+                // The post-transaction roots are a strict subset of the head + ledger roots whose
+                // complete closures were verified above, so re-verification cannot discover a new
+                // gap. Rebuild only the reachability sets used to select candidates.
+                func remarkPreviouslyVerified(_ roots: [String]) {
+                    var pending = roots
+                    while let id = pending.popLast(),
+                          let entry = manifests[id]
+                    {
+                        guard reachedManifestIDs.insert(id).inserted else { continue }
+                        reachedShardIDs.formUnion(entry.manifest.shards.map(\.id))
+                        if let parent = entry.manifest.parentManifest { pending.append(parent) }
+                    }
+                }
+                remarkPreviouslyVerified(retiredHeads.values.map(\.manifestID))
+                remarkPreviouslyVerified(retiredLedger.markedRootManifestIDs)
+            }
+        }
+
         struct Candidate {
             let url: URL
             let id: String
@@ -482,6 +565,15 @@ public actor HydrangeaShardStore {
 
         report.manifestFilesEligible = manifestCandidates.count
         report.manifestBytesEligible = manifestCandidates.reduce(0) { $0 + $1.bytes }
+
+        // What full mode released that orphan mode could not: the candidates that *were* reachable
+        // before this pass retired their roots. The rest of the eligible set is the same
+        // unreachable-past-the-age-floor content `orphanOnly` would have found.
+        if fullModeDetail != nil {
+            let released = manifestCandidates.filter { preRetirementManifestIDs.contains($0.id) }
+            fullModeDetail?.fullManifestFilesEligible = released.count
+            fullModeDetail?.fullManifestBytesEligible = released.reduce(0) { $0 + $1.bytes }
+        }
 
         let shardCandidates = shardURLs.compactMap { url -> Candidate? in
             guard !protectedShardIDs.contains(url.lastPathComponent) else { return nil }
@@ -530,6 +622,11 @@ public actor HydrangeaShardStore {
         }
         report.shardFilesEligible = actionableShardCandidates.count
         report.shardBytesEligible = actionableShardCandidates.reduce(0) { $0 + $1.bytes }
+        if fullModeDetail != nil {
+            let released = actionableShardCandidates.filter { preRetirementShardIDs.contains($0.id) }
+            fullModeDetail?.fullShardFilesEligible = released.count
+            fullModeDetail?.fullShardBytesEligible = released.reduce(0) { $0 + $1.bytes }
+        }
         for candidate in actionableShardCandidates {
             do {
                 try removeItem(candidate.url)
@@ -554,7 +651,271 @@ public actor HydrangeaShardStore {
             }
         }
         if deletedAnything { usageCache[project] = nil }
+        report.fullMode = fullModeDetail
         return report
+    }
+
+    // MARK: - Full-mode planner (spec §7.3 rule 1, Stage 2b — capability-gated, ships dark)
+
+    /// The admission gate's metadata half. Every answer here is a zero-deletion refusal decided
+    /// before the store is opened, because a policy this build cannot fully understand is not a
+    /// weaker licence to delete — it is no licence at all.
+    private static func fullModeRefusal(
+        _ policy: HydrangeaGCFullModePolicy,
+        retention: HydrangeaRetention,
+        now: Date
+    ) -> (code: HydrangeaGCBlockedReason.Code, detail: HydrangeaGCFullModeDetail)? {
+        func refuse(
+            _ code: HydrangeaGCBlockedReason.Code, _ status: HydrangeaGCFullModeDetail.Status
+        ) -> (HydrangeaGCBlockedReason.Code, HydrangeaGCFullModeDetail) {
+            (code, HydrangeaGCFullModeDetail(
+                status: status,
+                formatVersion: policy.retainedRootFormatVersion,
+                fleetSnapshotAt: policy.fleetSnapshotAt,
+                rosterDigest: policy.rosterDigest))
+        }
+        // The roots this planner reasons about are written in one vocabulary. A policy quoting a
+        // different one is describing roots whose states this build cannot read as it means them.
+        guard policy.retainedRootFormatVersion == HydrangeaHeadRetention.version else {
+            return refuse(.retentionFormatVersionUnsupported, .blockedHeadVocabulary)
+        }
+        // K is the coverage the pass must leave standing. K < 1 asks for a chain with no restore
+        // point at all, which no policy may express by arithmetic accident.
+        guard policy.snapshotManifestsPerChain >= 1 else {
+            return refuse(.retentionCoverageUnsatisfiable, .blockedCheckpointCoverage)
+        }
+        // An empty roster is a vacuous gate: it would authorize a pass on behalf of nobody, which
+        // reads identically to authorizing it on behalf of everybody.
+        guard !policy.applicableDeviceIDs.isEmpty else {
+            return refuse(.retentionFleetScopeEmpty, .blockedFleetCapability)
+        }
+        // F7 validates the policy content the store can prove for itself. The node remains the
+        // fleet authority — only it can say which devices are applicable and attested — but a
+        // carried or internally inconsistent capability is no licence to delete.
+        guard policy.rosterDigest
+                == HydrangeaGCFullModePolicy.rosterDigest(for: policy.applicableDeviceIDs)
+        else {
+            return refuse(.retentionFleetRosterDigestMismatch, .blockedFleetCapability)
+        }
+        guard now.timeIntervalSince(policy.fleetSnapshotAt)
+                <= HydrangeaGCFullModePolicy.fullModePolicyMaxAge
+        else {
+            return refuse(.retentionFleetSnapshotStale, .blockedFleetCapability)
+        }
+        // Archived and unknown are both refusals, and deliberately by the same code: an archived
+        // project's chains are exactly what §7.3 preserves indefinitely, and an unknown one is a
+        // batch this caller could not complete. Neither is a project to reclaim bytes from.
+        guard policy.projectLifecycle == .active else {
+            return refuse(.retentionProjectLifecycleUnknown, .blockedLifecycle)
+        }
+        // The ex-replica rule stays blocked pending authoritative replica-set membership. The
+        // caller is asserting a fact no source in this build can confirm, so the pass declines
+        // rather than quietly demote the assertion to an ordinary full pass.
+        guard !retention.projectUnretained else {
+            return refuse(.retentionReplicaStateUnavailable, .blockedReplicaState)
+        }
+        return nil
+    }
+
+    /// What one pass may retire, and what it must leave standing.
+    private struct RetirementPlan {
+        /// Non-nil only when at least one root actually transitions, so a pass that changes
+        /// nothing writes nothing.
+        var ledger: HydrangeaRetentionLedger?
+        /// The heads committed with `ledger`. Retirement withdraws the same roots from the
+        /// current head's wire assertion in the transaction that makes them collectable.
+        var heads: [HydrangeaStreamKey: HydrangeaHead]?
+        var status: HydrangeaGCFullModeDetail.Status
+        var markedRoots = 0
+        var permanentRoots = 0
+        var segments = 0
+        var kProtected = 0
+    }
+
+    /// Re-derives retirement *structurally*, from checkpoint-segment coverage of K, rather than
+    /// trusting the recorded `retirementEligible` state. A root omitted from a head's assertion
+    /// because of staleness or a generation handover is indistinguishable from one deliberately
+    /// withdrawn, and reading that under-claim as consent would collect precisely what a member
+    /// promised to keep. Recognition of what a head retains is the *store's* rule
+    /// (`recognisedRetention`) everywhere, never the coordinator's prefetch predicate, which
+    /// deliberately answers nil for an explicit known-empty claim — a licence, not an absence.
+    private static func structuralRetirementPlan(
+        ledger: HydrangeaRetentionLedger?,
+        heads: [HydrangeaStreamKey: HydrangeaHead],
+        manifests: [String: (url: URL, manifest: HydrangeaManifest)],
+        policy: HydrangeaGCFullModePolicy
+    ) -> RetirementPlan {
+        // No ledger at all is the pre-Stage-2a store: no root can be retired because none was
+        // ever recorded. The unconditional orphan floor still runs; only retirement is off.
+        guard let ledger else {
+            return RetirementPlan(
+                ledger: nil, heads: nil, status: .blockedRetentionLedger)
+        }
+        var plan = RetirementPlan(ledger: nil, heads: nil, status: .ready)
+        var updated = ledger
+        var updatedHeads = heads
+        var changed = false
+        var sawGap = false
+        var sawUnrecognisedHead = false
+        var sawInactiveLifecycle = false
+        let k = policy.snapshotManifestsPerChain
+
+        for page in ledger.streams {
+            var stream = page
+            let head = heads[page.key]
+            let live = stream.ledger.filter { $0.state != .retired }
+            plan.markedRoots += live.count
+
+            // Permanent by rule, and therefore never counted against K either: `legacyPreserved`
+            // (nothing here can establish whether it was severed or lost), and any root from an
+            // owner generation the current head has left behind — that is another device's
+            // history, which this member's local bound has no standing to shorten. A page with no
+            // current head has neither a generation to compare nor a segment to measure, so all
+            // of its roots are permanent for this pass.
+            let inherentlyPermanent = live.filter { record in
+                record.state == .legacyPreserved
+                    || head.map { $0.ownerGeneration != record.root.ownerGeneration } ?? true
+            }.count
+            plan.permanentRoots += inherentlyPermanent
+
+            guard page.key.stream == .worktreeSnapshot, let head else {
+                // Full-mode retirement is defined only for a current worktree stream. Everything
+                // else on a legacy page stays permanent, including same-generation records that
+                // were not counted by the generation rule above.
+                plan.permanentRoots += live.count - inherentlyPermanent
+                continue
+            }
+            // Only the manifest author may shorten its assertion. Rewriting a peer-folded head at
+            // the same tuple would create permanently divergent head bytes across the fleet.
+            guard manifests[head.manifestID]?.manifest.ownerDeviceID == policy.localDeviceID else {
+                plan.permanentRoots += live.count - inherentlyPermanent
+                continue
+            }
+            // Archived and unknown sessions' reachable chains are never collected. The lifecycle
+            // comes from the policy's complete batch — it is never inferred from what happens to
+            // be live locally, because absence from a live-only view is not evidence of archival.
+            guard policy.lifecycle(ofSession: page.key.sessionID) == .active else {
+                sawInactiveLifecycle = true
+                plan.permanentRoots += live.count - inherentlyPermanent
+                continue
+            }
+            // Sticky and one-way: a writer that cannot speak retention has moved this stream, so
+            // this member can no longer establish what that writer keeps. The stream retires
+            // nothing this pass; the project's other streams are unaffected.
+            if stream.legacyWriterGap {
+                sawGap = true
+                plan.permanentRoots += live.count - inherentlyPermanent
+                continue
+            }
+            // Use the store's recognition rule, including its explicit-known-empty reading. The
+            // ledger is durable evidence of roots, but only a recognised current assertion can be
+            // rewritten transactionally to withdraw the roots structural coverage releases.
+            guard let recognised = recognisedRetention(head) else {
+                sawUnrecognisedHead = true
+                plan.permanentRoots += live.count - inherentlyPermanent
+                continue
+            }
+
+            plan.segments += 1
+            // Coverage, newest-to-oldest. The live segment's own manifests are restore points —
+            // §7.3 rule 1 bounds *manifests per chain*, not checkpoints — so a segment already
+            // holding K needs no prior boundary root at all. Otherwise boundary segments are
+            // taken newest-first until K is covered.
+            var visitedManifestIDs = Set<String>()
+            let covered = segmentManifestCount(
+                from: head.manifestID, manifests: manifests, cap: k,
+                visitedManifestIDs: &visitedManifestIDs)
+            var needed = max(0, k - covered)
+            plan.kProtected += min(covered, k)
+
+            // The boundary roots that may compete for the remaining K slots, newest first. The
+            // current head is not one of them, and neither is anything permanent.
+            let boundaries = stream.ledger.indices.filter { index in
+                let record = stream.ledger[index]
+                return (record.state == .active || record.state == .retirementEligible)
+                    && record.root.ownerGeneration == head.ownerGeneration
+                    && record.root.manifestID != head.manifestID
+            }.sorted { lhs, rhs in
+                let left = stream.ledger[lhs].root
+                let right = stream.ledger[rhs].root
+                return (right.snapshotSeq, right.manifestID) < (left.snapshotSeq, left.manifestID)
+            }
+            var retiredIDs = Set<String>()
+            for index in boundaries {
+                if needed > 0 {
+                    // A retained boundary is the tip of a parent-linked checkpoint segment. Keep
+                    // the whole newest segment when any of it is needed, and count its manifests
+                    // toward K; treating the root itself as one manifest over-retains whenever a
+                    // segment contains more than one snapshot.
+                    plan.segments += 1
+                    let coverage = segmentManifestCount(
+                        from: stream.ledger[index].root.manifestID,
+                        manifests: manifests,
+                        cap: needed,
+                        visitedManifestIDs: &visitedManifestIDs)
+                    needed -= coverage
+                    plan.kProtected += coverage
+                    continue
+                }
+                stream.ledger[index].state = .retired
+                retiredIDs.insert(stream.ledger[index].root.manifestID)
+                changed = true
+            }
+            if !retiredIDs.isEmpty {
+                // Keep the wire assertion and shadow ledger truthful in the same heads-first
+                // retirement transaction. Leaving a retired id advertised would make the next
+                // producer (or an old-writer rehydration) re-activate a root whose bytes this pass
+                // just freed.
+                let advertised = recognised.retainedRestoreRoots.filter {
+                    !retiredIDs.contains($0.manifestID)
+                }
+                stream.advertisedRoots = advertised.map(\.manifestID)
+                updatedHeads[page.key] = HydrangeaHead(
+                    key: head.key, manifestID: head.manifestID,
+                    ownerGeneration: head.ownerGeneration, snapshotSeq: head.snapshotSeq,
+                    keyMissing: head.keyMissing,
+                    retention: HydrangeaHeadRetention(
+                        v: recognised.v, retainedRestoreRoots: advertised))
+            }
+            updated.upsert(stream)
+        }
+
+        if changed {
+            plan.ledger = updated.normalized()
+            plan.heads = updatedHeads
+        }
+        if plan.segments > 0 && (sawGap || sawUnrecognisedHead || sawInactiveLifecycle) {
+            plan.status = .partiallyBlocked
+        } else if sawGap {
+            plan.status = .blockedLegacyWriterGap
+        } else if sawUnrecognisedHead {
+            plan.status = .blockedHeadVocabulary
+        } else if sawInactiveLifecycle {
+            plan.status = .blockedLifecycle
+        }
+        return plan
+    }
+
+    /// How many manifests one checkpoint segment holds — its tip, then back along
+    /// `parentManifest` to the parentless checkpoint that opened it. Capped at `cap` because the
+    /// only question K asks is how much of the remaining coverage this segment supplies, which
+    /// keeps every walk bounded by K rather than by the age of the chain.
+    private static func segmentManifestCount(
+        from headID: String,
+        manifests: [String: (url: URL, manifest: HydrangeaManifest)],
+        cap: Int,
+        visitedManifestIDs: inout Set<String>
+    ) -> Int {
+        var cursor: String? = headID
+        var count = 0
+        var walkedManifestIDs = Set<String>()
+        while let id = cursor, count < cap {
+            guard let entry = manifests[id] else { return count }
+            guard walkedManifestIDs.insert(id).inserted else { return count }
+            if visitedManifestIDs.insert(id).inserted { count += 1 }
+            cursor = entry.manifest.parentManifest
+        }
+        return count
     }
 
     // MARK: - Usage (spec §12 — what the Hydrangea Viewer reports)
@@ -901,29 +1262,49 @@ public actor HydrangeaShardStore {
         return ledger
     }
 
-    /// The Stage-2a write order, without exception: strict-loaded inputs, then the ledger, then
-    /// `heads.json`, then — only once *both* have landed — the in-memory caches. A crash between
-    /// the two files leaves a ledger pinning more than heads.json reaches, which every mode reads
-    /// as over-retention; the opposite order would leave a head whose severed predecessor no
-    /// ledger names, which is the one state that licenses deleting it.
+    private enum RetentionTransactionDirection {
+        case additive
+        case retirement
+    }
+
+    /// Direction-aware two-file retention transaction. Additive paths keep Stage 2a's
+    /// ledger-first order, so a tear can only over-pin. Retirement reverses the writes: the head
+    /// withdraws its assertion before the ledger marks those roots retired, so its tear can also
+    /// only over-pin. Caches publish only after both writes and are dropped after every failure.
     private func commitRetentionTransaction(
         heads: [HydrangeaStreamKey: HydrangeaHead],
         ledger: HydrangeaRetentionLedger?,
-        projectUUID: UUID
+        projectUUID: UUID,
+        direction: RetentionTransactionDirection = .additive
     ) throws {
-        if let ledger {
-            let normalized = ledger.normalized()
-            if try loadRetentionLedgerStrict(projectUUID) != normalized {
+        let normalizedLedger = ledger?.normalized()
+        func persistLedgerIfChanged() throws {
+            if let normalizedLedger,
+               try loadRetentionLedgerStrict(projectUUID) != normalizedLedger
+            {
                 let encoder = JSONEncoder()
                 encoder.outputFormatting = [.sortedKeys]
                 try Self.atomicWrite(
-                    try encoder.encode(normalized), to: retentionLedgerURL(projectUUID))
+                    try encoder.encode(normalizedLedger), to: retentionLedgerURL(projectUUID))
             }
         }
-        try persistHeads(heads, projectUUID: projectUUID)
-        // Publish only committed state. A failed atomic write leaves both disk and cache unchanged.
+        do {
+            switch direction {
+            case .additive:
+                try persistLedgerIfChanged()
+                try persistHeads(heads, projectUUID: projectUUID)
+            case .retirement:
+                try persistHeads(heads, projectUUID: projectUUID)
+                try persistLedgerIfChanged()
+            }
+        } catch {
+            headsCache[projectUUID] = nil
+            retentionLedgerCache[projectUUID] = nil
+            throw error
+        }
+        // Publish only committed state.
         headsCache[projectUUID] = heads
-        if let ledger { retentionLedgerCache[projectUUID] = ledger.normalized() }
+        if let normalizedLedger { retentionLedgerCache[projectUUID] = normalizedLedger }
     }
 
     /// A retention assertion this build understands. An unrecognised `v` is *unknown*, which is
@@ -1204,14 +1585,22 @@ public actor HydrangeaShardStore {
 }
 
 /// Stage-1 age floors plus compatibility inputs retained for existing callers and full-mode tests.
-/// The reachability planner intentionally ignores the first three fields; K/lifecycle/replica-set
-/// pruning remains capability-gated, and `.full` blocks before planning until that capability ships.
+/// The reachability planner intentionally ignores the first three fields in every mode: as of
+/// Stage 2b, `.full` takes K and lifecycle from `HydrangeaGCFullModePolicy` instead, and reads
+/// `projectUnretained` only to refuse.
 public struct HydrangeaRetention: Sendable {
-    /// Deferred full-mode input: K snapshot manifests per chain.
+    /// The single shipped K used by full-mode policy construction and restore-point discovery.
+    public static let defaultSnapshotManifestsPerChain = 8
+
+    /// Ignored by the planner. `.full` takes K from `HydrangeaGCFullModePolicy` so that the bound
+    /// arrives with the capability that authorizes applying it, not from an unauthenticated
+    /// per-call knob.
     public var snapshotManifestsPerChain: Int
-    /// Deferred full-mode input: sessions whose end-of-life grace expired.
+    /// Ignored: session lifecycle comes from the full-mode policy's complete batch, never from a
+    /// caller-supplied drop list.
     public var droppedSessionIDs: Set<String>
-    /// Deferred full-mode input: this member's replica-set grace expired.
+    /// Ignored by `reportOnly` and `orphanOnly`. Under `.full` it is a refusal, not an input —
+    /// the ex-replica rule stays blocked pending authoritative replica-set membership.
     public var projectUnretained: Bool
     /// Never delete a live blob younger than this (protects shards that landed before
     /// their manifest). Default 48 h.
@@ -1220,7 +1609,8 @@ public struct HydrangeaRetention: Sendable {
     public var quarantineMinAge: TimeInterval
 
     public init(
-        snapshotManifestsPerChain: Int = 8, droppedSessionIDs: Set<String> = [],
+        snapshotManifestsPerChain: Int = HydrangeaRetention.defaultSnapshotManifestsPerChain,
+        droppedSessionIDs: Set<String> = [],
         projectUnretained: Bool = false, sweepMinAge: TimeInterval = 48 * 3600,
         quarantineMinAge: TimeInterval = 14 * 24 * 3600
     ) {
@@ -1273,6 +1663,7 @@ public enum HydrangeaGarbageCollectionActivation {
 }
 
 public enum HydrangeaGCOutcome: String, Codable, Sendable, Equatable {
+    case unknown
     case completed
     case reportOnly
     case skippedBusy
@@ -1291,10 +1682,23 @@ public enum HydrangeaGCOutcome: String, Codable, Sendable, Equatable {
     /// precisely the loss the ledger exists to prevent, so the pass stops instead of reclaiming
     /// the rest of that segment around the hole.
     case blockedIncompleteRetainedRoot
+    /// `.full` was authorized by a policy this build cannot act on as written — an unsupported
+    /// retained-root vocabulary, an unsatisfiable K, an empty or internally inconsistent roster,
+    /// a stale fleet snapshot, a project whose lifecycle is not known-active, or a replica-set
+    /// assertion with no authoritative source.
+    /// Always zero deletions, and distinct from `blockedRetentionCapability`, which means only
+    /// that no policy was supplied at all (Stage 2b).
+    case blockedRetentionMetadata
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = Self(rawValue: raw) ?? .unknown
+    }
 }
 
 public struct HydrangeaGCBlockedReason: Codable, Sendable, Equatable {
     public enum Code: String, Codable, Sendable, Equatable {
+        case unknown
         case keyMissing
         case headsUnreadable
         case storeUnreadable
@@ -1304,6 +1708,29 @@ public struct HydrangeaGCBlockedReason: Codable, Sendable, Equatable {
         case retentionLedgerMissing
         case retentionLedgerUnreadable
         case incompleteRetainedRoot
+        /// Stage 2b: the policy's `retainedRootFormatVersion` is not the one this build writes.
+        case retentionFormatVersionUnsupported
+        /// Stage 2b: `snapshotManifestsPerChain` below 1 — a chain with no restore point.
+        case retentionCoverageUnsatisfiable
+        /// Stage 2b: `applicableDeviceIDs` is empty, so the capability gate names nobody.
+        case retentionFleetScopeEmpty
+        /// Stage 2b: `rosterDigest` does not name `applicableDeviceIDs` under the shared recipe.
+        case retentionFleetRosterDigestMismatch
+        /// Stage 2b: the one-pass fleet snapshot was carried beyond its 15-minute validity window.
+        case retentionFleetSnapshotStale
+        /// Stage 2b: the project's lifecycle is archived or unknown, not known-active.
+        case retentionProjectLifecycleUnknown
+        /// Stage 2b: `projectUnretained` was asserted, and replica-set membership has no
+        /// authoritative source in this build.
+        case retentionReplicaStateUnavailable
+        /// Stage 2b: the `.retired` transitions could not be committed, so the pass stops before
+        /// computing candidates against a licence that never reached disk.
+        case retentionTransitionFailed
+
+        public init(from decoder: Decoder) throws {
+            let raw = try decoder.singleValueContainer().decode(String.self)
+            self = Self(rawValue: raw) ?? .unknown
+        }
     }
 
     public var code: Code
@@ -1356,6 +1783,9 @@ public struct HydrangeaGCProjectReport: Codable, Sendable, Equatable {
     public var deletionFailures = 0
     public var deletionFailureSamples: [HydrangeaGCDeletionFailure] = []
     public var blockedReason: HydrangeaGCBlockedReason?
+    /// Present only for `.full` passes (Stage 2b), and additive: an older report decodes with it
+    /// nil, and `reportOnly`/`orphanOnly` never set it.
+    public var fullMode: HydrangeaGCFullModeDetail?
 
     public init(
         projectUUID: UUID,
@@ -1374,6 +1804,185 @@ public struct HydrangeaGCProjectReport: Codable, Sendable, Equatable {
 
 @available(*, deprecated, renamed: "HydrangeaGCProjectReport")
 public typealias HydrangeaGCReport = HydrangeaGCProjectReport
+
+// MARK: - Full-mode capability policy (spec §7.3 rule 1, Stage 2b)
+
+/// The capability that authorizes a `.full` pass. It is a *complete* statement, deliberately:
+/// the planner never infers a missing input, so a caller that cannot answer every field must
+/// not construct one at all and should leave the mode at `HydrangeaGarbageCollectionActivation`'s
+/// shipping value. Nothing here is durable state — it is one pass's authorization, snapshotted
+/// from a fleet view at `fleetSnapshotAt` and discarded when the pass returns.
+public struct HydrangeaGCFullModePolicy: Codable, Sendable, Equatable {
+    /// A pass runs moments after construction. Anything older is a carried capability, which the
+    /// full-mode design forbids even when its fleet happened not to change.
+    package static let fullModePolicyMaxAge: TimeInterval = 15 * 60
+
+    /// Mirrors the durability inventory's lifecycle vocabulary case for case. It is mirrored
+    /// rather than shared because the inventory type lives in the node layer, which the store
+    /// deliberately cannot see: the store is the same file in the monorepo and in the child
+    /// package, and the child's core module has no node dependency to import. Callers holding a
+    /// `HydrangeaRetentionProjectInventory.Lifecycle` map it across by raw value.
+    public enum Lifecycle: String, Codable, Sendable, Equatable {
+        case active
+        case archived
+        case unknown
+    }
+
+    /// One session's lifecycle as of `fleetSnapshotAt`. A session absent from the list is
+    /// `unknown`, never `active` — the batch is complete or the pass declines to plan for it.
+    public struct SessionLifecycle: Codable, Sendable, Equatable {
+        public var sessionID: String
+        public var lifecycle: Lifecycle
+
+        public init(sessionID: String, lifecycle: Lifecycle) {
+            self.sessionID = sessionID
+            self.lifecycle = lifecycle
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case sessionID, lifecycle
+        }
+    }
+
+    /// The retained-root vocabulary this policy was written against. Must be exactly
+    /// `HydrangeaHeadRetention.version` (1).
+    public var retainedRootFormatVersion: Int
+    /// When the fleet view this policy quotes was taken. The store refuses a policy carried beyond
+    /// ``fullModePolicyMaxAge``; the node still owns the authoritative fleet read itself.
+    public var fleetSnapshotAt: Date
+    /// An opaque digest of the roster the caller consulted, carried so a pass can be traced back
+    /// to the exact fleet view that authorized it.
+    public var rosterDigest: String
+    /// The devices this authorization covers. Empty is a vacuous gate and is refused.
+    public var applicableDeviceIDs: [String]
+    /// The author identity whose worktree heads this member is allowed to shorten.
+    public var localDeviceID: String
+    /// The project's lifecycle. Anything but `active` refuses the whole pass.
+    public var projectLifecycle: Lifecycle
+    /// Per-session lifecycles. A stream whose session is not known-active retires nothing.
+    public var sessionLifecycles: [SessionLifecycle]
+    /// K: the snapshot manifests per chain the pass must leave standing. Must be at least 1.
+    public var snapshotManifestsPerChain: Int
+
+    public init(
+        retainedRootFormatVersion: Int = HydrangeaHeadRetention.version,
+        fleetSnapshotAt: Date,
+        rosterDigest: String,
+        applicableDeviceIDs: [String],
+        localDeviceID: String,
+        projectLifecycle: Lifecycle,
+        sessionLifecycles: [SessionLifecycle] = [],
+        snapshotManifestsPerChain: Int = HydrangeaRetention.defaultSnapshotManifestsPerChain
+    ) {
+        self.retainedRootFormatVersion = retainedRootFormatVersion
+        self.fleetSnapshotAt = fleetSnapshotAt
+        self.rosterDigest = rosterDigest
+        self.applicableDeviceIDs = applicableDeviceIDs
+        self.localDeviceID = localDeviceID
+        self.projectLifecycle = projectLifecycle
+        self.sessionLifecycles = sessionLifecycles
+        self.snapshotManifestsPerChain = snapshotManifestsPerChain
+    }
+
+    /// A stream's session lifecycle. Both an unlisted session and a stream with no session id at
+    /// all answer `unknown`, which is what keeps every root on such a stream permanent.
+    public func lifecycle(ofSession sessionID: String?) -> Lifecycle {
+        guard let sessionID,
+              let entry = sessionLifecycles.first(where: { $0.sessionID == sessionID })
+        else { return .unknown }
+        return entry.lifecycle
+    }
+
+    /// Stable, order-independent digest of a roster. The helper owns sorting and deduplication so
+    /// callers cannot accidentally fork the recipe by satisfying an undocumented precondition.
+    package static func rosterDigest(for deviceIDs: [String]) -> String {
+        let sorted = Set(deviceIDs).sorted()
+        return HydrangeaCrypto.blobID(
+            Data(sorted.map { "\($0.utf8.count):\($0)" }.joined().utf8))
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case retainedRootFormatVersion, fleetSnapshotAt, rosterDigest, applicableDeviceIDs
+        case localDeviceID
+        case projectLifecycle, sessionLifecycles, snapshotManifestsPerChain
+    }
+}
+
+/// What a `.full` pass did with its authorization, and why it stopped where it did. Diagnostic
+/// only — nothing reads it back to decide anything — but it is the one place a `.full` pass
+/// explains itself, so it distinguishes the refusals that gate the *whole* project from the ones
+/// that merely gate part of it.
+public struct HydrangeaGCFullModeDetail: Codable, Sendable, Equatable {
+    /// The most restrictive condition the pass met.
+    ///
+    /// `blockedFleetCapability`, `blockedHeadVocabulary`, `blockedCheckpointCoverage`,
+    /// `blockedLifecycle` (project) and `blockedReplicaState` are *global* gates: the pass
+    /// deletes nothing at all and pairs with a `blocked…` outcome. Per-stream blockers use their
+    /// specific status only when they prevent every stream from planning; mixed passes use
+    /// `partiallyBlocked`. `blockedRetentionLedger` also becomes a global
+    /// `blockedRetentionMetadata` outcome when a retirement transaction fails.
+    public enum Status: String, Codable, Sendable, Equatable {
+        case unknown
+        case ready
+        case partiallyBlocked
+        case blockedFleetCapability
+        case blockedHeadVocabulary
+        case blockedRetentionLedger
+        case blockedLegacyWriterGap
+        case blockedCheckpointCoverage
+        case blockedLifecycle
+        case blockedReplicaState
+
+        public init(from decoder: Decoder) throws {
+            let raw = try decoder.singleValueContainer().decode(String.self)
+            self = Self(rawValue: raw) ?? .unknown
+        }
+    }
+
+    public var status: Status
+    public var formatVersion: Int?
+    public var fleetSnapshotAt: Date?
+    public var rosterDigest: String?
+    /// Current heads this pass marked from.
+    public var currentHeadRoots = 0
+    /// Non-retired ledger records at the start of the pass — the extra roots Stage 2a added.
+    public var retainedRestoreRoots = 0
+    /// Of those, the ones outside structural retirement for this pass: `legacyPreserved`, other
+    /// generations, archived/unknown sessions, and every root without an eligible worktree head.
+    public var permanentRoots = 0
+    /// Checkpoint segments actually examined: each eligible stream's head segment, plus every
+    /// boundary segment walked while filling that stream's remaining K coverage.
+    public var checkpointSegments = 0
+    /// Manifests the K rule required to stay: live-segment manifests counted toward K, plus the
+    /// retained boundary segments taken to make up the difference.
+    public var kProtectedManifests = 0
+    /// The part of the eligible set attributable to retirement — content that was reachable
+    /// before this pass and is not after. The remainder is what `orphanOnly` would also have found.
+    public var fullManifestFilesEligible = 0
+    public var fullManifestBytesEligible: UInt64 = 0
+    public var fullShardFilesEligible = 0
+    public var fullShardBytesEligible: UInt64 = 0
+
+    public init(
+        status: Status,
+        formatVersion: Int? = nil,
+        fleetSnapshotAt: Date? = nil,
+        rosterDigest: String? = nil
+    ) {
+        self.status = status
+        self.formatVersion = formatVersion
+        self.fleetSnapshotAt = fleetSnapshotAt
+        self.rosterDigest = rosterDigest
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case status, formatVersion, fleetSnapshotAt, rosterDigest
+        case currentHeadRoots, retainedRestoreRoots, permanentRoots, checkpointSegments
+        case kProtectedManifests
+        case fullManifestFilesEligible, fullManifestBytesEligible
+        case fullShardFilesEligible, fullShardBytesEligible
+    }
+}
 
 // MARK: - Retention shadow ledger (spec §10, Stage 2a)
 

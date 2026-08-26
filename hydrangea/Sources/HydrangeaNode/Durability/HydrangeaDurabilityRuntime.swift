@@ -109,8 +109,14 @@ protocol HydrangeaDurabilityRuntime: AnyObject, Sendable {
     ) async -> HydrangeaHead?
     func lockFold(projectUUID: UUID) async -> HydrangeaLockFold?
     func storeSnapshot(peers: [String]) async -> HydrangeaStoreSnapshot
+    /// - Parameter fullModePolicy: The Stage-2b capability authorizing a `.full` pass, or nil when
+    ///   the caller cannot vouch for the fleet. Spelled as a required argument rather than a
+    ///   defaulted one on purpose: a conformer or call site that silently omitted it would
+    ///   downgrade an authorized pass to an unauthorized one without anything failing, which is
+    ///   the fail-open shape the store's nil-policy refusal exists to prevent.
     func collectGarbage(
-        projectUUID: UUID, mode: HydrangeaGCMode, now: Date
+        projectUUID: UUID, mode: HydrangeaGCMode, now: Date,
+        fullModePolicy: HydrangeaGCFullModePolicy?
     ) async -> HydrangeaGCProjectReport
 }
 
