@@ -502,7 +502,10 @@ never poison the mesh. Required tests in §16.
 > repo's own `git gc` can reclaim snapshot objects, and nothing else. The shard store keeps
 > archived history restorable, and no GC mode collects head-reachable data: the shipped collector
 > is reachability-graph-based and fail-closed, with no session-lifecycle input at all. Read rules
-> 1, 3 and 4 as deferred design for a capability-gated `full` mode, not as shipped behavior.
+> 1, 3 and 4 as deferred design for a capability-gated `full` mode, not as shipped behavior. The
+> stage-2a slice recorded alongside it (same §7.4, 2026-08-25/26) adds the retained-restore-root
+> head vocabulary and local retention ledger that any such mode must honour before deleting
+> anything; it still deletes nothing itself.
 
 Run per project on the existing sweep cadence (piggyback the 60 s auto-archive timer,
 `AppStore.swift:6481-6493`, but a full GC pass at most hourly). Rules, in order:

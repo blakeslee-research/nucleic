@@ -293,9 +293,15 @@ actor ConnectionHandler {
         // as a gate, and the crypto floor stays down until the owner raises it deliberately.
         // A client that sends no `clientCaps` at all is a pre-mesh build, hence the v1 ceiling.
         let advertisesSealedV2 = hello.clientCaps?.canOpenSealedV2 ?? false
+        // Same evidence, same shape, for the retained-restore-roots capability: recorded here and
+        // folded through the one merge rule, never read as a gate in this slice.
+        let advertisesRetainedRestore =
+            hello.clientCaps?.canRestoreHydrangeaRetainedRootsV1 ?? false
         let peerObservation = PeerWireObservation(
             canOpenSealedV2At: advertisesSealedV2 ? now : nil,
             lastAdvertisedCanOpenSealedV2: advertisesSealedV2,
+            canRestoreHydrangeaRetainedRootsV1At: advertisesRetainedRestore ? now : nil,
+            lastAdvertisedCanRestoreHydrangeaRetainedRootsV1: advertisesRetainedRestore,
             maxDecodableWireDialect: hello.clientCaps?.maxDecodableWireDialect
                 ?? HydrangeaWireDialect.v1.rawValue,
             negotiatedWireDialect: hello.protocolVersion,

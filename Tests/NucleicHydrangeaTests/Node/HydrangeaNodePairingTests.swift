@@ -266,6 +266,15 @@ struct HydrangeaFleetGateSummaryTests {
         #expect(silent.replacingTransferEnabled(true).canOpenSealedV2)
         // The decode ceiling genuinely *is* the embedder's, and stays a pass-through.
         #expect(forced.maxDecodableWireDialect == silent.maxDecodableWireDialect)
+
+        // The retained-root capability is forced by the same overlay for the same reason, and its
+        // omission is *worse* than the sealed-v2 one: a host that honors pinned restore roots but
+        // advertises "retains nothing" invites a peer to collect exactly the manifests an
+        // older-generation restore needs, and there is no undo. Pinned on both doors.
+        #expect(overlaid.canRestoreHydrangeaRetainedRootsV1)
+        #expect(silent.canRestoreHydrangeaRetainedRootsV1 == false)  // honest-false default…
+        #expect(forced.canRestoreHydrangeaRetainedRootsV1)  // …true only on the node path.
+        #expect(silent.replacingTransferEnabled(true).canRestoreHydrangeaRetainedRootsV1)
     }
 
     private func device(

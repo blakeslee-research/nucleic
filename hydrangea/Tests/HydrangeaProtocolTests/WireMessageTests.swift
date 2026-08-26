@@ -562,6 +562,120 @@ import Testing
         #expect(row.canOpenSealedV2At == latestAt)      // …and forwards, it does move
     }
 
+    // MARK: Retained restore roots — the deletion gate (`canRestoreHydrangeaRetainedRootsV1`)
+
+    /// The capability rides both capability structs and **both dialects identically**, for the same
+    /// reason the sealed-v2 pair does: what it gates is whether a peer's garbage collector may
+    /// delete a segment an older-generation restore still needs, and that answer must not depend on
+    /// which dialect the connection happened to negotiate.
+    @Test func capabilitiesAdvertiseRetainedRootRestore() throws {
+        let hostCaps = WireCapabilities(
+            canModifyToolInput: true, allowAlwaysScopes: [],
+            canRestoreHydrangeaRetainedRootsV1: true)
+        let clientCaps = WireClientCapabilities(canRestoreHydrangeaRetainedRootsV1: true)
+        for dialect: HydrangeaWireDialect in [.v1, .v2] {
+            let host = try CBORDecoder().decode(
+                WireCapabilities.self, from: CBOREncoder(wireDialect: dialect).encode(hostCaps))
+            #expect(host.canRestoreHydrangeaRetainedRootsV1 == true)
+            let client = try CBORDecoder().decode(
+                WireClientCapabilities.self,
+                from: CBOREncoder(wireDialect: dialect).encode(clientCaps))
+            #expect(client.canRestoreHydrangeaRetainedRootsV1 == true)
+
+            // Present under this exact spelling on the wire, not merely reconstructible — the
+            // node overlays and the ABI corpus both name this string.
+            let encoder = ProtocolJSON.makeEncoder(wireDialect: dialect)
+            let hostText = String(decoding: try encoder.encode(hostCaps), as: UTF8.self)
+            #expect(hostText.contains("\"canRestoreHydrangeaRetainedRootsV1\":true"))
+            let clientText = String(decoding: try encoder.encode(clientCaps), as: UTF8.self)
+            #expect(clientText.contains("\"canRestoreHydrangeaRetainedRootsV1\":true"))
+        }
+    }
+
+    /// The default is `false` everywhere in the protocol module, and stays `false` through a round
+    /// trip. A protocol-only client (iOS, `nucleic-smoke`) links no restore path at all, so a
+    /// default of `true` anywhere here would have it attest a capability it does not have — and the
+    /// thing that attestation unlocks is deletion.
+    @Test func retainedRootRestoreDefaultsFalse() throws {
+        let hostCaps = WireCapabilities(canModifyToolInput: true, allowAlwaysScopes: [])
+        #expect(hostCaps.canRestoreHydrangeaRetainedRootsV1 == false)
+        #expect(try roundTrip(hostCaps).canRestoreHydrangeaRetainedRootsV1 == false)
+        let clientCaps = WireClientCapabilities()
+        #expect(clientCaps.canRestoreHydrangeaRetainedRootsV1 == false)
+        #expect(try roundTrip(clientCaps).canRestoreHydrangeaRetainedRootsV1 == false)
+    }
+
+    /// **The deployed-peer case.** Every peer in the field today omits the key, and absence must be
+    /// indistinguishable from an explicit `false` rather than throwing.
+    @Test func absentRetainedRootRestoreKeyDecodesFalse() throws {
+        struct PreGateCaps: Encodable {
+            let canModifyToolInput = true
+            let allowAlwaysScopes: [AlwaysScope] = []
+        }
+        let decoded = try CBORDecoder().decode(
+            WireCapabilities.self, from: CBOREncoder().encode(PreGateCaps()))
+        #expect(decoded.canRestoreHydrangeaRetainedRootsV1 == false)
+
+        // Same through JSON, which is the encoding the ABI corpus pins.
+        let json = Data(#"{"canModifyToolInput":true,"allowAlwaysScopes":[]}"#.utf8)
+        let fromJSON = try ProtocolJSON.makeDecoder().decode(WireCapabilities.self, from: json)
+        #expect(fromJSON.canRestoreHydrangeaRetainedRootsV1 == false)
+
+        struct PreGateClientCaps: Encodable { let canSyncRoster = true }
+        let client = try CBORDecoder().decode(
+            WireClientCapabilities.self, from: CBOREncoder().encode(PreGateClientCaps()))
+        #expect(client.canRestoreHydrangeaRetainedRootsV1 == false)
+    }
+
+    /// The restore capability records exactly like the sealed-v2 one: sticky confirmation through
+    /// the *same* merge path, a live flag that shows the regression, and a recency guard so a
+    /// late-delivered older handshake cannot rewind either. Two independently written merge rules
+    /// is how the same fleet ends up with two different answers on two different Macs.
+    @Test func retainedRootObservationIsStickyAcrossRegression() {
+        let confirmedAt = Date(timeIntervalSince1970: 1_700_000_000)
+        var row = PeerWireObservation()
+        row.merge(PeerWireObservation(
+            lastAdvertisedCanRestoreHydrangeaRetainedRootsV1: true, observedAt: confirmedAt))
+        #expect(row.canRestoreHydrangeaRetainedRootsV1At == confirmedAt)
+        #expect(row.lastAdvertisedCanRestoreHydrangeaRetainedRootsV1)
+        // Independent of the sealed-v2 pair — this handshake said nothing about that one.
+        #expect(row.canOpenSealedV2At == nil)
+
+        // The peer rolls back to a build with no retention-aware collector.
+        let laterAt = confirmedAt.addingTimeInterval(3600)
+        row.merge(PeerWireObservation(
+            lastAdvertisedCanRestoreHydrangeaRetainedRootsV1: false, observedAt: laterAt))
+        #expect(row.canRestoreHydrangeaRetainedRootsV1At == confirmedAt)  // retained, not cleared
+        #expect(row.lastAdvertisedCanRestoreHydrangeaRetainedRootsV1 == false)
+        #expect(row.observedAt == laterAt)
+
+        // A late-delivered *older* affirmative does not un-do the newer regression…
+        row.merge(PeerWireObservation(
+            lastAdvertisedCanRestoreHydrangeaRetainedRootsV1: true, observedAt: confirmedAt))
+        #expect(row.lastAdvertisedCanRestoreHydrangeaRetainedRootsV1 == false)
+        #expect(row.canRestoreHydrangeaRetainedRootsV1At == confirmedAt)
+
+        // …and a genuinely newer one writes through, so an upgrade is seen as an upgrade.
+        let latestAt = laterAt.addingTimeInterval(3600)
+        row.merge(PeerWireObservation(
+            lastAdvertisedCanRestoreHydrangeaRetainedRootsV1: true, observedAt: latestAt))
+        #expect(row.lastAdvertisedCanRestoreHydrangeaRetainedRootsV1)
+        #expect(row.canRestoreHydrangeaRetainedRootsV1At == latestAt)
+    }
+
+    /// A `PairedDevice` record written before these fields existed must still decode — the whole
+    /// point of the durable observation is that it survives restarts, so a decode failure here
+    /// would lose the fleet's history rather than merely miss a field.
+    @Test func persistedObservationDecodesWithoutRetainedRootFields() throws {
+        let legacy = Data(#"""
+            {"lastAdvertisedCanOpenSealedV2":true,"maxDecodableWireDialect":2}
+            """#.utf8)
+        let decoded = try JSONDecoder().decode(PeerWireObservation.self, from: legacy)
+        #expect(decoded.lastAdvertisedCanOpenSealedV2)
+        #expect(decoded.canRestoreHydrangeaRetainedRootsV1At == nil)
+        #expect(decoded.lastAdvertisedCanRestoreHydrangeaRetainedRootsV1 == false)
+    }
+
     // MARK: Mesh P5 — session transfer
 
     private var transferOffer: TransferOffer {

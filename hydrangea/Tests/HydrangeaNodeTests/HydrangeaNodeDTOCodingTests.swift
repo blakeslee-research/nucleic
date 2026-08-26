@@ -4,6 +4,50 @@ import HydrangeaProtocol
 import HydrangeaCore
 @testable import HydrangeaNode
 
+func distinctDiagnosticsSummaryStoreSnapshot() -> HydrangeaStoreSnapshot {
+    let projectIDs = [
+        UUID(uuidString: "11111111-1111-1111-1111-111111111111")!,
+        UUID(uuidString: "22222222-2222-2222-2222-222222222222")!,
+        UUID(uuidString: "33333333-3333-3333-3333-333333333333")!,
+        UUID(uuidString: "44444444-4444-4444-4444-444444444444")!,
+    ]
+    func head(_ index: Int, keyMissing: Bool) -> HydrangeaHead {
+        HydrangeaHead(
+            key: HydrangeaStreamKey(
+                projectUUID: projectIDs[index],
+                stream: .history,
+                sessionID: "session-\(index)"),
+            manifestID: "manifest-\(index)",
+            ownerGeneration: 1,
+            snapshotSeq: UInt64(index + 1),
+            keyMissing: keyMissing)
+    }
+    return HydrangeaStoreSnapshot(
+        projects: [
+            .init(
+                uuid: projectIDs[0],
+                usage: .init(shardCount: 0, quarantinedCount: 1),
+                heads: [head(0, keyMissing: true)]),
+            .init(
+                uuid: projectIDs[1],
+                usage: .init(shardCount: 2, quarantinedCount: 2),
+                heads: [head(1, keyMissing: true)]),
+            .init(
+                uuid: projectIDs[2],
+                usage: .init(shardCount: 5, quarantinedCount: 3),
+                heads: [head(2, keyMissing: true)]),
+            .init(
+                uuid: projectIDs[3],
+                usage: .init(shardCount: 10, quarantinedCount: 5),
+                heads: [head(3, keyMissing: false)]),
+        ],
+        blocked: [
+            .init(uuid: projectIDs[0], reason: "blocked-1"),
+            .init(uuid: projectIDs[1], reason: "blocked-2"),
+        ],
+        peers: [])
+}
+
 @Suite("HydrangeaNode DTO coding")
 struct HydrangeaNodeDTOCodingTests {
     private let instant = Date(timeIntervalSince1970: 1_704_164_645)
@@ -89,7 +133,7 @@ struct HydrangeaNodeDTOCodingTests {
 
         try expectCoding(
             pairedDevice,
-            pinned: #"{"addresses":{"lanHint":"studio.local:9443","relayRoomID":"room-1","tailnet":"100.64.0.1","updatedAt":"2024-01-02T03:04:05Z"},"capabilities":{"canHost":true,"canRunAgents":true},"deviceID":"device-1","kind":"mac","label":"Travel Mac","lastSeenAt":"2024-01-02T03:05:05Z","pairedAt":"2024-01-02T03:04:05Z","pushToken":"push-token","relayMembershipToken":"relay-token","relayURL":"https://relay.example.test","scope":"control","staticPublicKey":"AQID","wireObservation":{"canOpenSealedV2At":"2024-01-02T03:04:05Z","channel":"canary","lastAdvertisedCanOpenSealedV2":true,"maxDecodableWireDialect":2,"negotiatedWireDialect":1,"observedAt":"2024-01-02T03:05:05Z"}}"#)
+            pinned: #"{"addresses":{"lanHint":"studio.local:9443","relayRoomID":"room-1","tailnet":"100.64.0.1","updatedAt":"2024-01-02T03:04:05Z"},"capabilities":{"canHost":true,"canRunAgents":true},"deviceID":"device-1","kind":"mac","label":"Travel Mac","lastSeenAt":"2024-01-02T03:05:05Z","pairedAt":"2024-01-02T03:04:05Z","pushToken":"push-token","relayMembershipToken":"relay-token","relayURL":"https://relay.example.test","scope":"control","staticPublicKey":"AQID","wireObservation":{"canOpenSealedV2At":"2024-01-02T03:04:05Z","channel":"canary","lastAdvertisedCanOpenSealedV2":true,"lastAdvertisedCanRestoreHydrangeaRetainedRootsV1":false,"maxDecodableWireDialect":2,"negotiatedWireDialect":1,"observedAt":"2024-01-02T03:05:05Z"}}"#)
     }
 
     @Test func diagnosticDTOsHavePinnedStableJSON() throws {
@@ -125,7 +169,7 @@ struct HydrangeaNodeDTOCodingTests {
             pairedDevices: [])
         try expectCoding(
             diagnostics,
-            pinned: #"{"activeTransports":["lan"],"enabledTransports":["lan","relay"],"fleetGate":{"byChannel":[],"cryptoFloor":{"applicable":0,"confirmed":0,"regressed":[],"unattested":[]},"decodeGate":{"applicable":0,"confirmed":0,"regressed":[],"unattested":[]},"unknownChannel":0},"lastError":{"code":"transportFailed","message":"relay unavailable"},"pairedDevices":[],"state":"running","transportRows":[{"changedAt":"2024-01-02T03:04:05Z","loginURL":"https://login.example.test","message":"retrying","state":"degraded","transport":"relay"}]}"#)
+            pinned: #"{"activeTransports":["lan"],"enabledTransports":["lan","relay"],"fleetGate":{"byChannel":[],"cryptoFloor":{"applicable":0,"confirmed":0,"regressed":[],"unattested":[]},"decodeGate":{"applicable":0,"confirmed":0,"regressed":[],"unattested":[]},"retainedRestoreRoots":{"applicable":0,"confirmed":0,"regressed":[],"unattested":[]},"unknownChannel":0},"lastError":{"code":"transportFailed","message":"relay unavailable"},"pairedDevices":[],"state":"running","transportRows":[{"changedAt":"2024-01-02T03:04:05Z","loginURL":"https://login.example.test","message":"retrying","state":"degraded","transport":"relay"}]}"#)
 
         try expectCoding(
             HydrangeaNode.Event.inboundPairingClosed(
@@ -175,6 +219,49 @@ struct HydrangeaNodeDTOCodingTests {
                 blocked: [.init(uuid: requestID, reason: "shallow clone")],
                 peers: [.init(deviceID: "peer-1", reported: true, caughtUp: 1, behind: 0)]),
             pinned: #"{"blocked":[{"reason":"shallow clone","uuid":"11111111-2222-3333-4444-555555555555"}],"peers":[{"behind":0,"caughtUp":1,"deviceID":"peer-1","reported":true}],"projects":[{"heads":[{"key":{"projectUUID":"11111111-2222-3333-4444-555555555555","sessionID":"session-1","stream":"history"},"keyMissing":false,"manifestID":"manifest-1","ownerGeneration":2,"snapshotSeq":3}],"usage":{"bytes":4,"manifestCount":2,"quarantinedCount":3,"shardCount":1},"uuid":"11111111-2222-3333-4444-555555555555"}]}"#)
+    }
+
+    @Test func promotedDiagnosticsDTOsHavePinnedStableJSON() throws {
+        try expectCoding(
+            MeshStatus(
+                state: .running,
+                enabledTransports: [.relay, .lan],
+                activeTransports: [.lan],
+                transportRows: [],
+                connectedPeerCount: 2,
+                totalPeerCount: 3,
+                connectedControllerCount: 1,
+                pairedDeviceCount: 4),
+            pinned: #"{"activeTransports":["lan"],"connectedControllerCount":1,"connectedPeerCount":2,"enabledTransports":["lan","relay"],"pairedDeviceCount":4,"state":"running","totalPeerCount":3,"transportRows":[]}"#)
+
+        try expectCoding(
+            TransferDiagnostic(
+                transferID: "transfer-1",
+                sessionID: SessionID(rawValue: "session-1"),
+                direction: .outbound,
+                peerDeviceID: "peer-1",
+                status: .awaitingReady,
+                createdAt: instant,
+                updatedAt: instant.addingTimeInterval(60)),
+            pinned: #"{"createdAt":"2024-01-02T03:04:05Z","direction":"outbound","peerDeviceID":"peer-1","sessionID":"session-1","status":"awaitingReady","transferID":"transfer-1","updatedAt":"2024-01-02T03:05:05Z"}"#)
+
+        try expectCoding(
+            HydrangeaHealthSummary(
+                meshState: .running,
+                activeTransports: [.relay, .lan],
+                connectedPeerCount: 2,
+                totalPeerCount: 3,
+                connectedControllerCount: 1,
+                pairedDeviceCount: 4,
+                blockedProjectCount: 5,
+                missingKeyProjectCount: 6,
+                quarantinedItemCount: 7,
+                storeAvailable: true,
+                isStoreEmpty: false,
+                emptyProjectCount: 8,
+                projectCount: 9,
+                shardCount: 10),
+            pinned: #"{"activeTransports":["lan","relay"],"blockedProjectCount":5,"connectedControllerCount":1,"connectedPeerCount":2,"emptyProjectCount":8,"isStoreEmpty":false,"meshState":"running","missingKeyProjectCount":6,"pairedDeviceCount":4,"projectCount":9,"quarantinedItemCount":7,"shardCount":10,"storeAvailable":true,"totalPeerCount":3}"#)
     }
 
     @Test func garbageCollectionDiagnosticsRoundTripInDeterministicProjectOrder() throws {
@@ -374,7 +461,7 @@ struct HydrangeaNodeDTOCodingTests {
             releaseChannel: .canary)
         try expectCoding(
             snapshot,
-            pinned: #"{"capabilities":{"allowAlwaysScopes":["session"],"canAcknowledgeDispatch":false,"canBrokerAgentLogin":false,"canCast":false,"canCreateProjects":false,"canDelegateIntelligence":false,"canDirectConnect":false,"canFetchDiff":false,"canListPeers":false,"canMarkSessionDone":false,"canMintPairingCode":false,"canModifyToolInput":true,"canOpenSealedV2":false,"canPushLiveActivity":false,"canPushToStartLiveActivity":false,"canReceiveForegroundState":false,"canReceiveSealedCredentials":false,"canReceiveSessionTransfer":false,"canResolveProcessStall":false,"canRevokeCredentials":false,"canRouteIntelligence":false,"canServeCarbon":false,"canStartChatDirect":false,"canStreamComposer":false,"canSyncRoster":false,"canSyncSettings":false,"canSyncTranscripts":false,"canTransferOnRequest":false,"canUpdateAddresses":false,"maxDecodableWireDialect":2},"hostInfo":{"hostID":"host-1","hostName":"Studio"},"hostKind":"mac","intelligenceCatalog":{"defaultLevel":3,"levels":[],"orchestraAvailable":false,"orchestraBlurb":"","orchestraDisplayName":"Orchestra","routes":[]},"modelCatalog":{"effortDisplayNames":{},"fallbackEffort":"high","fallbackModel":"","groups":[],"orchestraRequiresControlNote":"Requires Nucleic Control","orchestraSentinel":"orchestra"},"releaseChannel":"canary"}"#)
+            pinned: #"{"capabilities":{"allowAlwaysScopes":["session"],"canAcknowledgeDispatch":false,"canBrokerAgentLogin":false,"canCast":false,"canCreateProjects":false,"canDelegateIntelligence":false,"canDirectConnect":false,"canFetchDiff":false,"canListPeers":false,"canMarkSessionDone":false,"canMintPairingCode":false,"canModifyToolInput":true,"canOpenSealedV2":false,"canPushLiveActivity":false,"canPushToStartLiveActivity":false,"canReceiveForegroundState":false,"canReceiveSealedCredentials":false,"canReceiveSessionTransfer":false,"canResolveProcessStall":false,"canRestoreHydrangeaRetainedRootsV1":false,"canRevokeCredentials":false,"canRouteIntelligence":false,"canServeCarbon":false,"canStartChatDirect":false,"canStreamComposer":false,"canSyncRoster":false,"canSyncSettings":false,"canSyncTranscripts":false,"canTransferOnRequest":false,"canUpdateAddresses":false,"maxDecodableWireDialect":2},"hostInfo":{"hostID":"host-1","hostName":"Studio"},"hostKind":"mac","intelligenceCatalog":{"defaultLevel":3,"levels":[],"orchestraAvailable":false,"orchestraBlurb":"","orchestraDisplayName":"Orchestra","routes":[]},"modelCatalog":{"effortDisplayNames":{},"fallbackEffort":"high","fallbackModel":"","groups":[],"orchestraRequiresControlNote":"Requires Nucleic Control","orchestraSentinel":"orchestra"},"releaseChannel":"canary"}"#)
 
         try expectCoding(
             HydrangeaTranscriptBatch(header: nil, revertEpoch: 4, events: []),
@@ -570,6 +657,21 @@ struct HydrangeaNodeDTOCodingTests {
             HydrangeaServerDiagnostics.self, from: Data(text.utf8))
         #expect(round == diagnostics)
         #expect(round.fleetGate == gate)
+    }
+
+    /// The retained-restore-roots gate is exported, so its encoding is an artifact contract and is
+    /// pinned whole — top level *and* the per-channel row, since the two are separate stored
+    /// properties and a builder wired up in only one of them would still round-trip cleanly.
+    @Test func fleetGateSummaryPinsRetainedRestoreRootsGate() throws {
+        let attested = device("mac-a", kind: .mac, observation: PeerWireObservation(
+            canOpenSealedV2At: instant, lastAdvertisedCanOpenSealedV2: true,
+            canRestoreHydrangeaRetainedRootsV1At: instant,
+            lastAdvertisedCanRestoreHydrangeaRetainedRootsV1: true,
+            maxDecodableWireDialect: 2, channel: .release, observedAt: instant))
+        let full = #"{"applicable":1,"confirmed":1,"oldestConfirmation":"2024-01-02T03:04:05Z","regressed":[],"unattested":[]}"#
+        try expectCoding(
+            HydrangeaFleetGateSummary(pairedDevices: [attested]),
+            pinned: #"{"byChannel":[{"channel":"release","cryptoFloor":\#(full),"decodeGate":\#(full),"retainedRestoreRoots":\#(full)}],"cryptoFloor":\#(full),"decodeGate":\#(full),"retainedRestoreRoots":\#(full),"unknownChannel":0}"#)
     }
 
     private func device(

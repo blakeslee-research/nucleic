@@ -922,11 +922,718 @@ struct HydrangeaShardStoreTests {
         let root = try tempRoot()
         let store = makeStore(root: root)
         let ref = try await putShard(store, payload: "evict me")
+        _ = try await store.ensureRetentionLedger(project: projectUUID)
+        #expect(await store.retentionLedger(project: projectUUID) != nil)
         try await store.evict(project: projectUUID)
         #expect(await store.shard(id: ref.id, projectUUID: projectUUID) == nil)
+        #expect(await store.retentionLedger(project: projectUUID) == nil)
         #expect(
             !FileManager.default.fileExists(
                 atPath: root.appendingPathComponent(projectUUID.uuidString).path))
+    }
+
+    // MARK: - Retention shadow ledger (§10, Stage 2a)
+
+    private func retentionLedgerURL(root: URL) -> URL {
+        root.appendingPathComponent(projectUUID.uuidString, isDirectory: true)
+            .appendingPathComponent("retention-roots.json")
+    }
+
+    private func headsURL(root: URL) -> URL {
+        root.appendingPathComponent(projectUUID.uuidString, isDirectory: true)
+            .appendingPathComponent("heads.json")
+    }
+
+    /// The head a checkpoint writes: the manifest's own head plus the assertion that it severed
+    /// `roots` and still keeps them reachable.
+    private func checkpointHead(
+        _ head: HydrangeaHead, retaining roots: [HydrangeaRetainedRestoreRoot]
+    ) -> HydrangeaHead {
+        HydrangeaHead(
+            key: head.key, manifestID: head.manifestID, ownerGeneration: head.ownerGeneration,
+            snapshotSeq: head.snapshotSeq, keyMissing: head.keyMissing,
+            retention: HydrangeaHeadRetention(retainedRestoreRoots: roots))
+    }
+
+    private func retainedRoot(
+        _ head: HydrangeaHead, successor: String
+    ) -> HydrangeaRetainedRestoreRoot {
+        HydrangeaRetainedRestoreRoot(
+            manifestID: head.manifestID, ownerGeneration: head.ownerGeneration,
+            snapshotSeq: head.snapshotSeq, successorCheckpointManifestID: successor)
+    }
+
+    /// A two-manifest chain plus a parentless checkpoint that severs it, with the checkpoint's
+    /// retention naming the displaced head. Returns everything a retention test needs to assert on.
+    private func makeCheckpointedStore(root: URL) async throws -> (
+        store: HydrangeaShardStore, oldTip: String, oldBase: String, checkpoint: String,
+        shards: [HydrangeaManifest.ShardRef], head: HydrangeaHead
+    ) {
+        let store = makeStore(root: root)
+        let baseShard = try await putShard(store, payload: "severed base")
+        let (baseID, _) = try await putManifest(
+            store, stream: .worktreeSnapshot, sessionID: "s1", gen: 1, seq: 1,
+            shards: [baseShard])
+        let tipShard = try await putShard(store, payload: "severed tip")
+        let (tipID, tipManifest) = try await putManifest(
+            store, stream: .worktreeSnapshot, sessionID: "s1", gen: 1, seq: 2, parent: baseID,
+            shards: [tipShard])
+        try await store.advanceHead(tipManifest.head(manifestID: tipID))
+
+        let checkpointShard = try await putShard(store, payload: "checkpoint payload")
+        let (checkpointID, checkpointManifest) = try await putManifest(
+            store, stream: .worktreeSnapshot, sessionID: "s1", gen: 1, seq: 3,
+            shards: [checkpointShard])
+        let head = checkpointHead(
+            checkpointManifest.head(manifestID: checkpointID),
+            retaining: [retainedRoot(tipManifest.head(manifestID: tipID), successor: checkpointID)])
+        try await store.advanceHeadWithRetention(head)
+        return (
+            store, tipID, baseID, checkpointID, [baseShard, tipShard, checkpointShard], head
+        )
+    }
+
+    @Test func retentionCheckpointWritesBothFilesAndRecordsTheSeveredRoot() async throws {
+        let root = try tempRoot()
+        let made = try await makeCheckpointedStore(root: root)
+
+        let ledger = try #require(await made.store.retentionLedger(project: projectUUID))
+        let stream = try #require(ledger[made.head.key])
+        #expect(ledger.v == HydrangeaRetentionLedger.version)
+        #expect(stream.advertisedRoots == [made.oldTip])
+        #expect(stream.ledger.map(\.root.manifestID) == [made.oldTip])
+        #expect(stream.ledger.allSatisfy { $0.state == .active })
+        #expect(stream.head?.matches(made.head) == true)
+        #expect(!stream.legacyWriterGap)
+
+        // Both files are durable, and the head kept the assertion it was written with.
+        #expect(FileManager.default.fileExists(atPath: retentionLedgerURL(root: root).path))
+        let reopened = makeStore(root: root)
+        let heads = await reopened.heads(projectUUID: projectUUID)
+        #expect(heads[made.head.key]?.retention?.retainedRestoreRoots.map(\.manifestID)
+            == [made.oldTip])
+        #expect(await reopened.retentionLedger(project: projectUUID) == ledger)
+    }
+
+    @Test func retentionBearingAdvancePropagatesAdoptionFailureButLegacyAdvanceStillCommits()
+        async throws
+    {
+        let root = try tempRoot()
+        let store = makeStore(root: root)
+        let firstShard = try await putShard(store, payload: "first live worktree")
+        let (firstID, firstManifest) = try await putManifest(
+            store, stream: .worktreeSnapshot, sessionID: "s1", gen: 1, seq: 1,
+            shards: [firstShard])
+        try await store.advanceHead(firstManifest.head(manifestID: firstID))
+
+        let rotShard = try await putShard(store, payload: "orphan that bit-rots")
+        let (rotID, _) = try await putManifest(
+            store, stream: .history, sessionID: "orphan", gen: 1, seq: 1,
+            shards: [rotShard])
+        try Data("bit-rotted manifest".utf8).write(
+            to: blobURL(root: root, kind: "manifests", id: rotID))
+
+        let secondShard = try await putShard(store, payload: "retention-bearing advance")
+        let (secondID, secondManifest) = try await putManifest(
+            store, stream: .worktreeSnapshot, sessionID: "s1", gen: 1, seq: 2,
+            parent: firstID, shards: [secondShard])
+        let retained = HydrangeaHead(
+            key: secondManifest.head(manifestID: secondID).key, manifestID: secondID,
+            ownerGeneration: 1, snapshotSeq: 2,
+            retention: HydrangeaHeadRetention(retainedRestoreRoots: []))
+        let headsBefore = try Data(contentsOf: headsURL(root: root))
+
+        await #expect(throws: (any Error).self) {
+            try await store.advanceHead(retained)
+        }
+        #expect(try Data(contentsOf: headsURL(root: root)) == headsBefore)
+        #expect(!FileManager.default.fileExists(atPath: retentionLedgerURL(root: root).path))
+        #expect(await store.heads(projectUUID: projectUUID)[retained.key]?.manifestID == firstID)
+
+        let thirdShard = try await putShard(store, payload: "legacy advance")
+        let (thirdID, thirdManifest) = try await putManifest(
+            store, stream: .worktreeSnapshot, sessionID: "s1", gen: 1, seq: 3,
+            parent: secondID, shards: [thirdShard])
+        let legacy = thirdManifest.head(manifestID: thirdID)
+        try await store.advanceHead(legacy)
+        #expect(await store.heads(projectUUID: projectUUID)[legacy.key] == legacy)
+        #expect(!FileManager.default.fileExists(atPath: retentionLedgerURL(root: root).path))
+    }
+
+    @Test func retentionCheckpointRefusesAHeadWithNoAssertion() async throws {
+        let store = makeStore(root: try tempRoot())
+        let bare = HydrangeaHead(
+            key: .init(projectUUID: projectUUID, stream: .worktreeSnapshot, sessionID: "s1"),
+            manifestID: String(repeating: "a", count: 64), ownerGeneration: 1, snapshotSeq: 1)
+        await #expect(throws: (any Error).self) {
+            try await store.advanceHeadWithRetention(bare)
+        }
+        // An unrecognised vocabulary is *unknown*, not empty, so it is refused just the same.
+        let futureDialect = HydrangeaHead(
+            key: bare.key, manifestID: bare.manifestID, ownerGeneration: 1, snapshotSeq: 1,
+            retention: HydrangeaHeadRetention(v: 99, retainedRestoreRoots: []))
+        await #expect(throws: (any Error).self) {
+            try await store.advanceHeadWithRetention(futureDialect)
+        }
+        #expect(await store.retentionLedger(project: projectUUID) == nil)
+    }
+
+    /// The head *is* the licence, because it is the only part of a checkpoint another member ever
+    /// sees. A checkpoint that pins the segment it severs in this member's ledger alone leaves
+    /// every mirror free to reclaim it, so the transaction is refused rather than committed as a
+    /// private promise.
+    @Test func retentionCheckpointRefusesAnAssertionThatOmitsTheRootItSevers() async throws {
+        let root = try tempRoot()
+        let made = try await makeCheckpointedStore(root: root)
+        let nextShard = try await putShard(made.store, payload: "second checkpoint")
+        let (nextID, nextManifest) = try await putManifest(
+            made.store, stream: .worktreeSnapshot, sessionID: "s1", gen: 1, seq: 4,
+            shards: [nextShard])
+        let ledgerBefore = try #require(await made.store.retentionLedger(project: projectUUID))
+
+        // Carries the first severed root forward, but says nothing about the head it displaces.
+        await #expect(throws: (any Error).self) {
+            try await made.store.advanceHeadWithRetention(
+                checkpointHead(
+                    nextManifest.head(manifestID: nextID),
+                    retaining: [HydrangeaRetainedRestoreRoot(
+                        manifestID: made.oldTip, ownerGeneration: 1, snapshotSeq: 2,
+                        successorCheckpointManifestID: made.checkpoint)]))
+        }
+        // Nothing advanced and nothing was recorded: a refused transaction leaves no trace.
+        #expect(await made.store.heads(projectUUID: projectUUID)[made.head.key] == made.head)
+        #expect(await made.store.retentionLedger(project: projectUUID) == ledgerBefore)
+    }
+
+    /// A root with no provenance — never recorded here, never advertised by the head being
+    /// displaced — is a promise this member could not serve and would nonetheless have gossiped as
+    /// its own. Naming the severed root correctly in the same assertion buys the rest of it
+    /// nothing.
+    @Test func retentionCheckpointRefusesADeclaredRootItHasNeverHeardOf() async throws {
+        let root = try tempRoot()
+        let made = try await makeCheckpointedStore(root: root)
+        let nextShard = try await putShard(made.store, payload: "second checkpoint")
+        let (nextID, nextManifest) = try await putManifest(
+            made.store, stream: .worktreeSnapshot, sessionID: "s1", gen: 1, seq: 4,
+            shards: [nextShard])
+        let ledgerBefore = try #require(await made.store.retentionLedger(project: projectUUID))
+        let stranger = String(repeating: "d", count: 64)
+
+        await #expect(throws: (any Error).self) {
+            try await made.store.advanceHeadWithRetention(
+                checkpointHead(
+                    nextManifest.head(manifestID: nextID),
+                    retaining: [
+                        retainedRoot(made.head, successor: nextID),
+                        HydrangeaRetainedRestoreRoot(
+                            manifestID: stranger, ownerGeneration: 1, snapshotSeq: 3,
+                            successorCheckpointManifestID: nextID),
+                    ]))
+        }
+        #expect(await made.store.heads(projectUUID: projectUUID)[made.head.key] == made.head)
+        #expect(await made.store.retentionLedger(project: projectUUID) == ledgerBefore)
+    }
+
+    /// The retirement lifecycle, which nothing but advertisement can start: a later head that
+    /// stops naming a root has withdrawn the licence that pinned it, and one that names it again
+    /// restores it. `advertisedRoots` is the head's declared set exactly — never a superset
+    /// assembled locally, or what this member gossips and what it records would disagree about
+    /// what it was asked to keep.
+    @Test func aLaterHeadThatOmitsARootMakesItRetirementEligible() async throws {
+        let root = try tempRoot()
+        let made = try await makeCheckpointedStore(root: root)
+        let carried = HydrangeaRetainedRestoreRoot(
+            manifestID: made.oldTip, ownerGeneration: 1, snapshotSeq: 2,
+            successorCheckpointManifestID: made.checkpoint)
+
+        // Checkpoint 2 carries the first root forward *and* names the head it severs.
+        let secondShard = try await putShard(made.store, payload: "second checkpoint")
+        let (secondID, secondManifest) = try await putManifest(
+            made.store, stream: .worktreeSnapshot, sessionID: "s1", gen: 1, seq: 4,
+            shards: [secondShard])
+        let second = try await made.store.advanceHeadWithRetention(
+            checkpointHead(
+                secondManifest.head(manifestID: secondID),
+                retaining: [carried, retainedRoot(made.head, successor: secondID)]))
+        #expect(second.advertisedRoots == [made.oldTip, made.checkpoint])
+        #expect(second.ledger.allSatisfy { $0.state == .active })
+
+        // Checkpoint 3 drops both of them, keeping only what it severs itself.
+        let thirdShard = try await putShard(made.store, payload: "third checkpoint")
+        let (thirdID, thirdManifest) = try await putManifest(
+            made.store, stream: .worktreeSnapshot, sessionID: "s1", gen: 1, seq: 5,
+            shards: [thirdShard])
+        let third = try await made.store.advanceHeadWithRetention(
+            checkpointHead(
+                thirdManifest.head(manifestID: thirdID),
+                retaining: [
+                    retainedRoot(secondManifest.head(manifestID: secondID), successor: thirdID)
+                ]))
+        #expect(third.advertisedRoots == [secondID])
+        #expect(third.ledger.first { $0.root.manifestID == made.oldTip }?.state
+            == .retirementEligible)
+        #expect(third.ledger.first { $0.root.manifestID == made.checkpoint }?.state
+            == .retirementEligible)
+        #expect(third.ledger.first { $0.root.manifestID == secondID }?.state == .active)
+
+        // Eligible is not collectable: Stage 2a still marks it, so nothing became a candidate.
+        try backdateFiles(in: root, to: Date().addingTimeInterval(-3600))
+        let report = await made.store.collectGarbage(
+            project: projectUUID, policy: HydrangeaRetention(sweepMinAge: 0), mode: .orphanOnly)
+        #expect(report.outcome == .completed)
+        #expect(report.manifestFilesRemoved == 0)
+        #expect(report.shardFilesRemoved == 0)
+
+        // Naming it again is newer evidence than the omission was.
+        let fourthShard = try await putShard(made.store, payload: "fourth checkpoint")
+        let (fourthID, fourthManifest) = try await putManifest(
+            made.store, stream: .worktreeSnapshot, sessionID: "s1", gen: 1, seq: 6,
+            shards: [fourthShard])
+        let fourth = try await made.store.advanceHeadWithRetention(
+            checkpointHead(
+                fourthManifest.head(manifestID: fourthID),
+                retaining: [
+                    carried,
+                    retainedRoot(thirdManifest.head(manifestID: thirdID), successor: fourthID),
+                ]))
+        #expect(fourth.advertisedRoots == [made.oldTip, thirdID])
+        #expect(fourth.ledger.first { $0.root.manifestID == made.oldTip }?.state == .active)
+        #expect(fourth.ledger.first { $0.root.manifestID == made.checkpoint }?.state
+            == .retirementEligible)
+    }
+
+    /// Adoption's permanent pins sit outside the lifecycle entirely: no head ever asked for a
+    /// `legacyPreserved` root, so no head's omission can withdraw it either.
+    @Test func omissionNeverMovesALegacyPreservedRoot() async throws {
+        let root = try tempRoot()
+        let store = makeStore(root: root)
+        let strandedShard = try await putShard(store, payload: "legacy stranded")
+        let (strandedID, _) = try await putManifest(
+            store, stream: .worktreeSnapshot, sessionID: "s1", gen: 1, seq: 1,
+            shards: [strandedShard])
+        // A build with no retention vocabulary severed the chain: the head is parentless.
+        let liveShard = try await putShard(store, payload: "post-severance head")
+        let (liveID, liveManifest) = try await putManifest(
+            store, stream: .worktreeSnapshot, sessionID: "s1", gen: 1, seq: 2,
+            shards: [liveShard])
+        let live = liveManifest.head(manifestID: liveID)
+        try await store.advanceHead(live)
+        let adopted = try await store.ensureRetentionLedger(project: projectUUID)
+        #expect(adopted[live.key]?.ledger.map(\.state) == [.legacyPreserved])
+
+        let nextShard = try await putShard(store, payload: "first real checkpoint")
+        let (nextID, nextManifest) = try await putManifest(
+            store, stream: .worktreeSnapshot, sessionID: "s1", gen: 1, seq: 3,
+            shards: [nextShard])
+        let page = try await store.advanceHeadWithRetention(
+            checkpointHead(
+                nextManifest.head(manifestID: nextID),
+                retaining: [retainedRoot(live, successor: nextID)]))
+
+        #expect(page.advertisedRoots == [liveID])
+        #expect(page.ledger.first { $0.root.manifestID == strandedID }?.state == .legacyPreserved)
+        #expect(page.ledger.first { $0.root.manifestID == liveID }?.state == .active)
+    }
+
+    /// A ledger this build cannot read is *unknown roots*, and unknown roots license nothing:
+    /// every mode stops, and nothing on disk is touched.
+    @Test func unreadableRetentionLedgerBlocksEveryModeWithZeroDeletions() async throws {
+        let corpus: [(name: String, json: String)] = [
+            ("malformed", "{not-json"),
+            ("unknownVersion", #"{"v":99,"streams":[]}"#),
+            (
+                "duplicateStreamKey",
+                """
+                {"v":1,"streams":[\
+                {"key":{"projectUUID":"0B1C2D3E-4F50-6172-8394-A5B6C7D8E9F0",\
+                "stream":"history","sessionID":"s1"},"advertisedRoots":[],"ledger":[],\
+                "legacyWriterGap":false},\
+                {"key":{"projectUUID":"0B1C2D3E-4F50-6172-8394-A5B6C7D8E9F0",\
+                "stream":"history","sessionID":"s1"},"advertisedRoots":[],"ledger":[],\
+                "legacyWriterGap":false}]}
+                """
+            ),
+            (
+                "duplicateRoot",
+                """
+                {"v":1,"streams":[\
+                {"key":{"projectUUID":"0B1C2D3E-4F50-6172-8394-A5B6C7D8E9F0",\
+                "stream":"history","sessionID":"s1"},"advertisedRoots":[],"ledger":[\
+                {"root":{"manifestID":"dup","ownerGeneration":1,"snapshotSeq":1,\
+                "successorCheckpointManifestID":"c"},"state":"active"},\
+                {"root":{"manifestID":"dup","ownerGeneration":1,"snapshotSeq":2,\
+                "successorCheckpointManifestID":"c"},"state":"active"}],\
+                "legacyWriterGap":false}]}
+                """
+            ),
+            (
+                "unknownRootState",
+                """
+                {"v":1,"streams":[\
+                {"key":{"projectUUID":"0B1C2D3E-4F50-6172-8394-A5B6C7D8E9F0",\
+                "stream":"history","sessionID":"s1"},"advertisedRoots":[],"ledger":[\
+                {"root":{"manifestID":"r1","ownerGeneration":1,"snapshotSeq":1,\
+                "successorCheckpointManifestID":"c"},"state":"someFutureState"}],\
+                "legacyWriterGap":false}]}
+                """
+            ),
+            (
+                "foreignProject",
+                """
+                {"v":1,"streams":[\
+                {"key":{"projectUUID":"11111111-2222-3333-4444-555555555555",\
+                "stream":"history","sessionID":"s1"},"advertisedRoots":[],"ledger":[],\
+                "legacyWriterGap":false}]}
+                """
+            ),
+        ]
+
+        for entry in corpus {
+            let root = try tempRoot()
+            let store = makeStore(root: root)
+            let orphanShard = try await putShard(store, payload: "orphan under \(entry.name)")
+            let (orphanID, _) = try await putManifest(
+                store, stream: .history, sessionID: "orphan", gen: 1, seq: 1,
+                shards: [orphanShard])
+            try Data(entry.json.utf8).write(to: retentionLedgerURL(root: root))
+            try backdateFiles(in: root, to: Date().addingTimeInterval(-3600))
+
+            for mode in [HydrangeaGCMode.reportOnly, .orphanOnly] {
+                let report = await store.collectGarbage(
+                    project: projectUUID, policy: HydrangeaRetention(sweepMinAge: 0), mode: mode)
+                #expect(
+                    report.outcome == .blockedRetentionLedgerUnreadable,
+                    "\(entry.name) in \(mode)")
+                #expect(report.blockedReason == .init(code: .retentionLedgerUnreadable))
+                #expect(report.manifestFilesRemoved == 0)
+                #expect(report.shardFilesRemoved == 0)
+            }
+            #expect(await store.manifestBlob(id: orphanID, projectUUID: projectUUID) != nil)
+            #expect(await store.shard(id: orphanShard.id, projectUUID: projectUUID) != nil)
+            // The corrupt file is evidence, not garbage: nothing rewrote or removed it.
+            #expect(try Data(contentsOf: retentionLedgerURL(root: root))
+                == Data(entry.json.utf8))
+        }
+    }
+
+    @Test func missingRetentionLedgerBehindARetentionHeadBlocksEveryMode() async throws {
+        let root = try tempRoot()
+        let writer = makeStore(root: root)
+        let shard = try await putShard(writer, payload: "must survive impossible transaction")
+        let (id, manifest) = try await putManifest(
+            writer, stream: .worktreeSnapshot, sessionID: "s1", gen: 1, seq: 1,
+            shards: [shard])
+        let head = HydrangeaHead(
+            key: manifest.head(manifestID: id).key, manifestID: id,
+            ownerGeneration: 1, snapshotSeq: 1,
+            retention: HydrangeaHeadRetention(retainedRestoreRoots: []))
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        try encoder.encode([head]).write(to: headsURL(root: root), options: .atomic)
+        try backdateFiles(in: root, to: Date().addingTimeInterval(-3600))
+
+        let store = makeStore(root: root)
+        for mode in [HydrangeaGCMode.reportOnly, .orphanOnly] {
+            let report = await store.collectGarbage(
+                project: projectUUID, policy: HydrangeaRetention(sweepMinAge: 0), mode: mode)
+            #expect(report.outcome == .blockedRetentionLedgerMissing)
+            #expect(report.blockedReason == .init(code: .retentionLedgerMissing))
+            #expect(report.manifestFilesRemoved == 0)
+            #expect(report.shardFilesRemoved == 0)
+        }
+        #expect(await store.manifestBlob(id: id, projectUUID: projectUUID) != nil)
+        #expect(await store.shard(id: shard.id, projectUUID: projectUUID) != nil)
+    }
+
+    @Test func strictLedgerReaderAllowsTheSameRootInDifferentStreams() async throws {
+        let root = try tempRoot()
+        let projectDir = root.appendingPathComponent(projectUUID.uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: projectDir, withIntermediateDirectories: true)
+        let rootID = String(repeating: "a", count: 64)
+        let pinned = HydrangeaRetainedRestoreRoot(
+            manifestID: rootID, ownerGeneration: 1, snapshotSeq: 1,
+            successorCheckpointManifestID: "checkpoint")
+        let pages = ["s1", "s2"].map { sessionID in
+            HydrangeaRetentionStreamLedger(
+                key: .init(
+                    projectUUID: projectUUID, stream: .worktreeSnapshot,
+                    sessionID: sessionID),
+                advertisedRoots: [rootID],
+                ledger: [.init(root: pinned, state: .active)])
+        }
+        let encoded = try JSONEncoder().encode(HydrangeaRetentionLedger(streams: pages))
+        try encoded.write(to: retentionLedgerURL(root: root), options: .atomic)
+
+        let loaded = try #require(
+            try await makeStore(root: root).readRetentionLedger(project: projectUUID))
+        #expect(loaded.streams.count == 2)
+        #expect(loaded.streams.allSatisfy { $0.ledger.map(\.root.manifestID) == [rootID] })
+    }
+
+    /// The whole point of the ledger: a root it declares — and everything that root reaches — is
+    /// no longer a candidate, while a genuine orphan is still reclaimed around it.
+    @Test func declaredRootsAndTheirClosuresAreNeverCandidates() async throws {
+        let root = try tempRoot()
+        let made = try await makeCheckpointedStore(root: root)
+        let orphanShard = try await putShard(made.store, payload: "genuinely unreachable")
+        let (orphanID, _) = try await putManifest(
+            made.store, stream: .history, sessionID: "orphan", gen: 1, seq: 1,
+            shards: [orphanShard])
+        try backdateFiles(in: root, to: Date().addingTimeInterval(-3600))
+
+        let report = await made.store.collectGarbage(
+            project: projectUUID, policy: HydrangeaRetention(sweepMinAge: 0), mode: .orphanOnly)
+
+        #expect(report.outcome == .completed)
+        // The severed tip *and* its parent survive: retention marks a root's whole closure.
+        for id in [made.oldTip, made.oldBase, made.checkpoint] {
+            #expect(await made.store.manifestBlob(id: id, projectUUID: projectUUID) != nil)
+        }
+        for shard in made.shards {
+            #expect(await made.store.shard(id: shard.id, projectUUID: projectUUID) != nil)
+        }
+        #expect(await made.store.manifestBlob(id: orphanID, projectUUID: projectUUID) == nil)
+        #expect(await made.store.shard(id: orphanShard.id, projectUUID: projectUUID) == nil)
+    }
+
+    /// A root the ledger swears it keeps, whose graph has a hole, is the loss Stage 2a exists to
+    /// prevent — so the pass stops instead of reclaiming the rest of that segment. The hole is
+    /// punched under a *real* pinned root: a fabricated one can no longer be recorded at all, now
+    /// that the checkpoint seam refuses roots it has no provenance for.
+    @Test func incompleteRetainedRootBlocksTheWholeProject() async throws {
+        let root = try tempRoot()
+        let made = try await makeCheckpointedStore(root: root)
+        let orphanShard = try await putShard(made.store, payload: "must survive blocked pass")
+        try FileManager.default.removeItem(
+            at: blobURL(root: root, kind: "manifests", id: made.oldTip))
+        try backdateFiles(in: root, to: Date().addingTimeInterval(-3600))
+
+        let report = await made.store.collectGarbage(
+            project: projectUUID, policy: HydrangeaRetention(sweepMinAge: 0), mode: .orphanOnly)
+
+        #expect(report.outcome == .blockedIncompleteRetainedRoot)
+        #expect(report.blockedReason
+            == .init(code: .incompleteRetainedRoot, manifestID: made.oldTip))
+        #expect(report.shardFilesRemoved == 0)
+        #expect(await made.store.shard(id: orphanShard.id, projectUUID: projectUUID) != nil)
+    }
+
+    /// A store that has never checkpointed has no ledger, and plans exactly the Stage-1 pass:
+    /// same head closure kept, same orphan reclaimed, no ledger conjured into existence by GC.
+    @Test func storesWithoutALedgerPlanTheStageOneCandidateSet() async throws {
+        let root = try tempRoot()
+        let store = makeStore(root: root)
+        let liveShard = try await putShard(store, payload: "reachable")
+        let (liveID, liveManifest) = try await putManifest(
+            store, stream: .history, sessionID: "s1", gen: 1, seq: 1, shards: [liveShard])
+        try await store.advanceHead(liveManifest.head(manifestID: liveID))
+        let orphanShard = try await putShard(store, payload: "unreachable")
+        let (orphanID, _) = try await putManifest(
+            store, stream: .history, sessionID: "orphan", gen: 1, seq: 1, shards: [orphanShard])
+        try backdateFiles(in: root, to: Date().addingTimeInterval(-3600))
+
+        let report = await store.collectGarbage(
+            project: projectUUID, policy: HydrangeaRetention(sweepMinAge: 0), mode: .orphanOnly)
+
+        #expect(report.outcome == .completed)
+        #expect(report.manifestFilesRemoved == 1)
+        #expect(await store.manifestBlob(id: liveID, projectUUID: projectUUID) != nil)
+        #expect(await store.shard(id: liveShard.id, projectUUID: projectUUID) != nil)
+        #expect(await store.manifestBlob(id: orphanID, projectUUID: projectUUID) == nil)
+        #expect(await store.shard(id: orphanShard.id, projectUUID: projectUUID) == nil)
+        // GC neither creates nor mutates a ledger — a reporting pass has no side effects at all.
+        #expect(await store.retentionLedger(project: projectUUID) == nil)
+        #expect(!FileManager.default.fileExists(atPath: retentionLedgerURL(root: root).path))
+    }
+
+    /// Ledger first, heads second, caches last. A crash between the two files must leave the
+    /// store retaining *more* than its heads reach — never a head whose severed root is unnamed.
+    @Test func failedHeadWriteLeavesOverRetentionAndPublishesNoCache() async throws {
+        let root = try tempRoot()
+        let writer = HydrangeaHeadsWriteProbe()
+        let store = HydrangeaShardStore(
+            root: root,
+            keyProvider: { [key] _ in key },
+            writeHeads: { try writer.write($0, to: $1) })
+        let firstShard = try await putShard(store, payload: "committed head")
+        let (firstID, firstManifest) = try await putManifest(
+            store, stream: .worktreeSnapshot, sessionID: "s1", gen: 1, seq: 1,
+            shards: [firstShard])
+        let first = firstManifest.head(manifestID: firstID)
+        let key0 = first.key
+        try await store.advanceHead(first)
+        let durableBefore = try Data(
+            contentsOf: root.appendingPathComponent(projectUUID.uuidString)
+                .appendingPathComponent("heads.json"))
+
+        let secondShard = try await putShard(store, payload: "severing checkpoint")
+        let (secondID, secondManifest) = try await putManifest(
+            store, stream: .worktreeSnapshot, sessionID: "s1", gen: 1, seq: 2,
+            shards: [secondShard])
+        let checkpoint = checkpointHead(
+            secondManifest.head(manifestID: secondID),
+            retaining: [retainedRoot(first, successor: secondID)])
+        writer.failNextWrite()
+        await #expect(throws: (any Error).self) {
+            try await store.advanceHeadWithRetention(checkpoint)
+        }
+
+        // heads.json is untouched and the cache still answers the committed head...
+        #expect(try Data(
+            contentsOf: root.appendingPathComponent(projectUUID.uuidString)
+                .appendingPathComponent("heads.json")) == durableBefore)
+        #expect(await store.heads(projectUUID: projectUUID)[key0]?.manifestID == first.manifestID)
+        // ...while the ledger already pins the root the failed checkpoint would have severed.
+        let ledger = try #require(await store.retentionLedger(project: projectUUID))
+        #expect(ledger[key0]?.ledger.map(\.root.manifestID) == [first.manifestID])
+    }
+
+    /// An old writer that round-trips `heads.json` drops the retention key it does not know.
+    /// Same head, so the ledger is still true and may be put back verbatim.
+    @Test func oldWriterRoundTripDropIsRehydratedFromTheLedger() async throws {
+        let root = try tempRoot()
+        let made = try await makeCheckpointedStore(root: root)
+        let headsURL = root.appendingPathComponent(projectUUID.uuidString)
+            .appendingPathComponent("heads.json")
+        let stripped = HydrangeaHead(
+            key: made.head.key, manifestID: made.head.manifestID,
+            ownerGeneration: made.head.ownerGeneration, snapshotSeq: made.head.snapshotSeq)
+        try JSONEncoder().encode([stripped]).write(to: headsURL)
+
+        let reopened = makeStore(root: root)
+        let reconciled = try #require(await reopened.reconcileRetentionLedger(project: projectUUID))
+
+        #expect(reconciled[made.head.key]?.legacyWriterGap == false)
+        #expect(await reopened.heads(projectUUID: projectUUID)[made.head.key]?
+            .retention?.retainedRestoreRoots.map(\.manifestID) == [made.oldTip])
+        // Durable, not just cached.
+        #expect(try JSONDecoder().decode([HydrangeaHead].self, from: Data(contentsOf: headsURL))
+            .first?.retention?.retainedRestoreRoots.map(\.manifestID) == [made.oldTip])
+    }
+
+    @Test func anEmptyLedgerAdvertisementNeverRehydratesAnExplicitEmptyAssertion() {
+        let page = HydrangeaRetentionStreamLedger(
+            key: .init(
+                projectUUID: projectUUID, stream: .worktreeSnapshot, sessionID: "s1"))
+        #expect(page.rehydratedRetention() == nil)
+    }
+
+    /// A *newer* bare head is a writer that cannot speak retention moving the stream on. What it
+    /// keeps is unknowable, so the stream is flagged permanently — and never read as "keeps
+    /// nothing": every recorded root stays marked.
+    @Test func newerBareHeadSetsStickyLegacyWriterGapAndKeepsEveryRoot() async throws {
+        let root = try tempRoot()
+        let made = try await makeCheckpointedStore(root: root)
+        let bareAdvance = HydrangeaHead(
+            key: made.head.key, manifestID: String(repeating: "9", count: 64),
+            ownerGeneration: 1, snapshotSeq: 9)
+        try await made.store.advanceHead(bareAdvance)
+
+        let ledger = try #require(await made.store.retentionLedger(project: projectUUID))
+        let stream = try #require(ledger[made.head.key])
+        #expect(stream.legacyWriterGap)
+        #expect(stream.ledger.map(\.root.manifestID) == [made.oldTip])
+        #expect(stream.head?.matches(bareAdvance) == true)
+        // Sticky: reconciling again, and re-dropping the field, never clears it or rehydrates.
+        let reopened = makeStore(root: root)
+        let reconciled = try #require(await reopened.reconcileRetentionLedger(project: projectUUID))
+        #expect(reconciled[made.head.key]?.legacyWriterGap == true)
+        #expect(await reopened.heads(projectUUID: projectUUID)[made.head.key]?.retention == nil)
+    }
+
+    @Test func duplicateRootsInOneFoldAreDroppedAndRaiseTheWriterGap() async throws {
+        let root = try tempRoot()
+        let made = try await makeCheckpointedStore(root: root)
+        let nextShard = try await putShard(made.store, payload: "peer duplicate")
+        let (nextID, nextManifest) = try await putManifest(
+            made.store, stream: .worktreeSnapshot, sessionID: "s1", gen: 1, seq: 4,
+            parent: made.checkpoint, shards: [nextShard])
+        let declared = HydrangeaRetainedRestoreRoot(
+            manifestID: made.oldTip, ownerGeneration: 1, snapshotSeq: 2,
+            successorCheckpointManifestID: made.checkpoint)
+        let duplicated = HydrangeaHead(
+            key: nextManifest.head(manifestID: nextID).key, manifestID: nextID,
+            ownerGeneration: 1, snapshotSeq: 4,
+            retention: HydrangeaHeadRetention(retainedRestoreRoots: [declared, declared]))
+
+        try await made.store.advanceHead(duplicated)
+
+        let stored = try #require(await made.store.heads(projectUUID: projectUUID)[duplicated.key])
+        #expect(stored.retention?.retainedRestoreRoots == [declared])
+        let ledger = try #require(
+            try await makeStore(root: root).readRetentionLedger(project: projectUUID))
+        let page = try #require(ledger[duplicated.key])
+        #expect(page.legacyWriterGap)
+        #expect(page.advertisedRoots == [made.oldTip])
+        #expect(page.ledger.filter { $0.root.manifestID == made.oldTip }.count == 1)
+    }
+
+    /// First ledger for a store that predates the vocabulary: the maximal tip of every segment
+    /// the heads no longer reach is pinned permanently, its ancestors ride along in its closure,
+    /// and running adoption twice changes nothing.
+    @Test func legacyAdoptionPreservesDisconnectedTipsIdempotently() async throws {
+        let root = try tempRoot()
+        let store = makeStore(root: root)
+        let baseShard = try await putShard(store, payload: "legacy base")
+        let (baseID, _) = try await putManifest(
+            store, stream: .worktreeSnapshot, sessionID: "s1", gen: 1, seq: 1,
+            shards: [baseShard])
+        let tipShard = try await putShard(store, payload: "legacy tip")
+        let (tipID, _) = try await putManifest(
+            store, stream: .worktreeSnapshot, sessionID: "s1", gen: 1, seq: 2, parent: baseID,
+            shards: [tipShard])
+        // A build with no retention vocabulary severed the chain: the head is parentless.
+        let liveShard = try await putShard(store, payload: "post-severance head")
+        let (liveID, liveManifest) = try await putManifest(
+            store, stream: .worktreeSnapshot, sessionID: "s1", gen: 1, seq: 3,
+            shards: [liveShard])
+        try await store.advanceHead(liveManifest.head(manifestID: liveID))
+
+        let adopted = try await store.ensureRetentionLedger(project: projectUUID)
+        let stream = try #require(adopted[liveManifest.head(manifestID: liveID).key])
+        // Only the tip is recorded — its parent is reached through it, not pinned separately.
+        #expect(stream.ledger.map(\.root.manifestID) == [tipID])
+        #expect(stream.ledger.allSatisfy { $0.state == .legacyPreserved })
+        // A legacy tip is kept, never advertised: this member cannot claim it was asked to.
+        #expect(stream.advertisedRoots.isEmpty)
+
+        let again = try await store.ensureRetentionLedger(project: projectUUID)
+        #expect(again == adopted)
+
+        try backdateFiles(in: root, to: Date().addingTimeInterval(-3600))
+        let report = await store.collectGarbage(
+            project: projectUUID, policy: HydrangeaRetention(sweepMinAge: 0), mode: .orphanOnly)
+        #expect(report.outcome == .completed)
+        for id in [baseID, tipID, liveID] {
+            #expect(await store.manifestBlob(id: id, projectUUID: projectUUID) != nil)
+        }
+        for shard in [baseShard, tipShard, liveShard] {
+            #expect(await store.shard(id: shard.id, projectUUID: projectUUID) != nil)
+        }
+    }
+
+    /// An audit that cannot decode every manifest cannot enumerate what a severance left behind,
+    /// so it writes no ledger at all — an incomplete one would under-retain forever, while none
+    /// only means the next pass tries again.
+    @Test func legacyAdoptionWritesNoLedgerWhenTheAuditCannotComplete() async throws {
+        let root = try tempRoot()
+        let store = makeStore(root: root)
+        let liveShard = try await putShard(store, payload: "reachable")
+        let (liveID, liveManifest) = try await putManifest(
+            store, stream: .worktreeSnapshot, sessionID: "s1", gen: 1, seq: 1,
+            shards: [liveShard])
+        try await store.advanceHead(liveManifest.head(manifestID: liveID))
+        let strandedShard = try await putShard(store, payload: "stranded")
+        let (strandedID, _) = try await putManifest(
+            store, stream: .history, sessionID: "s2", gen: 1, seq: 1, shards: [strandedShard])
+        try Data("truncated".utf8).write(
+            to: blobURL(root: root, kind: "manifests", id: strandedID))
+
+        await #expect(throws: (any Error).self) {
+            try await store.ensureRetentionLedger(project: projectUUID)
+        }
+        #expect(!FileManager.default.fileExists(atPath: retentionLedgerURL(root: root).path))
+        #expect(await store.retentionLedger(project: projectUUID) == nil)
     }
 }
 

@@ -541,7 +541,15 @@ extension WireCapabilities {
             // compiles cleanly and silently advertises `false` for it on the entire node path.
             // Both behaviours are pinned by `nodeCapabilityOverlayForcesSealedV2Advertisement`.
             canOpenSealedV2: true,
-            maxDecodableWireDialect: maxDecodableWireDialect)
+            maxDecodableWireDialect: maxDecodableWireDialect,
+            // Forced for the same reason, and the only other field in this overlay that is.
+            // `canRestoreHydrangeaRetainedRootsV1` is likewise a fact about the binary serving
+            // this Welcome: this module links the retained-root machinery, so a head's
+            // `retention` roots are honored on every node path. Asking the embedder to assert it
+            // has a worse failure mode than the sealed-v2 one — a forgotten literal here
+            // advertises "retains nothing" from a host that does retain, and the peer that
+            // believes it collects manifests an older-generation restore needs, with no undo.
+            canRestoreHydrangeaRetainedRootsV1: true)
     }
 }
 

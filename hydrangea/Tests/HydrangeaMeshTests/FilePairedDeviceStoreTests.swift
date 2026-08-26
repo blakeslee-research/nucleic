@@ -45,6 +45,8 @@ import HydrangeaProtocol
         var device = device("mac-1")
         device.wireObservation = PeerWireObservation(
             canOpenSealedV2At: observedAt, lastAdvertisedCanOpenSealedV2: true,
+            canRestoreHydrangeaRetainedRootsV1At: observedAt,
+            lastAdvertisedCanRestoreHydrangeaRetainedRootsV1: true,
             maxDecodableWireDialect: HydrangeaWireDialect.v2.rawValue,
             negotiatedWireDialect: HydrangeaWireDialect.v1.rawValue,
             channel: .canary, observedAt: observedAt)
@@ -55,6 +57,12 @@ import HydrangeaProtocol
         let reopened = await FilePairedDeviceStore(url: url).device("mac-1")
         #expect(reopened?.wireObservation?.canOpenSealedV2At == observedAt)
         #expect(reopened?.wireObservation?.lastAdvertisedCanOpenSealedV2 == true)
+        // The retention capability is durable for the same reason and by the same path: what a
+        // deletion gate needs to know is whether a device *has been seen* honoring pinned restore
+        // roots, and the device most likely to be missed is the one that is off today.
+        #expect(reopened?.wireObservation?.canRestoreHydrangeaRetainedRootsV1At == observedAt)
+        #expect(
+            reopened?.wireObservation?.lastAdvertisedCanRestoreHydrangeaRetainedRootsV1 == true)
         #expect(reopened?.wireObservation?.maxDecodableWireDialect == 2)
         #expect(reopened?.wireObservation?.negotiatedWireDialect == 1)
         #expect(reopened?.wireObservation?.channel == .canary)
@@ -82,6 +90,55 @@ import HydrangeaProtocol
         let loaded = await FilePairedDeviceStore(url: url).device("iphone-1")
         #expect(loaded != nil)
         #expect(loaded?.wireObservation == nil)
+    }
+
+    /// The same forward-compatibility question one level down: a store file written *after* the
+    /// fleet gate shipped but *before* the retention capability did carries a `wireObservation`
+    /// with only the sealed-v2 keys. That record must load as "retention never observed" rather
+    /// than throwing — a throw degrades the whole store to empty and unpairs the fleet.
+    ///
+    /// And the regression shape has to survive the round trip intact, because it is the only
+    /// reading persistence can get *wrong in the dangerous direction*: a peer that rolled back to
+    /// a build with no restore path stops advertising, and the pair (sticky date kept,
+    /// last-advertised `false`) is what distinguishes "confirmed, then regressed" from
+    /// "confirmed". Collapse the two on disk and a deletion gate reads a regressed peer as safe.
+    @Test func retainedRootsObservationSurvivesLegacyRecordsAndRegression() async throws {
+        let url = tempURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+        // Hand-written: a payload from the build between the two slices, which today's encoder
+        // can no longer produce.
+        let key = Data(repeating: 0xAB, count: 32).base64EncodedString()
+        let legacy = """
+        [{"deviceID":"mac-1","label":"Mac","staticPublicKey":"\(key)",\
+        "scope":"control","pairedAt":1700000000,\
+        "wireObservation":{"canOpenSealedV2At":1700000900,\
+        "lastAdvertisedCanOpenSealedV2":true,"maxDecodableWireDialect":2}}]
+        """
+        try Data(legacy.utf8).write(to: url)
+
+        let loaded = await FilePairedDeviceStore(url: url).device("mac-1")
+        let observation = try #require(loaded?.wireObservation)
+        #expect(observation.lastAdvertisedCanOpenSealedV2 == true)
+        #expect(observation.canRestoreHydrangeaRetainedRootsV1At == nil)
+        #expect(observation.lastAdvertisedCanRestoreHydrangeaRetainedRootsV1 == false)
+
+        // Now the regression shape, through a real write/read cycle.
+        let confirmedAt = Date(timeIntervalSince1970: 1_700_000_900)
+        var regressed = device("mac-2")
+        regressed.wireObservation = PeerWireObservation(
+            canRestoreHydrangeaRetainedRootsV1At: confirmedAt,
+            lastAdvertisedCanRestoreHydrangeaRetainedRootsV1: false,
+            observedAt: Date(timeIntervalSince1970: 1_700_001_000))
+        let store = FilePairedDeviceStore(url: url)
+        await store.upsert(regressed)
+
+        let reread = try #require(
+            await FilePairedDeviceStore(url: url).device("mac-2")?.wireObservation)
+        #expect(reread.canRestoreHydrangeaRetainedRootsV1At == confirmedAt)  // never erased…
+        #expect(reread.lastAdvertisedCanRestoreHydrangeaRetainedRootsV1 == false)  // …still visible
     }
 
     @Test func removeIsPersisted() async throws {

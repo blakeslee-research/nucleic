@@ -2,7 +2,7 @@ import Foundation
 import HydrangeaProtocol
 
 /// Which side of a transfer this Mac is on (mesh P5).
-public enum TransferDirection: String, Sendable, Codable {
+public enum TransferDirection: String, Sendable, Codable, CaseIterable {
     /// This Mac is the source — packaging and sending a session away.
     case outbound
     /// This Mac is the destination — receiving and staging a session.
@@ -12,7 +12,7 @@ public enum TransferDirection: String, Sendable, Codable {
 /// The durable state of an in-flight transfer, persisted in `session_transfer` so a relaunch
 /// can reconcile deterministically and so `WorktreeManager`/sweeps never touch a session that
 /// is mid-transfer. States are per-direction; the terminal states clear the lock.
-public enum SessionTransferState: String, Sendable, Codable {
+public enum SessionTransferState: String, Sendable, Codable, CaseIterable {
     // Outbound (source):
     /// Offer sent, awaiting accept/reject.
     case offering

@@ -67,20 +67,35 @@ public struct HydrangeaHead: Sendable, Codable, Hashable {
     /// The holder stores this chain's blobs but lacks the project key (spec §4.3) — it can
     /// mirror, not restore; the owner surfaces it. Decode-defaults to `false`.
     public let keyMissing: Bool
+    /// What this member deliberately keeps reachable for restore beyond the live `parentManifest`
+    /// chain (see `HydrangeaHeadRetention`). Gossiped with the head because the members deciding
+    /// what they may delete need the holder's own answer, not a guess derived from the chain.
+    ///
+    /// `nil` is **legacy or unknown** — a head from a build that predates the field, or one whose
+    /// producer has nothing to say — and must never be read as "this member retains nothing". The
+    /// explicit known-empty assertion is `HydrangeaHeadRetention(retainedRestoreRoots: [])`; the
+    /// difference matters because the empty reading licenses deletion and the unknown one does not.
+    ///
+    /// Absent on the wire decodes to `nil`, and a `nil` retention encodes to *no key at all* (the
+    /// synthesized encoder omits it), so a head produced today is byte-identical to the heads
+    /// already pinned in the ABI corpus.
+    public let retention: HydrangeaHeadRetention?
 
     public init(
         key: HydrangeaStreamKey, manifestID: String, ownerGeneration: UInt64,
-        snapshotSeq: UInt64, keyMissing: Bool = false
+        snapshotSeq: UInt64, keyMissing: Bool = false,
+        retention: HydrangeaHeadRetention? = nil
     ) {
         self.key = key
         self.manifestID = manifestID
         self.ownerGeneration = ownerGeneration
         self.snapshotSeq = snapshotSeq
         self.keyMissing = keyMissing
+        self.retention = retention
     }
 
     private enum CodingKeys: String, CodingKey {
-        case key, manifestID, ownerGeneration, snapshotSeq, keyMissing
+        case key, manifestID, ownerGeneration, snapshotSeq, keyMissing, retention
     }
 
     public init(from decoder: Decoder) throws {
@@ -90,6 +105,65 @@ public struct HydrangeaHead: Sendable, Codable, Hashable {
         ownerGeneration = try c.decode(UInt64.self, forKey: .ownerGeneration)
         snapshotSeq = try c.decode(UInt64.self, forKey: .snapshotSeq)
         keyMissing = try c.decodeIfPresent(Bool.self, forKey: .keyMissing) ?? false
+        retention = try c.decodeIfPresent(HydrangeaHeadRetention.self, forKey: .retention)
+    }
+}
+
+/// One manifest a member keeps reachable for restore after garbage collection severed its segment
+/// from the current `parentManifest` chain (spec §10). Carries the root itself — `manifestID` plus
+/// the `(ownerGeneration, snapshotSeq)` that place it in the chain's history — and the parentless
+/// checkpoint that cut the segment loose, because a reader needs both to tell "still reachable the
+/// ordinary way" from "reachable only because it is pinned here".
+///
+/// Pure vocabulary: it asserts nothing about the values it carries. Whether a root names a manifest
+/// this member actually holds, and whether its successor checkpoint really is parentless, is
+/// checked in the store layer (`HydrangeaShardStore`), which is the only place that can look.
+public struct HydrangeaRetainedRestoreRoot: Sendable, Codable, Hashable {
+    public let manifestID: String
+    public let ownerGeneration: UInt64
+    public let snapshotSeq: UInt64
+    /// The parentless checkpoint which severed this root's segment from the current
+    /// `parentManifest` chain.
+    public let successorCheckpointManifestID: String
+
+    public init(
+        manifestID: String, ownerGeneration: UInt64, snapshotSeq: UInt64,
+        successorCheckpointManifestID: String
+    ) {
+        self.manifestID = manifestID
+        self.ownerGeneration = ownerGeneration
+        self.snapshotSeq = snapshotSeq
+        self.successorCheckpointManifestID = successorCheckpointManifestID
+    }
+}
+
+/// A member's assertion of what it retains for restore, gossiped inside `HydrangeaHead.retention`.
+/// Versioned on its own `v` — independent of both `HydrangeaFormat.version` and the negotiated wire
+/// dialect — so the retention vocabulary can grow without disturbing the head's frozen shape. A
+/// reader that does not recognise `v` treats the whole assertion as *unknown*, exactly as it treats
+/// an absent one, and never as empty.
+///
+/// An empty `retainedRestoreRoots` is meaningful and is the common case: it says "I have looked,
+/// and nothing outside the live chain is pinned here" — which is precisely what a `nil` retention
+/// cannot say.
+public struct HydrangeaHeadRetention: Sendable, Codable, Hashable {
+    /// The retention vocabulary version this value speaks.
+    public static let version = 1
+
+    /// Exactly `HydrangeaHeadRetention.version` (1) today.
+    public let v: Int
+    /// The pinned roots, in the deterministic order producers emit them: ascending by
+    /// `(ownerGeneration, snapshotSeq, manifestID)`. Sorting is the producer's job — two members
+    /// retaining the same set then gossip the same bytes, so a difference between two heads is a
+    /// real difference and not an ordering artifact.
+    public let retainedRestoreRoots: [HydrangeaRetainedRestoreRoot]
+
+    public init(
+        v: Int = HydrangeaHeadRetention.version,
+        retainedRestoreRoots: [HydrangeaRetainedRestoreRoot]
+    ) {
+        self.v = v
+        self.retainedRestoreRoots = retainedRestoreRoots
     }
 }
 

@@ -91,6 +91,13 @@ public actor HydrangeaSnapshotter {
     /// stale-flag path where an un-archived session silently stops snapshotting forever.
     private var retireEpoch: [String: UInt64] = [:]
 
+    /// §10 Stage 2a producer cadence: how many worktree manifests one segment may hold before the
+    /// next capture is cut parentless. Counted in *manifests*, never in wall time — a session that
+    /// snapshots twice a day and one that snapshots twice a minute both get a self-contained
+    /// restore point every 32 manifests, and the segment walk that measures it is bounded by this
+    /// number rather than by how long a chain has been running. Worktree stream only.
+    static let checkpointSegmentDepth = 32
+
     /// Fixed plumbing identity (§6.1): snapshot commits are never shown, never pushed, and
     /// must not ride the user's identity or the Managed-Git signing path.
     private static let identityEnv: [String: String] = [
@@ -156,13 +163,40 @@ public actor HydrangeaSnapshotter {
         // 1. Dirty check — cheap, always first.
         let porcelain = try await git.checked(
             ["status", "--porcelain", "--no-renames"], in: wt)
-        if porcelain.isEmpty { return .clean }
+
+        let streamKey = HydrangeaStreamKey(
+            projectUUID: projectUUID, stream: .worktreeSnapshot, sessionID: context.sessionID)
+        // The head as *state*, read before the fast paths below. One cached-map read: the anchor
+        // probe and every git call it gates stay behind the `.clean` return, so an idle session
+        // costs what it always did.
+        let previousHead = await store.heads(projectUUID: projectUUID)[streamKey]
+
+        // §10 Stage 2a checkpoint trigger 1 of 3 — `forceInitial`. A head this producer could
+        // advance whose retention is absent or of an unrecognised vocabulary is a chain nobody has
+        // ever checkpointed: what it keeps reachable for restore is *unknown*, which is precisely
+        // what holds full-mode GC readiness at arm's length. Cut a checkpoint now — and
+        // deliberately even when the worktree is clean or its trees are unchanged, because a quiet
+        // session never reaches a path that produces anything, so waiting for one would leave the
+        // chain unknown indefinitely. One-shot by construction: the head written below carries a
+        // recognised assertion, so the next tick sees a known chain and takes the fast paths again.
+        let legacyChainHead =
+            previousHead.map {
+                $0.ownerGeneration <= context.ownerGeneration
+                    && $0.retention?.v != HydrangeaHeadRetention.version
+            } ?? false
+        if porcelain.isEmpty && !legacyChainHead { return .clean }
+
+        // Every worktree head this producer writes from here on carries a retention assertion, and
+        // the ledger is where that assertion comes from — so adopt or verify it before any decision
+        // that depends on it, and let a failure throw rather than guess. A pass that cannot read
+        // the ledger writes no head at all (`HydrangeaService.produce` swallows the throw as a
+        // no-op tick and backs off), which is the ordering this design rests on: a severed chain
+        // must never become visible before the root it severed is durable. Adoption audits the
+        // project's existing heads once; later ticks hit the cache.
+        _ = try await store.ensureRetentionLedger(project: projectUUID)
 
         // Previous snapshot in this chain (nil at chain start / after a generation bump).
-        let previous = try await latestManifest(
-            key: HydrangeaStreamKey(
-                projectUUID: projectUUID, stream: .worktreeSnapshot, sessionID: context.sessionID),
-            generation: context.ownerGeneration)
+        let previous = try await latestManifest(key: streamKey, generation: context.ownerGeneration)
 
         // Can we still build on it? Archive drops this session's anchor refs (§7.3 rule 6), so
         // the repo's own `git gc` may since have reclaimed the commits the previous manifest
@@ -176,7 +210,41 @@ public actor HydrangeaSnapshotter {
         // Costs one non-incremental worktree pack, once. The common un-archive-soon case pays
         // nothing: git's default `gc.pruneExpire` is two weeks, so the objects are usually
         // still there and the chain simply continues.
-        let chain = try await previousAnchorsExist(previous, in: wt) ? previous : nil
+        let chainCandidate = try await previousAnchorsExist(previous, in: wt) ? previous : nil
+
+        // Checkpoint triggers 2 and 3. `severed`: the probe above — or a generation bump, or a
+        // previous manifest this store can no longer open — already forces a parentless restart,
+        // and those go through the retained-root transaction now rather than a bare head advance;
+        // routing them there is what makes the segment they cut loose survivable. `periodic`: the
+        // segment under the previous manifest has reached the cadence, so cut a fresh
+        // self-contained one before it grows any deeper.
+        let severed = chainCandidate == nil && previousHead != nil
+        var periodic = false
+        if chainCandidate != nil {
+            periodic =
+                try await segmentDepth(from: previous, projectUUID: projectUUID)
+                >= Self.checkpointSegmentDepth
+        }
+        let isCheckpoint = legacyChainHead || severed || periodic
+
+        // A checkpoint *is* a parentless manifest, so dropping the chain here is the whole of the
+        // construction: it omits the previous wt/idx commit parents and their `^` negatives below,
+        // and nothing else. The `-p branchTip` parent and the `^branchTip` negative stay, so the
+        // pack is the complete current worktree and index delta against the branch tip and no
+        // larger — self-contained *within this stream*, conditional on the history stream that
+        // independently ships the tip (the D1 coupling). Never a repository-sized standalone pack.
+        // It also carries the identical-trees fast path with it: `chain` is nil, so the `.identical`
+        // return below cannot fire on a tick that owes a checkpoint.
+        let chain = isCheckpoint ? nil : chainCandidate
+
+        // The assertion the new head travels with, resolved before the long capture below so the
+        // tail between the last retire re-check and the head advance stays exactly as tight as it
+        // was. This is the *base*: what this stream already advertises. A chained advance carries
+        // it forward unchanged — dropping it would read as "nothing is pinned here" and license
+        // deleting the very roots an earlier checkpoint promised to keep. A checkpoint adds the
+        // head it displaces to it, but only at head-construction time below: the successor a
+        // severed root is pinned against is the new manifest, whose id does not exist yet.
+        let retention = await advertisedRetention(key: streamKey, previousHead: previousHead)
 
         // 2. Index tree from the session's REAL index (read-only; may refresh cache-tree).
         var indexUnavailable = false
@@ -324,12 +392,33 @@ public actor HydrangeaSnapshotter {
         // ACCEPTED RESIDUE: a bump landing after that check but inside `advanceHead` itself still
         // announces one head for an archived session. Closing it needs per-session mutual
         // exclusion between produce and retire — machinery §7.4 deliberately declined — and the
-        // residue is bounded and harmless: the manifest is a valid capture of real bytes, so
-        // replicating it costs storage and nothing else; the refs are still gone, because
+        // residue is bounded and harmless: one valid head can replicate, and when that head is a
+        // checkpoint its displaced predecessor is additionally pinned as an `.active` root; both
+        // cost storage and nothing else. The refs are still gone, because
         // `dropAnchorRefs` bumps *before* it deletes, so a bump we can see here means its delete
         // runs after the anchor write this pass already did; and any ref residue is collected by
         // the next-launch archived-worktree sweep.
-        try await advanceHead(manifest, manifestID: manifestID)
+        //
+        // A checkpoint's head and the root it severs become durable together or not at all:
+        // `advanceHeadWithRetention` writes `retention-roots.json` before `heads.json` and throws
+        // rather than proceeding when it cannot, and the throw is propagated for that reason — a
+        // severed chain visible as a head while the root it cut loose never reached the ledger is
+        // the one state this design exists to prevent, and reporting a failed pass costs a tick.
+        // A chained advance keeps the ordinary path, which never stalls replication, but carries
+        // its retention now so the assertion does not evaporate between checkpoints — and that
+        // set now includes every root an earlier checkpoint severed, so each subsequent head keeps
+        // re-advertising them until this producer deliberately drops one.
+        let newHead = Self.head(
+            manifest, manifestID: manifestID,
+            retention: isCheckpoint
+                ? Self.checkpointRetention(
+                    base: retention, severing: previousHead, successor: manifestID)
+                : retention)
+        if isCheckpoint {
+            try await store.advanceHeadWithRetention(newHead)
+        } else {
+            try await store.advanceHead(newHead)
+        }
         return .snapshotted(manifestID: manifestID)
     }
 
@@ -767,6 +856,107 @@ public actor HydrangeaSnapshotter {
         return cursor?.manifest.branch == ref ? cursor : nil
     }
 
+    /// How many manifests deep the segment ending at `start` runs — `start` itself counts as one,
+    /// and the walk stops at the parentless manifest that opened the segment. Capped at
+    /// ``checkpointSegmentDepth``: the only question ever asked is "has it reached the cadence?",
+    /// so a deeper segment need not be counted out, and the walk is bounded by the cadence and not
+    /// by chain age. A parent this store cannot open ends the walk at the cap — fail closed
+    /// towards a checkpoint, since a segment we cannot measure is one we should stop extending,
+    /// and the parentless successor that results both stands alone and pins what it severs.
+    private func segmentDepth(
+        from start: (id: String, manifest: HydrangeaManifest)?, projectUUID: UUID
+    ) async throws -> Int {
+        guard var cursor = start else { return 0 }
+        var depth = 1
+        while depth < Self.checkpointSegmentDepth {
+            guard let parentID = cursor.manifest.parentManifest else { return depth }
+            guard let parent = try await store.manifest(id: parentID, projectUUID: projectUUID)
+            else { return Self.checkpointSegmentDepth }
+            cursor = (parentID, parent)
+            depth += 1
+        }
+        return depth
+    }
+
+    /// What this stream currently advertises as retained, from the ledger that has just been
+    /// adopted or verified. Falls back to the previous head's own recognised assertion when the
+    /// ledger has no page it can back in full (`rehydratedRetention` answers nil rather than
+    /// under-claiming), and to the explicit known-empty assertion when neither has anything to
+    /// say — honest, because reaching here means `ensureRetentionLedger` succeeded and the audit
+    /// it ran *is* having looked. Never nil: nil is the unknown reading, and a head this producer
+    /// writes is never unknown.
+    private func advertisedRetention(
+        key: HydrangeaStreamKey, previousHead: HydrangeaHead?
+    ) async -> HydrangeaHeadRetention {
+        // Prefer gap-free durable evidence, then the previous head's own wire assertion; a sticky
+        // gap makes the page historical evidence only, so it must never synthesize a new claim.
+        if let page = await store.retentionLedger(project: key.projectUUID)?[key],
+            !page.legacyWriterGap,
+            let rehydrated = page.rehydratedRetention()
+        {
+            return Self.sortedRetention(rehydrated.retainedRestoreRoots)
+        }
+        if let declared = previousHead?.retention, declared.v == HydrangeaHeadRetention.version {
+            return Self.sortedRetention(declared.retainedRestoreRoots)
+        }
+        return HydrangeaHeadRetention(retainedRestoreRoots: [])
+    }
+
+    /// A checkpoint's assertion: everything this stream already advertises, plus the head this
+    /// checkpoint displaces — pinned against the checkpoint that severed it, which is why it can
+    /// only be built once the new manifest has an id.
+    ///
+    /// Declaring it is not local bookkeeping. The head is what gossip carries, so it is the only
+    /// part of a checkpoint another member can act on: the sync path fetches each advertised
+    /// root's closure *before* adopting the head, and the receiving store folds the same set into
+    /// its own ledger — so a severance nobody is told about is a segment the owner keeps and every
+    /// mirror is free to reclaim. It is also what makes retirement possible at all, since a root
+    /// becomes eligible by being omitted from a later head's assertion, and nothing can be omitted
+    /// from a claim that was always empty.
+    ///
+    /// A displaced head that is somehow already advertised is re-pinned rather than duplicated:
+    /// the new checkpoint is the truer successor, and two records of one id is a malformed
+    /// assertion that receivers reject outright.
+    private static func checkpointRetention(
+        base: HydrangeaHeadRetention, severing previousHead: HydrangeaHead?, successor: String
+    ) -> HydrangeaHeadRetention {
+        guard let previousHead else { return sortedRetention(base.retainedRestoreRoots) }
+        var roots = base.retainedRestoreRoots.filter { $0.manifestID != previousHead.manifestID }
+        roots.append(
+            HydrangeaRetainedRestoreRoot(
+                manifestID: previousHead.manifestID,
+                ownerGeneration: previousHead.ownerGeneration,
+                snapshotSeq: previousHead.snapshotSeq,
+                successorCheckpointManifestID: successor))
+        return sortedRetention(roots)
+    }
+
+    /// Producers emit roots ascending by `(ownerGeneration, snapshotSeq, manifestID)` and the wire
+    /// never re-sorts, so two members retaining the same set gossip the same bytes and a
+    /// difference between two heads is a real one.
+    private static func sortedRetention(
+        _ roots: [HydrangeaRetainedRestoreRoot]
+    ) -> HydrangeaHeadRetention {
+        HydrangeaHeadRetention(
+            retainedRestoreRoots: roots.sorted {
+                ($0.ownerGeneration, $0.snapshotSeq, $0.manifestID)
+                    < ($1.ownerGeneration, $1.snapshotSeq, $1.manifestID)
+            })
+    }
+
+    /// ``HydrangeaManifest/head(manifestID:)`` with a retention assertion attached — the shape the
+    /// worktree stream writes now that its heads carry one.
+    private static func head(
+        _ manifest: HydrangeaManifest, manifestID: String, retention: HydrangeaHeadRetention?
+    ) -> HydrangeaHead {
+        HydrangeaHead(
+            key: HydrangeaStreamKey(
+                projectUUID: manifest.project.uuid, stream: manifest.stream,
+                sessionID: manifest.sessionID),
+            manifestID: manifestID, ownerGeneration: manifest.ownerGeneration,
+            snapshotSeq: manifest.snapshotSeq, retention: retention)
+    }
+
     private func persist(_ manifest: HydrangeaManifest, crypto: HydrangeaCrypto) async throws -> String {
         let id = try await putManifest(manifest, crypto: crypto)
         try await advanceHead(manifest, manifestID: id)
@@ -786,6 +976,13 @@ public actor HydrangeaSnapshotter {
     }
 
     /// Second half: make the stored manifest this member's head for its stream.
+    ///
+    /// Deliberately retention-nil, and deliberately still the path the history, native-transcript
+    /// and lock streams take: Stage 2a checkpoints the worktree stream and nothing else, so those
+    /// three are never severed and have no roots to pin. `nil` is the *maximal* reading here —
+    /// "unknown", which licenses no deletion — and never the empty one, so saying nothing about
+    /// streams nobody prunes costs nothing and claims nothing. When a later stage starts cutting
+    /// them, this is where their assertion goes; the worktree path builds its own head above.
     private func advanceHead(_ manifest: HydrangeaManifest, manifestID: String) async throws {
         try await store.advanceHead(manifest.head(manifestID: manifestID))
     }

@@ -71,6 +71,15 @@ public struct PeerWireObservation: Sendable, Codable, Equatable, Hashable {
     /// deliberately does not erase that history this is the only regression signal — so
     /// confirmed-then-regressed stays visibly distinct from confirmed.
     public var lastAdvertisedCanOpenSealedV2: Bool
+    /// When this peer was most recently seen advertising `canRestoreHydrangeaRetainedRootsV1`.
+    /// **Sticky** on exactly the `canOpenSealedV2At` model, and for the same reason: the question a
+    /// retention gate asks is whether a device has been *seen* able to honor a pinned restore root,
+    /// and the device most likely to be missed is the one that has been in a drawer for a month.
+    /// `nil` ⇒ never seen.
+    public var canRestoreHydrangeaRetainedRootsV1At: Date?
+    /// The most recent advertisement of that capability, affirmative or not — the regression signal
+    /// the sticky date deliberately cannot give, mirroring `lastAdvertisedCanOpenSealedV2`.
+    public var lastAdvertisedCanRestoreHydrangeaRetainedRootsV1: Bool
     /// The decode ceiling the peer advertised. Never `nil` after any handshake, since an absent
     /// wire key decodes to `1` at ingestion — so `nil` means only "no handshake since this field
     /// shipped", which is deliberately distinct from "observed as v1-only".
@@ -86,6 +95,8 @@ public struct PeerWireObservation: Sendable, Codable, Equatable, Hashable {
     public init(
         canOpenSealedV2At: Date? = nil,
         lastAdvertisedCanOpenSealedV2: Bool = false,
+        canRestoreHydrangeaRetainedRootsV1At: Date? = nil,
+        lastAdvertisedCanRestoreHydrangeaRetainedRootsV1: Bool = false,
         maxDecodableWireDialect: Int? = nil,
         negotiatedWireDialect: Int? = nil,
         channel: ReleaseChannel? = nil,
@@ -93,6 +104,9 @@ public struct PeerWireObservation: Sendable, Codable, Equatable, Hashable {
     ) {
         self.canOpenSealedV2At = canOpenSealedV2At
         self.lastAdvertisedCanOpenSealedV2 = lastAdvertisedCanOpenSealedV2
+        self.canRestoreHydrangeaRetainedRootsV1At = canRestoreHydrangeaRetainedRootsV1At
+        self.lastAdvertisedCanRestoreHydrangeaRetainedRootsV1 =
+            lastAdvertisedCanRestoreHydrangeaRetainedRootsV1
         self.maxDecodableWireDialect = maxDecodableWireDialect
         self.negotiatedWireDialect = negotiatedWireDialect
         self.channel = channel
@@ -104,15 +118,25 @@ public struct PeerWireObservation: Sendable, Codable, Equatable, Hashable {
     /// outbound `Welcome` path) call it — two independently written merge rules on two sides of the
     /// wire is precisely how a fleet gate ends up reporting different answers on different Macs.
     ///
-    /// `canOpenSealedV2At` only ever moves forward; every other field takes the incoming value when
-    /// present and otherwise keeps what it had, so a partial observation never erases a known fact.
-    /// A **demonstrably older** observation is dropped for the live fields — see below.
+    /// The sticky dates (`canOpenSealedV2At`, `canRestoreHydrangeaRetainedRootsV1At`) only ever
+    /// move forward; every other field takes the incoming value when present and otherwise keeps
+    /// what it had, so a partial observation never erases a known fact. A **demonstrably older**
+    /// observation is dropped for the live fields — see below.
     public mutating func merge(_ observed: PeerWireObservation) {
         let affirmedAt = observed.lastAdvertisedCanOpenSealedV2
             ? (observed.canOpenSealedV2At ?? observed.observedAt)
             : observed.canOpenSealedV2At
         if let affirmedAt, affirmedAt > (canOpenSealedV2At ?? .distantPast) {
             canOpenSealedV2At = affirmedAt
+        }
+        // Same rule, same reasons, for the retained-restore-roots capability.
+        let restoreAffirmedAt = observed.lastAdvertisedCanRestoreHydrangeaRetainedRootsV1
+            ? (observed.canRestoreHydrangeaRetainedRootsV1At ?? observed.observedAt)
+            : observed.canRestoreHydrangeaRetainedRootsV1At
+        if let restoreAffirmedAt,
+            restoreAffirmedAt > (canRestoreHydrangeaRetainedRootsV1At ?? .distantPast)
+        {
+            canRestoreHydrangeaRetainedRootsV1At = restoreAffirmedAt
         }
         // The remaining fields describe the peer *now*, so only a newer observation may rewrite
         // them. Two ingestion paths write this record — the inbound `Hello` and the outbound
@@ -126,6 +150,8 @@ public struct PeerWireObservation: Sendable, Codable, Equatable, Hashable {
             return
         }
         lastAdvertisedCanOpenSealedV2 = observed.lastAdvertisedCanOpenSealedV2
+        lastAdvertisedCanRestoreHydrangeaRetainedRootsV1 =
+            observed.lastAdvertisedCanRestoreHydrangeaRetainedRootsV1
         maxDecodableWireDialect = observed.maxDecodableWireDialect ?? maxDecodableWireDialect
         negotiatedWireDialect = observed.negotiatedWireDialect ?? negotiatedWireDialect
         channel = observed.channel ?? channel
@@ -141,6 +167,8 @@ public struct PeerWireObservation: Sendable, Codable, Equatable, Hashable {
 
     private enum CodingKeys: String, CodingKey {
         case canOpenSealedV2At, lastAdvertisedCanOpenSealedV2, maxDecodableWireDialect
+        case canRestoreHydrangeaRetainedRootsV1At
+        case lastAdvertisedCanRestoreHydrangeaRetainedRootsV1
         case negotiatedWireDialect, channel, observedAt
     }
     public init(from decoder: Decoder) throws {
@@ -148,6 +176,11 @@ public struct PeerWireObservation: Sendable, Codable, Equatable, Hashable {
         self.canOpenSealedV2At = try c.decodeIfPresent(Date.self, forKey: .canOpenSealedV2At)
         self.lastAdvertisedCanOpenSealedV2 =
             try c.decodeIfPresent(Bool.self, forKey: .lastAdvertisedCanOpenSealedV2) ?? false
+        self.canRestoreHydrangeaRetainedRootsV1At =
+            try c.decodeIfPresent(Date.self, forKey: .canRestoreHydrangeaRetainedRootsV1At)
+        self.lastAdvertisedCanRestoreHydrangeaRetainedRootsV1 =
+            try c.decodeIfPresent(
+                Bool.self, forKey: .lastAdvertisedCanRestoreHydrangeaRetainedRootsV1) ?? false
         self.maxDecodableWireDialect =
             try c.decodeIfPresent(Int.self, forKey: .maxDecodableWireDialect)
         self.negotiatedWireDialect =
@@ -279,6 +312,17 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
     /// to what this build links, so every construction site is honest without being touched;
     /// omitted on the wire ⇒ `1`, the correct reading for a deployed peer that predates the field.
     public let maxDecodableWireDialect: Int
+    /// Whether this device understands `HydrangeaHead.retention` — the restore roots a GC pass pins
+    /// outside the live `parentManifest` chain — and honors them when it decides what to keep.
+    /// Like `canOpenSealedV2` it gates no verb: the retention field rides every head regardless and
+    /// an older peer simply ignores it. What it gates is *deletion*, which is why the answer must
+    /// be truthful rather than optimistic — a peer that reads a retention-bearing head as "retains
+    /// nothing" would collect exactly the manifests an older-generation restore needs, and there is
+    /// no undo. Never defaulted `true` anywhere in this module: a protocol-only client (iOS,
+    /// `nucleic-smoke`) links no restore path at all, so `false` is its honest answer; the node/app
+    /// overlays that do link one set it explicitly. Encoded unconditionally in both dialects, like
+    /// the fleet-gate bits above. Omitted ⇒ `false`.
+    public let canRestoreHydrangeaRetainedRootsV1: Bool
 
     public init(
         mesh: Int = 0, canHost: Bool = false, canRunAgents: Bool = false,
@@ -289,7 +333,8 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         canMirrorHydrangea: Bool = false,
         alwaysOn: Bool = false,
         canOpenSealedV2: Bool = false,
-        maxDecodableWireDialect: Int = SyncProtocol.version
+        maxDecodableWireDialect: Int = SyncProtocol.version,
+        canRestoreHydrangeaRetainedRootsV1: Bool = false
     ) {
         self.mesh = mesh
         self.canHost = canHost
@@ -303,6 +348,7 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         self.alwaysOn = alwaysOn
         self.canOpenSealedV2 = canOpenSealedV2
         self.maxDecodableWireDialect = maxDecodableWireDialect
+        self.canRestoreHydrangeaRetainedRootsV1 = canRestoreHydrangeaRetainedRootsV1
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -317,6 +363,7 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         // Must stay spelled exactly as `HydrangeaCryptoFloor.capabilityKey`.
         case canOpenSealedV2
         case maxDecodableWireDialect
+        case canRestoreHydrangeaRetainedRootsV1
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -339,6 +386,8 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         self.maxDecodableWireDialect =
             try c.decodeIfPresent(Int.self, forKey: .maxDecodableWireDialect)
             ?? HydrangeaWireDialect.v1.rawValue
+        self.canRestoreHydrangeaRetainedRootsV1 =
+            try c.decodeIfPresent(Bool.self, forKey: .canRestoreHydrangeaRetainedRootsV1) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -358,6 +407,8 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         try c.encode(alwaysOn, forKey: .alwaysOn)
         try c.encode(canOpenSealedV2, forKey: .canOpenSealedV2)
         try c.encode(maxDecodableWireDialect, forKey: .maxDecodableWireDialect)
+        try c.encode(
+            canRestoreHydrangeaRetainedRootsV1, forKey: .canRestoreHydrangeaRetainedRootsV1)
     }
 }
 

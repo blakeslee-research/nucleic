@@ -185,7 +185,8 @@ public actor HydrangeaNode {
             persistenceCoordinator: persistenceCoordinator,
             dispatchStore: delegates.dispatch?.dispatchStore,
             sessionDiagnosticsProvider:
-                delegates.dispatch as? any HydrangeaSessionDiagnosticsProviding)
+                delegates.dispatch as? any HydrangeaSessionDiagnosticsProviding,
+            hostObservation: delegates.hostObservation)
         self.events = eventChannel.stream
         self.eventsContinuation = eventChannel.continuation
         self.durabilityRuntimeBox = durabilityRuntimeBox
@@ -205,6 +206,32 @@ public actor HydrangeaNode {
             now: dependencies.clock.now))
         self.durabilityPort = HydrangeaNodeDurabilityPort(
             runtimeBox: durabilityRuntimeBox)
+        self.installLiveDiagnosticsProvider {
+            [transferPersistence = dependencies.transferPersistence] in
+            let locks = (try? await transferPersistence.allActiveTransfers()) ?? []
+            return locks.compactMap { lock in
+                guard let direction = TransferDiagnostic.Direction(
+                        rawValue: lock.direction.rawValue),
+                      let status = TransferDiagnostic.Status(rawValue: lock.state.rawValue)
+                else { return nil }
+                return TransferDiagnostic(
+                    transferID: lock.transferID,
+                    sessionID: lock.sessionID,
+                    direction: direction,
+                    peerDeviceID: lock.peerDeviceID,
+                    status: status,
+                    createdAt: lock.createdAt,
+                    updatedAt: lock.updatedAt)
+            }
+        }
+    }
+
+    nonisolated static var transferDiagnosticDirectionSourceRawValues: Set<String> {
+        Set(TransferDirection.allCases.map(\.rawValue))
+    }
+
+    nonisolated static var transferDiagnosticStatusSourceRawValues: Set<String> {
+        Set(SessionTransferState.allCases.map(\.rawValue))
     }
 
     /// Idempotent and single-flight. Failures are reported through diagnostics.

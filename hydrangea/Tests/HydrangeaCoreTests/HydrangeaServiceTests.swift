@@ -593,4 +593,172 @@ struct HydrangeaServiceTests {
             projectUUID: projectUUID, stream: .worktreeSnapshot, sessionID: "svc-1")
         #expect(await service.store.heads(projectUUID: projectUUID)[key] != nil)
     }
+
+    // MARK: - Stage 2a checkpoint transaction on the produce path (§10)
+
+    private func worktreeKey(_ sessionID: String) -> HydrangeaStreamKey {
+        HydrangeaStreamKey(
+            projectUUID: projectUUID, stream: .worktreeSnapshot, sessionID: sessionID)
+    }
+
+    private func retentionLedgerURL(_ f: Fixture) -> URL {
+        f.hydrangeaRoot.appendingPathComponent(projectUUID.uuidString)
+            .appendingPathComponent("retention-roots.json")
+    }
+
+    private func headsURL(_ f: Fixture) -> URL {
+        f.hydrangeaRoot.appendingPathComponent(projectUUID.uuidString)
+            .appendingPathComponent("heads.json")
+    }
+
+    /// What the produce path now routes the worktree stream through: every head it writes carries
+    /// an assertion the mesh can read, and the streams Stage 2a does not checkpoint keep saying
+    /// nothing — which is the *maximal* reading, "unknown", and never the empty one.
+    @MainActor
+    @Test func tickedWorktreeHeadsCarryRetentionAndOtherStreamsDoNot() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let service = makeService(f)
+        let plain = try await makeSession(f)
+        let native = f.root.appendingPathComponent("native.jsonl")
+        try Data("line-1\n".utf8).write(to: native)
+        let session = HydrangeaService.SessionInput(
+            sessionID: plain.sessionID, worktreePath: plain.worktreePath, branch: plain.branch,
+            baseSHA: plain.baseSHA, project: plain.project, nativeTranscriptURL: native,
+            backendSessionID: "backend-1")
+        await service.appendLockEvent(
+            HydrangeaLockLedgerRecord(
+                kind: .acquired, domain: LockDomain("main"),
+                session: SessionID(rawValue: "svc-1"), paths: ["Sources"]),
+            project: session.project)
+        let firstTick = Date(timeIntervalSince1970: 1_800_000_000)
+        await service.tick(sessions: [session], now: firstTick)
+
+        let heads = await service.store.heads(projectUUID: projectUUID)
+        let head = try #require(heads[worktreeKey("svc-1")])
+        #expect(head.retention?.v == HydrangeaHeadRetention.version)
+        #expect(head.retention?.retainedRestoreRoots.isEmpty == true)
+        for key in heads.keys where key.stream != .worktreeSnapshot {
+            #expect(heads[key]?.retention == nil)
+        }
+        // The ledger is adopted on the way through, so the next pass never has to guess.
+        #expect(FileManager.default.fileExists(atPath: retentionLedgerURL(f).path))
+        let firstLedger = try #require(
+            try await service.store.reconcileRetentionLedger(project: projectUUID))
+        #expect(firstLedger.streams.map(\.key) == [worktreeKey("svc-1")])
+        #expect(firstLedger.streams.allSatisfy { !$0.legacyWriterGap })
+
+        // Move every non-worktree stream and run a second complete service pass. None may acquire
+        // a page or a synthetic explicit-empty assertion merely because the worktree has a ledger.
+        try await f.sh(["add", "-A"], in: f.sessionWT)
+        try await f.sh(["commit", "-m", "advance history"], in: f.sessionWT)
+        try f.write("after.txt", "second worktree capture\n", in: f.sessionWT)
+        try Data("line-1\nline-2\n".utf8).write(to: native)
+        await service.appendLockEvent(
+            HydrangeaLockLedgerRecord(
+                kind: .released, domain: LockDomain("main"),
+                session: SessionID(rawValue: "svc-1"), paths: ["Sources"]),
+            project: session.project)
+        await service.tick(sessions: [session], now: firstTick.addingTimeInterval(3600))
+
+        let secondHeads = await service.store.heads(projectUUID: projectUUID)
+        for key in secondHeads.keys where key.stream != .worktreeSnapshot {
+            #expect(secondHeads[key]?.retention == nil)
+        }
+        let secondLedger = try #require(
+            try await service.store.reconcileRetentionLedger(project: projectUUID))
+        #expect(secondLedger.streams.map(\.key) == [worktreeKey("svc-1")])
+        #expect(secondLedger.streams.allSatisfy { !$0.legacyWriterGap })
+    }
+
+    /// The produce path's half of the mirror contract: when a tick checkpoints, the head it
+    /// announces *names* the segment it just cut loose, and every head after it keeps naming it.
+    /// The announcement is the only channel a mirror has — it never runs this seam — so a pin
+    /// that stayed local would leave every other member free to reclaim a restore point this one
+    /// is deliberately holding.
+    @MainActor
+    @Test func aCheckpointedTickAdvertisesTheSeveredRootOnEveryHeadAfterIt() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let service = makeService(f)
+        let session = try await makeSession(f)
+        await service.tick(sessions: [session])
+        let wtKey = worktreeKey("svc-1")
+        let firstID = try #require(
+            await service.store.heads(projectUUID: projectUUID)[wtKey]?.manifestID)
+
+        // Plant the shape a build predating the vocabulary leaves behind — a head that asserts
+        // nothing, and no ledger — because an unknown chain is what forces the next tick to cut a
+        // checkpoint, and a checkpoint is what severs a segment in the first place.
+        let planted = try JSONDecoder()
+            .decode([HydrangeaHead].self, from: Data(contentsOf: headsURL(f)))
+            .map { head -> HydrangeaHead in
+                guard head.key == wtKey else { return head }
+                return HydrangeaHead(
+                    key: head.key, manifestID: head.manifestID,
+                    ownerGeneration: head.ownerGeneration, snapshotSeq: head.snapshotSeq,
+                    keyMissing: head.keyMissing, retention: nil)
+            }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        try encoder.encode(planted).write(to: headsURL(f), options: .atomic)
+        try FileManager.default.removeItem(at: retentionLedgerURL(f))
+
+        // A live service caches both files, so the planted state is only visible to a fresh one —
+        // which is also the honest fixture: this is what a restart onto an older store looks like.
+        let restarted = makeService(f)
+        try f.write("work.txt", "edited after the downgrade\n", in: f.sessionWT)
+        await restarted.tickSession(session)
+        let checkpoint = try #require(
+            await restarted.store.heads(projectUUID: projectUUID)[wtKey])
+        #expect(checkpoint.manifestID != firstID)
+        #expect(checkpoint.retention?.retainedRestoreRoots.map(\.manifestID) == [firstID])
+        #expect(
+            checkpoint.retention?.retainedRestoreRoots.first?.successorCheckpointManifestID
+                == checkpoint.manifestID)
+
+        try f.write("work.txt", "an ordinary edit on the new segment\n", in: f.sessionWT)
+        await restarted.tickSession(session)
+        let chained = try #require(await restarted.store.heads(projectUUID: projectUUID)[wtKey])
+        #expect(chained.manifestID != checkpoint.manifestID)
+        #expect(chained.retention?.retainedRestoreRoots.map(\.manifestID) == [firstID])
+        #expect(
+            chained.retention?.retainedRestoreRoots.first?.successorCheckpointManifestID
+                == checkpoint.manifestID)
+    }
+
+    /// A ledger this member cannot read is not an empty one, so the capture throws rather than
+    /// writing a head whose retention never reached disk. `produce` absorbs that exactly as it has
+    /// always absorbed a git failure: a quiet no-op tick with ordinary backoff — nothing
+    /// announced, no head moved, chain untouched — and the very next turn boundary after the
+    /// ledger is readable again captures normally. It backs off; it does not wedge.
+    @MainActor
+    @Test func anUnreadableRetentionLedgerTicksAsANoOpWithoutAdvancing() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let service = makeService(f)
+        let session = try await makeSession(f)
+        await service.tick(sessions: [session])
+
+        let wtKey = worktreeKey("svc-1")
+        let before = try #require(await service.store.heads(projectUUID: projectUUID)[wtKey])
+        // An unrecognised vocabulary version: readable JSON this member must not interpret.
+        try Data(#"{"v":99,"streams":[]}"#.utf8).write(
+            to: retentionLedgerURL(f), options: .atomic)
+
+        var announced: [HydrangeaStreamKey] = []
+        service.onHeadAdvanced = { announced.append($0.key) }
+        try f.write("work.txt", "edited while the ledger is unreadable\n", in: f.sessionWT)
+        // A turn boundary, so the cadence gate cannot be mistaken for the reason nothing moved.
+        await service.tickSession(session)
+        #expect(await service.store.heads(projectUUID: projectUUID)[wtKey] == before)
+        #expect(!announced.contains(wtKey))
+
+        try FileManager.default.removeItem(at: retentionLedgerURL(f))
+        await service.tickSession(session)
+        let after = try #require(await service.store.heads(projectUUID: projectUUID)[wtKey])
+        #expect(after.snapshotSeq == before.snapshotSeq + 1)
+        #expect(after.retention?.v == HydrangeaHeadRetention.version)
+        #expect(announced.contains(wtKey))
+    }
 }

@@ -524,3 +524,139 @@ private actor NodeTestCompletionFlag {
 
     func set() { isSet = true }
 }
+
+// MARK: - Retained-restore-roots fleet gate (stage 2a)
+
+/// Pure aggregation, no node and no I/O — these pin the *policy* of the third fleet gate, which is
+/// the part a refactor could quietly widen or narrow while the readout still looked plausible.
+///
+/// The denominator is the thing under test here. It is deliberately not `cryptoFloor`'s, and the
+/// difference only shows up on the two rows an allowlist would drop: an offline shard holder and a
+/// device whose `kind` this build has never heard of.
+@Suite("Hydrangea retained-restore-roots gate")
+struct HydrangeaRetainedRestoreRootsGateTests {
+    private let instant = Date(timeIntervalSince1970: 1_704_164_645)
+
+    /// Every non-phone device attested — including one that has been offline since it attested,
+    /// because the sticky date is what the gate reads.
+    @Test func retainedRestoreRootsPassesWhenEveryNonPhoneDeviceAttested() {
+        let mac = device("mac", kind: .mac, observation: attested())
+        // No `observedAt`/live re-advertisement beyond the sticky date: a long-offline holder.
+        let cloud = device("cloud", kind: .cloud, observation: PeerWireObservation(
+            canRestoreHydrangeaRetainedRootsV1At: instant.addingTimeInterval(-3600),
+            lastAdvertisedCanRestoreHydrangeaRetainedRootsV1: true))
+
+        let gate = HydrangeaFleetGateSummary(pairedDevices: [mac, cloud]).retainedRestoreRoots
+        #expect(gate.applicable == 2)
+        #expect(gate.confirmed == 2)
+        #expect(gate.unattested.isEmpty)
+        #expect(gate.regressed.isEmpty)
+        #expect(gate.status == .passing)
+        #expect(gate.passes)
+        // The oldest evidence is the offline holder's, so a stale attestation stays visible.
+        #expect(gate.oldestConfirmation == instant.addingTimeInterval(-3600))
+    }
+
+    /// One Mac that never advertised the capability blocks the gate and is named, not counted.
+    @Test func retainedRestoreRootsBlocksOnAnUnattestedMac() {
+        let attestedMac = device("mac-a", kind: .mac, observation: attested())
+        let silent = device("mac-b", kind: .mac, observation: nil)
+        // Present but never affirmative: still never-seen, not a claim that it cannot.
+        let quiet = device("mac-c", kind: .mac, observation: PeerWireObservation(
+            maxDecodableWireDialect: 2, observedAt: instant))
+
+        let gate = HydrangeaFleetGateSummary(pairedDevices: [attestedMac, silent, quiet])
+            .retainedRestoreRoots
+        #expect(gate.applicable == 3)
+        #expect(gate.confirmed == 1)
+        #expect(gate.unattested == ["mac-b", "mac-c"])
+        #expect(gate.regressed.isEmpty)
+        #expect(gate.status == .failing)
+        #expect(gate.passes == false)
+    }
+
+    /// Confirmed-then-stopped is a rollback: the sticky date keeps it out of `unattested`, so
+    /// `passes` has to consult `regressed` or a fleet visibly moving backwards reads as ready.
+    @Test func retainedRestoreRootsListsRegressedDevicesAndBlocks() {
+        let rolledBack = device("mac-rolled-back", kind: .mac, observation: PeerWireObservation(
+            canRestoreHydrangeaRetainedRootsV1At: instant,
+            lastAdvertisedCanRestoreHydrangeaRetainedRootsV1: false,
+            observedAt: instant.addingTimeInterval(60)))
+        let gate = HydrangeaFleetGateSummary(pairedDevices: [rolledBack]).retainedRestoreRoots
+
+        #expect(gate.confirmed == 1)
+        #expect(gate.unattested.isEmpty)
+        #expect(gate.regressed == ["mac-rolled-back"])
+        #expect(gate.status == .failing)
+        #expect(gate.passes == false)
+    }
+
+    /// The denominator is a *denylist*, not `cryptoFloor`'s `canOwnSessions` allowlist. A phone
+    /// holds no shards and advertises `false` truthfully forever, so counting it would make the
+    /// gate unpassable; a device of an unknown future kind might well be an old shard holder, and
+    /// dropping it would let the gate read green over exactly the device most at risk.
+    @Test func retainedRestoreRootsExcludesPhonesButIncludesUnknownKinds() {
+        let attestedMac = device("mac", kind: .mac, observation: attested())
+        let phone = device("phone", kind: .iphone, observation: PeerWireObservation(
+            maxDecodableWireDialect: 2, observedAt: instant))
+        let future = device("mystery", kind: PeerKind(rawValue: "vision"), observation: nil)
+
+        let withPhone = HydrangeaFleetGateSummary(pairedDevices: [attestedMac, phone])
+        #expect(withPhone.retainedRestoreRoots.applicable == 1)
+        #expect(withPhone.retainedRestoreRoots.unattested.isEmpty)
+        #expect(withPhone.retainedRestoreRoots.passes)
+
+        let withFuture = HydrangeaFleetGateSummary(pairedDevices: [attestedMac, phone, future])
+        // The unknown kind is in — conservatively — even though `canOwnSessions` is false for it.
+        #expect(future.kind.canOwnSessions == false)
+        #expect(withFuture.retainedRestoreRoots.applicable == 2)
+        #expect(withFuture.retainedRestoreRoots.unattested == ["mystery"])
+        #expect(withFuture.retainedRestoreRoots.passes == false)
+        // …and `cryptoFloor` keeps its narrower denominator, unchanged by any of this.
+        #expect(withFuture.cryptoFloor.applicable == 1)
+    }
+
+    /// An empty denominator must not vacuously pass — a host with nothing paired has proven
+    /// nothing — while a per-channel row with nothing to prove reads as `.notApplicable` rather
+    /// than as a standing failure nobody can act on.
+    @Test func retainedRestoreRootsNeverPassesVacuouslyAndKeepsPerChannelNotApplicable() {
+        let empty = HydrangeaFleetGateSummary(pairedDevices: []).retainedRestoreRoots
+        #expect(empty.applicable == 0)
+        #expect(empty.status == .notApplicable)
+        #expect(empty.passes == false)
+
+        let phone = device("beta-phone", kind: .iphone, observation: PeerWireObservation(
+            maxDecodableWireDialect: 2, channel: .beta, observedAt: instant))
+        let mac = device("release-mac", kind: .mac, observation: PeerWireObservation(
+            canRestoreHydrangeaRetainedRootsV1At: instant,
+            lastAdvertisedCanRestoreHydrangeaRetainedRootsV1: true,
+            maxDecodableWireDialect: 2, channel: .release, observedAt: instant))
+        let gate = HydrangeaFleetGateSummary(pairedDevices: [phone, mac])
+
+        let beta = gate.byChannel.first { $0.channel == .beta }
+        #expect(beta?.retainedRestoreRoots.applicable == 0)
+        #expect(beta?.retainedRestoreRoots.status == .notApplicable)
+        let release = gate.byChannel.first { $0.channel == .release }
+        #expect(release?.retainedRestoreRoots.status == .passing)
+        // Fleet-wide the phone is out of the denominator, so the Mac alone carries the gate.
+        #expect(gate.retainedRestoreRoots.applicable == 1)
+        #expect(gate.retainedRestoreRoots.passes)
+    }
+
+    private func attested() -> PeerWireObservation {
+        PeerWireObservation(
+            canOpenSealedV2At: instant, lastAdvertisedCanOpenSealedV2: true,
+            canRestoreHydrangeaRetainedRootsV1At: instant,
+            lastAdvertisedCanRestoreHydrangeaRetainedRootsV1: true,
+            maxDecodableWireDialect: 2, observedAt: instant)
+    }
+
+    private func device(
+        _ id: String, kind: PeerKind, observation: PeerWireObservation?
+    ) -> HydrangeaPairedDevice {
+        HydrangeaPairedDevice(
+            deviceID: id, label: id, staticPublicKey: Data([1]), scope: .control,
+            pairedAt: instant, kind: kind, capabilities: .hostAndAgents,
+            wireObservation: observation)
+    }
+}
