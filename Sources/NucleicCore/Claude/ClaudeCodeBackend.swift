@@ -748,11 +748,18 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// command would hold the fan-out until the wall-clock ceiling. Ordinary chats keep the
     /// interactive alert (Kill / keep waiting) — a human is right there to judge it.
     private var autoKillStalledPlatformCommands = false
-    /// Stall ids this backend killed on its own, drained by the ``runOnHost`` call that owns each so
-    /// its tool result explains the termination. The transcript note lands for the user; without
-    /// this the *agent* would see only a signalled exit code and no reason for it.
-    private var autoKilledStalls: Set<String> = []
-    private var autoKilledContainerStalls: Set<String> = []
+    /// Why hang detection killed a platform command. The transcript note tells the user what
+    /// happened, but the owning tool call must carry the same fact back to the agent; otherwise it
+    /// sees only a signal-based exit and is liable to retry the exact command that just wedged.
+    private enum StallKillSource: Sendable, Equatable {
+        case user
+        case unattended
+    }
+    /// Stall kills awaiting consumption by the ``runOnHost`` / container-exec call that owns them.
+    /// User-button and unattended kills share this path so every hang-detection termination produces
+    /// a failed tool result with actionable context, regardless of provider.
+    private var killedHostStalls: [String: StallKillSource] = [:]
+    private var killedContainerStalls: [String: StallKillSource] = [:]
     /// Name of the container the current run executes in (for the `finished` callback).
     private var activeContainerName: String?
     #if os(macOS)
@@ -4693,7 +4700,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             stallMonitor.cancel()
             resolveContainerStallInternal(
                 stallID: stallID, resolution: StallResolution.exited.rawValue)
-            autoKilledContainerStalls.remove(stallID)
+            killedContainerStalls.removeValue(forKey: stallID)
         }
 
         // Drain both streams concurrently and cap them like host_exec. Besides avoiding pipe
@@ -4715,11 +4722,9 @@ public actor ClaudeCodeBackend: AgentBackend {
 
         let code = await handle.wait()
         let (stdout, stderr) = await (out, err)
-        if autoKilledContainerStalls.remove(stallID) != nil {
-            let note = "… Linux container command went idle — no output and near-zero CPU and disk "
-                + "I/O — so it was treated as wedged and terminated automatically (its guest "
-                + "process group was killed). Re-run with a narrower scope, or use a command that "
-                + "reports progress."
+        if let source = killedContainerStalls.removeValue(forKey: stallID) {
+            let note = Self.stallKillResultNote(
+                location: "Linux container", processScope: "guest process group", source: source)
             return .ran(
                 exitCode: code, stdout: stdout,
                 stderr: stderr.isEmpty ? note : stderr + "\n" + note)
@@ -4999,9 +5004,9 @@ public actor ClaudeCodeBackend: AgentBackend {
                 stallMonitor.cancel()
                 resolveHostStallInternal(
                     stallID: stallID, resolution: StallResolution.exited.rawValue)
-                // Runs after the return value is built, so the auto-kill note below still sees its
+                // Runs after the return value is built, so the hang-kill note below still sees its
                 // entry; this only keeps the set from growing on the paths that don't drain it.
-                autoKilledStalls.remove(stallID)
+                killedHostStalls.removeValue(forKey: stallID)
             }
 
             // Drain both pipes concurrently so a full stderr buffer can't deadlock stdout.
@@ -5047,13 +5052,12 @@ public actor ClaudeCodeBackend: AgentBackend {
             }
             let code = await handle.wait()
             let (stdout, stderr) = await (out, err)
-            // If the hang policy reaped this command (unattended Orchestra run), say so — otherwise
-            // the agent sees a signalled exit with no cause and reads it as its own command failing.
-            if autoKilledStalls.remove(stallID) != nil {
-                let note = "… host command went idle — no output and near-zero CPU and disk I/O — so "
-                    + "it was treated as wedged and terminated automatically (its process tree was "
-                    + "killed). Nothing partial was salvaged. Re-run with a narrower scope, or use a "
-                    + "command that reports progress so a slow run isn't mistaken for a hung one."
+            // If hang detection reaped this command, say so in the tool result. This includes the
+            // interactive Kill button as well as unattended Orchestra policy; in both cases a bare
+            // signal exit hides the cause from the agent and invites a blind retry.
+            if let source = killedHostStalls.removeValue(forKey: stallID) {
+                let note = Self.stallKillResultNote(
+                    location: "Host", processScope: "entire process tree", source: source)
                 return .ran(
                     exitCode: code, stdout: stdout,
                     stderr: stderr.isEmpty ? note : stderr + "\n" + note)
@@ -5073,6 +5077,24 @@ public actor ClaudeCodeBackend: AgentBackend {
         // Take the first line, then cap length so a giant one-liner doesn't blow out the note.
         let firstLine = trimmed.split(whereSeparator: \.isNewline).first.map(String.init) ?? trimmed
         return firstLine.count > 60 ? String(firstLine.prefix(60)) + "…" : firstLine
+    }
+
+    /// Agent-facing explanation appended to stderr when the hang detector causes termination. Keep
+    /// this richer than the transcript's short resolution note: the agent needs to know the call
+    /// failed, that any captured output is partial, and that an unchanged retry is the wrong next
+    /// move. Shared by host and scratch-container commands so the policy cannot drift by executor.
+    private static func stallKillResultNote(
+        location: String, processScope: String, source: StallKillSource
+    ) -> String {
+        let actor = source == .user
+            ? "the user pressed the hang alert's Kill button"
+            : "no user was watching this Orchestra run, so Nucleic killed it automatically"
+        return "… \(location) command was likely hung after prolonged output and resource "
+            + "inactivity; \(actor), and its \(processScope) was terminated. Treat this tool call "
+            + "as failed and do not automatically retry the same command. Any stdout/stderr above "
+            + "is partial. Diagnose a stuck child, lock, prompt, or buffering pipeline first; then "
+            + "narrow the command or retry only with a materially different approach that reports "
+            + "progress."
     }
 
     /// Whether the pipeline's *terminal* stage withholds its output until upstream EOF — a non-follow
@@ -5114,9 +5136,9 @@ public actor ClaudeCodeBackend: AgentBackend {
         let pidCount = 1 + hostDescendantPIDs(of: handle.processID).count
         guard !autoKillStalledPlatformCommands else {
             // Same detached, self-bounding SIGTERM→SIGKILL over the whole tree the Kill button uses.
-            // `runOnHost`'s `waitForExit` then returns and drains `autoKilledStalls` to tell the
+            // `runOnHost`'s `waitForExit` then returns and drains `killedHostStalls` to tell the
             // agent why its command died.
-            autoKilledStalls.insert(stallID)
+            killedHostStalls[stallID] = .unattended
             Task { await handle.terminateTree() }
             emit(
                 .note(NoteEvent(
@@ -5167,7 +5189,7 @@ public actor ClaudeCodeBackend: AgentBackend {
     ) {
         guard stalledContainerHandles[stallID] == nil else { return }
         guard !autoKillStalledPlatformCommands else {
-            autoKilledContainerStalls.insert(stallID)
+            killedContainerStalls[stallID] = .unattended
             Task { await handle.terminate() }
             emit(
                 .note(NoteEvent(
@@ -5218,6 +5240,9 @@ public actor ClaudeCodeBackend: AgentBackend {
     public func resolveProcessStall(stallID: String, kill: Bool) async {
         if let handle = stalledHostHandles.removeValue(forKey: stallID) {
             if kill {
+                // Record the cause before starting termination: `runOnHost` can observe the exit as
+                // soon as the detached reap begins, and its reply must not race ahead of this marker.
+                killedHostStalls[stallID] = .user
                 // Detached, self-bounding SIGTERM→SIGKILL over the whole tree — same reap Stop uses.
                 Task { await handle.terminateTree() }
                 emit(
@@ -5243,6 +5268,7 @@ public actor ClaudeCodeBackend: AgentBackend {
 
         guard let handle = stalledContainerHandles.removeValue(forKey: stallID) else { return }
         if kill {
+            killedContainerStalls[stallID] = .user
             Task { await handle.terminate() }
             emit(
                 .note(NoteEvent(

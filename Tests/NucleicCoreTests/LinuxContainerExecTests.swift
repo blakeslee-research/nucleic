@@ -111,7 +111,7 @@ struct LinuxContainerExecTests {
             manager: manager, session: Self.session, configuration: config,
             eventSink: { kind, _ in events.record(kind) })
         let name = try await createContainer(backend)
-        let hanging = ExecTestHandle()
+        let hanging = ExecTestHandle(stdout: "last completed step", stderr: "partial diagnostic")
         await engine.enqueue(hanging)
 
         let exec = Task {
@@ -125,7 +125,19 @@ struct LinuxContainerExecTests {
         #expect(stall.label.contains("node repro.mjs"))
 
         await backend.resolveProcessStall(stallID: stall.id, kill: true)
-        _ = await exec.value
+        switch await exec.value {
+        case .ran(let code, let stdout, let stderr):
+            #expect(code != 0)
+            #expect(stdout.contains("last completed step"))
+            #expect(stderr.contains("partial diagnostic"))
+            #expect(stderr.contains("likely hung"))
+            #expect(stderr.contains("user pressed the hang alert's Kill button"))
+            #expect(stderr.contains("Treat this tool call as failed"))
+            #expect(stderr.contains("do not automatically retry the same command"))
+            #expect(stderr.contains("stuck child, lock, prompt, or buffering pipeline"))
+        default:
+            Issue.record("Expected the killed container exec to return an explained failure")
+        }
         #expect(hanging.signals.contains(Int32(SIGTERM)))
         #expect(events.resolutions.contains("killed"))
     }
