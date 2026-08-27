@@ -117,6 +117,10 @@ struct NewChatComposer: View {
     /// preference is off. The user can still move the visible rail after opening the link.
     @State private var routingOverrideActive = false
     @State private var initialSeedApplied = false
+    /// A trusted seed can request one automatic submission. The request remains pending until
+    /// the selected project and model route are available, but must never submit twice as those
+    /// values settle.
+    @State private var automaticSeedSubmissionStarted = false
     /// One regex pass per distinct draft, shared by every derived routing/styling accessor in a
     /// body evaluation. The reference box is unobserved; its mutation is only memoization.
     @State private var modelOverrideCache = ComposerModelOverrideCache()
@@ -261,7 +265,9 @@ struct NewChatComposer: View {
                 // Keep the router's connected-provider view fresh (a login since launch
                 // should widen routing without a relaunch).
                 Task { await store.refreshConnectedProviders() }
+                scheduleAutomaticSeedSubmissionIfReady()
             }
+            .onChange(of: canStart) { _, _ in scheduleAutomaticSeedSubmissionIfReady() }
             .sheet(isPresented: $showingAddProject) { AddProjectSheet() }
     }
 
@@ -1712,6 +1718,21 @@ struct NewChatComposer: View {
         // Close the floating panel once started. In reveal mode startChat opens the new chat so
         // it's revealed underneath; in background mode it stays on the current view.
         if floating { closeFloatingPanel(holdingDraft: false) }
+    }
+
+    /// Starts a trusted self-submitting seed after SwiftUI has committed its initial draft,
+    /// attachment, purpose, and routing state. Waiting for `canStart` also handles a deep link
+    /// received while project hydration or provider discovery is still in progress.
+    private func scheduleAutomaticSeedSubmissionIfReady() {
+        guard initialSeed?.sendImmediately == true,
+              !automaticSeedSubmissionStarted,
+              canStart
+        else { return }
+        automaticSeedSubmissionStarted = true
+        Task { @MainActor in
+            await Task.yield()
+            start(background: false)
+        }
     }
 }
 

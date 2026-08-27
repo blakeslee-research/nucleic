@@ -8,7 +8,8 @@ import NucleicCore
 /// from the sender. It carries only a signed `api.nucleic.blakeslee.xyz` report capability; the
 /// app supplies its own small prompt and trusted Debugging/Deep routing seed after validating and
 /// downloading the machine-readable report. This keeps the potentially large JSON out of the
-/// prompt while still presenting it as an ordinary, removable composer attachment.
+/// prompt while still passing it through the ordinary new-chat send pipeline as a removable
+/// attachment.
 enum SessionReportDeepLink {
     static let basePrompt = "Investigate this Nucleic session problem report and resolve the underlying issue."
     static let maximumReportBytes = 75 * 1024 * 1024
@@ -110,6 +111,7 @@ enum SessionReportDeepLink {
             attachments: [PendingAttachment(
                 filename: "nucleic-session-report-\(target.reportID).json",
                 data: data)],
+            sendImmediately: true,
             purposeOverride: .debugging,
             intelligenceLevelOverride: .deep)
     }

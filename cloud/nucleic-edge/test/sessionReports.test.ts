@@ -9,6 +9,7 @@ import {
   parseSessionReport,
   REPORT_ACCESS_TTL_SECONDS,
   REPORT_DOWNLOAD_BASE_URL,
+  REPORT_NOTIFICATION_FROM,
   REPORT_RESOLVE_BASE_URL,
   signReportAccess,
   type SessionReportEnv,
@@ -151,7 +152,7 @@ test("handler stores a directly addressable agent work item and returns its refe
   assert.equal(messages.length, 1);
   const message = messages[0];
   assert.equal(message.to, "feedback@blakeslee.xyz");
-  assert.equal(message.from, "nucleic-reports@nucleic.blakeslee.xyz");
+  assert.deepEqual(message.from, REPORT_NOTIFICATION_FROM);
   assert.equal(message.subject, "[Nucleic] New session report report-123");
   const expires = Math.floor(new Date("2026-08-27T12:34:56.000Z").getTime() / 1000)
     + REPORT_ACCESS_TTL_SECONDS;
@@ -161,6 +162,7 @@ test("handler stores a directly addressable agent work item and returns its refe
   assert.match(message.text, new RegExp(`Resolve in Nucleic: ${escapeRegex(resolveURL)}`));
   assert.match(message.text, new RegExp(`Open report: ${reportURL.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
   assert.match(message.html, />Resolve in Nucleic</);
+  assert.match(message.html, /background:#3925a0;color:#fff/);
   assert.match(message.html, /Open report JSON/);
   assert.match(message.html, new RegExp(escapeRegex(resolveURL).replace(/&/g, "&amp;")));
   assert.match(message.html, new RegExp(escapeRegex(reportURL).replace(/&/g, "&amp;")));

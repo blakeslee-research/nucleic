@@ -148,7 +148,7 @@ struct SessionReportTests {
         #expect(!limited.isEmpty)
     }
 
-    @Test func resolveDeepLinkStagesTheReportAsAFileWithDiagnosticRouting() async throws {
+    @Test func resolveDeepLinkStagesAndAutomaticallySendsTheReportWithDiagnosticRouting() async throws {
         let reportID = "report-123"
         let reportURL = URL(string:
             "https://api.nucleic.blakeslee.xyz/v1/session-report/\(reportID)"
@@ -180,6 +180,7 @@ struct SessionReportTests {
         }
 
         #expect(seed.prompt == SessionReportDeepLink.basePrompt)
+        #expect(seed.sendImmediately)
         #expect(seed.purposeOverride == .debugging)
         #expect(seed.intelligenceLevelOverride == .deep)
         #expect(seed.attachments.count == 1)

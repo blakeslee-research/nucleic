@@ -307,6 +307,11 @@ struct NucleicApp: App {
                 .environment(store)
                 .environment(panels)
                 .environmentObject(updater)
+                // A report link belongs in an existing main window. Without this preference,
+                // SwiftUI creates another `WindowGroup` scene for every external URL event.
+                .handlesExternalEvents(
+                    preferring: ["nucleic://resolve-report"],
+                    allowing: ["nucleic://resolve-report"])
                 .onChange(of: store.codexSubscriptionPlan) { _, _ in
                     // Login or a Codex token rotation can change the plan while the app is open.
                     // Keep the catalog served to newly connecting phones in lockstep.

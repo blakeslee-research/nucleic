@@ -11,7 +11,10 @@ export const REPORT_ACCESS_TTL_SECONDS = 60 * 60 * 24 * 90;
 
 const REPORT_KIND = "nucleic.session-problem-report";
 export const REPORT_NOTIFICATION_ADDRESS = "feedback@blakeslee.xyz";
-export const REPORT_NOTIFICATION_FROM = "nucleic-reports@nucleic.blakeslee.xyz";
+export const REPORT_NOTIFICATION_FROM = {
+  name: "Nucleic Feedback",
+  email: "nucleic-reports@nucleic.blakeslee.xyz",
+};
 export const REPORT_DOWNLOAD_BASE_URL = "https://api.nucleic.blakeslee.xyz/v1/session-report";
 export const REPORT_RESOLVE_BASE_URL = "nucleic://resolve-report";
 const CHANNELS = new Set(["dev", "canary", "beta", "rc", "stable"]);
@@ -246,7 +249,7 @@ async function notifyDevelopers(
     html: `<!doctype html><html><body style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif;color:#181520;line-height:1.5">
       <h2 style="margin:0 0 6px">New Nucleic session report</h2>
       <p style="margin:0 0 16px;color:#5b5560">A machine-readable diagnostic is ready for investigation.</p>
-      <p style="margin:0 0 18px"><a href="${escapeHTML(resolveURL)}" style="display:inline-block;padding:9px 14px;border-radius:7px;background:#5b4bdb;color:#fff;text-decoration:none;font-weight:600">Resolve in Nucleic</a> <a href="${escapeHTML(reportURL)}" style="display:inline-block;margin-left:8px;padding:9px 14px;border-radius:7px;border:1px solid #cbc6d0;color:#312a3a;text-decoration:none;font-weight:600">Open report JSON</a></p>
+      <p style="margin:0 0 18px"><a href="${escapeHTML(resolveURL)}" style="display:inline-block;padding:9px 14px;border-radius:7px;background:#3925a0;color:#fff;text-decoration:none;font-weight:600">Resolve in Nucleic</a> <a href="${escapeHTML(reportURL)}" style="display:inline-block;margin-left:8px;padding:9px 14px;border-radius:7px;border:1px solid #cbc6d0;color:#312a3a;text-decoration:none;font-weight:600">Open report JSON</a></p>
       <table style="border-collapse:collapse;font-size:14px;margin-bottom:18px">${htmlRows}</table>
       <p style="color:#8b8590;font-size:12px">The full diagnostic remains private in Cloudflare R2, is available through the signed link for up to 90 days, and is not attached to this email.</p>
     </body></html>`,

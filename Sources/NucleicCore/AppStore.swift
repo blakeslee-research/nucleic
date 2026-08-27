@@ -140,6 +140,10 @@ public struct DashboardStats: Sendable, Equatable {
 public struct NewChatComposerSeed: Sendable, Equatable {
     public let prompt: String
     public let attachments: [PendingAttachment]
+    /// Submit the prepared message as soon as the composer has resolved a project and route.
+    /// Only trusted in-app entry points should opt into this; ordinary seeded composers remain
+    /// editable until the user explicitly sends them.
+    public let sendImmediately: Bool
     /// When set, classification is bypassed for this composer and every draft edit retains this
     /// purpose. Used by trusted app entry points whose intent is already explicit.
     public let purposeOverride: PromptPurpose?
@@ -150,11 +154,13 @@ public struct NewChatComposerSeed: Sendable, Equatable {
     public init(
         prompt: String,
         attachments: [PendingAttachment] = [],
+        sendImmediately: Bool = false,
         purposeOverride: PromptPurpose? = nil,
         intelligenceLevelOverride: IntelligenceLevel? = nil
     ) {
         self.prompt = prompt
         self.attachments = attachments
+        self.sendImmediately = sendImmediately
         self.purposeOverride = purposeOverride
         self.intelligenceLevelOverride = intelligenceLevelOverride
     }

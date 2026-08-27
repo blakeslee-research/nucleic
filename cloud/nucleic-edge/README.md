@@ -131,9 +131,9 @@ links immediately.
 **Resolve in Nucleic** wraps that same signed HTTPS capability in
 `nucleic://resolve-report?id=<id>&report=<encoded-url>`. The packaged macOS app registers the
 `nucleic` scheme and accepts only this fixed host/path shape. It downloads and validates the stored
-report, stages it as a removable JSON file attachment (never prompt text), and opens the normal
-new-chat composer with a short fixed investigation prompt, an explicit `debugging` purpose override,
-and Intelligence set to `deep`. The recipient still chooses the project and presses Send.
+report, stages it as a removable JSON file attachment (never prompt text), and automatically starts
+the normal diagnostic chat in the existing Nucleic window with a short fixed investigation prompt,
+an explicit `debugging` purpose override, and Intelligence set to `deep`.
 
 Keep the bucket private. Operators can locate a report by the reference ID shown to the user; that
 same ID lets support honor an early-deletion request without needing an email or persistent user ID.
