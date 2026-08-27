@@ -283,6 +283,13 @@ public actor ContainerManager {
     /// creation re-randomizes, and the whole map resets each app launch.
     private var physicalNames: [String: String] = [:]
 
+    /// Specs for session-owned scratch boxes materialized during this app run. Backend actors are
+    /// shorter-lived than the manager (provider switches and controller reconstruction replace a
+    /// backend), so keeping the authoritative spec here lets a replacement backend recover the
+    /// session's `linux_container` inventory without accepting caller-guessed names. Launch
+    /// reconciliation deletes scratch clones, so this intentionally needs no disk persistence.
+    private var agentContainerSpecs: [String: ContainerSpec] = [:]
+
     /// Logical names whose container already has `cloudflared` installed this run — so the
     /// "SSH over cloudflared" install costs one guest exec per container, not one per turn. Dropped
     /// alongside ``physicalNames`` on teardown/recreate, which is exactly when the guest filesystem
@@ -546,6 +553,9 @@ public actor ContainerManager {
             let phys = materializePhysical(spec.name)
             let (_, gateway) = try await engine.ensureRunning(spec.renamed(phys))
             if spec.installCloudflared { await ensureCloudflared(logical: spec.name, physical: phys) }
+            if spec.name.hasPrefix(Self.agentContainerNamePrefix) {
+                agentContainerSpecs[spec.name] = spec
+            }
             return (spec.name, gateway)
         } catch {
             // Roll back the activity bump so a failed start doesn't pin the container busy.
@@ -849,6 +859,23 @@ public actor ContainerManager {
         await engine.isRunning(physical(name))
     }
 
+    /// Point-in-time CPU/memory/I/O activity for one managed container, translated through the
+    /// logical→physical name boundary. Scratch-exec stall detection uses this instead of trying to
+    /// interpret the guest pid as a host process.
+    public func sampleResourceUsage(name: String) async -> ContainerResourceSample? {
+        await engine.sampleResourceUsage(name: physical(name))
+    }
+
+    /// Specs for scratch boxes owned by `session`, including idle-stopped clones. The session prefix
+    /// is the ownership boundary: callers cannot recover or address another chat's container even if
+    /// they know its logical name.
+    public func agentContainerSpecs(for session: SessionID) -> [ContainerSpec] {
+        let prefix = Self.agentContainerPrefix(for: session)
+        return agentContainerSpecs.values
+            .filter { $0.name.hasPrefix(prefix) }
+            .sorted { $0.name < $1.name }
+    }
+
     /// Stop a throwaway container the agent created via `linux_container` (keeps its clone on disk so
     /// a later `exec` can restart it). Clears its activity bookkeeping so no idle timer lingers.
     public func stopAgentContainer(name: String) async {
@@ -874,6 +901,7 @@ public actor ContainerManager {
         lastActivity[name] = nil
         let removed = await engine.remove(name: physical(name))
         physicalNames[name] = nil
+        agentContainerSpecs[name] = nil
         cloudflaredInstalled.remove(name)
         return removed
     }
@@ -1445,6 +1473,7 @@ public actor ContainerManager {
         // boxes are pure disk and their owners can recreate them on demand. Launch is the one moment
         // we can reclaim them without risking a box a running agent still expects.
         await engine.reconcileDisk(keepNames: keep, keepPrefixes: [])
+        agentContainerSpecs.removeAll()
     }
 
     /// Periodic in-session disk reclamation — the running-app counterpart to the launch-time

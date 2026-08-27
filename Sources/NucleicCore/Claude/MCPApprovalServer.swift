@@ -381,18 +381,21 @@ public actor MCPApprovalServer {
         public let command: String?
         /// For `exec`: the working directory inside the container; nil → the image default.
         public let workdir: String?
+        /// For `exec`: hard wall-clock deadline in milliseconds. Nil uses Nucleic's default.
+        public let timeoutMs: Int?
         /// Legacy caller-supplied context. Kept wire-compatible with older clients; agent-owned
         /// container operations do not require a justification or a separate approval.
         public let reason: String
         public init(
             op: String, name: String? = nil, image: String? = nil, command: String? = nil,
-            workdir: String? = nil, reason: String = ""
+            workdir: String? = nil, timeoutMs: Int? = nil, reason: String = ""
         ) {
             self.op = op
             self.name = name
             self.image = image
             self.command = command
             self.workdir = workdir
+            self.timeoutMs = timeoutMs
             self.reason = reason
         }
     }
@@ -2635,7 +2638,8 @@ public actor MCPApprovalServer {
                                 + "— it covers almost all ordinary build/test/scripting. Managed lifecycle "
                                 + "via `op`: `create` starts a container (optional `image`, defaults to your "
                                 + "sandbox image; optional `name` label) and returns its `name`; `exec` runs "
-                                + "a `command` (optional `workdir`) in the named container; `stop` and "
+                                + "a `command` (optional `workdir`, optional hard `timeout_ms`, default "
+                                + "30 minutes) in the named container; `stop` and "
                                 + "`remove` tear it down; `list` returns the containers you created. "
                                 + "Every operation is limited to containers created by this session, so "
                                 + "no separate approval is required — and `exec` runs as root, so this "
@@ -2672,6 +2676,13 @@ public actor MCPApprovalServer {
                                     "type": .string("string"),
                                     "description": .string(
                                         "For exec: the working directory inside the container."),
+                                ]),
+                                "timeout_ms": .object([
+                                    "type": .string("integer"),
+                                    "description": .string(
+                                        "For exec: hard wall-clock timeout in milliseconds (default "
+                                            + "1800000; minimum 1000, maximum 21600000). The process "
+                                            + "group is terminated when it expires."),
                                 ]),
                                 "reason": .object([
                                     "type": .string("string"),
@@ -4079,6 +4090,7 @@ public actor MCPApprovalServer {
                     image: arguments?["image"]?.stringValue,
                     command: arguments?["command"]?.stringValue,
                     workdir: arguments?["workdir"]?.stringValue,
+                    timeoutMs: arguments?["timeout_ms"]?.intValue,
                     reason: arguments?["reason"]?.stringValue ?? "")
                 guard let linuxContainerHandler = linuxContainerHandlers[token] else {
                     return toolResult(

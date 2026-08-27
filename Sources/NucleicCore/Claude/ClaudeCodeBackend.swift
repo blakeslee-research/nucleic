@@ -517,6 +517,14 @@ public actor ClaudeCodeBackend: AgentBackend {
         /// the host. Generous by default (30 min) so a legitimately long clean build/test never trips
         /// it; a run that needs longer can raise it.
         public var hostCommandTimeoutNanos: UInt64
+        /// Hard wall-clock ceiling for one `linux_container exec`. Unlike the host ceiling, which
+        /// may extend while a build is demonstrably active, this is an explicit execution contract:
+        /// expiry terminates the guest process group and returns a normal tool result. Agents can
+        /// override it per call with `timeout_ms`, within the bounded range advertised by the tool.
+        public var containerCommandTimeoutNanos: UInt64
+        /// Hang-detector thresholds shared by host and scratch-container exec. Public primarily so
+        /// focused tests can run the same policy on millisecond clocks.
+        public var processStallConfig: ProcessStallConfig
         public var now: @Sendable () -> Date
 
         public init(
@@ -528,6 +536,8 @@ public actor ClaudeCodeBackend: AgentBackend {
             settings: String? = nil,
             captureDirectory: URL? = nil,
             hostCommandTimeoutNanos: UInt64 = 30 * 60 * 1_000_000_000,
+            containerCommandTimeoutNanos: UInt64 = 30 * 60 * 1_000_000_000,
+            processStallConfig: ProcessStallConfig = .default,
             now: @escaping @Sendable () -> Date = { Date() }
         ) {
             self.executable = executable
@@ -538,6 +548,8 @@ public actor ClaudeCodeBackend: AgentBackend {
             self.settings = settings
             self.captureDirectory = captureDirectory
             self.hostCommandTimeoutNanos = hostCommandTimeoutNanos
+            self.containerCommandTimeoutNanos = containerCommandTimeoutNanos
+            self.processStallConfig = processStallConfig
             self.now = now
         }
     }
@@ -712,25 +724,35 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// In-flight host `host_exec` command handles, keyed by a monotonic id. Tracked so Stop
     /// (``interrupt``) and session teardown (``shutdown``) can reap a running host build/test — and
     /// its whole process tree — instead of leaving it orphaned on the shared host (see ``runOnHost``).
-    /// Only host commands are tracked: VM/SSH exec runs in a disposable guest, where abandoning the
-    /// wait (Skip) is the right behavior and the guest is torn down wholesale.
+    /// VM/SSH exec runs in a disposable guest, where abandoning the wait (Skip) is the right
+    /// behavior and the guest is torn down wholesale. Scratch-container exec is tracked separately
+    /// below because it shares this session's lifetime but uses guest-group termination.
     private var inFlightHostHandles: [UInt64: any ProcessHandle] = [:]
     private var hostCommandSeq: UInt64 = 0
+    /// In-flight `linux_container exec` handles. Kept separate from host handles because a guest
+    /// handle's `sendSignal` already targets its process group; applying the host pid-tree walker to
+    /// its guest pid could signal an unrelated macOS process with the same numeric pid.
+    private var inFlightContainerHandles: [UInt64: any ProcessHandle] = [:]
+    private var containerCommandSeq: UInt64 = 0
     /// Host command handles for which a "looks hung" alert is currently live in the transcript, keyed
     /// by the alert's stall id. Lets the user's Kill button (routed through ``resolveProcessStall``)
     /// find and tree-kill exactly that command. An entry exists only between the alert firing and its
     /// resolution (kill/dismiss/exit/resume).
     private var stalledHostHandles: [String: any ProcessHandle] = [:]
+    /// Container counterpart to ``stalledHostHandles``. The shared stall-resolution UI routes by
+    /// UUID; keeping the maps separate preserves the correct termination primitive for each kind.
+    private var stalledContainerHandles: [String: any ProcessHandle] = [:]
     /// Whether a confirmed hang should be reaped without asking. Set per run from
     /// ``RunSpec/isUnattendedOrchestraRun``: an Orchestra supervisor and its machine-spawned workers
     /// have no one watching their transcript, so the Kill button would go unanswered and the wedged
     /// command would hold the fan-out until the wall-clock ceiling. Ordinary chats keep the
     /// interactive alert (Kill / keep waiting) — a human is right there to judge it.
-    private var autoKillStalledHostCommands = false
+    private var autoKillStalledPlatformCommands = false
     /// Stall ids this backend killed on its own, drained by the ``runOnHost`` call that owns each so
     /// its tool result explains the termination. The transcript note lands for the user; without
     /// this the *agent* would see only a signalled exit code and no reason for it.
     private var autoKilledStalls: Set<String> = []
+    private var autoKilledContainerStalls: Set<String> = []
     /// Name of the container the current run executes in (for the `finished` callback).
     private var activeContainerName: String?
     #if os(macOS)
@@ -835,6 +857,11 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// re-examined. Past the ceiling the command is spared for as long as it keeps working, so the
     /// stall verdict is polled on this cadence rather than granting it another whole ceiling.
     static let hostStallRecheckNanos: UInt64 = 5 * 60 * 1_000_000_000
+    /// Per-call bounds advertised by `linux_container exec`. The default is configurable (and tests
+    /// intentionally use a shorter value), while agent-supplied values stay between one second and
+    /// six hours so a malformed call cannot recreate an effectively unbounded wait.
+    static let containerCommandMinTimeoutMillis = 1_000
+    static let containerCommandMaxTimeoutMillis = 6 * 60 * 60 * 1_000
     /// How long an administrative monitor notice waits for a real event to carry it before it is
     /// delivered on its own. Long enough that a live watch's next event usually collects it for free;
     /// short enough that an agent waiting on a watch that already ended isn't left guessing.
@@ -996,7 +1023,7 @@ public actor ClaudeCodeBackend: AgentBackend {
         // machine-spawned worker) reaps a confirmed-wedged command itself rather than raising an
         // alert no one is there to answer. Refreshed every run, so a chat that leaves Orchestra
         // mode goes back to the interactive alert on its next turn.
-        autoKillStalledHostCommands = run.isUnattendedOrchestraRun
+        autoKillStalledPlatformCommands = run.isUnattendedOrchestraRun
         // Purpose-built host-file import. The handler is a one-off user gate and can only write
         // below this run's worktree; it never grants the agent a host shell.
         await server.registerCopyArtifact(token: token) { [weak self] call in
@@ -1344,6 +1371,12 @@ public actor ClaudeCodeBackend: AgentBackend {
         let handles = Array(inFlightHostHandles.values)
         inFlightHostHandles.removeAll()
         for handle in handles { Task { await handle.terminateTree() } }
+        // A container handle's signal implementation targets the guest process group already. Stop
+        // it directly (never feed its guest pid to the host descendant walker; pid namespaces can
+        // reuse the same number for an unrelated host process).
+        let containerHandles = Array(inFlightContainerHandles.values)
+        inFlightContainerHandles.removeAll()
+        for handle in containerHandles { Task { await handle.terminate() } }
     }
 
     public func skipToolCall(_ call: ToolCall) async {
@@ -1374,11 +1407,9 @@ public actor ClaudeCodeBackend: AgentBackend {
         // control-container run): other sessions in that container are still using it, and a
         // future run of this backend re-`start()`s idempotently either way.
         await approvalServer.stop()
-        // Reap any in-flight host command (and its process tree) before returning — a running
-        // `host_exec` build/test must not outlive the session as an orphan holding the shared trunk's
-        // SwiftPM build lock. Done before the CLI-handle guard below so it runs even for a session
-        // that has no live CLI process (e.g. one torn down between turns).
-        await reapInFlightHostCommands()
+        // Reap in-flight host and scratch-container commands before returning. Done before the
+        // CLI-handle guard below so platform tools are cleaned up even between agent turns.
+        await reapInFlightPlatformCommands()
         // Tear down the token proxy (its loopback TCP listener, or the relayed unix socket) if this
         // session started one.
         #if canImport(Network) || os(Linux)
@@ -4437,7 +4468,7 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// host resource, its enclosing sandbox, or another session's container. Containers run under a
     /// session-scoped `nucleic-scr-<short>-…` name; the idle timer stops them and launch-time disk GC
     /// reaps their clones, so a forgotten container costs nothing durable.
-    private func handleLinuxContainerCall(
+    func handleLinuxContainerCall(
         _ call: MCPApprovalServer.ContainerToolCall, defaultImage: String, hostWorktree: String
     ) async -> MCPApprovalServer.ContainerToolReply {
         guard let manager = containerManager else {
@@ -4447,6 +4478,13 @@ public actor ClaudeCodeBackend: AgentBackend {
             return .denied(message: "No active session for containers.")
         }
         let op = call.op.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        // The manager outlives provider/backend reconstruction and retains the exact specs that
+        // THIS session materialized. Merge them before every operation so a resumed turn neither
+        // loses `list` visibility nor rejects a safe, session-owned `exec` after its backend changed.
+        for spec in await manager.agentContainerSpecs(for: sid) {
+            if agentContainerSpecs[spec.name] == nil { agentContainerSpecs[spec.name] = spec }
+        }
 
         // The map is the ownership boundary. Even a guessed physical name is rejected unless this
         // session created it, which makes create/exec/stop/remove safe without host approval.
@@ -4536,6 +4574,20 @@ public actor ClaudeCodeBackend: AgentBackend {
             guard let command = call.command.flatMap({ $0.isEmpty ? nil : $0 }) else {
                 return .denied(message: "Provide a `command` to exec.")
             }
+            let timeoutNanos: UInt64
+            if let timeoutMs = call.timeoutMs {
+                guard (Self.containerCommandMinTimeoutMillis...Self.containerCommandMaxTimeoutMillis)
+                    .contains(timeoutMs)
+                else {
+                    return .denied(
+                        message: "timeout_ms must be between "
+                            + "\(Self.containerCommandMinTimeoutMillis) and "
+                            + "\(Self.containerCommandMaxTimeoutMillis).")
+                }
+                timeoutNanos = UInt64(timeoutMs) * 1_000_000
+            } else {
+                timeoutNanos = configuration.containerCommandTimeoutNanos
+            }
             do {
                 // Narrate a cold restart — an idle-stopped container has to be started again before
                 // the command runs — the way "Booting the … VM…" does for a VM exec. A warm reuse is
@@ -4565,8 +4617,9 @@ public actor ClaudeCodeBackend: AgentBackend {
                 let handle = try await manager.exec(
                     name: logical, workdir: call.workdir ?? spec.workdir, env: env,
                     argv: CommandInterceptor.agentShellArgv(command))
-                let (code, out, err) = await drainContainerExec(handle)
-                return .ran(exitCode: code, stdout: out, stderr: err)
+                return await runContainerExec(
+                    handle, command: command, containerName: logical, manager: manager,
+                    timeoutNanos: timeoutNanos)
             } catch {
                 return .denied(message: "Container error: \(String(describing: error))")
             }
@@ -4598,26 +4651,80 @@ public actor ClaudeCodeBackend: AgentBackend {
         }
     }
 
-    /// Drain a container `exec` handle to completion: collect stdout/stderr concurrently and await the
-    /// exit code. The line streams strip the trailing newline, so re-add one per line. `nonisolated`
-    /// so the two `async let` collectors run off-actor (and don't serialize on this actor).
-    private nonisolated func drainContainerExec(
-        _ handle: any ProcessHandle
-    ) async -> (exitCode: Int32, stdout: String, stderr: String) {
-        func collect(_ stream: AsyncThrowingStream<Data, Error>) async -> String {
-            var acc = Data()
-            do {
-                for try await line in stream {
-                    acc.append(line)
-                    acc.append(0x0a)
-                }
-            } catch {}
-            return String(decoding: acc, as: UTF8.self)
+    /// Run one scratch-container command under the same lifecycle controls as `host_exec`: tracked
+    /// for Stop/shutdown, watched for a genuine output+resource stall, and hard-bounded by the
+    /// per-call execution deadline. Container handles signal their guest process group directly.
+    private func runContainerExec(
+        _ handle: any ProcessHandle,
+        command: String,
+        containerName: String,
+        manager: ContainerManager,
+        timeoutNanos: UInt64
+    ) async -> MCPApprovalServer.ContainerToolReply {
+        containerCommandSeq += 1
+        let commandID = containerCommandSeq
+        inFlightContainerHandles[commandID] = handle
+        defer { inFlightContainerHandles[commandID] = nil }
+
+        let stallID = UUID().uuidString
+        let label = Self.hostCommandLabel(command)
+        let resourceSampler: @Sendable () async -> ProcessResourceActivity? = {
+            guard let sample = await manager.sampleResourceUsage(name: containerName) else {
+                return nil
+            }
+            return ProcessResourceActivity(
+                cpuFraction: sample.cpuPercent / 100.0, ioBytes: sample.ioBytes)
         }
-        async let out = collect(handle.stdoutLines)
-        async let err = collect(handle.stderrLines)
+        let stallMonitor = ProcessStallMonitor(
+            handle: handle,
+            config: configuration.processStallConfig,
+            resourceSampler: resourceSampler,
+            outputIdleCounts: !Self.terminalStageBuffersOutput(command),
+            onStall: { [weak self] idleSeconds in
+                await self?.reportContainerStall(
+                    stallID: stallID, label: label, handle: handle, idleSeconds: idleSeconds)
+            },
+            onResolve: { [weak self] resolution in
+                await self?.resolveContainerStallInternal(
+                    stallID: stallID, resolution: resolution.rawValue)
+            })
+        stallMonitor.start()
+        defer {
+            stallMonitor.cancel()
+            resolveContainerStallInternal(
+                stallID: stallID, resolution: StallResolution.exited.rawValue)
+            autoKilledContainerStalls.remove(stallID)
+        }
+
+        // Drain both streams concurrently and cap them like host_exec. Besides avoiding pipe
+        // deadlock, the cap prevents a noisy build from growing the backend indefinitely.
+        async let out = Self.collect(handle.stdoutLines)
+        async let err = Self.collect(handle.stderrLines)
+
+        guard await handle.waitForExit(within: max(1, timeoutNanos)) else {
+            await handle.terminate()
+            let (stdout, stderr) = await (out, err)
+            let seconds = max(1, timeoutNanos / 1_000_000_000)
+            let note = "… Linux container command exceeded its \(seconds)s execution timeout and "
+                + "was terminated (its guest process group was killed). Re-run with a narrower "
+                + "scope or a larger timeout_ms if it legitimately needs longer."
+            return .ran(
+                exitCode: -1, stdout: stdout,
+                stderr: stderr.isEmpty ? note : stderr + "\n" + note)
+        }
+
         let code = await handle.wait()
-        return (code, await out, await err)
+        let (stdout, stderr) = await (out, err)
+        if autoKilledContainerStalls.remove(stallID) != nil {
+            let note = "… Linux container command went idle — no output and near-zero CPU and disk "
+                + "I/O — so it was treated as wedged and terminated automatically (its guest "
+                + "process group was killed). Re-run with a narrower scope, or use a command that "
+                + "reports progress."
+            return .ran(
+                exitCode: code, stdout: stdout,
+                stderr: stderr.isEmpty ? note : stderr + "\n" + note)
+        }
+        return .ran(exitCode: code, stdout: stdout, stderr: stderr)
     }
 
     /// A session-scoped logical name for an agent-created container. `label` (if given) is sanitized to
@@ -4871,6 +4978,7 @@ public actor ClaudeCodeBackend: AgentBackend {
             let outputIdleCounts = !Self.terminalStageBuffersOutput(command)
             let stallMonitor = ProcessStallMonitor(
                 handle: handle,
+                config: configuration.processStallConfig,
                 cpuSampler: cpuSampler,
                 ioSampler: ioSampler,
                 outputIdleCounts: outputIdleCounts,
@@ -4995,7 +5103,7 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// alert (a distinct note the UI renders with a Kill button) and remember the handle so the Kill
     /// button can find it. Runs on the actor (the monitor hops here).
     ///
-    /// On an unattended Orchestra run (``autoKillStalledHostCommands``) there is no Kill button to
+    /// On an unattended Orchestra run (``autoKillStalledPlatformCommands``) there is no Kill button to
     /// press — the supervisor and its workers run machine-to-machine — so the verdict the monitor
     /// already reached is acted on directly: the process tree is reaped here and the note lands
     /// pre-resolved, never opening an alert that would sit unanswered while the fan-out waits.
@@ -5004,7 +5112,7 @@ public actor ClaudeCodeBackend: AgentBackend {
     ) {
         guard stalledHostHandles[stallID] == nil else { return }  // already alerted (re-arm no-op)
         let pidCount = 1 + hostDescendantPIDs(of: handle.processID).count
-        guard !autoKillStalledHostCommands else {
+        guard !autoKillStalledPlatformCommands else {
             // Same detached, self-bounding SIGTERM→SIGKILL over the whole tree the Kill button uses.
             // `runOnHost`'s `waitForExit` then returns and drains `autoKilledStalls` to tell the
             // agent why its command died.
@@ -5048,6 +5156,59 @@ public actor ClaudeCodeBackend: AgentBackend {
                 icon: "checkmark.circle",
                 processStall: ProcessStallNote(
                     id: stallID, label: "", pidCount: 0, idleSeconds: 0, resolution: resolution))),
+                nativeType: nil)
+    }
+
+    /// Container sibling of ``reportHostStall``. The resource verdict comes from guest container
+    /// statistics (CPU + cumulative block I/O), while termination uses the handle's guest process-
+    /// group signaling rather than the host process-tree walker.
+    private func reportContainerStall(
+        stallID: String, label: String, handle: any ProcessHandle, idleSeconds: Int
+    ) {
+        guard stalledContainerHandles[stallID] == nil else { return }
+        guard !autoKillStalledPlatformCommands else {
+            autoKilledContainerStalls.insert(stallID)
+            Task { await handle.terminate() }
+            emit(
+                .note(NoteEvent(
+                    text: "Linux container command “\(label)” looks hung — no output for "
+                        + "\(idleSeconds)s and near-zero CPU and disk I/O. Nothing is watching this "
+                        + "Orchestra run, so its guest process group was killed automatically.",
+                    icon: "xmark.octagon",
+                    processStall: ProcessStallNote(
+                        id: stallID, label: label, pidCount: 1, idleSeconds: idleSeconds,
+                        location: "Linux container",
+                        resolution: "killed"))),
+                nativeType: nil)
+            return
+        }
+        stalledContainerHandles[stallID] = handle
+        emit(
+            .note(NoteEvent(
+                text: "Linux container command “\(label)” looks hung — no output for "
+                    + "\(idleSeconds)s and near-zero CPU and disk I/O. It may be wedged; kill it, "
+                    + "or keep waiting.",
+                icon: "exclamationmark.triangle",
+                processStall: ProcessStallNote(
+                    id: stallID, label: label, pidCount: 1, idleSeconds: idleSeconds,
+                    location: "Linux container"))),
+            nativeType: nil)
+    }
+
+    private func resolveContainerStallInternal(stallID: String, resolution: String) {
+        guard stalledContainerHandles[stallID] != nil else { return }
+        stalledContainerHandles[stallID] = nil
+        let text = resolution == StallResolution.resumed.rawValue
+            ? "The Linux container command started making progress again — no longer looks hung."
+            : "The Linux container command exited on its own."
+        emit(
+            .note(NoteEvent(
+                text: text,
+                icon: "checkmark.circle",
+                processStall: ProcessStallNote(
+                    id: stallID, label: "", pidCount: 0, idleSeconds: 0,
+                    location: "Linux container",
+                    resolution: resolution))),
             nativeType: nil)
     }
 
@@ -5055,42 +5216,71 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// process tree (its `runOnHost` `waitForExit` then returns a terminated result), otherwise the
     /// alert is just dismissed and the command keeps running. Emits the closing resolution note.
     public func resolveProcessStall(stallID: String, kill: Bool) async {
-        guard let handle = stalledHostHandles[stallID] else { return }  // already resolved
-        stalledHostHandles[stallID] = nil
+        if let handle = stalledHostHandles.removeValue(forKey: stallID) {
+            if kill {
+                // Detached, self-bounding SIGTERM→SIGKILL over the whole tree — same reap Stop uses.
+                Task { await handle.terminateTree() }
+                emit(
+                    .note(NoteEvent(
+                        text: "Killed the hung host command's process tree.",
+                        icon: "xmark.octagon",
+                        processStall: ProcessStallNote(
+                            id: stallID, label: "", pidCount: 0, idleSeconds: 0,
+                            resolution: "killed"))),
+                    nativeType: nil)
+            } else {
+                emit(
+                    .note(NoteEvent(
+                        text: "Dismissed the hang alert — the host command is still running.",
+                        icon: "bell.slash",
+                        processStall: ProcessStallNote(
+                            id: stallID, label: "", pidCount: 0, idleSeconds: 0,
+                            resolution: "dismissed"))),
+                    nativeType: nil)
+            }
+            return
+        }
+
+        guard let handle = stalledContainerHandles.removeValue(forKey: stallID) else { return }
         if kill {
-            // Detached, self-bounding SIGTERM→SIGKILL over the whole tree — same reap Stop uses.
-            Task { await handle.terminateTree() }
+            Task { await handle.terminate() }
             emit(
                 .note(NoteEvent(
-                    text: "Killed the hung host command's process tree.",
+                    text: "Killed the hung Linux container command's guest process group.",
                     icon: "xmark.octagon",
                     processStall: ProcessStallNote(
-                        id: stallID, label: "", pidCount: 0, idleSeconds: 0, resolution: "killed"))),
+                        id: stallID, label: "", pidCount: 0, idleSeconds: 0,
+                        location: "Linux container",
+                        resolution: "killed"))),
                 nativeType: nil)
         } else {
             emit(
                 .note(NoteEvent(
-                    text: "Dismissed the hang alert — the host command is still running.",
+                    text: "Dismissed the hang alert — the Linux container command is still running.",
                     icon: "bell.slash",
                     processStall: ProcessStallNote(
-                        id: stallID, label: "", pidCount: 0, idleSeconds: 0, resolution: "dismissed"))),
+                        id: stallID, label: "", pidCount: 0, idleSeconds: 0,
+                        location: "Linux container",
+                        resolution: "dismissed"))),
                 nativeType: nil)
         }
     }
 
-    /// Reap every in-flight host `host_exec` command and its process tree. Called on Stop
-    /// (``interrupt``) and session teardown (``shutdown``) so a running host build/test doesn't
-    /// outlive the turn/session as an orphan holding the shared trunk's SwiftPM build lock. Each
-    /// ``runOnHost`` also self-heals its own map entry via `defer`; clearing here first makes the
-    /// reap idempotent against that. Reaps run concurrently and each self-bounds (SIGTERM→SIGKILL
-    /// with a grace), so awaiting this stays quick even with several commands in flight.
-    private func reapInFlightHostCommands() async {
-        let handles = Array(inFlightHostHandles.values)
+    /// Reap every in-flight platform command. Host commands need a host process-tree walk; container
+    /// handles signal their guest process group directly. Called on session teardown, while Stop uses
+    /// the non-blocking sibling in ``interruptPlatformToolProcesses``.
+    private func reapInFlightPlatformCommands() async {
+        let hostHandles = Array(inFlightHostHandles.values)
         inFlightHostHandles.removeAll()
-        guard !handles.isEmpty else { return }
+        let containerHandles = Array(inFlightContainerHandles.values)
+        inFlightContainerHandles.removeAll()
+        guard !hostHandles.isEmpty || !containerHandles.isEmpty else { return }
         await withTaskGroup(of: Void.self) { group in
-            for handle in handles {
+            for handle in hostHandles {
                 group.addTask { await handle.terminateTree() }
+            }
+            for handle in containerHandles {
+                group.addTask { await handle.terminate() }
             }
         }
     }

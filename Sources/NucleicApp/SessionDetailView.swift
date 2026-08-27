@@ -3010,7 +3010,7 @@ struct SessionDetailView: View {
         return store.lockWaits[id]
     }
 
-    /// The live host-command hang alert the open chat should answer, when there is one. Archived
+    /// The live platform-command hang alert the open chat should answer, when there is one. Archived
     /// chats and peer-owned ones can't act on it (their commands don't run here), and the store only
     /// tracks alerts for a local session's in-flight command, so this is the whole gate.
     private var openStall: ProcessStallNote? {
@@ -5282,7 +5282,7 @@ struct LockContentionBanner: View {
     }
 }
 
-/// The composer-side "this host command looks hung" alert: the harness watched a `host_exec`
+/// The composer-side "this command looks hung" alert: the harness watched a platform exec
 /// command go output-silent with near-zero CPU and disk I/O for long enough to be worth asking
 /// about (``ProcessStallMonitor``), and the user decides whether to reap it.
 ///
@@ -5401,7 +5401,9 @@ struct ProcessStallBar: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Label("Host command looks hung", systemImage: "exclamationmark.triangle.fill")
+            Label(
+                "\(stall.location ?? "Host") command looks hung",
+                systemImage: "exclamationmark.triangle.fill")
                 .font(.callout.weight(.semibold))
                 .foregroundStyle(palette.attention)
             Text(

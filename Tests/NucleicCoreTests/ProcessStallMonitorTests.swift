@@ -202,6 +202,41 @@ import Testing
         #expect(await fires(within: 300_000_000, stalled) == false)
     }
 
+    @Test func bufferingTailUsesGuestActivityInsteadOfTransportHeartbeats() async {
+        // A scratch-container command's pid is not host-samplable. Its async guest-statistics
+        // sampler is therefore the only truthful liveness signal when terminal `tail` withholds all
+        // stdout until EOF. Moving guest I/O must keep the alert quiet; MCP heartbeats are irrelevant.
+        let handle = FakeHandle()
+        handle.setSilent(forNanos: 1_000_000_000)
+        let stalled = Latch()
+        let io = ManagedAtomicNanos()
+        let monitor = ProcessStallMonitor(
+            handle: handle, config: fastConfig,
+            resourceSampler: {
+                ProcessResourceActivity(
+                    cpuFraction: 0, ioBytes: io.advance(by: 4 * 1024 * 1024))
+            },
+            outputIdleCounts: false,
+            onStall: { _ in stalled.fire() }, onResolve: { _ in })
+        monitor.start()
+        defer { monitor.cancel() }
+        #expect(await fires(within: 300_000_000, stalled) == false)
+    }
+
+    @Test func failedGuestActivityProbeIsNotMisclassifiedAsIdle() async {
+        let handle = FakeHandle()
+        handle.setSilent(forNanos: 1_000_000_000)
+        let stalled = Latch()
+        let monitor = ProcessStallMonitor(
+            handle: handle, config: fastConfig,
+            resourceSampler: { nil },
+            outputIdleCounts: false,
+            onStall: { _ in stalled.fire() }, onResolve: { _ in })
+        monitor.start()
+        defer { monitor.cancel() }
+        #expect(await fires(within: 300_000_000, stalled) == false)
+    }
+
     @Test func reportsExitAfterAlerting() async {
         let handle = FakeHandle()
         handle.setSilent(forNanos: 1_000_000_000)
