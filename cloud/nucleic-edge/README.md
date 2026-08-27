@@ -59,9 +59,11 @@ own sections.
 3. In Cloudflare Email Service, onboard `nucleic.blakeslee.xyz` as a sending domain and verify
    `feedback@blakeslee.xyz` as a destination. `REPORT_EMAIL` is pinned to that address; report mail
    is sent from `nucleic-reports@nucleic.blakeslee.xyz`.
-4. Deploy: `npm run deploy` — provisions both custom domains + certs and creates the `nucleic_dai`
+4. Create the dedicated HMAC secret for report links:
+   `openssl rand -hex 32 | npx wrangler secret put REPORT_LINK_SECRET`.
+5. Deploy: `npm run deploy` — provisions both custom domains + certs and creates the `nucleic_dai`
    and `nucleic_relay_dau` datasets on first write.
-5. Query DAI — daily active **installs** (AE SQL API), e.g. last 30 days split by platform:
+6. Query DAI — daily active **installs** (AE SQL API), e.g. last 30 days split by platform:
 
    ```sql
    SELECT toStartOfDay(timestamp) AS d, blob1 AS platform, count(DISTINCT index1) AS dai
@@ -95,6 +97,7 @@ press **Send Report** for each submission.
 | Method & path | Auth | Purpose |
 |---|---|---|
 | `POST /v1/session-report` | open; explicit in-app action | Validate and store one report in private R2 |
+| `GET /v1/session-report/<id>?expires=…&token=…` | 90-day HMAC capability from fixed-destination email | Return the original machine-readable report from private R2 |
 
 The JSON body uses envelope schema `2` and diagnostic schema `1`. Instead of a rendered Markdown
 blob, `diagnostics` contains the complete structured session/project records, live controller
@@ -110,13 +113,27 @@ stores, auth files, unrelated repository files, or a sweep of the provider home.
   and no request headers or IP;
 - sends a summary notification through the fixed-destination `REPORT_EMAIL` binding to
   `feedback@blakeslee.xyz` after storage succeeds. The email contains the report/R2 identifiers,
-  timestamps, session/backend/status, client/build fields, and diagnostic counts/availability; it
-  never contains the explanation, transcript contents, patch, error text, or attachments;
+  timestamps, session/backend/status, client/build fields, diagnostic counts/availability, and a
+  signed link to the original report plus a **Resolve in Nucleic** deep link. The email itself never
+  contains the explanation, transcript contents, patch, error text, or attachments;
+- serves that link through the Worker only while its HMAC signature is valid and its 90-day expiry
+  has not passed; responses disable caching and the underlying R2 bucket remains private;
 - relies on the bucket's required 90-day `reports/` lifecycle rule for deletion.
 
 Email delivery is best-effort. If Cloudflare Email Service is temporarily unavailable, the R2
 report remains authoritative and the client still receives its report ID, avoiding duplicate
 submissions caused by retrying an already-stored report.
+
+Treat the emailed URL as a bearer capability: anyone who has it can read that one report until the
+signed expiry or earlier object deletion. Rotate `REPORT_LINK_SECRET` to invalidate all outstanding
+links immediately.
+
+**Resolve in Nucleic** wraps that same signed HTTPS capability in
+`nucleic://resolve-report?id=<id>&report=<encoded-url>`. The packaged macOS app registers the
+`nucleic` scheme and accepts only this fixed host/path shape. It downloads and validates the stored
+report, stages it as a removable JSON file attachment (never prompt text), and opens the normal
+new-chat composer with a short fixed investigation prompt, an explicit `debugging` purpose override,
+and Intelligence set to `deep`. The recipient still chooses the project and presses Send.
 
 Keep the bucket private. Operators can locate a report by the reference ID shown to the user; that
 same ID lets support honor an early-deletion request without needing an email or persistent user ID.

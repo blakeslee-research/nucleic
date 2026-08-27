@@ -417,6 +417,9 @@ struct NucleicApp: App {
                 .onChange(of: store.localTurnInFlightCount, initial: true) { _, count in
                     SleepBlocker.shared.updateLocalTurnCount(count)
                 }
+                .onOpenURL { url in
+                    Task { await SessionReportDeepLink.open(url, in: store) }
+                }
                 .onReceive(
                     NSWorkspace.shared.notificationCenter.publisher(
                         for: NSWorkspace.didWakeNotification)

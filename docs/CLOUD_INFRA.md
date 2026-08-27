@@ -430,10 +430,22 @@ Report** action transmits anything.
 - **Developer notification:** after the R2 write succeeds, the Worker uses its fixed-destination
   `REPORT_EMAIL` Cloudflare Email Service binding to notify `feedback@blakeslee.xyz` from
   `nucleic-reports@nucleic.blakeslee.xyz`. Mail contains lookup IDs, timestamps, session/backend/status,
-  client/build metadata, and diagnostic counts/availability only—never the explanation, transcript,
-  patch, error text, or an attachment. Delivery failure is logged by report ID but does not reject
-  or duplicate the authoritative stored report. Onboard `nucleic.blakeslee.xyz` as a sending
-  domain and verify `feedback@blakeslee.xyz` as a destination before deployment.
+  client/build metadata, diagnostic counts/availability, a signed link to the original report, and
+  a **Resolve in Nucleic** deep link. The email itself never contains the explanation, transcript,
+  patch, error text, or an attachment.
+  `GET /v1/session-report/<id>?expires=…&token=…` verifies the HMAC and 90-day expiry before
+  streaming the private R2 object with caching disabled. Treat the URL as a bearer capability;
+  rotating `REPORT_LINK_SECRET` invalidates every outstanding link. Delivery failure is logged by
+  report ID but does not reject or duplicate the authoritative stored report. Onboard
+  `nucleic.blakeslee.xyz` as a sending domain, verify `feedback@blakeslee.xyz` as a destination,
+  and provision the link secret with
+  `openssl rand -hex 32 | npx wrangler secret put REPORT_LINK_SECRET` before deployment.
+- **Nucleic handoff:** `nucleic://resolve-report` carries that same signed report URL, not the report
+  body or a caller-supplied prompt. The packaged Mac app registers the scheme, permits only the
+  fixed `https://api.nucleic.blakeslee.xyz/v1/session-report/<id>` source, verifies the returned
+  report identity/schema, and stages the JSON as a real composer attachment. It opens the ordinary
+  confirmation composer with a short built-in investigation prompt, purpose forced to `debugging`,
+  and Intelligence initialized to `deep`; the recipient chooses the project and sends it.
 - **Abuse:** keep the request/body caps and add a Cloudflare Rate Limiting rule on
   `/v1/session-report`; never log rejected request bodies.
 - **Agent handoff:** the stored object adds a machine-readable `agentTask` instruction alongside
@@ -459,7 +471,7 @@ one-shot content submission with its own consent screen.
 | KV | `NUCLEIC_RELAY_TOKENS`, `NUCLEIC_PUSH_TOKENS`, `NUCLEIC_TESTER_APPS` | relay admission, device tokens, trusted-tester applications (§5) |
 | Send Email | `OWNER_EMAIL` → `accounts@abkslm.com` (Email Routing) | trusted-tester owner notification (§5) |
 | Send Email | `REPORT_EMAIL` → `feedback@blakeslee.xyz` (Cloudflare Email Service) | new problem-report developer notification (§6) |
-| Secrets | `APNS_KEY_P8`, `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_TOPIC`, `APNS_ENV`, `TESTER_APP_SECRET`, `TURNSTILE_SECRET?` | APNS sender; trusted-tester link signing + anti-spam |
+| Secrets | `APNS_KEY_P8`, `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_TOPIC`, `APNS_ENV`, `REPORT_LINK_SECRET`, `TESTER_APP_SECRET`, `TURNSTILE_SECRET?` | APNS sender; report-link signing; trusted-tester link signing + anti-spam |
 | Cron (optional) | prune expired tokens / stale heartbeat rows | hygiene |
 | DNS | `updates.` (R2), `api.` + `relay.` (Worker custom domains) | all |
 

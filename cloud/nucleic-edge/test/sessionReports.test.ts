@@ -3,11 +3,18 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   handleSessionReport,
+  handleSessionReportDownload,
   MAX_EXPLANATION_BYTES,
   MAX_REQUEST_BYTES,
   parseSessionReport,
+  REPORT_ACCESS_TTL_SECONDS,
+  REPORT_DOWNLOAD_BASE_URL,
+  REPORT_RESOLVE_BASE_URL,
+  signReportAccess,
   type SessionReportEnv,
 } from "../src/sessionReports.ts";
+
+const REPORT_LINK_SECRET = "test-report-link-secret";
 
 const valid = {
   schemaVersion: 2,
@@ -116,6 +123,7 @@ test("handler stores a directly addressable agent work item and returns its refe
   } as unknown as R2Bucket;
   const env = {
     NUCLEIC_SESSION_REPORTS: bucket,
+    REPORT_LINK_SECRET,
     REPORT_EMAIL: {
       send: async (message: unknown) => { messages.push(message); return {} as any; },
     } as unknown as SendEmail,
@@ -145,6 +153,17 @@ test("handler stores a directly addressable agent work item and returns its refe
   assert.equal(message.to, "feedback@blakeslee.xyz");
   assert.equal(message.from, "nucleic-reports@nucleic.blakeslee.xyz");
   assert.equal(message.subject, "[Nucleic] New session report report-123");
+  const expires = Math.floor(new Date("2026-08-27T12:34:56.000Z").getTime() / 1000)
+    + REPORT_ACCESS_TTL_SECONDS;
+  const token = await signReportAccess(REPORT_LINK_SECRET, "report-123", expires);
+  const reportURL = `${REPORT_DOWNLOAD_BASE_URL}/report-123?expires=${expires}&token=${token}`;
+  const resolveURL = `${REPORT_RESOLVE_BASE_URL}?id=report-123&report=${encodeURIComponent(reportURL)}`;
+  assert.match(message.text, new RegExp(`Resolve in Nucleic: ${escapeRegex(resolveURL)}`));
+  assert.match(message.text, new RegExp(`Open report: ${reportURL.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+  assert.match(message.html, />Resolve in Nucleic</);
+  assert.match(message.html, /Open report JSON/);
+  assert.match(message.html, new RegExp(escapeRegex(resolveURL).replace(/&/g, "&amp;")));
+  assert.match(message.html, new RegExp(escapeRegex(reportURL).replace(/&/g, "&amp;")));
   assert.match(message.text, /Report ID: report-123/);
   assert.match(message.text, /R2 object: reports\/report-123\.json/);
   assert.match(message.text, /Client: beta · 0\.2\.0 \(1042\)/);
@@ -159,6 +178,53 @@ test("handler stores a directly addressable agent work item and returns its refe
   assert.doesNotMatch(message.html, /diff --git/);
 });
 
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+test("signed report link serves the original JSON and rejects forged or expired access", async () => {
+  const payload = JSON.stringify({ id: "report-123", diagnostic: { exact: true } });
+  const reads: string[] = [];
+  const env = {
+    NUCLEIC_SESSION_REPORTS: {
+      get: async (key: string) => {
+        reads.push(key);
+        if (key !== "reports/report-123.json") return null;
+        return { body: new Response(payload).body } as unknown as R2ObjectBody;
+      },
+    } as unknown as R2Bucket,
+    REPORT_LINK_SECRET,
+    REPORT_EMAIL: {} as SendEmail,
+  } satisfies SessionReportEnv;
+  const now = new Date("2026-08-27T12:34:56.000Z");
+  const expires = Math.floor(now.getTime() / 1000) + REPORT_ACCESS_TTL_SECONDS;
+  const token = await signReportAccess(REPORT_LINK_SECRET, "report-123", expires);
+  const request = new Request(
+    `${REPORT_DOWNLOAD_BASE_URL}/report-123?expires=${expires}&token=${token}`,
+  );
+
+  const response = await handleSessionReportDownload(request, env, "report-123", now);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("cache-control"), "private, no-store");
+  assert.equal(response.headers.get("content-type"), "application/json; charset=utf-8");
+  assert.match(response.headers.get("content-disposition") ?? "", /nucleic-session-report-report-123\.json/);
+  assert.deepEqual(await response.json(), { id: "report-123", diagnostic: { exact: true } });
+  assert.deepEqual(reads, ["reports/report-123.json"]);
+
+  const forged = new Request(
+    `${REPORT_DOWNLOAD_BASE_URL}/report-123?expires=${expires}&token=${"0".repeat(64)}`,
+  );
+  assert.equal((await handleSessionReportDownload(forged, env, "report-123", now)).status, 404);
+
+  const expiredAt = Math.floor(now.getTime() / 1000) - 1;
+  const expiredToken = await signReportAccess(REPORT_LINK_SECRET, "report-123", expiredAt);
+  const expired = new Request(
+    `${REPORT_DOWNLOAD_BASE_URL}/report-123?expires=${expiredAt}&token=${expiredToken}`,
+  );
+  assert.equal((await handleSessionReportDownload(expired, env, "report-123", now)).status, 404);
+  assert.deepEqual(reads, ["reports/report-123.json"]);
+});
+
 test("handler keeps a stored report successful when notification email fails", async () => {
   const objects = new Map<string, string>();
   const env = {
@@ -168,6 +234,7 @@ test("handler keeps a stored report successful when notification email fails", a
         return {} as R2Object;
       },
     } as unknown as R2Bucket,
+    REPORT_LINK_SECRET,
     REPORT_EMAIL: {
       send: async () => { throw new Error("email unavailable"); },
     } as unknown as SendEmail,

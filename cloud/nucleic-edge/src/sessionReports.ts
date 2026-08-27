@@ -7,12 +7,16 @@ export const MAX_EXPLANATION_BYTES = 8 * 1024;
 // Cloudflare's edge ceiling leaves headroom for transport metadata while preserving complete
 // artifacts rather than silently truncating transcripts or patches.
 export const MAX_REQUEST_BYTES = 75 * 1024 * 1024;
+export const REPORT_ACCESS_TTL_SECONDS = 60 * 60 * 24 * 90;
 
 const REPORT_KIND = "nucleic.session-problem-report";
 export const REPORT_NOTIFICATION_ADDRESS = "feedback@blakeslee.xyz";
 export const REPORT_NOTIFICATION_FROM = "nucleic-reports@nucleic.blakeslee.xyz";
+export const REPORT_DOWNLOAD_BASE_URL = "https://api.nucleic.blakeslee.xyz/v1/session-report";
+export const REPORT_RESOLVE_BASE_URL = "nucleic://resolve-report";
 const CHANNELS = new Set(["dev", "canary", "beta", "rc", "stable"]);
 const WORKTREE_STATES = new Set(["captured", "notApplicable", "failed"]);
+const REPORT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,255}$/;
 const encoder = new TextEncoder();
 
 export interface SessionReportClientInfo {
@@ -66,6 +70,8 @@ export interface SessionReportEnv {
   NUCLEIC_SESSION_REPORTS: R2Bucket;
   /** Cloudflare Email Service binding pinned to the developer feedback inbox. */
   REPORT_EMAIL: SendEmail;
+  /** HMAC key for time-limited developer download links. */
+  REPORT_LINK_SECRET?: string;
 }
 
 export type ParseSessionReportResult =
@@ -127,6 +133,55 @@ function summaryValue(value: unknown, fallback = "—"): string {
 const escapeHTML = (value: string): string =>
   value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
+function reportLinkKey(secret: string): Promise<CryptoKey> {
+  return crypto.subtle.importKey(
+    "raw",
+    encoder.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign", "verify"],
+  );
+}
+
+function reportLinkMessage(id: string, expires: number): Uint8Array {
+  return encoder.encode(`nucleic-session-report-v1:${id}:${expires}`);
+}
+
+function hex(bytes: ArrayBuffer): string {
+  return [...new Uint8Array(bytes)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function unhex(value: string): Uint8Array | null {
+  if (!/^[0-9a-f]{64}$/.test(value)) return null;
+  return new Uint8Array(value.match(/../g)!.map((byte) => parseInt(byte, 16)));
+}
+
+/** Sign a report ID and expiry for the developer-only capability URL sent by email. */
+export async function signReportAccess(secret: string, id: string, expires: number): Promise<string> {
+  const signature = await crypto.subtle.sign(
+    "HMAC",
+    await reportLinkKey(secret),
+    reportLinkMessage(id, expires),
+  );
+  return hex(signature);
+}
+
+async function verifyReportAccess(
+  secret: string,
+  id: string,
+  expires: number,
+  token: string,
+): Promise<boolean> {
+  const signature = unhex(token);
+  if (!signature) return false;
+  return crypto.subtle.verify(
+    "HMAC",
+    await reportLinkKey(secret),
+    signature,
+    reportLinkMessage(id, expires),
+  );
+}
+
 /**
  * Notify developers without copying the diagnostic payload into email. The R2 object remains the
  * single source of sensitive report content; mail carries lookup/build/status/count metadata only.
@@ -136,6 +191,13 @@ async function notifyDevelopers(
   report: StoredSessionReport,
   objectKey: string,
 ): Promise<void> {
+  if (!env.REPORT_LINK_SECRET) throw new Error("REPORT_LINK_SECRET is not configured");
+  const expires = Math.floor(Date.parse(report.receivedAt) / 1000) + REPORT_ACCESS_TTL_SECONDS;
+  const token = await signReportAccess(env.REPORT_LINK_SECRET, report.id, expires);
+  const reportURL = `${REPORT_DOWNLOAD_BASE_URL}/${encodeURIComponent(report.id)}`
+    + `?expires=${expires}&token=${token}`;
+  const resolveURL = `${REPORT_RESOLVE_BASE_URL}?id=${encodeURIComponent(report.id)}`
+    + `&report=${encodeURIComponent(reportURL)}`;
   const session = report.diagnostics.session;
   const controller = record(report.diagnostics.controller) ?? {};
   const transcript = report.diagnostics.transcript;
@@ -180,13 +242,48 @@ async function notifyDevelopers(
     from: REPORT_NOTIFICATION_FROM,
     to: REPORT_NOTIFICATION_ADDRESS,
     subject: `[Nucleic] New session report ${report.id}`,
-    text: `A new Nucleic session problem report is ready for investigation.\n\n${textRows}\n\nThe full diagnostic remains private in R2; it is not attached to this email.\n`,
+    text: `A new Nucleic session problem report is ready for investigation.\n\nResolve in Nucleic: ${resolveURL}\nOpen report: ${reportURL}\n\n${textRows}\n\nThe full diagnostic remains private in R2; it is available through the signed link for up to 90 days and is not attached to this email.\n`,
     html: `<!doctype html><html><body style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif;color:#181520;line-height:1.5">
       <h2 style="margin:0 0 6px">New Nucleic session report</h2>
       <p style="margin:0 0 16px;color:#5b5560">A machine-readable diagnostic is ready for investigation.</p>
+      <p style="margin:0 0 18px"><a href="${escapeHTML(resolveURL)}" style="display:inline-block;padding:9px 14px;border-radius:7px;background:#5b4bdb;color:#fff;text-decoration:none;font-weight:600">Resolve in Nucleic</a> <a href="${escapeHTML(reportURL)}" style="display:inline-block;margin-left:8px;padding:9px 14px;border-radius:7px;border:1px solid #cbc6d0;color:#312a3a;text-decoration:none;font-weight:600">Open report JSON</a></p>
       <table style="border-collapse:collapse;font-size:14px;margin-bottom:18px">${htmlRows}</table>
-      <p style="color:#8b8590;font-size:12px">The full diagnostic remains private in Cloudflare R2 and is not attached to this email.</p>
+      <p style="color:#8b8590;font-size:12px">The full diagnostic remains private in Cloudflare R2, is available through the signed link for up to 90 days, and is not attached to this email.</p>
     </body></html>`,
+  });
+}
+
+/** Serve the original machine-readable R2 object through its signed, time-limited email link. */
+export async function handleSessionReportDownload(
+  request: Request,
+  env: SessionReportEnv,
+  id: string,
+  now: Date = new Date(),
+): Promise<Response> {
+  if (!env.REPORT_LINK_SECRET) return new Response("not configured", { status: 503 });
+
+  const url = new URL(request.url);
+  const expires = Number(url.searchParams.get("expires"));
+  const token = url.searchParams.get("token") ?? "";
+  const currentSecond = Math.floor(now.getTime() / 1000);
+  if (!REPORT_ID.test(id)
+      || !Number.isSafeInteger(expires)
+      || expires < currentSecond
+      || !(await verifyReportAccess(env.REPORT_LINK_SECRET, id, expires, token))) {
+    return new Response("not found", { status: 404 });
+  }
+
+  const object = await env.NUCLEIC_SESSION_REPORTS.get(`reports/${id}.json`);
+  if (!object) return new Response("not found", { status: 404 });
+
+  return new Response(object.body, {
+    headers: {
+      "cache-control": "private, no-store",
+      "content-disposition": `inline; filename="nucleic-session-report-${id}.json"`,
+      "content-type": "application/json; charset=utf-8",
+      "referrer-policy": "no-referrer",
+      "x-content-type-options": "nosniff",
+    },
   });
 }
 

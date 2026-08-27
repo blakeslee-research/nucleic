@@ -147,4 +147,59 @@ struct SessionReportTests {
         #expect(value.hasPrefix(limited))
         #expect(!limited.isEmpty)
     }
+
+    @Test func resolveDeepLinkStagesTheReportAsAFileWithDiagnosticRouting() async throws {
+        let reportID = "report-123"
+        let reportURL = URL(string:
+            "https://api.nucleic.blakeslee.xyz/v1/session-report/\(reportID)"
+            + "?expires=1800000000&token=\(String(repeating: "a", count: 64))")!
+        var components = URLComponents()
+        components.scheme = "nucleic"
+        components.host = "resolve-report"
+        components.queryItems = [
+            URLQueryItem(name: "id", value: reportID),
+            URLQueryItem(name: "report", value: reportURL.absoluteString),
+        ]
+        let deepLink = try #require(components.url)
+        let data = try JSONSerialization.data(withJSONObject: [
+            "id": reportID,
+            "kind": "nucleic.session-problem-report",
+            "diagnostics": ["schemaVersion": 1],
+        ])
+
+        let seed = try await SessionReportDeepLink.prepare(deepLink) { request in
+            #expect(request.url == reportURL)
+            #expect(request.value(forHTTPHeaderField: "Accept") == "application/json")
+            let response = try #require(HTTPURLResponse(
+                url: reportURL, statusCode: 200, httpVersion: "HTTP/1.1",
+                headerFields: [
+                    "Content-Type": "application/json; charset=utf-8",
+                    "Content-Length": String(data.count),
+                ]))
+            return (data, response)
+        }
+
+        #expect(seed.prompt == SessionReportDeepLink.basePrompt)
+        #expect(seed.purposeOverride == .debugging)
+        #expect(seed.intelligenceLevelOverride == .deep)
+        #expect(seed.attachments.count == 1)
+        #expect(seed.attachments[0].filename == "nucleic-session-report-report-123.json")
+        #expect(seed.attachments[0].data == data)
+    }
+
+    @Test func resolveDeepLinkRejectsAnArbitraryAttachmentHost() throws {
+        var components = URLComponents()
+        components.scheme = "nucleic"
+        components.host = "resolve-report"
+        components.queryItems = [
+            URLQueryItem(name: "id", value: "report-123"),
+            URLQueryItem(
+                name: "report",
+                value: "https://example.com/report-123?expires=1800000000&token=fake"),
+        ]
+        let deepLink = try #require(components.url)
+        #expect(throws: SessionReportDeepLink.LinkError.untrustedReportURL) {
+            try SessionReportDeepLink.target(from: deepLink)
+        }
+    }
 }

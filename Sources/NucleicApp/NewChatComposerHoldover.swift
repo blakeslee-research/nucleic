@@ -1,4 +1,5 @@
 import Foundation
+import NucleicCore
 
 /// What a dismissed floating new-chat composer (⌘N / ⌘⇧N) left behind, kept for a short grace
 /// period so a mis-aimed click on the veil or a reflexive Escape doesn't destroy a typed prompt:
@@ -24,6 +25,8 @@ final class NewChatComposerHoldover {
     struct Contents: Equatable {
         var text: String = ""
         var attachments: [ComposerAttachment] = []
+        var purposeOverride: PromptPurpose?
+        var intelligenceLevelOverride: IntelligenceLevel?
 
         var isEmpty: Bool {
             text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.isEmpty
@@ -53,8 +56,15 @@ final class NewChatComposerHoldover {
 
     /// Mirror the open composer's contents. Never restarts the countdown: while the panel is up
     /// there isn't one, and after it closes nothing is left to call this.
-    func update(text: String, attachments: [ComposerAttachment]) {
-        contents = Contents(text: text, attachments: attachments)
+    func update(
+        text: String, attachments: [ComposerAttachment],
+        purposeOverride: PromptPurpose? = nil,
+        intelligenceLevelOverride: IntelligenceLevel? = nil
+    ) {
+        contents = Contents(
+            text: text, attachments: attachments,
+            purposeOverride: purposeOverride,
+            intelligenceLevelOverride: intelligenceLevelOverride)
     }
 
     /// The panel was dismissed without starting a chat: hold what's mirrored for `lifetime`.

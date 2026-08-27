@@ -136,6 +136,30 @@ public struct DashboardStats: Sendable, Equatable {
     public static let empty = DashboardStats()
 }
 
+/// Programmatic initial state for a new-chat composer opened by a trusted product entry point.
+public struct NewChatComposerSeed: Sendable, Equatable {
+    public let prompt: String
+    public let attachments: [PendingAttachment]
+    /// When set, classification is bypassed for this composer and every draft edit retains this
+    /// purpose. Used by trusted app entry points whose intent is already explicit.
+    public let purposeOverride: PromptPurpose?
+    /// Initial Intelligence detent. This also enables routed mode for the seeded composer even if
+    /// the user's global slider preference is off; the user may still change the detent.
+    public let intelligenceLevelOverride: IntelligenceLevel?
+
+    public init(
+        prompt: String,
+        attachments: [PendingAttachment] = [],
+        purposeOverride: PromptPurpose? = nil,
+        intelligenceLevelOverride: IntelligenceLevel? = nil
+    ) {
+        self.prompt = prompt
+        self.attachments = attachments
+        self.purposeOverride = purposeOverride
+        self.intelligenceLevelOverride = intelligenceLevelOverride
+    }
+}
+
 /// One request to present the global new-chat composer. A request is deliberately identifiable
 /// rather than a plain `Bool`: if SwiftUI ever tears down or rejects a sheet presentation while
 /// leaving its binding set, the next keyboard shortcut still installs a new identity and therefore
@@ -144,11 +168,16 @@ public struct NewChatComposerRequest: Identifiable, Sendable, Equatable {
     public let id: UUID
     public let background: Bool
     public let ephemeral: Bool
+    public let seed: NewChatComposerSeed?
 
-    public init(id: UUID = UUID(), background: Bool, ephemeral: Bool) {
+    public init(
+        id: UUID = UUID(), background: Bool, ephemeral: Bool,
+        seed: NewChatComposerSeed? = nil
+    ) {
         self.id = id
         self.background = background
         self.ephemeral = ephemeral
+        self.seed = seed
     }
 }
 
@@ -6431,9 +6460,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// Open the floating new-chat composer over the window — the home chat bar as a quick-launch
     /// panel, reachable from anywhere (a session, a project page, or home). `background` (⌘N)
     /// starts the chat without navigating to it; the default (⌘⇧N) jumps to the new session.
-    public func presentNewChatComposer(background: Bool = false, ephemeral: Bool = false) {
+    public func presentNewChatComposer(
+        background: Bool = false, ephemeral: Bool = false,
+        seed: NewChatComposerSeed? = nil
+    ) {
         newChatComposerRequest = NewChatComposerRequest(
-            background: background, ephemeral: ephemeral)
+            background: background, ephemeral: ephemeral, seed: seed)
     }
 
     public func todo(_ id: TodoID) -> Todo? { todos.first { $0.id == id } }

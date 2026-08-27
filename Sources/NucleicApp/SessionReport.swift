@@ -236,18 +236,25 @@ struct SessionReportSheet: View {
                 Image(systemName: "lock.shield")
                     .foregroundStyle(.secondary)
                     .frame(width: 18)
-                Text("This sends a machine-readable diagnostic package: full session and project "
-                    + "metadata, every normalized event (including hidden detail), exact Nucleic "
-                    + "and provider transcripts, pending approvals and stalls, the current file "
-                    + "list and complete git patch, and capture errors. It may contain code, "
-                    + "prompts, tool output, paths, personal data, or secrets. Credential stores, "
-                    + "auth files, and unrelated repository files are not separately collected. The report is stored "
-                    + "privately in Cloudflare R2 for up to 90 days and passed to an agent to "
-                    + "investigate the problem. A summary-only email notifies the developers; it "
-                    + "does not include your explanation, transcript, patch, or an attachment.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("This sends a machine-readable diagnostic package containing:")
+                        .font(.caption.weight(.semibold))
+                    VStack(alignment: .leading, spacing: 4) {
+                        disclosureBullet("Full session and project metadata, including every normalized event and hidden detail")
+                        disclosureBullet("Exact Nucleic and provider transcripts, pending approvals and stalls")
+                        disclosureBullet("The current file list, complete git patch, and capture errors")
+                        disclosureBullet("Any code, prompts, tool output, paths, personal data, or secrets present in that material")
+                    }
+
+                    Text("How the report is handled:")
+                        .font(.caption.weight(.semibold))
+                    VStack(alignment: .leading, spacing: 4) {
+                        disclosureBullet("Credential stores, auth files, and unrelated repository files are not separately collected")
+                        disclosureBullet("It is stored privately in Cloudflare R2 for up to 90 days and passed to an agent for investigation")
+                        disclosureBullet("Developers receive a summary-only email with signed Open and Resolve in Nucleic links; the email itself has no explanation, transcript, patch, or attachment")
+                    }
+                }
+                .foregroundStyle(.secondary)
             }
 
             if let failure {
@@ -271,6 +278,15 @@ struct SessionReportSheet: View {
                     .disabled(sending)
             }
         }
+    }
+
+    private func disclosureBullet(_ text: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text("•")
+            Text(text)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.caption)
     }
 
     private func success(_ id: String) -> some View {

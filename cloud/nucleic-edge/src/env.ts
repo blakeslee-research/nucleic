@@ -14,6 +14,8 @@ export interface Env {
   NUCLEIC_SESSION_REPORTS: R2Bucket;
   /** Cloudflare Email Service binding pinned to feedback@blakeslee.xyz. */
   REPORT_EMAIL: SendEmail;
+  /** HMAC key for the time-limited report link included in developer notifications. */
+  REPORT_LINK_SECRET?: string;
 
   // --- Phase B: relay ---
   ROOMS: DurableObjectNamespace;

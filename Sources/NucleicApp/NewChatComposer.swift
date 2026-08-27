@@ -45,6 +45,9 @@ struct NewChatComposer: View {
     /// internally. `nil` (inline hosts) leaves the coordinator's half-window cap as the only
     /// ceiling.
     var maxEntryHeight: CGFloat?
+    /// Programmatic draft/attachment/routing state (currently the signed problem-report deep
+    /// link). Applied exactly once and kept separate from the ordinary global composer defaults.
+    var initialSeed: NewChatComposerSeed? = nil
 
     @State private var composerHeight = ChatInputField.restingHeight
     /// Measured height of the send/stash action column. Below this height the field's own frame
@@ -107,6 +110,13 @@ struct NewChatComposer: View {
     /// Classifies the draft's purpose as the user types (debounced), so routing is already
     /// resolved by send time. Created on appear — it captures the store's provider.
     @State private var purposeService: PromptPurposeService?
+    /// A trusted seed can bypass classification for the lifetime of this composer. It survives
+    /// the floating panel's accidental-dismiss holdover along with the seeded draft.
+    @State private var activePurposeOverride: PromptPurpose? = nil
+    /// A seeded Intelligence level turns routing on for this composer even when the global rail
+    /// preference is off. The user can still move the visible rail after opening the link.
+    @State private var routingOverrideActive = false
+    @State private var initialSeedApplied = false
     /// One regex pass per distinct draft, shared by every derived routing/styling accessor in a
     /// body evaluation. The reference box is unobserved; its mutation is only memoization.
     @State private var modelOverrideCache = ComposerModelOverrideCache()
@@ -187,24 +197,66 @@ struct NewChatComposer: View {
             // button — neither of which can reach these attachments) still has something to hold.
             .onChange(of: draft) { _, text in
                 guard floating else { return }
-                NewChatComposerHoldover.shared.update(text: text, attachments: attachments)
+                NewChatComposerHoldover.shared.update(
+                    text: text, attachments: attachments,
+                    purposeOverride: activePurposeOverride,
+                    intelligenceLevelOverride: routingOverrideActive ? intelligenceLevel : nil)
             }
             .onChange(of: attachments) { _, staged in
                 guard floating else { return }
-                NewChatComposerHoldover.shared.update(text: draft, attachments: staged)
+                NewChatComposerHoldover.shared.update(
+                    text: draft, attachments: staged,
+                    purposeOverride: activePurposeOverride,
+                    intelligenceLevelOverride: routingOverrideActive ? intelligenceLevel : nil)
+            }
+            .onChange(of: intelligenceLevel) { _, level in
+                guard floating, routingOverrideActive else { return }
+                NewChatComposerHoldover.shared.update(
+                    text: draft, attachments: attachments,
+                    purposeOverride: activePurposeOverride,
+                    intelligenceLevelOverride: level)
             }
             .onAppear {
-                // Reopened within the grace period after an accidental click-out or Escape: pick
-                // the prompt back up where it was left. Past it (or after a chat actually
-                // started) this is nil and the panel opens fresh.
-                if floating, let held = NewChatComposerHoldover.shared.resume() {
-                    draft = held.text
-                    attachments = held.attachments
+                var resolvedPurposeOverride = activePurposeOverride
+                if !initialSeedApplied {
+                    if let initialSeed {
+                        // An explicit deep link always wins over an unrelated draft held from an
+                        // earlier panel. Its report must never be silently mixed into that prompt.
+                        NewChatComposerHoldover.shared.clear()
+                        draft = initialSeed.prompt
+                        attachments = initialSeed.attachments.map { ComposerAttachment.fromPending($0) }
+                        activePurposeOverride = initialSeed.purposeOverride
+                        resolvedPurposeOverride = initialSeed.purposeOverride
+                        if let level = initialSeed.intelligenceLevelOverride {
+                            intelligenceLevel = level
+                            routingOverrideActive = true
+                        }
+                    // Reopened within the grace period after an accidental click-out or Escape:
+                    // restore the words, attachment chips, and any trusted routing seed together.
+                    } else if floating, let held = NewChatComposerHoldover.shared.resume() {
+                        draft = held.text
+                        attachments = held.attachments
+                        activePurposeOverride = held.purposeOverride
+                        resolvedPurposeOverride = held.purposeOverride
+                        if let level = held.intelligenceLevelOverride {
+                            intelligenceLevel = level
+                            routingOverrideActive = true
+                        }
+                    }
+                    initialSeedApplied = true
                 }
                 if initialEphemeral { ephemeralMode = true }
                 if orchestraSelected { intelligenceLevel = .max }
                 if purposeService == nil {
-                    purposeService = PromptPurposeService(intelligence: store.intelligence)
+                    purposeService = PromptPurposeService(
+                        intelligence: store.intelligence,
+                        purposeOverride: resolvedPurposeOverride)
+                }
+                if floating {
+                    NewChatComposerHoldover.shared.update(
+                        text: draft, attachments: attachments,
+                        purposeOverride: activePurposeOverride,
+                        intelligenceLevelOverride: routingOverrideActive ? intelligenceLevel : nil)
                 }
                 // Keep the router's connected-provider view fresh (a login since launch
                 // should widen routing without a relaunch).
@@ -748,7 +800,7 @@ struct NewChatComposer: View {
 
     /// Whether this composer routes model/effort through the Intelligence slider.
     private var intelligenceRoutingActive: Bool {
-        intelligenceSliderEnabled && !manualOverrideActive
+        (intelligenceSliderEnabled || routingOverrideActive) && !manualOverrideActive
     }
 
     /// Manual choices made from the routed subtext keep the rail on screen. A complete pair is
@@ -1472,7 +1524,10 @@ struct NewChatComposer: View {
     /// words are spent, and the next ⌘N must open clean.
     private func closeFloatingPanel(holdingDraft: Bool = true) {
         if holdingDraft {
-            NewChatComposerHoldover.shared.update(text: draft, attachments: attachments)
+            NewChatComposerHoldover.shared.update(
+                text: draft, attachments: attachments,
+                purposeOverride: activePurposeOverride,
+                intelligenceLevelOverride: routingOverrideActive ? intelligenceLevel : nil)
             NewChatComposerHoldover.shared.beginHold()
         } else {
             NewChatComposerHoldover.shared.clear()
@@ -1662,6 +1717,7 @@ struct NewChatComposer: View {
 
 extension PurposeVerdict {
     var routingClassificationDescription: String {
+        if source == .explicit { return "Purpose override: \(reason)" }
         let source = self.source == .custom ? "" : " \(self.source.rawValue)"
         return "Classified by\(source): \(reason)"
     }
@@ -1777,7 +1833,8 @@ struct NewChatComposerOverlay: View {
                     draft: $draft, floating: true,
                     background: request.background,
                     initialEphemeral: request.ephemeral,
-                    maxEntryHeight: max(60, geo.size.height - Self.entryChromeReserve))
+                    maxEntryHeight: max(60, geo.size.height - Self.entryChromeReserve),
+                    initialSeed: request.seed)
                     // The card keeps its own rounded chrome, backed by the system Liquid Glass
                     // material so it samples and refracts the pane behind it — tinted with the
                     // same ink as the in-session composer (`ComposerGlass`, which carries its own

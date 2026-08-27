@@ -451,6 +451,15 @@ cat > "$CONTENTS/Info.plist" <<PLIST
 	<string>$APP_NAME</string>
 	<key>CFBundleDisplayName</key>
 	<string>$APP_NAME</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>$BUNDLE_ID.resolve-report</string>
+			<key>CFBundleURLSchemes</key>
+			<array><string>nucleic</string></array>
+		</dict>
+	</array>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
