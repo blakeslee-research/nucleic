@@ -12,6 +12,11 @@ struct HydrangeaShardStoreTests {
     private let key = try! HydrangeaCrypto.ProjectKey(bytes: Data((0..<32).map { UInt8($0) }))
     private var crypto: HydrangeaCrypto { HydrangeaCrypto(projectKey: key) }
 
+    @Test func shippingGarbageCollectionModeIsOrphanOnlyByOwnerActivation() {
+        // This pin makes any future mode change a deliberate, test-visible event.
+        #expect(HydrangeaGarbageCollectionActivation.shippingMode == .orphanOnly)
+    }
+
     private func makeStore(root: URL, keyKnown: Bool = true) -> HydrangeaShardStore {
         let held = keyKnown ? key : nil
         return HydrangeaShardStore(root: root, keyProvider: { _ in held })

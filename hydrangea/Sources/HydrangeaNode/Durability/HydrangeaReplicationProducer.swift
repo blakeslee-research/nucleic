@@ -414,6 +414,17 @@ extension HydrangeaNode {
         await publishGarbageCollectionDiagnostics(
             fullModePolicy: authorization.status(
                 projectUUID: due.projectUUID, fullMode: report.fullMode))
+        let eligibleCount = report.manifestFilesEligible + report.shardFilesEligible
+            + report.quarantineFilesEligible
+        let removedCount = report.manifestFilesRemoved + report.shardFilesRemoved
+            + report.quarantineFilesRemoved
+        diagnosticsLog.append(
+            subsystem: .garbageCollection,
+            message: "garbage collection \(report.outcome.rawValue); "
+                + "project=\(report.projectUUID.uuidString); "
+                + "eligible=\(eligibleCount); removed=\(removedCount); "
+                + "failures=\(report.deletionFailures)",
+            at: report.completedAt)
     }
 
     /// One pass's `.full` authorization: the policy the store will be given, plus the gate reading

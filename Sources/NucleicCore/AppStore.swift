@@ -17518,7 +17518,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let uuid = UUID(uuidString: project.id.rawValue)
             ?? HydrangeaService.derivedUUID(fromLegacyID: project.id.rawValue)
         return HydrangeaService.ProjectInput(
-            uuid: uuid, rootPath: project.rootPath, defaultBranch: project.defaultBranch.value)
+            uuid: uuid, displayName: project.name, rootPath: project.rootPath,
+            defaultBranch: project.defaultBranch.value)
     }
 
     // MARK: Hydrangea lock contexts (node data facade)

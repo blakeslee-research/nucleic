@@ -938,9 +938,158 @@ private final class HydrangeaLiveMeshDiagnosticsProvider: @unchecked Sendable {
     }
 }
 
+/// One structural event emitted by a node-owned subsystem. This is deliberately separate from
+/// the app's `MeshDiagnosticsEvent`: the SDK log has its own lifetime and subsystem vocabulary.
+public struct HydrangeaDiagnosticsLogEntry: Codable, Sendable, Equatable {
+    public enum Subsystem: String, Codable, Sendable, Equatable, CaseIterable {
+        case server
+        case client
+        case durability
+        case garbageCollection
+    }
+
+    public let timestamp: Date
+    public let subsystem: Subsystem
+    public let message: String
+
+    public init(timestamp: Date, subsystem: Subsystem, message: String) {
+        self.timestamp = timestamp
+        self.subsystem = subsystem
+        self.message = message
+    }
+}
+
+/// Process-lifetime, oldest-first node diagnostics ring. The fixed production bound of 500
+/// matches the app activity log while keeping the SDK log independently owned and clearable.
+final class HydrangeaNodeDiagnosticsLog: @unchecked Sendable {
+    static let defaultCapacity = 500
+
+    private let capacity: Int
+    private let lock = NSLock()
+    private var entries: [HydrangeaDiagnosticsLogEntry] = []
+
+    init(capacity: Int = defaultCapacity) {
+        self.capacity = max(1, capacity)
+    }
+
+    func append(
+        subsystem: HydrangeaDiagnosticsLogEntry.Subsystem,
+        message: String,
+        at timestamp: Date
+    ) {
+        lock.lock()
+        entries.append(.init(timestamp: timestamp, subsystem: subsystem, message: message))
+        if entries.count > capacity {
+            entries.removeFirst(entries.count - capacity)
+        }
+        lock.unlock()
+    }
+
+    func append(_ event: HydrangeaNode.Event, at timestamp: Date) {
+        switch event {
+        case .serverDiagnosticsChanged(let snapshot):
+            let message: String
+            switch snapshot.state {
+            case .off: message = "server down"
+            case .starting: message = "server starting"
+            case .running: message = "server up"
+            }
+            append(
+                subsystem: .server,
+                message: snapshot.lastError.map { "\(message): \($0.message)" } ?? message,
+                at: timestamp)
+        case .clientDiagnosticsChanged(let snapshot):
+            let message: String
+            switch snapshot.state {
+            case .off: message = "client disconnected"
+            case .starting: message = "client connecting"
+            case .running: message = "client connected; peers=\(snapshot.peerCount)"
+            }
+            append(
+                subsystem: .client,
+                message: snapshot.lastError.map { "\(message): \($0.message)" } ?? message,
+                at: timestamp)
+        case .peersChanged(let snapshot):
+            append(
+                subsystem: .client,
+                message: "peer connections changed; connected="
+                    + "\(snapshot.peers.filter(\.connected).count); total=\(snapshot.peers.count)",
+                at: timestamp)
+        case .durabilityDiagnosticsChanged(let snapshot):
+            let message: String
+            if let error = snapshot.lastError {
+                message = "durability failed: \(error.message)"
+            } else if snapshot.lastTickAt != nil {
+                message = "durability pass completed"
+            } else {
+                message = "durability \(snapshot.state.rawValue)"
+            }
+            append(subsystem: .durability, message: message, at: timestamp)
+        default:
+            break
+        }
+    }
+
+    func snapshot() -> [HydrangeaDiagnosticsLogEntry] {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries
+    }
+
+    func clear() {
+        lock.lock()
+        entries.removeAll()
+        lock.unlock()
+    }
+}
+
+private final class HydrangeaDiagnosticsNodeProvider: @unchecked Sendable {
+    typealias ProjectNameProvider = @Sendable (UUID) async -> String?
+
+    private let lock = NSLock()
+    private var projectNameProvider: ProjectNameProvider?
+    private var diagnosticsLog: HydrangeaNodeDiagnosticsLog?
+
+    func install(
+        projectNameProvider: @escaping ProjectNameProvider,
+        diagnosticsLog: HydrangeaNodeDiagnosticsLog
+    ) {
+        lock.lock()
+        self.projectNameProvider = projectNameProvider
+        self.diagnosticsLog = diagnosticsLog
+        lock.unlock()
+    }
+
+    private func installedProjectNameProvider() -> ProjectNameProvider? {
+        lock.lock()
+        defer { lock.unlock() }
+        return projectNameProvider
+    }
+
+    func projectName(for projectUUID: UUID) async -> String? {
+        guard let provider = installedProjectNameProvider() else { return nil }
+        return await provider(projectUUID)
+    }
+
+    func logSnapshot() -> [HydrangeaDiagnosticsLogEntry] {
+        lock.lock()
+        let log = diagnosticsLog
+        lock.unlock()
+        return log?.snapshot() ?? []
+    }
+
+    func clearLog() {
+        lock.lock()
+        let log = diagnosticsLog
+        lock.unlock()
+        log?.clear()
+    }
+}
+
 /// Actor-backed read-only diagnostics facade for independently observable server, client, and
 /// durability lifecycles plus operation-shaped store reads.
 public actor HydrangeaDiagnostics {
+    private nonisolated let nodeProvider = HydrangeaDiagnosticsNodeProvider()
     private var server: HydrangeaServerDiagnostics
     private var client: HydrangeaClientDiagnostics
     private var durability: HydrangeaDurabilityDiagnostics
@@ -1071,6 +1220,30 @@ public actor HydrangeaDiagnostics {
         return await durabilityRuntimeBox.withRuntime { runtime in
             await runtime.storeSnapshot(peers: peers)
         } ?? HydrangeaStoreSnapshot(projects: [], blocked: [], peers: [])
+    }
+
+    nonisolated func installNodeProvider(
+        projectName: @escaping @Sendable (UUID) async -> String?,
+        diagnosticsLog: HydrangeaNodeDiagnosticsLog
+    ) {
+        nodeProvider.install(
+            projectNameProvider: projectName,
+            diagnosticsLog: diagnosticsLog)
+    }
+
+    public func projectName(for projectUUID: UUID) async -> String? {
+        guard let displayName = await nodeProvider.projectName(for: projectUUID),
+              !displayName.isEmpty
+        else { return nil }
+        return displayName
+    }
+
+    public func logSnapshot() -> [HydrangeaDiagnosticsLogEntry] {
+        nodeProvider.logSnapshot()
+    }
+
+    public func clearLog() {
+        nodeProvider.clearLog()
     }
 
     public func lockFold(projectUUID: UUID) async -> HydrangeaLockFold? {

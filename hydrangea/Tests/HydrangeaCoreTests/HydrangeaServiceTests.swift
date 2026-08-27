@@ -63,7 +63,8 @@ struct HydrangeaServiceTests {
             sessionID: "svc-1", worktreePath: f.sessionWT, branch: "nucleic/svc-session",
             baseSHA: try await f.sh(["rev-parse", "main"], in: f.repo),
             project: HydrangeaService.ProjectInput(
-                uuid: projectUUID, rootPath: f.repo, defaultBranch: "main"))
+                uuid: projectUUID, displayName: "Test Project",
+                rootPath: f.repo, defaultBranch: "main"))
     }
 
     // MARK: - Produce pipeline
@@ -172,10 +173,12 @@ struct HydrangeaServiceTests {
 
         let service = makeService(f)
         let blocked = HydrangeaService.ProjectInput(
-            uuid: UUID(), rootPath: shallowPath, defaultBranch: "main")
+            uuid: UUID(), displayName: "Blocked Project",
+            rootPath: shallowPath, defaultBranch: "main")
         #expect(await service.enrollmentState(for: blocked) == .blocked(reason: "shallow clone"))
         let fine = HydrangeaService.ProjectInput(
-            uuid: projectUUID, rootPath: f.repo, defaultBranch: "main")
+            uuid: projectUUID, displayName: "Test Project",
+            rootPath: f.repo, defaultBranch: "main")
         #expect(await service.enrollmentState(for: fine) == .enrolled)
 
         // A blocked project produces nothing on tick.
@@ -194,7 +197,8 @@ struct HydrangeaServiceTests {
         defer { try? FileManager.default.removeItem(at: f.root) }
         let service = makeService(f)  // ownerDeviceID: "host-A"
         let project = HydrangeaService.ProjectInput(
-            uuid: projectUUID, rootPath: f.repo, defaultBranch: "main")
+            uuid: projectUUID, displayName: "Test Project",
+            rootPath: f.repo, defaultBranch: "main")
         _ = service.custody.ensureKey(for: projectUUID)
         let ref = HydrangeaManifest.ProjectRef(uuid: projectUUID)
         let chainKey = HydrangeaStreamKey(
@@ -249,7 +253,8 @@ struct HydrangeaServiceTests {
         defer { try? FileManager.default.removeItem(at: f.root) }
         let service = makeService(f)
         let project = HydrangeaService.ProjectInput(
-            uuid: projectUUID, rootPath: f.repo, defaultBranch: "main")
+            uuid: projectUUID, displayName: "Test Project",
+            rootPath: f.repo, defaultBranch: "main")
         _ = service.custody.ensureKey(for: projectUUID)
         let chainKey = HydrangeaStreamKey(
             projectUUID: projectUUID, stream: .lock, sessionID: nil)
@@ -382,7 +387,8 @@ struct HydrangeaServiceTests {
         let blockedUUID = UUID()
         _ = await service.enrollmentState(
             for: HydrangeaService.ProjectInput(
-                uuid: blockedUUID, rootPath: shallowPath, defaultBranch: "main"))
+                uuid: blockedUUID, displayName: "Blocked Project",
+                rootPath: shallowPath, defaultBranch: "main"))
 
         let snapshot = await service.storeSnapshot(peers: [])
         #expect(snapshot.blocked.map(\.uuid) == [blockedUUID])

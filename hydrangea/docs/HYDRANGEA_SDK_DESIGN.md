@@ -576,6 +576,19 @@ display name (the name still lives in `AppStore.projects`/`hydrangeaProjectName(
 `AppStore.meshDiagnostics`; the node owns no diagnostic log store and this phase adds no new
 delegate or public configuration surface.)*
 
+*(As-built, 2026-08-26 — the final two diagnostics gaps above are closed without changing the
+node's public initializer or configuration. `HydrangeaService.ProjectInput` now compile-forces a
+`displayName`; the app supplies `Project.name`, and `projectName(for:)` resolves the current
+durability inputs on demand (an explicit empty lock-only name is honestly returned as absent,
+never inferred from a folder). The node now owns an in-memory, oldest-first 500-entry ring and
+exposes `logSnapshot()`/`clearLog()` using the typed, Codable `HydrangeaDiagnosticsLogEntry`
+(timestamp + server/client/durability/garbage-collection subsystem + structural message). Its
+existing event choke point records server lifecycle, client/peer connection and durability-pass
+outcomes, while the GC completion point records per-pass candidate/removal/failure summaries.
+The remaining adoption caveat is app-side: `AppStore.meshDiagnostics` is still the app's own live
+buffer and is not rerouted into this node log; the app viewer continues reading that buffer until
+it adopts the SDK snapshot and clear methods in a follow-up.)*
+
 ### 3.6 Review caveats
 
 Open shape questions flagged for API review: (a) one `Delegates` struct vs. constructor-injected
@@ -2094,6 +2107,13 @@ suites (`SyncHostTests` / `PeerClientTests` / `FilePairedDeviceStoreTests`, with
 capability tests executing under the Apple SDK for the first time), and the child package's full
 1054-test run — 1,909 Darwin tests, zero failures, zero compile errors; the `578d54295` class of
 Linux-invisible mac break did not recur.
+
+> **Owner activation (2026-08-26).** The shipping mode flips `.reportOnly` → `.orphanOnly` for
+> newly constructed nodes, so each project can reclaim orphaned manifests from the
+> archive-retirement race and other unreachable content past the 48 h sweep / 14 d quarantine
+> floors. Declared/pinned roots and head closures remain impossible to reclaim; `.full` still
+> needs the fleet gate and a further owner flip. Recompilation with `.reportOnly` remains the
+> rollback.
 
 ### 7.5 Rollback stance
 
