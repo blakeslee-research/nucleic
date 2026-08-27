@@ -56,7 +56,7 @@ struct ActivityFeedListView: View {
             if store.activityFeed.isEmpty {
                 ContentUnavailableView(
                     "No fleet activity yet", systemImage: "bell.slash",
-                    description: Text("Finished chats, approvals, ships, and transfers from every Mac and runner land here."))
+                    description: Text("Finished chats, approvals, ships, and transfers from every device on your mesh land here."))
             }
         }
         .onAppear { store.markFeedSeen() }

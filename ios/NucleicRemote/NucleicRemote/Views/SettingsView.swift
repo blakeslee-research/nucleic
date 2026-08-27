@@ -103,10 +103,10 @@ struct SettingsView: View {
                 } header: {
                     Text("Connection")
                 } footer: {
-                    Text("“Connected” means this device can reach your mesh — a Mac or a cloud runner "
-                         + "(an iPhone can send jobs to cloud runners without a Mac connection). Each "
-                         + "device shows how it's reached: on your network (LAN), your tailnet, the "
-                         + "relay, a direct link, or by way of another device. Swipe a Mac to remove it.")
+                    Text("“Connected” means this device can reach your mesh — any of the devices "
+                         + "hosting your chats. Each device shows how it's reached: on your network "
+                         + "(LAN), your tailnet, the relay, a direct link, or by way of another "
+                         + "device. Swipe a Mac to remove it.")
                 }
 
                 // Remote agent sign-in (docs/REMOTE_AGENT_LOGIN.md): each connected host's

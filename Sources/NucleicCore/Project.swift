@@ -1285,7 +1285,8 @@ public enum MacVMSettings {
 }
 
 /// Hydrangea runner settings (docs/HYDRANGEA_RUNNER.md §7): the **max runners** cap the user sets
-/// in Settings ▸ Hydrangea ▸ Hydrangea Cloud. It configures the runner *pool* (the Mac pushes it
+/// in Settings ▸ Hydrangea ▸ Hydrangea Cloud — a section only a local dev build shows, since the
+/// managed pool is not a launch feature (see ``isAvailable``). It configures the runner *pool* (the Mac pushes it
 /// to the control plane via `PATCH /v1/pool/settings`, which clamps it server-side too); it
 /// mirrors the macOS VM cap pattern (`MacVMSettings` maxConcurrent + `MacVMManager.ensureRunning`
 /// enforcement) onto the cloud pool — the ceiling on how many independent runner peers the pool
@@ -1311,8 +1312,27 @@ public enum RunnerSettings {
     /// and the server agree.
     public static let maxRunnersRange = 1...16
 
-    /// Whether the runner service is enabled app-wide.
-    public static var serviceEnabled: Bool { defaults.bool(forKey: serviceEnabledKey) }
+    /// Whether Hydrangea Cloud — the *managed* runner pool this Mac provisions from the control
+    /// plane — is offered at all. False on every distributed channel: the pool is not a launch
+    /// feature, so no shipping build shows its settings section and ``serviceEnabled`` reads false
+    /// there, which also keeps the composer from offering the Hydrangea destination on the strength
+    /// of a pool that cannot boot. Everything below stays intact — a self-hosted host is a different
+    /// story entirely (it joins the mesh as an ordinary peer and never touches the control plane),
+    /// and local dev builds keep the section so the pool stays exercisable. Channel switch mirrors
+    /// `ContainerManager.channelSuffix`.
+    public nonisolated static let isAvailable: Bool = {
+        #if NUCLEIC_STABLE || NUCLEIC_RC || NUCLEIC_BETA || NUCLEIC_CANARY
+        return false
+        #else
+        return true
+        #endif
+    }()
+
+    /// Whether the runner service is enabled app-wide. Fails closed on any channel where
+    /// ``isAvailable`` is false, so a default left set by an earlier build can't revive the pool.
+    public static var serviceEnabled: Bool {
+        isAvailable && defaults.bool(forKey: serviceEnabledKey)
+    }
 
     /// The configured max-runners cap, clamped to ``maxRunnersRange``. Unset ⇒
     /// ``defaultMaxRunners``.

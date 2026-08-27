@@ -361,8 +361,8 @@ struct HydrangeaViewerView: View {
             if copyHolders.isEmpty {
                 emptyStateRow(
                     "No other Hydrangea-capable devices on your mesh.",
-                    detail: "Pair another Mac or add a runner so Copies of this Mac's work have "
-                        + "somewhere to live — a mesh of one can't protect your data elsewhere.")
+                    detail: "Pair another Mac so Copies of this Mac's work have somewhere to "
+                        + "live — a mesh of one can't protect your data elsewhere.")
             } else {
                 ForEach(copyHolders, id: \.deviceID) { peer in
                     holderRow(peer)

@@ -42,8 +42,8 @@ struct MeshInfoView: View {
         } header: {
             Text("Mesh")
         } footer: {
-            Text("The mesh as this device sees it — “connected” means it can reach any device on the "
-                 + "mesh, a Mac or a cloud runner. Read-only; structural metadata only.")
+            Text("The mesh as this device sees it — “connected” means it can reach any device on "
+                 + "the mesh. Read-only; structural metadata only.")
         }
     }
 

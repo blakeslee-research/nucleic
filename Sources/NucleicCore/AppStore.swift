@@ -20020,6 +20020,10 @@ extension AppStore: SyncHostBridge {
     /// enabled and can be auto-provisioned on demand. The composer's "Run on" picker gates on this
     /// (not `meshDispatchAvailable`) so Hydrangea is offered before any runner is live — selecting
     /// it boots one hands-free (HYDRANGEA_RUNNER §3).
+    ///
+    /// The second arm is inert on every shipping channel, where `RunnerSettings.serviceEnabled`
+    /// reads false (``RunnerSettings/isAvailable``): with no managed pool to boot, the destination
+    /// is offered only when one of the user's own hosts is actually live.
     public func meshDispatchPossible(for project: Project) -> Bool {
         meshDispatchAvailable(for: project) || RunnerSettings.serviceEnabled
     }
@@ -20522,7 +20526,9 @@ extension AppStore: SyncHostBridge {
             case .idle: return "Provisioning a cloud runner…"
             }
         }
-        return "Waiting for a runner to free up…"
+        // The only branch a shipping build reaches: with the managed pool unavailable
+        // (`RunnerSettings.isAvailable`), a parked chat waits for one of the user's own hosts.
+        return "Waiting for a host to free up…"
     }
 
     /// Retry every parked mesh dispatch (durable queue) — driven when a runner's presence

@@ -68,7 +68,7 @@ struct AgentAccountsSection: View {
                 }
                 Button("Cancel", role: .cancel) { deleteTarget = nil }
             } message: {
-                Text("Your Macs, cloud runners, and this iPhone all drop it. A tombstone keeps "
+                Text("Every device on your mesh drops it, including this iPhone. A tombstone keeps "
                      + "any offline device from bringing it back; signing in again re-enables "
                      + "the provider everywhere.")
             }
@@ -79,9 +79,9 @@ struct AgentAccountsSection: View {
     /// holds mirrored logins — the holder note (an encrypted copy lives here, so a fresh
     /// runner can be credentialed with every Mac asleep).
     private var footerText: String {
-        var text = "Sign-ins run on the host — your Mac or a cloud runner — and sync to every "
-            + "device in your mesh. This phone only shows the consent page and relays "
-            + "the sign-in code over the encrypted channel."
+        var text = "Sign-ins run on the host — your Mac — and sync to every device in your mesh. "
+            + "This phone only shows the consent page and relays the sign-in code over the "
+            + "encrypted channel."
         let held = store.phoneVaultKinds.compactMap { kind -> String? in
             switch kind {
             case .claudeOAuth: "Claude"
@@ -93,7 +93,7 @@ struct AgentAccountsSection: View {
         if !held.isEmpty {
             text += " This iPhone also keeps an encrypted copy of the "
                 + held.joined(separator: " and ")
-                + " sign-in, so it can credential a fresh runner on its own."
+                + " sign-in, so it can credential a new host on its own."
         }
         return text
     }

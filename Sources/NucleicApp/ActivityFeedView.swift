@@ -49,7 +49,7 @@ private struct ActivityFeedList: View {
                     Text("No fleet activity yet")
                         .font(.callout)
                         .foregroundStyle(.secondary)
-                    Text("Finished chats, approvals, ships, and transfers from every Mac and runner land here.")
+                    Text("Finished chats, approvals, ships, and transfers from every device on your mesh land here.")
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                         .multilineTextAlignment(.center)
