@@ -72,6 +72,9 @@ struct PurposeMLClassifierTests {
             == "Classified by afm: planning request")
     }
 
+    // `@MainActor` because the assertions read `PromptPurposeService`'s state directly, and the
+    // service is main-actor isolated; without it the test target doesn't compile at all.
+    @MainActor
     @Test func trustedPurposeOverrideBypassesEveryClassifierLayer() async {
         let intelligence = CountingIntelligence()
         let model = CountingModel()
