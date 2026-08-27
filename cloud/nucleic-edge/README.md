@@ -46,18 +46,22 @@ curl -i -XPOST http://localhost:8787/v1/heartbeat \
 
 Bindings in `wrangler.jsonc`: AE datasets `NUCLEIC_DAI` + `NUCLEIC_RELAY_DAU`; private R2 bucket
 `NUCLEIC_SESSION_REPORTS`; the `ROOMS` Durable Object namespace (SQLite-backed `Room`); KV
-`NUCLEIC_RELAY_TOKENS`, `NUCLEIC_PUSH_TOKENS`, `NUCLEIC_TESTER_APPS`; the `OWNER_EMAIL`
-`send_email` binding; and both custom-domain routes (`api.` and `relay.nucleic.blakeslee.xyz`)
-onto this one Worker. The relay/APNS and tester secrets have their own sections.
+`NUCLEIC_RELAY_TOKENS`, `NUCLEIC_PUSH_TOKENS`, `NUCLEIC_TESTER_APPS`; the `OWNER_EMAIL` and
+`REPORT_EMAIL` Cloudflare Email Service bindings; and both custom-domain routes (`api.` and
+`relay.nucleic.blakeslee.xyz`) onto this one Worker. The relay/APNS and tester secrets have their
+own sections.
 
 1. Ensure the **`blakeslee.xyz` zone** is on this account (the `routes` custom domains need it).
 2. Create the private R2 bucket `nucleic-session-reports`. Do **not** attach a public/custom
    domain. In R2 → Bucket → Settings → Object lifecycle rules, add a rule for prefix `reports/`
    that expires objects after **90 days**. This lifecycle rule is part of the feature's privacy
    contract; do not deploy the client-visible report path without it.
-3. Deploy: `npm run deploy` — provisions both custom domains + certs and creates the `nucleic_dai`
+3. In Cloudflare Email Service, onboard `blakeslee.xyz` as a sending domain and verify
+   `feedback@blakeslee.xyz` as a destination. `REPORT_EMAIL` is pinned to that address; report mail
+   is sent from `nucleic-reports@blakeslee.xyz`.
+4. Deploy: `npm run deploy` — provisions both custom domains + certs and creates the `nucleic_dai`
    and `nucleic_relay_dau` datasets on first write.
-4. Query DAI — daily active **installs** (AE SQL API), e.g. last 30 days split by platform:
+5. Query DAI — daily active **installs** (AE SQL API), e.g. last 30 days split by platform:
 
    ```sql
    SELECT toStartOfDay(timestamp) AS d, blob1 AS platform, count(DISTINCT index1) AS dai
@@ -104,7 +108,15 @@ stores, auth files, unrelated repository files, or a sweep of the provider home.
 - generates an opaque report ID and returns it to the app (`201 {"id":"…"}`);
 - writes `reports/<id>.json` to `NUCLEIC_SESSION_REPORTS` with an `agentTask` dispatch instruction
   and no request headers or IP;
+- sends a summary notification through the fixed-destination `REPORT_EMAIL` binding to
+  `feedback@blakeslee.xyz` after storage succeeds. The email contains the report/R2 identifiers,
+  timestamps, session/backend/status, client/build fields, and diagnostic counts/availability; it
+  never contains the explanation, transcript contents, patch, error text, or attachments;
 - relies on the bucket's required 90-day `reports/` lifecycle rule for deletion.
+
+Email delivery is best-effort. If Cloudflare Email Service is temporarily unavailable, the R2
+report remains authoritative and the client still receives its report ID, avoiding duplicate
+submissions caused by retrying an already-stored report.
 
 Keep the bucket private. Operators can locate a report by the reference ID shown to the user; that
 same ID lets support honor an early-deletion request without needing an email or persistent user ID.

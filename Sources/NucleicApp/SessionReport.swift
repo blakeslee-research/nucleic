@@ -243,7 +243,8 @@ struct SessionReportSheet: View {
                     + "prompts, tool output, paths, personal data, or secrets. Credential stores, "
                     + "auth files, and unrelated repository files are not separately collected. The report is stored "
                     + "privately in Cloudflare R2 for up to 90 days and passed to an agent to "
-                    + "investigate the problem.")
+                    + "investigate the problem. A summary-only email notifies the developers; it "
+                    + "does not include your explanation, transcript, patch, or an attachment.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

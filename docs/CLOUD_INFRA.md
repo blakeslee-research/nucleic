@@ -427,6 +427,13 @@ Report** action transmits anything.
 - **Retention:** an R2 lifecycle rule on `reports/` deletes objects after 90 days. This rule must
   be configured before deploying the app-facing path. The returned report ID lets support locate
   and delete a report early without collecting a durable user identifier.
+- **Developer notification:** after the R2 write succeeds, the Worker uses its fixed-destination
+  `REPORT_EMAIL` Cloudflare Email Service binding to notify `feedback@blakeslee.xyz` from
+  `nucleic-reports@blakeslee.xyz`. Mail contains lookup IDs, timestamps, session/backend/status,
+  client/build metadata, and diagnostic counts/availability only—never the explanation, transcript,
+  patch, error text, or an attachment. Delivery failure is logged by report ID but does not reject
+  or duplicate the authoritative stored report. Onboard `blakeslee.xyz` as a sending domain and
+  verify `feedback@blakeslee.xyz` as a destination before deployment.
 - **Abuse:** keep the request/body caps and add a Cloudflare Rate Limiting rule on
   `/v1/session-report`; never log rejected request bodies.
 - **Agent handoff:** the stored object adds a machine-readable `agentTask` instruction alongside
@@ -451,6 +458,7 @@ one-shot content submission with its own consent screen.
 | Analytics Engine | dataset `nucleic_relay_dau` (binding `NUCLEIC_RELAY_DAU`) | relay DAU — daily active users (§2.2) |
 | KV | `NUCLEIC_RELAY_TOKENS`, `NUCLEIC_PUSH_TOKENS`, `NUCLEIC_TESTER_APPS` | relay admission, device tokens, trusted-tester applications (§5) |
 | Send Email | `OWNER_EMAIL` → `accounts@abkslm.com` (Email Routing) | trusted-tester owner notification (§5) |
+| Send Email | `REPORT_EMAIL` → `feedback@blakeslee.xyz` (Cloudflare Email Service) | new problem-report developer notification (§6) |
 | Secrets | `APNS_KEY_P8`, `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_TOPIC`, `APNS_ENV`, `TESTER_APP_SECRET`, `TURNSTILE_SECRET?` | APNS sender; trusted-tester link signing + anti-spam |
 | Cron (optional) | prune expired tokens / stale heartbeat rows | hygiene |
 | DNS | `updates.` (R2), `api.` + `relay.` (Worker custom domains) | all |

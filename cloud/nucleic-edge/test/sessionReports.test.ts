@@ -107,13 +107,19 @@ function reportRequest(body: unknown, contentType = "application/json"): Request
 
 test("handler stores a directly addressable agent work item and returns its reference id", async () => {
   const objects = new Map<string, { value: string; options: R2PutOptions }>();
+  const messages: any[] = [];
   const bucket = {
     put: async (key: string, value: string, options: R2PutOptions) => {
       objects.set(key, { value, options });
       return {} as R2Object;
     },
   } as unknown as R2Bucket;
-  const env = { NUCLEIC_SESSION_REPORTS: bucket } satisfies SessionReportEnv;
+  const env = {
+    NUCLEIC_SESSION_REPORTS: bucket,
+    REPORT_EMAIL: {
+      send: async (message: unknown) => { messages.push(message); return {} as any; },
+    } as unknown as SendEmail,
+  } satisfies SessionReportEnv;
   const response = await handleSessionReport(
     reportRequest(valid), env, new Date("2026-08-27T12:34:56.000Z"), () => "report-123");
 
@@ -133,12 +139,54 @@ test("handler stores a directly addressable agent work item and returns its refe
   assert.equal(report.diagnostics.workingTree.patch, valid.diagnostics.workingTree.patch);
   assert.equal(report.ip, undefined);
   assert.equal(report.requestHeaders, undefined);
+
+  assert.equal(messages.length, 1);
+  const message = messages[0];
+  assert.equal(message.to, "feedback@blakeslee.xyz");
+  assert.equal(message.from, "nucleic-reports@blakeslee.xyz");
+  assert.equal(message.subject, "[Nucleic] New session report report-123");
+  assert.match(message.text, /Report ID: report-123/);
+  assert.match(message.text, /R2 object: reports\/report-123\.json/);
+  assert.match(message.text, /Client: beta · 0\.2\.0 \(1042\)/);
+  assert.match(message.text, /Session status: error/);
+  assert.match(message.text, /Normalized events: 1/);
+  assert.match(message.text, /Changed files: 1/);
+  assert.match(message.text, /User explanation: provided in the R2 report/);
+  // Notification mail is a locator/summary, never a second copy of sensitive report content.
+  assert.doesNotMatch(message.text, /The agent stopped after a failed tool call/);
+  assert.doesNotMatch(message.text, /diff --git/);
+  assert.doesNotMatch(message.text, /backend exited/);
+  assert.doesNotMatch(message.html, /diff --git/);
+});
+
+test("handler keeps a stored report successful when notification email fails", async () => {
+  const objects = new Map<string, string>();
+  const env = {
+    NUCLEIC_SESSION_REPORTS: {
+      put: async (key: string, value: string) => {
+        objects.set(key, value);
+        return {} as R2Object;
+      },
+    } as unknown as R2Bucket,
+    REPORT_EMAIL: {
+      send: async () => { throw new Error("email unavailable"); },
+    } as unknown as SendEmail,
+  } satisfies SessionReportEnv;
+
+  const response = await handleSessionReport(
+    reportRequest(valid), env, new Date("2026-08-27T12:34:56.000Z"), () => "report-mail-failed");
+  assert.equal(response.status, 201);
+  assert.ok(objects.has("reports/report-mail-failed.json"));
 });
 
 test("handler rejects non-JSON and invalid JSON without writing", async () => {
   let writes = 0;
+  let emails = 0;
   const env = {
     NUCLEIC_SESSION_REPORTS: { put: async () => { writes += 1; } } as unknown as R2Bucket,
+    REPORT_EMAIL: {
+      send: async () => { emails += 1; return {} as any; },
+    } as unknown as SendEmail,
   } satisfies SessionReportEnv;
   assert.equal((await handleSessionReport(reportRequest(valid, "text/plain"), env)).status, 415);
   const broken = new Request("https://api.nucleic.blakeslee.xyz/v1/session-report", {
@@ -146,12 +194,17 @@ test("handler rejects non-JSON and invalid JSON without writing", async () => {
   });
   assert.equal((await handleSessionReport(broken, env)).status, 400);
   assert.equal(writes, 0);
+  assert.equal(emails, 0);
 });
 
 test("handler rejects a declared oversized envelope before reading or writing it", async () => {
   let writes = 0;
+  let emails = 0;
   const env = {
     NUCLEIC_SESSION_REPORTS: { put: async () => { writes += 1; } } as unknown as R2Bucket,
+    REPORT_EMAIL: {
+      send: async () => { emails += 1; return {} as any; },
+    } as unknown as SendEmail,
   } satisfies SessionReportEnv;
   const request = new Request("https://api.nucleic.blakeslee.xyz/v1/session-report", {
     method: "POST",
@@ -163,4 +216,5 @@ test("handler rejects a declared oversized envelope before reading or writing it
   });
   assert.equal((await handleSessionReport(request, env)).status, 413);
   assert.equal(writes, 0);
+  assert.equal(emails, 0);
 });

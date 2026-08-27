@@ -9,6 +9,8 @@ export const MAX_EXPLANATION_BYTES = 8 * 1024;
 export const MAX_REQUEST_BYTES = 75 * 1024 * 1024;
 
 const REPORT_KIND = "nucleic.session-problem-report";
+export const REPORT_NOTIFICATION_ADDRESS = "feedback@blakeslee.xyz";
+export const REPORT_NOTIFICATION_FROM = "nucleic-reports@blakeslee.xyz";
 const CHANNELS = new Set(["dev", "canary", "beta", "rc", "stable"]);
 const WORKTREE_STATES = new Set(["captured", "notApplicable", "failed"]);
 const encoder = new TextEncoder();
@@ -62,6 +64,8 @@ export interface StoredSessionReport extends SessionReportSubmission {
 
 export interface SessionReportEnv {
   NUCLEIC_SESSION_REPORTS: R2Bucket;
+  /** Cloudflare Email Service binding pinned to the developer feedback inbox. */
+  REPORT_EMAIL: SendEmail;
 }
 
 export type ParseSessionReportResult =
@@ -109,6 +113,81 @@ function diagnostics(value: unknown): SessionDiagnostics | null {
   // Validation above narrows the required structure. Preserve the original object at the JSON
   // value level so future additive Swift fields reach the receiving agent.
   return raw as unknown as SessionDiagnostics;
+}
+
+function summaryValue(value: unknown, fallback = "—"): string {
+  if (typeof value === "string") {
+    const normalized = value.replace(/[\r\n\t]+/g, " ").trim();
+    return normalized ? normalized.slice(0, 160) : fallback;
+  }
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  return fallback;
+}
+
+const escapeHTML = (value: string): string =>
+  value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
+/**
+ * Notify developers without copying the diagnostic payload into email. The R2 object remains the
+ * single source of sensitive report content; mail carries lookup/build/status/count metadata only.
+ */
+async function notifyDevelopers(
+  env: SessionReportEnv,
+  report: StoredSessionReport,
+  objectKey: string,
+): Promise<void> {
+  const session = report.diagnostics.session;
+  const controller = record(report.diagnostics.controller) ?? {};
+  const transcript = report.diagnostics.transcript;
+  const canonical = record(transcript.canonicalJSONL);
+  const providerNative = record(transcript.providerNativeJSONL);
+  const workingTree = report.diagnostics.workingTree;
+  const files = Array.isArray(workingTree.files) ? workingTree.files : [];
+  const stat = record(workingTree.stat);
+  const approvals = Array.isArray(controller.pendingApprovals) ? controller.pendingApprovals : [];
+  const stalls = Array.isArray(controller.activeProcessStalls) ? controller.activeProcessStalls : [];
+
+  const rows: Array<[string, string]> = [
+    ["Report ID", report.id],
+    ["R2 object", objectKey],
+    ["Received", report.receivedAt],
+    ["Captured", report.diagnostics.capturedAt],
+    ["Session ID", summaryValue(session.id)],
+    ["Project ID", summaryValue(session.projectID)],
+    ["Backend", summaryValue(session.backend)],
+    ["Session status", summaryValue(session.status)],
+    ["Client", `${report.client.channel} · ${report.client.appVersion} (${report.client.build})`],
+    ["System", `macOS ${report.client.osVersion} · ${report.client.arch}`],
+    ["Normalized events", String(transcript.normalizedEvents.length)],
+    ["Canonical transcript", canonical ? `${summaryValue(canonical.byteCount, "0")} bytes` : "unavailable"],
+    ["Provider transcript", providerNative ? `${summaryValue(providerNative.byteCount, "0")} bytes` : "unavailable"],
+    ["Working tree", summaryValue(workingTree.status)],
+    ["Changed files", String(files.length)],
+    ["Diff", stat
+      ? `+${summaryValue(stat.added, "0")} / -${summaryValue(stat.removed, "0")}`
+      : "unavailable"],
+    ["Pending approvals", String(approvals.length)],
+    ["Active stalls", String(stalls.length)],
+    ["Capture issues", String(report.diagnostics.captureIssues.length)],
+    ["User explanation", report.explanation ? "provided in the R2 report" : "not provided"],
+  ];
+  const textRows = rows.map(([label, value]) => `${label}: ${value}`).join("\n");
+  const htmlRows = rows.map(([label, value]) =>
+    `<tr><td style="padding:5px 14px 5px 0;color:#6b6570;vertical-align:top;white-space:nowrap">${escapeHTML(label)}</td><td style="padding:5px 0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace">${escapeHTML(value)}</td></tr>`,
+  ).join("");
+
+  await env.REPORT_EMAIL.send({
+    from: REPORT_NOTIFICATION_FROM,
+    to: REPORT_NOTIFICATION_ADDRESS,
+    subject: `[Nucleic] New session report ${report.id}`,
+    text: `A new Nucleic session problem report is ready for investigation.\n\n${textRows}\n\nThe full diagnostic remains private in R2; it is not attached to this email.\n`,
+    html: `<!doctype html><html><body style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif;color:#181520;line-height:1.5">
+      <h2 style="margin:0 0 6px">New Nucleic session report</h2>
+      <p style="margin:0 0 16px;color:#5b5560">A machine-readable diagnostic is ready for investigation.</p>
+      <table style="border-collapse:collapse;font-size:14px;margin-bottom:18px">${htmlRows}</table>
+      <p style="color:#8b8590;font-size:12px">The full diagnostic remains private in Cloudflare R2 and is not attached to this email.</p>
+    </body></html>`,
+  });
 }
 
 /** Validate and normalize an untrusted report body. Kept pure for unit tests. */
@@ -224,6 +303,14 @@ export async function handleSessionReport(
       build: report.client.build,
     },
   });
+
+  // Storage is authoritative. A transient email failure must not turn a successfully persisted
+  // report into a client-visible failure (and a retry that creates a duplicate report).
+  try {
+    await notifyDevelopers(env, report, key);
+  } catch {
+    console.error(`session report notification failed id=${id}`);
+  }
 
   // The report id is safe operational telemetry; never log its content or request metadata.
   console.log(`session report stored id=${id}`);
