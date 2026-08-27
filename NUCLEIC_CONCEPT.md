@@ -335,8 +335,10 @@ designed and partly built but not yet deployed (§13).
 ## 9. Trust & privacy
 
 - **Local-first by design.** Code, transcripts (JSONL), and metadata (SQLite) stay on your Mac
-  unless you explicitly choose Report a Problem for one chat; that consent sheet shows exactly
-  what will be sent and the private report expires after 90 days.
+  unless you explicitly choose Report a Problem for one chat. That consent sheet discloses the
+  comprehensive machine-readable capture — session/project/live state, normalized and native
+  transcripts, and the current git patch — before it is passed to an investigation agent; the
+  private report expires after 90 days.
 - **End-to-end encrypted remote.** The phone link is Noise-encrypted; a future relay brokers
   ciphertext only.
 - **Real approval gating.** Every gated command and edit pauses for a human decision, risk-classified,

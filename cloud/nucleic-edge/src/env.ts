@@ -9,7 +9,7 @@ export interface Env {
   NUCLEIC_DAI: AnalyticsEngineDataset;
 
   // --- Explicit problem reports ---
-  /** Private R2 storage for user-initiated session transcript reports. The bucket has a 90-day
+  /** Private R2 storage for user-initiated session diagnostic reports. The bucket has a 90-day
    * lifecycle rule and no public domain. */
   NUCLEIC_SESSION_REPORTS: R2Bucket;
 

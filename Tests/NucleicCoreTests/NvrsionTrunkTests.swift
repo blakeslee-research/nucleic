@@ -397,6 +397,14 @@ struct NvrsionTrunkTests {
         let bStat = await trunk.sessionDiffStat(
             root: repo.root, trunkBranch: trunkBranch, base: "main", session: b)
         #expect(bStat == DiffStat(filesChanged: 1, added: 3, removed: 0))
+
+        // The diagnostic form keeps the same ownership boundary while retaining the full patch.
+        let aDiff = try await trunk.sessionDiff(
+            root: repo.root, trunkBranch: trunkBranch, base: "main", session: a)
+        #expect(aDiff.stat == aStat)
+        #expect(aDiff.files.map(\.path) == ["a.txt"])
+        #expect(aDiff.patch.contains("+a1"))
+        #expect(!aDiff.patch.contains("+b1"))
     }
 
     @Test func sessionDiffStatIsEmptyWithNoWorkOrAfterShipping() async throws {

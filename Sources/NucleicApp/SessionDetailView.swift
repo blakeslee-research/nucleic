@@ -733,7 +733,7 @@ struct SessionDetailView: View {
             }
         }
         .sheet(item: $sessionReport) { attachment in
-            SessionReportSheet(transcript: attachment.transcript)
+            SessionReportSheet(diagnostics: attachment.diagnostics)
         }
         .alert("Rename chat", isPresented: $renaming) {
             TextField("Name", text: $renameDraft)
@@ -4383,11 +4383,11 @@ struct SessionDetailView: View {
         guard !preparingSessionReport else { return }
         preparingSessionReport = true
         defer { preparingSessionReport = false }
-        guard let export = await store.exportOpenSession() else {
+        guard let diagnostics = await store.diagnosticReportForOpenSession() else {
             store.lastError = "Could not prepare this chat for reporting."
             return
         }
-        sessionReport = SessionReportAttachment(transcript: export.contents)
+        sessionReport = SessionReportAttachment(diagnostics: diagnostics)
     }
 }
 

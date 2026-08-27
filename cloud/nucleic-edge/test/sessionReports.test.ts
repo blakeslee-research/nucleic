@@ -5,14 +5,37 @@ import {
   handleSessionReport,
   MAX_EXPLANATION_BYTES,
   MAX_REQUEST_BYTES,
-  MAX_TRANSCRIPT_BYTES,
   parseSessionReport,
   type SessionReportEnv,
 } from "../src/sessionReports.ts";
 
 const valid = {
-  schemaVersion: 1,
-  transcript: "# Nucleic session export\n\n## Conversation\n\nhello",
+  schemaVersion: 2,
+  kind: "nucleic.session-problem-report",
+  diagnostics: {
+    schemaVersion: 1,
+    capturedAt: "2026-08-27T12:30:00Z",
+    session: {
+      id: "session-1",
+      projectID: "project-1",
+      transcriptPath: "/work/session.jsonl",
+      status: "error",
+    },
+    project: { id: "project-1", rootPath: "/work/project" },
+    application: { lastError: "backend exited", sessionOwnedLocally: true },
+    controller: { pendingApprovals: [], activeProcessStalls: [], isBetweenTurns: true },
+    transcript: {
+      normalizedEvents: [{ seq: 1, type: "error", error: { message: "backend exited" } }],
+      canonicalJSONL: { contents: "{\"version\":1}\n", byteCount: 14 },
+      providerNativeJSONL: { contents: "{\"type\":\"result\"}\n", byteCount: 18 },
+    },
+    workingTree: {
+      status: "captured",
+      files: [{ path: "Sources/App.swift", status: "modified", added: 1, removed: 1 }],
+      patch: "diff --git a/Sources/App.swift b/Sources/App.swift",
+    },
+    captureIssues: [],
+  },
   explanation: "  The agent stopped after a failed tool call.  ",
   client: {
     platform: "macos",
@@ -24,12 +47,14 @@ const valid = {
   },
 };
 
-test("parse accepts a report and trims the optional explanation", () => {
+test("parse accepts comprehensive diagnostics and preserves additive machine-readable fields", () => {
   const result = parseSessionReport(valid);
   assert.equal(result.ok, true);
   if (result.ok) {
     assert.equal(result.value.explanation, "The agent stopped after a failed tool call.");
-    assert.equal(result.value.transcript, valid.transcript);
+    assert.equal(result.value.diagnostics.session.id, "session-1");
+    assert.equal(result.value.diagnostics.transcript.normalizedEvents.length, 1);
+    assert.equal(result.value.diagnostics.workingTree.patch, valid.diagnostics.workingTree.patch);
   }
 });
 
@@ -42,19 +67,34 @@ test("parse accepts an omitted or blank explanation", () => {
   if (result.ok) assert.equal(result.value.explanation, undefined);
 });
 
-test("parse rejects malformed client metadata", () => {
-  assert.deepEqual(parseSessionReport({ ...valid, schemaVersion: 2 }), {
+test("parse rejects malformed envelope, diagnostics, and client metadata", () => {
+  assert.deepEqual(parseSessionReport({ ...valid, schemaVersion: 1 }), {
     ok: false, error: "schemaVersion", status: 422,
   });
-  assert.equal(parseSessionReport({ ...valid, client: { ...valid.client, platform: "ios" } }).ok, false);
-  assert.equal(parseSessionReport({ ...valid, client: { ...valid.client, channel: "nightly" } }).ok, false);
+  assert.equal(parseSessionReport({ ...valid, kind: "transcript" }).ok, false);
+  assert.equal(parseSessionReport({
+    ...valid,
+    diagnostics: { ...valid.diagnostics, transcript: {} },
+  }).ok, false);
+  assert.equal(parseSessionReport({
+    ...valid,
+    diagnostics: { ...valid.diagnostics, workingTree: { status: "unknown" } },
+  }).ok, false);
+  assert.equal(parseSessionReport({
+    ...valid, client: { ...valid.client, platform: "ios" },
+  }).ok, false);
+  assert.equal(parseSessionReport({
+    ...valid, client: { ...valid.client, channel: "nightly" },
+  }).ok, false);
 });
 
-test("parse enforces byte limits without truncating transcript content", () => {
-  const transcript = parseSessionReport({ ...valid, transcript: "x".repeat(MAX_TRANSCRIPT_BYTES + 1) });
-  assert.deepEqual(transcript, { ok: false, error: "transcript too large", status: 413 });
-  const explanation = parseSessionReport({ ...valid, explanation: "x".repeat(MAX_EXPLANATION_BYTES + 1) });
-  assert.deepEqual(explanation, { ok: false, error: "explanation too large", status: 413 });
+test("parse enforces the explanation byte limit without truncating it", () => {
+  const explanation = parseSessionReport({
+    ...valid, explanation: "x".repeat(MAX_EXPLANATION_BYTES + 1),
+  });
+  assert.deepEqual(explanation, {
+    ok: false, error: "explanation too large", status: 413,
+  });
 });
 
 function reportRequest(body: unknown, contentType = "application/json"): Request {
@@ -65,7 +105,7 @@ function reportRequest(body: unknown, contentType = "application/json"): Request
   });
 }
 
-test("handler stores a directly addressable private R2 object and returns its reference id", async () => {
+test("handler stores a directly addressable agent work item and returns its reference id", async () => {
   const objects = new Map<string, { value: string; options: R2PutOptions }>();
   const bucket = {
     put: async (key: string, value: string, options: R2PutOptions) => {
@@ -83,13 +123,16 @@ test("handler stores a directly addressable private R2 object and returns its re
   assert.ok(stored);
   assert.equal(stored.options.httpMetadata?.contentType, "application/json; charset=utf-8");
   assert.deepEqual(stored.options.customMetadata, {
-    schema: "1", channel: "beta", appVersion: "0.2.0", build: "1042",
+    schema: "2", diagnosticSchema: "1", channel: "beta", appVersion: "0.2.0", build: "1042",
   });
-  const record = JSON.parse(stored.value);
-  assert.equal(record.id, "report-123");
-  assert.equal(record.receivedAt, "2026-08-27T12:34:56.000Z");
-  assert.equal(record.explanation, "The agent stopped after a failed tool call.");
-  assert.equal(record.ip, undefined);
+  const report = JSON.parse(stored.value);
+  assert.equal(report.id, "report-123");
+  assert.equal(report.receivedAt, "2026-08-27T12:34:56.000Z");
+  assert.equal(report.explanation, "The agent stopped after a failed tool call.");
+  assert.equal(report.agentTask.kind, "investigate-session-problem");
+  assert.equal(report.diagnostics.workingTree.patch, valid.diagnostics.workingTree.patch);
+  assert.equal(report.ip, undefined);
+  assert.equal(report.requestHeaders, undefined);
 });
 
 test("handler rejects non-JSON and invalid JSON without writing", async () => {

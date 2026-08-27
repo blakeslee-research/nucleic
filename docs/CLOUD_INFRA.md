@@ -66,7 +66,7 @@ daily-active-**user** count (§2.2), since it carries a per-account identity the
 | DAI posture | **Opt-out** (on by default), anonymous random install ID, no PII, Settings toggle to disable |
 | DAI clients | **Both macOS and iOS**, differentiated by a first-class `platform` dimension |
 | DAI store | **Analytics Engine** to start (privacy-aligned, auto-expiring); D1 only if exact retention/cohorts are later wanted |
-| Problem-report store | **Private R2** (`nucleic-session-reports`), explicit per-report consent, 25 MiB cap, 90-day lifecycle |
+| Problem-report store | **Private R2** (`nucleic-session-reports`), explicit per-report consent, 75 MiB envelope cap, 90-day lifecycle |
 | `relayToken` | Two-tier: long-lived **membership credential** (issued at pairing) + JIT short-lived **connection token**; host-minted, hashed in KV, revoked on unpair (see §2.1) |
 
 ## Topology
@@ -403,16 +403,23 @@ API can't add an outside email to an *internal* group, so this stays manual by d
 ## 6. User-initiated session problem reports  *(built — app + Worker; R2 provisioning required)*
 
 When a chat fails unexpectedly, the macOS transcript toolbar exposes a Report a Problem action
-immediately left of the ordinary file-export button. It first renders the same full Markdown/debug
-export used by Export Chat, then presents a disclosure and optional explanation field. Only the
-sheet's explicit **Send Report** action transmits anything.
+immediately left of the ordinary file-export button. It captures a versioned diagnostic envelope,
+then presents a disclosure and optional explanation field. Only the sheet's explicit **Send
+Report** action transmits anything.
 
 - **Endpoint:** `POST /v1/session-report` on `nucleic-edge`.
-- **Payload:** schema version, full transcript export, optional explanation (8 KiB), and coarse
-  macOS/app/build/channel/architecture fields. No heartbeat install ID, device identity, account,
-  or auth credential is attached, so reports cannot be joined to anonymous DAI records.
+- **Payload:** envelope schema `2` containing diagnostic schema `1`, a stable report kind, optional
+  explanation (8 KiB), and coarse macOS/app/build/channel/architecture fields. The diagnostics are
+  machine-readable and include the complete `Session` and `Project` records (including queued
+  follow-ups), live controller state (pending approvals, process stalls, and between-turn state), all normalized
+  events whether visible or folded in the UI, exact canonical JSONL, the explicitly located
+  provider-native JSONL when available, and the complete working-tree diff/file list. Component
+  capture failures are recorded rather than silently omitted. No heartbeat install ID, device
+  identity, account, credential store, backend-home sweep, unrelated repository file, or auth file
+  is separately attached, so reports cannot be joined to anonymous DAI records.
 - **Validation:** the Worker requires JSON, rejects malformed client metadata, and caps the full
-  transcript at 25 MiB. Oversize content is rejected rather than silently truncated.
+  encoded envelope at 75 MiB. Oversize content is rejected rather than silently truncating an
+  artifact.
 - **Storage:** private R2 bucket `nucleic-session-reports`, binding
   `NUCLEIC_SESSION_REPORTS`; keys are `reports/<opaque-report-id>.json`, so the ID shown to the
   user is a direct access/deletion lookup. No custom
@@ -422,6 +429,9 @@ sheet's explicit **Send Report** action transmits anything.
   and delete a report early without collecting a durable user identifier.
 - **Abuse:** keep the request/body caps and add a Cloudflare Rate Limiting rule on
   `/v1/session-report`; never log rejected request bodies.
+- **Agent handoff:** the stored object adds a machine-readable `agentTask` instruction alongside
+  the untouched diagnostic structure, so receipt automation can dispatch the R2 object directly
+  to an investigation agent without scraping prose or reconstructing context.
 
 This path is not telemetry and does not depend on the anonymous-usage preference: it is a separate,
 one-shot content submission with its own consent screen.

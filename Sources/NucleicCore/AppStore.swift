@@ -13209,6 +13209,127 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             ConversationExport.markdown(session: snapshot.session, project: project, events: events))
     }
 
+    /// Comprehensive, versioned capture for the explicit Report a Problem flow. This is separate
+    /// from ``exportOpenSession()`` because a support agent needs machine-readable state the
+    /// rendered conversation intentionally folds or omits, plus the exact persistence/provider
+    /// artifacts and current worktree patch. Every file read is on a session-specific allowlist;
+    /// credentials, backend homes, unrelated repository files, and other chats are never swept in.
+    public func diagnosticReportForOpenSession() async -> SessionDiagnosticReport? {
+        guard let sessionID = openSessionID else { return nil }
+        return await diagnosticReport(for: sessionID)
+    }
+
+    private func diagnosticReport(for sessionID: SessionID) async -> SessionDiagnosticReport? {
+        guard let controller = await ensureController(
+            for: sessionID, prioritizing: true) else { return nil }
+
+        let snapshot = await controller.snapshot
+        let events = await controller.transcriptSoFar()
+        let session = snapshot.session
+        let project = projectsByID[session.projectID]
+        var issues: [SessionDiagnosticReport.CaptureIssue] = []
+
+        let canonicalURL = URL(fileURLWithPath: session.transcriptPath)
+        let canonical: SessionDiagnosticReport.TextArtifact?
+        do {
+            canonical = try .read(from: canonicalURL)
+        } catch {
+            canonical = nil
+            issues.append(.init(
+                component: "transcript.canonicalJSONL",
+                message: "\(type(of: error)): \(error.localizedDescription)"))
+        }
+
+        let header: SessionHeader?
+        do {
+            header = try TranscriptReader(url: canonicalURL).readHeader()
+        } catch {
+            header = nil
+            issues.append(.init(
+                component: "transcript.header",
+                message: "\(type(of: error)): \(error.localizedDescription)"))
+        }
+
+        // Keep this on the same explicit transfer allowlist: `nativeTranscriptURL()` is a
+        // Claude-home locator, so never probe it for another backend merely because that backend
+        // also has a session identifier.
+        let nativeURL: URL?
+        if session.backend == .claudeCode, session.backendSessionID != nil {
+            nativeURL = await controller.nativeTranscriptURL()
+        } else {
+            nativeURL = nil
+        }
+        let native: SessionDiagnosticReport.TextArtifact?
+        if let nativeURL {
+            do {
+                native = try .read(from: nativeURL)
+            } catch {
+                native = nil
+                issues.append(.init(
+                    component: "transcript.providerNativeJSONL",
+                    message: "\(type(of: error)): \(error.localizedDescription)"))
+            }
+        } else {
+            native = nil
+            if session.backend == .claudeCode, session.backendSessionID != nil {
+                issues.append(.init(
+                    component: "transcript.providerNativeJSONL",
+                    message: "The provider-native transcript could not be located."))
+            }
+        }
+
+        let workingTree: SessionDiagnosticReport.WorkingTreeState
+        if let project, isNvrsionSession(session, in: project), let nvrsion = project.nvrsion {
+            do {
+                let diff = try await nvrsionTrunk.sessionDiff(
+                    root: project.rootPath,
+                    trunkBranch: nvrsion.trunkBranch,
+                    base: project.defaultBranch.value,
+                    session: session.id)
+                workingTree = .init(diff: diff)
+            } catch {
+                let message = "\(type(of: error)): \(error.localizedDescription)"
+                workingTree = .init(status: .failed, unavailableReason: message)
+                issues.append(.init(component: "workingTree", message: message))
+            }
+        } else if session.worktreePath == nil {
+            workingTree = .init(
+                status: .notApplicable,
+                unavailableReason: "This session has no dedicated git worktree.")
+        } else {
+            do {
+                workingTree = .init(diff: try await controller.diff())
+            } catch {
+                let message = "\(type(of: error)): \(error.localizedDescription)"
+                workingTree = .init(status: .failed, unavailableReason: message)
+                issues.append(.init(component: "workingTree", message: message))
+            }
+        }
+
+        let includesLastError = lastErrorSessionID == nil || lastErrorSessionID == session.id
+        return SessionDiagnosticReport(
+            capturedAt: Date(),
+            session: session,
+            project: project,
+            application: .init(
+                lastError: includesLastError ? lastError : nil,
+                lastErrorBelongsToSession: lastErrorSessionID == session.id,
+                lastErrorIsBenign: includesLastError && lastErrorIsBenign,
+                sessionOwnedLocally: true),
+            controller: .init(
+                pendingApprovals: snapshot.pendingApprovals,
+                activeProcessStalls: snapshot.activeStalls,
+                isBetweenTurns: snapshot.isBetweenTurns,
+                userTurnCount: snapshot.userTurnCount),
+            transcript: .init(
+                header: header,
+                normalizedEvents: events,
+                canonicalJSONL: canonical,
+                providerNativeJSONL: native),
+            workingTree: workingTree,
+            captureIssues: issues)
+    }
+
     public func discardOpenSession() async {
         guard let sessionID = openSessionID else { return }
         // A remote (peer Mac) session is deleted on its owner (mesh session sync) — the local

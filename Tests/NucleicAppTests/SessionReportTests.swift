@@ -1,4 +1,5 @@
 import Foundation
+import NucleicCore
 import Testing
 @testable import NucleicApp
 
@@ -12,9 +13,83 @@ struct SessionReportTests {
         build: "1042",
         arch: "arm64")
 
-    @Test func requestContainsOnlyTheExplicitReportPayload() throws {
+    private func diagnostic() -> SessionDiagnosticReport {
+        let capturedAt = Date(timeIntervalSince1970: 1_787_836_200)
+        let sessionID = SessionID(rawValue: "session-1")
+        let projectID = ProjectID(rawValue: "project-1")
+        let session = Session(
+            id: sessionID,
+            projectID: projectID,
+            backend: .claudeCode,
+            backendSessionID: "native-session-1",
+            title: "Investigate failure",
+            status: .error,
+            worktreePath: "/work/project/.nucleic/worktrees/session-1",
+            branch: "nucleic/session-1",
+            baseSHA: "abc123",
+            lastSeq: 1,
+            transcriptPath: "/data/session-1.jsonl",
+            nativeTranscriptPath: "/native/session-1.jsonl",
+            createdAt: capturedAt,
+            updatedAt: capturedAt)
+        let project = Project(
+            id: projectID,
+            name: "Nucleic",
+            rootPath: "/work/project",
+            defaultBranch: GitRef("main"),
+            setupScript: "make bootstrap",
+            createdAt: capturedAt)
+        let event = AgentEvent(
+            sessionID: sessionID,
+            seq: 1,
+            at: capturedAt,
+            backend: .claudeCode,
+            nativeType: "result",
+            kind: .error(AgentError(recoverable: false, message: "backend exited")))
+        return SessionDiagnosticReport(
+            capturedAt: capturedAt,
+            session: session,
+            project: project,
+            application: .init(
+                lastError: "backend exited",
+                lastErrorBelongsToSession: true,
+                lastErrorIsBenign: false,
+                sessionOwnedLocally: true),
+            controller: .init(
+                pendingApprovals: [],
+                activeProcessStalls: [],
+                isBetweenTurns: true,
+                userTurnCount: 1),
+            transcript: .init(
+                header: nil,
+                normalizedEvents: [event],
+                canonicalJSONL: .init(
+                    path: session.transcriptPath,
+                    byteCount: 14,
+                    modifiedAt: capturedAt,
+                    contents: "{\"version\":1}\n"),
+                providerNativeJSONL: .init(
+                    path: "/native/session-1.jsonl",
+                    byteCount: 18,
+                    modifiedAt: capturedAt,
+                    contents: "{\"type\":\"result\"}\n")),
+            workingTree: .init(
+                status: .captured,
+                stat: DiffStat(filesChanged: 1, added: 1, removed: 1),
+                files: [FileDiff(
+                    path: "Sources/App.swift",
+                    oldPath: nil,
+                    status: .modified,
+                    added: 1,
+                    removed: 1)],
+                patch: "diff --git a/Sources/App.swift b/Sources/App.swift"),
+            captureIssues: [])
+    }
+
+    @Test func requestContainsTheCompleteStructuredDiagnosticAndNoUsageIdentity() throws {
+        let diagnostic = diagnostic()
         let request = try SessionReportClient.request(
-            transcript: "# Nucleic session export\n\nhello",
+            diagnostics: diagnostic,
             explanation: "  It stopped unexpectedly.  ",
             client: client,
             endpoint: URL(string: "https://example.test/v1/session-report")!)
@@ -22,35 +97,46 @@ struct SessionReportTests {
         #expect(request.httpMethod == "POST")
         #expect(request.value(forHTTPHeaderField: "Content-Type") == "application/json")
         let body = try #require(request.httpBody)
-        let submission = try JSONDecoder().decode(SessionReportClient.Submission.self, from: body)
-        #expect(submission.schemaVersion == 1)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let submission = try decoder.decode(SessionReportClient.Submission.self, from: body)
+        #expect(submission.schemaVersion == 2)
+        #expect(submission.kind == "nucleic.session-problem-report")
         #expect(submission.explanation == "It stopped unexpectedly.")
         #expect(submission.client == client)
+        #expect(submission.diagnostics == diagnostic)
 
         let object = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
         #expect(object["installId"] == nil)
         #expect(object["deviceId"] == nil)
-        #expect(object["project"] == nil)
+        #expect(object["account"] == nil)
+        #expect(object["transcript"] == nil)
+        let diagnostics = try #require(object["diagnostics"] as? [String: Any])
+        #expect(diagnostics["session"] != nil)
+        #expect(diagnostics["project"] != nil)
+        #expect(diagnostics["workingTree"] != nil)
     }
 
     @Test func blankExplanationIsOmitted() throws {
         let request = try SessionReportClient.request(
-            transcript: "transcript", explanation: " \n ", client: client)
+            diagnostics: diagnostic(), explanation: " \n ", client: client)
         let body = try #require(request.httpBody)
         let object = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
         #expect(object["explanation"] == nil)
     }
 
-    @Test func requestRejectsOversizedContentWithoutTruncatingIt() throws {
-        let transcript = String(repeating: "x", count: SessionReportClient.maxTranscriptBytes + 1)
-        #expect(throws: SessionReportClient.Error.transcriptTooLarge) {
+    @Test func requestRejectsOversizedEnvelopeWithoutTruncatingComponents() throws {
+        #expect(throws: SessionReportClient.Error.reportTooLarge) {
             try SessionReportClient.request(
-                transcript: transcript, explanation: "", client: client)
+                diagnostics: diagnostic(),
+                explanation: "",
+                client: client,
+                maximumBytes: 64)
         }
         let explanation = String(repeating: "x", count: SessionReportClient.maxExplanationBytes + 1)
         #expect(throws: SessionReportClient.Error.explanationTooLarge) {
             try SessionReportClient.request(
-                transcript: "transcript", explanation: explanation, client: client)
+                diagnostics: diagnostic(), explanation: explanation, client: client)
         }
     }
 

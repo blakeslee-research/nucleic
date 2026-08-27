@@ -1,12 +1,13 @@
 import SwiftUI
 import AppKit
+import NucleicCore
 
-/// The already-rendered, immutable session export handed from the transcript toolbar to the
-/// report sheet. Preparing it before presentation pins the report to the chat the user clicked,
-/// even if another window changes the store's open-session selection.
+/// The immutable diagnostic capture handed from the transcript toolbar to the report sheet.
+/// Preparing it before presentation pins every component to the chat the user clicked, even if
+/// another window changes the store's open-session selection.
 struct SessionReportAttachment: Identifiable {
     let id = UUID()
-    let transcript: String
+    let diagnostics: SessionDiagnosticReport
 }
 
 /// Explicit problem-report upload to the Nucleic edge Worker. This path deliberately does not
@@ -14,8 +15,11 @@ struct SessionReportAttachment: Identifiable {
 /// usage identity, and keeping the two unlinkable preserves the heartbeat's privacy boundary.
 enum SessionReportClient {
     static let endpoint = URL(string: "https://api.nucleic.blakeslee.xyz/v1/session-report")!
-    static let maxTranscriptBytes = 25 * 1024 * 1024
+    /// Exact encoded request cap. The report can contain two transcript artifacts plus a patch,
+    /// so cap the final envelope instead of silently truncating any one source of evidence.
+    static let maxRequestBytes = 75 * 1024 * 1024
     static let maxExplanationBytes = 8 * 1024
+    static let kind = "nucleic.session-problem-report"
 
     struct ClientInfo: Codable, Equatable {
         let platform: String
@@ -50,7 +54,8 @@ enum SessionReportClient {
 
     struct Submission: Codable, Equatable {
         let schemaVersion: Int
-        let transcript: String
+        let kind: String
+        let diagnostics: SessionDiagnosticReport
         let explanation: String?
         let client: ClientInfo
     }
@@ -60,15 +65,15 @@ enum SessionReportClient {
     }
 
     enum Error: Swift.Error, LocalizedError, Equatable {
-        case transcriptTooLarge
+        case reportTooLarge
         case explanationTooLarge
         case rejected(status: Int, message: String)
         case invalidResponse
 
         var errorDescription: String? {
             switch self {
-            case .transcriptTooLarge:
-                "This chat is larger than the 25 MB report limit. Use the adjacent Export button to save it instead."
+            case .reportTooLarge:
+                "This diagnostic package is larger than the 75 MB report limit. Use the adjacent Export button to save the chat instead."
             case .explanationTooLarge:
                 "The explanation is too long. Shorten it and try again."
             case .rejected(let status, let message):
@@ -80,34 +85,40 @@ enum SessionReportClient {
     }
 
     /// Build the exact request independently of transport so its privacy-sensitive wire shape is
-    /// unit-testable (notably: no install ID, device ID, project fields, or request auth token).
+    /// unit-testable (notably: no install ID, device ID, account, or request auth token).
     static func request(
-        transcript: String,
+        diagnostics: SessionDiagnosticReport,
         explanation: String,
         client: ClientInfo = .current,
-        endpoint: URL = endpoint
+        endpoint: URL = endpoint,
+        maximumBytes: Int = maxRequestBytes
     ) throws -> URLRequest {
-        guard transcript.utf8.count <= maxTranscriptBytes else { throw Error.transcriptTooLarge }
         let note = explanation.trimmingCharacters(in: .whitespacesAndNewlines)
         guard note.utf8.count <= maxExplanationBytes else { throw Error.explanationTooLarge }
         let submission = Submission(
-            schemaVersion: 1,
-            transcript: transcript,
+            schemaVersion: 2,
+            kind: kind,
+            diagnostics: diagnostics,
             explanation: note.isEmpty ? nil : note,
             client: client)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let body = try encoder.encode(submission)
+        guard body.count <= maximumBytes else { throw Error.reportTooLarge }
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONEncoder().encode(submission)
+        request.httpBody = body
         return request
     }
 
     static func submit(
-        transcript: String,
+        diagnostics: SessionDiagnosticReport,
         explanation: String,
         session: URLSession = .shared
     ) async throws -> String {
-        let request = try request(transcript: transcript, explanation: explanation)
+        let request = try request(diagnostics: diagnostics, explanation: explanation)
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw Error.invalidResponse }
         guard (200..<300).contains(http.statusCode) else {
@@ -137,6 +148,7 @@ enum SessionReportClient {
         }
         return result
     }
+
 }
 
 private extension BuildChannel {
@@ -151,12 +163,12 @@ private extension BuildChannel {
     }
 }
 
-/// Consent surface for sending a session transcript after an error or unexpected failure.
+/// Consent surface for sending a comprehensive session diagnostic after an unexpected failure.
 struct SessionReportSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.appPalette) private var palette
 
-    let transcript: String
+    let diagnostics: SessionDiagnosticReport
 
     @State private var explanation = ""
     @State private var sending = false
@@ -184,7 +196,7 @@ struct SessionReportSheet: View {
                     .foregroundStyle(palette.danger)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Report a Problem").font(.title2).bold()
-                    Text("Send this chat to Nucleic for investigation.")
+                    Text("Send a comprehensive diagnostic to Nucleic for investigation.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
@@ -224,10 +236,14 @@ struct SessionReportSheet: View {
                 Image(systemName: "lock.shield")
                     .foregroundStyle(.secondary)
                     .frame(width: 18)
-                Text("This sends the full chat export, including prompts, agent replies, tool "
-                    + "input and output, file paths, session metadata, and raw events. It may "
-                    + "contain code or secrets. The report is stored privately in Cloudflare R2 "
-                    + "for up to 90 days and used only to investigate the problem.")
+                Text("This sends a machine-readable diagnostic package: full session and project "
+                    + "metadata, every normalized event (including hidden detail), exact Nucleic "
+                    + "and provider transcripts, pending approvals and stalls, the current file "
+                    + "list and complete git patch, and capture errors. It may contain code, "
+                    + "prompts, tool output, paths, personal data, or secrets. Credential stores, "
+                    + "auth files, and unrelated repository files are not separately collected. The report is stored "
+                    + "privately in Cloudflare R2 for up to 90 days and passed to an agent to "
+                    + "investigate the problem.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -264,7 +280,7 @@ struct SessionReportSheet: View {
                     .foregroundStyle(palette.success)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Report Sent").font(.title2).bold()
-                    Text("Thanks — the transcript is ready for investigation.")
+                    Text("Thanks — the diagnostic package is ready for investigation.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
@@ -299,9 +315,10 @@ struct SessionReportSheet: View {
         defer { sending = false }
         do {
             reportID = try await SessionReportClient.submit(
-                transcript: transcript, explanation: explanation)
+                diagnostics: diagnostics, explanation: explanation)
         } catch {
             failure = error.localizedDescription
         }
     }
+
 }

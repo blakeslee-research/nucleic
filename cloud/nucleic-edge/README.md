@@ -14,9 +14,10 @@ All three cloud phases and the explicit support-report path are **live in this o
   (`nucleic_relay_dau`), indexed by `roomId` ≈ account — see [Relay DAU](#relay-dau) below.
 - **Phase C — push:** APNS approval wakes, Live Activity start/update, and reconnect nudges.
   (`src/push.ts`, `src/apns.ts`.)
-- **Problem reports:** `POST /v1/session-report` validates a user-approved full session export plus
-  optional explanation and stores it in the private `nucleic-session-reports` R2 bucket. Reports
-  carry no heartbeat install ID and expire after 90 days. (`src/sessionReports.ts`.)
+- **Problem reports:** `POST /v1/session-report` validates a user-approved, machine-readable
+  session diagnostic plus optional explanation and stores it as an agent-ready work item in the
+  private `nucleic-session-reports` R2 bucket. Reports carry no heartbeat install ID and expire
+  after 90 days. (`src/sessionReports.ts`.)
 - Plus the **trusted-tester** application flow (`src/testers.ts`), documented at the end.
 
 ## Develop
@@ -91,13 +92,18 @@ press **Send Report** for each submission.
 |---|---|---|
 | `POST /v1/session-report` | open; explicit in-app action | Validate and store one report in private R2 |
 
-The JSON body contains schema version `1`, the full Markdown/debug transcript export, an optional
-8-KiB explanation, and coarse client fields (`platform`, OS/app/build/channel/architecture). It
-does **not** contain the heartbeat install ID, a device ID, or an account credential. The Worker:
+The JSON body uses envelope schema `2` and diagnostic schema `1`. Instead of a rendered Markdown
+blob, `diagnostics` contains the complete structured session/project records, live controller
+state, every normalized event, exact canonical and provider-native JSONL artifacts when available,
+the working-tree file list and full patch, plus explicit capture issues. It also carries an optional
+8-KiB explanation and coarse client fields (`platform`, OS/app/build/channel/architecture). It does
+**not** separately attach the heartbeat install ID, a device ID, account identity, credential
+stores, auth files, unrelated repository files, or a sweep of the provider home. The Worker:
 
-- caps the transcript at 25 MiB and rejects invalid bodies without truncating them;
+- caps the final encoded request at 75 MiB and rejects invalid bodies without truncating artifacts;
 - generates an opaque report ID and returns it to the app (`201 {"id":"…"}`);
-- writes `reports/<id>.json` to `NUCLEIC_SESSION_REPORTS` with no request headers or IP;
+- writes `reports/<id>.json` to `NUCLEIC_SESSION_REPORTS` with an `agentTask` dispatch instruction
+  and no request headers or IP;
 - relies on the bucket's required 90-day `reports/` lifecycle rule for deletion.
 
 Keep the bucket private. Operators can locate a report by the reference ID shown to the user; that
@@ -108,7 +114,7 @@ After the private bucket and lifecycle rule exist, a local/deployed smoke reques
 ```sh
 curl -i -XPOST https://api.nucleic.blakeslee.xyz/v1/session-report \
   -H 'content-type: application/json' \
-  -d '{"schemaVersion":1,"transcript":"# Nucleic session export","explanation":"Agent stopped","client":{"platform":"macos","osVersion":"27.0","channel":"beta","appVersion":"0.2.0","build":"1042","arch":"arm64"}}'
+  -d '{"schemaVersion":2,"kind":"nucleic.session-problem-report","diagnostics":{"schemaVersion":1,"capturedAt":"2026-08-27T12:30:00Z","session":{"id":"session-1","projectID":"project-1","transcriptPath":"/tmp/session.jsonl"},"application":{},"controller":{},"transcript":{"normalizedEvents":[]},"workingTree":{"status":"notApplicable"},"captureIssues":[]},"explanation":"Agent stopped","client":{"platform":"macos","osVersion":"27.0","channel":"beta","appVersion":"0.2.0","build":"1042","arch":"arm64"}}'
 # → 201 {"id":"…"}
 ```
 

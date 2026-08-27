@@ -2,14 +2,15 @@
 // intentionally contains project/session content: the app shows that disclosure before sending.
 // Reports live in a private R2 bucket with a 90-day lifecycle rule (provisioning in README.md).
 
-export const MAX_TRANSCRIPT_BYTES = 25 * 1024 * 1024;
 export const MAX_EXPLANATION_BYTES = 8 * 1024;
-// JSON escaping adds wire bytes (especially in the raw JSONL appendix), so the envelope limit
-// must be comfortably above the decoded transcript limit. It remains below Cloudflare's request
-// ceiling and prevents an attacker from making the Worker parse an unbounded body.
-export const MAX_REQUEST_BYTES = 50 * 1024 * 1024;
+// The macOS client applies this to the final encoded JSON too. Keeping the exact request below
+// Cloudflare's edge ceiling leaves headroom for transport metadata while preserving complete
+// artifacts rather than silently truncating transcripts or patches.
+export const MAX_REQUEST_BYTES = 75 * 1024 * 1024;
 
+const REPORT_KIND = "nucleic.session-problem-report";
 const CHANNELS = new Set(["dev", "canary", "beta", "rc", "stable"]);
+const WORKTREE_STATES = new Set(["captured", "notApplicable", "failed"]);
 const encoder = new TextEncoder();
 
 export interface SessionReportClientInfo {
@@ -21,9 +22,31 @@ export interface SessionReportClientInfo {
   arch: string;
 }
 
-export interface SessionReportSubmission {
+/**
+ * The Swift diagnostic model is intentionally retained as JSON rather than flattened into a
+ * lossy support schema. These required fields establish that the payload really is a v1 session
+ * capture; additive fields below any object pass through unchanged for forward compatibility.
+ */
+export interface SessionDiagnostics {
   schemaVersion: 1;
-  transcript: string;
+  capturedAt: string;
+  session: Record<string, unknown> & {
+    id: string;
+    projectID: string;
+    transcriptPath: string;
+  };
+  project?: Record<string, unknown> | null;
+  application: Record<string, unknown>;
+  controller: Record<string, unknown>;
+  transcript: Record<string, unknown> & { normalizedEvents: unknown[] };
+  workingTree: Record<string, unknown> & { status: "captured" | "notApplicable" | "failed" };
+  captureIssues: unknown[];
+}
+
+export interface SessionReportSubmission {
+  schemaVersion: 2;
+  kind: typeof REPORT_KIND;
+  diagnostics: SessionDiagnostics;
   explanation?: string;
   client: SessionReportClientInfo;
 }
@@ -31,6 +54,10 @@ export interface SessionReportSubmission {
 export interface StoredSessionReport extends SessionReportSubmission {
   id: string;
   receivedAt: string;
+  agentTask: {
+    kind: "investigate-session-problem";
+    instructions: string;
+  };
 }
 
 export interface SessionReportEnv {
@@ -45,6 +72,12 @@ function byteCount(value: string): number {
   return encoder.encode(value).byteLength;
 }
 
+function record(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
 function field(value: unknown, maximum: number): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
@@ -52,22 +85,43 @@ function field(value: unknown, maximum: number): string | null {
   return trimmed;
 }
 
+function diagnostics(value: unknown): SessionDiagnostics | null {
+  const raw = record(value);
+  if (!raw || raw.schemaVersion !== 1 || !field(raw.capturedAt, 64)) return null;
+
+  const session = record(raw.session);
+  if (!session
+      || !field(session.id, 256)
+      || !field(session.projectID, 256)
+      || !field(session.transcriptPath, 16 * 1024)) return null;
+
+  if (raw.project !== undefined && raw.project !== null && !record(raw.project)) return null;
+  if (!record(raw.application) || !record(raw.controller)) return null;
+
+  const transcript = record(raw.transcript);
+  if (!transcript || !Array.isArray(transcript.normalizedEvents)) return null;
+
+  const workingTree = record(raw.workingTree);
+  if (!workingTree || typeof workingTree.status !== "string"
+      || !WORKTREE_STATES.has(workingTree.status)) return null;
+  if (!Array.isArray(raw.captureIssues)) return null;
+
+  // Validation above narrows the required structure. Preserve the original object at the JSON
+  // value level so future additive Swift fields reach the receiving agent.
+  return raw as unknown as SessionDiagnostics;
+}
+
 /** Validate and normalize an untrusted report body. Kept pure for unit tests. */
 export function parseSessionReport(body: unknown): ParseSessionReportResult {
-  if (typeof body !== "object" || body === null) {
-    return { ok: false, error: "body", status: 422 };
-  }
-  const raw = body as Record<string, unknown>;
-  if (raw.schemaVersion !== 1) {
+  const raw = record(body);
+  if (!raw) return { ok: false, error: "body", status: 422 };
+  if (raw.schemaVersion !== 2) {
     return { ok: false, error: "schemaVersion", status: 422 };
   }
+  if (raw.kind !== REPORT_KIND) return { ok: false, error: "kind", status: 422 };
 
-  if (typeof raw.transcript !== "string" || raw.transcript.trim().length === 0) {
-    return { ok: false, error: "transcript", status: 422 };
-  }
-  if (byteCount(raw.transcript) > MAX_TRANSCRIPT_BYTES) {
-    return { ok: false, error: "transcript too large", status: 413 };
-  }
+  const parsedDiagnostics = diagnostics(raw.diagnostics);
+  if (!parsedDiagnostics) return { ok: false, error: "diagnostics", status: 422 };
 
   let explanation: string | undefined;
   if (raw.explanation !== undefined && raw.explanation !== null) {
@@ -81,10 +135,8 @@ export function parseSessionReport(body: unknown): ParseSessionReportResult {
     if (trimmed) explanation = trimmed;
   }
 
-  if (typeof raw.client !== "object" || raw.client === null) {
-    return { ok: false, error: "client", status: 422 };
-  }
-  const client = raw.client as Record<string, unknown>;
+  const client = record(raw.client);
+  if (!client) return { ok: false, error: "client", status: 422 };
   const platform = field(client.platform, 16);
   const osVersion = field(client.osVersion, 128);
   const channel = field(client.channel, 32);
@@ -102,8 +154,9 @@ export function parseSessionReport(body: unknown): ParseSessionReportResult {
   return {
     ok: true,
     value: {
-      schemaVersion: 1,
-      transcript: raw.transcript,
+      schemaVersion: 2,
+      kind: REPORT_KIND,
+      diagnostics: parsedDiagnostics,
       ...(explanation ? { explanation } : {}),
       client: {
         platform: "macos",
@@ -149,14 +202,23 @@ export async function handleSessionReport(
 
   const id = makeID();
   const receivedAt = now.toISOString();
-  const report: StoredSessionReport = { id, receivedAt, ...parsed.value };
-  // The user gets only `id`, so make it a direct object-key lookup for an access/deletion request.
-  // `receivedAt` stays in the record for date sorting; lifecycle expiry applies to the prefix.
+  const report: StoredSessionReport = {
+    id,
+    receivedAt,
+    agentTask: {
+      kind: "investigate-session-problem",
+      instructions: "Investigate the reported Nucleic session failure using all attached diagnostics. Preserve the report ID in findings.",
+    },
+    ...parsed.value,
+  };
+  // The user gets only `id`, so make it a direct object-key lookup for agent ingestion and an
+  // access/deletion request. The object itself is the complete machine-readable work item.
   const key = `reports/${id}.json`;
   await env.NUCLEIC_SESSION_REPORTS.put(key, JSON.stringify(report), {
     httpMetadata: { contentType: "application/json; charset=utf-8" },
     customMetadata: {
       schema: String(report.schemaVersion),
+      diagnosticSchema: String(report.diagnostics.schemaVersion),
       channel: report.client.channel,
       appVersion: report.client.appVersion,
       build: report.client.build,
