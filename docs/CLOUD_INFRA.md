@@ -429,11 +429,11 @@ Report** action transmits anything.
   and delete a report early without collecting a durable user identifier.
 - **Developer notification:** after the R2 write succeeds, the Worker uses its fixed-destination
   `REPORT_EMAIL` Cloudflare Email Service binding to notify `feedback@blakeslee.xyz` from
-  `nucleic-reports@blakeslee.xyz`. Mail contains lookup IDs, timestamps, session/backend/status,
+  `nucleic-reports@nucleic.blakeslee.xyz`. Mail contains lookup IDs, timestamps, session/backend/status,
   client/build metadata, and diagnostic counts/availability only—never the explanation, transcript,
   patch, error text, or an attachment. Delivery failure is logged by report ID but does not reject
-  or duplicate the authoritative stored report. Onboard `blakeslee.xyz` as a sending domain and
-  verify `feedback@blakeslee.xyz` as a destination before deployment.
+  or duplicate the authoritative stored report. Onboard `nucleic.blakeslee.xyz` as a sending
+  domain and verify `feedback@blakeslee.xyz` as a destination before deployment.
 - **Abuse:** keep the request/body caps and add a Cloudflare Rate Limiting rule on
   `/v1/session-report`; never log rejected request bodies.
 - **Agent handoff:** the stored object adds a machine-readable `agentTask` instruction alongside

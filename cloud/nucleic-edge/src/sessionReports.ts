@@ -10,7 +10,7 @@ export const MAX_REQUEST_BYTES = 75 * 1024 * 1024;
 
 const REPORT_KIND = "nucleic.session-problem-report";
 export const REPORT_NOTIFICATION_ADDRESS = "feedback@blakeslee.xyz";
-export const REPORT_NOTIFICATION_FROM = "nucleic-reports@blakeslee.xyz";
+export const REPORT_NOTIFICATION_FROM = "nucleic-reports@nucleic.blakeslee.xyz";
 const CHANNELS = new Set(["dev", "canary", "beta", "rc", "stable"]);
 const WORKTREE_STATES = new Set(["captured", "notApplicable", "failed"]);
 const encoder = new TextEncoder();

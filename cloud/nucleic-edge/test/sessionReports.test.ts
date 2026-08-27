@@ -143,7 +143,7 @@ test("handler stores a directly addressable agent work item and returns its refe
   assert.equal(messages.length, 1);
   const message = messages[0];
   assert.equal(message.to, "feedback@blakeslee.xyz");
-  assert.equal(message.from, "nucleic-reports@blakeslee.xyz");
+  assert.equal(message.from, "nucleic-reports@nucleic.blakeslee.xyz");
   assert.equal(message.subject, "[Nucleic] New session report report-123");
   assert.match(message.text, /Report ID: report-123/);
   assert.match(message.text, /R2 object: reports\/report-123\.json/);

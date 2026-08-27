@@ -70,8 +70,8 @@
 		}
 	],
 	// Fixed-destination Cloudflare Email Service bindings: trusted-tester applications notify the
-	// owner; session reports notify the developer feedback inbox. Onboard blakeslee.xyz for sending
-	// and verify both destinations before deploy (docs/CLOUD_INFRA.md).
+	// owner; session reports notify the developer feedback inbox. Onboard nucleic.blakeslee.xyz for
+	// report sending and verify both destinations before deploy (docs/CLOUD_INFRA.md).
 	"send_email": [
 		{
 			"name": "OWNER_EMAIL",
@@ -81,7 +81,7 @@
 			"name": "REPORT_EMAIL",
 			"destination_address": "feedback@blakeslee.xyz",
 			"allowed_sender_addresses": [
-				"nucleic-reports@blakeslee.xyz"
+				"nucleic-reports@nucleic.blakeslee.xyz"
 			]
 		}
 	],

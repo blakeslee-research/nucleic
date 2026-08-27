@@ -56,9 +56,9 @@ own sections.
    domain. In R2 → Bucket → Settings → Object lifecycle rules, add a rule for prefix `reports/`
    that expires objects after **90 days**. This lifecycle rule is part of the feature's privacy
    contract; do not deploy the client-visible report path without it.
-3. In Cloudflare Email Service, onboard `blakeslee.xyz` as a sending domain and verify
+3. In Cloudflare Email Service, onboard `nucleic.blakeslee.xyz` as a sending domain and verify
    `feedback@blakeslee.xyz` as a destination. `REPORT_EMAIL` is pinned to that address; report mail
-   is sent from `nucleic-reports@blakeslee.xyz`.
+   is sent from `nucleic-reports@nucleic.blakeslee.xyz`.
 4. Deploy: `npm run deploy` — provisions both custom domains + certs and creates the `nucleic_dai`
    and `nucleic_relay_dau` datasets on first write.
 5. Query DAI — daily active **installs** (AE SQL API), e.g. last 30 days split by platform:
