@@ -417,14 +417,38 @@ struct HydrangeaNodeDTOCodingTests {
         #expect(String(data: try encoder.encode(decoded), encoding: .utf8) == legacy)
     }
 
+    @Test func diagnosticsLogEntryHasPinnedStableJSON() throws {
+        try expectCoding(
+            HydrangeaDiagnosticsLogEntry(
+                timestamp: instant,
+                subsystem: .server,
+                message: "server up"),
+            pinned: #"{"message":"server up","subsystem":"server","timestamp":"2024-01-02T03:04:05Z"}"#)
+    }
+
+    @Test func nodeDiagnosticsLogRetainsNewestBoundAndClears() {
+        let log = HydrangeaNodeDiagnosticsLog(capacity: 2)
+        for index in 1...3 {
+            log.append(
+                subsystem: .durability,
+                message: "pass \(index)",
+                at: instant.addingTimeInterval(TimeInterval(index)))
+        }
+
+        #expect(log.snapshot().map(\.message) == ["pass 2", "pass 3"])
+        log.clear()
+        #expect(log.snapshot().isEmpty)
+    }
+
     @Test func clientDTOsHavePinnedStableJSON() throws {
         let project = HydrangeaService.ProjectInput(
             uuid: requestID,
+            displayName: "Test Project",
             rootPath: "/repo",
             defaultBranch: "main")
         try expectCoding(
             project,
-            pinned: #"{"defaultBranch":"main","rootPath":"/repo","uuid":"11111111-2222-3333-4444-555555555555"}"#)
+            pinned: #"{"defaultBranch":"main","displayName":"Test Project","rootPath":"/repo","uuid":"11111111-2222-3333-4444-555555555555"}"#)
         try expectCoding(
             HydrangeaService.SessionInput(
                 sessionID: "session-1",
@@ -434,7 +458,7 @@ struct HydrangeaNodeDTOCodingTests {
                 project: project,
                 nativeTranscriptURL: URL(fileURLWithPath: "/tmp/transcript.jsonl"),
                 backendSessionID: "backend-1"),
-            pinned: #"{"backendSessionID":"backend-1","baseSHA":"abc123","branch":"feature","nativeTranscriptURL":"file:///tmp/transcript.jsonl","project":{"defaultBranch":"main","rootPath":"/repo","uuid":"11111111-2222-3333-4444-555555555555"},"sessionID":"session-1","worktreePath":"/repo/worktree"}"#)
+            pinned: #"{"backendSessionID":"backend-1","baseSHA":"abc123","branch":"feature","nativeTranscriptURL":"file:///tmp/transcript.jsonl","project":{"defaultBranch":"main","displayName":"Test Project","rootPath":"/repo","uuid":"11111111-2222-3333-4444-555555555555"},"sessionID":"session-1","worktreePath":"/repo/worktree"}"#)
 
         try expectCoding(
             clientPeer,

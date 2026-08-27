@@ -1657,9 +1657,11 @@ public enum HydrangeaGCMode: String, Codable, Sendable, Equatable {
     case full
 }
 
-/// Ship-dark activation. A node snapshots this value into its durability lifecycle at launch.
+/// Owner-activated 2026-08-26: `.orphanOnly` reclaims only unreachable content past the 48 h
+/// sweep / 14 d quarantine floors; declared/pinned roots and head closures are never candidates.
+/// `.full` remains blocked pending fleet attestation.
 public enum HydrangeaGarbageCollectionActivation {
-    public static let shippingMode: HydrangeaGCMode = .reportOnly
+    public static let shippingMode: HydrangeaGCMode = .orphanOnly
 }
 
 public enum HydrangeaGCOutcome: String, Codable, Sendable, Equatable {

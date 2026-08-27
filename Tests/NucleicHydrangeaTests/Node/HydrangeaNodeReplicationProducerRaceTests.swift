@@ -205,6 +205,7 @@ struct HydrangeaNodeReplicationProducerRaceTests {
         let projectUUID = UUID()
         let project = HydrangeaService.ProjectInput(
             uuid: projectUUID,
+            displayName: "Test Project",
             rootPath: "/tmp/project",
             defaultBranch: "main")
         let session = HydrangeaService.SessionInput(

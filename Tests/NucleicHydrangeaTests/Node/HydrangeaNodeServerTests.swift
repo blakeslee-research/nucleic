@@ -5,6 +5,49 @@ import NucleicProtocol
 
 @Suite("HydrangeaNode server lifecycle")
 struct HydrangeaNodeServerTests {
+    @Test("Diagnostics resolves names from the durability data source")
+    func diagnosticsProjectName() async {
+        let namedID = UUID()
+        let unnamedID = UUID()
+        let dataSource = NodeTestDurabilityDataSource(projects: [
+            .init(
+                uuid: namedID,
+                displayName: "Hydrangea SDK",
+                rootPath: "/projects/sdk",
+                defaultBranch: "main"),
+            .init(
+                uuid: unnamedID,
+                displayName: "",
+                rootPath: "/projects/lock-only",
+                defaultBranch: "main"),
+        ])
+        let node = NodeTestRuntime(durabilityDataSource: dataSource).makeNode(enabled: [])
+
+        #expect(await node.diagnostics.projectName(for: namedID) == "Hydrangea SDK")
+        #expect(await node.diagnostics.projectName(for: unnamedID) == nil)
+        #expect(await node.diagnostics.projectName(for: UUID()) == nil)
+    }
+
+    @Test("Node lifecycle feeds and clears its diagnostics log")
+    func lifecycleDiagnosticsLog() async {
+        let node = NodeTestRuntime().makeNode(enabled: [.lan])
+
+        await node.start()
+        let started = await node.diagnostics.logSnapshot()
+        #expect(started.contains { $0.subsystem == .server && $0.message == "server up" })
+        #expect(started.contains { $0.subsystem == .client && $0.message == "client connecting" })
+
+        await node.stop()
+        let stopped = await node.diagnostics.logSnapshot()
+        #expect(stopped.contains {
+            $0.subsystem == .client && $0.message == "client disconnected"
+        })
+        #expect(stopped.contains { $0.subsystem == .server && $0.message == "server down" })
+
+        await node.diagnostics.clearLog()
+        #expect(await node.diagnostics.logSnapshot().isEmpty)
+    }
+
     @Test("A: superseded starts abandon the old generation", arguments: NodeTestSuspension.allCases)
     func supersededStart(suspension: NodeTestSuspension) async {
         let oldMethods: Set<ListenerTransport> = suspension == .tailnetLogin ? [.tailnet] : [.lan]

@@ -49,7 +49,8 @@ public actor HydrangeaNode {
     let delegates: Delegates
     let serverDependencies: HydrangeaNodeServerDependencies
     let persistenceCoordinator: HydrangeaPersistenceCoordinator
-    let eventsContinuation: AsyncStream<Event>.Continuation
+    let eventsContinuation: HydrangeaNodeEventContinuation
+    let diagnosticsLog: HydrangeaNodeDiagnosticsLog
     let durabilityRuntimeBox: HydrangeaDurabilityRuntimeBox
     let durabilityAnnouncementIngress: HydrangeaDurabilityAnnouncementIngress
     let transferClaimAuthority: HydrangeaTransferClaimAuthority
@@ -151,6 +152,7 @@ public actor HydrangeaNode {
         // closure-backed source or `Empty…` keeps running untouched.
         let dependencies = serverDependencies.withNodeOwnedTransferMirrorSource()
         let eventChannel = AsyncStream<Event>.makeStream()
+        let diagnosticsLog = HydrangeaNodeDiagnosticsLog()
         let durabilityRuntimeBox = HydrangeaDurabilityRuntimeBox()
         let durabilityAnnouncementIngress = HydrangeaDurabilityAnnouncementIngress()
         let transferClaimAuthority = HydrangeaTransferClaimAuthority()
@@ -174,6 +176,7 @@ public actor HydrangeaNode {
         self.delegates = delegates
         self.serverDependencies = dependencies
         self.persistenceCoordinator = persistenceCoordinator
+        self.diagnosticsLog = diagnosticsLog
         self.diagnostics = HydrangeaDiagnostics(
             initialSnapshot: initialDiagnostics,
             initialClientSnapshot: initialClientDiagnostics,
@@ -188,7 +191,10 @@ public actor HydrangeaNode {
                 delegates.dispatch as? any HydrangeaSessionDiagnosticsProviding,
             hostObservation: delegates.hostObservation)
         self.events = eventChannel.stream
-        self.eventsContinuation = eventChannel.continuation
+        self.eventsContinuation = HydrangeaNodeEventContinuation(
+            downstream: eventChannel.continuation,
+            diagnosticsLog: diagnosticsLog,
+            now: dependencies.clock.now)
         self.durabilityRuntimeBox = durabilityRuntimeBox
         self.durabilityAnnouncementIngress = durabilityAnnouncementIngress
         self.transferClaimAuthority = transferClaimAuthority
@@ -206,6 +212,12 @@ public actor HydrangeaNode {
             now: dependencies.clock.now))
         self.durabilityPort = HydrangeaNodeDurabilityPort(
             runtimeBox: durabilityRuntimeBox)
+        self.diagnostics.installNodeProvider(
+            projectName: { [durability = delegates.durability] projectUUID in
+                let projects = await durability.projectInputs()
+                return projects.first { $0.uuid == projectUUID }?.displayName
+            },
+            diagnosticsLog: diagnosticsLog)
         self.installLiveDiagnosticsProvider {
             [transferPersistence = dependencies.transferPersistence] in
             let locks = (try? await transferPersistence.allActiveTransfers()) ?? []
@@ -343,6 +355,27 @@ public actor HydrangeaNode {
         if desiredRunning {
             await reconcileServerIfNeeded()
         }
+    }
+}
+
+struct HydrangeaNodeEventContinuation: Sendable {
+    private let downstream: AsyncStream<HydrangeaNode.Event>.Continuation
+    private let diagnosticsLog: HydrangeaNodeDiagnosticsLog
+    private let now: @Sendable () -> Date
+
+    init(
+        downstream: AsyncStream<HydrangeaNode.Event>.Continuation,
+        diagnosticsLog: HydrangeaNodeDiagnosticsLog,
+        now: @escaping @Sendable () -> Date
+    ) {
+        self.downstream = downstream
+        self.diagnosticsLog = diagnosticsLog
+        self.now = now
+    }
+
+    func yield(_ event: HydrangeaNode.Event) {
+        diagnosticsLog.append(event, at: now())
+        downstream.yield(event)
     }
 }
 

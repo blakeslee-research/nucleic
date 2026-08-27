@@ -21,17 +21,21 @@ public final class HydrangeaService {
 
     public struct ProjectInput: Codable, Sendable, Equatable {
         public let uuid: UUID
+        public let displayName: String
         public let rootPath: String
         public let defaultBranch: String
 
-        public init(uuid: UUID, rootPath: String, defaultBranch: String) {
+        public init(
+            uuid: UUID, displayName: String, rootPath: String, defaultBranch: String
+        ) {
             self.uuid = uuid
+            self.displayName = displayName
             self.rootPath = rootPath
             self.defaultBranch = defaultBranch
         }
 
         private enum CodingKeys: String, CodingKey {
-            case uuid, rootPath, defaultBranch
+            case uuid, displayName, rootPath, defaultBranch
         }
     }
 
