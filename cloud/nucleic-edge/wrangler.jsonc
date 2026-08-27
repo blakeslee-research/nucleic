@@ -27,6 +27,14 @@
 			"dataset": "nucleic_relay_dau"
 		}
 	],
+	// Explicit, user-initiated problem reports. Keep this bucket private (no custom domain) and
+	// configure an R2 lifecycle rule that deletes `reports/` objects after 90 days.
+	"r2_buckets": [
+		{
+			"binding": "NUCLEIC_SESSION_REPORTS",
+			"bucket_name": "nucleic-session-reports"
+		}
+	],
 	// Phase B — one Durable Object per relay room (WebSocket hibernation; SQLite-backed class).
 	"durable_objects": {
 		"bindings": [

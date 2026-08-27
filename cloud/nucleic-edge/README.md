@@ -2,7 +2,8 @@
 
 Cloudflare Worker for Nucleic's cloud edge. See `docs/CLOUD_INFRA.md` for the full design.
 
-All three phases are **live in this one Worker** (`src/index.ts` routes by path):
+All three cloud phases and the explicit support-report path are **live in this one Worker**
+(`src/index.ts` routes by path):
 
 - **Phase A — telemetry:** `POST /v1/heartbeat` — anonymous **DAI** (daily active installs)
   heartbeat → Workers Analytics Engine (`nucleic_dai`). Indexed by a random install UUID, so it
@@ -13,6 +14,9 @@ All three phases are **live in this one Worker** (`src/index.ts` routes by path)
   (`nucleic_relay_dau`), indexed by `roomId` ≈ account — see [Relay DAU](#relay-dau) below.
 - **Phase C — push:** APNS approval wakes, Live Activity start/update, and reconnect nudges.
   (`src/push.ts`, `src/apns.ts`.)
+- **Problem reports:** `POST /v1/session-report` validates a user-approved full session export plus
+  optional explanation and stores it in the private `nucleic-session-reports` R2 bucket. Reports
+  carry no heartbeat install ID and expire after 90 days. (`src/sessionReports.ts`.)
 - Plus the **trusted-tester** application flow (`src/testers.ts`), documented at the end.
 
 ## Develop
@@ -21,7 +25,7 @@ All three phases are **live in this one Worker** (`src/index.ts` routes by path)
 npm install
 npm run typecheck      # tsc --noEmit
 npm test               # node --test over test/*.ts — heartbeat, relay tokens + enroll,
-                       #   room, push, apns, testers
+                       #   room, push, apns, reports, testers
 npm run check          # wrangler deploy --dry-run (bundles, no upload, no auth)
 npm run dev            # local server at http://localhost:8787
 ```
@@ -39,16 +43,20 @@ curl -i -XPOST http://localhost:8787/v1/heartbeat \
 
 ## Provision (one-time, Cloudflare dashboard / API)
 
-Bindings in `wrangler.jsonc`: AE datasets `NUCLEIC_DAI` + `NUCLEIC_RELAY_DAU`; the `ROOMS`
-Durable Object namespace (SQLite-backed `Room`); KV `NUCLEIC_RELAY_TOKENS`,
-`NUCLEIC_PUSH_TOKENS`, `NUCLEIC_TESTER_APPS`; the `OWNER_EMAIL` `send_email` binding; and both
-custom-domain routes (`api.` and `relay.nucleic.blakeslee.xyz`) onto this one Worker. Steps 1–2
-below cover the base; the relay/APNS and tester secrets have their own sections.
+Bindings in `wrangler.jsonc`: AE datasets `NUCLEIC_DAI` + `NUCLEIC_RELAY_DAU`; private R2 bucket
+`NUCLEIC_SESSION_REPORTS`; the `ROOMS` Durable Object namespace (SQLite-backed `Room`); KV
+`NUCLEIC_RELAY_TOKENS`, `NUCLEIC_PUSH_TOKENS`, `NUCLEIC_TESTER_APPS`; the `OWNER_EMAIL`
+`send_email` binding; and both custom-domain routes (`api.` and `relay.nucleic.blakeslee.xyz`)
+onto this one Worker. The relay/APNS and tester secrets have their own sections.
 
 1. Ensure the **`blakeslee.xyz` zone** is on this account (the `routes` custom domains need it).
-2. Deploy: `npm run deploy` — provisions both custom domains + certs and creates the `nucleic_dai`
+2. Create the private R2 bucket `nucleic-session-reports`. Do **not** attach a public/custom
+   domain. In R2 → Bucket → Settings → Object lifecycle rules, add a rule for prefix `reports/`
+   that expires objects after **90 days**. This lifecycle rule is part of the feature's privacy
+   contract; do not deploy the client-visible report path without it.
+3. Deploy: `npm run deploy` — provisions both custom domains + certs and creates the `nucleic_dai`
    and `nucleic_relay_dau` datasets on first write.
-3. Query DAI — daily active **installs** (AE SQL API), e.g. last 30 days split by platform:
+4. Query DAI — daily active **installs** (AE SQL API), e.g. last 30 days split by platform:
 
    ```sql
    SELECT toStartOfDay(timestamp) AS d, blob1 AS platform, count(DISTINCT index1) AS dai
@@ -72,6 +80,37 @@ below cover the base; the relay/APNS and tester secrets have their own sections.
 | `build` | `blob5` |
 | `arch` | `blob6` |
 | `locale` | `blob7` |
+
+## Session problem reports
+
+The macOS transcript toolbar's `exclamationmark.bubble` action opens an explicit consent sheet.
+Nothing is uploaded by merely opening a chat or enabling anonymous usage reporting; the user must
+press **Send Report** for each submission.
+
+| Method & path | Auth | Purpose |
+|---|---|---|
+| `POST /v1/session-report` | open; explicit in-app action | Validate and store one report in private R2 |
+
+The JSON body contains schema version `1`, the full Markdown/debug transcript export, an optional
+8-KiB explanation, and coarse client fields (`platform`, OS/app/build/channel/architecture). It
+does **not** contain the heartbeat install ID, a device ID, or an account credential. The Worker:
+
+- caps the transcript at 25 MiB and rejects invalid bodies without truncating them;
+- generates an opaque report ID and returns it to the app (`201 {"id":"…"}`);
+- writes `reports/<id>.json` to `NUCLEIC_SESSION_REPORTS` with no request headers or IP;
+- relies on the bucket's required 90-day `reports/` lifecycle rule for deletion.
+
+Keep the bucket private. Operators can locate a report by the reference ID shown to the user; that
+same ID lets support honor an early-deletion request without needing an email or persistent user ID.
+
+After the private bucket and lifecycle rule exist, a local/deployed smoke request is:
+
+```sh
+curl -i -XPOST https://api.nucleic.blakeslee.xyz/v1/session-report \
+  -H 'content-type: application/json' \
+  -d '{"schemaVersion":1,"transcript":"# Nucleic session export","explanation":"Agent stopped","client":{"platform":"macos","osVersion":"27.0","channel":"beta","appVersion":"0.2.0","build":"1042","arch":"arm64"}}'
+# → 201 {"id":"…"}
+```
 
 ## Relay + APNS (Phase B/C — shipped)
 

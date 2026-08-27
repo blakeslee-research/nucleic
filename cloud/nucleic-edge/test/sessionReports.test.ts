@@ -1,0 +1,123 @@
+// Run with: node --experimental-strip-types --test test/*.test.ts
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  handleSessionReport,
+  MAX_EXPLANATION_BYTES,
+  MAX_REQUEST_BYTES,
+  MAX_TRANSCRIPT_BYTES,
+  parseSessionReport,
+  type SessionReportEnv,
+} from "../src/sessionReports.ts";
+
+const valid = {
+  schemaVersion: 1,
+  transcript: "# Nucleic session export\n\n## Conversation\n\nhello",
+  explanation: "  The agent stopped after a failed tool call.  ",
+  client: {
+    platform: "macos",
+    osVersion: "27.0",
+    channel: "beta",
+    appVersion: "0.2.0",
+    build: "1042",
+    arch: "arm64",
+  },
+};
+
+test("parse accepts a report and trims the optional explanation", () => {
+  const result = parseSessionReport(valid);
+  assert.equal(result.ok, true);
+  if (result.ok) {
+    assert.equal(result.value.explanation, "The agent stopped after a failed tool call.");
+    assert.equal(result.value.transcript, valid.transcript);
+  }
+});
+
+test("parse accepts an omitted or blank explanation", () => {
+  const omitted = { ...valid, explanation: undefined };
+  const blank = { ...valid, explanation: "   " };
+  assert.equal(parseSessionReport(omitted).ok, true);
+  const result = parseSessionReport(blank);
+  assert.equal(result.ok, true);
+  if (result.ok) assert.equal(result.value.explanation, undefined);
+});
+
+test("parse rejects malformed client metadata", () => {
+  assert.deepEqual(parseSessionReport({ ...valid, schemaVersion: 2 }), {
+    ok: false, error: "schemaVersion", status: 422,
+  });
+  assert.equal(parseSessionReport({ ...valid, client: { ...valid.client, platform: "ios" } }).ok, false);
+  assert.equal(parseSessionReport({ ...valid, client: { ...valid.client, channel: "nightly" } }).ok, false);
+});
+
+test("parse enforces byte limits without truncating transcript content", () => {
+  const transcript = parseSessionReport({ ...valid, transcript: "x".repeat(MAX_TRANSCRIPT_BYTES + 1) });
+  assert.deepEqual(transcript, { ok: false, error: "transcript too large", status: 413 });
+  const explanation = parseSessionReport({ ...valid, explanation: "x".repeat(MAX_EXPLANATION_BYTES + 1) });
+  assert.deepEqual(explanation, { ok: false, error: "explanation too large", status: 413 });
+});
+
+function reportRequest(body: unknown, contentType = "application/json"): Request {
+  return new Request("https://api.nucleic.blakeslee.xyz/v1/session-report", {
+    method: "POST",
+    headers: { "content-type": contentType },
+    body: JSON.stringify(body),
+  });
+}
+
+test("handler stores a directly addressable private R2 object and returns its reference id", async () => {
+  const objects = new Map<string, { value: string; options: R2PutOptions }>();
+  const bucket = {
+    put: async (key: string, value: string, options: R2PutOptions) => {
+      objects.set(key, { value, options });
+      return {} as R2Object;
+    },
+  } as unknown as R2Bucket;
+  const env = { NUCLEIC_SESSION_REPORTS: bucket } satisfies SessionReportEnv;
+  const response = await handleSessionReport(
+    reportRequest(valid), env, new Date("2026-08-27T12:34:56.000Z"), () => "report-123");
+
+  assert.equal(response.status, 201);
+  assert.deepEqual(await response.json(), { id: "report-123" });
+  const stored = objects.get("reports/report-123.json");
+  assert.ok(stored);
+  assert.equal(stored.options.httpMetadata?.contentType, "application/json; charset=utf-8");
+  assert.deepEqual(stored.options.customMetadata, {
+    schema: "1", channel: "beta", appVersion: "0.2.0", build: "1042",
+  });
+  const record = JSON.parse(stored.value);
+  assert.equal(record.id, "report-123");
+  assert.equal(record.receivedAt, "2026-08-27T12:34:56.000Z");
+  assert.equal(record.explanation, "The agent stopped after a failed tool call.");
+  assert.equal(record.ip, undefined);
+});
+
+test("handler rejects non-JSON and invalid JSON without writing", async () => {
+  let writes = 0;
+  const env = {
+    NUCLEIC_SESSION_REPORTS: { put: async () => { writes += 1; } } as unknown as R2Bucket,
+  } satisfies SessionReportEnv;
+  assert.equal((await handleSessionReport(reportRequest(valid, "text/plain"), env)).status, 415);
+  const broken = new Request("https://api.nucleic.blakeslee.xyz/v1/session-report", {
+    method: "POST", headers: { "content-type": "application/json" }, body: "{",
+  });
+  assert.equal((await handleSessionReport(broken, env)).status, 400);
+  assert.equal(writes, 0);
+});
+
+test("handler rejects a declared oversized envelope before reading or writing it", async () => {
+  let writes = 0;
+  const env = {
+    NUCLEIC_SESSION_REPORTS: { put: async () => { writes += 1; } } as unknown as R2Bucket,
+  } satisfies SessionReportEnv;
+  const request = new Request("https://api.nucleic.blakeslee.xyz/v1/session-report", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "content-length": String(MAX_REQUEST_BYTES + 1),
+    },
+    body: JSON.stringify(valid),
+  });
+  assert.equal((await handleSessionReport(request, env)).status, 413);
+  assert.equal(writes, 0);
+});

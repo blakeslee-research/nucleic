@@ -8,6 +8,11 @@ export interface Env {
   // counts users; see NUCLEIC_RELAY_DAU.
   NUCLEIC_DAI: AnalyticsEngineDataset;
 
+  // --- Explicit problem reports ---
+  /** Private R2 storage for user-initiated session transcript reports. The bucket has a 90-day
+   * lifecycle rule and no public domain. */
+  NUCLEIC_SESSION_REPORTS: R2Bucket;
+
   // --- Phase B: relay ---
   ROOMS: DurableObjectNamespace;
   /**

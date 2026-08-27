@@ -19,6 +19,10 @@ struct SessionDetailView: View {
     /// Presents `OpenPullRequestSheet` for the open session — the Git menu's "Open Pull
     /// Request…" alternative to a direct merge (UX_MACOS Integration flow).
     @State private var openingPullRequest = false
+    /// The immutable export behind the explicit transcript-report consent sheet. Kept separate
+    /// from ordinary file export: this action sends content off-device to Nucleic's private R2.
+    @State private var sessionReport: SessionReportAttachment?
+    @State private var preparingSessionReport = false
     /// In-flight flag for the nvrsion trunk promotion ("Integrate") action, mirroring
     /// `integrating` for the per-session merge — disables the button while it runs.
     @State private var promoting = false
@@ -706,6 +710,12 @@ struct SessionDetailView: View {
                 .disabled(integrating)
                 .help("Merge, or open this chat's worktree for any git command")
                 .channelBannerHeader()
+                Button { Task { await prepareSessionReport() } } label: {
+                    Label("Report a Problem", systemImage: "exclamationmark.bubble")
+                }
+                .disabled(preparingSessionReport)
+                .help("Send this chat to Nucleic to investigate a problem")
+                .channelBannerHeader()
                 Button { Task { await exportSession() } } label: {
                     Label("Export", systemImage: "square.and.arrow.up")
                 }
@@ -721,6 +731,9 @@ struct SessionDetailView: View {
             if let session, let project = store.project(session.projectID) {
                 OpenPullRequestSheet(session: session, project: project)
             }
+        }
+        .sheet(item: $sessionReport) { attachment in
+            SessionReportSheet(transcript: attachment.transcript)
         }
         .alert("Rename chat", isPresented: $renaming) {
             TextField("Name", text: $renameDraft)
@@ -4364,6 +4377,17 @@ struct SessionDetailView: View {
         } catch {
             store.lastError = "Export failed: \(error)"
         }
+    }
+
+    private func prepareSessionReport() async {
+        guard !preparingSessionReport else { return }
+        preparingSessionReport = true
+        defer { preparingSessionReport = false }
+        guard let export = await store.exportOpenSession() else {
+            store.lastError = "Could not prepare this chat for reporting."
+            return
+        }
+        sessionReport = SessionReportAttachment(transcript: export.contents)
     }
 }
 

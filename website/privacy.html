@@ -4,7 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Privacy Policy — Nucleic</title>
-<meta name="description" content="How Nucleic handles your data. Local-first, no account, no tracking. The only telemetry is an anonymous, opt-out daily install count — no IP, no project content, ever." />
+<meta name="description" content="How Nucleic handles your data. Local-first, no account, no tracking. Session content is sent to Nucleic only when you explicitly submit a problem report." />
 <meta property="og:type" content="website" />
 <meta property="og:url" content="https://nucleic.blakeslee.xyz/privacy" />
 <meta property="og:site_name" content="Nucleic" />
@@ -199,7 +199,7 @@
   <div class="wrap">
     <div class="kicker">Legal</div>
     <h1>Privacy <span class="em">Policy</span></h1>
-    <div class="doc-meta">Last updated June&nbsp;30,&nbsp;2026 <span class="dotsep">·</span> Effective June&nbsp;29,&nbsp;2026</div>
+    <div class="doc-meta">Last updated August&nbsp;27,&nbsp;2026 <span class="dotsep">·</span> Effective August&nbsp;27,&nbsp;2026</div>
   </div>
 </section>
 
@@ -210,7 +210,7 @@
     <ul>
       <li>
         <svg viewBox="0 0 24 24" fill="none" stroke="var(--green)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 12 2 2 4-4"/><circle cx="12" cy="12" r="9"/></svg>
-        <strong>Nucleic is local-first.</strong> Your code, prompts, and agent transcripts stay on your own machine. There is <strong>no Nucleic account</strong> to create.
+        <strong>Nucleic is local-first.</strong> Your code, prompts, and agent transcripts stay on your own machine unless you explicitly send one as a problem report. There is <strong>no Nucleic account</strong> to create.
       </li>
       <li>
         <svg viewBox="0 0 24 24" fill="none" stroke="var(--green)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 12 2 2 4-4"/><circle cx="12" cy="12" r="9"/></svg>
@@ -218,7 +218,7 @@
       </li>
       <li>
         <svg viewBox="0 0 24 24" fill="none" stroke="var(--green)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 12 2 2 4-4"/><circle cx="12" cy="12" r="9"/></svg>
-        The only usage data we collect is an <strong>anonymous, opt-out daily install count</strong> — no IP address, no project content, no identity.
+        Usage data is limited to an <strong>anonymous, opt-out daily install count</strong> — no IP address, no project content, no identity. Problem reports are separate, one-shot submissions you choose to send.
       </li>
       <li>
         <svg viewBox="0 0 24 24" fill="none" stroke="var(--green)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 12 2 2 4-4"/><circle cx="12" cy="12" r="9"/></svg>
@@ -238,10 +238,10 @@
 
   <section>
     <h2><span class="n">01</span>What we do <em>not</em> collect</h2>
-    <p>Because this is what most people want to know first, here is what never leaves your control or is never collected by us:</p>
+    <p>Because this is what most people want to know first, here is what stays local unless you make a separate, explicit choice described below:</p>
     <ul>
-      <li><strong>Your source code, files, and repositories.</strong> Nucleic orchestrates coding agents on your own machine. Your code is read and written locally.</li>
-      <li><strong>Your prompts and agent transcripts.</strong> The conversation between you and your coding agents stays on your device.</li>
+      <li><strong>Your source code, files, and repositories.</strong> Nucleic does not upload your repository. A problem report can contain code or file content that appeared inside the transcript you chose to send.</li>
+      <li><strong>Your prompts and agent transcripts.</strong> The conversation between you and your coding agents stays on your device unless you press <strong>Send Report</strong> in the Report a Problem sheet for that chat.</li>
       <li><strong>Account or identity information.</strong> There is no sign-up, no login, no name, no email required to use Nucleic.</li>
       <li><strong>Your IP address.</strong> Our analytics endpoint is explicitly built to not read or store the client IP.</li>
       <li><strong>Advertising identifiers or cross-site tracking data.</strong> We run no ad networks and set no tracking cookies.</li>
@@ -261,7 +261,7 @@
 
   <section>
     <h2><span class="n">03</span>The Nucleic app (local-first)</h2>
-    <p>The Nucleic macOS app runs on your Mac and can operate offline. It clones, sandboxes, and edits <em>your</em> repositories on <em>your</em> machine, and drives coding agents you choose. The substance of your work — code, files, prompts, and transcripts — is stored locally on your device and is not transmitted to us.</p>
+    <p>The Nucleic macOS app runs on your Mac and can operate offline. It clones, sandboxes, and edits <em>your</em> repositories on <em>your</em> machine, and drives coding agents you choose. The substance of your work — code, files, prompts, and transcripts — is stored locally on your device and is not transmitted to us unless you explicitly submit one chat through Report a Problem.</p>
 
     <h3>Coding agents are third parties</h3>
     <p>Nucleic is an orchestrator for coding agents such as Claude&nbsp;Code, Codex, Grok&nbsp;Build, and any other ACP-compatible agent you connect. When you run one of these agents, <strong>that agent sends your prompts and relevant code to its own provider</strong> (for example, Anthropic, OpenAI, or xAI) under that provider's terms and privacy policy. Those providers — not Nucleic — control and process that data. You configure and authenticate those agents with your own credentials or API keys, which are managed on your device. We encourage you to review the privacy practices of any agent you use.</p>
@@ -274,6 +274,11 @@
       <li><strong>Energy Aware.</strong> On laptops, you may choose this mode, which uses the on-device model while connected to power and Private Cloud Compute while on battery.</li>
     </ul>
     <p>In every case this is handled by Apple's Foundation Models framework and is <strong>subject to Apple's terms and privacy practices</strong>. Nucleic does not receive or store this content. Whenever you select a Private Cloud Compute option (including Energy Aware on battery), the applicable request is sent to Apple rather than kept on your Mac.</p>
+
+    <h3>Optional session problem reports</h3>
+    <p>If a chat fails or behaves unexpectedly, you may choose <strong>Report a Problem</strong> in its transcript toolbar. The app shows a disclosure and gives you space to optionally explain what you were doing. Nothing is uploaded when you merely open the sheet; each report requires you to press <strong>Send Report</strong>.</p>
+    <p>A submitted report contains the full chat export — prompts, agent replies, tool input and output, file paths, session metadata, and raw normalized events — plus your optional explanation and coarse technical fields (macOS version, app version/build, release channel, and CPU architecture). A transcript may contain source code, secrets, personal information, or third-party material, so review whether you are permitted to share that chat before sending it.</p>
+    <p>The report does <strong>not</strong> include the anonymous heartbeat install ID, a device identity, an account, or your email address. Our Cloudflare Worker generates an opaque report ID and stores the report in a private Cloudflare R2 bucket for up to <strong>90 days</strong>, solely to investigate the problem and improve Nucleic. The bucket has no public domain. Keep the displayed report ID if you want us to locate or delete it early.</p>
   </section>
 
   <section>
@@ -297,7 +302,7 @@
 
     <p>The receiving endpoint (<code>api.nucleic.blakeslee.xyz</code>, a Cloudflare Worker) is built to <strong>not read or store your IP address</strong>, and the heartbeat carries no account, no project content, and no file or prompt data. The data is stored in Cloudflare Analytics Engine as aggregate, auto-expiring time-series events (retained roughly 90 days) and is used only to count active installs and to slice them by platform, channel, and version.</p>
 
-    <div class="note"><strong>Your choice.</strong> This is opt-out and on by default. To turn it off completely, open <strong>Settings → Privacy</strong> in the app and switch off <strong>“Share anonymous usage.”</strong> When it is off, nothing is sent. Local development builds never send a heartbeat.</div>
+    <div class="note"><strong>Your choice.</strong> This is opt-out and on by default. To turn it off completely, open <strong>Settings → Privacy</strong> in the app and switch off <strong>“Share anonymous usage.”</strong> When it is off, no heartbeat is sent. A problem report is separate and is sent only when you explicitly press Send Report. Local development builds never send a heartbeat.</div>
   </section>
 
   <section>
@@ -328,7 +333,7 @@
     <h2><span class="n">08</span>Service providers</h2>
     <p>We keep our list of processors short. The third parties that may process limited data on our behalf or as part of the service are:</p>
     <ul>
-      <li><strong>Cloudflare</strong> — website hosting, the analytics/relay/update infrastructure, and edge security. Cloudflare processes request metadata to deliver and protect the service.</li>
+      <li><strong>Cloudflare</strong> — website hosting, the analytics/relay/update infrastructure, private problem-report storage, and edge security. Cloudflare processes request metadata to deliver and protect the service.</li>
       <li><strong>Apple</strong> — App Store / TestFlight distribution of the iPhone app and delivery of push notifications via APNs.</li>
       <li><strong>Your chosen AI agent providers</strong> (e.g., Anthropic, OpenAI, xAI) — receive your prompts and code directly when you run their agents, under their own terms and privacy policies.</li>
     </ul>
@@ -340,6 +345,7 @@
     <ul>
       <li><strong>Anonymous analytics</strong> (install heartbeats and the relay's daily-active-user count) auto-expire after roughly 90 days.</li>
       <li><strong>Push tokens and relay admission tokens</strong> expire on a rolling basis (typically within 90 days) and are deleted when you unpair or revoke a device.</li>
+      <li><strong>Session problem reports</strong> are automatically deleted from private Cloudflare R2 storage after 90 days. Contact us with the report ID to request earlier deletion.</li>
       <li><strong>Local app data</strong> (your code, settings, transcripts, and your install ID) lives on your device until you delete it or uninstall the app.</li>
       <li><strong>Hosting and CDN logs</strong> are retained by Cloudflare per its standard log-retention practices.</li>
     </ul>
@@ -354,10 +360,11 @@
     <h2><span class="n">11</span>Your choices &amp; rights</h2>
     <ul>
       <li><strong>Turn off analytics</strong> at any time in <strong>Settings → Privacy</strong>. When off, no heartbeat is sent.</li>
+      <li><strong>Choose whether to send each problem report.</strong> Nothing is uploaded until you press Send Report. If you sent one, contact us with its report ID to request early deletion.</li>
       <li><strong>Unpair devices</strong> to revoke their access to the relay and delete their stored push token.</li>
       <li><strong>Uninstall</strong> the app to remove all locally stored data, including your anonymous install ID.</li>
     </ul>
-    <p>Depending on where you live, you may have rights under laws such as the EU/UK GDPR or the California Consumer Privacy Act (CCPA/CPRA) — including the right to access, correct, or delete personal information, and to not be discriminated against for exercising those rights. Because Nucleic is designed to be anonymous and local-first, in most cases we do not hold data that can identify you, and our analytics data is not reasonably linkable to an individual. We do not sell or “share” personal information, and we do not use it for targeted advertising. If you would like to make a request, contact us at <a href="mailto:hello@nucleic.blakeslee.xyz">hello@nucleic.blakeslee.xyz</a> and we will respond as required by applicable law.</p>
+    <p>Depending on where you live, you may have rights under laws such as the EU/UK GDPR or the California Consumer Privacy Act (CCPA/CPRA) — including the right to access, correct, or delete personal information, and to not be discriminated against for exercising those rights. Because Nucleic is designed to be anonymous and local-first, in most cases we do not hold data that can identify you, and our analytics data is not reasonably linkable to an individual. A problem report may contain information from the transcript you chose to send; include its report ID when contacting us so we can locate it without a persistent account identifier. We do not sell or “share” personal information, and we do not use it for targeted advertising. If you would like to make a request, contact us at <a href="mailto:hello@nucleic.blakeslee.xyz">hello@nucleic.blakeslee.xyz</a> and we will respond as required by applicable law.</p>
   </section>
 
   <section>

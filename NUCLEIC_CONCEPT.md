@@ -334,7 +334,9 @@ designed and partly built but not yet deployed (§13).
 
 ## 9. Trust & privacy
 
-- **Local-first by design.** Code, transcripts (JSONL), and metadata (SQLite) stay on your Mac.
+- **Local-first by design.** Code, transcripts (JSONL), and metadata (SQLite) stay on your Mac
+  unless you explicitly choose Report a Problem for one chat; that consent sheet shows exactly
+  what will be sent and the private report expires after 90 days.
 - **End-to-end encrypted remote.** The phone link is Noise-encrypted; a future relay brokers
   ciphertext only.
 - **Real approval gating.** Every gated command and edit pauses for a human decision, risk-classified,
@@ -535,8 +537,8 @@ Use, adapt, or rewrite — these capture the positioning.
   mid-task."
 - **Control section:** "The hardened path. Nucleic Control clones and sandboxes your repo, watches
   git directly, and keeps agents contained — so unattended work runs where Nucleic is in command."
-- **Privacy line:** "Local-first by design. Your code and transcripts stay on your machine; the
-  remote link is end-to-end encrypted."
+- **Privacy line:** "Local-first by design. Your code and transcripts stay on your machine unless
+  you explicitly send a problem report; the remote link is end-to-end encrypted."
 - **CTA (pre-release):** "Be first in the cockpit — request early access."
 
 ---
