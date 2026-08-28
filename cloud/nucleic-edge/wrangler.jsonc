@@ -33,6 +33,10 @@
 		{
 			"binding": "NUCLEIC_SESSION_REPORTS",
 			"bucket_name": "nucleic-session-reports"
+		},
+		{
+			"bucket_name": "nucleic-session-reports",
+			"binding": "nucleic_session_reports"
 		}
 	],
 	// Phase B — one Durable Object per relay room (WebSocket hibernation; SQLite-backed class).
