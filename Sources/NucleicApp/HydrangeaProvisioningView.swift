@@ -58,7 +58,7 @@ struct HydrangeaProvisioningView: View {
                 .multilineTextAlignment(.center)
             if !failed {
                 Text("This can take a few minutes on a cold start — your chat begins automatically "
-                    + "the moment a runner is ready.")
+                    + "the moment a host is ready.")
                     .font(.caption).foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 420)

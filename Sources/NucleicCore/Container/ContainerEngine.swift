@@ -51,11 +51,18 @@ public struct ContainerResourceSample: Sendable, Equatable {
     public let memoryUsedBytes: UInt64
     /// Total memory visible inside the container (≈ the configured limit), bytes.
     public let memoryTotalBytes: UInt64
+    /// Cumulative block-I/O bytes read and written by the container. `nil` when the mechanism does
+    /// not expose the counter. Used with CPU/output activity to avoid calling a quiet build stalled.
+    public let ioBytes: UInt64?
 
-    public init(cpuPercent: Double, memoryUsedBytes: UInt64, memoryTotalBytes: UInt64) {
+    public init(
+        cpuPercent: Double, memoryUsedBytes: UInt64, memoryTotalBytes: UInt64,
+        ioBytes: UInt64? = nil
+    ) {
         self.cpuPercent = min(100, max(0, cpuPercent))
         self.memoryUsedBytes = memoryUsedBytes
         self.memoryTotalBytes = memoryTotalBytes
+        self.ioBytes = ioBytes
     }
 
     /// Memory utilization 0…100. Zero when the total is unknown (avoids a divide-by-zero).
@@ -1114,7 +1121,10 @@ public actor ContainerEngine {
         return ContainerResourceSample(
             cpuPercent: cpuPercent,
             memoryUsedBytes: s2.memory?.usageBytes ?? 0,
-            memoryTotalBytes: s2.memory?.limitBytes ?? 0)
+            memoryTotalBytes: s2.memory?.limitBytes ?? 0,
+            ioBytes: s2.blockIO?.devices.reduce(0) { partial, device in
+                partial &+ device.readBytes &+ device.writeBytes
+            })
     }
 
     // MARK: - Automatic memory reclamation (balloon)

@@ -60,6 +60,16 @@ struct ComposerAttachment: Identifiable, Equatable, Sendable {
 // MARK: - Ingestion
 
 extension ComposerAttachment {
+    /// Seed a composer from a programmatic attachment while preserving the exact bytes as a
+    /// staged file chip. The backend still receives an on-disk attachment reference, never the
+    /// potentially large contents folded into the prompt.
+    static func fromPending(_ attachment: PendingAttachment) -> ComposerAttachment {
+        ComposerAttachment(
+            filename: attachment.filename,
+            payload: .data(attachment.data),
+            utType: UTType(filenameExtension: (attachment.filename as NSString).pathExtension))
+    }
+
     /// Reconstruct a composer attachment from a queued message's on-disk reference (relative to
     /// the working-tree root). Used when a queued message is cancelled for editing, so its
     /// attachments come back as real chips — thumbnail and type — rather than raw path text.

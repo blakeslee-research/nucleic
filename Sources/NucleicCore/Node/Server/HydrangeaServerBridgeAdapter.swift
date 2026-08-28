@@ -478,7 +478,12 @@ extension HydrangeaNode {
     }
 }
 
-private extension WireCapabilities {
+// Internal rather than `private` so a test can reach `replacingNodeCapabilities` directly. This
+// overlay is a positional re-list of every capability, so a field forgotten here compiles cleanly
+// and silently advertises `false` for it on the whole node path — and that path is the one whose
+// advertisement decides whether the crypto floor may rise (SDK design §7.1.1). Exercising it
+// through the adapter would need a full node harness to pin one line of re-listing.
+extension WireCapabilities {
     func replacingTransferEnabled(_ enabled: Bool) -> WireCapabilities {
         replacingNodeCapabilities(
             directPathEnabled: canDirectConnect,
@@ -517,7 +522,34 @@ private extension WireCapabilities {
             canServeHydrangea: canServeHydrangea,
             canMarkSessionDone: canMarkSessionDone,
             canRouteIntelligence: canRouteIntelligence,
-            canStartChatDirect: canStartChatDirect)
+            canStartChatDirect: canStartChatDirect,
+            // Forced, not carried through, and this is the one field in the overlay that is.
+            //
+            // `canOpenSealedV2` is a fact about the *binary serving this Welcome*, not a policy the
+            // embedder chooses: this module links `HydrangeaCore`, whose `open(_:)` resolves every
+            // `BlobVersion`, so any Welcome that leaves the node path is honestly v2-open-capable.
+            // The embedder's `SyncHostBridge` cannot know that about us and has no business
+            // asserting it — and if we asked it to, the failure mode is silent and expensive: an
+            // adopter who simply forgets the literal advertises `false` from a host that can in
+            // fact open the blob, which flaps the peer into the fleet gate's `regressed` list and
+            // holds the crypto floor down over a bookkeeping slip (SDK design §7.1.1, §7.4 step 5).
+            // Forcing it here is safe in the direction that matters: it can only ever be true.
+            //
+            // `maxDecodableWireDialect` stays a pass-through — that one really is the embedder's,
+            // since the decode ceiling comes from its `SyncProtocol` build, not from ours.
+            // This overlay is a positional re-list of every capability, so omitting a field here
+            // compiles cleanly and silently advertises `false` for it on the entire node path.
+            // Both behaviours are pinned by `nodeCapabilityOverlayForcesSealedV2Advertisement`.
+            canOpenSealedV2: true,
+            maxDecodableWireDialect: maxDecodableWireDialect,
+            // Forced for the same reason, and the only other field in this overlay that is.
+            // `canRestoreHydrangeaRetainedRootsV1` is likewise a fact about the binary serving
+            // this Welcome: this module links the retained-root machinery, so a head's
+            // `retention` roots are honored on every node path. Asking the embedder to assert it
+            // has a worse failure mode than the sealed-v2 one — a forgotten literal here
+            // advertises "retains nothing" from a host that does retain, and the peer that
+            // believes it collects manifests an older-generation restore needs, with no undo.
+            canRestoreHydrangeaRetainedRootsV1: true)
     }
 }
 

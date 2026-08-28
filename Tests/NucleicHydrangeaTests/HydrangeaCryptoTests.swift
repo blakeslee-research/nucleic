@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import NucleicProtocol
 
 @testable import NucleicCore
 
@@ -116,6 +117,29 @@ struct HydrangeaCryptoTests {
         #expect(HydrangeaCryptoFloor.current == .v1)
     }
 
+    /// `capabilityKey` and the wire spelling are one fact stored in two files, and nothing but
+    /// this test holds them together.
+    ///
+    /// `WireCapabilities` lives in the protocol module, which cannot see `HydrangeaCryptoFloor`
+    /// (the dependency runs the other way), so its `CodingKeys` must spell the string literally.
+    /// A rename on either side would compile perfectly and quietly stop the fleet gate from ever
+    /// observing anything — every peer would read as "cannot open v2" forever, which looks exactly
+    /// like a fleet that simply hasn't updated. This suite is the right home because it is the one
+    /// that can import both modules.
+    @Test func capabilityKeyIsTheEncodedWireSpelling() throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let hostJSON = String(decoding: try encoder.encode(
+            WireCapabilities(
+                canModifyToolInput: true, allowAlwaysScopes: [], canOpenSealedV2: true)),
+            as: UTF8.self)
+        #expect(hostJSON.contains("\"\(HydrangeaCryptoFloor.capabilityKey)\":true"))
+
+        let clientJSON = String(decoding: try encoder.encode(
+            WireClientCapabilities(canOpenSealedV2: true)), as: UTF8.self)
+        #expect(clientJSON.contains("\"\(HydrangeaCryptoFloor.capabilityKey)\":true"))
+    }
+
     /// The default `seal` is byte-for-byte the legacy shape — no envelope, no behavior change
     /// from adding v2. `frozenVector` above is the stronger form of this; this one names why.
     @Test func defaultSealingStaysUnenveloped() throws {
@@ -208,6 +232,314 @@ struct HydrangeaCryptoTests {
         let crypto = HydrangeaCrypto(projectKey: fixedKey())
         let short = try crypto.seal(Data("truncate me".utf8), version: .v2).ciphertext.prefix(30)
         #expect(throws: HydrangeaCryptoError.malformedBlob) { _ = try crypto.open(Data(short)) }
+    }
+    // MARK: - Project-key Keychain service migration (SDK design §7.1)
+
+    @Test func projectKeyServiceSwitchStartsDownWithoutTouchingCurrentService() throws {
+        let fake = ProjectKeyMigrationStore()
+        fake.set([key(0x11)], service: legacyService, account: "project")
+        let coordinator = makeMigrationCoordinator(fake)
+
+        #expect(HydrangeaProjectKeyServiceMigration.newServiceActivated == false)
+        #expect(coordinator.prepare(activated: false).failures.isEmpty)
+        #expect(try coordinator.recover(account: "project", activated: false) == key(0x11))
+        try coordinator.escrow(key(0x12), account: "project", activated: false)
+        #expect(fake.servicesReadOrWritten().contains(currentService) == false)
+        #expect(fake.values(service: legacyService, account: "project") == [key(0x12)])
+    }
+
+    @Test func activatedProjectKeyMigrationCopiesAndVerifiesEveryLegacyItem() {
+        let fake = ProjectKeyMigrationStore()
+        fake.set([key(0x21)], service: legacyService, account: "not-a-uuid")
+        fake.set([key(0x22)], service: legacyService, account: "project-b")
+        let coordinator = makeMigrationCoordinator(fake)
+
+        let report = coordinator.prepare(activated: true)
+
+        #expect(report.failures.isEmpty)
+        #expect(report.verifiedAccounts == ["not-a-uuid", "project-b"])
+        #expect(fake.values(service: currentService, account: "not-a-uuid") == [key(0x21)])
+        #expect(fake.values(service: currentService, account: "project-b") == [key(0x22)])
+        #expect(fake.values(service: legacyService, account: "not-a-uuid") == [key(0x21)])
+        #expect(fake.values(service: legacyService, account: "project-b") == [key(0x22)])
+    }
+
+    @Test func activatedProjectKeyMigrationIsIdempotent() {
+        let fake = ProjectKeyMigrationStore()
+        fake.set([key(0x31)], service: legacyService, account: "project")
+        let coordinator = makeMigrationCoordinator(fake)
+
+        #expect(coordinator.prepare().failures.isEmpty)
+        let writesAfterFirstPass = fake.replaceOperations().count
+        #expect(coordinator.prepare().failures.isEmpty)
+
+        #expect(writesAfterFirstPass == 1)
+        #expect(fake.replaceOperations().count == writesAfterFirstPass)
+        #expect(fake.values(service: legacyService, account: "project") == [key(0x31)])
+    }
+
+    @Test func activatedRecoveryPrefersCurrentThenFallsBackToLegacy() throws {
+        let fake = ProjectKeyMigrationStore()
+        fake.set([key(0x41)], service: legacyService, account: "project")
+        let coordinator = makeMigrationCoordinator(fake)
+        #expect(coordinator.prepare().failures.isEmpty)
+
+        fake.set([key(0x42)], service: currentService, account: "project")
+        #expect(try coordinator.recover(account: "project") == key(0x42))
+
+        fake.set([], service: currentService, account: "project")
+        #expect(try coordinator.recover(account: "project") == key(0x41))
+    }
+
+    @Test func unsafeCurrentProjectKeyFallsBackToVerifiedLegacy() throws {
+        let fake = ProjectKeyMigrationStore()
+        fake.set([key(0x51)], service: legacyService, account: "project")
+        fake.set([key(0x51)], service: currentService, account: "project")
+        let coordinator = makeMigrationCoordinator(fake)
+        #expect(coordinator.prepare().failures.isEmpty)
+
+        fake.failReplace(service: currentService, account: "project")
+        #expect(throws: ProjectKeyMigrationStore.TestError.self) {
+            try coordinator.escrow(key(0x52), account: "project")
+        }
+        #expect(coordinator.isVerified("project") == false)
+        #expect(fake.values(service: currentService, account: "project") == [key(0x51)])
+        #expect(try coordinator.recover(account: "project") == key(0x52))
+    }
+
+    @Test func activatedEscrowWritesLegacyBeforeCurrentAndVerifiesBoth() throws {
+        let fake = ProjectKeyMigrationStore()
+        let coordinator = makeMigrationCoordinator(fake)
+
+        try coordinator.escrow(key(0x61), account: "project", activated: true)
+
+        #expect(fake.replaceOperations().map(\.service) == [legacyService, currentService])
+        #expect(fake.values(service: legacyService, account: "project") == [key(0x61)])
+        #expect(fake.values(service: currentService, account: "project") == [key(0x61)])
+        #expect(coordinator.isVerified("project"))
+    }
+
+    @Test func legacyWriteFailureNeverAdvancesCurrentService() {
+        let fake = ProjectKeyMigrationStore()
+        fake.set([key(0x71)], service: legacyService, account: "project")
+        fake.set([key(0x70)], service: currentService, account: "project")
+        fake.failReplace(service: legacyService, account: "project")
+        let coordinator = makeMigrationCoordinator(fake)
+
+        #expect(throws: ProjectKeyMigrationStore.TestError.self) {
+            try coordinator.escrow(key(0x72), account: "project")
+        }
+        #expect(fake.replaceOperations().map(\.service) == [legacyService])
+        #expect(fake.values(service: currentService, account: "project") == [key(0x70)])
+        #expect(coordinator.isVerified("project") == false)
+    }
+
+    @Test func verificationFailureLeavesLegacyItemsUntouched() {
+        let fake = ProjectKeyMigrationStore()
+        fake.set([key(0x81)], service: legacyService, account: "project")
+        fake.ignoreReplace(service: currentService, account: "project")
+        let coordinator = makeMigrationCoordinator(fake)
+
+        let report = coordinator.prepare()
+
+        #expect(report.failures == [
+            .verification(service: currentService, account: "project")
+        ])
+        #expect(fake.values(service: legacyService, account: "project") == [key(0x81)])
+        #expect(coordinator.isVerified("project") == false)
+    }
+
+    @Test func distinctDuplicateLegacyValuesFailClosed() {
+        let fake = ProjectKeyMigrationStore()
+        fake.set([key(0x91), key(0x92)], service: legacyService, account: "project")
+        fake.set([key(0x90)], service: currentService, account: "project")
+        let coordinator = makeMigrationCoordinator(fake)
+
+        let report = coordinator.prepare()
+
+        #expect(report.failures == [
+            .distinctValues(service: legacyService, account: "project")
+        ])
+        #expect(fake.replaceOperations().isEmpty)
+        #expect(fake.values(service: legacyService, account: "project") == [
+            key(0x91), key(0x92),
+        ])
+        #expect(fake.values(service: currentService, account: "project") == [key(0x90)])
+    }
+
+    @Test func stalePreparationSnapshotCannotOverwriteConcurrentEscrow() throws {
+        let fake = ProjectKeyMigrationStore()
+        fake.set([key(0xB0)], service: legacyService, account: "project")
+        let coordinator = makeMigrationCoordinator(fake)
+        fake.afterNextEnumeration {
+            try! coordinator.escrow(key(0xB1), account: "project")
+        }
+
+        let report = coordinator.prepare()
+
+        #expect(report.failures.isEmpty)
+        #expect(coordinator.isVerified("project"))
+        #expect(fake.values(service: legacyService, account: "project") == [key(0xB1)])
+        #expect(fake.values(service: currentService, account: "project") == [key(0xB1)])
+        let recovered = try coordinator.recover(account: "project")
+        #expect(recovered == fake.values(service: legacyService, account: "project").first)
+    }
+
+    @Test func verificationFailureClearsPreviouslyVerifiedMark() throws {
+        let fake = ProjectKeyMigrationStore()
+        fake.set([key(0xC0)], service: legacyService, account: "project")
+        fake.set([key(0xC0)], service: currentService, account: "project")
+        let coordinator = makeMigrationCoordinator(fake)
+        #expect(coordinator.prepare().failures.isEmpty)
+        #expect(coordinator.isVerified("project"))
+
+        fake.ignoreReplace(service: currentService, account: "project")
+        #expect(throws: HydrangeaProjectKeyServiceMigration.Failure.verification(
+            service: currentService, account: "project"))
+        {
+            try coordinator.escrow(key(0xC1), account: "project")
+        }
+
+        #expect(coordinator.isVerified("project") == false)
+        #expect(fake.values(service: currentService, account: "project") == [key(0xC0)])
+        #expect(try coordinator.recover(account: "project") == key(0xC1))
+    }
+
+    @Test func rollbackLegacyWriteIsReconciledOnReactivation() throws {
+        let fake = ProjectKeyMigrationStore()
+        fake.set([key(0xA0)], service: legacyService, account: "project")
+        fake.set([key(0xA0)], service: currentService, account: "project")
+        let coordinator = makeMigrationCoordinator(fake)
+        #expect(coordinator.prepare().failures.isEmpty)
+
+        fake.failReplace(service: currentService, account: "project")
+        #expect(throws: ProjectKeyMigrationStore.TestError.self) {
+            try coordinator.escrow(key(0xA1), account: "project")
+        }
+        #expect(fake.values(service: legacyService, account: "project") == [key(0xA1)])
+        #expect(fake.values(service: currentService, account: "project") == [key(0xA0)])
+        #expect(coordinator.isVerified("project") == false)
+
+        fake.allowReplace(service: currentService, account: "project")
+        #expect(coordinator.prepare(activated: true).failures.isEmpty)
+        #expect(fake.values(service: legacyService, account: "project") == [key(0xA1)])
+        #expect(fake.values(service: currentService, account: "project") == [key(0xA1)])
+        #expect(try coordinator.recover(account: "project") == key(0xA1))
+    }
+
+    private var legacyService: String { "nucleic.carbon.projectKey" }
+    private var currentService: String { "nucleic.hydrangea.projectKey" }
+
+    private func key(_ byte: UInt8) -> Data {
+        Data(repeating: byte, count: 32)
+    }
+
+    private func makeMigrationCoordinator(_ fake: ProjectKeyMigrationStore)
+        -> HydrangeaProjectKeyServiceMigration.Coordinator
+    {
+        HydrangeaProjectKeyServiceMigration.Coordinator(
+            legacyService: legacyService,
+            currentService: currentService,
+            store: fake.store)
+    }
+}
+
+private final class ProjectKeyMigrationStore {
+    enum TestError: Error {
+        case injected
+    }
+
+    struct Operation: Equatable {
+        enum Kind: Equatable {
+            case read
+            case replace
+        }
+
+        let kind: Kind
+        let service: String
+        let account: String?
+    }
+
+    private var items: [String: [String: [Data]]] = [:]
+    private var operations: [Operation] = []
+    private var failedReplaces: Set<String> = []
+    private var ignoredReplaces: Set<String> = []
+    private var afterEnumeration: (() -> Void)?
+
+    var store: HydrangeaProjectKeyServiceMigration.Store {
+        HydrangeaProjectKeyServiceMigration.Store(
+            read: { [self] service, account in
+                operations.append(Operation(kind: .read, service: service, account: account))
+                let accounts = items[service] ?? [:]
+                let result: [HydrangeaProjectKeyServiceMigration.Item]
+                if let account {
+                    result = (accounts[account] ?? []).map {
+                        HydrangeaProjectKeyServiceMigration.Item(account: account, data: $0)
+                    }
+                } else {
+                    result = accounts.flatMap { account, values in
+                        values.map {
+                            HydrangeaProjectKeyServiceMigration.Item(account: account, data: $0)
+                        }
+                    }
+                }
+                if account == nil, let action = afterEnumeration {
+                    afterEnumeration = nil
+                    action()
+                }
+                return result
+            },
+            replace: { [self] service, account, data in
+                operations.append(Operation(kind: .replace, service: service, account: account))
+                let target = Self.target(service: service, account: account)
+                if failedReplaces.contains(target) { throw TestError.injected }
+                guard !ignoredReplaces.contains(target) else { return }
+                var accounts = items[service] ?? [:]
+                accounts[account] = [data]
+                items[service] = accounts
+            })
+    }
+
+    func set(_ values: [Data], service: String, account: String) {
+        var accounts = items[service] ?? [:]
+        accounts[account] = values
+        items[service] = accounts
+    }
+
+    func values(service: String, account: String) -> [Data] {
+        items[service]?[account] ?? []
+    }
+
+    func failReplace(service: String, account: String) {
+        failedReplaces.insert(Self.target(service: service, account: account))
+    }
+
+    func allowReplace(service: String, account: String) {
+        failedReplaces.remove(Self.target(service: service, account: account))
+    }
+
+    func ignoreReplace(service: String, account: String) {
+        ignoredReplaces.insert(Self.target(service: service, account: account))
+    }
+
+    func afterNextEnumeration(_ action: @escaping () -> Void) {
+        afterEnumeration = action
+    }
+
+    func replaceOperations() -> [Operation] {
+        operations.filter { $0.kind == .replace }
+    }
+
+    func readOperations() -> [Operation] {
+        operations.filter { $0.kind == .read }
+    }
+
+    func servicesReadOrWritten() -> Set<String> {
+        Set(operations.map(\.service))
+    }
+
+    private static func target(service: String, account: String) -> String {
+        service + "\u{0}" + account
     }
 }
 

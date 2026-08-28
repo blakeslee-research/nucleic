@@ -141,6 +141,7 @@ HydrangeaProtocol            wire layer: CBOR, Noise, framing, envelope, relay/d
         │
 HydrangeaTransfer            session copy/import engine (→ Protocol, Core)
 HydrangeaMirror              transcript mirror store + sync (→ Protocol, Core)
+HydrangeaRemoteProjection    remote transcript projection + render-diff ABI (→ Protocol)
         ▲
         │
 HydrangeaNode                the facade (§3): owns persistence, wires Mesh ↔ Core ↔
@@ -148,7 +149,8 @@ HydrangeaNode                the facade (§3): owns persistence, wires Mesh ↔ 
     │       │                (depends on every library target above)
     │   HydrangeaDaemon      executable `hydrangead` (§4/§5.10)
     │
-HydrangeaProtocolC           C ABI for the Windows host (→ HydrangeaProtocol)
+HydrangeaProtocolC           C ABI for the Windows host (→ HydrangeaProtocol,
+                             HydrangeaRemoteProjection — see §5.12)
 ```
 
 Layering rules: `HydrangeaMesh` stays below `HydrangeaCore` — it moves frames and answers
@@ -487,6 +489,12 @@ a monotonic snapshot revision, and an explicit reset set so `nil` never ambiguou
 “unchanged” and “restore the legacy default.” The five-key snapshot is now the node-owned settings
 vocabulary consumed by the app and durability cadence.)*
 
+*(As-built, 2026-08-25 — the package-local diagnostics vocabulary now also includes the existing
+`MeshPeer` and `HydrangeaTransportHealthRow` projections plus the promoted `MeshStatus`,
+`TransferDiagnostic`, and `HydrangeaHealthSummary` DTOs. The new DTOs are `Codable`, `Sendable`,
+and `Equatable`, use explicit coding keys and deterministic transport encoding, and pin the
+transfer direction/status and sidebar count vocabulary in both package and monorepo tests.)*
+
 ### 3.5 Diagnostics surface
 
 Decision 22: diagnostics are first-class, typed, and sufficient to render everything the
@@ -551,6 +559,35 @@ durability inputs carry the complete viewer DTO. `AppStore.queuedMeshDispatchRec
 `removeQueuedMeshDispatch(id:)` and `hydrangeaSessionDiagnostics()` now route through the node's
 diagnostics actor, preserving the store's ordering, durable targeted removal and the viewer's
 title ordering. The Phase 6 facade-completion debt for these three members is discharged.)*
+
+*(As-built, 2026-08-25 — the actor now also exposes `mesh`, `selfHost`, `peers`, `graph`,
+`transferDiagnostics()`, and `summary()` under their sketched names. A private, weak node provider
+reads the node's generation-scoped peers, paired devices, inbound connections, runner presence,
+host observation, transport state, and injected durable transfer persistence without changing the
+public node initializer/configuration surface. `summary()` preserves blocked-project,
+missing-key, quarantined-item, store-empty, empty/total-project, and total-shard counts alongside
+the mesh/device counts, and `storeAvailable` distinguishes an unavailable durability runtime from
+a live but genuinely empty store. The graph host-label resolver deliberately adds a paired-device
+label tier after peer and runner-presence labels, improving on `AppStore.meshHostLabel` while
+retaining its established precedence. Three sketched members remain honestly unbuilt: `projectName(for:)`
+because `HydrangeaDurabilityDataSource.projectInputs()` carries UUID/root/default-branch but no
+display name (the name still lives in `AppStore.projects`/`hydrangeaProjectName(for:)`), and
+`logSnapshot()`/`clearLog()` because the only live ring buffer remains the app-owned
+`AppStore.meshDiagnostics`; the node owns no diagnostic log store and this phase adds no new
+delegate or public configuration surface.)*
+
+*(As-built, 2026-08-26 — the final two diagnostics gaps above are closed without changing the
+node's public initializer or configuration. `HydrangeaService.ProjectInput` now compile-forces a
+`displayName`; the app supplies `Project.name`, and `projectName(for:)` resolves the current
+durability inputs on demand (an explicit empty lock-only name is honestly returned as absent,
+never inferred from a folder). The node now owns an in-memory, oldest-first 500-entry ring and
+exposes `logSnapshot()`/`clearLog()` using the typed, Codable `HydrangeaDiagnosticsLogEntry`
+(timestamp + server/client/durability/garbage-collection subsystem + structural message). Its
+existing event choke point records server lifecycle, client/peer connection and durability-pass
+outcomes, while the GC completion point records per-pass candidate/removal/failure summaries.
+The remaining adoption caveat is app-side: `AppStore.meshDiagnostics` is still the app's own live
+buffer and is not rerouted into this node log; the app viewer continues reading that buffer until
+it adopts the SDK snapshot and clear methods in a follow-up.)*
 
 ### 3.6 Review caveats
 
@@ -806,7 +843,7 @@ exact-JSON assertion rather than a fixture file —
 `Tests/NucleicCoreTests/HydrangeaTransferDTOCodingTests.swift`), which round-trips the encoded form
 and so fails on any key rename or reordering. The same suite pins
 `HydrangeaTransferClaimSnapshot` and the three-state `TransferSourceReleaseOutcome` tags. The
-`fixtures/protocol-abi/v1/` corpus remains the wire-ABI guard (§3.5) and is unchanged by this: it
+`fixtures/protocol-abi/v1/` corpus remains the wire-ABI guard (§7.3) and is unchanged by this: it
 covers the frozen v1 transfer messages, not the SDK-facing DTOs.
 
 ### 5.5 Mirroring → `HydrangeaMirror`
@@ -1232,6 +1269,25 @@ app (its own child repo, `nucleic-windows`) repoints its build at this package.
 > Resolved in direction by owner decision 2026-08-14: the required `NucleicRemoteProjection` surface
 > moves into hydrangea before phase 13, rather than slimming `HydrangeaProtocolC` to protocol-only
 > exports.
+
+**As-built (pre-Phase-13 positioning, 2026-08-24).** The move landed as a copy under §5's standing
+exception, not a move-and-delete: hydrangea gained `HydrangeaRemoteProjection` (all five sources and
+all three test suites of the monorepo target — the literal required surface is only
+`TranscriptProjectionABI`, but its compile closure pulls in the projector and the remaining two
+files are the same pure Foundation+protocol kind, so target identity stayed 1:1 rather than
+inventing a partial-target carve-out), the monorepo `NucleicRemoteProjection` target stayed live and
+unchanged, `NucleicProtocolC` was not touched, and no consumer repointed imports; Phase 13 remains
+gated on Phase 8. The pair is unusual twice over: the monorepo side is the iOS app's
+`Views/Transcript` directory (compiled by both the Xcode app and a path-based SwiftPM target with an
+explicit `sources:` allowlist — the convergence mapping names the ten sibling SwiftUI cards as
+ignores, a list that must stay identical to `Package.swift`'s `exclude:` list), and §8.2's authority
+now covers files the iOS app compiles: a transcript-projection fix lands in hydrangea first. All
+eight files are Foundation+protocol only, so the Linux suite absorbed the tests unchanged; the
+copies differ from their origins by import lines alone, keeping the pair at zero
+`PINNED_FILE_DIFFERENCES` (their doc comments retain monorepo names as provenance text). The gate
+grew 278 → 286 mapped pairs across 17 groups. Disposition at the flip: this pair survives §8.3 (the
+monorepo copy is live iOS app source using the module's internal types) and is deleted at Phase 12,
+when the iOS app consumes the package and the moved types go public.
 
 ## 6. Persistence design
 
@@ -1666,6 +1722,399 @@ naming `carbon` directly. `HydrangeaCryptoFloor.raised` and
 unchanged; both sides of each are covered by tests (17 new across the two suites) and the
 convergence gate is clean at 278 files.
 
+**Local dual-read/dual-write slice (executed 2026-08-24, activation deliberately not started).**
+Step 1's three local spelling migrations now ship dark behind independent compile-time switches.
+`HydrangeaProjectKeyServiceMigration` can enumerate the frozen `nucleic.carbon.projectKey` service,
+copy each account into the current service without removing the source, verify both services
+byte-for-byte, and write legacy-first to both; the Security adapter remains Darwin-only while the
+coordinator and its failure paths are proven on Linux through an injected store. Recovery prefers
+the current service only for accounts whose copy has passed byte-verification, and every
+prepare/recover/escrow span is serialized under a per-account operation lock — the adversarial
+review found a stale preparation snapshot able to race an escrow and overwrite an advanced legacy
+item, so enumeration now discovers account names only and legacy is re-read under that lock; a
+failed read against the current service clears the account's verified mark and leaves it
+legacy-only. `HydrangeaSnapshotter` can transactionally maintain or delete both carbon- and
+hydrangea-spelled anchor refs and can select `nucleic-hydrangea-index` while cleaning the obsolete
+scratch file, but its resolver is deliberately *legacy-authoritative* rather than
+current-then-legacy: the same review showed a current-first read could resurrect a snapshot that a
+kill-switch-down window had staled or deleted, so the carbon ref wins when present, a
+hydrangea-only ref is treated as untrusted residue and resolves to nil, and a code comment marks
+the future carbon-ref retirement as the point where new-then-old ordering becomes correct. This
+matches step 3's "legacy-authoritative recovery active".
+`HydrangeaProjectKeyServiceMigration.newServiceActivated`,
+`HydrangeaSnapshotRefMigration.dualMaintenanceActivated`, and
+`HydrangeaScratchIndexMigration.newNameActivated` are all `false`, so production still touches
+exactly the v1 Keychain items, refs, and scratch filename, and the dormant behavior is
+byte-identical to before; the post-flip behavior is covered through explicit activation overrides.
+The Linux suite went from 826 to 851 tests across 100 suites, the convergence gate is 278 PASS / 0
+DRIFT, and both ABI corpora are byte-unchanged. No production path currently reads anchor refs, and
+`dropAnchorRefs` still has no production archive caller; this slice completes the compatibility
+machinery without introducing either new field behavior. If the ref switch is lowered after an
+activated trial, hydrangea-spelled refs may remain as inert GC anchors and reconverge on the next
+activated touch. With this slice, every code clause of step 1 carries an executed record, leaving
+the release-channel fleet decode gate as the only outstanding step-1/step-2 item before step 3's
+emit flip.
+
+**Fleet-gate instrumentation slice (executed 2026-08-25).** Step 2's release-channel fleet gate and
+step 5's floor raise are now measurable rather than merely specified, without either being
+activated. Hosts advertise `WireCapabilities.canOpenSealedV2` (omitted ⇒ `false`), keyed by the
+existing `HydrangeaCryptoFloor.capabilityKey` constant, which until now had no reader and no
+writer. The bit also rides `WireClientCapabilities`, because a mesh connection is asymmetric — the
+dialer sends `Hello`, the receiver answers `Welcome` — so a Mac that is only ever dialed could
+otherwise never attest its dialer, and the gap would land on precisely the long-offline device
+§7.1.1 protects. **Amendment to §7.2: capabilities now also carry a decode ceiling.** §7.4 step 2
+asks that every participating release channel can decode both dialects, but nothing on the wire
+reported decode ability: `HandshakePreamble` emits `defaultOutboundVersion` by design, and
+`Hello`/`Welcome` carry the *selected* version — all pinned at 1 until step 3, so "highest offered
+dialect" would read 1 for every device forever. Both capability structs therefore also carry
+`maxDecodableWireDialect` (`SyncProtocol.version`; omitted ⇒ 1, the correct reading for every
+deployed peer). It reports the ceiling and does not raise the offer;
+`PeerClient.Config.outboundProtocolVersion` remains step 3's sole knob. Both observations are
+recorded durably per paired device (`PairedDevice.wireObservation`), alongside the peer's release
+channel and last negotiated dialect; the `canOpenSealedV2` timestamp is sticky — §7.1.1 says "has
+been seen advertising" — and a device that later stops advertising is reported as *regressed*
+rather than silently erased, with a single recency-guarded merge rule serving both ingestion sides.
+`HydrangeaServerDiagnostics` gains a typed `HydrangeaFleetGateSummary` answering the two gates
+separately as coverage counts naming unattested devices — crypto-floor readiness over
+shard-holding devices, decode readiness over every paired device, per release channel — and a gate
+passes only with no unattested *and* no regressed device. Per-channel rows are read through a
+three-state `Gate.Status` instead: a channel carrying only phones has no crypto floor to clear, so
+it reports `notApplicable` rather than a standing failure nobody can act on. The summary is
+necessary but not sufficient: it enumerates paired devices only; §7.1.1's deliberate owner action
+is unchanged. The node capability overlay advertises `canOpenSealedV2` truthfully itself
+(`HydrangeaServerBridgeAdapter.replacingNodeCapabilities` forces it `true`, since `HydrangeaNode`
+links the v2 opener), so an embedder cannot flap a capable host into `regressed` by forgetting a
+literal — `AppStore`'s bridge now carries a comment where that literal would have gone; the
+memberwise default stays `false` because protocol-only clients (the phone) genuinely cannot open
+sealed v2. Nothing reads either field as a gate; `HydrangeaCryptoFloor.raised` and the emit default
+are unchanged. Both ABI corpora regenerate for the two unconditionally-emitted keys —
+`v{1,2}/host/welcome.*` and `v2/client/hello.*`, six files per tree — per the §7.2 start-verb
+slice's additive-evolution precedent; `v1/client/hello.*` carries no capability blob and is
+unchanged.
+
+**Archive retirement slice (executed 2026-08-25, owner decision 2026-08-24).** Both closing
+statements of the previous slice held only until this one. `dropAnchorRefs` now has production
+callers; and while no production path yet *resolves* an anchor ref — `anchorCommit` is still
+test-only — the capture path now depends on the anchor commits themselves, probing them by SHA.
+Session archive, session delete, and project delete retire a session's durability state — `AppStore`
+→ `HydrangeaNode.retireDurabilitySession` → `HydrangeaService.retireSession` → `dropAnchorRefs` —
+deleting the hidden anchor refs and scratch index so the repo's own `git gc` can reclaim snapshot
+objects; with ref dual-maintenance down that deletes the carbon spelling, and both spellings in one
+transaction once step 3 activates it. This is deliberate new field behavior shipped without a
+switch: the §7.4 switches gate ABI spellings, and nothing here renames anything; no user-visible
+state is destroyed, because `HydrangeaRestore` replays every chain from the shard store and reads
+no anchor ref. The retire is best-effort and fire-and-forget (archive never awaits git), idempotent,
+a no-op for never-snapshotted sessions, skipped while a transfer writer holds the session, and
+countermanded by an archive-generation token when an unarchive lands before the queued work runs;
+an archived-worktree-sweep catch-up retires every archived session (regardless of completion state)
+once per launch, backfilling archives that predate this slice and collecting every skip path —
+disabled only when worktree cleanup is set to Never. Production now depends on the previous anchor
+commits still existing: `snapshotWorktree` probes them with `cat-file -e` and restarts the chain
+(`parentManifest` nil, one non-thin pack) when they are gone, because a post-gc unarchive would
+otherwise fail every tick and be swallowed as `.clean` forever. A capture racing a retire is
+bounded by a per-session retire epoch, baselined at produce entry and re-checked before the anchor
+write, after it (with a compensating delete — sound because the epoch bump precedes the delete),
+and between manifest store and head announcement; three narrow tails that full closure would need
+per-session produce/retire mutual exclusion to remove are documented in-code as accepted residue,
+including that an orphaned manifest persists as unreferenced store data (the package has no
+production GC pass today). Anchor-ref names are now guarded — a two-rule character/casing whitelist
+making every accepted ID's case-fold class a singleton (canonical uppercase UUIDs, the only shape
+production mints, pass unchanged) — and the activated transaction uses NUL-terminated
+`update-ref --stdin -z`, closing a newline-injection hole the dual-write slice's machinery carried
+while dormant. The same slice repaired a defect that slice shipped: its escrow-seam closure was not
+`@Sendable`, breaking the macOS build under `canImport(Security)` where Linux-only verification
+never compiled it.
+
+**Shard-store garbage-collection slice, stage 1 (executed 2026-08-25; activation staged,
+owner-gated).** The previous slice's closing note — that an orphaned manifest persists because the
+package has no production GC pass — is what this one answers. The store's test-only
+`collectGarbage`, whose bucket-based K-retention deleted `parentManifest` ancestors that
+`HydrangeaRestore` and replication still walk (an expectation its own unit test pinned, asserting
+the four oldest of a twelve-deep chain gone at K = 8), is replaced by a graph-based, fail-closed
+collector with a production scheduler. Reachability marks from every `heads.json` head through
+transitive `parentManifest` closures to shards, with every reachable shard's content verified
+against its `blobID` before any deletion is planned; an unreadable or undecryptable manifest, one
+sealed for another project, an incomplete or hash-failing head closure, an unreadable `heads.json`,
+or any enumeration error blocks the entire project pass with a typed `HydrangeaGCOutcome` and
+`blockedReason` and zero deletions, and a missing project key skips it the same way — the old
+skip-and-sweep escalation of one corrupt manifest into data loss (`else { continue }`, then sweep
+everything unmarked) is gone. `HydrangeaNode` schedules at most one due project per ten-second
+durability turn, hourly per project, first attempt five minutes after start with device-stable
+FNV-1a jitter over a five-minute window, rotating a cursor past busy projects so none starves the
+rest, stopped and drained with the other production operations. Per-project activity leases
+(`withProjectActivity`, a counted lease read synchronously on the store actor) held across every
+complete multi-call store operation — the three snapshot captures, both restores, lock-ledger
+append and fold, chain sync, lock-fence application — keep the collector off in-flight work;
+`sweepMinAge` stays 48 h as an mtime AGE floor only, and the previously never-reclaimed quarantine
+directory is swept after 14 days with its own counters. Deletion failures are counted and sampled,
+and a manifest whose deletion fails protects its shards for the pass; manifests sweep before
+shards; usage caches invalidate on deletion. Typed per-project reports and a
+`HydrangeaGarbageCollectionDiagnostics` snapshot ride the diagnostics API alongside
+`durabilitySnapshot()`. Activation is a launch-snapshotted internal mode
+(`HydrangeaGarbageCollectionActivation.shippingMode`, snapshotted into
+`HydrangeaNodeServerDependencies`) shipping compile-time `reportOnly` — the planner runs and
+reports but deletes nothing; `orphanOnly` (which would reclaim the archive-retirement race's
+unreferenced manifests past the floor) and `full` await deliberate owner activation, and `full`
+additionally blocks before planning on a deferred follow-up slice carrying the retained-restore-root
+head vocabulary, decode capability, and periodic self-contained producer checkpoints that make
+K-pruning safe fleet-wide — no wire, ABI, or corpus byte changed in this slice. Archived sessions'
+reachable chains are never collected, superseding [HYDRANGEA_SHARDING.md](HYDRANGEA_SHARDING.md)
+§7.3's archive-grace deletion rule. Review hardened the write side too: `advanceHead` now loads
+heads strictly (only genuine absence reads as empty; a transient read failure can no longer
+authorize persisting a truncated map that silently erases durable roots) and publishes the heads
+cache only after persistence succeeds.
+
+**Shard-store garbage-collection slice, stage 2a (executed 2026-08-25, hardened 2026-08-26;
+deletion still unactivated).** Stage 1 blocked `.full` before planning on a deferred slice carrying
+"the retained-restore-root head vocabulary, decode capability, and periodic self-contained producer
+checkpoints". This is that slice — all three — without the K-pruning they exist to make safe, which
+stays Stage 2b.
+
+**Vocabulary.** `HydrangeaHead` gains `retention: HydrangeaHeadRetention?`: a self-versioned (`v`)
+assertion carrying `HydrangeaRetainedRestoreRoot`s, each a `manifestID` with its
+`(ownerGeneration, snapshotSeq)` and the `successorCheckpointManifestID` that severed it. `nil` —
+and equally a `v` this build cannot read — is **unknown** and licenses no deletion anywhere; the
+explicit `HydrangeaHeadRetention(retainedRestoreRoots: [])` is the known-empty claim, and only that
+reading can ever authorize collecting. A `nil` retention encodes to no key at all, so a head
+written today is byte-identical to the heads the corpora already pin and **no head fixture
+changed**. Both capability structs gain an additive `canRestoreHydrangeaRetainedRootsV1` (omitted ⇒
+`false`, encoded unconditionally, on `Welcome` and on `Hello` for the asymmetry reason the
+fleet-gate slice records); six fixture files per tree regenerate for the unconditional key per that
+slice's additive precedent (`ba58d2fe5`), and the two trees' corpora stay byte-identical. It gates
+no verb — it gates *deletion*, so it is stated truthfully rather than optimistically: the
+memberwise default is `false` (a protocol-only client links no restore path at all), and only the
+node overlay `replacingNodeCapabilities` and the Mac/cloud `PeerClient` force it `true`.
+`PeerWireObservation` records it as the same sticky/live pair as `canOpenSealedV2`, ingested on
+both the inbound `Hello` and the outbound `Welcome` through the one merge rule, and
+`HydrangeaFleetGateSummary` answers a third gate, `retainedRestoreRoots`, over every paired device
+that is not a known iPhone — a denylist, deliberately broader than `cryptoFloor`'s
+`kind.canOwnSessions` allowlist, because a mirror that holds shards without owning sessions is
+exactly the device whose deletions would hurt, and an allowlist would report a vacuous pass.
+
+**The shadow ledger.** `retention-roots.json` sits beside `heads.json`: the same v1-versioned
+plaintext bookkeeping, ids and seqs only, never content. It exists because a head is *state* and
+can be replaced by a writer that never heard of retention, while what this member promised to keep
+must not be subtractable by such a writer. Roots are `active`, `retirementEligible`, `retired` (the
+only state whose closure is not a GC root), or `legacyPreserved`, with a sticky per-stream
+`legacyWriterGap`. The reader is strict — per-stream key and per-stream root uniqueness, no empty
+root, no foreign project, no unknown `v`, and file-not-found the *only* absence — and every
+mutation runs through one choke point, `commitRetentionTransaction`, writing ledger, then
+`heads.json`, then caches, so a crash can only over-retain. Pages are worktree-stream-only on
+purpose: `history`, `nativeTranscript` and lock heads stay retention-`nil` and un-paged, so
+shrink-rebase debris remains Stage-1-collectable and the gap flag keeps meaning what it says.
+Adoption is lazy and conservative — `ensureRetentionLedger` runs a strict full audit
+(content-address, decrypt, decode, project match, complete head closures) and pins the maximal
+disconnected `worktreeSnapshot` tips `.legacyPreserved` **permanently**, since nothing local can
+distinguish "deliberately severed" from "lost". The owner accepted the cost: pre-adoption worktree
+residue, including the archive-retirement race's orphans, is retained forever, while post-adoption
+residue stays `orphanOnly`-reclaimable. Any audit failure writes no ledger at all — an incomplete
+ledger under-retains forever, no ledger only means the next pass tries again. Old-writer detection
+is a stamp comparison: a bare head still matching the recorded
+`(manifestID, ownerGeneration, snapshotSeq)` merely lost the field in a round-trip and is
+rehydrated from `advertisedRoots` — positive evidence only, an empty page never rehydrating into an
+explicit empty claim — while a bare head *newer* than the stamp raises the sticky `legacyWriterGap`
+and freezes that stream's roots.
+
+**Checkpoints, live and unflagged.** The producer now cuts a parentless `worktreeSnapshot` manifest
+on a count-based cadence, `HydrangeaSnapshotter.checkpointSegmentDepth = 32` manifests — counted,
+never wall-clock, and the walk that measures it is bounded by the cadence itself. Three triggers:
+`forceInitial` for a chain whose head carries no recognised assertion, deliberately firing even on
+a clean worktree because a quiet session would otherwise leave its chain unknown indefinitely, and
+one-shot because the head it writes is recognised; `periodic` at the cadence; and the anchors-lost
+restart the archive-retirement slice already forced, which now goes through the retention
+transaction rather than a bare advance. A checkpoint is parentless but still *thin* against
+`branchTip`, so it is self-contained within the worktree stream conditional on the history stream
+that ships the tip — never a repository-standalone pack. The head must declare the head it severs:
+`advanceHeadWithRetention` rejects `severedRootUndeclared` and `retentionRootUnknown` (a root with
+no provenance in the page, in the displaced head's own assertion, or as that head), and after the
+transaction the stream's `advertisedRoots` is exactly the head's declared set — the head is what
+gossip carries, so the two cannot be allowed to disagree. Omission by a later retention-bearing
+head moves a root to `.retirementEligible` ("the policy that pinned it has expired", not
+"collectable"); redeclaration promotes it back. A produce pass that cannot read or adopt the ledger
+writes **no head at all**, `HydrangeaService` absorbing the throw as an ordinary no-op tick with
+backoff and deliberately not as `recordActivity`.
+
+**Sync and restore.** On a capable receiver the order is root closures, then root shards, then the
+head: adopting a head republishes its claim, so a member that cannot make one good stays on its
+previous head — which it can still serve — and records a typed `RetainedRootBlock`
+(`rootUnavailable`, `rootShardsUnavailable`, `rootAwaitingDirectLink`, `malformedRoot`) rather than
+looking silently stale. Legacy `nil`-retention heads sync byte-for-byte as before, and a mirror
+pins what it adopted through the plain `advanceHead` fold. `HydrangeaRestore.restorePoints`
+discovers what a member can still get back: current head first, then `K = 8`
+(`defaultRestorePointLimit`) over this generation's routine points only — archived-generation and
+`legacyPreserved` roots are exempt from the bound, `.retired` is excluded, and an unreadable ledger
+throws rather than answering short, because a short list is indistinguishable from lost history.
+Discovery and restore both read through the strict read-only accessor `readRetentionLedger` and
+mutate nothing. Restoring an explicitly older target applies the current *and* retained history
+closures as bases first, fails closed over the target's own closure before the first pack lands,
+and drops incomplete *retained* closures best-effort — an optional base we cannot supply must not
+refuse a restore that may never need it. Both `restorePoints` and `retainedRootBlocks()` are staged
+SDK seams with no production caller yet.
+
+**What review forced.** Three adversarial lenses and one executed end-to-end reproduction. The
+`advanceHead` `try?` split: an adoption failure now propagates for a head carrying a recognised
+assertion — no head is safer than a durable claim with no ledger — while the swallow survives only
+for an already-unreadable ledger and for retention-`nil` legacy heads, which must never stall
+replication. Defense in depth behind it, for a state correct transactions make impossible: an
+absent ledger coexisting with a retention-bearing head blocks the pass as
+`blockedRetentionLedgerMissing` instead of reading as a Stage-1 deletion licence. Two typed
+outcomes joined it — `blockedRetentionLedgerUnreadable` (a root set that cannot be read is unknown,
+never empty) and `blockedIncompleteRetainedRoot` (a declared root whose graph this store can no
+longer complete is exactly the loss the ledger prevents, so the pass stops rather than reclaim
+around the hole). The reproduction found a permanent wedge: a peer head declaring one root twice
+would have written a file our own strict reader rejects, blocking that project forever; the fold
+now keeps the first copy, raises the gap, and gossips only the readable subset. `evict` clears the
+ledger cache alongside the heads cache.
+
+**Posture.** `.full` is still blocked unconditionally before planning,
+`HydrangeaGarbageCollectionActivation.shippingMode` is still `.reportOnly`, and **zero deletions
+are possible in the shipped configuration** — everything above changes what a future deleting mode
+would be allowed to touch, not what this build touches. The Linux suites are green in both trees
+(380 tests / 37 suites for the monorepo `NucleicHydrangeaTests`, 206 / 10 for the child
+`HydrangeaCoreTests` at the last full run) and the convergence gate is 286 PASS / 0 DRIFT; the
+Darwin build and test pass is still outstanding, exactly as it was when the fleet-gate slice
+landed.
+
+Stage 2b inherits three constraints from this slice. Its deferred full-mode planner must recognise
+retention by the **store's** rule (`recognisedRetention`) and never by the coordinator's
+`prefetchRetention` predicate, which deliberately answers nil for an explicit known-empty claim —
+that is a licence, not an absence, and reading it as one would collect precisely what a member
+promised to keep. Retirement (`.retirementEligible` → `.retired`) must be re-derived *structurally*
+at plan time, from checkpoint-segment coverage of K, rather than trusted from the recorded state:
+an omission caused by staleness or a generation handover is not distinguishable from a deliberate
+withdrawal, and the under-claim would read as consent. And the ex-replica rule stays blocked
+pending authoritative replica-set membership.
+
+**Shard-store garbage-collection slice, stage 2b (executed 2026-08-26; deletion still
+unactivated).** Stage 2a closed by naming three constraints on the deferred full-mode planner. This
+slice is that planner, and answers all three. `.full` no longer blocks unconditionally before
+planning — it blocks unless *authorized*, and the authorization is a typed, per-pass capability
+rather than a build-time promise.
+
+**The capability.** `HydrangeaGCFullModePolicy` is one pass's licence: not durable state, not a
+setting, snapshotted from a fleet view and discarded when the pass returns. It is deliberately
+*complete* — the planner infers no missing field, so a caller that cannot answer every one of them
+must not construct it at all. It pins `retainedRootFormatVersion` to
+`HydrangeaHeadRetention.version` (a policy quoting another vocabulary describes roots whose states
+this build cannot read as it means them); it carries `fleetSnapshotAt`, refused past the named
+`fullModePolicyMaxAge` of 15 minutes, because a carried capability is a verdict about a fleet that
+has since moved; a `rosterDigest` that the *store* recomputes from `applicableDeviceIDs` through
+the one shared `HydrangeaGCFullModePolicy.rosterDigest(for:)` recipe, which owns sorting and
+deduplication so no caller can fork it; a non-empty `applicableDeviceIDs`, since an empty roster
+authorizes on behalf of nobody, which reads identically to authorizing on behalf of everybody; the
+`localDeviceID` whose heads this member may shorten; a project lifecycle and a complete per-session
+lifecycle batch, in which an unlisted session is `unknown` and never `active`; and K. Node-side it
+is built *only* when the retained-restore-roots fleet gate genuinely passes — zero unattested,
+zero regressed, over a non-empty denominator — and only inside `withProducingRuntime`'s closure,
+immediately before the actor-isolated pass, so no intervening await can carry a snapshot across a
+lifecycle or runtime change. The roster is not a restatement of the gate's rule but a
+device-by-device interrogation of `HydrangeaFleetGateSummary` itself, and the authorization
+declines outright if roster size and gate denominator ever disagree: the denominator is a
+deliberate *denylist* (only known iPhones are out, so an unfamiliar device kind stays in), and a
+local copy of that rule is exactly how it would quietly become an allowlist. The runtime protocol
+spells `fullModePolicy` as a required argument rather than a defaulted one, because a conformer
+that omitted it would downgrade an authorized pass to an unauthorized one with nothing failing;
+only the public `HydrangeaService` seam defaults it, and forwards verbatim — it decides nothing, so
+a nil policy reaches the store's refusal instead of being downgraded at the seam. The lifecycle
+vocabulary is mirrored rather than shared (the store file is compiled into a package with no node
+dependency) and crosses by raw value with an explicit `?? .unknown`, so a lifecycle a future build
+adds retires nothing rather than reading as active.
+
+**The three constraints.** Store-rule recognition is now structurally enforced rather than merely
+promised: `prefetchRetention` is `private` to `HydrangeaSyncCoordinator`, so the planner cannot
+reach the predicate that answers nil for an explicit known-empty claim, and calls
+`recognisedRetention` everywhere. Retirement is re-derived structurally, at plan time, from
+checkpoint-segment coverage of K, with the recorded `.retirementEligible` state carrying no weight
+of its own: `segmentManifestCount` walks a segment tip back along `parentManifest` to the parentless
+checkpoint that opened it, capped by the coverage still owed so every walk is bounded by K rather
+than by the age of the chain, and head and boundary walks share **one** visited set per stream so a
+manifest cannot be counted toward K twice. The live segment's own manifests count — §7.3 rule 1
+bounds manifests per chain, not checkpoints — so a stream already holding K needs no boundary root
+at all; otherwise boundary segments are taken newest-first until K is covered, and only what is left
+over retires. And the ex-replica rule stays blocked: `projectUnretained` under `.full` is an input
+to a typed refusal, never to a plan, because the caller is asserting a fact no source in this build
+can confirm.
+
+**The floor, and who may lower it.** Everything before the planner is the unconditional reachability
+floor that runs in every mode: nothing reachable from a current head or a non-retired ledger root is
+ever a candidate, and only a root transitioning to `.retired` lowers that. Retirement is
+author-only. A head another device authored is never retired and never rewritten — rewriting a
+peer-folded head at the same tuple would fork the head bytes across the fleet — so a mirror
+continues to mark and never to withdraw. Roots stay permanent for the pass when they are
+`legacyPreserved`, when they belong to an owner generation the current head has left behind (another
+device's history, which a local bound has no standing to shorten), when the stream carries the
+sticky `legacyWriterGap`, when the session is not known-active, when the stream is not a current
+worktree stream, or when the head's assertion is unrecognised.
+
+**The transaction.** Retirement is persisted before a single candidate is computed, and
+`commitRetentionTransaction` is now direction-aware. Additive paths keep Stage 2a's ledger-first
+order; the retirement path reverses it, withdrawing the head assertion first and marking the ledger
+records `.retired` second, so that a tear on *either* path can only over-retain and self-heals on
+the next pass. Caches publish only after both writes land and are dropped after any failure. A
+failed transaction stops the pass as `blockedRetentionMetadata` / `retentionTransitionFailed` rather
+than computing candidates against a licence that never reached disk; when it succeeds, the marks are
+rebuilt from the post-transaction roots, which are a strict subset of closures already verified
+complete, so no new gap can appear. The withdrawal is a same-tuple local rewrite, so it reaches
+mirrors only on the owner's next real advance — `advanceHead`'s strictly-higher
+`(ownerGeneration, snapshotSeq)` rule is unchanged, and until then every mirror keeps pinning what
+it adopted. Manifests still sweep before shards, deletion failures still protect their shards for
+the pass, and the 48 h / 14 d age floors are untouched.
+
+**What a pass says about itself.** A new `blockedRetentionMetadata` outcome covers every policy the
+build cannot act on as written, distinct from `blockedRetentionCapability`, which now means only
+that no policy was supplied. `HydrangeaGCFullModeDetail` rides `.full` reports (additive; nil for
+every other mode) with a `ready` / `partiallyBlocked` / `blocked*` status — the global gates
+(`blockedFleetCapability`, `blockedHeadVocabulary`, `blockedCheckpointCoverage`, `blockedLifecycle`,
+`blockedReplicaState`, and a failed transaction's `blockedRetentionLedger`) distinguished from
+per-stream blockers that only partially stop a pass — plus counts of head roots, marked and
+permanent roots, segments examined, K-protected manifests, and the slice of the eligible set
+attributable to retirement rather than to the orphan floor. Seven refusal codes join
+`HydrangeaGCBlockedReason`, including `retentionFleetRosterDigestMismatch` and
+`retentionFleetSnapshotStale`. Because these vocabularies cross a diagnostics boundary that older
+and newer builds both read, `HydrangeaGCOutcome`, `HydrangeaGCBlockedReason.Code` and
+`HydrangeaGCFullModeDetail.Status` all decode leniently to a `.unknown` case instead of failing the
+whole snapshot, and `HydrangeaGarbageCollectionDiagnostics` gains an additive `lastFullModePolicy`:
+whether a policy was constructible at all, the fleet view and roster digest it quoted, and — named,
+not counted — the unattested and regressed devices holding the gate back, which is the only question
+an owner can act on while a report can say merely that the pass was unauthorized.
+
+**Restore points realigned.** `HydrangeaRestore.restorePoints` now enumerates the live segment's
+manifests, not just its head, and walks each retained boundary root's segment the same way the
+planner counts it — so discovery and retention measure the same unit and a full pass can never
+collapse the list below K. `defaultRestorePointLimit` is no longer an independent literal but
+`HydrangeaRetention.defaultSnapshotManifestsPerChain`, the single shipped K that policy construction
+also reads; archived-generation and `legacyPreserved` roots remain exempt from the bound, the
+current head remains at index 0 even for a zero limit, and the strict ledger read still mutates
+nothing.
+
+**Posture.** `HydrangeaGarbageCollectionActivation.shippingMode` is still compile-time
+`.reportOnly`, and `reportOnly` and `orphanOnly` ignore the policy entirely — their candidate sets
+are Stage 2a's, byte for byte — so **zero deletions remain possible in the shipped configuration**.
+What changed is that `.full` is now implementable and fleet-gated rather than unconditionally
+blocked: activating it consists of flipping that one constant, after which the runtime supplies a
+policy only while the retained-restore-roots gate holds and the store refuses every pass it does
+not, which remains a deliberate owner action and not a rollout. Two adversarial review rounds drove
+the hardenings — a deletion-safety pass (author-only retirement, the direction-aware transaction,
+the shared visited set, the roster/gate disagreement decline) and a conformance pass (the required
+protocol argument, the raw-value lifecycle fallback, lenient `.unknown` decoding). The Linux suites
+are green in both trees (407 tests / 38 suites for the monorepo `NucleicHydrangeaTests`, 1058 / 106
+for the child package's full run) and the convergence gate is 286 PASS / 0 DRIFT at landing. The
+consolidated Darwin pass (macOS 27.0, Xcode 27.0, Swift 6.4, run on the host toolchain) is green
+and covered Stage 2a plus this slice: a clean full monorepo `--build-tests` compile
+including the Darwin-only `NucleicCoreTests` target, 786 tests across the
+`NucleicHydrangeaTests` + `NucleicProtocolTests` filters, 69 tests across the Darwin-only mesh
+suites (`SyncHostTests` / `PeerClientTests` / `FilePairedDeviceStoreTests`, with this slice's
+capability tests executing under the Apple SDK for the first time), and the child package's full
+1054-test run — 1,909 Darwin tests, zero failures, zero compile errors; the `578d54295` class of
+Linux-invisible mac break did not recur.
+
+> **Owner activation (2026-08-26).** The shipping mode flips `.reportOnly` → `.orphanOnly` for
+> newly constructed nodes, so each project can reclaim orphaned manifests from the
+> archive-retirement race and other unreachable content past the 48 h sweep / 14 d quarantine
+> floors. Declared/pinned roots and head closures remain impossible to reclaim; `.full` still
+> needs the fleet gate and a further owner flip. Recompilation with `.reportOnly` remains the
+> rollback.
+
 ### 7.5 Rollback stance
 
 Every activation is individually reversible: decode-both stays, old Keychain entries and old
@@ -1682,9 +2131,9 @@ and proof that it cannot orphan an old install or user repository; it is outside
 | Discriminator skew | **Mesh split** — old and new peers stop decoding each other | Negotiated emit + unconditional decode-both; corpus v1 *and* v2 enforced in CI; step 3 ships behind a kill switch. |
 | Long-offline device returns after the window | It cannot rejoin the mesh | Hosts accept version 1 indefinitely and the connection stays on v1 emit; decode-old is permanent. |
 | Ancient user repo restored years later | Snapshot refs unresolvable | Old-ref read fallback is permanent, not windowed. |
-| Rollback after local renames | Store/keys "missing" on the old build | Copy-not-move and verified dual-write for Keychain and every imported source; store-directory activation remains blocked on a cross-platform rollback design. |
+| Rollback after local renames | Store/keys "missing" on the old build | Copy-not-move and verified dual-write for Keychain and every imported source; the store-directory rollback design is resolved and landed as resolve-never-rename (existing installs keep `carbon/` permanently); only deliberate activation of `HydrangeaStoreLocation.newInstallPathActivated` remains. |
 | Corpus regeneration "fixing" a failing test | Evidence of a breaking change erased | v1 corpus immutable by policy (README already states this); v2 additions reviewed against v1 diffs. |
-| Pinned old builds (MDM/canary floors) | Cutover gate never passes | Floor measured per release channel; the gate waits on the slowest supported channel, not calendar time. |
+| Pinned old builds (MDM/canary floors) | Cutover gate never passes | Floor measured per release channel; the gate waits on the slowest supported channel, not calendar time. That per-channel measurement is now instrumented rather than manual: `HydrangeaFleetGateSummary` groups the per-device wire observations by release channel (§7.4, fleet-gate instrumentation slice). |
 
 ## 8. Repo rollout
 
@@ -1768,6 +2217,9 @@ transfer, mirror, dispatch):
 1. Monorepo deletes `Sources/NucleicProtocol`, `Sources/NucleicTailnet`,
    `Sources/NucleicCore/Hydrangea`, `Sources/NucleicCore/Cast`, the moved `Sync/`, `Transfer/`,
    `Mirror/` files, and `Tests/NucleicProtocolTests` + `Tests/NucleicHydrangeaTests`.
+   `NucleicRemoteProjection` is deliberately **not** in that list: its monorepo copy is live iOS
+   app source under `ios/NucleicRemote/.../Views/Transcript` using the module's internal types, so
+   it survives this flip and is deleted at Phase 12 instead (§5.12 as-built).
 2. The app consumes the package as a SwiftPM **path dependency on `hydrangea/`** — the projected
    prefix stays the single source of truth, cross-cutting changes stay atomic in the monorepo,
    and the projection keeps carrying them to the child. Switching to an external URL/tag
@@ -1950,12 +2402,16 @@ originals and conclude the retirement is incomplete:
 recorded here because neither is retirement work: (1) **RESOLVED 2026-08-18:** the six
 `SyncHostBridge` hydrangea defaults were deleted and every conformer now supplies explicit live or
 inert witnesses, so dropping the app's node-backed implementations is a compile-time failure; and
-(2) the Orchestra
+(2) **RESOLVED 2026-08-18:** the Orchestra
 `AppStoreTests.supervisorRow*` pair (`supervisorRowSignalsAttentionWhileItsWorkerIsBlocked()`,
-which hangs deterministically, and `supervisorRowRollsUpEveryWorkerAttentionState()`, which fails)
-is a **pre-existing defect unrelated to this work** — introduced 2026-08-07 by merge `76b8cd06d5`,
-with `git diff 774bbee8d..HEAD -- Tests/NucleicCoreTests/AppStoreTests.swift` empty across the
-whole retirement — and is owed to its own owner, not to this phase.
+which hung deterministically, and `supervisorRowRollsUpEveryWorkerAttentionState()`, which failed)
+was a pre-existing defect unrelated to this work — introduced 2026-08-07 by merge `76b8cd06d5` —
+and was repaired, test-only, by `e865fbe81e`: the hang was a self-deadlocking
+`awaitOpenSessionSettled` on a gate the test itself held shut, replaced by a transcript-readiness
+wait; the failure was a fixture ending on a clean `.completed` outcome, which production
+deliberately stamps Done and short-circuits past disposition classification, replaced by
+`.maxTurns`. Re-verified 2026-08-25: the suite completes without wedging (~82–86 s, three
+consecutive runs).
 
 **2a — node-owned server.**
 

@@ -263,8 +263,10 @@ actor HydrangeaLockAuthority {
     private static func projectInput(
         _ project: HydrangeaLockProjectContext
     ) -> HydrangeaService.ProjectInput {
+        // Lock contexts carry no display name; diagnostics never sources names from lock inputs.
         HydrangeaService.ProjectInput(
             uuid: project.uuid,
+            displayName: "",
             rootPath: project.rootPath,
             defaultBranch: project.defaultBranch)
     }

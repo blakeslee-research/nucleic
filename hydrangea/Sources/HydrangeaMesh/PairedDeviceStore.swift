@@ -30,6 +30,14 @@ public struct PairedDevice: Sendable, Codable, Equatable {
     /// A dev/self-host relay base-URL override the peer's membership was minted against; nil ⇒ the
     /// production relay. Mirrors `WireRelayMembership.url`.
     public var relayURL: String?
+    /// What this peer's handshakes have said about its Hydrangea wire readiness (SDK design
+    /// §7.1.1, §7.4 steps 2/5) — refreshed from `Hello.clientCaps` on an inbound connect and from
+    /// `Welcome.capabilities` on an outbound one, always through `PeerWireObservation.merge`. Kept
+    /// here rather than recomputed per connection so the fleet gate survives a restart and still
+    /// counts a device that is currently offline, which is the whole point: the device most likely
+    /// to be missed is the one that has been in a drawer for a month. Nil ⇒ no handshake since the
+    /// field shipped.
+    public var wireObservation: PeerWireObservation?
 
     public init(
         deviceID: String, label: String, staticPublicKey: Data,
@@ -37,7 +45,8 @@ public struct PairedDevice: Sendable, Codable, Equatable {
         pairedAt: Date, lastSeenAt: Date? = nil,
         kind: PeerKind = .iphone, capabilities: PeerCapabilities = .none,
         addresses: PeerAddresses? = nil,
-        relayMembershipToken: String? = nil, relayURL: String? = nil
+        relayMembershipToken: String? = nil, relayURL: String? = nil,
+        wireObservation: PeerWireObservation? = nil
     ) {
         self.deviceID = deviceID
         self.label = label
@@ -51,11 +60,13 @@ public struct PairedDevice: Sendable, Codable, Equatable {
         self.addresses = addresses
         self.relayMembershipToken = relayMembershipToken
         self.relayURL = relayURL
+        self.wireObservation = wireObservation
     }
 
     private enum CodingKeys: String, CodingKey {
         case deviceID, label, staticPublicKey, scope, pushToken, pairedAt, lastSeenAt
         case kind, capabilities, addresses, relayMembershipToken, relayURL
+        case wireObservation
     }
 
     public init(from decoder: Decoder) throws {
@@ -73,6 +84,9 @@ public struct PairedDevice: Sendable, Codable, Equatable {
         self.addresses = try c.decodeIfPresent(PeerAddresses.self, forKey: .addresses)
         self.relayMembershipToken = try c.decodeIfPresent(String.self, forKey: .relayMembershipToken)
         self.relayURL = try c.decodeIfPresent(String.self, forKey: .relayURL)
+        // A store file written before the fleet gate shipped simply has no observation yet.
+        self.wireObservation =
+            try c.decodeIfPresent(PeerWireObservation.self, forKey: .wireObservation)
     }
 }
 

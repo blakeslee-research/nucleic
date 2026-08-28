@@ -19,11 +19,16 @@ public struct ContainerResourceSample: Sendable, Equatable {
     public let cpuPercent: Double
     public let memoryUsedBytes: UInt64
     public let memoryTotalBytes: UInt64
+    public let ioBytes: UInt64?
 
-    public init(cpuPercent: Double, memoryUsedBytes: UInt64, memoryTotalBytes: UInt64) {
+    public init(
+        cpuPercent: Double, memoryUsedBytes: UInt64, memoryTotalBytes: UInt64,
+        ioBytes: UInt64? = nil
+    ) {
         self.cpuPercent = cpuPercent
         self.memoryUsedBytes = memoryUsedBytes
         self.memoryTotalBytes = memoryTotalBytes
+        self.ioBytes = ioBytes
     }
 
     /// Memory utilization 0…100. Zero when the total is unknown (avoids a divide-by-zero).
@@ -196,6 +201,14 @@ public actor ContainerManager {
     public func controlContainerStatus() async -> (exists: Bool, running: Bool) { (false, false) }
     public func controlContainers() async -> [ControlContainerEntry] { [] }
     func materializedContainers() async -> [MaterializedContainerEntry] { [] }
+    public func sampleResourceUsage(name: String) async -> ContainerResourceSample? {
+        _ = name
+        return nil
+    }
+    public func agentContainerSpecs(for session: SessionID) -> [ContainerSpec] {
+        _ = session
+        return []
+    }
     public func controlContainerUsages() async -> [String: ContainerResourceSample] { [:] }
     public func controlDownloadProgress() async -> ContainerDownloadProgress? { nil }
     public func diagnoseContainerKill(name: String) async -> ContainerKillDiagnosis {

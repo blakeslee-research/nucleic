@@ -252,6 +252,18 @@ final class AppLifecycleListener: SyncListener, @unchecked Sendable {
 
 @MainActor
 final class AppNodeDurabilityRuntime: HydrangeaDurabilityRuntime, @unchecked Sendable {
+    /// One `retireSession` an archive/delete path drove through the node facade.
+    struct RetireCall: Sendable, Equatable {
+        let sessionID: String
+        let repoPath: String
+    }
+
+    struct GarbageCollectionCall: Sendable, Equatable {
+        let projectUUID: UUID
+        let mode: HydrangeaGCMode
+        let now: Date
+    }
+
     struct Snapshot: Sendable, Equatable {
         let ticks: Int
         let tickSessions: [[HydrangeaService.SessionInput]]
@@ -288,6 +300,8 @@ final class AppNodeDurabilityRuntime: HydrangeaDurabilityRuntime, @unchecked Sen
     private var tickSessions: [[HydrangeaService.SessionInput]] = []
     private var tickProjects: [[HydrangeaService.ProjectInput]] = []
     private var tickOwnerDeviceIDs: [String?] = []
+    private var retires: [RetireCall] = []
+    private var garbageCollections: [GarbageCollectionCall] = []
     private var activations = 0
     private var deactivations = 0
     private var reconciles: [[String]] = []
@@ -340,6 +354,35 @@ final class AppNodeDurabilityRuntime: HydrangeaDurabilityRuntime, @unchecked Sen
         defer { endProducing() }
         tickSessions.append([session])
     }
+
+    func retireSession(_ sessionID: String, repoPath: String) async {
+        beginProducing()
+        defer { endProducing() }
+        retires.append(RetireCall(sessionID: sessionID, repoPath: repoPath))
+    }
+
+    /// Read separately from `snapshot()` so the `Snapshot` struct — and every existing
+    /// assertion that builds one — stays exactly as it was.
+    func retireCalls() -> [RetireCall] { retires }
+
+    func collectGarbage(
+        projectUUID: UUID,
+        mode: HydrangeaGCMode,
+        now: Date,
+        fullModePolicy: HydrangeaGCFullModePolicy?
+    ) async -> HydrangeaGCProjectReport {
+        beginProducing()
+        defer { endProducing() }
+        garbageCollections.append(.init(projectUUID: projectUUID, mode: mode, now: now))
+        return HydrangeaGCProjectReport(
+            projectUUID: projectUUID,
+            mode: mode,
+            outcome: mode == .reportOnly ? .reportOnly : .completed,
+            startedAt: now,
+            completedAt: now)
+    }
+
+    func garbageCollectionCalls() -> [GarbageCollectionCall] { garbageCollections }
 
     func activateReplication(transport: HydrangeaSyncCoordinator.PeerTransport) {
         replicationTransport = transport
@@ -1202,4 +1245,34 @@ func hydrangeaEventually(
         try? await Task.sleep(for: .milliseconds(10))
     }
     return await predicate()
+}
+
+/// Wait, bounded, for the recording durability double to have logged at least `count` retires,
+/// then hand back what it logged. Archive and delete now *order* the retire and return without
+/// awaiting it (§7.4 — a pathological git must never stall the UI for the many minutes
+/// `GitRunner`'s timeout permits), so "the call returned" no longer implies "the retire landed".
+@MainActor
+func hydrangeaRetireCalls(
+    _ durability: AppNodeDurabilityRuntime,
+    count: Int,
+    timeout: Duration = .seconds(5)
+) async -> [AppNodeDurabilityRuntime.RetireCall] {
+    _ = await hydrangeaEventually(timeout: timeout) {
+        await MainActor.run { durability.retireCalls().count >= count }
+    }
+    return durability.retireCalls()
+}
+
+/// The negative form, which can only ever be a settle: give any spuriously-ordered retire a
+/// window to land, and report that none did. Kept short — it is paid on every passing run.
+@MainActor
+func hydrangeaNoRetireBeyond(
+    _ durability: AppNodeDurabilityRuntime,
+    count: Int,
+    settle: Duration = .milliseconds(300)
+) async -> Bool {
+    let grew = await hydrangeaEventually(timeout: settle) {
+        await MainActor.run { durability.retireCalls().count > count }
+    }
+    return !grew
 }

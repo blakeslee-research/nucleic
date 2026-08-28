@@ -3,6 +3,50 @@ import Testing
 import NucleicProtocol
 @testable import NucleicCore
 
+func distinctDiagnosticsSummaryStoreSnapshot() -> HydrangeaStoreSnapshot {
+    let projectIDs = [
+        UUID(uuidString: "11111111-1111-1111-1111-111111111111")!,
+        UUID(uuidString: "22222222-2222-2222-2222-222222222222")!,
+        UUID(uuidString: "33333333-3333-3333-3333-333333333333")!,
+        UUID(uuidString: "44444444-4444-4444-4444-444444444444")!,
+    ]
+    func head(_ index: Int, keyMissing: Bool) -> HydrangeaHead {
+        HydrangeaHead(
+            key: HydrangeaStreamKey(
+                projectUUID: projectIDs[index],
+                stream: .history,
+                sessionID: "session-\(index)"),
+            manifestID: "manifest-\(index)",
+            ownerGeneration: 1,
+            snapshotSeq: UInt64(index + 1),
+            keyMissing: keyMissing)
+    }
+    return HydrangeaStoreSnapshot(
+        projects: [
+            .init(
+                uuid: projectIDs[0],
+                usage: .init(shardCount: 0, quarantinedCount: 1),
+                heads: [head(0, keyMissing: true)]),
+            .init(
+                uuid: projectIDs[1],
+                usage: .init(shardCount: 2, quarantinedCount: 2),
+                heads: [head(1, keyMissing: true)]),
+            .init(
+                uuid: projectIDs[2],
+                usage: .init(shardCount: 5, quarantinedCount: 3),
+                heads: [head(2, keyMissing: true)]),
+            .init(
+                uuid: projectIDs[3],
+                usage: .init(shardCount: 10, quarantinedCount: 5),
+                heads: [head(3, keyMissing: false)]),
+        ],
+        blocked: [
+            .init(uuid: projectIDs[0], reason: "blocked-1"),
+            .init(uuid: projectIDs[1], reason: "blocked-2"),
+        ],
+        peers: [])
+}
+
 @Suite("HydrangeaNode DTO coding")
 struct HydrangeaNodeDTOCodingTests {
     private let instant = Date(timeIntervalSince1970: 1_704_164_645)
@@ -88,7 +132,7 @@ struct HydrangeaNodeDTOCodingTests {
 
         try expectCoding(
             pairedDevice,
-            pinned: #"{"addresses":{"lanHint":"studio.local:9443","relayRoomID":"room-1","tailnet":"100.64.0.1","updatedAt":"2024-01-02T03:04:05Z"},"capabilities":{"canHost":true,"canRunAgents":true},"deviceID":"device-1","kind":"mac","label":"Travel Mac","lastSeenAt":"2024-01-02T03:05:05Z","pairedAt":"2024-01-02T03:04:05Z","pushToken":"push-token","relayMembershipToken":"relay-token","relayURL":"https://relay.example.test","scope":"control","staticPublicKey":"AQID"}"#)
+            pinned: #"{"addresses":{"lanHint":"studio.local:9443","relayRoomID":"room-1","tailnet":"100.64.0.1","updatedAt":"2024-01-02T03:04:05Z"},"capabilities":{"canHost":true,"canRunAgents":true},"deviceID":"device-1","kind":"mac","label":"Travel Mac","lastSeenAt":"2024-01-02T03:05:05Z","pairedAt":"2024-01-02T03:04:05Z","pushToken":"push-token","relayMembershipToken":"relay-token","relayURL":"https://relay.example.test","scope":"control","staticPublicKey":"AQID","wireObservation":{"canOpenSealedV2At":"2024-01-02T03:04:05Z","channel":"canary","lastAdvertisedCanOpenSealedV2":true,"lastAdvertisedCanRestoreHydrangeaRetainedRootsV1":false,"maxDecodableWireDialect":2,"negotiatedWireDialect":1,"observedAt":"2024-01-02T03:05:05Z"}}"#)
     }
 
     @Test func diagnosticDTOsHavePinnedStableJSON() throws {
@@ -124,7 +168,7 @@ struct HydrangeaNodeDTOCodingTests {
             pairedDevices: [])
         try expectCoding(
             diagnostics,
-            pinned: #"{"activeTransports":["lan"],"enabledTransports":["lan","relay"],"lastError":{"code":"transportFailed","message":"relay unavailable"},"pairedDevices":[],"state":"running","transportRows":[{"changedAt":"2024-01-02T03:04:05Z","loginURL":"https://login.example.test","message":"retrying","state":"degraded","transport":"relay"}]}"#)
+            pinned: #"{"activeTransports":["lan"],"enabledTransports":["lan","relay"],"fleetGate":{"byChannel":[],"cryptoFloor":{"applicable":0,"confirmed":0,"regressed":[],"unattested":[]},"decodeGate":{"applicable":0,"confirmed":0,"regressed":[],"unattested":[]},"retainedRestoreRoots":{"applicable":0,"confirmed":0,"regressed":[],"unattested":[]},"unknownChannel":0},"lastError":{"code":"transportFailed","message":"relay unavailable"},"pairedDevices":[],"state":"running","transportRows":[{"changedAt":"2024-01-02T03:04:05Z","loginURL":"https://login.example.test","message":"retrying","state":"degraded","transport":"relay"}]}"#)
 
         try expectCoding(
             HydrangeaNode.Event.inboundPairingClosed(
@@ -176,14 +220,235 @@ struct HydrangeaNodeDTOCodingTests {
             pinned: #"{"blocked":[{"reason":"shallow clone","uuid":"11111111-2222-3333-4444-555555555555"}],"peers":[{"behind":0,"caughtUp":1,"deviceID":"peer-1","reported":true}],"projects":[{"heads":[{"key":{"projectUUID":"11111111-2222-3333-4444-555555555555","sessionID":"session-1","stream":"history"},"keyMissing":false,"manifestID":"manifest-1","ownerGeneration":2,"snapshotSeq":3}],"usage":{"bytes":4,"manifestCount":2,"quarantinedCount":3,"shardCount":1},"uuid":"11111111-2222-3333-4444-555555555555"}]}"#)
     }
 
+    @Test func promotedDiagnosticsDTOsHavePinnedStableJSON() throws {
+        try expectCoding(
+            MeshStatus(
+                state: .running,
+                enabledTransports: [.relay, .lan],
+                activeTransports: [.lan],
+                transportRows: [],
+                connectedPeerCount: 2,
+                totalPeerCount: 3,
+                connectedControllerCount: 1,
+                pairedDeviceCount: 4),
+            pinned: #"{"activeTransports":["lan"],"connectedControllerCount":1,"connectedPeerCount":2,"enabledTransports":["lan","relay"],"pairedDeviceCount":4,"state":"running","totalPeerCount":3,"transportRows":[]}"#)
+
+        try expectCoding(
+            TransferDiagnostic(
+                transferID: "transfer-1",
+                sessionID: SessionID(rawValue: "session-1"),
+                direction: .outbound,
+                peerDeviceID: "peer-1",
+                status: .awaitingReady,
+                createdAt: instant,
+                updatedAt: instant.addingTimeInterval(60)),
+            pinned: #"{"createdAt":"2024-01-02T03:04:05Z","direction":"outbound","peerDeviceID":"peer-1","sessionID":"session-1","status":"awaitingReady","transferID":"transfer-1","updatedAt":"2024-01-02T03:05:05Z"}"#)
+
+        try expectCoding(
+            HydrangeaHealthSummary(
+                meshState: .running,
+                activeTransports: [.relay, .lan],
+                connectedPeerCount: 2,
+                totalPeerCount: 3,
+                connectedControllerCount: 1,
+                pairedDeviceCount: 4,
+                blockedProjectCount: 5,
+                missingKeyProjectCount: 6,
+                quarantinedItemCount: 7,
+                storeAvailable: true,
+                isStoreEmpty: false,
+                emptyProjectCount: 8,
+                projectCount: 9,
+                shardCount: 10),
+            pinned: #"{"activeTransports":["lan","relay"],"blockedProjectCount":5,"connectedControllerCount":1,"connectedPeerCount":2,"emptyProjectCount":8,"isStoreEmpty":false,"meshState":"running","missingKeyProjectCount":6,"pairedDeviceCount":4,"projectCount":9,"quarantinedItemCount":7,"shardCount":10,"storeAvailable":true,"totalPeerCount":3}"#)
+    }
+
+    @Test func garbageCollectionDiagnosticsRoundTripInDeterministicProjectOrder() throws {
+        let laterUUID = UUID(uuidString: "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF")!
+        var later = HydrangeaGCProjectReport(
+            projectUUID: laterUUID,
+            mode: .orphanOnly,
+            outcome: .completed,
+            startedAt: instant,
+            completedAt: instant)
+        later.manifestFilesEligible = 2
+        later.manifestBytesEligible = 20
+        later.manifestFilesRemoved = 1
+        later.manifestBytesRemoved = 10
+        later.deletionFailures = 1
+        later.deletionFailureSamples = [
+            .init(kind: .manifest, fileID: "manifest-2", message: "busy")
+        ]
+        let earlier = HydrangeaGCProjectReport(
+            projectUUID: requestID,
+            mode: .orphanOnly,
+            outcome: .blockedIncompleteHead,
+            startedAt: instant,
+            completedAt: instant)
+        let diagnostics = HydrangeaGarbageCollectionDiagnostics(
+            mode: .orphanOnly,
+            intervalSeconds: 3600,
+            lastAttemptAt: instant,
+            lastCompletedAt: instant,
+            projects: [later, earlier])
+
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let first = try encoder.encode(diagnostics)
+        let second = try encoder.encode(diagnostics)
+        #expect(first == second)
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decoded = try decoder.decode(
+            HydrangeaGarbageCollectionDiagnostics.self, from: first)
+        #expect(decoded == diagnostics)
+        #expect(decoded.projects.map(\.projectUUID) == [requestID, laterUUID])
+    }
+
+    /// The Stage-2b authorization status, in both of its states. `projects` is left empty on
+    /// purpose: what these pin is the *new* key and its nesting, and a full report inlined here
+    /// would bury that in a hundred characters of counters that another test already covers.
+    @Test func garbageCollectionFullModePolicyStatusHasPinnedStableJSON() throws {
+        // Declined. Nothing about the fleet view is present, because there was no fleet view to
+        // quote — but the devices holding the gate shut are named, which is the actionable part.
+        try expectCoding(
+            HydrangeaGarbageCollectionDiagnostics(
+                mode: .orphanOnly,
+                intervalSeconds: 3600,
+                lastAttemptAt: instant,
+                lastCompletedAt: instant,
+                lastFullModePolicy: .init(
+                    projectUUID: requestID,
+                    constructible: false,
+                    applicableDeviceCount: 3,
+                    // Deliberately unsorted: the initializer sorts, so the pin is stable no
+                    // matter what order the gate happened to report them in.
+                    unattestedDeviceIDs: ["mac-b", "mac-a"],
+                    regressedDeviceIDs: ["mac-c"])),
+            pinned: #"{"intervalSeconds":3600,"lastAttemptAt":"2024-01-02T03:04:05Z","lastCompletedAt":"2024-01-02T03:04:05Z","lastFullModePolicy":{"applicableDeviceCount":3,"constructible":false,"projectUUID":"11111111-2222-3333-4444-555555555555","regressedDeviceIDs":["mac-c"],"unattestedDeviceIDs":["mac-a","mac-b"]},"mode":"orphanOnly","projects":[]}"#)
+
+        var detail = HydrangeaGCFullModeDetail(
+            status: .ready,
+            formatVersion: HydrangeaHeadRetention.version,
+            fleetSnapshotAt: instant,
+            rosterDigest: "roster-digest")
+        detail.currentHeadRoots = 3
+        detail.retainedRestoreRoots = 4
+        detail.permanentRoots = 1
+        detail.checkpointSegments = 2
+        detail.kProtectedManifests = 8
+        detail.fullManifestFilesEligible = 5
+        detail.fullManifestBytesEligible = 50
+        detail.fullShardFilesEligible = 6
+        detail.fullShardBytesEligible = 60
+
+        // Constructed, with the pass's own account of itself nested inside — an authorization and
+        // its outcome are only useful read together.
+        try expectCoding(
+            HydrangeaGarbageCollectionDiagnostics(
+                mode: .full,
+                intervalSeconds: 3600,
+                lastAttemptAt: instant,
+                lastCompletedAt: instant,
+                lastFullModePolicy: .init(
+                    projectUUID: requestID,
+                    constructible: true,
+                    fleetSnapshotAt: instant,
+                    rosterDigest: "roster-digest",
+                    applicableDeviceCount: 2,
+                    fullMode: detail)),
+            pinned: #"{"intervalSeconds":3600,"lastAttemptAt":"2024-01-02T03:04:05Z","lastCompletedAt":"2024-01-02T03:04:05Z","lastFullModePolicy":{"applicableDeviceCount":2,"constructible":true,"fleetSnapshotAt":"2024-01-02T03:04:05Z","fullMode":{"checkpointSegments":2,"currentHeadRoots":3,"fleetSnapshotAt":"2024-01-02T03:04:05Z","formatVersion":1,"fullManifestBytesEligible":50,"fullManifestFilesEligible":5,"fullShardBytesEligible":60,"fullShardFilesEligible":6,"kProtectedManifests":8,"permanentRoots":1,"retainedRestoreRoots":4,"rosterDigest":"roster-digest","status":"ready"},"projectUUID":"11111111-2222-3333-4444-555555555555","regressedDeviceIDs":[],"rosterDigest":"roster-digest","unattestedDeviceIDs":[]},"mode":"full","projects":[]}"#)
+    }
+
+    /// Diagnostics cross the SDK/app version boundary. Future enum values must preserve the rest
+    /// of the snapshot rather than making an otherwise useful diagnostic unreadable.
+    @Test func garbageCollectionDiagnosticsDecodeFutureEnumValuesLeniently() throws {
+        var report = HydrangeaGCProjectReport(
+            projectUUID: requestID, mode: .full, outcome: .completed,
+            startedAt: instant, completedAt: instant)
+        report.blockedReason = .init(code: .headsUnreadable)
+        report.fullMode = .init(status: .ready)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        var json = try #require(String(data: encoder.encode(
+            HydrangeaGarbageCollectionDiagnostics(
+                mode: .full, intervalSeconds: 3600, projects: [report])), encoding: .utf8))
+        json = json.replacingOccurrences(
+            of: #""outcome":"completed""#, with: #""outcome":"futureOutcome""#)
+        json = json.replacingOccurrences(
+            of: #""code":"headsUnreadable""#, with: #""code":"futureReason""#)
+        json = json.replacingOccurrences(
+            of: #""status":"ready""#, with: #""status":"futureStatus""#)
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decoded = try decoder.decode(
+            HydrangeaGarbageCollectionDiagnostics.self, from: Data(json.utf8))
+        let decodedReport = try #require(decoded.projects.first)
+        #expect(decodedReport.outcome == .unknown)
+        #expect(decodedReport.blockedReason?.code == .unknown)
+        #expect(decodedReport.fullMode?.status == .unknown)
+    }
+
+    /// The additive half: a snapshot written before Stage 2b has no `lastFullModePolicy` at all,
+    /// and has to decode as "no authorization recorded" rather than fail. Getting this wrong would
+    /// make a stored diagnostic from the previous build unreadable, which is a worse outcome than
+    /// the missing field it is about.
+    @Test func garbageCollectionDiagnosticsDecodeWithoutAFullModePolicy() throws {
+        let legacy = #"{"intervalSeconds":3600,"lastAttemptAt":"2024-01-02T03:04:05Z","lastCompletedAt":"2024-01-02T03:04:05Z","mode":"orphanOnly","projects":[]}"#
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decoded = try decoder.decode(
+            HydrangeaGarbageCollectionDiagnostics.self, from: Data(legacy.utf8))
+
+        #expect(decoded.lastFullModePolicy == nil)
+        #expect(decoded == HydrangeaGarbageCollectionDiagnostics(
+            mode: .orphanOnly,
+            intervalSeconds: 3600,
+            lastAttemptAt: instant,
+            lastCompletedAt: instant))
+        // Re-encoding omits the key rather than writing a null, so a round trip through this build
+        // leaves an older build's snapshot byte-for-byte as it found it.
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        #expect(String(data: try encoder.encode(decoded), encoding: .utf8) == legacy)
+    }
+
+    @Test func diagnosticsLogEntryHasPinnedStableJSON() throws {
+        try expectCoding(
+            HydrangeaDiagnosticsLogEntry(
+                timestamp: instant,
+                subsystem: .server,
+                message: "server up"),
+            pinned: #"{"message":"server up","subsystem":"server","timestamp":"2024-01-02T03:04:05Z"}"#)
+    }
+
+    @Test func nodeDiagnosticsLogRetainsNewestBoundAndClears() {
+        let log = HydrangeaNodeDiagnosticsLog(capacity: 2)
+        for index in 1...3 {
+            log.append(
+                subsystem: .durability,
+                message: "pass \(index)",
+                at: instant.addingTimeInterval(TimeInterval(index)))
+        }
+
+        #expect(log.snapshot().map(\.message) == ["pass 2", "pass 3"])
+        log.clear()
+        #expect(log.snapshot().isEmpty)
+    }
+
     @Test func clientDTOsHavePinnedStableJSON() throws {
         let project = HydrangeaService.ProjectInput(
             uuid: requestID,
+            displayName: "Test Project",
             rootPath: "/repo",
             defaultBranch: "main")
         try expectCoding(
             project,
-            pinned: #"{"defaultBranch":"main","rootPath":"/repo","uuid":"11111111-2222-3333-4444-555555555555"}"#)
+            pinned: #"{"defaultBranch":"main","displayName":"Test Project","rootPath":"/repo","uuid":"11111111-2222-3333-4444-555555555555"}"#)
         try expectCoding(
             HydrangeaService.SessionInput(
                 sessionID: "session-1",
@@ -193,7 +458,7 @@ struct HydrangeaNodeDTOCodingTests {
                 project: project,
                 nativeTranscriptURL: URL(fileURLWithPath: "/tmp/transcript.jsonl"),
                 backendSessionID: "backend-1"),
-            pinned: #"{"backendSessionID":"backend-1","baseSHA":"abc123","branch":"feature","nativeTranscriptURL":"file:///tmp/transcript.jsonl","project":{"defaultBranch":"main","rootPath":"/repo","uuid":"11111111-2222-3333-4444-555555555555"},"sessionID":"session-1","worktreePath":"/repo/worktree"}"#)
+            pinned: #"{"backendSessionID":"backend-1","baseSHA":"abc123","branch":"feature","nativeTranscriptURL":"file:///tmp/transcript.jsonl","project":{"defaultBranch":"main","displayName":"Test Project","rootPath":"/repo","uuid":"11111111-2222-3333-4444-555555555555"},"sessionID":"session-1","worktreePath":"/repo/worktree"}"#)
 
         try expectCoding(
             clientPeer,
@@ -329,7 +594,7 @@ struct HydrangeaNodeDTOCodingTests {
             releaseChannel: .canary)
         try expectCoding(
             snapshot,
-            pinned: #"{"capabilities":{"allowAlwaysScopes":["session"],"canAcknowledgeDispatch":false,"canBrokerAgentLogin":false,"canCast":false,"canCreateProjects":false,"canDelegateIntelligence":false,"canDirectConnect":false,"canFetchDiff":false,"canListPeers":false,"canMarkSessionDone":false,"canMintPairingCode":false,"canModifyToolInput":true,"canPushLiveActivity":false,"canPushToStartLiveActivity":false,"canReceiveForegroundState":false,"canReceiveSealedCredentials":false,"canReceiveSessionTransfer":false,"canResolveProcessStall":false,"canRevokeCredentials":false,"canRouteIntelligence":false,"canServeCarbon":false,"canStartChatDirect":false,"canStreamComposer":false,"canSyncRoster":false,"canSyncSettings":false,"canSyncTranscripts":false,"canTransferOnRequest":false,"canUpdateAddresses":false},"hostInfo":{"hostID":"host-1","hostName":"Studio"},"hostKind":"mac","intelligenceCatalog":{"defaultLevel":3,"levels":[],"orchestraAvailable":false,"orchestraBlurb":"","orchestraDisplayName":"Orchestra","routes":[]},"modelCatalog":{"effortDisplayNames":{},"fallbackEffort":"high","fallbackModel":"","groups":[],"orchestraRequiresControlNote":"Requires Nucleic Control","orchestraSentinel":"orchestra"},"releaseChannel":"canary"}"#)
+            pinned: #"{"capabilities":{"allowAlwaysScopes":["session"],"canAcknowledgeDispatch":false,"canBrokerAgentLogin":false,"canCast":false,"canCreateProjects":false,"canDelegateIntelligence":false,"canDirectConnect":false,"canFetchDiff":false,"canListPeers":false,"canMarkSessionDone":false,"canMintPairingCode":false,"canModifyToolInput":true,"canOpenSealedV2":false,"canPushLiveActivity":false,"canPushToStartLiveActivity":false,"canReceiveForegroundState":false,"canReceiveSealedCredentials":false,"canReceiveSessionTransfer":false,"canResolveProcessStall":false,"canRestoreHydrangeaRetainedRootsV1":false,"canRevokeCredentials":false,"canRouteIntelligence":false,"canServeCarbon":false,"canStartChatDirect":false,"canStreamComposer":false,"canSyncRoster":false,"canSyncSettings":false,"canSyncTranscripts":false,"canTransferOnRequest":false,"canUpdateAddresses":false,"maxDecodableWireDialect":2},"hostInfo":{"hostID":"host-1","hostName":"Studio"},"hostKind":"mac","intelligenceCatalog":{"defaultLevel":3,"levels":[],"orchestraAvailable":false,"orchestraBlurb":"","orchestraDisplayName":"Orchestra","routes":[]},"modelCatalog":{"effortDisplayNames":{},"fallbackEffort":"high","fallbackModel":"","groups":[],"orchestraRequiresControlNote":"Requires Nucleic Control","orchestraSentinel":"orchestra"},"releaseChannel":"canary"}"#)
 
         try expectCoding(
             HydrangeaTranscriptBatch(header: nil, revertEpoch: 4, events: []),
@@ -449,6 +714,108 @@ struct HydrangeaNodeDTOCodingTests {
             lockOwnerSessionID: nil)
     }
 
+    // MARK: Fleet gate (SDK design §7.1.1, §7.4)
+
+    /// The per-device evidence survives the node's DTO boundary intact. It is carried, never
+    /// recomputed here — the aggregate readout is only as honest as this projection.
+    @Test func pairedDeviceDTORoundTripsWireObservation() throws {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+
+        let decoded = try decoder.decode(
+            HydrangeaPairedDevice.self, from: encoder.encode(pairedDevice))
+        #expect(decoded.wireObservation?.canOpenSealedV2At == instant)
+        #expect(decoded.wireObservation?.lastAdvertisedCanOpenSealedV2 == true)
+        #expect(decoded.wireObservation?.maxDecodableWireDialect == 2)
+        #expect(decoded.wireObservation?.channel == .canary)
+
+        // A row written before the fleet gate shipped carries no observation and must load as
+        // never-observed rather than throwing — the store predates the field by every release.
+        let legacy = """
+        {"deviceID":"d","label":"L","staticPublicKey":"AQID","scope":"control",\
+        "pairedAt":"2024-01-02T03:04:05Z","kind":"mac","capabilities":{"canHost":true,\
+        "canRunAgents":true}}
+        """
+        let old = try decoder.decode(HydrangeaPairedDevice.self, from: Data(legacy.utf8))
+        #expect(old.wireObservation == nil)
+    }
+
+    /// The aggregate is derived from the rows, sorted, and stable.
+    ///
+    /// Sorting is not cosmetic here: `unattested` is the list an owner reads to decide whether
+    /// raising the crypto floor would strand someone, and `byChannel` is an array precisely
+    /// because a `[ReleaseChannel: Gate]` neither encodes as a JSON object nor orders
+    /// deterministically. An unstable encoding would churn every diagnostics export.
+    @Test func serverDiagnosticsRoundTripsFleetGateSummary() throws {
+        let confirmed = device("m-confirmed", kind: .mac, observation: PeerWireObservation(
+            canOpenSealedV2At: instant, lastAdvertisedCanOpenSealedV2: true,
+            maxDecodableWireDialect: 2, channel: .release, observedAt: instant))
+        let silent = device("m-silent", kind: .mac, observation: nil)
+        // Deliberately inserted before `m-silent` so a passing `unattested` assertion proves the
+        // sort rather than the insertion order.
+        let alsoSilent = device("m-also-silent", kind: .mac, observation: PeerWireObservation(
+            maxDecodableWireDialect: 1, channel: .canary, observedAt: instant))
+
+        let diagnostics = HydrangeaServerDiagnostics(
+            state: .running,
+            enabledTransports: [.lan],
+            activeTransports: [.lan],
+            transportRows: [],
+            pairedDevices: [confirmed, silent, alsoSilent])
+
+        let gate = diagnostics.fleetGate
+        #expect(gate.cryptoFloor.applicable == 3)
+        #expect(gate.cryptoFloor.confirmed == 1)
+        #expect(gate.cryptoFloor.unattested == ["m-also-silent", "m-silent"])
+        #expect(gate.cryptoFloor.passes == false)
+        #expect(gate.decodeGate.confirmed == 1)
+        // `byChannel` covers only devices whose channel was observed; `m-silent` has none.
+        #expect(gate.byChannel.map(\.channel) == [.canary, .release])
+        #expect(gate.unknownChannel == 1)
+
+        // The derived summary reaches the exported artifact…
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let text = String(decoding: try encoder.encode(diagnostics), as: UTF8.self)
+        #expect(text.contains(#""unattested":["m-also-silent","m-silent"]"#))
+
+        // …and a decoded snapshot recomputes it from its own device list rather than trusting the
+        // encoded copy, so a snapshot can never disagree with the rows it carries.
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let round = try decoder.decode(
+            HydrangeaServerDiagnostics.self, from: Data(text.utf8))
+        #expect(round == diagnostics)
+        #expect(round.fleetGate == gate)
+    }
+
+    /// The retained-restore-roots gate is exported, so its encoding is an artifact contract and is
+    /// pinned whole — top level *and* the per-channel row, since the two are separate stored
+    /// properties and a builder wired up in only one of them would still round-trip cleanly.
+    @Test func fleetGateSummaryPinsRetainedRestoreRootsGate() throws {
+        let attested = device("mac-a", kind: .mac, observation: PeerWireObservation(
+            canOpenSealedV2At: instant, lastAdvertisedCanOpenSealedV2: true,
+            canRestoreHydrangeaRetainedRootsV1At: instant,
+            lastAdvertisedCanRestoreHydrangeaRetainedRootsV1: true,
+            maxDecodableWireDialect: 2, channel: .release, observedAt: instant))
+        let full = #"{"applicable":1,"confirmed":1,"oldestConfirmation":"2024-01-02T03:04:05Z","regressed":[],"unattested":[]}"#
+        try expectCoding(
+            HydrangeaFleetGateSummary(pairedDevices: [attested]),
+            pinned: #"{"byChannel":[{"channel":"release","cryptoFloor":\#(full),"decodeGate":\#(full),"retainedRestoreRoots":\#(full)}],"cryptoFloor":\#(full),"decodeGate":\#(full),"retainedRestoreRoots":\#(full),"unknownChannel":0}"#)
+    }
+
+    private func device(
+        _ id: String, kind: PeerKind, observation: PeerWireObservation?
+    ) -> HydrangeaPairedDevice {
+        HydrangeaPairedDevice(
+            deviceID: id, label: id, staticPublicKey: Data([1]), scope: .control,
+            pairedAt: instant, kind: kind, capabilities: .hostAndAgents,
+            wireObservation: observation)
+    }
+
     private var pairedDevice: HydrangeaPairedDevice {
         HydrangeaPairedDevice(
             deviceID: "device-1",
@@ -466,7 +833,14 @@ struct HydrangeaNodeDTOCodingTests {
                 relayRoomID: "room-1",
                 updatedAt: instant),
             relayMembershipToken: "relay-token",
-            relayURL: "https://relay.example.test")
+            relayURL: "https://relay.example.test",
+            wireObservation: PeerWireObservation(
+                canOpenSealedV2At: instant,
+                lastAdvertisedCanOpenSealedV2: true,
+                maxDecodableWireDialect: HydrangeaWireDialect.v2.rawValue,
+                negotiatedWireDialect: HydrangeaWireDialect.v1.rawValue,
+                channel: .canary,
+                observedAt: instant.addingTimeInterval(60)))
     }
 
     private var clientPeer: MeshPeer {

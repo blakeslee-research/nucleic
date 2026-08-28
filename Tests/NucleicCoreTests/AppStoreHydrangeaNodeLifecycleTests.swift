@@ -984,7 +984,301 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         }
     }
 
+    // MARK: - Archive-time anchor-ref retirement (§7.4)
+    //
+    // Archiving already stops future capture passes; it never retired what earlier passes left
+    // behind. Everything below pins the app half of that wiring: which paths retire, with which
+    // repo path, and that archive itself never depends on the retire succeeding.
+    //
+    // Every assertion below waits on the recording double rather than reading it straight after
+    // the call: the retire is now ordered, not awaited, so `setSessionArchived` returning says
+    // nothing about whether git has run. `hydrangeaRetireCalls` bounds that wait, and its
+    // negative twin `hydrangeaNoRetireBeyond` settles before claiming a retire did *not* happen.
+
+    @Test func archivingRetiresTheSessionAtItsLiveWorktree() async throws {
+        let runtime = AppHydrangeaNodeRuntime()
+        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
+            runtime.replaceDependencies(appStore: store, live: live)
+        }
+        defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
+
+        let fixture = try await AppStoreHydrangeaFixture()
+        defer { fixture.cleanup() }
+        await fixture.store.startSyncServer()
+        let durability = try #require(runtime.durability())
+        let (sessionID, worktreePath) = try await retirableSession(fixture, title: "archive me")
+
+        await fixture.store.setSessionArchived(sessionID, true)
+
+        #expect(await hydrangeaRetireCalls(durability, count: 1) == [
+            .init(sessionID: sessionID.rawValue, repoPath: worktreePath)
+        ])
+        await fixture.store.stopSyncServer()
+    }
+
+    /// A phone or peer Mac archiving lands on `setArchived`, which routes to this device's own
+    /// retire — the refs are local to the owner, so there is nothing to fan out.
+    @Test func remoteArchiveRetiresIdenticallyAndUnarchiveDoesNot() async throws {
+        let runtime = AppHydrangeaNodeRuntime()
+        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
+            runtime.replaceDependencies(appStore: store, live: live)
+        }
+        defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
+
+        let fixture = try await AppStoreHydrangeaFixture()
+        defer { fixture.cleanup() }
+        await fixture.store.startSyncServer()
+        let durability = try #require(runtime.durability())
+        let (sessionID, worktreePath) = try await retirableSession(fixture, title: "remote archive")
+
+        try await fixture.store.setArchived(sessionID, true)
+        #expect(await hydrangeaRetireCalls(durability, count: 1) == [
+            .init(sessionID: sessionID.rawValue, repoPath: worktreePath)
+        ])
+
+        // Unarchiving is not a retire — the chat is coming back, and a fresh pass re-anchors.
+        try await fixture.store.setArchived(sessionID, false)
+        await fixture.store.setSessionArchived(sessionID, false)
+        #expect(await hydrangeaNoRetireBeyond(durability, count: 1))
+        await fixture.store.stopSyncServer()
+    }
+
+    /// The same pair with the wait taken *out*: unarchive issued immediately, before the retire
+    /// has been given a chance to be recorded. `remoteArchiveRetiresIdenticallyAndUnarchiveDoesNot`
+    /// above waits for the archive's retire to land first, which lets it pass whether or not the
+    /// ordered task carries any state — by the time it unarchives, the git work is already done.
+    /// Here the task is still queued, and the assertion is that it stands down: an archive the
+    /// user immediately undoes must not drop the anchor refs of a chat that is live again.
+    ///
+    /// Both calls are the local entry point on purpose. `setSessionArchived` bumps
+    /// `sessionArchiveGeneration` before its first await, so a second call reaches that bump while
+    /// the first call's task is still waiting its turn on the MainActor. The *remote* pair cannot
+    /// be the vehicle for this: `setArchived` awaits `ensureController` before it delegates and
+    /// `pushSessionSummary` after, and either await hands the queued task its turn — so a remote
+    /// archive's retire has typically already run by the time a remote unarchive is even issued.
+    /// That path is left to the accepted residue below (`retireHydrangeaAnchorRefs`): the next
+    /// capture finds its anchor objects gone and the chain-restart probe re-anchors.
+    @Test func immediateUnarchiveCountermandsTheQueuedRetire() async throws {
+        let runtime = AppHydrangeaNodeRuntime()
+        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
+            runtime.replaceDependencies(appStore: store, live: live)
+        }
+        defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
+
+        let fixture = try await AppStoreHydrangeaFixture()
+        defer { fixture.cleanup() }
+        await fixture.store.startSyncServer()
+        let durability = try #require(runtime.durability())
+        let (sessionID, _) = try await retirableSession(fixture, title: "undo the archive")
+
+        await fixture.store.setSessionArchived(sessionID, true)
+        // No `hydrangeaRetireCalls` wait here — that is the whole point of this test.
+        await fixture.store.setSessionArchived(sessionID, false)
+
+        #expect(await hydrangeaNoRetireBeyond(durability, count: 0))
+        // …and the session really is unarchived, so the "no retire" above is the countermand and
+        // not some earlier step having failed to archive it in the first place.
+        #expect(fixture.store.summaries.first { $0.id == sessionID }?.archived == false)
+        await fixture.store.stopSyncServer()
+    }
+
+    /// Archiving a supervisor cascades to its workers; each cascaded archive is a retire of its
+    /// own, or every Orchestra worker's anchor refs would outlive the run that made them.
+    @Test func supervisorCascadeRetiresEachWorker() async throws {
+        let runtime = AppHydrangeaNodeRuntime()
+        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
+            runtime.replaceDependencies(appStore: store, live: live)
+        }
+        defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
+
+        let fixture = try await AppStoreHydrangeaFixture()
+        defer { fixture.cleanup() }
+        await fixture.store.startSyncServer()
+        let durability = try #require(runtime.durability())
+        let project = try await retirableProject(fixture)
+        let supervisor = try await fixture.store.createSession(
+            in: project, title: "supervisor", prompt: "go")
+        await fixture.store.awaitOpenSessionSettled()
+        let worker = try await fixture.store.createSession(
+            in: project, title: "worker", prompt: "go", spawnedBy: supervisor)
+        await fixture.store.awaitOpenSessionSettled()
+
+        await fixture.store.setSessionArchived(supervisor, true)
+
+        // Compared as a set: the cascade orders both retires but awaits neither, so which of the
+        // two spawned tasks reaches the recorder first is not something the app decides.
+        let cascaded = await hydrangeaRetireCalls(durability, count: 2)
+        #expect(Set(cascaded.map(\.sessionID))
+            == [supervisor.rawValue, worker.rawValue])
+        await fixture.store.stopSyncServer()
+    }
+
+    /// Delete removes the checkout before it retires, so the path must fall back to the project
+    /// root — the anchor refs live in the project repo's shared `refs/nucleic/*` namespace and
+    /// survive `git worktree remove`, which is exactly the leak.
+    @Test func deleteRetiresAgainstTheProjectRootOnceTheWorktreeIsGone() async throws {
+        let runtime = AppHydrangeaNodeRuntime()
+        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
+            runtime.replaceDependencies(appStore: store, live: live)
+        }
+        defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
+
+        let fixture = try await AppStoreHydrangeaFixture()
+        defer { fixture.cleanup() }
+        await fixture.store.startSyncServer()
+        let durability = try #require(runtime.durability())
+        let (sessionID, worktreePath) = try await retirableSession(fixture, title: "delete me")
+
+        await fixture.store.deleteSession(sessionID)
+
+        #expect(!FileManager.default.fileExists(atPath: worktreePath))
+        #expect(await hydrangeaRetireCalls(durability, count: 1) == [
+            .init(sessionID: sessionID.rawValue, repoPath: fixture.repo.root)
+        ])
+        await fixture.store.stopSyncServer()
+    }
+
+    /// Deleting the whole project cascades over its chats without routing through
+    /// `deleteSession`, so it carries its own retire — and it must aim at the project root for
+    /// the same reason the single delete does. It used to resolve each session's worktree path
+    /// *before* discarding that worktree and then hand the retire the dead directory, so every
+    /// ref it existed to drop outlived the project. Both chats here are covered, including the
+    /// one whose checkout is already gone.
+    @Test func deletingAProjectRetiresEveryChatAgainstTheProjectRoot() async throws {
+        let runtime = AppHydrangeaNodeRuntime()
+        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
+            runtime.replaceDependencies(appStore: store, live: live)
+        }
+        defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
+
+        let fixture = try await AppStoreHydrangeaFixture()
+        defer { fixture.cleanup() }
+        await fixture.store.startSyncServer()
+        let durability = try #require(runtime.durability())
+        let project = try await retirableProject(fixture)
+        let first = try await fixture.store.createSession(
+            in: project, title: "kept", prompt: "go")
+        await fixture.store.awaitOpenSessionSettled()
+        let second = try await fixture.store.createSession(
+            in: project, title: "also kept", prompt: "go")
+        await fixture.store.awaitOpenSessionSettled()
+
+        await fixture.store.deleteProject(project.id)
+
+        let retires = await hydrangeaRetireCalls(durability, count: 2)
+        #expect(Set(retires.map(\.sessionID)) == [first.rawValue, second.rawValue])
+        // The load-bearing half: not one of them names a path that `discard` just removed.
+        #expect(retires.allSatisfy { $0.repoPath == fixture.repo.root })
+        await fixture.store.stopSyncServer()
+    }
+
+    /// Best-effort by construction: with no node running there is nothing to retire against, and
+    /// the archive must still complete rather than fail or hang on the missing seam.
+    @Test func archiveSucceedsWhenThereIsNoNodeToRetireThrough() async throws {
+        let fixture = try await AppStoreHydrangeaFixture()
+        defer { fixture.cleanup() }
+        #expect(fixture.store.hydrangeaNode == nil)
+        let (sessionID, _) = try await retirableSession(fixture, title: "no node")
+
+        await fixture.store.setSessionArchived(sessionID, true)
+
+        #expect(fixture.store.summaries.first { $0.id == sessionID }?.archived == true)
+    }
+
+    /// The catch-up that makes skipping safe: the sweep retires every archived chat it walks,
+    /// including the ones whose worktree AND branch are already gone — precisely the population
+    /// an earlier skipped retire would otherwise have leaked forever.
+    @Test func archivedWorktreeSweepRetriesTheRetire() async throws {
+        let runtime = AppHydrangeaNodeRuntime()
+        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
+            runtime.replaceDependencies(appStore: store, live: live)
+        }
+        defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
+
+        let fixture = try await AppStoreHydrangeaFixture()
+        defer { fixture.cleanup() }
+        await fixture.store.startSyncServer()
+        let durability = try #require(runtime.durability())
+        let (sessionID, _) = try await retirableSession(fixture, title: "swept")
+        await fixture.store.markSessionDone(sessionID)
+        await fixture.store.setSessionArchived(sessionID, true)
+        #expect(await hydrangeaRetireCalls(durability, count: 1).count == 1)
+
+        // The fixture's clock is fixed, so `archivedAt == now()`; without a zero interval the
+        // sweep's `archivedAt <= cutoff` is false and it would skip the session entirely.
+        fixture.store.archivedWorktreeCleanupInterval = 0
+        await fixture.store.sweepArchivedWorktrees()
+
+        let swept = await hydrangeaRetireCalls(durability, count: 2)
+        #expect(swept.count == 2)
+        #expect(swept.allSatisfy { $0.sessionID == sessionID.rawValue })
+        await fixture.store.stopSyncServer()
+    }
+
+    /// The catch-up has to be wider than the reclaim it rides along with. Branch and worktree
+    /// removal are only safe once a chat is finished or moved away; the anchor refs of an
+    /// *unfinished* archived chat are just as dead, and gating their retire on completion leaks
+    /// them permanently — nothing ever revisits an archived chat that never completed. So the
+    /// retire step is deliberately ungated on `isCompleted`/`movedToDeviceID`, and this session,
+    /// which the reclaim below it skips, must still be retired.
+    @Test func sweepRetiresAnUnfinishedArchivedChatThenNeverRepeatsIt() async throws {
+        let runtime = AppHydrangeaNodeRuntime()
+        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
+            runtime.replaceDependencies(appStore: store, live: live)
+        }
+        defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
+
+        let fixture = try await AppStoreHydrangeaFixture()
+        defer { fixture.cleanup() }
+        await fixture.store.startSyncServer()
+        let durability = try #require(runtime.durability())
+        // No `markSessionDone`: this chat is archived while still unfinished, so the reclaim
+        // guard's `isCompleted || movedToDeviceID != nil` is false for it.
+        let (sessionID, worktreePath) = try await retirableSession(fixture, title: "unfinished")
+        await fixture.store.setSessionArchived(sessionID, true)
+        #expect(await hydrangeaRetireCalls(durability, count: 1).count == 1)
+
+        fixture.store.archivedWorktreeCleanupInterval = 0
+        await fixture.store.sweepArchivedWorktrees()
+
+        let swept = await hydrangeaRetireCalls(durability, count: 2)
+        #expect(swept.count == 2)
+        #expect(swept.allSatisfy { $0.sessionID == sessionID.rawValue })
+        // The reclaim really did skip it — the retire is the only thing that ran.
+        #expect(FileManager.default.fileExists(atPath: worktreePath))
+
+        // And it retires exactly once per launch: without the in-memory guard this sweep runs
+        // on a timer and would spawn a fresh pair of git processes for every archived chat,
+        // every pass, forever. Natural retry is the next launch.
+        await fixture.store.sweepArchivedWorktrees()
+        await fixture.store.sweepArchivedWorktrees()
+        #expect(await hydrangeaNoRetireBeyond(durability, count: 2))
+        await fixture.store.stopSyncServer()
+    }
+
     // MARK: Shared fixtures
+
+    private func retirableProject(_ fixture: AppStoreHydrangeaFixture) async throws -> Project {
+        try #require(await fixture.store.addProject(
+            name: "retire", rootPath: fixture.repo.root, defaultBranch: "main"))
+    }
+
+    /// A real session with a real checkout — the retire path reads `worktreePath` off the
+    /// persisted record and probes the filesystem, so a synthesized summary would not exercise it.
+    private func retirableSession(
+        _ fixture: AppStoreHydrangeaFixture, title: String
+    ) async throws -> (SessionID, String) {
+        let project = try await retirableProject(fixture)
+        let sessionID = try await fixture.store.createSession(
+            in: project, title: title, prompt: "go")
+        fixture.store.openSessionID = sessionID
+        await fixture.store.awaitOpenSessionSettled()
+        let path = try #require(
+            await fixture.store.sessions(for: project.id)
+                .first { $0.id == sessionID }?.worktreePath)
+        #expect(FileManager.default.fileExists(atPath: path))
+        return (sessionID, path)
+    }
 
     private func appNodeHead(projectUUID: UUID, snapshotSeq: UInt64) -> HydrangeaHead {
         HydrangeaHead(

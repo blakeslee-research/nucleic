@@ -72,6 +72,29 @@ struct PurposeMLClassifierTests {
             == "Classified by afm: planning request")
     }
 
+    // `@MainActor` because the assertions read `PromptPurposeService`'s state directly, and the
+    // service is main-actor isolated; without it the test target doesn't compile at all.
+    @MainActor
+    @Test func trustedPurposeOverrideBypassesEveryClassifierLayer() async {
+        let intelligence = CountingIntelligence()
+        let model = CountingModel()
+        let service = PromptPurposeService(
+            intelligence: intelligence,
+            modelClassifier: model,
+            escalation: nil,
+            purposeOverride: .debugging)
+
+        #expect(service.verdict?.purpose == .debugging)
+        #expect(service.verdict?.source == .explicit)
+        #expect(!service.prepareDraftChange("write some unrelated documentation"))
+        #expect(await service.draftChanged("now refactor the whole module")?.purpose == .debugging)
+        #expect(await service.resolveForSend("anything at all").purpose == .debugging)
+        #expect(await model.calls == 0)
+        #expect(await intelligence.calls == 0)
+        #expect(service.verdict?.routingClassificationDescription
+            == "Purpose override: Purpose fixed by a trusted Nucleic entry point")
+    }
+
     @Test func tokenizerMatchesExportGoldensExactly() throws {
         let vocabularyURL = try #require(PurposeClassifierResources.url(
             named: "vocab", extensions: ["txt"]))

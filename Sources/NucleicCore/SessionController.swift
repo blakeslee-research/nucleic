@@ -81,7 +81,7 @@ public actor SessionController {
 
     private(set) var session: Session
     private var pendingApprovals: [ApprovalID: ApprovalRequest] = [:]
-    /// Live "host command looks hung" alerts, oldest first — raised by a stall note and retired by
+    /// Live "command looks hung" alerts, oldest first — raised by a stall note and retired by
     /// its resolution note (see `ProcessStallNote`). Surfaced through ``Snapshot`` so the composer
     /// can present the alert as a popup beside the send button, exactly like a permission request,
     /// rather than as a button buried in the transcript.
@@ -213,7 +213,7 @@ public actor SessionController {
     public struct Snapshot: Sendable, Equatable {
         public let session: Session
         public let pendingApprovals: [ApprovalRequest]
-        /// Live host-command hang alerts awaiting a Kill / Keep-waiting answer, oldest first.
+        /// Live platform-command hang alerts awaiting a Kill / Keep-waiting answer, oldest first.
         public let activeStalls: [ProcessStallNote]
         /// True only in the controller's safe between-turn window. `Session.status` alone is not
         /// enough: a terminal event sets `awaitingInput` while the backend stream can still be
@@ -2537,7 +2537,7 @@ public actor SessionController {
         await backend.skipToolCall(call)
     }
 
-    /// Resolve a "host command looks hung" alert the harness raised: `kill` tears down the command's
+    /// Resolve a "command looks hung" alert the harness raised: `kill` tears down the command's
     /// whole process tree; otherwise the alert is dismissed and the command keeps running.
     public func resolveProcessStall(stallID: String, kill: Bool) async {
         await backend.resolveProcessStall(stallID: stallID, kill: kill)

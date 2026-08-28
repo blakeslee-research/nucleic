@@ -229,8 +229,14 @@ struct StreakBadge: View {
     /// Surfaced only in the tooltip (`helpText`), not as an on-card counter.
     var freezes: Int = 0
 
-    /// Drives the repeating charge pulse; toggled on appear so the animation runs forever.
-    @State private var charged = false
+    /// Under Reduce Motion the bolt still glows — it just holds at its resting charge.
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    /// When the current pulse started, so a charge begins from the resting baseline as the badge
+    /// comes alive rather than cutting in wherever the wall clock happens to be. Re-armed when the
+    /// period changes (the streak landing after `loadDashboard()`), which would otherwise jump the
+    /// bolt mid-breath.
+    @State private var armed = Date()
 
     /// 0 for a one-day streak, ramping to 1 around three weeks — how charged to glow.
     private var intensity: Double { min(1, Double(max(0, days - 1)) / 20) }
@@ -251,28 +257,8 @@ struct StreakBadge: View {
 
     var body: some View {
         let active = days > 0
-        // Pulse amplitudes scale with the streak: a barely-there flutter early, a hard
-        // strobe of brightness and glow by the time it's fully charged. The pulse is purely
-        // a brightness/glow throb — no scale or rotation — so the bolt never shifts position
-        // and stays horizontally fixed rather than swinging side to side.
-        let pulsing = active && charged
-        // The bolt never fades back to base: it rests brighter than base and pulses
-        // brighter still, so the animation only ever lights it up further.
-        let restBright = active ? 0.08 + 0.10 * intensity : 0
-        let peakBright = active ? 0.22 + 0.45 * intensity : 0
-        // Glow likewise rests boosted and crests stronger — never collapsing to base.
-        let glowFactor = active ? (pulsing ? 1.4 + 1.5 * intensity : 1.2 + 0.4 * intensity) : 1
         return HStack(spacing: 8) {
-            Image(systemName: "bolt.fill")
-                // Grows from ~22pt to ~32pt as the charge intensifies.
-                .font(.system(size: 22 + 10 * intensity))
-                .foregroundStyle(active ? AnyShapeStyle(boltGradient) : AnyShapeStyle(Color.secondary))
-                .brightness(pulsing ? peakBright : restBright)
-                .shadow(color: active ? Color(hue: 0.56, saturation: 0.85, brightness: 1.0).opacity((0.30 + 0.50 * intensity) * glowFactor) : .clear,
-                        radius: active ? (1 + 7 * intensity) * glowFactor : 0)
-                .animation(active ? .easeInOut(duration: pulsePeriod).repeatForever(autoreverses: true) : .default,
-                           value: pulsing)
-                .onAppear { charged = true }
+            bolt(active: active)
                 // A fixed leading slot pins the bolt in place: the glyph grows with the streak
                 // but its footprint doesn't, so it stays locked to the left of the count and
                 // never drifts into or overlaps the "day streak" label.
@@ -291,6 +277,64 @@ struct StreakBadge: View {
         .background(AppTheme.surface, in: .rect(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(AppTheme.hairline, lineWidth: 1))
         .help(helpText)
+        // Resolve the badge's own frame before anything inside it: the badge is `.fixedSize` at
+        // the trailing end of a row whose activity chart takes all the slack, so its position
+        // moves with the window and again when the dashboard's data lands. With the group it
+        // travels as one piece rather than letting its contents resolve an ancestor's animation.
+        .geometryGroup()
+    }
+
+    /// The glyph and the charge pulse it wears while the streak is alive. Pulse amplitudes scale
+    /// with the streak: a barely-there flutter early, a hard strobe of brightness and glow by the
+    /// time it's fully charged. Purely a brightness/glow throb — no scale or rotation.
+    ///
+    /// The charge is computed per frame from the timeline's date rather than run as an animation,
+    /// and the view refuses animations arriving from an ancestor, so nothing in this subtree is
+    /// animatable. That is the point, and it is the lesson `OrchestraHalo` records: the pulse used
+    /// to be `.easeInOut(duration: pulsePeriod).repeatForever(autoreverses: true)` armed by
+    /// `.onAppear`, and a `repeatForever` never completes — the animation stayed in flight for the
+    /// life of the badge, and an in-flight animation attaches to every animatable property below
+    /// it, *including the glyph's own position*. The badge's x moves a long way as the page
+    /// settles at launch (its row's chart takes all the slack, and the streak itself arrives with
+    /// `loadDashboard()`), so the bolt was caught mid-flight and slid horizontally into place from
+    /// wherever it first landed — at the right y the whole time, since the row's height is fixed.
+    /// Off the clock there is nothing to interpolate: the bolt is simply drawn where it was put.
+    private func bolt(active: Bool) -> some View {
+        // Slow ambient light, not direct manipulation: 30fps reads as continuous (the same
+        // reasoning as the orchestra halo) at half the timeline wakeups. A broken streak has no
+        // pulse at all, so a grey bolt costs no wakeups.
+        TimelineView(.animation(minimumInterval: 1 / 30, paused: !active || reduceMotion)) { context in
+            // The bolt never fades back to base: it rests brighter than base and crests brighter
+            // still, so the pulse only ever lights it up further. `charge` interpolates between
+            // those two — the job the animation curve used to do, now plain arithmetic.
+            let pulse = active ? charge(at: context.date) : 0
+            let brightness = active ? (0.08 + 0.10 * intensity) + pulse * (0.14 + 0.35 * intensity) : 0
+            // Glow likewise rests boosted and crests stronger — never collapsing to base.
+            let glowFactor = active ? (1.2 + 0.4 * intensity) + pulse * (0.2 + 1.1 * intensity) : 1
+            Image(systemName: "bolt.fill")
+                // Grows from ~22pt to ~32pt as the charge intensifies.
+                .font(.system(size: 22 + 10 * intensity))
+                .foregroundStyle(active ? AnyShapeStyle(boltGradient) : AnyShapeStyle(Color.secondary))
+                .brightness(brightness)
+                .shadow(color: active ? Color(hue: 0.56, saturation: 0.85, brightness: 1.0).opacity((0.30 + 0.50 * intensity) * glowFactor) : .clear,
+                        radius: active ? (1 + 7 * intensity) * glowFactor : 0)
+        }
+        // Refuse animations inherited from an ancestor transaction too: no `withAnimation`
+        // elsewhere on the page may interpolate this glyph's position.
+        .transaction { $0.animation = nil }
+        .onChange(of: pulsePeriod) { _, _ in armed = Date() }
+    }
+
+    /// Where the pulse is in its cycle: 0 at the resting charge, 1 at the crest. A smoothstep
+    /// triangle, which eases into and out of both ends the way the `easeInOut` autoreverse it
+    /// replaced did. One `pulsePeriod` covers half the cycle, matching that animation's duration.
+    private func charge(at date: Date) -> Double {
+        guard !reduceMotion else { return 0 }
+        let cycle = max(0.05, 2 * pulsePeriod)
+        let elapsed = max(0, date.timeIntervalSince(armed))
+        let phase = elapsed.truncatingRemainder(dividingBy: cycle) / cycle
+        let triangle = phase < 0.5 ? phase * 2 : (1 - phase) * 2
+        return triangle * triangle * (3 - 2 * triangle)
     }
 
     /// Tooltip: the streak length plus how freezes stand — how many are banked, or how soon

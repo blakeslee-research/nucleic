@@ -75,6 +75,10 @@ public struct HydrangeaPairedDevice: Codable, Sendable, Equatable {
     public let addresses: PeerAddresses?
     public let relayMembershipToken: String?
     public let relayURL: String?
+    /// What this peer's handshakes have said about its Hydrangea wire readiness (SDK design
+    /// §7.1.1, §7.4 steps 2/5) — the projection of `PairedDevice.wireObservation`, and the raw
+    /// per-device evidence `HydrangeaFleetGateSummary` aggregates.
+    public let wireObservation: PeerWireObservation?
 
     public init(
         deviceID: String,
@@ -88,7 +92,11 @@ public struct HydrangeaPairedDevice: Codable, Sendable, Equatable {
         capabilities: PeerCapabilities,
         addresses: PeerAddresses? = nil,
         relayMembershipToken: String? = nil,
-        relayURL: String? = nil
+        relayURL: String? = nil,
+        // Deliberately **no default**. The sibling overlay in `HydrangeaServerBridgeAdapter`
+        // showed how a forgotten fleet-gate field compiles clean and silently reports `false`;
+        // requiring it here turns that hazard into a build error at every construction site.
+        wireObservation: PeerWireObservation?
     ) {
         self.deviceID = deviceID
         self.label = label
@@ -102,6 +110,7 @@ public struct HydrangeaPairedDevice: Codable, Sendable, Equatable {
         self.addresses = addresses
         self.relayMembershipToken = relayMembershipToken
         self.relayURL = relayURL
+        self.wireObservation = wireObservation
     }
 }
 
@@ -365,6 +374,7 @@ private extension HydrangeaPairedDevice {
             capabilities: device.capabilities,
             addresses: device.addresses,
             relayMembershipToken: device.relayMembershipToken,
-            relayURL: device.relayURL)
+            relayURL: device.relayURL,
+            wireObservation: device.wireObservation)
     }
 }

@@ -275,6 +275,7 @@ extension HydrangeaNode {
         let epoch = nextDurabilityProducerGenerationID
         activeDurabilityProducerGenerationID = epoch
         await durabilityRuntimeBox.startProducing()
+        resolveGarbageCollectionDeadline()
         await activateLockAuthority()
         let announcements = durabilityAnnouncementIngress.begin(epoch: epoch)
         durabilityAnnouncementPumpTask = Task { [weak self] in
@@ -355,6 +356,216 @@ extension HydrangeaNode {
             replicationGenerationID: currentReplicationGeneration?.generationID,
             lastTickAt: now,
             lastError: nil)
+        await runGarbageCollectionIfDue(epoch: epoch)
+    }
+
+    private func runGarbageCollectionIfDue(epoch: UInt64) async {
+        resolveGarbageCollectionDeadline()
+        guard activeDurabilityProducerGenerationID == epoch,
+              let firstEligibleAt = garbageCollectionState.firstEligibleAt
+        else { return }
+        let now = serverDependencies.clock.now()
+        guard now >= firstEligibleAt else { return }
+
+        let inventory = await delegates.durability.retentionInventory()
+        guard activeDurabilityProducerGenerationID == epoch,
+              serverDependencies.ownerDeviceIDProvider.isResolved()
+        else { return }
+        let dueRows = inventory.sorted {
+            $0.projectUUID.uuidString < $1.projectUUID.uuidString
+        }.filter { row in
+                guard let lastAttempt = garbageCollectionState.lastAttemptByProject[row.projectUUID]
+                else { return true }
+                return now.timeIntervalSince(lastAttempt) >= Self.garbageCollectionInterval
+            }
+        let due: HydrangeaRetentionProjectInventory?
+        if let cursor = garbageCollectionState.lastConsideredProjectUUID {
+            due = dueRows.first { $0.projectUUID.uuidString > cursor.uuidString } ?? dueRows.first
+        } else {
+            due = dueRows.first
+        }
+        guard let due else { return }
+
+        garbageCollectionState.diagnosticLastAttemptAt = now
+        let run = await durabilityRuntimeBox.withProducingRuntime { [mode = serverDependencies.garbageCollectionMode] runtime in
+            // Construct the authorization only after the runtime has admitted this producing
+            // operation, immediately before the actor-isolated pass. No intervening await can
+            // carry a fleet snapshot across a lifecycle or runtime change.
+            let authorization = await self.garbageCollectionFullModeAuthorization(
+                for: due, now: now)
+            let report = await runtime.collectGarbage(
+                projectUUID: due.projectUUID, mode: mode, now: now,
+                fullModePolicy: authorization.policy)
+            return GarbageCollectionRun(report: report, authorization: authorization)
+        }
+        guard let run else { return }
+        let report = run.report
+        let authorization = run.authorization
+        // Advance even for `skippedBusy`: the project remains due and will be retried after the
+        // cursor gives every other due project one turn, rather than starving higher UUIDs.
+        garbageCollectionState.lastConsideredProjectUUID = due.projectUUID
+        garbageCollectionState.reportsByProject[due.projectUUID] = report
+        if report.outcome != .skippedBusy {
+            garbageCollectionState.lastAttemptByProject[due.projectUUID] = now
+        }
+        if report.outcome == .completed || report.outcome == .reportOnly {
+            garbageCollectionState.diagnosticLastCompletedAt = report.completedAt
+        }
+        await publishGarbageCollectionDiagnostics(
+            fullModePolicy: authorization.status(
+                projectUUID: due.projectUUID, fullMode: report.fullMode))
+        let eligibleCount = report.manifestFilesEligible + report.shardFilesEligible
+            + report.quarantineFilesEligible
+        let removedCount = report.manifestFilesRemoved + report.shardFilesRemoved
+            + report.quarantineFilesRemoved
+        diagnosticsLog.append(
+            subsystem: .garbageCollection,
+            message: "garbage collection \(report.outcome.rawValue); "
+                + "project=\(report.projectUUID.uuidString); "
+                + "eligible=\(eligibleCount); removed=\(removedCount); "
+                + "failures=\(report.deletionFailures)",
+            at: report.completedAt)
+    }
+
+    /// One pass's `.full` authorization: the policy the store will be given, plus the gate reading
+    /// that produced it, kept together so the diagnostics can explain a nil policy rather than
+    /// just report one.
+    struct GarbageCollectionAuthorization: Sendable {
+        /// Nil means this host declined to authorize. That is not an error path — the store turns
+        /// it into a zero-deletion refusal, which is the whole point of the capability.
+        var policy: HydrangeaGCFullModePolicy?
+        /// The retained-restore-roots gate as of the same fleet read.
+        var gate: HydrangeaFleetGateSummary.Gate
+
+        func status(
+            projectUUID: UUID, fullMode: HydrangeaGCFullModeDetail?
+        ) -> HydrangeaGarbageCollectionDiagnostics.FullModePolicyStatus {
+            .init(
+                projectUUID: projectUUID,
+                constructible: policy != nil,
+                fleetSnapshotAt: policy?.fleetSnapshotAt,
+                rosterDigest: policy?.rosterDigest,
+                applicableDeviceCount: gate.applicable,
+                unattestedDeviceIDs: gate.unattested,
+                regressedDeviceIDs: gate.regressed,
+                fullMode: fullMode)
+        }
+    }
+
+    private struct GarbageCollectionRun: Sendable {
+        var report: HydrangeaGCProjectReport
+        var authorization: GarbageCollectionAuthorization
+    }
+
+    /// Build the Stage-2b `.full` capability for one due project, or decline.
+    ///
+    /// Fail-closed by construction. Every field of `HydrangeaGCFullModePolicy` has to be
+    /// answerable, so the only way out of here with a policy is a retained-restore-roots gate that
+    /// is genuinely passing — zero unattested, zero regressed, over a non-empty denominator. There
+    /// is deliberately no partial or optimistic form: a host that cannot vouch for the fleet hands
+    /// the store nil and gets the unauthorized outcome it had before Stage 2b.
+    func garbageCollectionFullModeAuthorization(
+        for row: HydrangeaRetentionProjectInventory, now: Date
+    ) async -> GarbageCollectionAuthorization {
+        // One snapshot, read once. The gate and the roster it is a verdict about must be the same
+        // fleet view; two hops could tear between them and produce a digest naming a roster the
+        // gate never actually cleared.
+        let server = await diagnostics.serverSnapshot()
+        guard let localDeviceID = serverDependencies.ownerDeviceIDProvider.value() else {
+            return .init(
+                policy: nil,
+                gate: HydrangeaFleetGateSummary(
+                    pairedDevices: server.pairedDevices).retainedRestoreRoots)
+        }
+        return Self.garbageCollectionFullModeAuthorization(
+            pairedDevices: server.pairedDevices, localDeviceID: localDeviceID,
+            row: row, now: now)
+    }
+
+    /// The pure half, so the policy rules can be exercised over a device list without a node.
+    static func garbageCollectionFullModeAuthorization(
+        pairedDevices: [HydrangeaPairedDevice],
+        localDeviceID: String,
+        row: HydrangeaRetentionProjectInventory,
+        now: Date
+    ) -> GarbageCollectionAuthorization {
+        let gate = HydrangeaFleetGateSummary(pairedDevices: pairedDevices).retainedRestoreRoots
+        // `passes` already rules out the vacuous case (`applicable == 0` is `.notApplicable`, not
+        // a pass), so an empty fleet declines here rather than authorizing deletion on the
+        // strength of having nobody to ask.
+        guard gate.passes else { return .init(policy: nil, gate: gate) }
+        let roster = Self.retainedRestoreRootsRoster(pairedDevices)
+        // The roster and the gate's denominator are two derivations of one rule. They cannot
+        // disagree today; if a later change makes them, the authorization is no longer trustworthy
+        // and declining is the only safe reading — we must not guess which one was right.
+        guard !roster.isEmpty, roster.count == gate.applicable else {
+            return .init(policy: nil, gate: gate)
+        }
+        return .init(
+            policy: HydrangeaGCFullModePolicy(
+                fleetSnapshotAt: now,
+                rosterDigest: HydrangeaGCFullModePolicy.rosterDigest(for: roster),
+                applicableDeviceIDs: roster,
+                localDeviceID: localDeviceID,
+                projectLifecycle: .init(row.lifecycle),
+                // The inventory batch is complete by contract, archived rows included, so an
+                // absent session is genuinely unknown rather than merely unlisted — which is what
+                // lets the store treat `unknown` as "retire nothing" instead of a lookup failure.
+                sessionLifecycles: row.sessions.map {
+                    .init(sessionID: $0.sessionID, lifecycle: .init($0.lifecycle))
+                },
+                snapshotManifestsPerChain: HydrangeaRetention().snapshotManifestsPerChain),
+            gate: gate)
+    }
+
+    /// The retained-restore-roots denominator as device IDs — sorted, deduplicated.
+    ///
+    /// Membership is *defined* by `HydrangeaFleetGateSummary`, not restated here: a one-device
+    /// summary reports `retainedRestoreRoots.applicable == 1` exactly when that device is in the
+    /// denominator. Asking the gate device by device costs a handful of struct builds and makes it
+    /// impossible for the roster a policy names and the gate that authorizes it to drift apart.
+    /// That matters because the denominator is a deliberate *denylist* — only iPhones are out, so
+    /// a device of a kind this build has never heard of stays in — and a local copy of the rule is
+    /// exactly how it would quietly become an allowlist the next time a kind was added.
+    static func retainedRestoreRootsRoster(_ devices: [HydrangeaPairedDevice]) -> [String] {
+        func inDenominator(_ device: HydrangeaPairedDevice) -> Bool {
+            HydrangeaFleetGateSummary(pairedDevices: [device]).retainedRestoreRoots.applicable == 1
+        }
+        return Set(devices.filter(inDenominator).map(\.deviceID)).sorted()
+    }
+
+    private func publishGarbageCollectionDiagnostics(
+        fullModePolicy: HydrangeaGarbageCollectionDiagnostics.FullModePolicyStatus? = nil
+    ) async {
+        await diagnostics.replaceGarbageCollectionSnapshot(.init(
+            mode: serverDependencies.garbageCollectionMode,
+            intervalSeconds: Self.garbageCollectionInterval,
+            lastAttemptAt: garbageCollectionState.diagnosticLastAttemptAt,
+            lastCompletedAt: garbageCollectionState.diagnosticLastCompletedAt,
+            projects: Array(garbageCollectionState.reportsByProject.values),
+            lastFullModePolicy: fullModePolicy))
+    }
+
+    private func resolveGarbageCollectionDeadline() {
+        if garbageCollectionState.startedAt == nil {
+            garbageCollectionState.startedAt = serverDependencies.clock.now()
+        }
+        guard garbageCollectionState.firstEligibleAt == nil,
+              let startedAt = garbageCollectionState.startedAt,
+              let deviceID = serverDependencies.ownerDeviceIDProvider.value()
+        else { return }
+        garbageCollectionState.firstEligibleAt = startedAt.addingTimeInterval(
+            Self.garbageCollectionInitialDelay + Self.garbageCollectionJitter(deviceID: deviceID))
+    }
+
+    static func garbageCollectionJitter(deviceID: String) -> TimeInterval {
+        // Stable FNV-1a rather than Swift's per-process-randomized Hasher.
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for byte in deviceID.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1_099_511_628_211
+        }
+        return TimeInterval(hash % garbageCollectionJitterWindow)
     }
 
     func receiveDurabilityAnnouncement(_ announcement: HydrangeaDurabilityAnnouncement) async {
@@ -453,6 +664,35 @@ public extension HydrangeaNode {
         }
         await transferClaimAuthority.releaseDurabilityCapture(capture)
     }
+
+    /// Session archive/delete (§7.3 rule 6): drop the session's hidden anchor refs so the repo's
+    /// own `git gc` can reclaim its snapshot objects. Local-only by construction — anchor refs
+    /// are written solely by the producer pass, so only the owning device ever has any and there
+    /// is nothing to fan out over the mesh. A phone or peer Mac archiving lands on
+    /// `AppStore.setArchived`, which routes to that device's own retire.
+    ///
+    /// Unlike `captureDurabilitySession` this cannot re-query `capturableSessions()` for the
+    /// path — a retired session is exactly the one that batch excludes — so `repoPath` comes
+    /// from the caller.
+    ///
+    /// Skips (rather than waits) when a session move holds the transfer writer, and is dropped
+    /// when production has stopped accepting; both are collected by the archived-worktree
+    /// sweep's catch-up, which is what makes skipping safe rather than a permanent leak.
+    func retireDurabilitySession(_ sessionID: String, repoPath: String) async {
+        let transferSessionID = SessionID(rawValue: sessionID)
+        let capture = await transferClaimAuthority.acquireDurabilityCapture(
+            sessionIDs: [transferSessionID])
+        guard capture.sessionIDs.contains(transferSessionID) else {
+            await transferClaimAuthority.releaseDurabilityCapture(capture)
+            return
+        }
+        // The producing gate, not the plain one: ref deletion isn't an owner-stamping write, but
+        // it is a git transaction that must not outlive `stopSyncServer`.
+        _ = await durabilityRuntimeBox.withProducingRuntime { runtime in
+            await runtime.retireSession(sessionID, repoPath: repoPath)
+        }
+        await transferClaimAuthority.releaseDurabilityCapture(capture)
+    }
 }
 
 private extension HydrangeaDurabilityAnnouncement {
@@ -461,5 +701,20 @@ private extension HydrangeaDurabilityAnnouncement {
         case .head: .hydrangeaHeadAdvanced(head)
         case .lockLedger: .hydrangeaLockLedgerAdvanced(head)
         }
+    }
+}
+
+private extension HydrangeaGCFullModePolicy.Lifecycle {
+    /// The store mirrors the durability inventory's lifecycle vocabulary case for case but cannot
+    /// import it — the store file is shared with a package whose core module has no node
+    /// dependency — so the crossing happens here, by raw value, as that type's doc comment
+    /// prescribes.
+    ///
+    /// A raw value this build cannot map degrades to `.unknown`, which retires nothing, rather
+    /// than to `.active`. The fallback should be unreachable while both enums carry the same three
+    /// cases; it is written down anyway because the failure it prevents — a future lifecycle
+    /// silently reading as active — is a deletion, and deletions do not get a second chance.
+    init(_ lifecycle: HydrangeaRetentionProjectInventory.Lifecycle) {
+        self = HydrangeaGCFullModePolicy.Lifecycle(rawValue: lifecycle.rawValue) ?? .unknown
     }
 }

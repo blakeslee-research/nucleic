@@ -4,24 +4,38 @@ import HydrangeaMesh
 import HydrangeaCore
 
 struct HydrangeaDurabilityEscrowSeam: Sendable {
+    var prepareProjectKeyServiceMigration: (@Sendable () -> Void)?
     var escrow: (@Sendable (HydrangeaCrypto.ProjectKey, UUID) throws -> Void)?
     var recover: (@Sendable (UUID) throws -> HydrangeaCrypto.ProjectKey?)?
 
-    static let live: HydrangeaDurabilityEscrowSeam = {
+    static let live = makeLive(
+        projectKeyServiceActivated: HydrangeaProjectKeyServiceMigration.newServiceActivated)
+
+    static func makeLive(projectKeyServiceActivated: Bool) -> HydrangeaDurabilityEscrowSeam {
         #if canImport(Security)
         return HydrangeaDurabilityEscrowSeam(
+            prepareProjectKeyServiceMigration: projectKeyServiceActivated
+                ? { @Sendable in
+                    Task.detached(priority: .utility) {
+                        HydrangeaKeyEscrow.prepareMigration(activated: true)
+                    }
+                }
+                : nil,
             escrow: { key, uuid in
-                try HydrangeaKeyEscrow.escrow(key, projectUUID: uuid)
+                try HydrangeaKeyEscrow.escrow(
+                    key, projectUUID: uuid, activated: projectKeyServiceActivated)
             },
             recover: { uuid in
-                try HydrangeaKeyEscrow.recover(projectUUID: uuid)
+                try HydrangeaKeyEscrow.recover(
+                    projectUUID: uuid, activated: projectKeyServiceActivated)
             })
         #else
         return .none
         #endif
-    }()
+    }
 
-    static let none = HydrangeaDurabilityEscrowSeam(escrow: nil, recover: nil)
+    static let none = HydrangeaDurabilityEscrowSeam(
+        prepareProjectKeyServiceMigration: nil, escrow: nil, recover: nil)
 }
 
 /// Synchronous identity seam used by owner-stamping core code. The unchecked conformance is
@@ -65,6 +79,10 @@ protocol HydrangeaDurabilityRuntime: AnyObject, Sendable {
         now: Date
     ) async
     func tickSession(_ session: HydrangeaService.SessionInput) async
+    /// Session archive/delete (§7.3 rule 6). `repoPath` is caller-supplied because a retired
+    /// session is by definition absent from `capturableSessions()`, so there is nothing left to
+    /// resolve it from — the same shape as `produceBaseHistoryNow`'s app-supplied inputs.
+    func retireSession(_ sessionID: String, repoPath: String) async
     func activateReplication(transport: HydrangeaSyncCoordinator.PeerTransport)
     func deactivateReplication()
     func reconcile(peers: [String]) async
@@ -91,6 +109,15 @@ protocol HydrangeaDurabilityRuntime: AnyObject, Sendable {
     ) async -> HydrangeaHead?
     func lockFold(projectUUID: UUID) async -> HydrangeaLockFold?
     func storeSnapshot(peers: [String]) async -> HydrangeaStoreSnapshot
+    /// - Parameter fullModePolicy: The Stage-2b capability authorizing a `.full` pass, or nil when
+    ///   the caller cannot vouch for the fleet. Spelled as a required argument rather than a
+    ///   defaulted one on purpose: a conformer or call site that silently omitted it would
+    ///   downgrade an authorized pass to an unauthorized one without anything failing, which is
+    ///   the fail-open shape the store's nil-policy refusal exists to prevent.
+    func collectGarbage(
+        projectUUID: UUID, mode: HydrangeaGCMode, now: Date,
+        fullModePolicy: HydrangeaGCFullModePolicy?
+    ) async -> HydrangeaGCProjectReport
 }
 
 struct HydrangeaDurabilityRuntimeFactory: Sendable {
@@ -131,6 +158,7 @@ actor HydrangeaDurabilityRuntimeBox {
         ownerDeviceID: HydrangeaOwnerDeviceIDProvider
     ) async throws {
         guard runtime == nil else { return }
+        escrow.prepareProjectKeyServiceMigration?()
         runtime = try await factory.makeRuntime(root, escrow, ownerDeviceID)
         self.ownerDeviceID = ownerDeviceID
     }

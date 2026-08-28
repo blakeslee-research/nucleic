@@ -50,6 +50,10 @@ final class PromptPurposeService {
     /// with no agent CLI; the call itself also degrades harmlessly if the CLI is missing).
     private let escalation: (any IntelligenceProviding)?
     private let classificationScope: ClassificationScope
+    /// A trusted caller may already know what the prompt is for (for example, a signed problem-
+    /// report deep link). In that case classification is both wasteful and capable of undoing the
+    /// caller's explicit intent, so this verdict remains authoritative across draft edits.
+    private let purposeOverride: PromptPurpose?
 
     /// Backends this host can actually reach, kept current by the mounting composer before each
     /// classification. The cloud lane only ever runs on a provider the user is already signed in
@@ -83,12 +87,18 @@ final class PromptPurposeService {
         intelligence: any IntelligenceProviding,
         modelClassifier: (any PurposeModelClassifying)? = PurposeMLClassifier.shared,
         escalation: (any IntelligenceProviding)? = DelegatedIntelligenceProvider.agent(),
-        classificationScope: ClassificationScope = .layered
+        classificationScope: ClassificationScope = .layered,
+        purposeOverride: PromptPurpose? = nil
     ) {
         self.intelligence = intelligence
         self.modelClassifier = modelClassifier
         self.escalation = escalation
         self.classificationScope = classificationScope
+        self.purposeOverride = purposeOverride
+        if let purposeOverride {
+            verdict = Self.explicitVerdict(purposeOverride)
+            previewState = .resolved
+        }
     }
 
     /// Registers an immediate text edit, before the composer's debounce. Returns true only when
@@ -97,6 +107,11 @@ final class PromptPurposeService {
     /// avoid waking AFM or the escalation agent.
     @discardableResult
     func prepareDraftChange(_ text: String) -> Bool {
+        if let purposeOverride {
+            verdict = Self.explicitVerdict(purposeOverride)
+            previewState = .resolved
+            return false
+        }
         let normalized = Self.normalize(text)
         guard !normalized.isEmpty else {
             inFlight?.cancel()
@@ -139,6 +154,12 @@ final class PromptPurposeService {
     /// changed. Cheap on cache hits; otherwise kicks off (and publishes) a classification.
     @discardableResult
     func draftChanged(_ text: String) async -> PurposeVerdict? {
+        if let purposeOverride {
+            let result = Self.explicitVerdict(purposeOverride)
+            verdict = result
+            previewState = .resolved
+            return result
+        }
         let normalized = Self.normalize(text)
         guard !normalized.isEmpty else {
             verdict = nil
@@ -194,6 +215,7 @@ final class PromptPurposeService {
 
     /// The verdict to route the send on — never blocks perceptibly (see latency contract).
     func resolveForSend(_ text: String) async -> PurposeVerdict {
+        if let purposeOverride { return Self.explicitVerdict(purposeOverride) }
         let normalized = Self.normalize(text)
         guard !normalized.isEmpty else { return .general }
         if let cached = cache[normalized.hashValue] { return cached }
@@ -213,6 +235,12 @@ final class PromptPurposeService {
     }
 
     // MARK: - Internals
+
+    private static func explicitVerdict(_ purpose: PromptPurpose) -> PurposeVerdict {
+        PurposeVerdict(
+            purpose: purpose, confidence: .high, source: .explicit,
+            reason: "Purpose fixed by a trusted Nucleic entry point")
+    }
 
     /// The layered ladder, as the composer calls it. Kept here so the app tests can pin the
     /// acceptance/fallback contract without loading Core ML or waiting through the debounce.

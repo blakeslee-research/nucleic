@@ -20,6 +20,7 @@ import {
   verifyToken,
 } from "./relayToken";
 import { authedHostRoom, enrollChallenge, enrollComplete } from "./relayEnroll";
+import { handleSessionReport, handleSessionReportDownload } from "./sessionReports";
 
 export { Room } from "./room";
 
@@ -31,6 +32,12 @@ export default {
     if (request.method === "GET" && pathname === "/health") return new Response("ok\n");
 
     if (pathname === "/v1/heartbeat") return method(request, "POST", () => handleHeartbeat(request, env));
+    if (pathname === "/v1/session-report")
+      return method(request, "POST", () => handleSessionReport(request, env));
+    if (pathname.startsWith("/v1/session-report/")) {
+      const reportID = pathname.slice("/v1/session-report/".length);
+      return method(request, "GET", () => handleSessionReportDownload(request, env, reportID));
+    }
 
     // --- relay ---
     if (pathname === "/relay") return handleRelay(request, env, url);

@@ -21,17 +21,21 @@ public final class HydrangeaService {
 
     public struct ProjectInput: Codable, Sendable, Equatable {
         public let uuid: UUID
+        public let displayName: String
         public let rootPath: String
         public let defaultBranch: String
 
-        public init(uuid: UUID, rootPath: String, defaultBranch: String) {
+        public init(
+            uuid: UUID, displayName: String, rootPath: String, defaultBranch: String
+        ) {
             self.uuid = uuid
+            self.displayName = displayName
             self.rootPath = rootPath
             self.defaultBranch = defaultBranch
         }
 
         private enum CodingKeys: String, CodingKey {
-            case uuid, rootPath, defaultBranch
+            case uuid, displayName, rootPath, defaultBranch
         }
     }
 
@@ -201,6 +205,11 @@ public final class HydrangeaService {
         cadences[sessionID] ?? HydrangeaCadence(configuredBaseInterval: snapshotInterval)
     }
 
+    /// Is this session still *in* the cadence wheel? `cadence(for:)` synthesizes an entry on
+    /// demand and so can never answer that; retirement's whole point is that the entry goes away
+    /// and stays away. Read-only, and read by nothing in production.
+    func hasCadenceEntry(sessionID: String) -> Bool { cadences[sessionID] != nil }
+
     /// A turn boundary / user input / file event for `sessionID` — reset its cadence so the
     /// next `tick` captures immediately (D8: turn boundaries always snapshot).
     public func noteActivity(sessionID: String) {
@@ -272,6 +281,21 @@ public final class HydrangeaService {
     }
 
     private func produce(for session: SessionInput) async {
+        // Retire baseline for the whole pass, taken here rather than inside `snapshotWorktree`.
+        // Everything between this line and that call suspends — project-ref resolution, the
+        // origin-safe walk, and the session-branch history capture, which packs and shards and so
+        // can run for a long time. A retire landing in that stretch would be *already reflected*
+        // in a baseline read at `snapshotWorktree`'s own entry, so the capture would sail past
+        // every epoch check and re-anchor a chat being put away. Reading it at the pass's entry
+        // makes those windows abort instead.
+        //
+        // ACCEPTED RESIDUE: a retire that completes entirely between the caller's
+        // capturable-sessions query and this read still looks like "no retire" to this pass — the
+        // one-pass straggler §7.4 accepts, since excluding it needs per-session mutual exclusion
+        // between produce and retire. Its refs are collected by the archived-worktree sweep; note
+        // that the sweep's per-launch set means a session the sweep already retired *this* launch
+        // is not re-swept until the next one, so the residue can persist until then.
+        let retireBaseline = await snapshotter.currentRetireEpoch(sessionID: session.sessionID)
         let ref = await projectRef(for: session.project)
         let context = HydrangeaSnapshotter.SessionContext(
             sessionID: session.sessionID, worktreePath: session.worktreePath,
@@ -294,9 +318,23 @@ public final class HydrangeaService {
         }
 
         var cadence = cadence(for: session.sessionID)
-        switch (try? await snapshotter.snapshotWorktree(context)) ?? .clean {
+        // The worktree capture now runs inside the §10 Stage-2a checkpoint transaction: a pass that
+        // owes a checkpoint adopts the retention ledger first, cuts a parentless manifest, and
+        // commits the new head together with the root it severs — or throws. That throw lands here,
+        // deliberately as a no-op tick with ordinary backoff, exactly like the git failures this
+        // `try?` has always absorbed: nothing was announced, no head moved, and the chain is
+        // untouched, which is the guarantee that matters. It is not promoted to `recordActivity` —
+        // a project whose ledger is durably unreadable would then spin the producer hot instead of
+        // ticking quietly past it, and there is nothing for it to come back fast *for*.
+        let worktreeOutcome =
+            (try? await snapshotter.snapshotWorktree(context, expectedEpoch: retireBaseline))
+            ?? .clean
+        switch worktreeOutcome {
         case .snapshotted:
             cadence.recordSnapshot()
+            // Reads the head back from the store, so whatever retention the capture attached to it
+            // — an advertised root set carried forward, or a checkpoint's declaration — is what
+            // gossips, with no second source of truth to drift from.
             await announceHead(
                 stream: .worktreeSnapshot, sessionID: session.sessionID,
                 project: session.project.uuid)
@@ -304,6 +342,15 @@ public final class HydrangeaService {
             cadence.recordNoOp()
         case .abortedTipMoved:
             cadence.recordActivity()  // a ship raced us — come back hot
+        case .abortedSessionRetired:
+            // A pure no-op for scheduling state, which means returning rather than falling
+            // through: `retireSession` ran while this pass was in flight and has already cleared
+            // this session's `cadences` and `lastTicked` entries, so *any* write below — even the
+            // backoff a no-op would normally record — puts the retired session straight back in
+            // the wheel, where nothing will ever remove it again. The transcript capture below is
+            // skipped for the same reason: it would persist a fresh manifest and announce a head
+            // for a chat being put away.
+            return
         }
         cadences[session.sessionID] = cadence
 
@@ -372,6 +419,31 @@ public final class HydrangeaService {
         let key = HydrangeaStreamKey(
             projectUUID: session.project.uuid, stream: .history, sessionID: session.sessionID)
         return await store.heads(projectUUID: session.project.uuid)[key]
+    }
+
+    /// Retire a session's producer state, on archive or delete (§7.3 rule 6). Forgets its
+    /// cadence and drops the hidden anchor refs and scratch index, so the repo's own `git gc`
+    /// can reclaim the snapshot objects it has been pinning — for every session that ever
+    /// snapshotted, forever, including ones whose worktree the archived-worktree sweep long ago
+    /// reclaimed (`refs/nucleic/*` are shared refs and survive `git worktree remove`).
+    ///
+    /// Loses no snapshots: the authoritative copies are in the shard store, and restore replays
+    /// chains from there without ever resolving an anchor ref. Best-effort, non-throwing and
+    /// idempotent, because the callers are teardown paths that must not fail on it — archive
+    /// must never fail because ref deletion did.
+    ///
+    /// `repoPath` is caller-supplied: a retired session is by definition gone from the
+    /// capturable batch, so there is nothing left to resolve it from. Pass the session worktree
+    /// while it exists (which also reclaims its scratch index), else the project root.
+    ///
+    /// Dropping the cadence matters as much as the refs: `cadences` and `lastTicked` are keyed
+    /// by raw session ID and otherwise never pruned, so without this they'd accumulate an entry
+    /// per retired session for the life of the process. It also means an un-archived session
+    /// resumes at the base interval rather than inheriting the backoff it was put away with.
+    public func retireSession(_ sessionID: String, repoPath: String) async {
+        cadences[sessionID] = nil
+        lastTicked[sessionID] = nil
+        await snapshotter.dropAnchorRefs(sessionID: sessionID, repoPath: repoPath)
     }
 
     // MARK: - Lock ledger (§17.2–17.5)
@@ -591,6 +663,25 @@ public final class HydrangeaService {
                 return HydrangeaStoreSnapshot.BlockedProject(uuid: uuid, reason: reason)
             }.sorted { $0.uuid.uuidString < $1.uuid.uuidString },
             peers: peerRows.sorted { $0.deviceID < $1.deviceID })
+    }
+
+    /// One production project pass. Lifecycle rows select the project in the node; `fullModePolicy`
+    /// carries the Stage-2b capability that authorizes retirement, and is forwarded verbatim —
+    /// this seam decides nothing, so a `.full` pass with a nil policy reaches the store's refusal
+    /// rather than being quietly downgraded here.
+    ///
+    /// `HydrangeaRetention()` stays a default: the planner ignores its first three fields in every
+    /// mode (K and lifecycle come from the policy), and only its age floors still apply.
+    public func collectGarbage(
+        projectUUID: UUID, mode: HydrangeaGCMode, now: Date,
+        fullModePolicy: HydrangeaGCFullModePolicy? = nil
+    ) async -> HydrangeaGCProjectReport {
+        await store.collectGarbage(
+            project: projectUUID,
+            policy: HydrangeaRetention(),
+            mode: mode,
+            now: now,
+            fullModePolicy: fullModePolicy)
     }
 
     // MARK: - Serving (the SyncHostBridge surface)

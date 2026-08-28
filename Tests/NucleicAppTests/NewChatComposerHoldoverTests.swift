@@ -64,6 +64,20 @@ struct NewChatComposerHoldoverTests {
         #expect(holdover.resume() == nil)
     }
 
+    @Test func trustedRoutingSeedSurvivesAnAccidentalDismissal() {
+        let (holdover, _) = makeHoldover()
+        holdover.update(
+            text: "Investigate this report",
+            attachments: [attachment("report.json")],
+            purposeOverride: .debugging,
+            intelligenceLevelOverride: .deep)
+        holdover.beginHold()
+
+        let resumed = holdover.resume()
+        #expect(resumed?.purposeOverride == .debugging)
+        #expect(resumed?.intelligenceLevelOverride == .deep)
+    }
+
     @Test func anEmptyComposerHoldsNothing() {
         let (holdover, _) = makeHoldover()
         holdover.update(text: "   \n ", attachments: [])

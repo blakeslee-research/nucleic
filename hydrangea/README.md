@@ -29,10 +29,12 @@ is specified in [`docs/HYDRANGEA_SDK_DESIGN.md`](docs/HYDRANGEA_SDK_DESIGN.md).
 | `HydrangeaCore` | The durability and locking engine: `HydrangeaService`, `HydrangeaCrypto`, `HydrangeaShardStore`, `HydrangeaManifest`, `HydrangeaPayload`, `HydrangeaPlacement`, `HydrangeaSnapshotter`, `HydrangeaRestore`, `HydrangeaSyncCoordinator`, `HydrangeaCadence`, `HydrangeaKeyCustody`, `HydrangeaLockManager`, `HydrangeaLockLedger`, `HydrangeaLockFence`, plus the Support shims that stand in for monorepo-only facilities. |
 | `HydrangeaContinuity` | Mesh dispatch queue and session mirror. |
 | `HydrangeaNode` | The daemon-ready public facade. Checkpoint 2a defines its Codable configuration, transport, pairing, diagnostics, error, event, and host-delegate contract; server lifecycle behavior lands in the following work orders. |
+| `HydrangeaRemoteProjection` | The remote transcript projection and its flat render-diff ABI (`TranscriptProjectionABI`): pure Foundation + `HydrangeaProtocol` model folding with no UI framework. Positioned here ahead of Phase 13; the monorepo's `NucleicRemoteProjection` target stays live and unchanged, and the convergence gate maps both copies. |
 | `HydrangeaProtocolTests` | Wire-layer tests, including the golden ABI corpus under `fixtures/protocol-abi/v1`. That corpus is **byte-frozen**: it exists to catch accidental wire changes, so never regenerate it casually — a regenerated fixture that "fixes" a failing test has usually just erased the evidence of a mesh-splitting change. |
 | `HydrangeaCoreTests` | Durability and locking tests. |
 | `HydrangeaMeshTests` | Portable mesh, host, pairing, transport, intelligence-queue, cast/dispatch, and mesh-to-durability wire-loopback tests duplicated from the monorepo. |
 | `HydrangeaNodeTests` | Public-contract coding fixtures plus deterministic server/client lifecycle, pairing, and correlated-request race gates. |
+| `HydrangeaRemoteProjectionTests` | Incremental-vs-batch projection prefix-equivalence, display-row grouping, and tool-presentation suites. |
 
 ## Building & testing
 
@@ -41,10 +43,15 @@ is specified in [`docs/HYDRANGEA_SDK_DESIGN.md`](docs/HYDRANGEA_SDK_DESIGN.md).
 - `swift package resolve`, `swift build`, `swift test`
 - Historical extraction baseline: 432 tests in 46 suites (348 tests / 36 suites in
   `HydrangeaProtocolTests`; 84 tests / 10 suites in `HydrangeaCoreTests`).
-- Current verified baseline (2026-08-22): **826 tests in 100 suites**, green on Linux —
+- Current verified baseline (2026-08-25): **957 tests in 104 suites**, green on Linux. The
+  `HydrangeaRemoteProjection` slice contributes 47 tests in 3 suites
+  (`IncrementalProjectionEquivalenceTests` 23, `ToolPresentationTests` 14,
+  `TranscriptDisplayRowsTests` 10); the remaining 910 tests in 101 suites are the pre-existing
+  targets. The older per-target split (2026-08-22, at 826 tests in 100 suites) was
   `HydrangeaProtocolTests` 353/36, `HydrangeaMeshTests` 146/16, `HydrangeaNodeTests` 136/24,
   `HydrangeaCoreTests` 99/10, `HydrangeaTransferTests` 40/4, `HydrangeaMirrorTests` 28/3,
-  `HydrangeaContinuityTests` 24/7.
+  `HydrangeaContinuityTests` 24/7; those per-target counts have since drifted and the test run
+  is authoritative.
 - Suggested CI command, per monorepo convention: `swift test --disable-automatic-resolution`
 - `Package.resolved` is deliberately committed so that child-repository CI uses a pinned resolution.
 - The **`git` executable is a runtime requirement**: snapshot and restore shell out to `git`.
@@ -135,6 +142,8 @@ persistence protocols such as `MeshDispatchPersisting`.
 | `Tests/HydrangeaProtocolTests`, `Tests/HydrangeaCoreTests` | `Tests/NucleicProtocolTests`, `Tests/NucleicHydrangeaTests` |
 | `Tests/HydrangeaMeshTests` | The portable files listed in the HydrangeaMeshTests provenance table below, duplicated from `Tests/NucleicCoreTests` |
 | `Tests/HydrangeaNodeTests` | `Tests/NucleicHydrangeaTests/Node/` |
+| `Sources/HydrangeaRemoteProjection` | The five SPM-target sources of `ios/NucleicRemote/NucleicRemote/Views/Transcript/` (the folder's ten SwiftUI cards stay app-side) |
+| `Tests/HydrangeaRemoteProjectionTests` | `Tests/NucleicRemoteProjectionTests/` |
 | `fixtures/` | `fixtures/protocol-abi` |
 | `docs/` | `docs/` |
 

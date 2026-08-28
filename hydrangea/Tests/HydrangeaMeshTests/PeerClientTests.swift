@@ -296,6 +296,63 @@ import HydrangeaProtocol
         await a.host.stop()
     }
 
+    /// Fleet-gate ingestion, dial side (SDK design §7.1.1, §7.4 steps 2/5). The host's `Welcome`
+    /// carries the capability and the dialing Mac must write it to the **durable** row, because
+    /// the gate asks whether a device *has been seen* advertising a v2 opener. A readout that
+    /// only held while the peer was connected would answer a different and useless question —
+    /// a Mac that is off today is exactly the one whose shards would be stranded.
+    @Test func outboundWelcomeRecordsPeerWireObservation() async throws {
+        let bridge = FakeSyncBridge(
+            capabilities: WireCapabilities(
+                canModifyToolInput: true, allowAlwaysScopes: [], canOpenSealedV2: true,
+                canRestoreHydrangeaRetainedRootsV1: true),
+            releaseChannel: .canary,
+            localAddresses: PeerAddresses(lanHint: "mac-a.local:41000"))
+        let a = try await HostEnd(bridge: bridge)
+        let dialer = LoopbackPeerDialer()
+        dialer.route(host: "mac-a.local", to: a.listener)
+        let (b, _, bStore) = makePeerClient(dialer: dialer)
+        _ = await b.start()
+        try await b.pair(with: (await a.host.beginPairing(
+            lanHost: "mac-a.local", lanPort: 41000)).qrString())
+
+        let pinned = await poll {
+            (await bStore.all()).filter { $0.wireObservation?.canOpenSealedV2At != nil }
+        }
+        let observation = try #require(pinned.first?.wireObservation)
+        #expect(observation.lastAdvertisedCanOpenSealedV2)
+        #expect(observation.maxDecodableWireDialect == SyncProtocol.version)
+        // Ceiling and selection are deliberately separate fields: this run negotiates the legacy
+        // dialect while the host can decode v2, and collapsing them would report the fleet as
+        // v1-only forever — the exact reading §7.4 step 2 needs to be able to disprove.
+        #expect(observation.negotiatedWireDialect == SyncProtocol.defaultOutboundVersion)
+        #expect(observation.channel == .canary)
+        // The retention capability rides the same `Welcome` and lands in the same durable row by
+        // the same sticky rule — the dial side's mirror of the accept side's `Hello` ingestion.
+        #expect(observation.canRestoreHydrangeaRetainedRootsV1At != nil)
+        #expect(observation.lastAdvertisedCanRestoreHydrangeaRetainedRootsV1)
+
+        await b.stop()
+        await a.host.stop()
+    }
+
+    /// Truthful advertisement, dial side. A Mac/cloud build links the retained-root machinery, so
+    /// every `Hello` it sends says so — and it is stated *here*, in the overlay, rather than on
+    /// the protocol type's memberwise default, because the default has to stay honest-`false` for
+    /// the protocol-only clients (iOS, `nucleic-smoke`) that link no restore path at all.
+    ///
+    /// Both halves matter and neither is observable from the other: default the field `true` and
+    /// a phone lies about honoring pinned restore roots, which is the direction with no undo;
+    /// forget it here and a host that does honor them reads as regressed.
+    @Test func dialClientCapsAdvertiseRetainedRootRestore() {
+        let config = PeerClient.Config(deviceID: "mac-b", deviceLabel: "Mac B")
+        #expect(config.clientCaps.canRestoreHydrangeaRetainedRootsV1)
+        #expect(config.clientCaps.canOpenSealedV2)
+
+        // The shape a protocol-only client builds — no overlay, no restore path, honest `false`.
+        #expect(WireClientCapabilities(mesh: 1).canRestoreHydrangeaRetainedRootsV1 == false)
+    }
+
     /// `listPeers` is sent only when the welcome advertised `canListPeers` — the capability
     /// gate that keeps a new verb off old hosts.
     @Test func listPeersFollowsTheAdvertisedCapability() async throws {

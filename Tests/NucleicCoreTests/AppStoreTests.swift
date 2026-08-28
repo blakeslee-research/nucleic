@@ -681,12 +681,14 @@ struct AppStoreTests {
         #expect(store.summaries.first { $0.id == supervisor }?.workerApprovalCount == 0)
     }
 
-    /// A worker can need the user without owning a pending approval card — here, a turn that ran
-    /// out of room while asking the user to choose between two approaches. That state must roll up
-    /// too, including the same deferred alarm edge while disposition classification is still
-    /// unsettled. (The worker's ending is deliberately *not* clean: a worker that returns cleanly
+    /// A worker that merely stops between turns — here, a turn that ran out of room while asking
+    /// the user to choose between two approaches — must NOT light its supervisor's row. The user
+    /// has no way to answer it: a worker chat has no composer and the question was never routed
+    /// into an approval card, so "Worker Needs You" would be a block with no resolution behind it
+    /// (the stuck-worker bug). Only its supervisor's *agent* can continue it, via `nucleic_supervise`
+    /// or a re-bind. (The worker's ending is deliberately *not* clean: a worker that returns cleanly
     /// is Done by design, so it can never be the subject of this rollup — see the backend below.)
-    @Test func supervisorRowRollsUpEveryWorkerAttentionState() async throws {
+    @Test func supervisorRowIgnoresWorkerStoppedBetweenTurns() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
         let now: @Sendable () -> Date = { Date(timeIntervalSince1970: 1_700_000_000) }
@@ -737,23 +739,20 @@ struct AppStoreTests {
 
         await waitFor {
             store.summaries.first { $0.id == worker }?.disposition == .awaitingInput
-                && store.summaries.first { $0.id == supervisor }?.workerAttentionCount == 1
         }
-        let blocked = try #require(store.summaries.first { $0.id == supervisor })
-        #expect(blocked.pendingApprovalCount == 0)
-        #expect(blocked.workerApprovalCount == 0)
-        #expect(blocked.needsAttention)
-        #expect(blocked.statusLabel == "Worker Needs You")
-        #expect(alarmEdges.get().contains(true))
+        let quiet = try #require(store.summaries.first { $0.id == supervisor })
+        #expect(quiet.pendingApprovalCount == 0)
+        #expect(quiet.workerApprovalCount == 0)
+        #expect(quiet.workerAttentionCount == 0)
+        #expect(quiet.needsAttention == false)
+        #expect(quiet.statusLabel != "Worker Needs You")
+        // …and no audible cue was raised for a block the user can't reach.
+        #expect(alarmEdges.get().contains(true) == false)
 
-        // Settling the child clears the same parent row and alarm edge; the hidden worker never
-        // owns a separate audible cue.
+        // Settling the child changes nothing on the parent row: it was never lit.
         await store.markSessionDone(worker)
-        await waitFor {
-            store.summaries.first { $0.id == supervisor }?.workerAttentionCount == 0
-        }
+        #expect(store.summaries.first { $0.id == supervisor }?.workerAttentionCount == 0)
         #expect(store.summaries.first { $0.id == supervisor }?.needsAttention == false)
-        #expect(alarmEdges.get().last == false)
     }
 
     /// The observer must be attached to the controller's fan-out *before* the opening turn

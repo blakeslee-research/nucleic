@@ -887,6 +887,65 @@ public actor NvrsionTrunk {
         return DiffStat(filesChanged: mine.count, added: added, removed: removed)
     }
 
+    /// The complete unshipped patch attributed to one chat. This is the full-fidelity analogue of
+    /// ``sessionDiffStat`` used by an explicit diagnostic report: it applies the identical
+    /// latest-author selection, but retains file records and patch text for the receiving agent.
+    /// It reads refs only and never touches the shared trunk checkout or index.
+    public func sessionDiff(
+        root: String, trunkBranch: String, base: String, session: SessionID
+    ) async throws -> Diff {
+        let exists = try await git.run(
+            ["rev-parse", "--verify", "--quiet", "\(trunkBranch)^{commit}"], in: root)
+        guard exists.ok else { return Diff(stat: .empty, files: [], patch: "") }
+
+        let names = try await git.checked(
+            ["diff", "--name-only", "--no-renames", base, trunkBranch], in: root)
+        let unshipped = names.split(separator: "\n").map(String.init).filter { !$0.isEmpty }
+        guard !unshipped.isEmpty else { return Diff(stat: .empty, files: [], patch: "") }
+
+        var mine: [String] = []
+        for path in unshipped {
+            let owner = try await git.checked(
+                ["log", "-1",
+                 "--format=%(trailers:key=Nucleic-Session,valueonly,separator=%x2C)",
+                 trunkBranch, "--", path],
+                in: root)
+            let owners = owner.split(separator: ",").map {
+                $0.trimmingCharacters(in: .whitespaces)
+            }
+            if owners.contains(session.rawValue) { mine.append(path) }
+        }
+        guard !mine.isEmpty else { return Diff(stat: .empty, files: [], patch: "") }
+
+        let numstat = try await git.checked(
+            ["diff", "--numstat", "--no-renames", base, trunkBranch, "--"] + mine,
+            in: root)
+        let counts = GitWorktreeManager.parseNumstat(numstat)
+        let nameStatus = try await git.checked(
+            ["-c", "core.quotePath=false", "diff", "--name-status", "--no-renames",
+             base, trunkBranch, "--"] + mine,
+            in: root)
+        let files = GitWorktreeManager.parseNameStatus(nameStatus).map { entry in
+            let count = counts[entry.path] ?? (0, 0)
+            return FileDiff(
+                path: entry.path,
+                oldPath: entry.oldPath,
+                status: entry.status,
+                added: count.added,
+                removed: count.removed)
+        }.sorted { $0.path < $1.path }
+        let patch = try await git.checked(
+            ["diff", "--no-renames", base, trunkBranch, "--"] + mine,
+            in: root)
+        return Diff(
+            stat: DiffStat(
+                filesChanged: files.count,
+                added: files.reduce(0) { $0 + $1.added },
+                removed: files.reduce(0) { $0 + $1.removed }),
+            files: files,
+            patch: patch)
+    }
+
     // MARK: Pre-land hook (NVRSION §5)
 
     /// How long a pre-land hook may run before it's killed and the edit rejected.

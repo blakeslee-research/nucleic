@@ -49,7 +49,8 @@ public actor HydrangeaNode {
     let delegates: Delegates
     let serverDependencies: HydrangeaNodeServerDependencies
     let persistenceCoordinator: HydrangeaPersistenceCoordinator
-    let eventsContinuation: AsyncStream<Event>.Continuation
+    let eventsContinuation: HydrangeaNodeEventContinuation
+    let diagnosticsLog: HydrangeaNodeDiagnosticsLog
     let durabilityRuntimeBox: HydrangeaDurabilityRuntimeBox
     let durabilityAnnouncementIngress: HydrangeaDurabilityAnnouncementIngress
     let transferClaimAuthority: HydrangeaTransferClaimAuthority
@@ -106,6 +107,10 @@ public actor HydrangeaNode {
     /// remote session's origin. nil until then, which the lock routing reads as "fail closed".
     var lockAuthority: HydrangeaLockAuthority?
     var handledDurabilityAnnouncements: Set<HydrangeaDurabilityAnnouncementKey> = []
+    static let garbageCollectionInterval: TimeInterval = 3600
+    static let garbageCollectionInitialDelay: TimeInterval = 5 * 60
+    static let garbageCollectionJitterWindow: UInt64 = 5 * 60
+    var garbageCollectionState = HydrangeaGarbageCollectionScheduleState()
 
     var diagnosticState: HydrangeaServerState = .off
     var diagnosticActiveTransports: Set<ListenerTransport> = []
@@ -147,6 +152,7 @@ public actor HydrangeaNode {
         // closure-backed source or `Empty…` keeps running untouched.
         let dependencies = serverDependencies.withNodeOwnedTransferMirrorSource()
         let eventChannel = AsyncStream<Event>.makeStream()
+        let diagnosticsLog = HydrangeaNodeDiagnosticsLog()
         let durabilityRuntimeBox = HydrangeaDurabilityRuntimeBox()
         let durabilityAnnouncementIngress = HydrangeaDurabilityAnnouncementIngress()
         let transferClaimAuthority = HydrangeaTransferClaimAuthority()
@@ -170,17 +176,25 @@ public actor HydrangeaNode {
         self.delegates = delegates
         self.serverDependencies = dependencies
         self.persistenceCoordinator = persistenceCoordinator
+        self.diagnosticsLog = diagnosticsLog
         self.diagnostics = HydrangeaDiagnostics(
             initialSnapshot: initialDiagnostics,
             initialClientSnapshot: initialClientDiagnostics,
             initialDurabilitySnapshot: initialDurabilityDiagnostics,
+            initialGarbageCollectionSnapshot: HydrangeaGarbageCollectionDiagnostics(
+                mode: dependencies.garbageCollectionMode,
+                intervalSeconds: Self.garbageCollectionInterval),
             durabilityRuntimeBox: durabilityRuntimeBox,
             persistenceCoordinator: persistenceCoordinator,
             dispatchStore: delegates.dispatch?.dispatchStore,
             sessionDiagnosticsProvider:
-                delegates.dispatch as? any HydrangeaSessionDiagnosticsProviding)
+                delegates.dispatch as? any HydrangeaSessionDiagnosticsProviding,
+            hostObservation: delegates.hostObservation)
         self.events = eventChannel.stream
-        self.eventsContinuation = eventChannel.continuation
+        self.eventsContinuation = HydrangeaNodeEventContinuation(
+            downstream: eventChannel.continuation,
+            diagnosticsLog: diagnosticsLog,
+            now: dependencies.clock.now)
         self.durabilityRuntimeBox = durabilityRuntimeBox
         self.durabilityAnnouncementIngress = durabilityAnnouncementIngress
         self.transferClaimAuthority = transferClaimAuthority
@@ -198,6 +212,38 @@ public actor HydrangeaNode {
             now: dependencies.clock.now))
         self.durabilityPort = HydrangeaNodeDurabilityPort(
             runtimeBox: durabilityRuntimeBox)
+        self.diagnostics.installNodeProvider(
+            projectName: { [durability = delegates.durability] projectUUID in
+                let projects = await durability.projectInputs()
+                return projects.first { $0.uuid == projectUUID }?.displayName
+            },
+            diagnosticsLog: diagnosticsLog)
+        self.installLiveDiagnosticsProvider {
+            [transferPersistence = dependencies.transferPersistence] in
+            let locks = (try? await transferPersistence.allActiveTransfers()) ?? []
+            return locks.compactMap { lock in
+                guard let direction = TransferDiagnostic.Direction(
+                        rawValue: lock.direction.rawValue),
+                      let status = TransferDiagnostic.Status(rawValue: lock.state.rawValue)
+                else { return nil }
+                return TransferDiagnostic(
+                    transferID: lock.transferID,
+                    sessionID: lock.sessionID,
+                    direction: direction,
+                    peerDeviceID: lock.peerDeviceID,
+                    status: status,
+                    createdAt: lock.createdAt,
+                    updatedAt: lock.updatedAt)
+            }
+        }
+    }
+
+    nonisolated static var transferDiagnosticDirectionSourceRawValues: Set<String> {
+        Set(TransferDirection.allCases.map(\.rawValue))
+    }
+
+    nonisolated static var transferDiagnosticStatusSourceRawValues: Set<String> {
+        Set(SessionTransferState.allCases.map(\.rawValue))
     }
 
     /// Idempotent and single-flight. Failures are reported through diagnostics.
@@ -309,6 +355,27 @@ public actor HydrangeaNode {
         if desiredRunning {
             await reconcileServerIfNeeded()
         }
+    }
+}
+
+struct HydrangeaNodeEventContinuation: Sendable {
+    private let downstream: AsyncStream<HydrangeaNode.Event>.Continuation
+    private let diagnosticsLog: HydrangeaNodeDiagnosticsLog
+    private let now: @Sendable () -> Date
+
+    init(
+        downstream: AsyncStream<HydrangeaNode.Event>.Continuation,
+        diagnosticsLog: HydrangeaNodeDiagnosticsLog,
+        now: @escaping @Sendable () -> Date
+    ) {
+        self.downstream = downstream
+        self.diagnosticsLog = diagnosticsLog
+        self.now = now
+    }
+
+    func yield(_ event: HydrangeaNode.Event) {
+        diagnosticsLog.append(event, at: now())
+        downstream.yield(event)
     }
 }
 

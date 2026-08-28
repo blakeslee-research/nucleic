@@ -49,6 +49,147 @@ public struct PeerCapabilities: Sendable, Codable, Equatable, Hashable {
     }
 }
 
+/// What a peer's handshakes have said about its Hydrangea wire readiness (SDK design §7.1.1,
+/// §7.4 steps 2/5), recorded durably per paired device so the fleet gate survives a restart and
+/// still counts a device that is currently offline — which is the whole point, since the device
+/// most likely to be missed is the one that has been in a drawer for a month.
+///
+/// Learned **first-hand from a handshake only** and deliberately *not* gossiped. Gossip would let
+/// one Mac answer the fleet question for peers it never dialed, but it means trusting a third
+/// party's report about another device's crypto readiness — and the raise it gates is irreversible
+/// in effect, so a second-hand claim is not evidence.
+public struct PeerWireObservation: Sendable, Codable, Equatable, Hashable {
+    /// When this peer was most recently seen advertising `canOpenSealedV2`. **Sticky**: advanced on
+    /// every affirmative observation and never cleared, because §7.1.1 asks whether a device "has
+    /// been *seen* advertising" — the historical reading, which is the one whose rationale is
+    /// written down and the one that keeps a long-offline Mac counted. A timestamp rather than a
+    /// flag so the UI can say "last confirmed 3 days ago" instead of showing a bare green light.
+    /// `nil` ⇒ never seen.
+    public var canOpenSealedV2At: Date?
+    /// The most recent observation, affirmative or not. Not redundant with the timestamp: a peer
+    /// that rolls back to a build with no v2 opener stops advertising, and because the sticky date
+    /// deliberately does not erase that history this is the only regression signal — so
+    /// confirmed-then-regressed stays visibly distinct from confirmed.
+    public var lastAdvertisedCanOpenSealedV2: Bool
+    /// When this peer was most recently seen advertising `canRestoreHydrangeaRetainedRootsV1`.
+    /// **Sticky** on exactly the `canOpenSealedV2At` model, and for the same reason: the question a
+    /// retention gate asks is whether a device has been *seen* able to honor a pinned restore root,
+    /// and the device most likely to be missed is the one that has been in a drawer for a month.
+    /// `nil` ⇒ never seen.
+    public var canRestoreHydrangeaRetainedRootsV1At: Date?
+    /// The most recent advertisement of that capability, affirmative or not — the regression signal
+    /// the sticky date deliberately cannot give, mirroring `lastAdvertisedCanOpenSealedV2`.
+    public var lastAdvertisedCanRestoreHydrangeaRetainedRootsV1: Bool
+    /// The decode ceiling the peer advertised. Never `nil` after any handshake, since an absent
+    /// wire key decodes to `1` at ingestion — so `nil` means only "no handshake since this field
+    /// shipped", which is deliberately distinct from "observed as v1-only".
+    public var maxDecodableWireDialect: Int?
+    /// The dialect the peer's last connection actually *selected*, as opposed to the ceiling it
+    /// could decode. `nil` ⇒ not recorded.
+    public var negotiatedWireDialect: Int?
+    /// The peer's release channel, because §7.6 measures the floor per channel.
+    public var channel: ReleaseChannel?
+    /// When this record was last written.
+    public var observedAt: Date?
+
+    public init(
+        canOpenSealedV2At: Date? = nil,
+        lastAdvertisedCanOpenSealedV2: Bool = false,
+        canRestoreHydrangeaRetainedRootsV1At: Date? = nil,
+        lastAdvertisedCanRestoreHydrangeaRetainedRootsV1: Bool = false,
+        maxDecodableWireDialect: Int? = nil,
+        negotiatedWireDialect: Int? = nil,
+        channel: ReleaseChannel? = nil,
+        observedAt: Date? = nil
+    ) {
+        self.canOpenSealedV2At = canOpenSealedV2At
+        self.lastAdvertisedCanOpenSealedV2 = lastAdvertisedCanOpenSealedV2
+        self.canRestoreHydrangeaRetainedRootsV1At = canRestoreHydrangeaRetainedRootsV1At
+        self.lastAdvertisedCanRestoreHydrangeaRetainedRootsV1 =
+            lastAdvertisedCanRestoreHydrangeaRetainedRootsV1
+        self.maxDecodableWireDialect = maxDecodableWireDialect
+        self.negotiatedWireDialect = negotiatedWireDialect
+        self.channel = channel
+        self.observedAt = observedAt
+    }
+
+    /// Fold a fresh handshake observation onto this record. This is the **single** place the
+    /// sticky/advance rules live, and both ingestion sides (the inbound `Hello` path and the
+    /// outbound `Welcome` path) call it — two independently written merge rules on two sides of the
+    /// wire is precisely how a fleet gate ends up reporting different answers on different Macs.
+    ///
+    /// The sticky dates (`canOpenSealedV2At`, `canRestoreHydrangeaRetainedRootsV1At`) only ever
+    /// move forward; every other field takes the incoming value when present and otherwise keeps
+    /// what it had, so a partial observation never erases a known fact. A **demonstrably older**
+    /// observation is dropped for the live fields — see below.
+    public mutating func merge(_ observed: PeerWireObservation) {
+        let affirmedAt = observed.lastAdvertisedCanOpenSealedV2
+            ? (observed.canOpenSealedV2At ?? observed.observedAt)
+            : observed.canOpenSealedV2At
+        if let affirmedAt, affirmedAt > (canOpenSealedV2At ?? .distantPast) {
+            canOpenSealedV2At = affirmedAt
+        }
+        // Same rule, same reasons, for the retained-restore-roots capability.
+        let restoreAffirmedAt = observed.lastAdvertisedCanRestoreHydrangeaRetainedRootsV1
+            ? (observed.canRestoreHydrangeaRetainedRootsV1At ?? observed.observedAt)
+            : observed.canRestoreHydrangeaRetainedRootsV1At
+        if let restoreAffirmedAt,
+            restoreAffirmedAt > (canRestoreHydrangeaRetainedRootsV1At ?? .distantPast)
+        {
+            canRestoreHydrangeaRetainedRootsV1At = restoreAffirmedAt
+        }
+        // The remaining fields describe the peer *now*, so only a newer observation may rewrite
+        // them. Two ingestion paths write this record — the inbound `Hello` and the outbound
+        // `Welcome` — and a reconnect can land them out of order; without this guard a
+        // late-delivered older handshake rewinds `lastAdvertisedCanOpenSealedV2` to `false` and
+        // flaps a healthy peer into the gate's `regressed` list, which reads as a fleet moving
+        // backwards when nothing moved at all. An observation carrying no `observedAt` is not
+        // evidence of age and still applies; a tie is last-writer-wins. The sticky advance above
+        // stays unconditional, because it only ever moves forward on its own terms.
+        if let incoming = observed.observedAt, let recorded = observedAt, incoming < recorded {
+            return
+        }
+        lastAdvertisedCanOpenSealedV2 = observed.lastAdvertisedCanOpenSealedV2
+        lastAdvertisedCanRestoreHydrangeaRetainedRootsV1 =
+            observed.lastAdvertisedCanRestoreHydrangeaRetainedRootsV1
+        maxDecodableWireDialect = observed.maxDecodableWireDialect ?? maxDecodableWireDialect
+        negotiatedWireDialect = observed.negotiatedWireDialect ?? negotiatedWireDialect
+        channel = observed.channel ?? channel
+        observedAt = observed.observedAt ?? observedAt
+    }
+
+    /// `self` folded with `observed`, for call sites holding an immutable record.
+    public func merging(_ observed: PeerWireObservation) -> PeerWireObservation {
+        var copy = self
+        copy.merge(observed)
+        return copy
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case canOpenSealedV2At, lastAdvertisedCanOpenSealedV2, maxDecodableWireDialect
+        case canRestoreHydrangeaRetainedRootsV1At
+        case lastAdvertisedCanRestoreHydrangeaRetainedRootsV1
+        case negotiatedWireDialect, channel, observedAt
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.canOpenSealedV2At = try c.decodeIfPresent(Date.self, forKey: .canOpenSealedV2At)
+        self.lastAdvertisedCanOpenSealedV2 =
+            try c.decodeIfPresent(Bool.self, forKey: .lastAdvertisedCanOpenSealedV2) ?? false
+        self.canRestoreHydrangeaRetainedRootsV1At =
+            try c.decodeIfPresent(Date.self, forKey: .canRestoreHydrangeaRetainedRootsV1At)
+        self.lastAdvertisedCanRestoreHydrangeaRetainedRootsV1 =
+            try c.decodeIfPresent(
+                Bool.self, forKey: .lastAdvertisedCanRestoreHydrangeaRetainedRootsV1) ?? false
+        self.maxDecodableWireDialect =
+            try c.decodeIfPresent(Int.self, forKey: .maxDecodableWireDialect)
+        self.negotiatedWireDialect =
+            try c.decodeIfPresent(Int.self, forKey: .negotiatedWireDialect)
+        self.channel = try c.decodeIfPresent(ReleaseChannel.self, forKey: .channel)
+        self.observedAt = try c.decodeIfPresent(Date.self, forKey: .observedAt)
+    }
+}
+
 /// Where a mesh peer can be dialed (mesh P4). Rides optionally in `Hello` (the client's own
 /// addresses) and `Welcome` (the host's), and is persisted per peer so a Mac can dial a sibling
 /// Mac later without a fresh pairing QR. Every field is optional — a peer advertises only the
@@ -149,6 +290,39 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
     /// Whether this member is always-on (D4: a runner, or a user-pinned Mac) — pinned into
     /// every replica set it's eligible for (spec §5.2). Omitted ⇒ `false`.
     public let alwaysOn: Bool
+    /// Whether this device can *open* a v2-sealed Hydrangea blob (SDK design §7.1.1, §7.4 step 5).
+    /// Unlike every capability above it this gates **no verb** — nothing is sent or withheld on
+    /// account of it, so do not go looking for the message it unlocks. It is a fleet-readiness
+    /// assertion: the crypto floor may not be raised until every shard-holding device has been
+    /// *seen* advertising it, because a device that cannot open a v2 blob is left with a permanent
+    /// hole in that project's state and no re-seal to undo it. The key is the spelling pinned by
+    /// `HydrangeaCryptoFloor.capabilityKey`, duplicated textually here because a `CodingKeys` case
+    /// cannot reference a `let`. It rides `Hello` as well as `Welcome` because a mesh connection is
+    /// asymmetric — the dialer sends `Hello`, the receiver answers `Welcome` — so a Mac that is
+    /// only ever *dialed* could otherwise never attest its dialer, and the gap would land on
+    /// exactly the long-offline device §7.1.1 exists to protect. Omitted ⇒ `false`.
+    public let canOpenSealedV2: Bool
+    /// The highest wire dialect this device can *decode* (`SyncProtocol.version`) — the only honest
+    /// instrument for §7.4 step 2's "every participating release channel can decode both dialects"
+    /// gate. Nothing else on the wire reports decode ability: `HandshakePreamble` emits
+    /// `defaultOutboundVersion` by design and `Hello`/`Welcome` carry the *selected* version, so all
+    /// three read `1` on every device until step 3 flips the emit default, making "highest offered
+    /// dialect" a column that proves nothing. This reports the ceiling and does **not** raise the
+    /// offer — `PeerClient.Config.outboundProtocolVersion` remains step 3's sole knob. It defaults
+    /// to what this build links, so every construction site is honest without being touched;
+    /// omitted on the wire ⇒ `1`, the correct reading for a deployed peer that predates the field.
+    public let maxDecodableWireDialect: Int
+    /// Whether this device understands `HydrangeaHead.retention` — the restore roots a GC pass pins
+    /// outside the live `parentManifest` chain — and honors them when it decides what to keep.
+    /// Like `canOpenSealedV2` it gates no verb: the retention field rides every head regardless and
+    /// an older peer simply ignores it. What it gates is *deletion*, which is why the answer must
+    /// be truthful rather than optimistic — a peer that reads a retention-bearing head as "retains
+    /// nothing" would collect exactly the manifests an older-generation restore needs, and there is
+    /// no undo. Never defaulted `true` anywhere in this module: a protocol-only client (iOS,
+    /// `nucleic-smoke`) links no restore path at all, so `false` is its honest answer; the node/app
+    /// overlays that do link one set it explicitly. Encoded unconditionally in both dialects, like
+    /// the fleet-gate bits above. Omitted ⇒ `false`.
+    public let canRestoreHydrangeaRetainedRootsV1: Bool
 
     public init(
         mesh: Int = 0, canHost: Bool = false, canRunAgents: Bool = false,
@@ -157,7 +331,10 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         canCast: Bool = false,
         canDirectConnect: Bool = false,
         canMirrorHydrangea: Bool = false,
-        alwaysOn: Bool = false
+        alwaysOn: Bool = false,
+        canOpenSealedV2: Bool = false,
+        maxDecodableWireDialect: Int = SyncProtocol.version,
+        canRestoreHydrangeaRetainedRootsV1: Bool = false
     ) {
         self.mesh = mesh
         self.canHost = canHost
@@ -169,6 +346,9 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         self.canDirectConnect = canDirectConnect
         self.canMirrorHydrangea = canMirrorHydrangea
         self.alwaysOn = alwaysOn
+        self.canOpenSealedV2 = canOpenSealedV2
+        self.maxDecodableWireDialect = maxDecodableWireDialect
+        self.canRestoreHydrangeaRetainedRootsV1 = canRestoreHydrangeaRetainedRootsV1
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -180,6 +360,10 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         case canMirrorHydrangea = "canMirrorCarbon"
         case canMirrorHydrangeaV2 = "canMirrorHydrangea"
         case alwaysOn
+        // Must stay spelled exactly as `HydrangeaCryptoFloor.capabilityKey`.
+        case canOpenSealedV2
+        case maxDecodableWireDialect
+        case canRestoreHydrangeaRetainedRootsV1
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -197,6 +381,13 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
             ?? c.decodeIfPresent(Bool.self, forKey: .canMirrorHydrangea)
             ?? false
         self.alwaysOn = try c.decodeIfPresent(Bool.self, forKey: .alwaysOn) ?? false
+        self.canOpenSealedV2 =
+            try c.decodeIfPresent(Bool.self, forKey: .canOpenSealedV2) ?? false
+        self.maxDecodableWireDialect =
+            try c.decodeIfPresent(Int.self, forKey: .maxDecodableWireDialect)
+            ?? HydrangeaWireDialect.v1.rawValue
+        self.canRestoreHydrangeaRetainedRootsV1 =
+            try c.decodeIfPresent(Bool.self, forKey: .canRestoreHydrangeaRetainedRootsV1) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -214,6 +405,10 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
             try c.encode(canMirrorHydrangea, forKey: .canMirrorHydrangeaV2)
         }
         try c.encode(alwaysOn, forKey: .alwaysOn)
+        try c.encode(canOpenSealedV2, forKey: .canOpenSealedV2)
+        try c.encode(maxDecodableWireDialect, forKey: .maxDecodableWireDialect)
+        try c.encode(
+            canRestoreHydrangeaRetainedRootsV1, forKey: .canRestoreHydrangeaRetainedRootsV1)
     }
 }
 

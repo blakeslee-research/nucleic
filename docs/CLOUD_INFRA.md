@@ -1,6 +1,6 @@
 # Nucleic Cloud Infrastructure Plan (Cloudflare)
 
-> **Status (doc updated 2026-08-07):** Phase A shipped (DAI heartbeat both platforms +
+> **Status (doc updated 2026-08-27):** Phase A shipped (DAI heartbeat both platforms +
 > Sparkle→R2). Phase B **is built and deployed**: `wrangler.jsonc` routes `nucleic-edge` onto
 > `relay.nucleic.blakeslee.xyz` / `api.nucleic.blakeslee.xyz` as custom domains (relay Worker +
 > `Room` Durable Object + two-tier relay tokens + host self-enrolment —
@@ -12,6 +12,9 @@
 > turns through the relay). Phase C **push is shipped code-side**: worker
 > `src/{push,apns}.ts`, host `PushRelayClient` (`Sources/NucleicCore/Sync/PushRelayClient.swift`),
 > iOS registration + entitlements + Live Activities.
+> User-initiated session problem reports are code-complete in the macOS app and Worker; production
+> enablement requires creating the private `nucleic-session-reports` R2 bucket and its 90-day
+> lifecycle rule before the updated Worker is deployed (§6).
 >
 > **Remaining is credentialed / device-side, not code** — the runbook is
 > [PUSH_SETUP.md](PUSH_SETUP.md):
@@ -63,6 +66,7 @@ daily-active-**user** count (§2.2), since it carries a per-account identity the
 | DAI posture | **Opt-out** (on by default), anonymous random install ID, no PII, Settings toggle to disable |
 | DAI clients | **Both macOS and iOS**, differentiated by a first-class `platform` dimension |
 | DAI store | **Analytics Engine** to start (privacy-aligned, auto-expiring); D1 only if exact retention/cohorts are later wanted |
+| Problem-report store | **Private R2** (`nucleic-session-reports`), explicit per-report consent, 75 MiB envelope cap, 90-day lifecycle |
 | `relayToken` | Two-tier: long-lived **membership credential** (issued at pairing) + JIT short-lived **connection token**; host-minted, hashed in KV, revoked on unpair (see §2.1) |
 
 ## Topology
@@ -70,7 +74,7 @@ daily-active-**user** count (§2.2), since it carries a per-account identity the
 | Hostname | Backed by | Purpose |
 |---|---|---|
 | `updates.nucleic.blakeslee.xyz` | **R2 bucket** (custom domain) — appcast/DMG paths; tiny `nucleic-updates` Worker on the `/<channel>/latest` paths only (§1.1) | Sparkle appcast XML + DMGs, CDN-cached; `latest` redirect aliases |
-| `api.nucleic.blakeslee.xyz` | **Worker** `nucleic-edge` | `POST /v1/heartbeat` (DAI); internal APNS sender module |
+| `api.nucleic.blakeslee.xyz` | **Worker** `nucleic-edge` | `POST /v1/heartbeat` (DAI), `POST /v1/session-report` (explicit support upload), internal APNS sender module |
 | `relay.nucleic.blakeslee.xyz` | same Worker `nucleic-edge` + **Durable Object** | WebSocket relay, room routing, presence, push trigger, relay DAU (§2.2) |
 
 One Worker project (`nucleic-edge`) with path-based routing keeps the APNS-signing code shared
@@ -396,19 +400,78 @@ API can't add an outside email to an *internal* group, so this stays manual by d
 
 ---
 
+## 6. User-initiated session problem reports  *(built — app + Worker; R2 provisioning required)*
+
+When a chat fails unexpectedly, the macOS transcript toolbar exposes a Report a Problem action
+immediately left of the ordinary file-export button. It captures a versioned diagnostic envelope,
+then presents a disclosure and optional explanation field. Only the sheet's explicit **Send
+Report** action transmits anything.
+
+- **Endpoint:** `POST /v1/session-report` on `nucleic-edge`.
+- **Payload:** envelope schema `2` containing diagnostic schema `1`, a stable report kind, optional
+  explanation (8 KiB), and coarse macOS/app/build/channel/architecture fields. The diagnostics are
+  machine-readable and include the complete `Session` and `Project` records (including queued
+  follow-ups), live controller state (pending approvals, process stalls, and between-turn state), all normalized
+  events whether visible or folded in the UI, exact canonical JSONL, the explicitly located
+  provider-native JSONL when available, and the complete working-tree diff/file list. Component
+  capture failures are recorded rather than silently omitted. No heartbeat install ID, device
+  identity, account, credential store, backend-home sweep, unrelated repository file, or auth file
+  is separately attached, so reports cannot be joined to anonymous DAI records.
+- **Validation:** the Worker requires JSON, rejects malformed client metadata, and caps the full
+  encoded envelope at 75 MiB. Oversize content is rejected rather than silently truncating an
+  artifact.
+- **Storage:** private R2 bucket `nucleic-session-reports`, binding
+  `NUCLEIC_SESSION_REPORTS`; keys are `reports/<opaque-report-id>.json`, so the ID shown to the
+  user is a direct access/deletion lookup. No custom
+  domain/public access. The Worker does not read or copy the request IP or headers.
+- **Retention:** an R2 lifecycle rule on `reports/` deletes objects after 90 days. This rule must
+  be configured before deploying the app-facing path. The returned report ID lets support locate
+  and delete a report early without collecting a durable user identifier.
+- **Developer notification:** after the R2 write succeeds, the Worker uses its fixed-destination
+  `REPORT_EMAIL` Cloudflare Email Service binding to notify `feedback@blakeslee.xyz` from
+  `nucleic-reports@nucleic.blakeslee.xyz`. Mail contains lookup IDs, timestamps, session/backend/status,
+  client/build metadata, diagnostic counts/availability, a signed link to the original report, and
+  a **Resolve in Nucleic** deep link. The email itself never contains the explanation, transcript,
+  patch, error text, or an attachment.
+  `GET /v1/session-report/<id>?expires=…&token=…` verifies the HMAC and 90-day expiry before
+  streaming the private R2 object with caching disabled. Treat the URL as a bearer capability;
+  rotating `REPORT_LINK_SECRET` invalidates every outstanding link. Delivery failure is logged by
+  report ID but does not reject or duplicate the authoritative stored report. Onboard
+  `nucleic.blakeslee.xyz` as a sending domain, verify `feedback@blakeslee.xyz` as a destination,
+  and provision the link secret with
+  `openssl rand -hex 32 | npx wrangler secret put REPORT_LINK_SECRET` before deployment.
+- **Nucleic handoff:** `nucleic://resolve-report` carries that same signed report URL, not the report
+  body or a caller-supplied prompt. The packaged Mac app registers the scheme, permits only the
+  fixed `https://api.nucleic.blakeslee.xyz/v1/session-report/<id>` source, verifies the returned
+  report identity/schema, and stages the JSON as a real composer attachment. It opens the ordinary
+  confirmation composer with a short built-in investigation prompt, purpose forced to `debugging`,
+  and Intelligence initialized to `deep`; the recipient chooses the project and sends it.
+- **Abuse:** keep the request/body caps and add a Cloudflare Rate Limiting rule on
+  `/v1/session-report`; never log rejected request bodies.
+- **Agent handoff:** the stored object adds a machine-readable `agentTask` instruction alongside
+  the untouched diagnostic structure, so receipt automation can dispatch the R2 object directly
+  to an investigation agent without scraping prose or reconstructing context.
+
+This path is not telemetry and does not depend on the anonymous-usage preference: it is a separate,
+one-shot content submission with its own consent screen.
+
+---
+
 ## Cloudflare resources & wrangler bindings (target state)
 
 | Resource | Name | Used by |
 |---|---|---|
 | R2 bucket | `nucleic-updates` (+ custom domain) | Sparkle host |
+| R2 bucket | `nucleic-session-reports` (private; binding `NUCLEIC_SESSION_REPORTS`; 90-day `reports/` lifecycle) | explicit problem reports (§6) |
 | Worker | `nucleic-updates` (routes: `updates.*/<channel>/latest`; binding `UPDATES` → R2 bucket) | `latest` redirect aliases (§1.1) |
-| Worker | `nucleic-edge` (routes: `api.*`, `relay.*`) | heartbeat, APNS, relay |
+| Worker | `nucleic-edge` (routes: `api.*`, `relay.*`) | heartbeat, problem reports, APNS, relay |
 | Durable Object | `Room` (binding `ROOMS`) | relay rooms / presence |
 | Analytics Engine | dataset `nucleic_dai` (binding `NUCLEIC_DAI`) | DAI — daily active installs |
 | Analytics Engine | dataset `nucleic_relay_dau` (binding `NUCLEIC_RELAY_DAU`) | relay DAU — daily active users (§2.2) |
 | KV | `NUCLEIC_RELAY_TOKENS`, `NUCLEIC_PUSH_TOKENS`, `NUCLEIC_TESTER_APPS` | relay admission, device tokens, trusted-tester applications (§5) |
 | Send Email | `OWNER_EMAIL` → `accounts@abkslm.com` (Email Routing) | trusted-tester owner notification (§5) |
-| Secrets | `APNS_KEY_P8`, `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_TOPIC`, `APNS_ENV`, `TESTER_APP_SECRET`, `TURNSTILE_SECRET?` | APNS sender; trusted-tester link signing + anti-spam |
+| Send Email | `REPORT_EMAIL` → `feedback@blakeslee.xyz` (Cloudflare Email Service) | new problem-report developer notification (§6) |
+| Secrets | `APNS_KEY_P8`, `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_TOPIC`, `APNS_ENV`, `REPORT_LINK_SECRET`, `TESTER_APP_SECRET`, `TURNSTILE_SECRET?` | APNS sender; report-link signing; trusted-tester link signing + anti-spam |
 | Cron (optional) | prune expired tokens / stale heartbeat rows | hygiene |
 | DNS | `updates.` (R2), `api.` + `relay.` (Worker custom domains) | all |
 
@@ -435,6 +498,9 @@ API can't add an outside email to an *internal* group, so this stays manual by d
 - **Heartbeat (DAI):** `curl -XPOST https://api.nucleic.blakeslee.xyz/v1/heartbeat -d '{…}'`; query
   the AE SQL API (`nucleic_dai`) for DAI; flip the Settings toggle and confirm no request is sent;
   confirm dev channel never sends.
+- **Problem report:** submit a fixture from the app/local Worker, confirm the returned ID maps to
+  `reports/<id>.json` in the private bucket, verify no install/device/IP field exists,
+  and exercise the bucket lifecycle rule against a disposable short-expiry fixture.
 - **APNS:** deploy the Worker, send a test push to a sandbox device token (`wrangler dev --remote`
   or deployed), confirm delivery and that the content-free payload wakes the app to pull detail.
 - **Relay:** connect two test clients with a `relayToken` to one `roomID`, confirm frames are
@@ -460,6 +526,8 @@ API can't add an outside email to an *internal* group, so this stays manual by d
   (`Sources/NucleicProtocol/Sync/WireMessages.swift:49` + `SyncClient`).
 - **Worker (new):** `cloud/nucleic-edge/` — `wrangler.jsonc`, heartbeat handler, APNS module,
   `Room` DO, relay handler.
+- **Problem reports:** `Sources/NucleicApp/SessionReport.swift`, transcript toolbar wiring in
+  `SessionDetailView.swift`, and `cloud/nucleic-edge/src/sessionReports.ts`.
 
 ## Resolved open items
 

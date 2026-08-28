@@ -319,6 +319,20 @@ MIRROR_FILES = (
 
 MIRROR_TEST_FILES = ("TranscriptMirrorTests.swift",)
 
+PROJECTION_FILES = (
+    "IncrementalTranscriptProjection.swift",
+    "ToolPresentation.swift",
+    "TranscriptDisplayRows.swift",
+    "TranscriptProjection.swift",
+    "TranscriptProjectionABI.swift",
+)
+
+PROJECTION_TEST_FILES = (
+    "IncrementalProjectionEquivalenceTests.swift",
+    "ToolPresentationTests.swift",
+    "TranscriptDisplayRowsTests.swift",
+)
+
 PROTOCOL_RENAMES = (("HydrangeaProtocol", "NucleicProtocol"),)
 CORE_TEST_RENAMES = PROTOCOL_RENAMES + (("HydrangeaCore", "NucleicCore"),)
 MESH_RENAMES = PROTOCOL_RENAMES + (
@@ -338,6 +352,9 @@ TRANSFER_RENAMES = PROTOCOL_RENAMES + (
 MIRROR_RENAMES = PROTOCOL_RENAMES + (
     ("HydrangeaCore", "NucleicCore"),
     ("HydrangeaMirror", "NucleicCore"),
+)
+PROJECTION_RENAMES = PROTOCOL_RENAMES + (
+    ("HydrangeaRemoteProjection", "NucleicRemoteProjection"),
 )
 
 
@@ -524,6 +541,37 @@ TREE_MAPPINGS = (
         "Tests/NucleicHydrangeaTests/Node",
         NODE_TEST_FILES,
         module_renames=NODE_RENAMES,
+    ),
+    TreeMapping(
+        "projection sources",
+        "hydrangea/Sources/HydrangeaRemoteProjection",
+        "ios/NucleicRemote/NucleicRemote/Views/Transcript",
+        PROJECTION_FILES,
+        # The only mapping whose monorepo root is an app-UI directory rather than a target
+        # root: the folder is the iOS app's transcript view directory, and only these five
+        # pure-model sources form the SPM target. This ignore list must stay identical to the
+        # `exclude:` list on the root Package.swift `projectionTarget` — a new sibling card
+        # fails both this gate and SwiftPM's unhandled-files check until it is classified.
+        monorepo_ignored=(
+            "AskUserQuestionResultCard.swift",
+            "ExitPlanModeCard.swift",
+            "GitCommitCard.swift",
+            "HostCommandSummary.swift",
+            "HostExecCard.swift",
+            "MarkdownText.swift",
+            "PullRequestHandoffCard.swift",
+            "PullRequestReviewCard.swift",
+            "SandboxToolDisplay.swift",
+            "ToolGroupRow.swift",
+        ),
+        module_renames=PROJECTION_RENAMES,
+    ),
+    TreeMapping(
+        "projection tests",
+        "hydrangea/Tests/HydrangeaRemoteProjectionTests",
+        "Tests/NucleicRemoteProjectionTests",
+        PROJECTION_TEST_FILES,
+        module_renames=PROJECTION_RENAMES,
     ),
 )
 
@@ -1303,6 +1351,8 @@ EXPECTED_GROUP_COUNTS = {
     "node tests": 25,
     "transfer sources": 12,
     "transfer tests": 4,
+    "projection sources": 5,
+    "projection tests": 3,
 }
 
 

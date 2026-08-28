@@ -288,6 +288,40 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// `canAcknowledgeDispatch`, which gates *dispatch* — the same reply frame, a different
     /// feature and delegate. Omitted ⇒ `false`.
     public let canStartChatDirect: Bool
+    /// Whether this device can *open* a v2-sealed Hydrangea blob (SDK design §7.1.1, §7.4 step 5).
+    /// Unlike every capability above it this gates **no verb** — nothing is sent or withheld on
+    /// account of it, so do not go looking for the message it unlocks. It is a fleet-readiness
+    /// assertion: the crypto floor may not be raised until every shard-holding device has been
+    /// *seen* advertising it, because a device that cannot open a v2 blob is left with a permanent
+    /// hole in that project's state and no re-seal to undo it. The key is the spelling pinned by
+    /// `HydrangeaCryptoFloor.capabilityKey`, duplicated textually here because a `CodingKeys` case
+    /// cannot reference a `let`. It rides `Hello`'s `WireClientCapabilities` as well because a mesh
+    /// connection is asymmetric — the dialer sends `Hello`, the receiver answers `Welcome` — so a
+    /// Mac that is only ever *dialed* could otherwise never attest its dialer, and the gap would
+    /// land on exactly the long-offline device §7.1.1 exists to protect. Omitted ⇒ `false`.
+    public let canOpenSealedV2: Bool
+    /// The highest wire dialect this device can *decode* (`SyncProtocol.version`) — the only honest
+    /// instrument for §7.4 step 2's "every participating release channel can decode both dialects"
+    /// gate. Nothing else on the wire reports decode ability: `HandshakePreamble` emits
+    /// `defaultOutboundVersion` by design and `Hello`/`Welcome` carry the *selected* version, so all
+    /// three read `1` on every device until step 3 flips the emit default, making "highest offered
+    /// dialect" a column that proves nothing. This reports the ceiling and does **not** raise the
+    /// offer — `PeerClient.Config.outboundProtocolVersion` remains step 3's sole knob. It defaults
+    /// to what this build links, so every construction site is honest without being touched;
+    /// omitted on the wire ⇒ `1`, the correct reading for a deployed peer that predates the field.
+    public let maxDecodableWireDialect: Int
+    /// Whether this device understands `HydrangeaHead.retention` — the restore roots a GC pass pins
+    /// outside the live `parentManifest` chain — and honors them when it decides what to keep.
+    /// Like `canOpenSealedV2` it gates no verb: the retention field rides every head regardless and
+    /// an older peer simply ignores it. What it gates is *deletion*, which is why the answer must
+    /// be truthful rather than optimistic — a peer that reads a retention-bearing head as "retains
+    /// nothing" would collect exactly the manifests an older-generation restore needs, and there is
+    /// no undo. Never defaulted `true` anywhere in this module: a protocol-only client (iOS,
+    /// `nucleic-smoke`) links no restore path at all, so `false` is its honest answer; the node/app
+    /// overlays that do link one set it explicitly. It rides `Hello`'s `WireClientCapabilities` too,
+    /// for the same asymmetry reason as `canOpenSealedV2`. Encoded unconditionally in both
+    /// dialects. Omitted ⇒ `false`.
+    public let canRestoreHydrangeaRetainedRootsV1: Bool
 
     public init(
         canModifyToolInput: Bool, allowAlwaysScopes: [AlwaysScope],
@@ -309,7 +343,10 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         canServeHydrangea: Bool = false,
         canMarkSessionDone: Bool = false,
         canRouteIntelligence: Bool = false,
-        canStartChatDirect: Bool = false
+        canStartChatDirect: Bool = false,
+        canOpenSealedV2: Bool = false,
+        maxDecodableWireDialect: Int = SyncProtocol.version,
+        canRestoreHydrangeaRetainedRootsV1: Bool = false
     ) {
         self.canModifyToolInput = canModifyToolInput
         self.allowAlwaysScopes = allowAlwaysScopes
@@ -339,6 +376,9 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canMarkSessionDone = canMarkSessionDone
         self.canRouteIntelligence = canRouteIntelligence
         self.canStartChatDirect = canStartChatDirect
+        self.canOpenSealedV2 = canOpenSealedV2
+        self.maxDecodableWireDialect = maxDecodableWireDialect
+        self.canRestoreHydrangeaRetainedRootsV1 = canRestoreHydrangeaRetainedRootsV1
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -360,6 +400,10 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         case canMarkSessionDone
         case canRouteIntelligence
         case canStartChatDirect
+        // Must stay spelled exactly as `HydrangeaCryptoFloor.capabilityKey`.
+        case canOpenSealedV2
+        case maxDecodableWireDialect
+        case canRestoreHydrangeaRetainedRootsV1
     }
 
     public init(from decoder: Decoder) throws {
@@ -416,6 +460,13 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
             try c.decodeIfPresent(Bool.self, forKey: .canRouteIntelligence) ?? false
         self.canStartChatDirect =
             try c.decodeIfPresent(Bool.self, forKey: .canStartChatDirect) ?? false
+        self.canOpenSealedV2 =
+            try c.decodeIfPresent(Bool.self, forKey: .canOpenSealedV2) ?? false
+        self.maxDecodableWireDialect =
+            try c.decodeIfPresent(Int.self, forKey: .maxDecodableWireDialect)
+            ?? HydrangeaWireDialect.v1.rawValue
+        self.canRestoreHydrangeaRetainedRootsV1 =
+            try c.decodeIfPresent(Bool.self, forKey: .canRestoreHydrangeaRetainedRootsV1) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -451,6 +502,10 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         try c.encode(canMarkSessionDone, forKey: .canMarkSessionDone)
         try c.encode(canRouteIntelligence, forKey: .canRouteIntelligence)
         try c.encode(canStartChatDirect, forKey: .canStartChatDirect)
+        try c.encode(canOpenSealedV2, forKey: .canOpenSealedV2)
+        try c.encode(maxDecodableWireDialect, forKey: .maxDecodableWireDialect)
+        try c.encode(
+            canRestoreHydrangeaRetainedRootsV1, forKey: .canRestoreHydrangeaRetainedRootsV1)
     }
 }
 

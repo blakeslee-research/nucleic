@@ -81,7 +81,11 @@ struct RemoteAccessSection: View {
             InterruptedArrivalsSection()
         }
 
-        RunnerSection()
+        // The managed runner pool ships dark — `RunnerSettings.isAvailable` is false on every
+        // distributed channel, so only a local dev build shows the section.
+        if RunnerSettings.isAvailable {
+            RunnerSection()
+        }
     }
 }
 
@@ -166,11 +170,16 @@ private struct NucleicEdgeSection: View {
 }
 
 /// Settings ▸ Hydrangea ▸ Devices ▸ Hydrangea Cloud (docs/HYDRANGEA_RUNNER.md §7): a Hydrangea Cloud runner
-/// is a headless cloud (or self-hosted) host you dispatch agents onto through the same mesh as a
-/// sibling Mac. This section configures the runner *fleet* — the **max runners** cap — which the
-/// app pushes to the runner control plane (and which the pool re-clamps server-side). The cap
-/// mirrors the macOS-VM ceiling pattern (`nucleic.macvm.maxConcurrent`): the pool scales the
-/// number of independent runner peers up to it on demand and reaps idle ones back to zero.
+/// is a headless cloud host you dispatch agents onto through the same mesh as a sibling Mac. This
+/// section configures the runner *fleet* — the **max runners** cap — which the app pushes to the
+/// runner control plane (and which the pool re-clamps server-side). The cap mirrors the macOS-VM
+/// ceiling pattern (`nucleic.macvm.maxConcurrent`): the pool scales the number of independent
+/// runner peers up to it on demand and reaps idle ones back to zero.
+///
+/// **Not shipped.** The managed pool is not a launch feature, so `RemoteAccessSection` renders this
+/// only when ``RunnerSettings/isAvailable`` — a local dev build. A *self-hosted* host is unaffected:
+/// it joins the mesh as an ordinary peer and never goes through the control plane this section
+/// drives.
 private struct RunnerSection: View {
     @Environment(AppStore.self) private var store
     @AppStorage(RunnerSettings.serviceEnabledKey) private var runnerEnabled = false

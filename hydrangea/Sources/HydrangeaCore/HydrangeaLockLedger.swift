@@ -198,6 +198,16 @@ public actor HydrangeaLockLedger {
         _ event: HydrangeaLockEvent, project: HydrangeaManifest.ProjectRef,
         ownerDeviceID: String, generation: UInt64
     ) async throws -> HydrangeaHead {
+        try await store.withProjectActivity(project: project.uuid) { [self] in
+            try await appendWithActivity(
+                event, project: project, ownerDeviceID: ownerDeviceID, generation: generation)
+        }
+    }
+
+    private func appendWithActivity(
+        _ event: HydrangeaLockEvent, project: HydrangeaManifest.ProjectRef,
+        ownerDeviceID: String, generation: UInt64
+    ) async throws -> HydrangeaHead {
         let projectUUID = project.uuid
         guard let key = keyProvider(projectUUID) else {
             throw HydrangeaStoreError.keyMissing(projectUUID)
@@ -252,6 +262,12 @@ public actor HydrangeaLockLedger {
     /// compaction bound — then replays forward. A missing manifest throws: fold integrity is
     /// a precondition, the §8.2 coordinator back-fills first.
     public func fold(projectUUID: UUID) async throws -> HydrangeaLockFold {
+        try await store.withProjectActivity(project: projectUUID) { [self] in
+            try await foldWithActivity(projectUUID: projectUUID)
+        }
+    }
+
+    private func foldWithActivity(projectUUID: UUID) async throws -> HydrangeaLockFold {
         let chainKey = HydrangeaStreamKey(projectUUID: projectUUID, stream: .lock, sessionID: nil)
         guard let head = await store.heads(projectUUID: projectUUID)[chainKey] else {
             return HydrangeaLockFold()

@@ -182,6 +182,15 @@ private struct MeshHealthSummaryRow: View {
         return store.inboundConnectedDeviceIDs.intersection(phoneIDs).count
     }
 
+    /// Fleet readiness for the gates ahead of a raised crypto floor (SDK design §7.1.1, §7.4 step
+    /// 5). Derived here from the same aggregation the node's diagnostics export uses, so the
+    /// window and the exported artifact can't disagree.
+    private var fleetGate: HydrangeaFleetGateSummary {
+        HydrangeaFleetGateSummary(rows: store.pairedDevices.map {
+            .init(deviceID: $0.deviceID, kind: $0.kind, observation: $0.wireObservation)
+        })
+    }
+
     /// Flowed, not an `HStack`: this strip runs to seven chips once phones, transports, the queue
     /// and transfers are all live, and the transport chip's label grows with every active method.
     /// An HStack answers that by compressing them until their labels hyphenate mid-word, so the
@@ -214,6 +223,16 @@ private struct MeshHealthSummaryRow: View {
             }
             if hydrangeaSessionCount > 0 {
                 chip("\(hydrangeaSessionCount) Hydrangea chat(s)", systemImage: "point.3.connected.trianglepath.dotted", tint: .purple)
+            }
+            // Coverage, deliberately not a green/red verdict: "9/11" is the readout an owner can
+            // act on, where a bare "ready" would claim more than a paired-device census can know
+            // (§7.1.1 — this is necessary evidence for raising the crypto floor, never sufficient).
+            if fleetGate.cryptoFloor.applicable > 0 {
+                let gate = fleetGate.cryptoFloor
+                chip(
+                    "Sealed-v2 \(gate.confirmed)/\(gate.applicable)",
+                    systemImage: gate.regressed.isEmpty ? "lock.shield" : "lock.trianglebadge.exclamationmark",
+                    tint: !gate.regressed.isEmpty ? .orange : (gate.passes ? .green : .secondary))
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -320,10 +339,19 @@ private struct MeshHostsSection: View {
 }
 
 private struct MeshHostRow: View {
+    @Environment(AppStore.self) private var store
     let node: MeshGraph.Node
 
     private var name: String {
         node.isSelf ? "\(node.label) (this Mac)" : node.label
+    }
+
+    /// What this host was last seen advertising on the wire (SDK design §7.1.1). Looked up by
+    /// device id rather than carried on `MeshGraph.Node`, because an *indirect* node — one only
+    /// ever seen in another host's peer list — has no pin here and therefore no observation, and
+    /// the row should say "not seen" for it rather than invent a value.
+    private var wireObservation: PeerWireObservation? {
+        store.pairedDevices.first { $0.deviceID == node.id }?.wireObservation
     }
 
     var body: some View {
@@ -372,11 +400,52 @@ private struct MeshHostRow: View {
                         .foregroundStyle(.orange)
                         .lineLimit(1)
                 }
+                sealedV2Badge
                 Spacer()
             }
             .font(.caption2)
             .foregroundStyle(.secondary)
             .padding(.leading, 15)
+        }
+    }
+
+    /// This host's standing against the crypto-floor gate (SDK design §7.1.1, §7.4 step 5).
+    ///
+    /// Shown only for session-owning hosts, matching the gate's own denominator: a phone holds no
+    /// sealed shards, links no Hydrangea crypto, and so cannot honestly advertise the bit —
+    /// flagging it here would read as a fleet problem when it is the expected answer.
+    ///
+    /// This Mac is a special case: it never appears in its own paired-device list, so it has no
+    /// wire observation and would otherwise sit at the top of the window reading "not seen" — the
+    /// one row where that is certainly wrong. Its standing is known by construction rather than by
+    /// observation (this build links `HydrangeaCore`, and the node path forces the advertisement
+    /// true in `replacingNodeCapabilities`), so it is stated as such, with a tooltip that says
+    /// where the answer came from instead of implying a handshake nobody had.
+    @ViewBuilder
+    private var sealedV2Badge: some View {
+        if node.kind.canOwnSessions {
+            if node.isSelf {
+                Label("sealed-v2", systemImage: "lock.shield")
+                    .help("This Mac links the Hydrangea crypto that opens a v2-sealed shard, so "
+                        + "it advertises the capability on every handshake. Known from this "
+                        + "build rather than from an observation — a Mac never pairs with itself.")
+            } else if wireObservation?.lastAdvertisedCanOpenSealedV2 == false,
+                wireObservation?.canOpenSealedV2At != nil {
+                // Confirmed once, no longer advertising: a rollback to a build without the v2
+                // opener. Distinct from never-seen, because it means a peer moved *backwards*.
+                Label("sealed-v2 lost", systemImage: "lock.trianglebadge.exclamationmark")
+                    .foregroundStyle(.orange)
+                    .help("This host advertised a v2 opener before and no longer does — likely "
+                        + "rolled back to an older build. Raising the crypto floor would strand it.")
+            } else if let confirmed = wireObservation?.canOpenSealedV2At {
+                Label("sealed-v2", systemImage: "lock.shield")
+                    .help("Seen advertising that it can open a v2-sealed shard "
+                        + "(last confirmed \(confirmed.formatted(date: .abbreviated, time: .shortened))).")
+            } else {
+                Text("sealed-v2 not seen")
+                    .help("This host has never been seen advertising a v2 opener. It may simply "
+                        + "not have connected since the capability shipped.")
+            }
         }
     }
 

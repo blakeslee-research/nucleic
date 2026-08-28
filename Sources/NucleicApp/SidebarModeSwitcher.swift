@@ -77,6 +77,13 @@ struct SidebarModeSwitcher: View {
         SegmentWidths(spacing: 2) {
             ForEach(SidebarMode.allCases) { segment($0) }
         }
+        // Resolve the bar's own frame *before* its segments are laid out inside it. Everything
+        // above this bar can animate — the update banner opening above the header, the tab
+        // carousel's slide, any `withAnimation` in the sidebar — and an in-flight ancestor
+        // animation is otherwise resolved by every descendant that reads ancestor geometry, which
+        // is how the segments came to launch in from wherever the bar used to be. With the group,
+        // the bar moves as one piece and its contents are simply drawn at the frame it landed on.
+        .geometryGroup()
         // `.frame(maxWidth: .infinity)` goes *after* the padding, not before it. Before it, the
         // frame takes the full offered width and then `.padding(3)` grows the box 3pt beyond it on
         // each side — a bleed the enclosing List row used to clip away, and which paints over the
@@ -137,18 +144,8 @@ struct SidebarModeSwitcher: View {
     private func icon(_ m: SidebarMode) -> some View {
         // A file-lock deadlock lights the Control segment with an amber bloom, so the glow + tint
         // carry the signal without replacing its normal lock-shield glyph.
-        let alarm = m == .control && deadlocked
-        return Image(systemName: m.icon)
-            .font(.system(size: 12, weight: .semibold))
-            // The icon itself never dims: a faint bloom breathes on top of it, from nothing up
-            // to a subtle peak and back, so its lowest state is exactly its normal (un-glowing)
-            // brightness — the glow only ever adds light. Slow cycle so the deadlock signal is a
-            // calm sheen, not a throb.
-            .phaseAnimator([false, true]) { view, lit in
-                view.shadow(color: alarm ? palette.attention.opacity(lit ? 0.5 : 0) : .clear,
-                            radius: alarm ? 1 : 0)
-            } animation: { _ in .easeInOut(duration: 1.6) }
-            .animation(.easeInOut(duration: 0.35), value: alarm)
+        SidebarSwitcherIcon(
+            symbol: m.icon, alarm: m == .control && deadlocked, glow: palette.attention)
     }
 
     /// The Version segment's attention count. Sized like the pills in the tab below it (caption2 in
@@ -195,6 +192,72 @@ struct SidebarModeSwitcher: View {
     }
 }
 
+/// One segment's glyph, plus the amber bloom the Control segment wears while a file-lock deadlock
+/// is outstanding.
+///
+/// The bloom is computed per frame from `TimelineView`'s date rather than run as an animation, and
+/// the view refuses any animation arriving from an ancestor, so no animatable attribute exists
+/// anywhere in this subtree. That is the whole point, and it is the same lesson `OrchestraHalo`
+/// records: a forever-repeating pulse — here `.phaseAnimator([false, true])`, which cycles whether
+/// or not there is anything to report — stays in flight permanently, and an in-flight animation
+/// attaches to every animatable property below it, *including the glyph's own position*. Every
+/// relayout of the bar was therefore swept into that 1.6s ease: on a window opening, and on a live
+/// resize while the split view settled the column, the labels snapped to their new positions while
+/// the three icons slid after them from wherever they had been. Off the clock there is nothing to
+/// interpolate — the glyph is drawn wherever the layout put it, on the frame the layout put it on.
+///
+/// The clock is stopped outright whenever there is no deadlock (and under Reduce Motion), so the
+/// ordinary sidebar costs no timeline wakeups at all.
+private struct SidebarSwitcherIcon: View {
+    let symbol: String
+    /// A wait-for cycle the lock queue can't clear itself.
+    let alarm: Bool
+    /// The palette's attention amber — passed in rather than read here so the environment lookup
+    /// stays with the switcher that owns the rest of the segment's styling.
+    let glow: Color
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    /// One full breath and back, matching the 1.6s ease each half of the old phase animator ran.
+    private static let period: TimeInterval = 3.2
+    /// How bright the bloom gets at the crest. Its floor is 0 — the icon itself never dims, so the
+    /// glow only ever adds light on top of the glyph's normal brightness.
+    private static let peak: Double = 0.5
+
+    /// When the current deadlock started, so the breath begins at the resting baseline as the
+    /// alarm arrives rather than cutting in wherever the wall clock happens to be.
+    @State private var armed = Date()
+
+    var body: some View {
+        // 30fps reads as continuous for a slow ambient glow (the same reasoning as the orchestra
+        // halo) at half the timeline wakeups.
+        TimelineView(.animation(minimumInterval: 1 / 30, paused: !alarm || reduceMotion)) { context in
+            Image(systemName: symbol)
+                .font(.system(size: 12, weight: .semibold))
+                .shadow(color: alarm ? glow.opacity(bloom(at: context.date)) : .clear,
+                        radius: alarm ? 1 : 0)
+        }
+        // Refuse animations inherited from an ancestor transaction too: nothing elsewhere in the
+        // sidebar may interpolate this glyph's position, whatever transaction it opens.
+        .transaction { $0.animation = nil }
+        .onChange(of: alarm) { _, nowAlarmed in if nowAlarmed { armed = Date() } }
+    }
+
+    /// Where the bloom is in its breath: 0 at the glyph's normal brightness, `peak` at the crest.
+    /// A smoothstep triangle, which eases into and out of both ends the way the `easeInOut`
+    /// autoreverse it replaced did, and so lingers at the baseline between breaths.
+    private func bloom(at date: Date) -> Double {
+        guard alarm else { return 0 }
+        // Under Reduce Motion the deadlock still reads amber — the bloom just holds mid-breath
+        // instead of moving.
+        guard !reduceMotion else { return Self.peak / 2 }
+        let elapsed = max(0, date.timeIntervalSince(armed))
+        let phase = elapsed.truncatingRemainder(dividingBy: Self.period) / Self.period
+        let triangle = phase < 0.5 ? phase * 2 : (1 - phase) * 2
+        return triangle * triangle * (3 - 2 * triangle) * Self.peak
+    }
+}
+
 /// A row of segments that share the full width, but *not* blindly equally: a segment wanting more
 /// than its equal share — the Version tab once its attention badge appears — is topped up out of
 /// the slack its neighbours aren't using.
@@ -225,13 +288,41 @@ struct SegmentWidths: Layout {
         let widths = Self.widths(
             ideals: subviews.map { $0.sizeThatFits(.unspecified).width },
             available: max(0, bounds.width - gaps))
-        var x = bounds.minX
-        for (subview, width) in zip(subviews, widths) {
+        for (subview, slot) in zip(subviews, Self.slots(widths: widths, from: bounds.minX, spacing: spacing)) {
             subview.place(
-                at: CGPoint(x: x, y: bounds.midY),
+                at: CGPoint(x: slot.x, y: bounds.midY),
                 anchor: .leading,
-                proposal: ProposedViewSize(width: width, height: bounds.height))
-            x += width + spacing
+                proposal: ProposedViewSize(width: slot.width, height: bounds.height))
+        }
+    }
+
+    /// One segment's placed frame: where its leading edge sits, and how wide it was proposed.
+    struct Slot: Equatable {
+        var x: CGFloat
+        var width: CGFloat
+    }
+
+    /// Turns the split above into placed slots, snapped to whole points.
+    ///
+    /// The bar's width is not guaranteed to be integral: the sidebar column is pinned to a fixed
+    /// width, but a window can be resized to a fractional one and the split view hands its panes
+    /// whatever is left over while it settles. An even three-way split of a fractional bar puts
+    /// every segment's *centred* contents on a fractional offset, and since each segment's icon and
+    /// label are centred in their share, that lands the glyphs between pixels — they shimmer, and
+    /// they drift by a fraction of a point as the width changes under them. Snapping each edge
+    /// makes any two bar widths inside the same one-point band lay out identically, so the icons
+    /// hold still through a resize instead of creeping with it.
+    ///
+    /// Edges are snapped, not widths, so the slots stay flush: one segment's trailing edge is the
+    /// next one's leading edge less the gap, and rounding can never open a seam or an overlap.
+    /// (That holds for a whole-point `spacing`, which is the only kind this bar uses.)
+    static func slots(widths: [CGFloat], from origin: CGFloat, spacing: CGFloat) -> [Slot] {
+        var edge = origin
+        return widths.map { width in
+            let leading = edge.rounded()
+            let trailing = (edge + width).rounded()
+            edge += width + spacing
+            return Slot(x: leading, width: max(0, trailing - leading))
         }
     }
 

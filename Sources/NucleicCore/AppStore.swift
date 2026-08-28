@@ -136,6 +136,36 @@ public struct DashboardStats: Sendable, Equatable {
     public static let empty = DashboardStats()
 }
 
+/// Programmatic initial state for a new-chat composer opened by a trusted product entry point.
+public struct NewChatComposerSeed: Sendable, Equatable {
+    public let prompt: String
+    public let attachments: [PendingAttachment]
+    /// Submit the prepared message as soon as the composer has resolved a project and route.
+    /// Only trusted in-app entry points should opt into this; ordinary seeded composers remain
+    /// editable until the user explicitly sends them.
+    public let sendImmediately: Bool
+    /// When set, classification is bypassed for this composer and every draft edit retains this
+    /// purpose. Used by trusted app entry points whose intent is already explicit.
+    public let purposeOverride: PromptPurpose?
+    /// Initial Intelligence detent. This also enables routed mode for the seeded composer even if
+    /// the user's global slider preference is off; the user may still change the detent.
+    public let intelligenceLevelOverride: IntelligenceLevel?
+
+    public init(
+        prompt: String,
+        attachments: [PendingAttachment] = [],
+        sendImmediately: Bool = false,
+        purposeOverride: PromptPurpose? = nil,
+        intelligenceLevelOverride: IntelligenceLevel? = nil
+    ) {
+        self.prompt = prompt
+        self.attachments = attachments
+        self.sendImmediately = sendImmediately
+        self.purposeOverride = purposeOverride
+        self.intelligenceLevelOverride = intelligenceLevelOverride
+    }
+}
+
 /// One request to present the global new-chat composer. A request is deliberately identifiable
 /// rather than a plain `Bool`: if SwiftUI ever tears down or rejects a sheet presentation while
 /// leaving its binding set, the next keyboard shortcut still installs a new identity and therefore
@@ -144,11 +174,16 @@ public struct NewChatComposerRequest: Identifiable, Sendable, Equatable {
     public let id: UUID
     public let background: Bool
     public let ephemeral: Bool
+    public let seed: NewChatComposerSeed?
 
-    public init(id: UUID = UUID(), background: Bool, ephemeral: Bool) {
+    public init(
+        id: UUID = UUID(), background: Bool, ephemeral: Bool,
+        seed: NewChatComposerSeed? = nil
+    ) {
         self.id = id
         self.background = background
         self.ephemeral = ephemeral
+        self.seed = seed
     }
 }
 
@@ -245,12 +280,11 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
     /// `AskUserQuestion` — the `pendingQuestionCount` analogue for `workerApprovalCount`, so a
     /// supervisor's row can name the block a question rather than a plain approval.
     public var workerQuestionCount: Int?
-    /// How many workers in this chat's spawn tree currently need the user, regardless of how the
-    /// block was raised. The sidebar hides workers, so their attention is projected onto its row.
+    /// How many workers in this chat's spawn tree currently need the *user* — an approval or
+    /// question routed up to them, or an autoship failure. The sidebar hides workers, so their
+    /// attention is projected onto its row. A worker that merely stopped between turns is excluded
+    /// (see `AppStore.applyingWorkerAttention(to:)`): the user has no surface to resolve it.
     public var workerAttentionCount: Int = 0
-    /// The subset whose ended turn is still awaiting disposition classification. Alarm edge
-    /// detection defers these just as it does an unclassified main-session turn.
-    public var workerPendingAttentionCount: Int = 0
     public var auto: Bool
     /// The session's selected reasoning effort, or the orchestra sentinel when orchestration
     /// mode is on — raw per-session state (not default-resolved), so `nil` means the chat
@@ -3552,17 +3586,34 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         var pending: [Session] = []
         var eagerRecoveryIDs: Set<SessionID> = []
         var normalized: Set<SessionID> = []  // status was reset → persist without transcript I/O
+        var interruptedWorkerIDs: Set<SessionID> = []
         for var session in allSessions
         where controllers[session.id] == nil && activeProjectIDs.contains(session.projectID)
             // A session moved to another Mac (mesh P5) is a tombstone — never rebuild a live,
             // runnable controller for it, or a relaunch would resurrect it on the source.
             && session.movedToDeviceID == nil {
             let statusBeforeRecovery = session.status
-            // A session that was mid-run when the app last quit has no live process now;
-            // make it resumable rather than stuck "running". The interrupted turn's outcome
-            // is unknown, so drop any stale disposition — but a session already idle at
-            // awaitingInput keeps its classification.
-            if !session.status.isTerminal && session.status != .awaitingInput {
+            if Self.isOrphanedOrchestraWorker(session) {
+                // An Orchestra worker is driven by a detached run task that cannot outlive the
+                // process owning it, so at launch NO worker is mid-turn however its row reads.
+                // Settling it `.awaitingInput` like a top-level chat (below) would invent a state
+                // only a composer could clear — and a worker chat has none — nor can anything
+                // classify a disposition for it, since `setDisposition(.completed)` is reachable
+                // only from the run task that just died. The result was a worker described three
+                // contradictory ways at once and forever: "Awaiting input" in its header, "Done" in
+                // the Workers panel, "Worker Needs You" on its supervisor's row, with nothing behind
+                // any of them. `.interrupted` is the word all three surfaces already agree on, it's
+                // terminal so a later launch leaves it alone, and `rebindOrchestraWorker` still
+                // accepts it — so the supervisor can resume the worker with its context intact.
+                session.status = .interrupted
+                session.lastTurnDisposition = nil
+                normalized.insert(session.id)
+                interruptedWorkerIDs.insert(session.id)
+            } else if !session.status.isTerminal && session.status != .awaitingInput {
+                // A session that was mid-run when the app last quit has no live process now;
+                // make it resumable rather than stuck "running". The interrupted turn's outcome
+                // is unknown, so drop any stale disposition — but a session already idle at
+                // awaitingInput keeps its classification.
                 session.status = .awaitingInput
                 session.lastTurnDisposition = nil
                 normalized.insert(session.id)
@@ -3577,6 +3628,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 eagerRecoveryIDs.insert(session.id)
             }
         }
+        // Handed to `recoverInterruptedOrchestraSupervisors()` in the maintenance tail below, once
+        // locks are reconciled — a recovery turn may start real work in the supervisor's checkout.
+        pendingOrchestraRecovery += pending.filter { interruptedWorkerIDs.contains($0.id) }
         persistedSessionRecords.merge(
             Dictionary(uniqueKeysWithValues: ownedSessions.map { ($0.id, $0) })) { _, new in new }
         for session in pending {
@@ -3656,6 +3710,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             await reconstructLocks()
             // Commit any uncommitted residue a crash left on an nvrsion trunk (NVRSION §8).
             await reconcileNvrsionTrunks()
+            // Hand any Orchestra workers this launch interrupted back to their supervisors. After
+            // the lock rebuild: a recovery turn can re-dispatch work into the supervisor's checkout.
+            await recoverInterruptedOrchestraSupervisors()
             // Backfill the omnisearch keyword index for pre-existing chats that don't have one yet
             // — a low-priority pass on the AFM queue, behind all user-facing soft-AI work.
             backfillSessionKeywords()
@@ -3674,6 +3731,24 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // `diffStat` covers working-tree residue; `ahead` covers already-committed work that has
         // not landed in the parent. Either can imply launch-time lock ownership.
         return (session.diffStat?.filesChanged ?? 0) > 0 || (session.ahead ?? 0) > 0
+    }
+
+    /// Launch classifier for an Orchestra worker the previous process left behind. Every part of a
+    /// worker's lifecycle — its run task, its coordinator, `orchestraQueuedWorkers` — is in-memory
+    /// and dies with the process, so a persisted worker row that does not already read as finished
+    /// describes a run nothing is driving. That covers every shape the orphan takes, and all of them
+    /// are equally unreachable: prepared-but-never-started (`.running`, no events), killed mid-turn
+    /// (`.running`), parked on a background watch that died with it (`.awaitingInput` +
+    /// `.waitingBackground`), and one already flattened to a bare `.awaitingInput` by a launch that
+    /// predates this fix — which this predicate migrates on sight.
+    ///
+    /// A worker that genuinely reported before the quit is `.awaitingInput` + `.completed` (or
+    /// terminal outright) and is deliberately excluded: its result stands and its supervisor may
+    /// still re-bind it for a follow-up task.
+    nonisolated static func isOrphanedOrchestraWorker(_ session: Session) -> Bool {
+        guard session.spawnedBySessionID != nil else { return false }
+        guard !session.status.isTerminal else { return false }
+        return session.lastTurnDisposition != .completed
     }
 
     /// Orchestra orphan sweep: a worker whose supervisor no longer exists — deleted before
@@ -3696,6 +3771,114 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         for orphanID in orphanedWorkerIDs {
             await deleteSession(orphanID)
         }
+    }
+
+    /// Orchestra workers this launch settled `.interrupted` (`isOrphanedOrchestraWorker`), held for
+    /// `recoverInterruptedOrchestraSupervisors()`. Rows are the post-normalization copies, so
+    /// `lastSeq` still reports how far each worker actually got.
+    @ObservationIgnored private var pendingOrchestraRecovery: [Session] = []
+
+    /// Hand every interrupted worker back to the agent that dispatched it. A worker is unreachable
+    /// by the user *by design* — no composer, no controls — so nothing but its supervisor can decide
+    /// what an abandoned delegation should become, and the supervisor cannot notice on its own: its
+    /// coordinator died with the process, so `nucleic_supervise` truthfully reports nothing
+    /// outstanding and the plan it was running simply stops. Give it the facts in a silent steering
+    /// turn (the `deadWaitContinuationPrompt` precedent) and let it re-bind, re-dispatch, or archive.
+    ///
+    /// Self-limiting: `.interrupted` is terminal, so the next launch classifies none of these
+    /// workers again and the pass finds an empty set. The state transition *is* the guard — no
+    /// "already recovered" flag to persist, and a crash during recovery just retries next launch.
+    private func recoverInterruptedOrchestraSupervisors() async {
+        let workers = pendingOrchestraRecovery
+        pendingOrchestraRecovery = []
+        guard !workers.isEmpty else { return }
+        let interruptedIDs = Set(workers.map(\.id))
+        var bySupervisor: [SessionID: [Session]] = [:]
+        for worker in workers {
+            // A worker that spawned workers of its own is itself interrupted here, and briefing it
+            // would resume a worker outside any supervisor's control. Roll its orphans up to the
+            // lineage root instead — a user-started chat, so never a member of this set.
+            guard let supervisorID = worker.spawnedBySessionID else { continue }
+            let target = interruptedIDs.contains(supervisorID)
+                ? worker.rootSpawnedBySessionID : supervisorID
+            guard let target, !interruptedIDs.contains(target) else { continue }
+            bySupervisor[target, default: []].append(worker)
+        }
+        for (supervisorID, group) in bySupervisor {
+            await briefOrchestraSupervisorOnRestart(supervisorID, interrupted: group)
+        }
+    }
+
+    private func briefOrchestraSupervisorOnRestart(
+        _ supervisorID: SessionID, interrupted workers: [Session]
+    ) async {
+        var record = persistedSessionRecords[supervisorID]
+        if record == nil { record = try? await database.loadSession(id: supervisorID) }
+        // A supervisor the user deleted, archived, or moved to another Mac is not resumed: the
+        // delete cascade or the destination Mac owns those workers now.
+        guard let record, !record.archived, record.movedToDeviceID == nil else { return }
+        guard let controller = await ensureController(for: supervisorID, prioritizing: true)
+        else { return }
+        let snapshot = await controller.snapshot
+        // Something already restarted this chat (an eager recovery, the user opening it and
+        // typing). Recovery never interrupts a live turn; the next launch is not needed either,
+        // because a running supervisor can see the interrupted rows through `nucleic_supervise`.
+        guard snapshot.isBetweenTurns, snapshot.pendingApprovals.isEmpty else { return }
+
+        let plural = workers.count == 1 ? "worker was" : "workers were"
+        await controller.note(
+            "Restart recovery — \(workers.count) \(plural) interrupted when Nucleic last quit.",
+            icon: "arrow.clockwise")
+        try? await controller.sendInput(
+            AgentInput(text: Self.orchestraRestartRecoveryBrief(workers)),
+            echoToTranscript: false)
+    }
+
+    /// The recovery brief. Facts only, in the vocabulary of the tools that can act on them — what
+    /// each worker was for, how far it got, and the two moves available — with the decision left
+    /// entirely to the supervisor, which is the only party that knows what the work was for.
+    static func orchestraRestartRecoveryBrief(_ workers: [Session]) -> String {
+        let lines = workers
+            .sorted { ($0.orchestraTask ?? $0.title) < ($1.orchestraTask ?? $1.title) }
+            .map { worker -> String in
+                var parts: [String] = ["- \(worker.id.rawValue) — “\(worker.orchestraTask ?? worker.title)”"]
+                if let model = worker.model { parts.append("model \(model)") }
+                if let sequence = worker.orchestraSequence {
+                    parts.append(
+                        "step \(sequence.step) of \(sequence.count) in sequence “\(sequence.name)”")
+                } else if let batch = worker.orchestraBatch {
+                    parts.append("in batch “\(batch.name)”")
+                }
+                parts.append(
+                    worker.lastSeq == 0
+                        ? "never started — no work was done"
+                        : "was mid-turn — its chat holds whatever it had produced")
+                return parts.joined(separator: " · ")
+            }
+            .joined(separator: "\n")
+        let plural = workers.count == 1 ? "worker" : "workers"
+        return """
+            [Nucleic] Restart recovery. Nucleic quit while \(workers.count) of your Orchestra \
+            \(plural) had work outstanding, and a worker's run cannot outlive the app that started \
+            it, so all of them are now stopped and marked Failed:
+
+            \(lines)
+
+            Their coordinator did not survive the restart either, so `nucleic_supervise` will \
+            report nothing outstanding for them — this brief is the only notice you get, and \
+            nobody else can act on it: worker chats are not user-operable, so whatever you do not \
+            resume here simply never happens.
+
+            Two moves are available per worker. To CONTINUE one, call `nucleic_worker` with its \
+            `worker_id` above and `task` set to the SAME task label quoted above (a different \
+            label is refused) — it resumes that worker's own chat with its full context intact, so \
+            re-send the prompt for the part that still needs doing. To ABANDON one, call \
+            `archive_subsession` with its id; start a fresh `nucleic_worker` if the work is still \
+            needed. A worker that never started is usually cheapest to simply re-dispatch.
+
+            Decide for each, then carry on with what you were doing. Tell the user briefly what you \
+            resumed and what you dropped.
+            """
     }
 
     /// GC the two per-session environment stores orphaned by a previous run/crash: sandbox
@@ -3803,6 +3986,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // Reclaim ephemeral scratch dirs left orphaned by a crash / unclean close.
             self.sweepOrphanedScratchDirs()
             await self.reconcileSessionEnvironments(persistedSessions: allSessions)
+            // Hand any Orchestra workers this launch interrupted back to their supervisors. Behind
+            // the lock gate awaited above: a recovery turn can re-dispatch work into the checkout,
+            // and behind the orphan sweep, which may delete a whole abandoned worker lineage.
+            await self.recoverInterruptedOrchestraSupervisors()
             // Backfill the omnisearch keyword index for pre-existing chats that don't have one
             // yet — a low-priority pass on the AFM queue, behind all user-facing soft-AI work.
             self.backfillSessionKeywords()
@@ -5327,6 +5514,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             }
             try? await database.deleteSession(id: session.id)
             try? await hydrangeaNode?.removeSessionAttribution(sessionID: session.id)
+            // This cascade deliberately doesn't route through `deleteSession`, so it needs its
+            // own retire or a deleted project leaks every chat's anchor refs. Aimed at the
+            // project root — `discard` above just removed the checkout, and the earlier spelling
+            // resolved the worktree path before that discard and then handed the retire a dead
+            // directory, so every ref it was meant to drop survived the project's deletion.
+            retireHydrangeaAnchorRefs(sessionID: session.id, repoPath: project.rootPath)
             // Deleting the project is permanent for its chats too — drop each one's transcript
             // files (and compressed archive, if the storage sweep packed it away) plus any
             // local Hydrangea-mirror copy, same as a direct `deleteSession`.
@@ -6273,9 +6466,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// Open the floating new-chat composer over the window — the home chat bar as a quick-launch
     /// panel, reachable from anywhere (a session, a project page, or home). `background` (⌘N)
     /// starts the chat without navigating to it; the default (⌘⇧N) jumps to the new session.
-    public func presentNewChatComposer(background: Bool = false, ephemeral: Bool = false) {
+    public func presentNewChatComposer(
+        background: Bool = false, ephemeral: Bool = false,
+        seed: NewChatComposerSeed? = nil
+    ) {
         newChatComposerRequest = NewChatComposerRequest(
-            background: background, ephemeral: ephemeral)
+            background: background, ephemeral: ephemeral, seed: seed)
     }
 
     public func todo(_ id: TodoID) -> Todo? { todos.first { $0.id == id } }
@@ -12086,9 +12282,17 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         for sessionID in Set(sessionIDs.compactMap { $0 }) { refreshWorkerAttention(of: sessionID) }
     }
 
-    /// Apply the complete attention state of a chat's worker tree to its summary. Approval cards
-    /// are visibility-filtered so an answer clears the parent immediately, while non-approval
-    /// states use the same status/disposition rules as a top-level chat.
+    /// Apply the attention state of a chat's worker tree to its summary. Approval cards are
+    /// visibility-filtered so an answer clears the parent immediately.
+    ///
+    /// Deliberately narrower than a top-level chat's rule: a supervisor row says "Worker Needs You"
+    /// only for states the user can actually resolve from the supervisor's own composer — an
+    /// approval or question routed up to them, or an autoship failure they can act on. A worker
+    /// merely sitting at `.awaitingInput` is *not* one of those: a worker chat has no composer, and
+    /// nothing the user can reach continues it. Counting that state lit the supervisor
+    /// indefinitely with no way to clear it (the stuck-worker bug); a worker that stops needing its
+    /// supervisor's *agent* is the supervisor agent's problem, surfaced through `nucleic_supervise`
+    /// and startup recovery, not the user's.
     private func applyingWorkerAttention(to summary: SessionSummary) -> SessionSummary {
         var updated = summary
         let workers = workerSummaries(for: summary.id)
@@ -12099,23 +12303,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         updated.workerAttentionCount = workers.filter { worker in
             if workersWithVisibleApprovals.contains(worker.id) { return true }
             if worker.autoShipFailed || worker.autoShipConflict { return true }
-            switch worker.status {
-            case .awaitingApproval:
-                // A just-answered request stays in the controller until the backend round-trip
-                // completes. Do not keep the supervisor lit during that window; a status-only
-                // awaiting-approval state still counts defensively.
-                return worker.pendingApprovalCount == 0
-            case .awaitingInput:
-                return worker.disposition != .completed
-                    && worker.disposition != .waitingBackground
-            default:
-                return false
-            }
-        }.count
-        updated.workerPendingAttentionCount = workers.filter { worker in
-            worker.status == .awaitingInput && worker.disposition == nil
-                && worker.pendingApprovalCount == 0
-                && !worker.autoShipFailed && !worker.autoShipConflict
+            // A just-answered request stays in the controller until the backend round-trip
+            // completes. Do not keep the supervisor lit during that window; a status-only
+            // awaiting-approval state still counts defensively.
+            if worker.status == .awaitingApproval { return worker.pendingApprovalCount == 0 }
+            return false
         }.count
         return updated
     }
@@ -12698,6 +12890,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     }
 
     public func setSessionArchived(_ id: SessionID, _ archived: Bool) async {
+        // Before the first await, so an unarchive can countermand a retire this method already
+        // queued (see `sessionArchiveGeneration`).
+        sessionArchiveGeneration[id, default: 0] &+= 1
+        let archiveGeneration = sessionArchiveGeneration[id] ?? 0
         await mutateSession(id) { await $0.setArchived(archived) }
         if archived {
             autoshipPRSuggestions.removeAll(sessionID: id)
@@ -12712,6 +12908,26 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 reportVMCleanupFailure(vmName)
             }
             await reapSharedControlContainerIfUnused()
+            // …and its Hydrangea producer state. Archiving already stops future capture passes
+            // (`hydrangeaCapturableSessionInputs` filters archived chats), but it never retired
+            // what earlier passes left behind: the hidden anchor refs that keep every snapshot
+            // object — and, under the branch-deleting policy, the chat's old branch tip —
+            // reachable in the project repo forever. Dropping them lets the repo's own `git gc`
+            // reclaim that space. No snapshots are lost: the authoritative copies are in the
+            // shard store and restore replays chains from there, never from these refs.
+            //
+            // Deliberately last, deliberately unchecked, and deliberately not awaited: this is
+            // best-effort disk hygiene, so archive must not fail — or wait on git — because it
+            // didn't work. Anything skipped here (a session move holding the transfer writer,
+            // production already stopping) is collected by `sweepArchivedWorktrees`' catch-up.
+            // Archive is the one flow that still aims at the worktree: unlike a delete, the
+            // checkout is still there, and retiring through it reclaims the scratch index too.
+            if let session = persistedSessionRecords[id],
+                let repoPath = hydrangeaRetireRepoPath(for: session)
+            {
+                retireHydrangeaAnchorRefs(
+                    sessionID: id, repoPath: repoPath, archiveGeneration: archiveGeneration)
+            }
             // Orchestra cascade: putting a supervisor away puts its (still-active) workers away
             // too — they're reachable only through its Workers panel, so left active they'd
             // keep counting toward active-chat rollups and holding containers. Recursive for a
@@ -12755,6 +12971,85 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                     + "chat's original base commit."
             }
         } catch { lastError = "Couldn't re-create the worktree for this chat: \(error)" }
+    }
+
+    /// Where to aim a Hydrangea retire for `session` (HYDRANGEA_SDK_DESIGN §7.4). Anchor refs live
+    /// in the project repo's shared `refs/nucleic/*` namespace, so they resolve from the session
+    /// worktree or the project root equally — but the per-session scratch index lives in the
+    /// *worktree's* own git dir, so prefer the worktree while it's still on disk and that gets
+    /// reclaimed with it. Falls back to the project root once a delete or the archived-worktree
+    /// sweep has taken the checkout away, which is the case that matters most: `refs/nucleic/*`
+    /// survive `git worktree remove`, so those are exactly the sessions whose refs have been
+    /// pinning snapshot objects with nothing left to reclaim them.
+    private func hydrangeaRetireRepoPath(for session: Session) -> String? {
+        if let path = session.worktreePath, !path.isEmpty,
+            FileManager.default.fileExists(atPath: path)
+        {
+            return path
+        }
+        return project(session.projectID)?.rootPath
+    }
+
+    /// The delete flows' variant: always the project root, never the worktree. Deleting a chat
+    /// *removes* its checkout, so a retire aimed at that path either loses a race with `discard`
+    /// or is handed a directory that is already gone — it then fails, silently (best-effort by
+    /// design), and the refs it existed to drop leak forever. The project root is not a fallback
+    /// here but the correct target: `refs/nucleic/*` are repository-wide and resolve from it
+    /// identically, and the one thing the worktree path would have bought — reclaiming that
+    /// worktree's scratch index — is moot, because `discard` takes the whole git dir with it.
+    private func hydrangeaRetireProjectRoot(for session: Session) -> String? {
+        project(session.projectID)?.rootPath
+    }
+
+    /// Per-session archive-state counter, bumped at the *entry* of every `setSessionArchived` call
+    /// — in both directions and before that method's first await. A retire ordered by one archive
+    /// carries the value it saw; any later archive-state change for that session (the unarchive
+    /// that makes it live again, a re-archive that orders a retire of its own) moves the counter
+    /// and the earlier task stands down. Bounded like `hydrangeaSweptRetiredSessions`: one small
+    /// entry per session whose archive state changed this launch.
+    private var sessionArchiveGeneration: [SessionID: UInt64] = [:]
+
+    /// Fire the Hydrangea anchor-ref retire for `sessionID` without waiting on it (§7.4).
+    ///
+    /// Deliberately unstructured: the retire is a handful of sequential git invocations, each
+    /// carrying `GitRunner`'s multi-minute wall-clock bound, so on a pathological repo awaiting it
+    /// inline would freeze archive or delete — a direct UI action — for as long as git took. It is
+    /// best-effort disk hygiene; nothing downstream reads its result, and anything it drops is
+    /// collected by `sweepArchivedWorktrees`' catch-up on this or a later launch. The node itself
+    /// bounds the work: `retireDurabilitySession` skips when a transfer writer holds the session
+    /// and is refused outright once production stops accepting, so this can't outlive the server.
+    ///
+    /// `archiveGeneration` is the archive call site's state token, and only that call site passes
+    /// one. Archive is *reversible*, so an unwitnessed task is a hazard the delete flows don't
+    /// share: archive-then-immediately-unarchive would drop the anchor refs of a session that is
+    /// live again by the time the task runs. Passing the generation makes the task check, on the
+    /// MainActor before the facade is invoked at all, that no later archive-state change has
+    /// superseded it and that the session still exists and is still archived.
+    ///
+    /// The generation, not just the archived flag, is what makes that check work. Both live on the
+    /// MainActor, and the queued task is *ahead of* an unarchive issued right after the archive
+    /// returns — so by the time the unarchive reaches the state the task reads, the task has long
+    /// since run. `sessionArchiveGeneration` is bumped synchronously at `setSessionArchived`'s
+    /// entry, before its first await, which is early enough to countermand a task already queued.
+    private func retireHydrangeaAnchorRefs(
+        sessionID: SessionID, repoPath: String, archiveGeneration: UInt64? = nil
+    ) {
+        let node = hydrangeaNode
+        Task { @MainActor in
+            // ACCEPTED RESIDUE: an unarchive landing *after* this check, while the git work is
+            // running, still drops the refs of a session that is live again. Bounded and
+            // self-healing rather than closed, because closing it means holding the session
+            // against archive-state change across a multi-minute git run: this session's next
+            // capture finds its anchor objects gone, and `previousAnchorsExist` restarts the
+            // chain instead of building on them (the same path the post-retire re-anchor tests
+            // cover). Nothing is lost — the shard store, not these refs, is authoritative.
+            if let archiveGeneration {
+                guard self.sessionArchiveGeneration[sessionID] == archiveGeneration,
+                    let record = self.persistedSessionRecords[sessionID], record.archived
+                else { return }
+            }
+            await node?.retireDurabilitySession(sessionID.rawValue, repoPath: repoPath)
+        }
     }
 
     /// Cascade re-target (LOCKING §5.2): when a parent session is removed, re-point each child's
@@ -12810,6 +13105,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             await deleteSession(workerID)
         }
         await cascadeChildren(of: id)  // re-target nested children before this parent goes away
+        // Captured here because the DB row is gone by the time the retire runs below; only the
+        // session's project is read from it, since the retire aims at the project root (see
+        // `hydrangeaRetireProjectRoot`) rather than the checkout `discard` is about to remove.
+        let hydrangeaRetireRecord = persistedSessionRecords[id]
         if let controller = controllers[id] {
             do { try await controller.discard(force: true) }
             catch { lastError = "Delete failed: \(error)" }
@@ -12850,6 +13149,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         autoshipPRSuggestions.removeAll(sessionID: id)
         try? await database.deleteSession(id: id)
         try? await hydrangeaNode?.removeSessionAttribution(sessionID: id)
+        // Same anchor-ref drop as archive, but permanent — there's no un-archive to come back
+        // for, so nothing will ever re-anchor these objects. Aimed at the project root, because
+        // `discard` above has taken the checkout away; best-effort and unawaited, like the rest
+        // of the teardown.
+        if let hydrangeaRetirePath = hydrangeaRetireRecord.flatMap(
+            hydrangeaRetireProjectRoot(for:))
+        {
+            retireHydrangeaAnchorRefs(sessionID: id, repoPath: hydrangeaRetirePath)
+        }
         // Delete is permanent — drop the transcript files (jsonl + render sidecars + agent home),
         // the compressed archive if the storage sweep packed them away, and any Hydrangea-mirror
         // copy this Mac cached from a peer; none is reachable once the DB row is gone. In-flight
@@ -12937,6 +13245,127 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         return (
             ConversationExport.suggestedFileName(for: snapshot.session),
             ConversationExport.markdown(session: snapshot.session, project: project, events: events))
+    }
+
+    /// Comprehensive, versioned capture for the explicit Report a Problem flow. This is separate
+    /// from ``exportOpenSession()`` because a support agent needs machine-readable state the
+    /// rendered conversation intentionally folds or omits, plus the exact persistence/provider
+    /// artifacts and current worktree patch. Every file read is on a session-specific allowlist;
+    /// credentials, backend homes, unrelated repository files, and other chats are never swept in.
+    public func diagnosticReportForOpenSession() async -> SessionDiagnosticReport? {
+        guard let sessionID = openSessionID else { return nil }
+        return await diagnosticReport(for: sessionID)
+    }
+
+    private func diagnosticReport(for sessionID: SessionID) async -> SessionDiagnosticReport? {
+        guard let controller = await ensureController(
+            for: sessionID, prioritizing: true) else { return nil }
+
+        let snapshot = await controller.snapshot
+        let events = await controller.transcriptSoFar()
+        let session = snapshot.session
+        let project = projectsByID[session.projectID]
+        var issues: [SessionDiagnosticReport.CaptureIssue] = []
+
+        let canonicalURL = URL(fileURLWithPath: session.transcriptPath)
+        let canonical: SessionDiagnosticReport.TextArtifact?
+        do {
+            canonical = try .read(from: canonicalURL)
+        } catch {
+            canonical = nil
+            issues.append(.init(
+                component: "transcript.canonicalJSONL",
+                message: "\(type(of: error)): \(error.localizedDescription)"))
+        }
+
+        let header: SessionHeader?
+        do {
+            header = try TranscriptReader(url: canonicalURL).readHeader()
+        } catch {
+            header = nil
+            issues.append(.init(
+                component: "transcript.header",
+                message: "\(type(of: error)): \(error.localizedDescription)"))
+        }
+
+        // Keep this on the same explicit transfer allowlist: `nativeTranscriptURL()` is a
+        // Claude-home locator, so never probe it for another backend merely because that backend
+        // also has a session identifier.
+        let nativeURL: URL?
+        if session.backend == .claudeCode, session.backendSessionID != nil {
+            nativeURL = await controller.nativeTranscriptURL()
+        } else {
+            nativeURL = nil
+        }
+        let native: SessionDiagnosticReport.TextArtifact?
+        if let nativeURL {
+            do {
+                native = try .read(from: nativeURL)
+            } catch {
+                native = nil
+                issues.append(.init(
+                    component: "transcript.providerNativeJSONL",
+                    message: "\(type(of: error)): \(error.localizedDescription)"))
+            }
+        } else {
+            native = nil
+            if session.backend == .claudeCode, session.backendSessionID != nil {
+                issues.append(.init(
+                    component: "transcript.providerNativeJSONL",
+                    message: "The provider-native transcript could not be located."))
+            }
+        }
+
+        let workingTree: SessionDiagnosticReport.WorkingTreeState
+        if let project, isNvrsionSession(session, in: project), let nvrsion = project.nvrsion {
+            do {
+                let diff = try await nvrsionTrunk.sessionDiff(
+                    root: project.rootPath,
+                    trunkBranch: nvrsion.trunkBranch,
+                    base: project.defaultBranch.value,
+                    session: session.id)
+                workingTree = .init(diff: diff)
+            } catch {
+                let message = "\(type(of: error)): \(error.localizedDescription)"
+                workingTree = .init(status: .failed, unavailableReason: message)
+                issues.append(.init(component: "workingTree", message: message))
+            }
+        } else if session.worktreePath == nil {
+            workingTree = .init(
+                status: .notApplicable,
+                unavailableReason: "This session has no dedicated git worktree.")
+        } else {
+            do {
+                workingTree = .init(diff: try await controller.diff())
+            } catch {
+                let message = "\(type(of: error)): \(error.localizedDescription)"
+                workingTree = .init(status: .failed, unavailableReason: message)
+                issues.append(.init(component: "workingTree", message: message))
+            }
+        }
+
+        let includesLastError = lastErrorSessionID == nil || lastErrorSessionID == session.id
+        return SessionDiagnosticReport(
+            capturedAt: Date(),
+            session: session,
+            project: project,
+            application: .init(
+                lastError: includesLastError ? lastError : nil,
+                lastErrorBelongsToSession: lastErrorSessionID == session.id,
+                lastErrorIsBenign: includesLastError && lastErrorIsBenign,
+                sessionOwnedLocally: true),
+            controller: .init(
+                pendingApprovals: snapshot.pendingApprovals,
+                activeProcessStalls: snapshot.activeStalls,
+                isBetweenTurns: snapshot.isBetweenTurns,
+                userTurnCount: snapshot.userTurnCount),
+            transcript: .init(
+                header: header,
+                normalizedEvents: events,
+                canonicalJSONL: canonical,
+                providerNativeJSONL: native),
+            workingTree: workingTree,
+            captureIssues: issues)
     }
 
     public func discardOpenSession() async {
@@ -13242,6 +13671,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         }
     }
 
+    /// Sessions whose anchor refs this launch's sweep has already retired. In memory and per
+    /// launch on purpose: the point is only to stop the sweep re-running the same git work every
+    /// pass for the lifetime of the process, and a fresh launch re-trying costs one cheap
+    /// no-op per archived chat while giving any failed retire a natural second chance. Persisting
+    /// it would buy nothing and would need a schema.
+    private var hydrangeaSweptRetiredSessions: Set<SessionID> = []
+
     /// One archived-worktree cleanup pass. Reclaims the worktree checkout of every **Done**
     /// chat (``Session/isCompleted`` — a finished run, or a last turn classified `.completed`)
     /// that has stayed archived longer than `archivedWorktreeCleanupInterval`, freeing the disk
@@ -13278,6 +13714,32 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let allSessions = (try? await database.loadAllSessions()) ?? []
         let deletesBranch = archivedWorktreeCleanupDeletesBranch
         for session in allSessions {
+            // Hydrangea retire catch-up. Archive retires a chat's anchor refs as it happens, but
+            // that only fires on the transition: every chat archived before that shipped still
+            // pins its snapshot objects, and so does one whose archive-time retire was skipped
+            // (a session move held the transfer writer) or dropped (production was stopping).
+            //
+            // Deliberately ahead of the reclaim guard below and deliberately NOT subject to it:
+            // ref retirement is not worktree cleanup and shares none of its conditions. Inheriting
+            // `isCompleted || movedToDeviceID != nil` meant an archived chat that ended mid-turn —
+            // which keeps its checkout on purpose — leaked its refs permanently, as did any chat
+            // the transfer-writer gate skipped at archive time. Inheriting the checkout/branch
+            // requirements would have excluded exactly the chats whose worktree is already gone,
+            // which is the leaking case this exists for: `refs/nucleic/*` survive
+            // `git worktree remove`. So the gate here is only "archived, and not mid-transfer".
+            //
+            // `hydrangeaSweptRetiredSessions` keeps one pass per session per launch: the retire
+            // is idempotent, but it is still git processes, and re-running it every minute
+            // forever for every archived chat a Mac has ever had is a cost with no payoff. A
+            // retire that failed retries on the next launch, which is the right cadence for
+            // something whose failure mode is "some objects stay reachable a while longer".
+            if session.archived, !transferring.contains(session.id),
+                !hydrangeaSweptRetiredSessions.contains(session.id),
+                let repoPath = hydrangeaRetireRepoPath(for: session)
+            {
+                hydrangeaSweptRetiredSessions.insert(session.id)
+                retireHydrangeaAnchorRefs(sessionID: session.id, repoPath: repoPath)
+            }
             guard !transferring.contains(session.id),
                   session.archived, let archivedAt = session.archivedAt, archivedAt <= cutoff,
                   session.isCompleted || session.movedToDeviceID != nil,
@@ -15203,8 +15665,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let ownPending = s.status == .awaitingInput && s.disposition == nil
             && s.pendingApprovalCount == 0 && !s.autoShipFailed && !s.autoShipConflict
         let ownSettled = s.needsOwnAttention && !ownPending
-        let workerSettled = s.workerApprovalCount > 0
-            || s.workerAttentionCount > s.workerPendingAttentionCount
+        // Worker attention is only ever raised for states that are actionable the moment they
+        // appear (approvals, questions, autoship failures), so any of it is settled by definition.
+        let workerSettled = s.workerApprovalCount > 0 || s.workerAttentionCount > 0
         if !ownSettled && !workerSettled {
             return .pending
         }
@@ -17214,7 +17677,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let uuid = UUID(uuidString: project.id.rawValue)
             ?? HydrangeaService.derivedUUID(fromLegacyID: project.id.rawValue)
         return HydrangeaService.ProjectInput(
-            uuid: uuid, rootPath: project.rootPath, defaultBranch: project.defaultBranch.value)
+            uuid: uuid, displayName: project.name, rootPath: project.rootPath,
+            defaultBranch: project.defaultBranch.value)
     }
 
     // MARK: Hydrangea lock contexts (node data facade)
@@ -17853,6 +18317,15 @@ extension AppStore: SyncHostBridge {
             // every AppStore-backed host runs `startChatDirect` and answers it with the created
             // session id or the real failure, instead of the silence the shared `startChat` frame
             // gave a phone composer.
+            // Fleet-gate evidence (SDK design §7.1.1, §7.4 step 5) is deliberately *not* restated
+            // here. `canOpenSealedV2` is a fact about the binary that serves the Welcome rather
+            // than a policy this bridge picks, and every host built from here goes out through
+            // `HydrangeaServerBridgeAdapter.replacingNodeCapabilities`, which forces it true
+            // because that module links `HydrangeaCore`. A literal here would be the line an
+            // adopter copies — and a line an adopter can copy is one they can forget, at which
+            // point a host that genuinely opens v2 advertises `false` and flaps itself into the
+            // gate's `regressed` list. The memberwise default stays `false` for the mirror-image
+            // reason: on a build that truly cannot open v2 (iOS, `nucleic-smoke`) silence is true.
             canStartChatDirect: true)
     }
 
@@ -19706,6 +20179,10 @@ extension AppStore: SyncHostBridge {
     /// enabled and can be auto-provisioned on demand. The composer's "Run on" picker gates on this
     /// (not `meshDispatchAvailable`) so Hydrangea is offered before any runner is live — selecting
     /// it boots one hands-free (HYDRANGEA_RUNNER §3).
+    ///
+    /// The second arm is inert on every shipping channel, where `RunnerSettings.serviceEnabled`
+    /// reads false (``RunnerSettings/isAvailable``): with no managed pool to boot, the destination
+    /// is offered only when one of the user's own hosts is actually live.
     public func meshDispatchPossible(for project: Project) -> Bool {
         meshDispatchAvailable(for: project) || RunnerSettings.serviceEnabled
     }
@@ -20208,7 +20685,9 @@ extension AppStore: SyncHostBridge {
             case .idle: return "Provisioning a cloud runner…"
             }
         }
-        return "Waiting for a runner to free up…"
+        // The only branch a shipping build reaches: with the managed pool unavailable
+        // (`RunnerSettings.isAvailable`), a parked chat waits for one of the user's own hosts.
+        return "Waiting for a host to free up…"
     }
 
     /// Retry every parked mesh dispatch (durable queue) — driven when a runner's presence

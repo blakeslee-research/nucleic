@@ -122,3 +122,168 @@ struct HydrangeaNodePairingTests {
         await node.stop()
     }
 }
+
+// MARK: - Fleet gate aggregation (SDK design §7.1.1, §7.4)
+
+/// Pure aggregation over paired-device rows — no node, no I/O. These pin the *policy* decisions
+/// in `HydrangeaFleetGateSummary`, which are the part a later refactor could silently widen or
+/// narrow without any test noticing, because the readout would still look plausible.
+@Suite("Hydrangea fleet gate")
+struct HydrangeaFleetGateSummaryTests {
+    private let instant = Date(timeIntervalSince1970: 1_704_164_645)
+
+    /// A phone is a full mesh participant but holds no sealed shards and links no Hydrangea
+    /// crypto, so it belongs in the decode gate's denominator and not the crypto floor's.
+    /// Counting it in both would make the floor unpassable for as long as any phone stays paired
+    /// (§7.1.1's harm — an un-openable shard — cannot befall a device that stores none).
+    @Test func fleetGateExcludesPhonesFromCryptoFloorButNotFromDecode() {
+        let mac = device("mac", kind: .mac, observation: PeerWireObservation(
+            canOpenSealedV2At: instant, lastAdvertisedCanOpenSealedV2: true,
+            maxDecodableWireDialect: 2, observedAt: instant))
+        let phone = device("phone", kind: .iphone, observation: PeerWireObservation(
+            lastAdvertisedCanOpenSealedV2: false,
+            maxDecodableWireDialect: 2, observedAt: instant))
+
+        let gate = HydrangeaFleetGateSummary(pairedDevices: [mac, phone])
+        #expect(gate.cryptoFloor.applicable == 1)
+        #expect(gate.cryptoFloor.unattested.isEmpty)
+        #expect(gate.cryptoFloor.passes)
+        #expect(gate.decodeGate.applicable == 2)
+        #expect(gate.decodeGate.confirmed == 2)
+        #expect(gate.decodeGate.passes)
+    }
+
+    /// Confirmed-then-stopped is a rollback, and reads differently from never-confirmed: the
+    /// device is known to have had the opener, so the fix is a re-update rather than a first
+    /// contact. Folding the two together would hide a fleet moving backwards.
+    @Test func fleetGateReportsRegressedDevicesSeparately() {
+        let regressed = device("mac-rolled-back", kind: .mac, observation: PeerWireObservation(
+            canOpenSealedV2At: instant, lastAdvertisedCanOpenSealedV2: false,
+            maxDecodableWireDialect: 1, observedAt: instant.addingTimeInterval(60)))
+        let gate = HydrangeaFleetGateSummary(pairedDevices: [regressed])
+
+        // Sticky: it still counts as confirmed for the gate…
+        #expect(gate.cryptoFloor.confirmed == 1)
+        #expect(gate.cryptoFloor.unattested.isEmpty)
+        // …and is simultaneously flagged, which is the whole point of keeping both fields.
+        #expect(gate.cryptoFloor.regressed == ["mac-rolled-back"])
+        // Sticky-confirmed keeps it out of `unattested`, so `passes` has to consult `regressed`
+        // itself or a fleet visibly rolling backwards reads as ready — the one reading that would
+        // let an owner raise the floor onto a device that cannot open a v2 blob today.
+        #expect(gate.cryptoFloor.passes == false)
+        #expect(gate.cryptoFloor.status == .failing)
+        // The decode gate keeps no sticky history, so the live ceiling governs there.
+        #expect(gate.decodeGate.unattested == ["mac-rolled-back"])
+        #expect(gate.decodeGate.regressed.isEmpty)
+    }
+
+    /// A host with nothing paired has proven nothing. Guarding on `applicable > 0` is what keeps
+    /// an empty mesh from reading as "ready" — the vacuous-truth failure mode of `allSatisfy`.
+    @Test func fleetGatePassesOnlyWhenEveryApplicableDeviceConfirmed() {
+        #expect(HydrangeaFleetGateSummary(pairedDevices: []).cryptoFloor.passes == false)
+
+        let confirmed = PeerWireObservation(
+            canOpenSealedV2At: instant, lastAdvertisedCanOpenSealedV2: true,
+            maxDecodableWireDialect: 2, observedAt: instant)
+        let one = device("a", kind: .mac, observation: confirmed)
+        let other = device("b", kind: .mac, observation: confirmed)
+        #expect(HydrangeaFleetGateSummary(pairedDevices: [one, other]).cryptoFloor.passes)
+
+        let holdout = device("c", kind: .mac, observation: nil)
+        let partial = HydrangeaFleetGateSummary(pairedDevices: [one, other, holdout])
+        #expect(partial.cryptoFloor.passes == false)
+        // Coverage, not a bare boolean: the readout names who is missing (§3.1).
+        #expect(partial.cryptoFloor.unattested == ["c"])
+        #expect(partial.cryptoFloor.confirmed == 2)
+        #expect(partial.cryptoFloor.applicable == 3)
+        #expect(partial.cryptoFloor.oldestConfirmation == instant)
+    }
+
+    /// §7.6 measures the floor per release channel, because a fleet-wide count hides exactly the
+    /// case that matters: one slow channel pinned to an old build while the rest have moved on.
+    @Test func fleetGateGroupsByReleaseChannel() {
+        let stale = device("release-mac", kind: .mac, observation: PeerWireObservation(
+            maxDecodableWireDialect: 1, channel: .release, observedAt: instant))
+        let fresh = device("canary-mac", kind: .mac, observation: PeerWireObservation(
+            canOpenSealedV2At: instant, lastAdvertisedCanOpenSealedV2: true,
+            maxDecodableWireDialect: 2, channel: .canary, observedAt: instant))
+
+        let gate = HydrangeaFleetGateSummary(pairedDevices: [stale, fresh])
+        // Sorted by raw value, so the encoding is stable across runs and processes.
+        #expect(gate.byChannel.map(\.channel) == [.canary, .release])
+        #expect(gate.byChannel.first { $0.channel == .canary }?.cryptoFloor.passes == true)
+        #expect(gate.byChannel.first { $0.channel == .release }?.cryptoFloor.passes == false)
+        // Fleet-wide, the same facts read as not-ready — which is the honest answer.
+        #expect(gate.cryptoFloor.passes == false)
+        #expect(gate.unknownChannel == 0)
+    }
+
+    /// A phone-only channel has no crypto floor to clear — it stores no sealed shards — so its
+    /// per-channel gate must read as *not applicable* rather than as a standing failure nobody
+    /// can act on. `passes` answers a two-state question and is obliged to say `false` on an empty
+    /// denominator; `status` is what the per-channel readout consults, and it is the whole
+    /// difference between "nothing to prove here" and "proven not ready".
+    @Test func perChannelCryptoFloorReadsNotApplicableWhenNoDeviceHoldsShards() {
+        let phone = device("beta-phone", kind: .iphone, observation: PeerWireObservation(
+            maxDecodableWireDialect: 2, channel: .beta, observedAt: instant))
+        let gate = HydrangeaFleetGateSummary(pairedDevices: [phone])
+
+        let beta = gate.byChannel.first { $0.channel == .beta }
+        #expect(beta?.cryptoFloor.applicable == 0)
+        #expect(beta?.cryptoFloor.status == .notApplicable)
+        // The decode gate *does* apply to a phone — it is a full wire participant — and clears.
+        #expect(beta?.decodeGate.status == .passing)
+        // Fleet-wide the top-level reading is unchanged and still `false`: an owner must never
+        // read an empty denominator as permission to raise the floor (§7.1.1).
+        #expect(gate.cryptoFloor.passes == false)
+        #expect(gate.cryptoFloor.status == .notApplicable)
+    }
+
+    /// **The guard against a silent drop, and against a silent embedder omission.**
+    /// `replacingNodeCapabilities` rebuilds a `WireCapabilities` by re-listing every field
+    /// positionally, so omitting the fleet-gate fields there compiles cleanly and zeroes the
+    /// advertisement on the entire node path — the path whose readout gates the crypto floor.
+    /// Nothing else would catch it: the bit is advertised, never acted on, so a `false` looks
+    /// exactly like a peer that hasn't updated.
+    @Test func nodeCapabilityOverlayForcesSealedV2Advertisement() {
+        let advertised = WireCapabilities(
+            canModifyToolInput: true, allowAlwaysScopes: [],
+            canOpenSealedV2: true, maxDecodableWireDialect: HydrangeaWireDialect.v2.rawValue)
+        let overlaid = advertised.replacingNodeCapabilities(
+            directPathEnabled: true, transferEnabled: true)
+        #expect(overlaid.canOpenSealedV2)
+        #expect(overlaid.maxDecodableWireDialect == HydrangeaWireDialect.v2.rawValue)
+
+        // An embedder that never sets the bit is still advertised as opening v2, because this
+        // module links `HydrangeaCore` and the claim is about *our* binary, not their policy.
+        // Forgetting the literal must not flap a capable host into the gate's `regressed` list.
+        let silent = WireCapabilities(canModifyToolInput: true, allowAlwaysScopes: [])
+        #expect(silent.canOpenSealedV2 == false)  // the memberwise default stays honest-false…
+        let forced = silent.replacingNodeCapabilities(
+            directPathEnabled: true, transferEnabled: true)
+        #expect(forced.canOpenSealedV2)  // …and the node path is the only thing that makes it true.
+        // The transfer-only overlay routes through the same rebuild, so it forces it identically —
+        // a second door into the same advertisement is a second place for it to drift.
+        #expect(silent.replacingTransferEnabled(true).canOpenSealedV2)
+        // The decode ceiling genuinely *is* the embedder's, and stays a pass-through.
+        #expect(forced.maxDecodableWireDialect == silent.maxDecodableWireDialect)
+
+        // The retained-root capability is forced by the same overlay for the same reason, and its
+        // omission is *worse* than the sealed-v2 one: a host that honors pinned restore roots but
+        // advertises "retains nothing" invites a peer to collect exactly the manifests an
+        // older-generation restore needs, and there is no undo. Pinned on both doors.
+        #expect(overlaid.canRestoreHydrangeaRetainedRootsV1)
+        #expect(silent.canRestoreHydrangeaRetainedRootsV1 == false)  // honest-false default…
+        #expect(forced.canRestoreHydrangeaRetainedRootsV1)  // …true only on the node path.
+        #expect(silent.replacingTransferEnabled(true).canRestoreHydrangeaRetainedRootsV1)
+    }
+
+    private func device(
+        _ id: String, kind: PeerKind, observation: PeerWireObservation?
+    ) -> HydrangeaPairedDevice {
+        HydrangeaPairedDevice(
+            deviceID: id, label: id, staticPublicKey: Data([1]), scope: .control,
+            pairedAt: instant, kind: kind, capabilities: .hostAndAgents,
+            wireObservation: observation)
+    }
+}

@@ -389,21 +389,35 @@ struct PRReviewThreadView: View {
 
 private extension AnyTransition {
     /// Keeps content attached to the thread while its height opens and closes, instead of sliding
-    /// the full-size subtree over whatever sits above it.
+    /// the full-size subtree over whatever sits above it. The collapsed scale is deliberately not
+    /// zero — see `VerticalExpandCollapseModifier.minimumScale`.
     static var verticalExpandCollapse: AnyTransition {
         .modifier(
-            active: VerticalExpandCollapseModifier(verticalScale: 0, opacity: 0),
+            active: VerticalExpandCollapseModifier(
+                verticalScale: VerticalExpandCollapseModifier.minimumScale, opacity: 0),
             identity: VerticalExpandCollapseModifier(verticalScale: 1, opacity: 1))
     }
 }
 
 private struct VerticalExpandCollapseModifier: ViewModifier {
+    /// The collapsed edge keeps a hair of height rather than none. A thread body holds real AppKit
+    /// views — the reply `TextEditor`'s `NSTextView`, and any inside `MarkdownText` — and when one
+    /// of those converts a rect through a zero-scaled ancestor, AppKit aborts the process on
+    /// `Assertion failed: (!CGAffineTransformIsSingular(descendantToAncestor))`
+    /// (`NSViewGetTransformToDescendant`, NSView.m). `scaleEffect(y: 0)` is exactly that singular
+    /// transform, so expanding or collapsing a thread crashed the app. Both endpoints sit at
+    /// opacity 0, so nothing about the animation reads differently.
+    ///
+    /// `nonisolated` because `ViewModifier` carries main-actor isolation while the `AnyTransition`
+    /// extension that reads this does not.
+    nonisolated static let minimumScale: CGFloat = 0.001
+
     let verticalScale: CGFloat
     let opacity: Double
 
     func body(content: Content) -> some View {
         content
-            .scaleEffect(x: 1, y: verticalScale, anchor: .top)
+            .scaleEffect(x: 1, y: max(verticalScale, Self.minimumScale), anchor: .top)
             .opacity(opacity)
             .clipped()
     }

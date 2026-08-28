@@ -42,6 +42,22 @@ public struct ProcessStallConfig: Sendable {
     public static let `default` = ProcessStallConfig()
 }
 
+/// One point-in-time resource reading for a process Nucleic cannot sample through the host process
+/// table (for example, an exec running inside a Linux container). CPU is the fraction of one
+/// container's aggregate capacity currently in use; I/O is a cumulative byte counter so the stall
+/// monitor can detect forward progress between samples. Missing values mean the guest could not be
+/// sampled, which is treated as unknown rather than idle to avoid killing healthy work on a probe
+/// failure.
+public struct ProcessResourceActivity: Sendable, Equatable {
+    public let cpuFraction: Double?
+    public let ioBytes: UInt64?
+
+    public init(cpuFraction: Double?, ioBytes: UInt64?) {
+        self.cpuFraction = cpuFraction
+        self.ioBytes = ioBytes
+    }
+}
+
 /// Why a raised stall alert cleared on its own (as opposed to the user killing/dismissing it).
 public enum StallResolution: String, Sendable {
     /// Output (or CPU) picked back up — it wasn't actually wedged.
@@ -53,10 +69,10 @@ public enum StallResolution: String, Sendable {
 /// Watches one already-launched process for a hang and reports it, without ever touching it: the
 /// caller decides what to do (surface an alert, offer a kill). It samples on a fixed interval until
 /// the process exits, combining signals — time since last output (``ProcessHandle/lastActivityNanos``)
-/// and, when the pid is host-samplable, CPU **and** disk-I/O bytes since the last sample. `onStall` fires at most
-/// once per stalled stretch; if the process recovers it fires `onResolve(.resumed)` and re-arms, and
-/// on exit it fires `onResolve(.exited)` — but only if it had alerted, so a healthy command that
-/// simply finishes reports nothing.
+/// and CPU **and** disk-I/O bytes since the last sample (from the host process table or an async
+/// guest sampler). `onStall` fires at most once per stalled stretch; if the process recovers it fires
+/// `onResolve(.resumed)` and re-arms, and on exit it fires `onResolve(.exited)` — but only if it had
+/// alerted, so a healthy command that simply finishes reports nothing.
 ///
 /// `@unchecked Sendable`: all mutable state is guarded by `lock`; the two driver tasks (sampling loop
 /// + exit watcher) coordinate their one-shot conclusion through it.
@@ -70,6 +86,10 @@ public final class ProcessStallMonitor: @unchecked Sendable {
     /// host-samplable — the second resource signal alongside CPU, so an I/O-bound-but-quiet command
     /// (a registry push at near-zero CPU) isn't mistaken for wedged.
     private let ioSampler: (@Sendable () -> UInt64)?
+    /// Asynchronous resource sampler for guest processes whose pid cannot be inspected from the host.
+    /// A single callback carries CPU and I/O together so a container statistics round trip is paid
+    /// once per interval, not once per signal.
+    private let resourceSampler: (@Sendable () async -> ProcessResourceActivity?)?
     /// Whether time-since-output counts toward the stall verdict. `false` when the command's own
     /// terminal pipeline stage withholds output by construction — a non-follow `tail`/`head` buffers
     /// its whole input until EOF, so the captured stream is silent no matter how alive the command
@@ -90,6 +110,7 @@ public final class ProcessStallMonitor: @unchecked Sendable {
         config: ProcessStallConfig = .default,
         cpuSampler: (@Sendable () -> UInt64)? = nil,
         ioSampler: (@Sendable () -> UInt64)? = nil,
+        resourceSampler: (@Sendable () async -> ProcessResourceActivity?)? = nil,
         outputIdleCounts: Bool = true,
         onStall: @escaping @Sendable (_ idleSeconds: Int) async -> Void,
         onResolve: @escaping @Sendable (StallResolution) async -> Void
@@ -98,6 +119,7 @@ public final class ProcessStallMonitor: @unchecked Sendable {
         self.config = config
         self.cpuSampler = cpuSampler
         self.ioSampler = ioSampler
+        self.resourceSampler = resourceSampler
         self.outputIdleCounts = outputIdleCounts
         self.onStall = onStall
         self.onResolve = onResolve
@@ -136,7 +158,7 @@ public final class ProcessStallMonitor: @unchecked Sendable {
         // the caller asked to discount it (a `tail`-wrapped container/VM command still needs *some*
         // signal). With a sampler present, `outputIdleCounts == false` means the captured stream is
         // silent by construction and the verdict rests on CPU/I/O alone.
-        let hasResourceSampler = cpuSampler != nil || ioSampler != nil
+        let hasResourceSampler = cpuSampler != nil || ioSampler != nil || resourceSampler != nil
         let countOutputIdle = outputIdleCounts || !hasResourceSampler
         // When output-idle is discounted, the resource-quiet window must itself span the idle
         // threshold before we conclude "wedged" — otherwise the shorter sustain window would fire far
@@ -150,11 +172,11 @@ public final class ProcessStallMonitor: @unchecked Sendable {
         var quietStreak = 0
         var lastCPU: UInt64? = cpuSampler?()
         var lastIO: UInt64? = ioSampler?()
+        var lastGuestIO: UInt64?
         while true {
             try? await Task.sleep(nanoseconds: config.sampleIntervalNanos)
             if lock.withLock({ finished }) || Task.isCancelled { return }
 
-            let idleNanos = DispatchTime.now().uptimeNanoseconds &- handle.lastActivityNanos
             // Busy if EITHER resource signal is above its threshold this sample: CPU-bound work and
             // I/O-bound work both count as alive. Absent samplers contribute nothing (stay quiet).
             var busy = false
@@ -171,11 +193,35 @@ public final class ProcessStallMonitor: @unchecked Sendable {
                 lastIO = now
                 if delta >= config.ioByteThreshold { busy = true }
             }
+            if let resourceSampler {
+                // A failed guest sample is not evidence of idleness. Reset the quiet streak so a
+                // transiently unhealthy statistics channel cannot turn a healthy, output-buffered
+                // build into a false hang alert. The hard execution deadline remains the backstop.
+                guard let sample = await resourceSampler() else {
+                    quietStreak = 0
+                    continue
+                }
+                if lock.withLock({ finished }) || Task.isCancelled { return }
+                if let fraction = sample.cpuFraction,
+                   fraction >= config.cpuFractionThreshold {
+                    busy = true
+                }
+                if let bytes = sample.ioBytes {
+                    if let previous = lastGuestIO {
+                        let delta = bytes >= previous ? bytes &- previous : 0
+                        if delta >= config.ioByteThreshold { busy = true }
+                    }
+                    lastGuestIO = bytes
+                }
+            }
             // A single busy sample resets the resource-sustain window, so we only alert once the tree
             // has been quiet continuously long enough. Idle is monotonic in real output, so its own
             // threshold needs no such streak.
             quietStreak = busy ? 0 : quietStreak + 1
 
+            // Compute output idleness after any async guest-statistics round trip. Output may have
+            // resumed while that awaited; using the pre-probe timestamp could fire a stale alert.
+            let idleNanos = DispatchTime.now().uptimeNanoseconds &- handle.lastActivityNanos
             let idleStalled = countOutputIdle ? idleNanos >= config.idleThresholdNanos : true
             let stalled = idleStalled && quietStreak >= quietSamplesNeeded
             if stalled {

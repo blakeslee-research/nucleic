@@ -27,6 +27,18 @@
 			"dataset": "nucleic_relay_dau"
 		}
 	],
+	// Explicit, user-initiated problem reports. Keep this bucket private (no custom domain) and
+	// configure an R2 lifecycle rule that deletes `reports/` objects after 90 days.
+	"r2_buckets": [
+		{
+			"binding": "NUCLEIC_SESSION_REPORTS",
+			"bucket_name": "nucleic-session-reports"
+		},
+		{
+			"bucket_name": "nucleic-session-reports",
+			"binding": "nucleic_session_reports"
+		}
+	],
 	// Phase B — one Durable Object per relay room (WebSocket hibernation; SQLite-backed class).
 	"durable_objects": {
 		"bindings": [
@@ -61,13 +73,20 @@
 			"id": "fa361cd3e8de4b45a5870ab78563aeb4"
 		}
 	],
-	// Trusted-tester owner notification. The send_email binding is pinned to a single verified
-	// destination, so the Worker can only ever mail the owner. Enable Email Routing on the
-	// blakeslee.xyz zone and verify accounts@abkslm.com as a destination first (docs/CLOUD_INFRA.md).
+	// Fixed-destination Cloudflare Email Service bindings: trusted-tester applications notify the
+	// owner; session reports notify the developer feedback inbox. Onboard nucleic.blakeslee.xyz for
+	// report sending and verify both destinations before deploy (docs/CLOUD_INFRA.md).
 	"send_email": [
 		{
 			"name": "OWNER_EMAIL",
 			"destination_address": "accounts@abkslm.com"
+		},
+		{
+			"name": "REPORT_EMAIL",
+			"destination_address": "feedback@blakeslee.xyz",
+			"allowed_sender_addresses": [
+				"nucleic-reports@nucleic.blakeslee.xyz"
+			]
 		}
 	],
 	// Both custom domains hit this one Worker (path-based: /v1/* on api, /relay on relay).
@@ -83,6 +102,7 @@
 		}
 	]
 	// Secrets (wrangler secret put):
+	//   REPORT_LINK_SECRET   HMAC key for 90-day developer report download links
 	//   RELAY_TOKEN_SECRET   HMAC key for relay tokens
 	//   RELAY_ADMIN_SECRET   bearer the host presents to mint/revoke/push
 	//   APNS_KEY_P8          PKCS#8 PEM of the APNS .p8 auth key

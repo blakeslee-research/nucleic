@@ -2686,7 +2686,7 @@ private struct ControlSettingsTab: View {
                 }
                 Button("Cancel", role: .cancel) { pendingMeshDelete = nil }
             } message: {
-                Text("This Mac, your other Macs, cloud runners, and phones all drop it. "
+                Text("Every device on your mesh drops it. "
                      + "A tombstone keeps any offline device from bringing it back; signing "
                      + "in again (or saving a new key) re-enables the provider everywhere.")
             }
@@ -3521,7 +3521,7 @@ private struct HydrangeaDevicesSettingsTab: View {
                     .settingsCaption()
                 Toggle("Agent messaging across the mesh", isOn: $meshMessagingEnabled)
                 Text("Lets agents send short messages to sessions on this Mac and your other "
-                    + "meshed Macs/runners (`nucleic_send_message`). Deliveries land as visible "
+                    + "meshed devices (`nucleic_send_message`). Deliveries land as visible "
                     + "user turns in the target chat. Applies to chats started after toggling.")
                     .settingsCaption()
             }
@@ -3575,13 +3575,12 @@ private struct HydrangeaDiagnosticsSettingsTab: View {
                     if exportingLogs {
                         Label("Gathering logs…", systemImage: "square.and.arrow.up")
                     } else {
-                        Label("Export Mesh & Cloud Logs…", systemImage: "square.and.arrow.up")
+                        Label("Export Mesh Logs…", systemImage: "square.and.arrow.up")
                     }
                 }
                 .disabled(exportingLogs)
-                Text("Saves one report with this Mac's mesh state and event trail plus the "
-                    + "Hydrangea cloud view: the relay room's connection log and the runner "
-                    + "pool's status.")
+                Text("Saves one report with this Mac's mesh state — its relay room, transports, "
+                    + "and every peer it can see — plus the event trail from this launch.")
                     .font(.caption).foregroundStyle(.secondary)
                 Button {
                     exportMeshLogs(detailed: true)
@@ -3679,8 +3678,8 @@ private struct HydrangeaStorageSettingsTab: View {
                 LabeledContent("Hydrangea", value: "Always on")
                 Text("Keeps encrypted Copies of each project's uncommitted work — the live files "
                     + "and staged changes a session hasn't committed yet — on every machine you "
-                    + "own at once. If a device dies or loses its disk, any of your other Macs or "
-                    + "runners can rebuild the session from its Copies.")
+                    + "own at once. If a device dies or loses its disk, any of your other devices "
+                    + "can rebuild the session from its Copies.")
                     .settingsCaption()
             }
 
