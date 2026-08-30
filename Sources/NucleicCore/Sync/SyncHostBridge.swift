@@ -1,6 +1,14 @@
 import Foundation
 import NucleicProtocol
 
+/// The accepting host's result for a Mac trust prompt. `busy` is distinct from a user decline so
+/// another transport for the same ceremony can fail locally without lying to the joining user.
+public enum MacPairingApprovalOutcome: Sendable, Equatable {
+    case approved
+    case declined
+    case busy
+}
+
 /// The authority seam between the sync server and the running host (RUNTIME §1; the phone is
 /// "another renderer of the same authority"). `SyncHost` depends only on this, so it's
 /// testable with a fake and the real `AppStore` conformance stays thin.
@@ -146,7 +154,11 @@ public protocol SyncHostBridge: Sendable {
     /// it control of this one, so the plan requires an explicit confirm on the accepting Mac
     /// on top of QR-secret possession. Phones keep the existing pure-TOFU flow. Defaulted to
     /// accept, so test/minimal bridges pair without UI.
-    func approveMacPairing(deviceID: String, label: String) async -> Bool
+    func approveMacPairing(
+        deviceID: String,
+        label: String,
+        staticPublicKey: Data
+    ) async -> MacPairingApprovalOutcome
 
     /// The mesh peer table or presence just changed (a device paired, connected, disconnected,
     /// or refreshed its addresses). A hook for the host app to refresh its published peer
@@ -179,8 +191,9 @@ public protocol SyncHostBridge: Sendable {
 
     /// Answer a Mac-pair confirm forwarded to a control client (`ClientMsg.respondMacPair`) — the
     /// phone that shared the join code approving/denying the joining Mac. Applies only when
-    /// `deviceID` matches the pending request (a stale answer is ignored). Defaulted no-op.
-    func respondToMacPairing(deviceID: String, approve: Bool) async
+    /// `requestID` exactly matches the pending attempt (a stale or legacy nil answer is ignored).
+    /// Defaulted no-op.
+    func respondToMacPairing(deviceID: String, requestID: UUID?, approve: Bool) async
 
     // MARK: Session transfer — destination importer surface (mesh P5)
     // The source drives a transfer as our client; `ConnectionHandler` forwards each verb here
@@ -361,13 +374,17 @@ extension SyncHostBridge {
     /// Default: no declared channel, so the channel gate is a no-op (test/minimal hosts).
     public var releaseChannel: ReleaseChannel? { get async { nil } }
     public var localAddresses: PeerAddresses? { get async { nil } }
-    public func approveMacPairing(deviceID: String, label: String) async -> Bool { true }
+    public func approveMacPairing(
+        deviceID: String,
+        label: String,
+        staticPublicKey: Data
+    ) async -> MacPairingApprovalOutcome { .approved }
     public func meshPeersChanged() async {}
     public func meshRoster() async -> MeshRosterPush { MeshRosterPush() }
     public func mergeMeshRoster(_ push: MeshRosterPush, from deviceID: String) async {}
     public func mintPairingCode() async -> String? { nil }
     public func cancelPairingCode() async {}
-    public func respondToMacPairing(deviceID: String, approve: Bool) async {}
+    public func respondToMacPairing(deviceID: String, requestID: UUID?, approve: Bool) async {}
 
     public func receiveTransferOffer(_ offer: TransferOffer, from deviceID: String) async -> [HostMsg] {
         [.transferReject(TransferReject(

@@ -864,7 +864,7 @@ final class HostConnection {
             callbacks.pairingCodeReceived(qr)
         case .macPairRequested(let req):
             // A Mac is joining via a code we shared and needs allow/deny — forward it up so the
-            // phone can approve the join.
+            // phone can approve this exact request ID.
             callbacks.macPairRequested(req)
         case .macPairResolved(let deviceID, _):
             // Answered on this Mac or another device (or timed out) — dismiss the prompt.
@@ -1084,6 +1084,13 @@ final class HostConnection {
     func send(_ msg: ClientMsg) {
         guard let client else { return }
         Task { await client.send(msg) }
+    }
+
+    /// Echo the exact request ID supplied by the host. Requests decoded from an older Mac carry
+    /// nil; sending that nil remains wire-compatible, and a current Mac deliberately fails it closed.
+    func respondToMacPairing(_ request: WireMacPairRequest, approved: Bool) {
+        send(.respondMacPair(
+            request.deviceID, approved, requestID: request.requestID))
     }
 
     /// Push this phone's credential manifest at the host (phone as credential HOLDER):

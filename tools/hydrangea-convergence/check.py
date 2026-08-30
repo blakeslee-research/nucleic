@@ -56,6 +56,7 @@ PROTOCOL_FILES = (
     "Sync/FrameChannel.swift",
     "Sync/Handshake.swift",
     "Sync/HydrangeaMessages.swift",
+    "Sync/HydrangeaRendezvous.swift",
     "Sync/IntelligenceCatalog.swift",
     "Sync/IntelligenceDelegation.swift",
     "Sync/LiveActivity.swift",
@@ -106,6 +107,7 @@ PROTOCOL_TEST_FILES = (
     "DirectUpgradeLoopbackTests.swift",
     "GrokUsageTests.swift",
     "HeartbeatTests.swift",
+    "HydrangeaRendezvousTests.swift",
     "HydrangeaWireTests.swift",
     "IntelligenceCatalogTests.swift",
     "LiveActivitySnapshotTests.swift",
@@ -187,6 +189,7 @@ MESH_FILES = (
     "CredentialTombstoneStore.swift",
     "FilePairedDeviceStore.swift",
     "HostIdentityStore.swift",
+    "HydrangeaRendezvousRuntime.swift",
     "LANAddress.swift",
     "LANBrowser.swift",
     "LANTransport.swift",
@@ -195,7 +198,9 @@ MESH_FILES = (
     "MeshRosterMerge.swift",
     "PairedDeviceStore.swift",
     "PeerClient.swift",
+    "PeerConnectionCandidatePlanner.swift",
     "PeerDialer.swift",
+    "PeerDiscovery.swift",
     "PushRelayClient.swift",
     "RelayAccess.swift",
     "RelayListener.swift",
@@ -203,6 +208,7 @@ MESH_FILES = (
     "SyncHostBridge.swift",
     "SyncTransport.swift",
     "TailnetTransport.swift",
+    "WideAreaDiscovery.swift",
 )
 
 MESH_TEST_FILES = (
@@ -210,11 +216,14 @@ MESH_TEST_FILES = (
     "CompositeSyncListenerTests.swift",
     "DirectStartChatSyncTests.swift",
     "FilePairedDeviceStoreTests.swift",
+    "HydrangeaRendezvousRuntimeTests.swift",
     "HydrangeaWireLoopbackTests.swift",
+    "LANAddressTests.swift",
     "MeshDispatchSyncTests.swift",
     "MeshIntelligenceQueueTests.swift",
     "MeshRosterMergeTests.swift",
     "PeerClientTests.swift",
+    "PeerDiscoveryTests.swift",
     "RelayListenerTests.swift",
     "SyncHostLivenessTests.swift",
     "SyncHostReconnectNudgeTests.swift",
@@ -281,8 +290,10 @@ NODE_TEST_FILES = (
     "HydrangeaNodeOutboundPairingRaceTests.swift",
     "HydrangeaNodeHostScopeTests.swift",
     "HydrangeaNodePairingTests.swift",
+    "HydrangeaNodePairingViabilityTests.swift",
     "HydrangeaNodeProfileTests.swift",
     "HydrangeaRebalanceTests.swift",
+    "HydrangeaRendezvousRevocationTests.swift",
     "HydrangeaNodeReplicationProducerRaceTests.swift",
     "HydrangeaNodeServerTests.swift",
     "HydrangeaNodeTestSupport.swift",
@@ -481,6 +492,10 @@ TREE_MAPPINGS = (
             "RemoteIntelligence.swift",
             "RunnerCredentialVault.swift",
             "RunnerPoolClient.swift",
+            # App/MDM persistence facade over the shared `DiscoveryDomainConfiguration` that
+            # lives in the twinned `WideAreaDiscovery.swift`. It reads `UserDefaults`, which the
+            # standalone package deliberately does not depend on, so only the monorepo has it.
+            "DiscoveryDomainSetting.swift",
         ),
         module_renames=MESH_RENAMES,
     ),
@@ -540,6 +555,16 @@ TREE_MAPPINGS = (
         "hydrangea/Tests/HydrangeaNodeTests",
         "Tests/NucleicHydrangeaTests/Node",
         NODE_TEST_FILES,
+        hydrangea_ignored=(
+            # Deliberately divergent end-to-end ceremony suite. Both trees carry a
+            # `MacToMacPairingEndToEndTests`, but they drive different top halves: the monorepo
+            # copy (Tests/NucleicCoreTests) enters through `AppStore.answerPendingMacPairing`
+            # because that call is the regression boundary behind the macOS Join button, while
+            # standalone Hydrangea has no AppStore/UI projection and answers the correlated node
+            # DTO directly. The shared lower half is already gated by the twinned
+            # `HydrangeaNodePairingTests`/`HydrangeaNodePairingViabilityTests`.
+            "MacToMacPairingEndToEndTests.swift",
+        ),
         module_renames=NODE_RENAMES,
     ),
     TreeMapping(
@@ -686,6 +711,7 @@ DELIBERATE_EXCLUSIONS = (
     "hydrangea/Sources/HydrangeaMesh/Support/NucleicPaths.swift (minimal data-root extraction shim)",
     "hydrangea/Sources/HydrangeaMesh/Support/NucleicProtocolNamespace.swift (old-module namespace alias for SyncHostBridge)",
     "hydrangea/Sources/HydrangeaMesh/Support/SyncHostBridgeTypes.swift (two app-fused bridge types extracted with provenance)",
+    "hydrangea/Tests/HydrangeaNodeTests/MacToMacPairingEndToEndTests.swift (node-DTO entry point; the monorepo twin enters through AppStore.answerPendingMacPairing instead)",
     "hydrangea/Package.swift",
     "hydrangea/README.md",
     "hydrangea/docs/**",
@@ -1214,6 +1240,34 @@ PINNED_FILE_DIFFERENCES = {
         ),
     ),
     (
+        "hydrangea/Tests/HydrangeaNodeTests/HydrangeaNodePairingViabilityTests.swift",
+        "Tests/NucleicHydrangeaTests/Node/HydrangeaNodePairingViabilityTests.swift",
+    ): (
+        (
+            "import Foundation\nimport Testing\nimport HydrangeaProtocol\n"
+            "@testable import HydrangeaMesh\n@testable import HydrangeaNode\n",
+            "import Foundation\nimport Testing\nimport NucleicProtocol\n"
+            "@testable import NucleicCore\n",
+            "package protocol, mesh, and node test imports collapse inside NucleicCore",
+        ),
+    ),
+    (
+        "hydrangea/Tests/HydrangeaNodeTests/HydrangeaRendezvousRevocationTests.swift",
+        "Tests/NucleicHydrangeaTests/Node/HydrangeaRendezvousRevocationTests.swift",
+    ): (
+        (
+            "import Foundation\nimport Testing\nimport HydrangeaProtocol\n"
+            "import HydrangeaMesh\n",
+            "import Foundation\nimport Testing\nimport NucleicProtocol\n",
+            "package protocol and mesh imports collapse inside NucleicCore",
+        ),
+        (
+            "@testable import HydrangeaNode\n",
+            "@testable import NucleicCore\n",
+            "package node test import collapses inside NucleicCore",
+        ),
+    ),
+    (
         "hydrangea/Tests/HydrangeaNodeTests/HydrangeaNodeProfileTests.swift",
         "Tests/NucleicHydrangeaTests/Node/HydrangeaNodeProfileTests.swift",
     ): (
@@ -1336,19 +1390,19 @@ PINNED_FILE_DIFFERENCES = {
 }
 
 EXPECTED_GROUP_COUNTS = {
-    "protocol sources": 70,
+    "protocol sources": 71,
     "tailnet sources": 4,
-    "protocol tests": 32,
+    "protocol tests": 33,
     "core sources": 14,
     "core tests": 10,
     "continuity sources": 10,
     "continuity tests": 7,
-    "mesh sources": 20,
-    "mesh tests": 15,
+    "mesh sources": 24,
+    "mesh tests": 18,
     "mirror sources": 2,
     "mirror tests": 1,
     "node sources": 36,
-    "node tests": 25,
+    "node tests": 27,
     "transfer sources": 12,
     "transfer tests": 4,
     "projection sources": 5,

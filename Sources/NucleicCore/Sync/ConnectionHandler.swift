@@ -316,16 +316,32 @@ actor ConnectionHandler {
             guard session!.remoteStaticKey == existing.staticPublicKey else {
                 throw WireError(code: .unauthorized, message: "device key mismatch")
             }
+            if let signingKey = hello.signingPublicKey {
+                guard signingKey.count == 32,
+                      existing.signingPublicKey == nil || existing.signingPublicKey == signingKey
+                else { throw WireError(code: .unauthorized, message: "device signing key mismatch") }
+            }
             // A peer may not silently promote itself to a session-owning kind (mac/cloud) on a
             // later hello — that grant needs the same accepting-side confirm as a fresh mac
             // pairing (locked decision #4). A same-or-lower kind change is harmless.
             if peerKind.canOwnSessions, !existing.kind.canOwnSessions {
-                guard await bridge.approveMacPairing(deviceID: deviceID, label: hello.deviceLabel) else {
+                switch await bridge.approveMacPairing(
+                    deviceID: deviceID,
+                    label: hello.deviceLabel,
+                    staticPublicKey: session!.remoteStaticKey)
+                {
+                case .approved:
+                    break
+                case .declined:
                     throw WireError(code: .unauthorized, message: MeshPairing.declinedMessage)
+                case .busy:
+                    throw WireError(
+                        code: .pairingBusy, message: WireError.pairingBusyMessage)
                 }
             }
             // Reconnect: refresh metadata, keep the pin + granted scope.
             var updated = existing
+            updated.signingPublicKey = existing.signingPublicKey ?? hello.signingPublicKey
             updated.label = hello.deviceLabel
             updated.pushToken = hello.pushToken ?? existing.pushToken
             updated.lastSeenAt = now
@@ -346,12 +362,25 @@ actor ConnectionHandler {
             await store.upsert(updated)
             grantedScope = existing.scope
         } else {
+            if let signingKey = hello.signingPublicKey, signingKey.count != 32 {
+                throw WireError(code: .unauthorized, message: "invalid device signing key")
+            }
             // Pairing a peer that can own sessions (a Mac) hands it control of this one —
             // QR-secret possession alone isn't enough; the accepting Mac's user confirms
             // (mesh P4 locked decision). Phones keep the existing pure-TOFU flow.
             if peerKind.canOwnSessions {
-                guard await bridge.approveMacPairing(deviceID: deviceID, label: hello.deviceLabel) else {
+                switch await bridge.approveMacPairing(
+                    deviceID: deviceID,
+                    label: hello.deviceLabel,
+                    staticPublicKey: session!.remoteStaticKey)
+                {
+                case .approved:
+                    break
+                case .declined:
                     throw WireError(code: .unauthorized, message: MeshPairing.declinedMessage)
+                case .busy:
+                    throw WireError(
+                        code: .pairingBusy, message: WireError.pairingBusyMessage)
                 }
             }
             // First pairing (TOFU): pin the peer static we just authenticated. The phone is
@@ -359,7 +388,9 @@ actor ConnectionHandler {
             grantedScope = min(hello.scopeClaim, .control)
             await store.upsert(PairedDevice(
                 deviceID: deviceID, label: hello.deviceLabel,
-                staticPublicKey: session!.remoteStaticKey, scope: grantedScope,
+                staticPublicKey: session!.remoteStaticKey,
+                signingPublicKey: hello.signingPublicKey,
+                scope: grantedScope,
                 pushToken: hello.pushToken, pairedAt: now, lastSeenAt: now,
                 kind: peerKind, capabilities: peerCaps, addresses: hello.addresses,
                 wireObservation: peerObservation))
@@ -381,10 +412,14 @@ actor ConnectionHandler {
 
         let capabilities = await bridge.capabilities
         self.clientRoutesIntelligence = capabilities.canRouteIntelligence
+        let bridgeHostInfo = await bridge.hostInfo
         let welcome = Welcome(
             protocolVersion: protocolVersion,
             grantedScope: grantedScope,
-            host: await bridge.hostInfo,
+            host: HostInfo(
+                hostID: bridgeHostInfo.hostID,
+                hostName: bridgeHostInfo.hostName,
+                signingPublicKey: identity.signingPublicKey),
             capabilities: capabilities,
             modelCatalog: await bridge.modelCatalog,
             // Only when we actually route: an empty catalog is what tells a remote to keep its
@@ -703,12 +738,13 @@ actor ConnectionHandler {
             // stay armed. Same gating as `requestPairingCode`.
             guard requireControl() else { return }
             await bridge.cancelPairingCode()
-        case .respondMacPair(let deviceID, let approve):
+        case .respondMacPair(let deviceID, let approve, let requestID):
             // The relaying phone answered a forwarded Mac-pair confirm. Control scope — approving a
             // Mac join grants it control of this host. First responder wins; the host ignores a
-            // stale/mismatched deviceID.
+            // stale/mismatched request ID and fails legacy nil IDs closed.
             guard requireControl() else { return }
-            await bridge.respondToMacPairing(deviceID: deviceID, approve: approve)
+            await bridge.respondToMacPairing(
+                deviceID: deviceID, requestID: requestID, approve: approve)
         case .registerLiveActivity(let token, _):
             // Read-only (scope ≥ view): it only lets the host push the same aggregate glance the
             // phone already renders, keeping the lock screen fresh while the phone is backgrounded

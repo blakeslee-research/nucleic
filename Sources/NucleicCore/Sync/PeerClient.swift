@@ -11,11 +11,15 @@ public enum MeshPairing {
     /// How long the dialing side waits for a peer to answer the handshake + hello before giving
     /// up on an endpoint, so a silent host (a stale port now owned by another service) can't
     /// wedge the manage loop forever — the only stage `SyncClient` has no deadline for.
-    public static let handshakeTimeout: Duration = .seconds(10)
+    public static let handshakeTimeout = PeerConnectionCandidatePlanner.Deadlines.standard
+        .reconnectHandshake
     /// The pairing-side deadline. Longer than `handshakeTimeout` because pairing additionally
     /// waits on the accepting Mac's user to answer the confirm dialog (its own 120 s fail-closed
     /// timeout) — this backstops only a peer that accepts TCP but never speaks the protocol.
-    public static let pairTimeout: Duration = .seconds(130)
+    public static let pairTimeout = PeerConnectionCandidatePlanner.Deadlines.standard.pairHandshake
+    /// The whole joining ceremony cannot outlive the accepting node's fixed approval window.
+    public static let ceremonyTimeout = PeerConnectionCandidatePlanner.Deadlines.standard
+        .pairCeremony
 }
 
 /// Why a Mac↔Mac pairing attempt failed, in words the pairing sheet can show.
@@ -30,12 +34,18 @@ public enum PeerPairError: Error, LocalizedError, Equatable {
     /// code fails the Noise handshake *silently* (the host can't seal an error pre-session),
     /// so this is also what an expired pairing window looks like.
     case unreachable
+    /// An authenticated candidate reported that the host is still deciding another request.
+    case hostStillDeciding
+    /// The accepting node's fixed approval window elapsed before any candidate completed.
+    case pairingWindowExpired
     /// The other Mac rejected the pairing (its user declined, or the build channels clash).
     case declined(String)
     /// The pasted code is this Mac's own pairing code.
     case selfPairing
     /// This Mac's mesh isn't running (remote access is off).
     case meshOffline
+    /// Authenticated handshake metadata disagreed with the signing-key pin in the pairing code.
+    case signingKeyMismatch
 
     public var errorDescription: String? {
         switch self {
@@ -47,12 +57,18 @@ public enum PeerPairError: Error, LocalizedError, Equatable {
             "This pairing code has no connection details. Make sure remote access is on for the other Mac."
         case .unreachable:
             "Couldn't reach the other Mac. Check it's reachable and its pairing window is still open."
+        case .hostStillDeciding:
+            "The other Mac is still deciding about a pairing request. Wait for it to finish, then try again."
+        case .pairingWindowExpired:
+            "The other Mac's pairing window expired. Create a new pairing code and try again."
         case .declined(let reason):
             reason
         case .selfPairing:
             "That's this Mac's own pairing code — paste it on the other Mac instead."
         case .meshOffline:
             "Turn on remote access first."
+        case .signingKeyMismatch:
+            "The other Mac's rendezvous signing key changed during pairing. Create a new pairing code."
         }
     }
 }
@@ -124,6 +140,8 @@ public actor PeerClient {
         /// the §7.4 step-3 fleet gate raises it. A dial that offers better than v1 falls back to
         /// v1 once per endpoint, so raising it cannot strand this device on an older peer.
         public var outboundProtocolVersion: Int
+        /// Owner-scoped Relay revocation; nil when this host has no Relay access.
+        public var revokeRelayMembership: (@Sendable (String) async -> Void)?
 
         public init(
             deviceID: String, deviceLabel: String, releaseChannel: ReleaseChannel? = nil,
@@ -134,7 +152,8 @@ public actor PeerClient {
             directEnabled: Bool = DirectPathSetting.platformSupported && DirectPathSetting.enabled(),
             mirrorsHydrangea: Bool = true,
             alwaysOn: Bool = false,
-            outboundProtocolVersion: Int = SyncProtocol.defaultOutboundVersion
+            outboundProtocolVersion: Int = SyncProtocol.defaultOutboundVersion,
+            revokeRelayMembership: (@Sendable (String) async -> Void)? = nil
         ) {
             self.deviceID = deviceID
             self.deviceLabel = deviceLabel
@@ -146,6 +165,7 @@ public actor PeerClient {
             self.directEnabled = directEnabled
             self.mirrorsHydrangea = mirrorsHydrangea
             self.alwaysOn = alwaysOn
+            self.revokeRelayMembership = revokeRelayMembership
             precondition(
                 SyncProtocol.supports(outboundProtocolVersion),
                 "unsupported outbound sync protocol version")
@@ -276,10 +296,17 @@ public actor PeerClient {
     private let identity: DeviceIdentity
     private let store: any PairedDeviceStore
     private let dialer: any PeerDialer
-    /// Bonjour rediscovery (mesh LAN reconnect): resolves a peer's *current* LAN endpoint by its
-    /// static-key fingerprint, so `manage` can prefer it over a stored hint gone stale on relaunch.
-    /// Nil in tests / when LAN is off → the loop falls back to stored addresses only.
-    private let discovery: (any PeerLANBrowsing)?
+    /// Multi-source discovery resolves current direct endpoints by static-key fingerprint, so
+    /// `manage` can prefer them over persisted hints gone stale on relaunch or another subnet.
+    /// Results are untrusted routing hints: only the existing Noise-complete paths may pin a peer
+    /// or persist its peer-asserted Hello/Welcome/addressUpdate addresses.
+    private let discovery: (any PeerDiscovery)?
+    /// The contextual rendezvous source also lives inside `discovery`'s aggregator. Keeping its
+    /// handle lets each pairing/reconnect install the Relay admission + authenticated signing pin
+    /// immediately before the aggregate query.
+    private let rendezvousDiscovery: HydrangeaRendezvousDiscovery?
+    /// Shared pairing/reconnect ordering policy and its injectable per-candidate deadlines.
+    private let candidatePlanner: PeerConnectionCandidatePlanner
     private let config: Config
 
     private var running = false
@@ -385,12 +412,16 @@ public actor PeerClient {
     public init(
         identity: DeviceIdentity, store: any PairedDeviceStore,
         dialer: any PeerDialer, config: Config,
-        discovery: (any PeerLANBrowsing)? = nil
+        discovery: (any PeerDiscovery)? = nil,
+        rendezvousDiscovery: HydrangeaRendezvousDiscovery? = nil,
+        candidatePlanner: PeerConnectionCandidatePlanner = PeerConnectionCandidatePlanner()
     ) {
         self.identity = identity
         self.store = store
         self.dialer = dialer
         self.discovery = discovery
+        self.rendezvousDiscovery = rendezvousDiscovery
+        self.candidatePlanner = candidatePlanner
         self.config = config
     }
 
@@ -908,7 +939,26 @@ public actor PeerClient {
         guard payload.hostStaticKey != identity.staticPublicKey else {
             throw PeerPairError.selfPairing
         }
-        let endpoints = Self.endpoints(fromPayload: payload)
+        let fingerprint = DeviceIdentity.fingerprint(ofStaticKey: payload.hostStaticKey)
+        let rendezvousHostID = DeviceIdentity.hostID(ofStaticKey: payload.hostStaticKey)
+        let rendezvousContext: HydrangeaRendezvousDiscovery.Context?
+        if let token = payload.relayMembershipToken, !token.isEmpty,
+           let signingKey = payload.hostSigningPublicKey, signingKey.count == 32
+        {
+            rendezvousContext = .init(
+                hostID: rendezvousHostID,
+                membershipToken: token,
+                relayURL: payload.relayURL,
+                signingPublicKey: signingKey)
+        } else {
+            rendezvousContext = nil
+        }
+        await rendezvousDiscovery?.setContext(rendezvousContext, forFingerprint: fingerprint)
+        let discovered = await discovery?.endpoints(forFingerprint: fingerprint) ?? []
+        let endpoints = candidatePlanner.candidates(
+            explicitOrPersisted: Self.endpoints(fromPayload: payload),
+            liveDiscovered: discovered,
+            purpose: .pair)
         guard !endpoints.isEmpty else {
             // Relay codes are dialable now, so an empty set means either a transport this
             // build doesn't know at all (unknown future hint) or a code with no usable hints
@@ -918,112 +968,137 @@ public actor PeerClient {
         }
 
         let temporaryClient = PeerPairingClientBox()
+        let ceremonyTimeout = candidatePlanner.deadlines.pairCeremony
         return try await withTaskCancellationHandler {
-            // A `.wireError` before a welcome is terminal for this whole pairing, not a
-            // per-endpoint failure: the host either sealed a rejection (its user declined /
-            // channels clash) or the handshake died pre-session. Redialing the next hint just
-            // re-runs the ceremony — and for a decline, re-prompts the accepting user.
-            var terminalError: WireError?
-            dialLoop: for endpoint in endpoints {
-                // As in `manage()`: offer this build's outbound dialect, then re-run the ceremony
-                // once at v1 against this same endpoint if the peer answered like a host that
-                // predates dialect negotiation (§7.2). Without this a v2-emitting build could not
-                // pair with an old Mac at all, since a pre-session close is terminal below.
-                var attemptVersion = config.outboundProtocolVersion
-                attemptLoop: while true {
-                    try Task.checkCancellation()
-                    guard let channel = try? await dialer.dial(endpoint) else { continue dialLoop }
-                    if Task.isCancelled {
-                        channel.close()
-                        throw CancellationError()
-                    }
-                    let client = SyncClient(
-                        channel: channel, identity: identity,
-                        hostStaticKey: payload.hostStaticKey,
-                        mode: .pair(secret: payload.pairingSecret),
-                        deviceID: config.deviceID, deviceLabel: config.deviceLabel,
-                        scopeClaim: .control,
-                        releaseChannel: config.releaseChannel,
-                        deviceKind: config.selfKind.rawValue,
-                        clientCaps: config.clientCaps,
-                        addresses: localAddresses,
-                        protocolVersion: attemptVersion)
-                    temporaryClient.install(client)
-                    if Task.isCancelled {
-                        await client.disconnect()
-                        throw CancellationError()
-                    }
-                    let events = await client.start()
-                    // Bound the handshake+confirm wait (a silent host, or the sheet cancelled while
-                    // `for await` is parked between events). The cancellation handler also
-                    // disconnects this temporary client immediately, ending the stream without
-                    // waiting for a frame.
-                    let deadline = Task { [weak client] in
-                        try? await Task.sleep(for: MeshPairing.pairTimeout)
-                        if !Task.isCancelled { await client?.disconnect() }
-                    }
-                    defer {
-                        deadline.cancel()
-                        temporaryClient.clear(client)
-                    }
-                    eventLoop: for await event in events {
-                        try Task.checkCancellation()
-                        switch event {
-                        case .ready(let welcome):
-                            let record = try await pin(
-                                welcome: welcome, client: client, payload: payload)
-                            // Once `pin` returns persistence won the cancellation race. Finish the
-                            // old generation's pairing wholly, then let its owner drain us before
-                            // opening another store actor over the same durable path.
-                            await client.disconnect()
-                            await reconcile()
-                            return presence[record.deviceID]
-                                ?? PeerPresence(deviceID: record.deviceID, label: record.label)
-                        case .wireError(let wire):
-                            terminalError = wire
-                            await client.disconnect()
-                            break eventLoop
-                        default:
-                            break
-                        }
-                    }
-                    try Task.checkCancellation()
-                    // Before anything here is treated as final: an old host's version rejection
-                    // arrives as an unsealed pre-session close, indistinguishable from the drops
-                    // below, so spend the one v1 retry first (§7.2).
-                    if await client.shouldRetryAtLegacyVersion() {
-                        terminalError = nil
-                        attemptVersion = SyncProtocol.legacyVersion
-                        continue attemptLoop
-                    }
-                    // Otherwise: a recorded error ends the ceremony, and a stream that just ended
-                    // is a bare transport drop — try the next hinted endpoint.
-                    if terminalError != nil { break dialLoop }
-                    continue dialLoop
+            try await withThrowingTaskGroup(of: PeerPresence.self) { group in
+                group.addTask {
+                    try await self.pairAcrossCandidates(
+                        payload: payload, endpoints: endpoints,
+                        temporaryClient: temporaryClient)
                 }
-            }
-            try Task.checkCancellation()
-            if let terminalError {
-                // A sealed host decline / channel clash is a definitive "no"; a client-synthesized
-                // pre-session close ("handshake closed") means the window is gone or the peer is
-                // unreachable — surface each as the fitting, actionable error.
-                if terminalError.message == MeshPairing.declinedMessage
-                    || terminalError.code == .channelMismatch {
-                    throw PeerPairError.declined(terminalError.message)
+                group.addTask {
+                    try await Task.sleep(for: ceremonyTimeout)
+                    temporaryClient.disconnectCurrent()
+                    throw PeerPairError.pairingWindowExpired
                 }
-                throw PeerPairError.unreachable
+                defer { group.cancelAll() }
+                guard let result = try await group.next() else {
+                    throw PeerPairError.unreachable
+                }
+                return result
             }
-            throw PeerPairError.unreachable
         } onCancel: {
             temporaryClient.disconnectCurrent()
         }
     }
 
+    private func pairAcrossCandidates(
+        payload: PairingPayload,
+        endpoints: [PeerEndpoint],
+        temporaryClient: PeerPairingClientBox
+    ) async throws -> PeerPresence {
+        // Only an authenticated host decline or a channel mismatch is ceremony-terminal.
+        // Connect failures, bare closes, authentication failures, and an authenticated busy
+        // response are candidate-local and fall through after this endpoint's optional v1 retry.
+        var terminalError: PeerPairError?
+        var retryableError: PeerPairError?
+        dialLoop: for endpoint in endpoints {
+            // As in `manage()`: offer this build's outbound dialect, then re-run the ceremony
+            // once at v1 against this same endpoint if the peer answered like a host that
+            // predates dialect negotiation (§7.2).
+            var attemptVersion = config.outboundProtocolVersion
+            attemptLoop: while true {
+                try Task.checkCancellation()
+                let channel: any FrameChannel
+                do {
+                    channel = try await dialWithDeadline(endpoint)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    continue dialLoop
+                }
+                if Task.isCancelled {
+                    channel.close()
+                    throw CancellationError()
+                }
+                let client = SyncClient(
+                    channel: channel, identity: identity,
+                    hostStaticKey: payload.hostStaticKey,
+                    mode: .pair(secret: payload.pairingSecret),
+                    deviceID: config.deviceID, deviceLabel: config.deviceLabel,
+                    scopeClaim: .control,
+                    releaseChannel: config.releaseChannel,
+                    deviceKind: config.selfKind.rawValue,
+                    clientCaps: config.clientCaps,
+                    addresses: localAddresses,
+                    protocolVersion: attemptVersion)
+                temporaryClient.install(client)
+                if Task.isCancelled {
+                    await client.disconnect()
+                    throw CancellationError()
+                }
+                let events = await client.start()
+                // Bound the handshake+confirm wait for each candidate. The whole ceremony is
+                // independently bounded by `pair(with:)` so many candidates cannot serially
+                // outlive the accepting node's approval window.
+                let deadline = Task { [weak client] in
+                    try? await Task.sleep(for: candidatePlanner.deadlines.pairHandshake)
+                    if !Task.isCancelled { await client?.disconnect() }
+                }
+                defer {
+                    deadline.cancel()
+                    temporaryClient.clear(client)
+                }
+                eventLoop: for await event in events {
+                    try Task.checkCancellation()
+                    switch event {
+                    case .ready(let welcome):
+                        let record = try await pin(
+                            welcome: welcome, client: client, payload: payload)
+                        // Once `pin` returns persistence won the cancellation race. Finish the
+                        // old generation's pairing wholly, then let its owner drain us before
+                        // opening another store actor over the same durable path.
+                        await client.disconnect()
+                        await reconcile()
+                        return presence[record.deviceID]
+                            ?? PeerPresence(deviceID: record.deviceID, label: record.label)
+                    case .wireError(let wire):
+                        if let terminal = Self.terminalPairingError(for: wire) {
+                            terminalError = terminal
+                        } else if let retryable = Self.retryablePairingError(for: wire) {
+                            retryableError = retryable
+                        }
+                        await client.disconnect()
+                        break eventLoop
+                    default:
+                        break
+                    }
+                }
+                try Task.checkCancellation()
+                // A terminal authenticated decision must survive this compatibility branch even
+                // if the set of version-retry signals broadens in the future.
+                if await client.shouldRetryAtLegacyVersion() {
+                    guard terminalError == nil else { break dialLoop }
+                    attemptVersion = SyncProtocol.legacyVersion
+                    continue attemptLoop
+                }
+                if terminalError != nil { break dialLoop }
+                continue dialLoop
+            }
+        }
+        try Task.checkCancellation()
+        if let terminalError { throw terminalError }
+        if let retryableError { throw retryableError }
+        throw PeerPairError.unreachable
+    }
+
     /// Forget a peer Mac: stop dialing it and drop its pin. (Its record of *us* survives on
     /// the other side; its dials will fail our host's pin check once we also revoke there.)
     public func unpair(_ deviceID: String) async {
+        // Fail closed durably before the best-effort network revoke can stall.
         await store.remove(deviceID)
         await reconcile()
+        await config.revokeRelayMembership?(deviceID)
     }
 
     /// Persist the freshly-authenticated peer from a successful pairing welcome.
@@ -1032,13 +1107,29 @@ public actor PeerClient {
     ) async throws -> PairedDevice {
         let pinnedKey = await client.hostKey() ?? payload.hostStaticKey
         let deviceID = DeviceIdentity.hostID(ofStaticKey: pinnedKey)
+        let payloadSigningKey = payload.hostSigningPublicKey
+        let welcomeSigningKey = welcome.host.signingPublicKey
+        if payloadSigningKey?.count != nil, payloadSigningKey?.count != 32 {
+            throw PeerPairError.signingKeyMismatch
+        }
+        if welcomeSigningKey?.count != nil, welcomeSigningKey?.count != 32 {
+            throw PeerPairError.signingKeyMismatch
+        }
+        if let payloadSigningKey, let welcomeSigningKey,
+           payloadSigningKey != welcomeSigningKey
+        {
+            throw PeerPairError.signingKeyMismatch
+        }
+        let signingPublicKey = payloadSigningKey ?? welcomeSigningKey
         let now = Date()
-        var addresses = welcome.addresses ?? Self.addresses(fromPayload: payload)
-        if addresses.isEmpty { addresses = Self.addresses(fromPayload: payload) }
+        let bootstrapAddresses = Self.addresses(fromPayload: payload)
+        let addresses = welcome.addresses.map { bootstrapAddresses.merged(with: $0) }
+            ?? bootstrapAddresses
         // `scope` is what *we* grant the peer when it dials us back (mutual control between
         // Macs); what it granted us rides in presence, not the store.
         let record = PairedDevice(
             deviceID: deviceID, label: welcome.host.hostName, staticPublicKey: pinnedKey,
+            signingPublicKey: signingPublicKey,
             scope: .control, pairedAt: now, lastSeenAt: now,
             // Pin the kind the host declared (`.cloud` for a runner); an older host that omits
             // `hostKind` decodes as `.mac`, preserving today's behavior.
@@ -1070,9 +1161,8 @@ public actor PeerClient {
 
     // MARK: - Per-peer connection management
 
-    /// One peer's dial-forever loop. When Relay is available it is always the first baseline:
-    /// connect quickly, then probe LAN and attempt STUN in the background. Direct endpoints remain
-    /// fallback candidates when Relay itself cannot be opened.
+    /// One peer's dial-forever loop. The shared planner prefers live/persisted LAN, then Tailnet,
+    /// then Relay. A Relay session still runs the existing post-connect LAN/STUN optimization.
     private func manage(deviceID: String) async {
         var consecutiveFailures = 0
         while running, !Task.isCancelled {
@@ -1080,25 +1170,39 @@ public actor PeerClient {
                   record.kind.canOwnSessions
             else { return }
 
-            var directEndpoints = Self.endpoints(for: record.addresses)
-            // Bonjour rediscovery first: if the peer is advertising on this LAN right now, its live
-            // endpoint beats any stored `lanHint`, which goes stale the moment the peer relaunches
-            // onto a new OS-assigned port. Matched on the peer's static-key fingerprint.
+            let persistedEndpoints = Self.endpoints(for: record.addresses)
+            var liveEndpoints: [PeerEndpoint] = []
+            // Live discovery first: every fingerprint-matched local/routed service beats persisted
+            // `lanHint` data. These addresses remain routing-only until Noise authenticates them.
             if let discovery {
                 let fingerprint = DeviceIdentity.fingerprint(ofStaticKey: record.staticPublicKey)
-                if let bonjour = await discovery.endpoint(forFingerprint: fingerprint) {
-                    directEndpoints.insert(bonjour, at: 0)
+                let rendezvousContext: HydrangeaRendezvousDiscovery.Context?
+                if let token = record.relayMembershipToken, !token.isEmpty,
+                   let signingKey = record.signingPublicKey, signingKey.count == 32
+                {
+                    rendezvousContext = .init(
+                        hostID: DeviceIdentity.hostID(ofStaticKey: record.staticPublicKey),
+                        membershipToken: token,
+                        relayURL: record.relayURL,
+                        signingPublicKey: signingKey)
+                } else {
+                    rendezvousContext = nil
                 }
+                await rendezvousDiscovery?.setContext(
+                    rendezvousContext, forFingerprint: fingerprint)
+                liveEndpoints.append(contentsOf:
+                    await discovery.endpoints(forFingerprint: fingerprint))
             }
-            let lanEndpoints = directEndpoints.filter { $0.transport == .lan }
-            var endpoints: [PeerEndpoint] = []
-            // The relay room is the stable, port-independent baseline. Getting authenticated first
-            // makes the peer usable immediately; `consume` then checks these LAN endpoints before
-            // it starts STUN, leaving the relay untouched when neither optimization works.
+            var persistedAndRelay = persistedEndpoints
             if let token = record.relayMembershipToken {
-                endpoints.append(.relay(baseURLString: record.relayURL, membershipToken: token))
+                persistedAndRelay.append(
+                    .relay(baseURLString: record.relayURL, membershipToken: token))
             }
-            endpoints.append(contentsOf: directEndpoints)
+            var endpoints = candidatePlanner.candidates(
+                explicitOrPersisted: persistedAndRelay,
+                liveDiscovered: liveEndpoints,
+                purpose: .reconnect)
+            let lanEndpoints = endpoints.filter { $0.transport == .lan }
             // A LAN probe succeeded on the preceding Relay session. Try the proven endpoint before
             // Relay exactly once; if its authenticated session fails, Relay is the next candidate.
             if let promoted = promotedLANEndpoints.removeValue(forKey: deviceID) {
@@ -1124,7 +1228,9 @@ public actor PeerClient {
                 // be true for an attempt that offered better than v1.
                 var attemptVersion = config.outboundProtocolVersion
                 while true {
-                    guard let dialed = try? await dialer.dial(endpoint) else { continue dialLoop }
+                    guard let dialed = try? await dialWithDeadline(endpoint) else {
+                        continue dialLoop
+                    }
                     // Relay sessions ride the multipath mux (Hydrangea direct, SYNC §3.3) so a
                     // background hole punch can migrate their frames off the relay. Passthrough
                     // until armed at `.ready`, so a non-upgrading session is byte-identical.
@@ -1192,18 +1298,21 @@ public actor PeerClient {
         // `for await` forever. Disconnect if no welcome lands in time; the stream then ends and
         // the manage loop backs off and redials (or tries the next candidate).
         let deadline = Task { [weak client] in
-            try? await Task.sleep(for: MeshPairing.handshakeTimeout)
+            try? await Task.sleep(for: candidatePlanner.deadlines.reconnectHandshake)
             if !Task.isCancelled { await client?.disconnect() }
         }
-        for await event in events {
+        eventLoop: for await event in events {
             if Task.isCancelled { await client.disconnect() }
             switch event {
             case .ready(let welcome):
                 deadline.cancel()
+                guard await refreshRecord(deviceID: deviceID, welcome: welcome) else {
+                    await client.disconnect()
+                    break eventLoop
+                }
                 becameReady = true
                 liveClients[deviceID] = client
                 peerCapabilities[deviceID] = welcome.capabilities
-                await refreshRecord(deviceID: deviceID, welcome: welcome)
                 setPresence(deviceID) {
                     $0.label = welcome.host.hostName
                     $0.connected = true
@@ -1358,7 +1467,20 @@ public actor PeerClient {
                 // The peer Mac gossiped its group view (mesh "join") — route it into the app's
                 // single merge path, which pins new mac members, applies revocations, reconciles
                 // (so we start dialing newcomers), and re-gossips onward.
+                var relayRevocationCandidates: [String] = []
+                for tombstone in push.tombstones
+                    where tombstone.deviceID != config.deviceID
+                {
+                    if let live = await store.device(tombstone.deviceID),
+                       live.pairedAt > tombstone.revokedAt { continue }
+                    relayRevocationCandidates.append(tombstone.deviceID)
+                }
+                // Apply every local tombstone before any best-effort network revoke can stall.
                 await mergeRoster?(push, deviceID)
+                for revokedDeviceID in relayRevocationCandidates {
+                    guard await store.device(revokedDeviceID) == nil else { continue }
+                    await config.revokeRelayMembership?(revokedDeviceID)
+                }
             case .sessionList(let list):
                 setPresence(deviceID) { $0.sessions = list }
             case .sessionUpdated(let summary):
@@ -1564,8 +1686,14 @@ public actor PeerClient {
             observedAt: now)
     }
 
-    private func refreshRecord(deviceID: String, welcome: Welcome) async {
-        guard var record = await store.device(deviceID) else { return }
+    private func refreshRecord(deviceID: String, welcome: Welcome) async -> Bool {
+        guard var record = await store.device(deviceID) else { return false }
+        if let signingKey = welcome.host.signingPublicKey {
+            guard signingKey.count == 32,
+                  record.signingPublicKey == nil || record.signingPublicKey == signingKey
+            else { return false }
+            record.signingPublicKey = record.signingPublicKey ?? signingKey
+        }
         record.label = welcome.host.hostName
         let now = Date()
         record.lastSeenAt = now
@@ -1578,6 +1706,7 @@ public actor PeerClient {
             record.addresses = record.addresses?.merged(with: fresh) ?? fresh
         }
         await store.upsert(record)
+        return true
     }
 
     // MARK: - Presence plumbing
@@ -1610,6 +1739,9 @@ public actor PeerClient {
     static func endpoints(for addresses: PeerAddresses?) -> [PeerEndpoint] {
         guard let addresses else { return [] }
         var result: [PeerEndpoint] = []
+        result.append(contentsOf: (addresses.lanCandidates ?? []).map {
+            .lan(host: $0.host, port: $0.port)
+        })
         if let lan = addresses.lanHint, let endpoint = parseHostPort(lan) {
             result.append(.lan(host: endpoint.host, port: endpoint.port))
         }
@@ -1619,30 +1751,65 @@ public actor PeerClient {
         return result
     }
 
-    /// Dial candidates from a pairing payload's explicit hints (ports included). When the code
-    /// carries Relay admission, use it first so pairing becomes live before optimizing paths.
+    /// Derive candidates from a pairing payload's explicit hints (ports included). The shared
+    /// planner applies the same LAN → Tailnet → Relay policy used by managed reconnects.
     static func endpoints(fromPayload payload: PairingPayload) -> [PeerEndpoint] {
         var result: [PeerEndpoint] = []
-        if let token = payload.relayMembershipToken, !token.isEmpty {
-            result.append(.relay(baseURLString: payload.relayURL, membershipToken: token))
-        }
+        result.append(contentsOf: (payload.lanCandidates ?? []).map {
+            .lan(host: $0.host, port: $0.port)
+        })
         if let host = payload.lanHost, let port = payload.lanPort {
             result.append(.lan(host: host, port: port))
         }
         if let host = payload.tailnetHost, let port = payload.tailnetPort {
             result.append(.tailnet(host: host, port: port))
         }
+        if let token = payload.relayMembershipToken, !token.isEmpty {
+            result.append(.relay(baseURLString: payload.relayURL, membershipToken: token))
+        }
         return result
     }
 
-    /// Seed addresses for a fresh pin when the welcome didn't carry any.
+    /// Race a transport open against the planner's per-candidate connect bound. Production
+    /// dialers honor task cancellation; the losing task is cancelled before this scope returns.
+    private func dialWithDeadline(_ endpoint: PeerEndpoint) async throws -> any FrameChannel {
+        let dialer = self.dialer
+        let timeout = candidatePlanner.deadlines.connect
+        return try await withThrowingTaskGroup(of: (any FrameChannel).self) { group in
+            group.addTask { try await dialer.dial(endpoint) }
+            group.addTask {
+                try await Task.sleep(for: timeout)
+                throw PeerDialError.timedOut
+            }
+            guard let channel = try await group.next() else { throw PeerDialError.timedOut }
+            group.cancelAll()
+            return channel
+        }
+    }
+
+    /// Only errors sealed by an authenticated host decision (or the authenticated channel gate)
+    /// terminate pairing. Everything else is an endpoint-local connection/authentication failure.
+    private static func terminalPairingError(for error: WireError) -> PeerPairError? {
+        guard error.message == MeshPairing.declinedMessage || error.code == .channelMismatch
+        else { return nil }
+        return .declined(error.message)
+    }
+
+    /// Busy is authenticated but candidate-local: another path may be the suspended original
+    /// request. If every candidate reports/falls through, surface an honest retry-later result.
+    private static func retryablePairingError(for error: WireError) -> PeerPairError? {
+        guard error.code == .pairingBusy else { return nil }
+        return .hostStillDeciding
+    }
+
+    /// Preserve every payload bootstrap field before a Welcome overlays its present fields.
     static func addresses(fromPayload payload: PairingPayload) -> PeerAddresses {
         var lanHint: String?
         if let host = payload.lanHost, let port = payload.lanPort {
             lanHint = "\(host):\(port)"
         }
         return PeerAddresses(
-            lanHint: lanHint, tailnet: payload.tailnetHost,
+            lanHint: lanHint, lanCandidates: payload.lanCandidates, tailnet: payload.tailnetHost,
             relayRoomID: payload.relayRoomID, updatedAt: Date())
     }
 

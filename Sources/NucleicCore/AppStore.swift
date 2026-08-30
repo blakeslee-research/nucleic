@@ -1763,7 +1763,6 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// node republishes on every presence update) doesn't re-log a transition that didn't happen.
     @ObservationIgnored var hydrangeaNodeClientState: HydrangeaClientState = .off
     var hydrangeaNodePairingWindowID: UUID?
-    var hydrangeaInboundPairingRequestID: UUID?
     /// Display name advertised to paired devices (the Mac's name).
     public var syncHostName: String = "Mac"
 
@@ -1799,6 +1798,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// Per-method start failures for the Settings status rows ("Tailnet: login pending…").
     /// A method missing here and present in `syncActiveTransports` is healthy.
     public internal(set) var syncTransportHealth: [SyncTransportHint: String] = [:]
+    /// Per configured wide-area DNS-SD domain, published by the node-owned discovery runtime.
+    public internal(set) var discoveryDomainHealth: [String: DiscoveryDomainHealth] = [:]
+    @ObservationIgnored private var discoveryDomainHealthTask: Task<Void, Never>?
     /// The canonical host identifier (full SHA-256 of the host static key) advertised in
     /// `Welcome.host.hostID` — rename-proof, unlike `syncHostName`. Set when the sync
     /// server loads the host identity.
@@ -2183,18 +2185,20 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// Single-flight guard for `recoverInterruptedTransfers` (mesh P5) — the launch call and the
     /// per-peer-connect call must not run the same reconcile twice concurrently.
     private var isRecoveringTransfers = false
-    /// A Mac is mid-pairing and needs the user's confirm (mesh P4 — pairing a Mac grants it
-    /// control of this one, so QR possession alone isn't enough). Drives a dialog on the
-    /// pairing sheet; `resolveMacPairing` answers it.
+    /// The awaiting portion of `macPairApprovalState`, exposed to SwiftUI. It becomes nil as soon
+    /// as a button synchronously claims the decision. The node's close callback normally moves the
+    /// underlying state to `.closed`; a missing node closes locally because no callback can arrive.
     public internal(set) var pendingMacPairRequest: MacPairRequest?
+    @ObservationIgnored var macPairApprovalState: MacPairApprovalState = .closed
+    /// A close can overtake the detached host-delegate request projection. Remembering closed IDs
+    /// prevents that late request callback from resurrecting an already retired trust prompt. The
+    /// bounded FIFO covers plausible callback reordering without growing for the lifetime of the app.
+    @ObservationIgnored var retiredMacPairRequestIDs: [UUID] = []
+    static let retiredMacPairRequestIDLimit = 64
     /// Inbound transfers stranded at `.ready` by a relaunch (mesh P5) — staged + verified here, but
     /// the source vanished before commit. The UI offers each an "Activate anyway" / "Discard".
     /// Populated by `recoverInterruptedTransfers`; cleared as the user resolves each.
     public private(set) var pendingArrivedTransfers: [ArrivedTransferPrompt] = []
-    private var macPairContinuation: CheckedContinuation<Bool, Never>?
-    /// The fail-closed timer for the pending confirm, cancelled the instant it resolves so a
-    /// stale timer from a prior attempt can never answer a later one.
-    private var macPairTimeoutTask: Task<Void, Never>?
     /// Sessions currently blocked in the `LockManager` queue, so the UI can show a "waiting"
     /// indicator on the blocked chat (LOCKING §4). Driven by `arbitrate` + `reconcileLocks`.
     public private(set) var sessionsWaitingForAccess: Set<SessionID> = []
@@ -16944,11 +16948,23 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// node login for seconds, and a toggle-off or method change during that window is
     /// honored at the commit point).
     public func startSyncServer(additionalListeners: [any SyncListener] = []) async {
+        startDiscoveryDomainHealthObservation()
         let node = hydrangeaNodeForStart(additionalListeners: additionalListeners)
         await node.restartTransports(resolvedHydrangeaTransportSelection())
         await node.start()
         await refreshHydrangeaSettings()
         await foldHydrangeaNode(snapshot: await node.diagnostics.serverSnapshot())
+    }
+
+    private func startDiscoveryDomainHealthObservation() {
+        guard discoveryDomainHealthTask == nil else { return }
+        discoveryDomainHealthTask = Task { [weak self] in
+            let updates = await DiscoveryDomainHealthCenter.shared.updates()
+            for await snapshot in updates {
+                guard let self, !Task.isCancelled else { return }
+                discoveryDomainHealth = snapshot
+            }
+        }
     }
 
     /// Live relay room-socket health from `RelayListener`'s redial loop: each failed dial
@@ -17579,6 +17595,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     }
 
     public func stopSyncServer() async {
+        discoveryDomainHealthTask?.cancel()
+        discoveryDomainHealthTask = nil
+        discoveryDomainHealth = [:]
         guard let hydrangeaNode else { return }
         await hydrangeaNode.stop()
         await foldHydrangeaNode(snapshot: await hydrangeaNode.diagnostics.serverSnapshot())
@@ -17862,30 +17881,40 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         return addresses.isEmpty ? nil : addresses
     }
 
-    /// Answer (or clear) a pending Mac-pairing confirm. `approved: false` also runs when the
-    /// pairing window closes or the server stops, so the waiting handshake fails closed.
-    public func resolveMacPairing(_ approved: Bool) {
-        macPairTimeoutTask?.cancel()
-        macPairTimeoutTask = nil
-        // Withdraw the forwarded prompt on any phone showing it (harmless if none is).
-        if let pending = pendingMacPairRequest {
-            broadcast(.macPairResolved(deviceID: pending.deviceID, approved: approved))
+    /// Claim and answer exactly the node request rendered by the local pairing UI. This method is
+    /// intentionally synchronous: the state transition and presentation withdrawal happen on the
+    /// main actor before the response task can suspend, so a second button or presentation callback
+    /// cannot submit a competing decision.
+    public func answerPendingMacPairing(_ approved: Bool, requestID: UUID) {
+        guard case .awaiting(let request) = macPairApprovalState,
+              request.requestID == requestID
+        else { return }
+
+        guard let hydrangeaNode else {
+            retireMacPairRequestID(request.requestID)
+            macPairApprovalState = .closed
+            pendingMacPairRequest = nil
+            lastError = "Couldn’t answer the Mac pairing request because the pairing service stopped."
+            return
         }
+
+        macPairApprovalState = .submitting(request, approved: approved)
         pendingMacPairRequest = nil
-        macPairContinuation?.resume(returning: approved)
-        macPairContinuation = nil
+        Task {
+            await hydrangeaNode.respondToInboundPairing(
+                HydrangeaInboundPairingResponse(
+                    requestID: request.requestID,
+                    approved: approved))
+        }
     }
 
-    /// Answer a Mac-pair confirm relayed from a phone (`ClientMsg.respondMacPair`). Guards on the
-    /// pending request's `deviceID` so a stale answer (the request already resolved/withdrawn, or a
-    /// different Mac is now pending) is ignored.
-    public func respondToMacPairing(deviceID: String, approve: Bool) async {
-        guard pendingMacPairRequest?.deviceID == deviceID,
-              let requestID = hydrangeaInboundPairingRequestID,
-              let hydrangeaNode
-        else { return }
-        await hydrangeaNode.respondToInboundPairing(
-            HydrangeaInboundPairingResponse(requestID: requestID, approved: approve))
+    func retireMacPairRequestID(_ requestID: UUID) {
+        guard !retiredMacPairRequestIDs.contains(requestID) else { return }
+        retiredMacPairRequestIDs.append(requestID)
+        if retiredMacPairRequestIDs.count > Self.retiredMacPairRequestIDLimit {
+            retiredMacPairRequestIDs.removeFirst(
+                retiredMacPairRequestIDs.count - Self.retiredMacPairRequestIDLimit)
+        }
     }
 
     /// Pair this Mac to a sibling Mac by its pasted `nucleic://pair` link (mesh P4). Throws
@@ -18201,13 +18230,49 @@ public struct ArrivedTransferPrompt: Sendable, Equatable, Identifiable {
 /// A Mac mid-pairing awaiting the user's confirm (mesh P4) — what the accepting Mac's
 /// pairing sheet renders in its allow/deny dialog.
 public struct MacPairRequest: Sendable, Equatable, Identifiable {
-    public var id: String { deviceID }
+    public var id: UUID { requestID }
+    public let requestID: UUID
     public let deviceID: String
     public let label: String
+    /// Grouped, upper-case SHA-256 prefix of the Noise-authenticated static key. The device ID is
+    /// deliberately not a fallback: on an initial XX handshake it is only a plaintext claim.
+    public let fingerprint: String
 
-    public init(deviceID: String, label: String) {
+    public init(
+        requestID: UUID,
+        deviceID: String,
+        label: String,
+        staticPublicKey: Data?
+    ) {
+        self.requestID = requestID
         self.deviceID = deviceID
         self.label = label
+        if let staticPublicKey {
+            fingerprint = Self.formatFingerprint(
+                DeviceIdentity.fingerprint(ofStaticKey: staticPublicKey))
+        } else {
+            fingerprint = "Unavailable"
+        }
+    }
+
+    private static func formatFingerprint(_ raw: String) -> String {
+        let characters = Array(raw.uppercased())
+        return stride(from: 0, to: characters.count, by: 4).map { start in
+            String(characters[start..<min(start + 4, characters.count)])
+        }.joined(separator: " ")
+    }
+}
+
+enum MacPairApprovalState: Sendable, Equatable {
+    case awaiting(MacPairRequest)
+    case submitting(MacPairRequest, approved: Bool)
+    case closed
+
+    var request: MacPairRequest? {
+        switch self {
+        case .awaiting(let request), .submitting(let request, _): return request
+        case .closed: return nil
+        }
     }
 }
 
@@ -18473,32 +18538,19 @@ extension AppStore: SyncHostBridge {
         get async { await currentLocalAddresses() }
     }
 
-    /// A Mac completed the pairing handshake and wants in (mesh P4 locked decision: control
-    /// scope needs an explicit confirm on the accepting Mac, not just QR possession). Publishes
-    /// the request for the pairing sheet's dialog and waits for `resolveMacPairing` — or fails
-    /// closed after a timeout, when another confirm is already pending, or when it can't be
-    /// shown (no pairing window open).
-    public func approveMacPairing(deviceID: String, label: String) async -> Bool {
-        // Headless runner: no operator to confirm, and the one-shot pairing code already gates
-        // this join cryptographically — accept without a prompt (see `meshAutoApprovePairing`).
-        if meshAutoApprovePairing { return true }
-        guard macPairContinuation == nil, pairingQR != nil else { return false }
-        pendingMacPairRequest = MacPairRequest(deviceID: deviceID, label: label)
-        // Forward the confirm to control-scope clients too, so the phone that shared the join code
-        // can approve the join (first responder wins with this Mac's own dialog). Crucial for a
-        // phone-relayed mint, where this Mac's pairing sheet isn't even open to show the dialog.
-        broadcast(.macPairRequested(WireMacPairRequest(deviceID: deviceID, label: label)))
-        // The timer is stored and cancelled by `resolveMacPairing` the moment this confirm is
-        // answered, so it can only ever resolve the request it was armed for — no value-equality
-        // guard that a later, identical attempt could trip.
-        macPairTimeoutTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(120))
-            guard !Task.isCancelled else { return }
-            self?.resolveMacPairing(false)
-        }
-        return await withCheckedContinuation { continuation in
-            macPairContinuation = continuation
-        }
+    /// The AppStore is no longer a live `ConnectionHandler` bridge; every production host is
+    /// constructed by `HydrangeaNode` with `HydrangeaServerBridgeAdapter`. Keep an accidental
+    /// legacy construction fail-closed instead of inheriting `SyncHostBridge`'s permissive test
+    /// default. The node-owned route publishes and resolves the request through its delegate.
+    public func approveMacPairing(
+        deviceID: String,
+        label: String,
+        staticPublicKey: Data
+    ) async -> MacPairingApprovalOutcome {
+        _ = deviceID
+        _ = label
+        _ = staticPublicKey
+        return .declined
     }
 
     /// The peer table or presence changed (a device paired, connected, disconnected, or moved).
@@ -20867,6 +20919,9 @@ extension AppStore: SyncHostBridge {
                 ? "none" : syncActiveTransports.map(\.label).sorted().joined(separator: ", ")))
         for (transport, failure) in syncTransportHealth.sorted(by: { $0.key.label < $1.key.label }) {
             out.append("Health \(transport.label): \(failure)")
+        }
+        for (domain, health) in discoveryDomainHealth.sorted(by: { $0.key < $1.key }) {
+            out.append("Discovery \(domain): \(health)")
         }
         for peer in meshPeers {
             out.append("Peer \(peer.label) [\(peer.deviceID.prefix(12))] "

@@ -1395,6 +1395,11 @@ final class NodeTestRuntime: HydrangeaNodeMigrationHook, @unchecked Sendable {
     private let listenerModes: [ListenerTransport: NodeTestListener.Mode]
     private let pairedStoreURL: URL?
     private let relayInitialFailure: String?
+    private let relayMembershipMinter:
+        @Sendable (String) async throws -> WireRelayMembership
+    private let lanCandidateHost: String?
+    private let lanCandidatePort: UInt16?
+    private let tailnetAddresses: (ip4: String?, ip6: String?)?
     private let durabilityDataSource: any HydrangeaDurabilityDataSource
     private let durabilityRuntimeFactory: HydrangeaDurabilityRuntimeFactory
     private let garbageCollectionMode: HydrangeaGCMode
@@ -1430,6 +1435,14 @@ final class NodeTestRuntime: HydrangeaNodeMigrationHook, @unchecked Sendable {
         listenerModes: [ListenerTransport: NodeTestListener.Mode] = [:],
         pairedStoreURL: URL? = nil,
         relayInitialFailure: String? = nil,
+        relayMembershipMinter: @escaping @Sendable (String) async throws
+            -> WireRelayMembership = { _ in
+                WireRelayMembership(roomID: "test-room", token: "test-token")
+            },
+        lanCandidateHost: String? = "127.0.0.1",
+        lanCandidatePort: UInt16? = 9_443,
+        tailnetAddresses: (ip4: String?, ip6: String?)? =
+            (ip4: "100.64.0.10", ip6: nil),
         durabilityDataSource: any HydrangeaDurabilityDataSource =
             NodeTestEmptyDurabilityDataSource(),
         durabilityRuntimeFactory: HydrangeaDurabilityRuntimeFactory = .live,
@@ -1454,6 +1467,10 @@ final class NodeTestRuntime: HydrangeaNodeMigrationHook, @unchecked Sendable {
         self.listenerModes = listenerModes
         self.pairedStoreURL = pairedStoreURL
         self.relayInitialFailure = relayInitialFailure
+        self.relayMembershipMinter = relayMembershipMinter
+        self.lanCandidateHost = lanCandidateHost
+        self.lanCandidatePort = lanCandidatePort
+        self.tailnetAddresses = tailnetAddresses
         self.durabilityDataSource = durabilityDataSource
         self.durabilityRuntimeFactory = durabilityRuntimeFactory
         self.garbageCollectionMode = garbageCollectionMode
@@ -1494,7 +1511,7 @@ final class NodeTestRuntime: HydrangeaNodeMigrationHook, @unchecked Sendable {
             tailnetFactory: HydrangeaTailnetFactory(
                 statusStream: { AsyncStream { _ in } },
                 makeListener: { [self] _ in try await makeTailnetCandidate() },
-                addresses: { (ip4: "100.64.0.10", ip6: nil) },
+                addresses: { [tailnetAddresses] in tailnetAddresses },
                 stop: { [self] in recordTailnetStop() }),
             relayFactory: HydrangeaRelayFactory { [self] identity, baseURL, _ in
                 makeRelayCandidate(identity: identity, baseURL: baseURL)
@@ -1648,12 +1665,17 @@ final class NodeTestRuntime: HydrangeaNodeMigrationHook, @unchecked Sendable {
         lock.nodeTestWithLock { hosts[generation - 1].store }
     }
 
+    func host(generation: Int) -> SyncHost {
+        lock.nodeTestWithLock { hosts[generation - 1].host }
+    }
+
     func simulatePairing(generation: Int, device: PairedDevice) async -> Bool {
         let record = lock.nodeTestWithLock { hosts[generation - 1] }
         let approved = await record.bridge.approveMacPairing(
             deviceID: device.deviceID,
-            label: device.label)
-        guard approved else { return false }
+            label: device.label,
+            staticPublicKey: device.staticPublicKey)
+        guard approved == .approved else { return false }
         await record.store.upsert(device)
         await record.host.cancelPairing()
         await record.bridge.meshPeersChanged()
@@ -1747,8 +1769,11 @@ final class NodeTestRuntime: HydrangeaNodeMigrationHook, @unchecked Sendable {
         let listener = makeListener(.lan)
         return HydrangeaLANListenerCandidate(
             listener: listener,
-            assignedPort: { 9_443 },
-            localHost: { "127.0.0.1" })
+            assignedPort: { [lanCandidatePort] in lanCandidatePort },
+            localHost: { [lanCandidateHost] in lanCandidateHost },
+            injectedCandidates: { [lanCandidateHost] port in
+                lanCandidateHost.map { [WireLANEndpoint(host: $0, port: port)] } ?? []
+            })
     }
 
     private func makeTailnetCandidate() async throws -> HydrangeaTailnetListenerCandidate {
@@ -1782,7 +1807,8 @@ final class NodeTestRuntime: HydrangeaNodeMigrationHook, @unchecked Sendable {
             access: RelayAccess(
                 identity: identity, baseURL: baseURL, secretStore: secretStore),
             listener: listener,
-            initialFailure: relayInitialFailure)
+            initialFailure: relayInitialFailure,
+            mintMembership: relayMembershipMinter)
     }
 
     private func recordTailnetStop() {

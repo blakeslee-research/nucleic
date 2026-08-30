@@ -349,6 +349,7 @@ public actor SyncClient {
         let hello = Hello(
             protocolVersion: protocolVersion,
             deviceID: deviceID, deviceLabel: deviceLabel,
+            signingPublicKey: identity.signingPublicKey,
             scopeClaim: scopeClaim, pushToken: pushToken, pushTopic: pushTopic,
             channel: releaseChannel,
             deviceKind: deviceKind, clientCaps: clientCaps, addresses: addresses)

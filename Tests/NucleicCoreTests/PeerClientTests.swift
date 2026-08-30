@@ -15,20 +15,119 @@ import NucleicProtocol
         let listener = ManualListener()
         let host: SyncHost
 
-        init(bridge: FakeSyncBridge) async throws {
+        init(bridge: FakeSyncBridge, directPathEnabled: Bool? = nil) async throws {
             self.bridge = bridge
             self.host = SyncHost(
                 identity: identity, bridge: bridge, store: store,
-                dedupGrace: .milliseconds(50))
+                dedupGrace: .milliseconds(50), directPathEnabled: directPathEnabled)
             try await host.start(listener: listener)
+        }
+    }
+
+    /// Records every candidate while allowing selected opens to fail a fixed number of times.
+    /// Used to prove ordering/fallback and the one-shot Relay → proven-LAN promotion.
+    private final class ScriptedPeerDialer: PeerDialer, @unchecked Sendable {
+        private let inner = LoopbackPeerDialer()
+        private let lock = NSLock()
+        private var failures: [(endpoint: PeerEndpoint, remaining: Int)]
+        private var attempts: [PeerEndpoint] = []
+
+        init(failures: [(PeerEndpoint, Int)] = []) {
+            self.failures = failures
+        }
+
+        func route(host: String, to listener: ManualListener) {
+            inner.route(host: host, to: listener)
+        }
+
+        var dialed: [PeerEndpoint] { lock.withLock { attempts } }
+
+        func dial(_ endpoint: PeerEndpoint) async throws -> any FrameChannel {
+            let shouldFail = lock.withLock { () -> Bool in
+                attempts.append(endpoint)
+                guard let index = failures.firstIndex(where: {
+                    $0.endpoint == endpoint && $0.remaining > 0
+                }) else { return false }
+                failures[index].remaining -= 1
+                return true
+            }
+            if shouldFail { throw PeerDialError.unreachable("scripted candidate failure") }
+            return try await inner.dial(endpoint)
+        }
+    }
+
+    /// In-memory routing that reports the candidate's transport on both channel ends, matching
+    /// real Relay channels so `SyncHost` and `PeerClient` install their multipath wrappers.
+    private final class TransportAwarePeerDialer: PeerDialer, @unchecked Sendable {
+        private let lock = NSLock()
+        private var routes: [String: ManualListener] = [:]
+        private var attempts: [PeerEndpoint] = []
+
+        func route(host: String, to listener: ManualListener) {
+            lock.withLock { routes[host] = listener }
+        }
+
+        var dialed: [PeerEndpoint] { lock.withLock { attempts } }
+
+        func dial(_ endpoint: PeerEndpoint) async throws -> any FrameChannel {
+            let host = switch endpoint {
+            case .lan(let host, _), .tailnet(let host, _): host
+            case .bonjour(let serviceName, _): serviceName
+            case .relay(_, let membershipToken): membershipToken
+            }
+            let listener = lock.withLock { () -> ManualListener? in
+                attempts.append(endpoint)
+                return routes[host]
+            }
+            guard let listener else { throw PeerDialError.unreachable("no route to \(host)") }
+            let channels = MemoryChannel.pair(transport: endpoint.transport)
+            listener.push(channels.server)
+            return channels.client
+        }
+    }
+
+    /// A local STUN responder keeps the Relay → Direct regression deterministic and offline.
+    private final class StunResponder: @unchecked Sendable {
+        let port: UInt16
+        private let socket: UDPSocket
+        private let task: Task<Void, Never>
+
+        init() throws {
+            let socket = try UDPSocket(port: 0, ipv6: false)
+            self.socket = socket
+            self.port = socket.localPort
+            self.task = Task {
+                let clock = ContinuousClock()
+                while !Task.isCancelled {
+                    guard let packet = try? await socket.receive(
+                        deadline: clock.now + .seconds(30))
+                    else { continue }
+                    guard packet.data.count >= 20 else { continue }
+                    let transactionID = Data(packet.data.suffix(12))
+                    var response = Data([0x01, 0x01, 0x00, 0x0C, 0x21, 0x12, 0xA4, 0x42])
+                    response += transactionID
+                    response += Data([0x00, 0x20, 0x00, 0x08])
+                    let xorPort = packet.from.port ^ UInt16(StunMessage.magicCookie >> 16)
+                    response += Data([0x00, 0x01, UInt8(xorPort >> 8), UInt8(xorPort & 0xFF)])
+                    let octets = packet.from.ip.split(separator: ".").compactMap { UInt8($0) }
+                    response += Data(zip(octets, [0x21, 0x12, 0xA4, 0x42]).map(^))
+                    try? socket.send(response, to: packet.from)
+                }
+            }
+        }
+
+        func stop() {
+            task.cancel()
+            socket.closeSocket()
         }
     }
 
     private func makePeerClient(
         dialer: any PeerDialer, identity: DeviceIdentity = DeviceIdentity(),
         store: any PairedDeviceStore = InMemoryPairedDeviceStore(), label: String = "Mac B",
-        discovery: (any PeerLANBrowsing)? = nil, directEnabled: Bool = false,
-        outboundProtocolVersion: Int = SyncProtocol.defaultOutboundVersion
+        discovery: (any PeerDiscovery)? = nil, directEnabled: Bool = false,
+        outboundProtocolVersion: Int = SyncProtocol.defaultOutboundVersion,
+        candidatePlanner: PeerConnectionCandidatePlanner = PeerConnectionCandidatePlanner()
     ) -> (client: PeerClient, identity: DeviceIdentity, store: any PairedDeviceStore) {
         let client = PeerClient(
             identity: identity, store: store, dialer: dialer,
@@ -37,13 +136,13 @@ import NucleicProtocol
                 maxReconnectDelay: .milliseconds(50), idleRecheckDelay: .milliseconds(50),
                 directEnabled: directEnabled,
                 outboundProtocolVersion: outboundProtocolVersion),
-            discovery: discovery)
+            discovery: discovery, candidatePlanner: candidatePlanner)
         return (client, identity, store)
     }
 
-    /// Relay is the immediate baseline even when a valid LAN address is known. Once authenticated,
-    /// the client probes LAN without dropping Relay, then promotes the session to that proven path.
-    @Test func connectsRelayFirstThenPromotesToLAN() async throws {
+    /// A failed direct-first attempt falls back to Relay without removing the existing post-Relay
+    /// LAN probe. Once that probe proves the endpoint, the next managed pass promotes it once.
+    @Test func fallsBackToRelayThenPromotesProvenLAN() async throws {
         let bridge = FakeSyncBridge(localAddresses: nil)
         let a = try await HostEnd(bridge: bridge)
         let bIdentity = DeviceIdentity()
@@ -56,7 +155,10 @@ import NucleicProtocol
             scope: .control, pairedAt: Date(), kind: .mac, capabilities: .hostAndAgents,
             addresses: PeerAddresses(lanHint: "mac-a.local:41000"),
             relayMembershipToken: "relay-tok-a"))
-        let dialer = LoopbackPeerDialer()
+        let lan = PeerEndpoint.lan(host: "mac-a.local", port: 41000)
+        let relay = PeerEndpoint.relay(
+            baseURLString: nil, membershipToken: "relay-tok-a")
+        let dialer = ScriptedPeerDialer(failures: [(lan, 1)])
         dialer.route(host: "relay-tok-a", to: a.listener)
         dialer.route(host: "mac-a.local", to: a.listener)
         let (b, _, _) = makePeerClient(
@@ -67,11 +169,11 @@ import NucleicProtocol
             (await b.presences()).filter { $0.connected && $0.transport == .lan }
         }
         #expect(connected.first?.deviceID == a.identity.hostID)
-        #expect(dialer.dialed.count >= 3)
-        #expect(dialer.dialed[0] == .relay(
-            baseURLString: nil, membershipToken: "relay-tok-a"))
-        #expect(dialer.dialed[1] == .lan(host: "mac-a.local", port: 41000)) // reachability probe
-        #expect(dialer.dialed[2] == .lan(host: "mac-a.local", port: 41000)) // promoted session
+        #expect(dialer.dialed.count >= 4)
+        #expect(dialer.dialed[0] == lan)    // normal direct-first attempt fails
+        #expect(dialer.dialed[1] == relay)  // Relay remains the fallback session
+        #expect(dialer.dialed[2] == lan)    // post-Relay reachability probe
+        #expect(dialer.dialed[3] == lan)    // one-shot promoted authenticated session
 
         await b.stop()
         await a.host.stop()
@@ -109,6 +211,49 @@ import NucleicProtocol
         await a.host.stop()
     }
 
+    /// Direct-first planning does not turn the post-Relay STUN path into an initial candidate:
+    /// a Relay-only reconnect establishes Relay, then the existing driver migrates the live mux.
+    @Test func relaySuccessStillUpgradesThroughDirectDriver() async throws {
+        let stun = try StunResponder()
+        setenv("NUCLEIC_STUN_SERVERS", "127.0.0.1:\(stun.port)", 1)
+        defer {
+            unsetenv("NUCLEIC_STUN_SERVERS")
+            stun.stop()
+        }
+
+        let bridge = FakeSyncBridge(
+            capabilities: WireCapabilities(
+                canModifyToolInput: true, allowAlwaysScopes: [.session, .toolName],
+                canDirectConnect: true),
+            localAddresses: nil)
+        let a = try await HostEnd(bridge: bridge, directPathEnabled: true)
+        let bIdentity = DeviceIdentity()
+        await a.store.upsert(PairedDevice(
+            deviceID: bIdentity.hostID, label: "Mac B", staticPublicKey: bIdentity.staticPublicKey,
+            scope: .control, pairedAt: Date(), kind: .mac, capabilities: .hostAndAgents))
+        let bStore = InMemoryPairedDeviceStore()
+        await bStore.upsert(PairedDevice(
+            deviceID: a.identity.hostID, label: "Mac A", staticPublicKey: a.identity.staticPublicKey,
+            scope: .control, pairedAt: Date(), kind: .mac, capabilities: .hostAndAgents,
+            relayMembershipToken: "relay-direct"))
+        let relay = PeerEndpoint.relay(
+            baseURLString: nil, membershipToken: "relay-direct")
+        let dialer = TransportAwarePeerDialer()
+        dialer.route(host: "relay-direct", to: a.listener)
+        let (b, _, _) = makePeerClient(
+            dialer: dialer, identity: bIdentity, store: bStore, directEnabled: true)
+        _ = await b.start()
+
+        let upgraded = await poll(timeout: .seconds(20)) {
+            (await b.presences()).filter { $0.connected && $0.transport == .direct }
+        }
+        #expect(upgraded.first?.deviceID == a.identity.hostID)
+        #expect(dialer.dialed == [relay])
+
+        await b.stop()
+        await a.host.stop()
+    }
+
     /// Bonjour rediscovery beats a stale stored hint: a peer advertising on the LAN is dialed at its
     /// live endpoint (resolved by fingerprint) *before* the stored `lanHint`, so a Mac that
     /// relaunched onto a new OS-assigned port reconnects without waiting for any hint refresh.
@@ -128,8 +273,8 @@ import NucleicProtocol
         let dialer = LoopbackPeerDialer()
         dialer.route(host: "mac-a-live", to: a.listener)  // the Bonjour service name resolves here
         let fingerprint = DeviceIdentity.fingerprint(ofStaticKey: a.identity.staticPublicKey)
-        let discovery = StubLANBrowser(byFingerprint: [
-            fingerprint: .bonjour(serviceName: "mac-a-live", domain: "local.")])
+        let discovery = LANBrowsingDiscovery(StubLANBrowser(byFingerprint: [
+            fingerprint: .bonjour(serviceName: "mac-a-live", domain: "local.")]))
         let (b, _, _) = makePeerClient(
             dialer: dialer, identity: bIdentity, store: bStore, discovery: discovery)
         _ = await b.start()
@@ -140,6 +285,150 @@ import NucleicProtocol
         #expect(dialer.dialed.first == .bonjour(serviceName: "mac-a-live", domain: "local."))
 
         await b.stop()
+        await a.host.stop()
+    }
+
+    /// Pairing uses the payload's authenticated host-key fingerprint for the same live-discovery
+    /// lookup as reconnect, and the live Bonjour route precedes the payload's stale LAN hint.
+    @Test func pairingPrefersLiveBonjourOverPayloadLAN() async throws {
+        let bridge = FakeSyncBridge(localAddresses: nil)
+        let a = try await HostEnd(bridge: bridge)
+        let dialer = LoopbackPeerDialer()
+        dialer.route(host: "mac-a-live", to: a.listener)
+        let fingerprint = DeviceIdentity.fingerprint(ofStaticKey: a.identity.staticPublicKey)
+        let discovery = LANBrowsingDiscovery(StubLANBrowser(byFingerprint: [
+            fingerprint: .bonjour(serviceName: "mac-a-live", domain: "local."),
+        ]))
+        let (b, _, bStore) = makePeerClient(dialer: dialer, discovery: discovery)
+        _ = await b.start()
+
+        let payload = await a.host.beginPairing(
+            lanHost: "mac-a-stale.local", lanPort: 40000)
+        try await b.pair(with: payload.qrString())
+
+        #expect(await bStore.all().first?.deviceID == a.identity.hostID)
+        #expect(dialer.dialed.first == .bonjour(
+            serviceName: "mac-a-live", domain: "local."))
+
+        await b.stop()
+        await a.host.stop()
+    }
+
+    /// Routed DNS-SD candidates are live-direct routes just like local Bonjour: they precede a
+    /// persisted LAN hint, and an ordinary dial failure falls through to that stored hint.
+    @Test func wideAreaDiscoveryPrecedesStoredLANAndFallsThrough() async throws {
+        let a = try await HostEnd(bridge: FakeSyncBridge(localAddresses: nil))
+        let bIdentity = DeviceIdentity()
+        await a.store.upsert(PairedDevice(
+            deviceID: bIdentity.hostID, label: "Mac B", staticPublicKey: bIdentity.staticPublicKey,
+            scope: .control, pairedAt: Date(), kind: .mac, capabilities: .hostAndAgents))
+        let bStore = InMemoryPairedDeviceStore()
+        await bStore.upsert(PairedDevice(
+            deviceID: a.identity.hostID, label: "Mac A", staticPublicKey: a.identity.staticPublicKey,
+            scope: .control, pairedAt: Date(), kind: .mac, capabilities: .hostAndAgents,
+            addresses: PeerAddresses(lanHint: "stored.example:41000")))
+        let wide = PeerEndpoint.bonjour(serviceName: "wide-a", domain: "corp.example.")
+        let stored = PeerEndpoint.lan(host: "stored.example", port: 41000)
+        let dialer = ScriptedPeerDialer(failures: [(wide, 1)])
+        dialer.route(host: "stored.example", to: a.listener)
+        let fingerprint = DeviceIdentity.fingerprint(ofStaticKey: a.identity.staticPublicKey)
+        let discovery = StubPeerDiscovery(byFingerprint: [fingerprint: [wide]])
+        let (b, _, _) = makePeerClient(
+            dialer: dialer, identity: bIdentity, store: bStore, discovery: discovery)
+        _ = await b.start()
+
+        let connected = await poll { (await b.presences()).filter(\.connected) }
+        #expect(connected.first?.deviceID == a.identity.hostID)
+        #expect(Array(dialer.dialed.prefix(2)) == [wide, stored])
+
+        await b.stop()
+        await a.host.stop()
+    }
+
+    /// Discovery supplies only an untrusted route. Pairing can use that route ahead of Relay, but
+    /// the service name/domain never enters `PeerAddresses`; only authenticated Welcome/payload
+    /// address assertions are persisted after Noise completes.
+    @Test func pairsDirectlyFromWideAreaHitWithoutPersistingItOrDialingRelay() async throws {
+        let a = try await HostEnd(bridge: FakeSyncBridge(localAddresses: nil))
+        let wide = PeerEndpoint.bonjour(serviceName: "wide-a", domain: "corp.example.")
+        let relay = PeerEndpoint.relay(baseURLString: nil, membershipToken: "relay-unused")
+        let dialer = LoopbackPeerDialer()
+        dialer.route(host: "wide-a", to: a.listener)
+        dialer.route(host: "relay-unused", to: a.listener)
+        let fingerprint = DeviceIdentity.fingerprint(ofStaticKey: a.identity.staticPublicKey)
+        let discovery = StubPeerDiscovery(byFingerprint: [fingerprint: [wide]])
+        let (b, _, bStore) = makePeerClient(dialer: dialer, discovery: discovery)
+        let payload = await a.host.beginPairing(
+            relay: WireRelayMembership(roomID: a.identity.hostID, token: "relay-unused"))
+
+        try await b.pair(with: payload.qrString())
+
+        #expect(dialer.dialed == [wide])
+        #expect(!dialer.dialed.contains(relay))
+        let pinned = await bStore.all().first
+        #expect(pinned?.deviceID == a.identity.hostID)
+        #expect(pinned?.addresses?.lanHint == nil)
+        #expect(pinned?.addresses?.lanCandidates == nil)
+
+        await a.host.stop()
+    }
+
+    /// A fingerprint-keyed discovery result still grants no trust: if its socket terminates at a
+    /// different Noise identity, neither a paired-device pin nor discovery-derived addresses land.
+    @Test func failedNoiseOnDiscoveryRouteLeavesPairingStoreUntouched() async throws {
+        let impostor = try await HostEnd(bridge: FakeSyncBridge(localAddresses: nil))
+        _ = await impostor.host.beginPairing()
+        let real = try await HostEnd(bridge: FakeSyncBridge(localAddresses: nil))
+        let store = InMemoryPairedDeviceStore()
+        let existingIdentity = DeviceIdentity()
+        let existingAddresses = PeerAddresses(lanHint: "existing.example:42000")
+        await store.upsert(PairedDevice(
+            deviceID: existingIdentity.hostID, label: "Existing",
+            staticPublicKey: existingIdentity.staticPublicKey,
+            scope: .control, pairedAt: Date(), kind: .mac, capabilities: .hostAndAgents,
+            addresses: existingAddresses))
+        let discovered = PeerEndpoint.bonjour(
+            serviceName: "impostor", domain: "corp.example.")
+        let dialer = LoopbackPeerDialer()
+        dialer.route(host: "impostor", to: impostor.listener)
+        let fingerprint = DeviceIdentity.fingerprint(ofStaticKey: real.identity.staticPublicKey)
+        let discovery = StubPeerDiscovery(byFingerprint: [fingerprint: [discovered]])
+        let (b, _, _) = makePeerClient(dialer: dialer, store: store, discovery: discovery)
+        let payload = await real.host.beginPairing(
+            lanHost: "unreachable.example", lanPort: 41000)
+
+        await #expect(throws: PeerPairError.unreachable) {
+            try await b.pair(with: payload.qrString())
+        }
+        let records = await store.all()
+        #expect(records.count == 1)
+        #expect(records.first?.deviceID == existingIdentity.hostID)
+        #expect(records.first?.addresses == existingAddresses)
+
+        await real.host.stop()
+        await impostor.host.stop()
+    }
+
+    /// The production fan-in bounds a hostile discovery source before `PeerClient` can dial it.
+    @Test func discoveryCapLimitsPairingDialsBeforeRelayFallback() async throws {
+        let a = try await HostEnd(bridge: FakeSyncBridge(localAddresses: nil))
+        let discovered = (0..<500).map {
+            PeerEndpoint.bonjour(
+                serviceName: String(format: "host-%03d", $0), domain: "corp.example.")
+        }
+        let discovery = PeerDiscoveryAggregator(
+            sources: [StubPeerDiscovery(endpoints: discovered)])
+        let dialer = LoopbackPeerDialer()
+        dialer.route(host: "relay-after-cap", to: a.listener)
+        let (b, _, _) = makePeerClient(dialer: dialer, discovery: discovery)
+        let relay = PeerEndpoint.relay(
+            baseURLString: nil, membershipToken: "relay-after-cap")
+        let payload = await a.host.beginPairing(
+            relay: WireRelayMembership(roomID: a.identity.hostID, token: "relay-after-cap"))
+
+        try await b.pair(with: payload.qrString())
+
+        #expect(dialer.dialed == Array(discovered.prefix(4)) + [relay])
         await a.host.stop()
     }
 
@@ -174,7 +463,9 @@ import NucleicProtocol
         #expect(pinnedOnB.first?.deviceID == a.identity.hostID)
         #expect(pinnedOnB.first?.staticPublicKey == a.identity.staticPublicKey)
         #expect(pinnedOnB.first?.kind == .mac)
-        #expect(pinnedOnB.first?.addresses == hostAddresses)
+        #expect(pinnedOnB.first?.addresses?.lanHint == hostAddresses.lanHint)
+        #expect(pinnedOnB.first?.addresses?.tailnet == hostAddresses.tailnet)
+        #expect(pinnedOnB.first?.addresses?.relayRoomID == hostAddresses.relayRoomID)
 
         // The manage loop re-dials over IK and reports a live LAN connection.
         let connected = await poll {
@@ -222,6 +513,148 @@ import NucleicProtocol
         }
         #expect(pinned.first?.deviceID == a.identity.hostID)
         #expect(await a.host.connectedDeviceIDs() == [bIdentity.hostID])
+
+        await b.stop()
+        await a.host.stop()
+    }
+
+    /// Tailnet-only codes remain a complete pairing bootstrap, complementing the LAN-only and
+    /// Relay-only pairing regressions in this suite.
+    @Test func pairsOverTailnetOnlyCode() async throws {
+        let bridge = FakeSyncBridge(localAddresses: nil)
+        let a = try await HostEnd(bridge: bridge)
+        let dialer = LoopbackPeerDialer()
+        dialer.route(host: "100.64.0.9", to: a.listener)
+        let (b, _, bStore) = makePeerClient(dialer: dialer)
+        _ = await b.start()
+
+        let payload = await a.host.beginPairing(
+            transport: .tailnet,
+            tailnetHost: "100.64.0.9", tailnetPort: SyncTransportSetting.tailnetPort)
+        try await b.pair(with: payload.qrString())
+
+        #expect(dialer.dialed.first == .tailnet(
+            host: "100.64.0.9", port: SyncTransportSetting.tailnetPort))
+        #expect(await bStore.all().first?.addresses?.tailnet == "100.64.0.9")
+
+        await b.stop()
+        await a.host.stop()
+    }
+
+    /// With every method present, pairing attempts LAN → Tailnet → Relay and falls through each
+    /// failed connection without changing the expected Noise host key.
+    @Test func pairingFallsBackAcrossAllTransportsInPlannerOrder() async throws {
+        let bridge = FakeSyncBridge(localAddresses: nil)
+        let a = try await HostEnd(bridge: bridge)
+        let dialer = LoopbackPeerDialer()
+        // The first two candidates intentionally have no route; Relay is the successful fallback.
+        dialer.route(host: "relay-all", to: a.listener)
+        let (b, _, bStore) = makePeerClient(dialer: dialer)
+        _ = await b.start()
+
+        let payload = await a.host.beginPairing(
+            lanHost: "mac-a-dead.local", lanPort: 41000,
+            tailnetHost: "100.64.0.9", tailnetPort: SyncTransportSetting.tailnetPort,
+            relay: WireRelayMembership(roomID: a.identity.hostID, token: "relay-all"))
+        try await b.pair(with: payload.qrString())
+
+        #expect(Array(dialer.dialed.prefix(3)) == [
+            .lan(host: "mac-a-dead.local", port: 41000),
+            .tailnet(host: "100.64.0.9", port: SyncTransportSetting.tailnetPort),
+            .relay(baseURLString: nil, membershipToken: "relay-all"),
+        ])
+        #expect(await bStore.all().first?.deviceID == a.identity.hostID)
+
+        await b.stop()
+        await a.host.stop()
+    }
+
+    /// All additive LAN candidates are consumed. The legacy scalar may mirror the first new entry;
+    /// the planner collapses that host/port and tries each remaining LAN address exactly once.
+    @Test func pairingTriesMultiplePayloadLANCandidatesOnceInStableOrder() async throws {
+        let a = try await HostEnd(bridge: FakeSyncBridge(localAddresses: nil))
+        let dialer = ScriptedPeerDialer()
+        dialer.route(host: "mac-b.local", to: a.listener)
+        let (b, _, bStore) = makePeerClient(dialer: dialer)
+        let issued = await a.host.beginPairing(lanHost: "mac-a.local", lanPort: 41000)
+        let payload = PairingPayload(
+            protocolVersion: issued.protocolVersion,
+            hostName: issued.hostName,
+            hostStaticKey: issued.hostStaticKey,
+            pairingSecret: issued.pairingSecret,
+            lanHost: "mac-a.local",
+            lanPort: 41000,
+            lanCandidates: [
+                WireLANEndpoint(host: "mac-z.local", port: 43000),
+                WireLANEndpoint(host: "mac-a.local", port: 41000),
+                WireLANEndpoint(host: "mac-b.local", port: 42000),
+            ])
+
+        try await b.pair(with: payload.qrString())
+
+        #expect(dialer.dialed == [
+            .lan(host: "mac-z.local", port: 43000),
+            .lan(host: "mac-a.local", port: 41000),
+            .lan(host: "mac-b.local", port: 42000),
+        ])
+        #expect(await bStore.all().first?.addresses?.lanCandidates == payload.lanCandidates)
+
+        await b.stop()
+        await a.host.stop()
+    }
+
+    /// A candidate that opens a socket but fails Noise authentication is not ceremony-terminal;
+    /// pairing continues to the next candidate, which must authenticate against the payload key.
+    @Test func pairingAuthenticationFailureFallsThroughToNextCandidate() async throws {
+        let impostor = try await HostEnd(bridge: FakeSyncBridge(localAddresses: nil))
+        _ = await impostor.host.beginPairing(lanHost: "impostor.local", lanPort: 41000)
+        let real = try await HostEnd(bridge: FakeSyncBridge(localAddresses: nil))
+        let dialer = LoopbackPeerDialer()
+        dialer.route(host: "impostor.local", to: impostor.listener)
+        dialer.route(host: "100.64.0.10", to: real.listener)
+        let (b, _, bStore) = makePeerClient(dialer: dialer)
+        _ = await b.start()
+
+        let payload = await real.host.beginPairing(
+            lanHost: "impostor.local", lanPort: 41000,
+            tailnetHost: "100.64.0.10", tailnetPort: SyncTransportSetting.tailnetPort)
+        try await b.pair(with: payload.qrString())
+
+        #expect(Array(dialer.dialed.prefix(2)) == [
+            .lan(host: "impostor.local", port: 41000),
+            .tailnet(host: "100.64.0.10", port: SyncTransportSetting.tailnetPort),
+        ])
+        #expect(await bStore.all().first?.deviceID == real.identity.hostID)
+
+        await b.stop()
+        await real.host.stop()
+        await impostor.host.stop()
+    }
+
+    /// A partial Welcome must refine the payload, not erase complementary bootstrap hints.
+    @Test func pairingMergesPartialWelcomeWithPayloadAddresses() async throws {
+        let welcomeAddresses = PeerAddresses(lanHint: "mac-a-current.local:42000")
+        let a = try await HostEnd(bridge: FakeSyncBridge(localAddresses: welcomeAddresses))
+        let dialer = LoopbackPeerDialer()
+        dialer.route(host: "mac-a-payload.local", to: a.listener)
+        let (b, _, bStore) = makePeerClient(dialer: dialer)
+        _ = await b.start()
+
+        let payload = await a.host.beginPairing(
+            lanHost: "mac-a-payload.local", lanPort: 41000,
+            lanCandidates: [
+                WireLANEndpoint(host: "mac-a-payload.local", port: 41000),
+                WireLANEndpoint(host: "mac-a-routed.example", port: 43000),
+            ],
+            tailnetHost: "100.64.0.11", tailnetPort: SyncTransportSetting.tailnetPort,
+            relay: WireRelayMembership(roomID: a.identity.hostID, token: "relay-merge"))
+        try await b.pair(with: payload.qrString())
+
+        let addresses = await bStore.all().first?.addresses
+        #expect(addresses?.lanHint == "mac-a-current.local:42000")
+        #expect(addresses?.lanCandidates == payload.lanCandidates)
+        #expect(addresses?.tailnet == "100.64.0.11")
+        #expect(addresses?.relayRoomID == a.identity.hostID)
 
         await b.stop()
         await a.host.stop()
@@ -613,23 +1046,100 @@ import NucleicProtocol
         await a.host.stop()
     }
 
-    /// The accepting Mac's user declining the confirm surfaces as a typed, readable error.
+    /// The accepting Mac's authenticated decline is ceremony-terminal: alternate transports are
+    /// not tried (and therefore cannot prompt the host again).
     @Test func hostDeclineSurfacesAsPairError() async throws {
         let bridge = FakeSyncBridge(localAddresses: PeerAddresses(lanHint: "mac-a.local:41000"))
         await bridge.setApproveMacPairing(false)
         let a = try await HostEnd(bridge: bridge)
         let dialer = LoopbackPeerDialer()
         dialer.route(host: "mac-a.local", to: a.listener)
+        dialer.route(host: "100.64.0.9", to: a.listener)
+        dialer.route(host: "relay-decline", to: a.listener)
         let (b, _, bStore) = makePeerClient(dialer: dialer)
         _ = await b.start()
 
-        let payload = await a.host.beginPairing(lanHost: "mac-a.local", lanPort: 41000)
+        let payload = await a.host.beginPairing(
+            lanHost: "mac-a.local", lanPort: 41000,
+            tailnetHost: "100.64.0.9", tailnetPort: SyncTransportSetting.tailnetPort,
+            relay: WireRelayMembership(roomID: a.identity.hostID, token: "relay-decline"))
         await #expect(throws: PeerPairError.declined("pairing declined on the host")) {
             try await b.pair(with: payload.qrString())
         }
         #expect(await bStore.all().isEmpty)
         #expect(await a.store.all().isEmpty)
+        #expect(dialer.dialed == [.lan(host: "mac-a.local", port: 41000)])
 
+        await b.stop()
+        await a.host.stop()
+    }
+
+    /// If a multihomed candidate drops while its authenticated request is still awaiting the
+    /// host's decision, the next path receives pairing-busy. That is retryable across candidates
+    /// and must never be rewritten as a user decline while the original dialog is still visible.
+    @Test func droppedCandidateWhileHostIsDecidingSurfacesBusyNotDeclined() async throws {
+        let bridge = FakeSyncBridge(localAddresses: nil)
+        await bridge.suspendNextMacPairingApprovalRequest()
+        let a = try await HostEnd(bridge: bridge)
+        let dialer = LoopbackPeerDialer()
+        dialer.route(host: "mac-a-en0.local", to: a.listener)
+        dialer.route(host: "mac-a-en1.local", to: a.listener)
+        let (b, _, bStore) = makePeerClient(dialer: dialer)
+        _ = await b.start()
+
+        let payload = await a.host.beginPairing(lanCandidates: [
+            WireLANEndpoint(host: "mac-a-en0.local", port: 41000),
+            WireLANEndpoint(host: "mac-a-en1.local", port: 42000),
+        ])
+        let pairing = Task { try await b.pair(with: payload.qrString()) }
+        let firstRequest = await poll { await bridge.macPairingRequests }
+        #expect(firstRequest.count == 1)
+
+        dialer.lastChannel?.close()
+        await #expect(throws: PeerPairError.hostStillDeciding) {
+            try await pairing.value
+        }
+        #expect(dialer.dialed == [
+            .lan(host: "mac-a-en0.local", port: 41000),
+            .lan(host: "mac-a-en1.local", port: 42000),
+        ])
+        #expect(await bridge.macPairingRequests.count == 2)
+        #expect(await bStore.all().isEmpty)
+
+        await bridge.resolvePendingMacPairingApproval(.declined)
+        await b.stop()
+        await a.host.stop()
+    }
+
+    /// Per-candidate bounds do not accumulate beyond the accepting node's fixed approval window.
+    /// A short injected whole-ceremony bound cancels the suspended first path before candidate two.
+    @Test func pairingCeremonyDeadlinePreventsLateCandidateDial() async throws {
+        let bridge = FakeSyncBridge(localAddresses: nil)
+        await bridge.suspendNextMacPairingApprovalRequest()
+        let a = try await HostEnd(bridge: bridge)
+        let dialer = LoopbackPeerDialer()
+        dialer.route(host: "mac-a-en0.local", to: a.listener)
+        dialer.route(host: "mac-a-en1.local", to: a.listener)
+        let planner = PeerConnectionCandidatePlanner(deadlines: .init(
+            connect: .seconds(1),
+            pairHandshake: .seconds(5),
+            reconnectHandshake: .seconds(1),
+            pairCeremony: .seconds(1)))
+        let (b, _, _) = makePeerClient(dialer: dialer, candidatePlanner: planner)
+
+        let payload = await a.host.beginPairing(lanCandidates: [
+            WireLANEndpoint(host: "mac-a-en0.local", port: 41000),
+            WireLANEndpoint(host: "mac-a-en1.local", port: 42000),
+        ])
+        let pairing = Task { try await b.pair(with: payload.qrString()) }
+        _ = await poll { await bridge.macPairingRequests }
+
+        await #expect(throws: PeerPairError.pairingWindowExpired) {
+            try await pairing.value
+        }
+        #expect(dialer.dialed == [.lan(host: "mac-a-en0.local", port: 41000)])
+
+        await bridge.resolvePendingMacPairingApproval(.declined)
         await b.stop()
         await a.host.stop()
     }
@@ -726,22 +1236,90 @@ import NucleicProtocol
         ])
         let v6 = PeerClient.endpoints(for: PeerAddresses(lanHint: "[fe80::1]:51000"))
         #expect(v6 == [.lan(host: "fe80::1", port: 51000)])
+        let plural = PeerClient.endpoints(for: PeerAddresses(
+            lanHint: "10.0.0.4:51000",
+            lanCandidates: [
+                WireLANEndpoint(host: "10.0.0.8", port: 52000),
+                WireLANEndpoint(host: "10.0.0.4", port: 51000),
+            ],
+            tailnet: "100.64.0.9"))
+        #expect(plural == [
+            .lan(host: "10.0.0.8", port: 52000),
+            .lan(host: "10.0.0.4", port: 51000),
+            .lan(host: "10.0.0.4", port: 51000),
+            .tailnet(host: "100.64.0.9", port: SyncTransportSetting.tailnetPort),
+        ])
         #expect(PeerClient.endpoints(for: nil).isEmpty)
         #expect(PeerClient.endpoints(for: PeerAddresses()).isEmpty)
         #expect(PeerClient.endpoints(for: PeerAddresses(lanHint: "no-port")).isEmpty)
     }
 
-    @Test func pairingEndpointDerivationIsRelayFirst() {
+    @Test func pairingEndpointDerivationIsDirectFirst() {
         let payload = PairingPayload(
             hostName: "Mac A", hostStaticKey: Data(repeating: 1, count: 32),
             pairingSecret: Data(repeating: 2, count: 32),
             lanHost: "10.0.0.4", lanPort: 51000,
+            lanCandidates: [
+                WireLANEndpoint(host: "10.0.0.8", port: 52000),
+                WireLANEndpoint(host: "10.0.0.4", port: 51000),
+            ],
             tailnetHost: "100.64.0.9", tailnetPort: SyncTransportSetting.tailnetPort,
             relayMembershipToken: "relay-token")
         #expect(PeerClient.endpoints(fromPayload: payload) == [
-            .relay(baseURLString: nil, membershipToken: "relay-token"),
+            .lan(host: "10.0.0.8", port: 52000),
+            .lan(host: "10.0.0.4", port: 51000),
             .lan(host: "10.0.0.4", port: 51000),
             .tailnet(host: "100.64.0.9", port: SyncTransportSetting.tailnetPort),
+            .relay(baseURLString: nil, membershipToken: "relay-token"),
         ])
+        #expect(PeerConnectionCandidatePlanner().candidates(
+            explicitOrPersisted: PeerClient.endpoints(fromPayload: payload),
+            purpose: .pair) == [
+                .lan(host: "10.0.0.8", port: 52000),
+                .lan(host: "10.0.0.4", port: 51000),
+                .tailnet(host: "100.64.0.9", port: SyncTransportSetting.tailnetPort),
+                .relay(baseURLString: nil, membershipToken: "relay-token"),
+            ])
+    }
+
+    @Test func candidatePlannerCoversTransportMatrixAndDeduplicates() {
+        let planner = PeerConnectionCandidatePlanner()
+        let lan = PeerEndpoint.lan(host: "mac-a.local", port: 41000)
+        let tailnet = PeerEndpoint.tailnet(
+            host: "100.64.0.9", port: SyncTransportSetting.tailnetPort)
+        let relay = PeerEndpoint.relay(baseURLString: nil, membershipToken: "relay-token")
+
+        for endpoint in [lan, tailnet, relay] {
+            #expect(planner.candidates(
+                explicitOrPersisted: [endpoint], purpose: .pair) == [endpoint])
+        }
+        let shuffled = [relay, tailnet, lan]
+        let requiredOrder = [lan, tailnet, relay]
+        #expect(planner.candidates(
+            explicitOrPersisted: shuffled, purpose: .pair) == requiredOrder)
+        #expect(planner.candidates(
+            explicitOrPersisted: shuffled, purpose: .reconnect) == requiredOrder)
+
+        let interfacePreferred = [
+            PeerEndpoint.lan(host: "192.168.1.5", port: 41000),
+            PeerEndpoint.lan(host: "10.211.55.2", port: 41000),
+        ]
+        #expect(planner.candidates(
+            explicitOrPersisted: interfacePreferred,
+            purpose: .pair) == interfacePreferred)
+
+        let liveSocket = PeerEndpoint.lan(host: "MAC-A.LOCAL.", port: 41000)
+        let bonjour = PeerEndpoint.bonjour(serviceName: "Mac A", domain: "local.")
+        let persistedOther = PeerEndpoint.lan(host: "mac-b.local", port: 42000)
+        #expect(planner.candidates(
+            explicitOrPersisted: [lan, persistedOther, tailnet, relay, lan],
+            liveDiscovered: [liveSocket, bonjour, liveSocket],
+            purpose: .reconnect) == [
+                bonjour,
+                liveSocket,       // wins the normalized host/port duplicate over persisted LAN
+                persistedOther,
+                tailnet,
+                relay,
+            ])
     }
 }

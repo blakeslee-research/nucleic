@@ -12,12 +12,15 @@
 // with no KV read on the hot path; revocation is a small KV denylist checked alongside.
 
 export type TokenType = "m" | "c";
+export type MembershipPurpose = "pair";
 
 export interface TokenClaims {
   roomId: string;
   deviceId: string;
   role: "host" | "client";
   typ: TokenType;
+  /** Present on short-lived pairing admission. Absent on legacy and ordinary memberships. */
+  purpose?: MembershipPurpose;
   iat: number;
   exp: number;
 }
@@ -84,11 +87,12 @@ export function mintClaims(opts: {
   deviceId: string;
   role: "host" | "client";
   typ: TokenType;
+  purpose?: MembershipPurpose;
   ttlSeconds: number;
   now?: number;
 }): TokenClaims {
   const iat = Math.floor((opts.now ?? Date.now()) / 1000);
-  return {
+  const claims: TokenClaims = {
     roomId: opts.roomId,
     deviceId: opts.deviceId,
     role: opts.role,
@@ -96,6 +100,8 @@ export function mintClaims(opts: {
     iat,
     exp: iat + opts.ttlSeconds,
   };
+  if (opts.purpose) claims.purpose = opts.purpose;
+  return claims;
 }
 
 /** Membership tokens live ~90 days; connection tokens ~5 minutes. The connection token is
@@ -104,4 +110,30 @@ export function mintClaims(opts: {
  * reuse the same token instead of re-minting, without meaningfully widening a leaked token's
  * blast radius. */
 export const MEMBERSHIP_TTL = 90 * 24 * 60 * 60;
+export const PAIRING_MEMBERSHIP_TTL = 10 * 60;
 export const CONNECTION_TTL = 300;
+
+export function membershipTTL(purpose?: MembershipPurpose): number {
+  return purpose === "pair" ? PAIRING_MEMBERSHIP_TTL : MEMBERSHIP_TTL;
+}
+
+export function roomRevocationKey(roomId: string, deviceId: string): string {
+  return `revoked:${roomId}:${deviceId}`;
+}
+
+export function legacyRevocationKey(deviceId: string): string {
+  return `revoked:${deviceId}`;
+}
+
+/** Check the owner-scoped denylist and the pre-scoping operator-global denylist. */
+export async function isRelayDeviceRevoked(
+  kv: KVNamespace,
+  roomId: string,
+  deviceId: string,
+): Promise<boolean> {
+  const [scoped, legacy] = await Promise.all([
+    kv.get(roomRevocationKey(roomId, deviceId)),
+    kv.get(legacyRevocationKey(deviceId)),
+  ]);
+  return scoped !== null || legacy !== null;
+}

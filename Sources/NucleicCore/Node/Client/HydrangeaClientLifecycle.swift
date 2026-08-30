@@ -43,6 +43,11 @@ extension HydrangeaNode {
               !Task.isCancelled
         else { return }
         startingClientGenerationID = generationID
+        let diagnosticsLog = self.diagnosticsLog
+        let nodeClock = serverDependencies.clock
+        await server.transports.startRendezvousPublisher { message in
+            diagnosticsLog.append(subsystem: .server, message: message, at: nodeClock.now())
+        }
         await publishClientDiagnostics(
             state: .starting,
             generationID: generationID,
@@ -66,7 +71,17 @@ extension HydrangeaNode {
             intelligenceProfile: serverDependencies.clientDependencies.intelligenceProfile,
             directEnabled: server.configuration.transports.directPathEnabled,
             mirrorsHydrangea: true,
-            alwaysOn: server.configuration.selfKind == .cloud)
+            alwaysOn: server.configuration.selfKind == .cloud,
+            revokeRelayMembership: { deviceID in
+                do { try await server.transports.revokeRelayMembership(deviceID: deviceID) }
+                catch {
+                    diagnosticsLog.append(
+                        subsystem: .server,
+                        message: "relay membership revoke failed for \(deviceID): "
+                            + error.localizedDescription,
+                        at: nodeClock.now())
+                }
+            })
 
         let runtime: any HydrangeaPeerClientRuntime
         do {
@@ -459,6 +474,7 @@ extension HydrangeaNode {
             identityHostID: server.identity.hostID)
         guard currentCommittedClient(expectedGenerationID: generationID) != nil else { return }
         await client.runtime.setLocalAddresses(addresses)
+        await server.transports.publishRendezvousNow()
     }
 
     func clientNetworkPathChanged(generationID: UInt64) async {
@@ -466,6 +482,9 @@ extension HydrangeaNode {
               let server = currentCommittedServer(expectedGenerationID: generationID)
         else { return }
         server.transports.networkPathChanged()
+        // DNS-SD route selection is path-sensitive. Recreate local and configured-domain browsers
+        // before asking the peer client to re-evaluate its authenticated transport candidates.
+        await client.discovery?.restart()
         await client.runtime.networkPathChanged()
         guard currentCommittedClient(expectedGenerationID: generationID) != nil else { return }
         await republishLocalAddresses(generationID: generationID)

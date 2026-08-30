@@ -329,7 +329,7 @@ struct HydrangeaPeerRuntimeFactory: Sendable {
         _ generationID: UInt64,
         _ identity: DeviceIdentity,
         _ store: any PairedDeviceStore,
-        _ discovery: (any PeerLANBrowsing)?,
+        _ discovery: (any PeerDiscovery)?,
         _ config: PeerClient.Config
     ) async throws -> any HydrangeaPeerClientRuntime
 
@@ -340,27 +340,91 @@ struct HydrangeaPeerRuntimeFactory: Sendable {
             store: store,
             dialer: MacPeerDialer(),
             config: config,
-            discovery: discovery))
+            discovery: discovery,
+            rendezvousDiscovery:
+                (discovery as? any HydrangeaLANDiscoveryRuntime)?.rendezvousDiscovery))
     }
 }
 
-protocol HydrangeaLANDiscoveryRuntime: PeerLANBrowsing {
+protocol HydrangeaLANDiscoveryRuntime: PeerLANBrowsing, PeerDiscovery {
+    var rendezvousDiscovery: HydrangeaRendezvousDiscovery? { get }
     func start() async
     func stop() async
+    func restart() async
 }
 
-#if canImport(Network)
+extension HydrangeaLANDiscoveryRuntime {
+    var rendezvousDiscovery: HydrangeaRendezvousDiscovery? { nil }
+
+    func endpoints(forFingerprint fingerprint: String) async -> [PeerEndpoint] {
+        guard let endpoint = await endpoint(forFingerprint: fingerprint) else { return [] }
+        return [endpoint]
+    }
+
+    func restart() async {
+        await stop()
+        await start()
+    }
+}
+
 private final class HydrangeaLiveLANDiscoveryRuntime: HydrangeaLANDiscoveryRuntime,
     @unchecked Sendable
 {
-    private let browser = LANBrowser()
-    func start() async { browser.start() }
-    func stop() async { browser.stop() }
+    #if canImport(Network)
+    private let browser: LANBrowser
+    private let wideArea: WideAreaDiscovery?
+    #endif
+    let rendezvousDiscovery: HydrangeaRendezvousDiscovery?
+    private let aggregator: PeerDiscoveryAggregator
+
+    init(
+        domains: [String] = DiscoveryDomainConfiguration.resolveDomains(),
+        rendezvousClient: HydrangeaRendezvousClient = HydrangeaRendezvousClient()
+    ) {
+        let rendezvous = HydrangeaRendezvousDiscovery(client: rendezvousClient)
+        self.rendezvousDiscovery = rendezvous
+        #if canImport(Network)
+        let browser = LANBrowser()
+        let wideArea = domains.isEmpty ? nil : WideAreaDiscovery(domains: domains)
+        self.browser = browser
+        self.wideArea = wideArea
+        var sources: [any PeerDiscovery] = [browser]
+        if let wideArea { sources.append(wideArea) }
+        sources.append(rendezvous)
+        #else
+        _ = domains
+        let sources: [any PeerDiscovery] = [rendezvous]
+        #endif
+        self.aggregator = PeerDiscoveryAggregator(
+            sources: sources,
+            sourceDeadline: .seconds(2.5))
+    }
+
+    func start() async {
+        #if canImport(Network)
+        browser.start()
+        wideArea?.start()
+        #endif
+    }
+    func stop() async {
+        #if canImport(Network)
+        browser.stop()
+        wideArea?.stop()
+        #endif
+    }
+    func restart() async {
+        #if canImport(Network)
+        browser.restart()
+        wideArea?.restart()
+        #endif
+    }
     func endpoint(forFingerprint fingerprint: String) async -> PeerEndpoint? {
-        await browser.endpoint(forFingerprint: fingerprint)
+        await endpoints(forFingerprint: fingerprint).first
+    }
+    func endpoints(forFingerprint fingerprint: String) async -> [PeerEndpoint] {
+        await aggregator.endpoints(forFingerprint: fingerprint)
     }
 }
-#endif
 
 /// Async factory by design: tests can hold discovery creation at a deterministic suspension point.
 struct HydrangeaLANDiscoveryFactory: Sendable {
@@ -369,11 +433,7 @@ struct HydrangeaLANDiscoveryFactory: Sendable {
     ) async -> (any HydrangeaLANDiscoveryRuntime)?
 
     static let live = HydrangeaLANDiscoveryFactory { _ in
-        #if canImport(Network)
         HydrangeaLiveLANDiscoveryRuntime()
-        #else
-        nil
-        #endif
     }
 }
 

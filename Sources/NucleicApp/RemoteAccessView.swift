@@ -768,6 +768,9 @@ private struct PairMacSheet: View {
 private struct ConnectionTransportSection: View {
     @Environment(AppStore.self) private var store
     @AppStorage(SyncTransportSetting.setDefaultsKey) private var transportsRaw = ""
+    @AppStorage(DiscoveryDomainSetting.domainsDefaultsKey) private var discoveryDomainsRaw = ""
+    @AppStorage(DiscoveryDomainSetting.modeDefaultsKey) private var discoveryDomainModeRaw =
+        DiscoveryDomainMode.off.rawValue
     /// When lock-screen approvals resolve over the Nucleic Edge, this Mac must stay in the relay
     /// room to receive them — so the Relay method is forced on and locked (host enforces the same
     /// at the sync layer; the lock just makes it legible and un-uncheckable here).
@@ -783,6 +786,9 @@ private struct ConnectionTransportSection: View {
     var body: some View {
         Section("Connection methods") {
             methodToggle(.lan, title: "Local network")
+            if enabled.contains(.lan) {
+                discoveryDomainDetails
+            }
 
             methodToggle(.tailnet, title: "Tailnet")
             if enabled.contains(.tailnet) {
@@ -803,6 +809,64 @@ private struct ConnectionTransportSection: View {
         // user straight there once (independent of remote access); the button below re-opens.
         .onChange(of: store.tailnetLoginURL) {
             if let url = store.tailnetLoginURL { NSWorkspace.shared.open(url) }
+        }
+    }
+
+    private var configuredDiscoveryDomains: [String] {
+        DiscoveryDomainSetting.parseDomains(discoveryDomainsRaw)
+    }
+
+    private var discoveryDomainDetails: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle("Wide-area DNS-SD", isOn: Binding(
+                get: { discoveryDomainModeRaw == DiscoveryDomainMode.manual.rawValue },
+                set: { enabled in
+                    discoveryDomainModeRaw = enabled
+                        ? DiscoveryDomainMode.manual.rawValue : DiscoveryDomainMode.off.rawValue
+                    restartIfRunning()
+                }))
+            Text("Browse managed DNS-SD domains when peers are on routed subnets or VLANs.")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if discoveryDomainModeRaw == DiscoveryDomainMode.manual.rawValue {
+                TextField("Discovery domains (comma-separated)", text: $discoveryDomainsRaw)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit {
+                        discoveryDomainsRaw = DiscoveryDomainSetting.serializeDomains(
+                            configuredDiscoveryDomains)
+                        restartIfRunning()
+                    }
+                ForEach(configuredDiscoveryDomains, id: \.self) { domain in
+                    discoveryDomainStatusRow(domain)
+                }
+            }
+        }
+        .padding(.leading, 20)
+    }
+
+    private func discoveryDomainStatusRow(_ domain: String) -> some View {
+        let health = store.discoveryDomainHealth[domain] ?? .looking
+        let presentation: (color: Color, label: String) = switch health {
+        case .looking:
+            (.secondary, "Looking…")
+        case .dnsError:
+            (.orange, "DNS error")
+        case .noRecords:
+            (.orange, "No records")
+        case .servicesFound(let count):
+            (.green, "\(count) service\(count == 1 ? "" : "s") found")
+        }
+        return HStack(spacing: 6) {
+            Circle()
+                .fill(presentation.color)
+                .frame(width: 7, height: 7)
+            Text(domain)
+                .font(.caption.monospaced())
+            Spacer()
+            Text(presentation.label)
+                .font(.caption)
+                .foregroundStyle(presentation.color)
         }
     }
 
@@ -941,6 +1005,15 @@ struct PairingQRSheet: View {
     @State private var copiedCode = false
     @State private var copyResetTask: Task<Void, Never>?
 
+    private var pairingFailureMessage: String? {
+        let prefix = "Couldn't begin pairing: "
+        guard store.pairingQR == nil,
+              let message = store.lastError,
+              message.hasPrefix(prefix)
+        else { return nil }
+        return String(message.dropFirst(prefix.count))
+    }
+
     var body: some View {
         VStack(spacing: 16) {
             Text("Join this group").font(.headline)
@@ -994,6 +1067,25 @@ struct PairingQRSheet: View {
                         .font(.caption).foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                 }
+            } else if let pairingFailureMessage {
+                VStack(spacing: 12) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 36))
+                        .foregroundStyle(.orange)
+                    Text("Couldn't create a join code")
+                        .font(.headline)
+                    Text(pairingFailureMessage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                    Button("Retry") {
+                        store.lastError = nil
+                        Task { await store.beginPairing() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                .frame(width: 240)
+                .frame(minHeight: 240)
             } else {
                 ProgressView().frame(width: 240, height: 240)
             }
@@ -1001,19 +1093,32 @@ struct PairingQRSheet: View {
         }
         .padding(24)
         .frame(width: 320)
-        .onDisappear { copyResetTask?.cancel() }
-        .confirmationDialog(
+        .onDisappear {
+            copyResetTask?.cancel()
+            if store.lastError?.hasPrefix("Couldn't begin pairing: ") == true {
+                store.lastError = nil
+            }
+        }
+        .alert(
             "Let “\(store.pendingMacPairRequest?.label ?? "another Mac")” join?",
             isPresented: Binding(
                 get: { store.pendingMacPairRequest != nil },
-                set: { if !$0 { store.resolveMacPairing(false) } }),
-            titleVisibility: .visible
-        ) {
-            Button("Join") { store.resolveMacPairing(true) }
-            Button("Cancel", role: .cancel) { store.resolveMacPairing(false) }
-        } message: {
-            Text("It joins the whole group — it gets the same control of this Mac's sessions an "
-                 + "iPhone does, and every Mac here stays connected for hand-offs.")
+                // Presentation is not a trust decision. If the system dismisses the alert without
+                // invoking Cancel, the node's fail-closed timeout remains authoritative.
+                set: { _ in }),
+            presenting: store.pendingMacPairRequest
+        ) { request in
+            Button("Join") {
+                store.answerPendingMacPairing(true, requestID: request.requestID)
+            }
+            Button("Cancel", role: .cancel) {
+                store.answerPendingMacPairing(false, requestID: request.requestID)
+            }
+        } message: { request in
+            Text("The name is supplied by the joining Mac. Key fingerprint: "
+                 + "\(request.fingerprint). Verify it out of band before choosing Join. "
+                 + "Joining grants the same control of this Mac's sessions an iPhone has, and "
+                 + "every Mac here stays connected for hand-offs.")
         }
     }
 

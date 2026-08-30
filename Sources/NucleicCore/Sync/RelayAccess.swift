@@ -17,6 +17,15 @@ import FoundationNetworking
 /// tokens are what devices (and this Mac itself, `role: host`) later trade for connection
 /// tokens. Tokens authorize room admission only; every frame is Noise-E2EE.
 public actor RelayAccess {
+    public enum MembershipPurpose: String, Sendable, Codable {
+        case pair
+    }
+
+    public enum RendezvousPublishResult: Sendable, Equatable {
+        case published
+        case staleSequence
+    }
+
     /// Resolve the relay base URL for the data path: the dev override
     /// (`NUCLEIC_RELAY_URL` env var, then the same-named defaults key the dev Settings
     /// field writes) or the production relay. Unlike push, there is no enable gate here —
@@ -67,11 +76,15 @@ public actor RelayAccess {
     public enum Error: Swift.Error, LocalizedError {
         case enrollFailed(String)
         case mintFailed(String)
+        case rendezvousFailed(String)
+        case revokeFailed(String)
 
         public var errorDescription: String? {
             switch self {
             case .enrollFailed(let why): "Relay enrollment failed: \(why)"
             case .mintFailed(let why): "Relay token mint failed: \(why)"
+            case .rendezvousFailed(let why): "Relay rendezvous failed: \(why)"
+            case .revokeFailed(let why): "Relay membership revoke failed: \(why)"
             }
         }
     }
@@ -82,18 +95,107 @@ public actor RelayAccess {
     /// Mint a long-lived membership token for a device in this host's room, enrolling first
     /// when no credential is cached. A 401 means the credential lapsed server-side (KV TTL
     /// after a long dark spell): re-enroll once and retry.
-    public func mintMembership(deviceID: String, role: String = "client") async throws -> WireRelayMembership {
+    public func mintMembership(
+        deviceID: String,
+        role: String = "client",
+        purpose: MembershipPurpose? = nil
+    ) async throws -> WireRelayMembership {
         let credential = try await ensureEnrolled()
         do {
-            return try await mint(deviceID: deviceID, role: role, bearer: credential.bearer)
+            return try await mint(
+                deviceID: deviceID, role: role, purpose: purpose, bearer: credential.bearer)
         } catch Error.mintFailed(let why) where why.contains("401") {
             self.credential = nil
             // Bypass the enrollment backoff: the 401 itself just proved the relay reachable —
             // the credential lapsed server-side, and gating the re-enroll behind a stale
             // "unreachable" window would fail this mint for no reason.
             let fresh = try await enroll(force: true)
-            return try await mint(deviceID: deviceID, role: role, bearer: fresh.bearer)
+            return try await mint(
+                deviceID: deviceID, role: role, purpose: purpose, bearer: fresh.bearer)
         }
+    }
+
+    /// Publish this host's identity-signed, short-lived route set. A 409 is returned as data so
+    /// the publisher can advance its monotonic sequence and retry exactly once.
+    public func publishRendezvous(
+        _ envelope: HydrangeaRendezvousEnvelope
+    ) async throws -> RendezvousPublishResult {
+        let credential = try await ensureEnrolled()
+        var request = URLRequest(url: Self.rendezvousURL(baseURL: baseURL, hostID: roomID))
+        request.httpMethod = "PUT"
+        request.timeoutInterval = 10
+        request.setValue("Bearer \(credential.bearer)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let body = try JSONEncoder().encode(envelope)
+        guard body.count <= 8_192 else { throw Error.rendezvousFailed("body exceeds 8 KiB") }
+        request.httpBody = body
+        let (_, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw Error.rendezvousFailed("non-HTTP response")
+        }
+        switch http.statusCode {
+        case 204: return .published
+        case 409: return .staleSequence
+        default: throw Error.rendezvousFailed("publish status \(http.statusCode)")
+        }
+    }
+
+    /// Best-effort host cleanup for the currently published record.
+    public func deleteRendezvous() async throws {
+        let credential = try await ensureEnrolled()
+        var request = URLRequest(url: Self.rendezvousURL(baseURL: baseURL, hostID: roomID))
+        request.httpMethod = "DELETE"
+        request.timeoutInterval = 10
+        request.setValue("Bearer \(credential.bearer)", forHTTPHeaderField: "Authorization")
+        let (_, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 204 else {
+            throw Error.rendezvousFailed(
+                "delete status \((response as? HTTPURLResponse)?.statusCode ?? -1)")
+        }
+    }
+
+    /// Owner-authorized revocation in this host's own relay room.
+    public func revokeMembership(deviceID: String) async throws {
+        let credential = try await ensureEnrolled()
+        var request = URLRequest(url: baseURL
+            .appendingPathComponent("v1")
+            .appendingPathComponent("relay")
+            .appendingPathComponent("revoke"))
+        request.httpMethod = "POST"
+        request.timeoutInterval = 10
+        request.setValue("Bearer \(credential.bearer)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["deviceId": deviceID])
+        let (_, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+            throw Error.revokeFailed(
+                "status \((response as? HTTPURLResponse)?.statusCode ?? -1)")
+        }
+    }
+
+    /// Membership-authorized fetch. Every non-200 status deliberately collapses to absence; the
+    /// caller treats transport/decode failures the same way and continues to ordinary Relay.
+    public static func fetchRendezvous(
+        hostID: String,
+        membershipToken: String,
+        baseURL: URL,
+        session: URLSession = .shared
+    ) async throws -> HydrangeaRendezvousEnvelope? {
+        var request = URLRequest(url: rendezvousURL(baseURL: baseURL, hostID: hostID))
+        request.httpMethod = "GET"
+        request.timeoutInterval = 3
+        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        request.setValue("Bearer \(membershipToken)", forHTTPHeaderField: "Authorization")
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return nil }
+        return try JSONDecoder().decode(HydrangeaRendezvousEnvelope.self, from: data)
+    }
+
+    private nonisolated static func rendezvousURL(baseURL: URL, hostID: String) -> URL {
+        baseURL.appendingPathComponent("v1")
+            .appendingPathComponent("relay")
+            .appendingPathComponent("rendezvous")
+            .appendingPathComponent(hostID)
     }
 
     /// Fetch this host's room-lifecycle event trail from the relay (`/v1/relay/roomlog`) —
@@ -161,13 +263,20 @@ public actor RelayAccess {
 
     // MARK: - Minting
 
-    private func mint(deviceID: String, role: String, bearer: String) async throws -> WireRelayMembership {
+    private func mint(
+        deviceID: String,
+        role: String,
+        purpose: MembershipPurpose?,
+        bearer: String
+    ) async throws -> WireRelayMembership {
         var request = URLRequest(url: baseURL.appendingPathComponent("/v1/relay/token"))
         request.httpMethod = "POST"
         request.timeoutInterval = 10
         request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try? JSONSerialization.data(withJSONObject: ["deviceId": deviceID, "role": role])
+        var body = ["deviceId": deviceID, "role": role]
+        if let purpose { body["purpose"] = purpose.rawValue }
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
         let data: Data
         let response: URLResponse
         do {

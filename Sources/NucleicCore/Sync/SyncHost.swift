@@ -662,6 +662,7 @@ public actor SyncHost {
     /// The connection hints describe whichever transport the host's listener is bound to.
     public func beginPairing(
         lanHost: String? = nil, lanPort: UInt16? = nil,
+        lanCandidates: [WireLANEndpoint]? = nil,
         transport: SyncTransportHint? = nil,
         tailnetHost: String? = nil, tailnetPort: UInt16? = nil,
         relay: WireRelayMembership? = nil
@@ -671,7 +672,10 @@ public actor SyncHost {
         return PairingPayload(
             hostName: await bridge.hostInfo.hostName,
             hostStaticKey: identity.staticPublicKey,
-            pairingSecret: secret, lanHost: lanHost, lanPort: lanPort,
+            pairingSecret: secret,
+            hostSigningPublicKey: identity.signingPublicKey,
+            lanHost: lanHost, lanPort: lanPort,
+            lanCandidates: lanCandidates,
             transport: transport?.rawValue, tailnetHost: tailnetHost, tailnetPort: tailnetPort,
             relayRoomID: relay?.roomID, relayMembershipToken: relay?.token, relayURL: relay?.url)
     }

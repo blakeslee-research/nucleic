@@ -44,11 +44,21 @@ class FakeState {
   /** Map-backed stand-in for DO storage — the room lifecycle log lives here. */
   storage = {
     map: new Map<string, unknown>(),
+    alarmAt: null as number | null,
     async get(key: string): Promise<unknown> {
       return this.map.get(key);
     },
     async put(key: string, value: unknown): Promise<void> {
       this.map.set(key, value);
+    },
+    async delete(key: string): Promise<boolean> {
+      return this.map.delete(key);
+    },
+    async setAlarm(when: number): Promise<void> {
+      this.alarmAt = when;
+    },
+    async deleteAlarm(): Promise<void> {
+      this.alarmAt = null;
     },
   };
   add(ws: FakeWS): void {
@@ -270,4 +280,85 @@ test("an oversized frame closes the socket with a policy code", async () => {
   await room(state).webSocketMessage(phone as never, huge);
   assert.equal(phone.closed?.code, 1008);
   assert.equal(host.sent.length, 0);
+});
+
+// MARK: - Hydrangea rendezvous storage
+
+function rendezvousEnvelope(generationID: number, sequence: number, expiresAtMilliseconds: number) {
+  return {
+    record: "cmVjb3Jk",
+    signature: "c2lnbmF0dXJl",
+    hostID: "a".repeat(64),
+    generationID,
+    sequence,
+    expiresAtMilliseconds,
+  };
+}
+
+async function putRendezvous(r: Room, envelope: ReturnType<typeof rendezvousEnvelope>): Promise<Response> {
+  return r.fetch(new Request("https://room/rendezvous", {
+    method: "PUT",
+    body: JSON.stringify(envelope),
+  }));
+}
+
+test("rendezvous storage keeps the envelope plus monotonic metadata", async () => {
+  const state = new FakeState();
+  const r = room(state);
+  const expires = Date.now() + 120_000;
+  const envelope = rendezvousEnvelope(7, 4, expires);
+  assert.equal((await putRendezvous(r, envelope)).status, 204);
+
+  assert.deepEqual(state.storage.map.get("rendezvous:v1"), {
+    envelope,
+    generationID: 7,
+    sequence: 4,
+    expiresAtMilliseconds: expires,
+  });
+  assert.equal(state.storage.alarmAt, expires);
+  assert.equal((await putRendezvous(r, rendezvousEnvelope(7, 4, expires))).status, 409);
+  assert.equal((await putRendezvous(r, rendezvousEnvelope(7, 3, expires))).status, 409);
+  assert.equal((await putRendezvous(r, rendezvousEnvelope(7, 5, expires))).status, 204);
+  assert.equal((await putRendezvous(r, rendezvousEnvelope(8, 0, expires))).status, 204);
+});
+
+test("rendezvous read lazily expires and deletes a stale record", async () => {
+  const state = new FakeState();
+  const r = room(state);
+  assert.equal((await putRendezvous(r, rendezvousEnvelope(1, 1, Date.now() - 1))).status, 204);
+  assert.equal((await r.fetch(new Request("https://room/rendezvous"))).status, 404);
+  assert.equal(state.storage.map.has("rendezvous:v1"), false);
+  assert.equal(state.storage.alarmAt, null);
+});
+
+test("rendezvous alarm removes an expired record without reading it", async () => {
+  const state = new FakeState();
+  const r = room(state);
+  assert.equal((await putRendezvous(r, rendezvousEnvelope(1, 1, Date.now() - 1))).status, 204);
+  assert.equal(state.storage.map.has("rendezvous:v1"), true);
+  await r.alarm();
+  assert.equal(state.storage.map.has("rendezvous:v1"), false);
+});
+
+test("WebSocket admission rechecks room-scoped and legacy revocation", async () => {
+  const roomID = "a".repeat(64);
+  const request = () => new Request("https://room/relay", {
+    headers: {
+      upgrade: "websocket",
+      "x-nucleic-role": "client",
+      "x-nucleic-device": "phone-A",
+      "x-nucleic-room": roomID,
+    },
+  });
+
+  for (const revokedKey of [`revoked:${roomID}:phone-A`, "revoked:phone-A"]) {
+    const env = {
+      NUCLEIC_RELAY_TOKENS: {
+        get: async (key: string) => key === revokedKey ? "1" : null,
+      },
+    };
+    const response = await roomWithEnv(new FakeState(), env as never).fetch(request());
+    assert.equal(response.status, 403);
+    assert.equal(await response.text(), "revoked");
+  }
 });

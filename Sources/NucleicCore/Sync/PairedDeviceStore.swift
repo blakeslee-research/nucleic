@@ -8,6 +8,8 @@ public struct PairedDevice: Sendable, Codable, Equatable {
     public let deviceID: String
     public var label: String
     public var staticPublicKey: Data
+    /// Durable Ed25519 pin used only to verify short-lived rendezvous routing hints.
+    public var signingPublicKey: Data?
     public var scope: DeviceScope
     public var pushToken: String?
     public var pairedAt: Date
@@ -41,6 +43,7 @@ public struct PairedDevice: Sendable, Codable, Equatable {
 
     public init(
         deviceID: String, label: String, staticPublicKey: Data,
+        signingPublicKey: Data? = nil,
         scope: DeviceScope = .approve, pushToken: String? = nil,
         pairedAt: Date, lastSeenAt: Date? = nil,
         kind: PeerKind = .iphone, capabilities: PeerCapabilities = .none,
@@ -51,6 +54,7 @@ public struct PairedDevice: Sendable, Codable, Equatable {
         self.deviceID = deviceID
         self.label = label
         self.staticPublicKey = staticPublicKey
+        self.signingPublicKey = signingPublicKey
         self.scope = scope
         self.pushToken = pushToken
         self.pairedAt = pairedAt
@@ -64,7 +68,8 @@ public struct PairedDevice: Sendable, Codable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case deviceID, label, staticPublicKey, scope, pushToken, pairedAt, lastSeenAt
+        case deviceID, label, staticPublicKey, signingPublicKey
+        case scope, pushToken, pairedAt, lastSeenAt
         case kind, capabilities, addresses, relayMembershipToken, relayURL
         case wireObservation
     }
@@ -74,6 +79,7 @@ public struct PairedDevice: Sendable, Codable, Equatable {
         self.deviceID = try c.decode(String.self, forKey: .deviceID)
         self.label = try c.decode(String.self, forKey: .label)
         self.staticPublicKey = try c.decode(Data.self, forKey: .staticPublicKey)
+        self.signingPublicKey = try c.decodeIfPresent(Data.self, forKey: .signingPublicKey)
         self.scope = try c.decode(DeviceScope.self, forKey: .scope)
         self.pushToken = try c.decodeIfPresent(String.self, forKey: .pushToken)
         self.pairedAt = try c.decode(Date.self, forKey: .pairedAt)
