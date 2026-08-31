@@ -1,0 +1,9 @@
+{
+  "id": "nucleic-bridge",
+  "name": "Nucleic Bridge",
+  "version": "0.1.0",
+  "minAppVersion": "1.12.2",
+  "description": "First-party local bridge between Nucleic and Obsidian.",
+  "author": "Nucleic",
+  "isDesktopOnly": true
+}

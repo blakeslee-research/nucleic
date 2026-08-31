@@ -85,6 +85,19 @@ public enum SandboxToolDisplay {
         case MCPApprovalServer.knowledgeGetToolName:            "Read project knowledge"
         case MCPApprovalServer.knowledgeAddToolName:            "Add project knowledge"
         case MCPApprovalServer.knowledgeEditToolName:           "Edit project knowledge"
+        case MCPApprovalServer.obsidianStatusToolName:          "Obsidian status"
+        case MCPApprovalServer.obsidianListToolName:            "List Obsidian"
+        case MCPApprovalServer.obsidianReadToolName:            "Read Obsidian note"
+        case MCPApprovalServer.obsidianSearchToolName:          "Search Obsidian"
+        case MCPApprovalServer.obsidianGraphToolName:           "Obsidian graph"
+        case MCPApprovalServer.obsidianWatchToolName:           "Obsidian watch"
+        case MCPApprovalServer.obsidianWriteToolName:           "Write Obsidian note"
+        case MCPApprovalServer.obsidianPatchToolName:           "Patch Obsidian note"
+        case MCPApprovalServer.obsidianMoveToolName:            "Move Obsidian note"
+        case MCPApprovalServer.obsidianDeleteToolName:          "Delete Obsidian note"
+        case MCPApprovalServer.obsidianOpenToolName:            "Open Obsidian"
+        case MCPApprovalServer.obsidianCommandToolName:         "Obsidian command"
+        case MCPApprovalServer.obsidianPluginsToolName:         "Obsidian plugins"
         default:                                                 nil
         }
     }
@@ -141,6 +154,19 @@ public enum SandboxToolDisplay {
         case MCPApprovalServer.knowledgeGetToolName:            "Reading project knowledge…"
         case MCPApprovalServer.knowledgeAddToolName:            "Adding to project knowledge…"
         case MCPApprovalServer.knowledgeEditToolName:           "Editing project knowledge…"
+        case MCPApprovalServer.obsidianStatusToolName:          "Checking Obsidian status…"
+        case MCPApprovalServer.obsidianListToolName:            "Listing Obsidian items…"
+        case MCPApprovalServer.obsidianReadToolName:            "Reading an Obsidian note…"
+        case MCPApprovalServer.obsidianSearchToolName:          "Searching Obsidian…"
+        case MCPApprovalServer.obsidianGraphToolName:           "Inspecting the Obsidian graph…"
+        case MCPApprovalServer.obsidianWatchToolName:           "Updating an Obsidian watch…"
+        case MCPApprovalServer.obsidianWriteToolName:           "Writing an Obsidian note…"
+        case MCPApprovalServer.obsidianPatchToolName:           "Patching an Obsidian note…"
+        case MCPApprovalServer.obsidianMoveToolName:            "Moving an Obsidian note…"
+        case MCPApprovalServer.obsidianDeleteToolName:          "Deleting an Obsidian note…"
+        case MCPApprovalServer.obsidianOpenToolName:            "Opening Obsidian…"
+        case MCPApprovalServer.obsidianCommandToolName:         "Using an Obsidian command…"
+        case MCPApprovalServer.obsidianPluginsToolName:         "Managing Obsidian plugins…"
         default:                                                 nil
         }
     }
@@ -188,6 +214,19 @@ public enum SandboxToolDisplay {
         case MCPApprovalServer.knowledgeGetToolName:            ("knowledge", "Read project knowledge")
         case MCPApprovalServer.knowledgeAddToolName:            ("knowledge", "Added project knowledge")
         case MCPApprovalServer.knowledgeEditToolName:           ("knowledge", "Edited project knowledge")
+        case MCPApprovalServer.obsidianStatusToolName:          ("obsidian", "Checked Obsidian status")
+        case MCPApprovalServer.obsidianListToolName:            ("obsidian", "Listed Obsidian items")
+        case MCPApprovalServer.obsidianReadToolName:            ("obsidian", "Read an Obsidian note")
+        case MCPApprovalServer.obsidianSearchToolName:          ("obsidian", "Searched Obsidian")
+        case MCPApprovalServer.obsidianGraphToolName:           ("obsidian", "Inspected the Obsidian graph")
+        case MCPApprovalServer.obsidianWatchToolName:           ("obsidian", "Updated an Obsidian watch")
+        case MCPApprovalServer.obsidianWriteToolName:           ("obsidian", "Wrote an Obsidian note")
+        case MCPApprovalServer.obsidianPatchToolName:           ("obsidian", "Patched an Obsidian note")
+        case MCPApprovalServer.obsidianMoveToolName:            ("obsidian", "Moved an Obsidian note")
+        case MCPApprovalServer.obsidianDeleteToolName:          ("obsidian", "Deleted an Obsidian note")
+        case MCPApprovalServer.obsidianOpenToolName:            ("obsidian", "Opened Obsidian")
+        case MCPApprovalServer.obsidianCommandToolName:         ("obsidian", "Used an Obsidian command")
+        case MCPApprovalServer.obsidianPluginsToolName:         ("obsidian", "Managed Obsidian plugins")
         default:                                                 nil
         }
     }
@@ -229,6 +268,19 @@ public enum SandboxToolDisplay {
         case MCPApprovalServer.knowledgeGetToolName:            "point.3.connected.trianglepath.dotted"
         case MCPApprovalServer.knowledgeAddToolName:            "note.text.badge.plus"
         case MCPApprovalServer.knowledgeEditToolName:           "square.and.pencil"
+        case MCPApprovalServer.obsidianStatusToolName:          "checkmark.circle"
+        case MCPApprovalServer.obsidianListToolName:            "list.bullet"
+        case MCPApprovalServer.obsidianReadToolName:            "note.text"
+        case MCPApprovalServer.obsidianSearchToolName:          "magnifyingglass"
+        case MCPApprovalServer.obsidianGraphToolName:           "point.3.connected.trianglepath.dotted"
+        case MCPApprovalServer.obsidianWatchToolName:           "eye"
+        case MCPApprovalServer.obsidianWriteToolName:           "square.and.pencil"
+        case MCPApprovalServer.obsidianPatchToolName:           "pencil.and.outline"
+        case MCPApprovalServer.obsidianMoveToolName:            "arrow.right"
+        case MCPApprovalServer.obsidianDeleteToolName:          "trash"
+        case MCPApprovalServer.obsidianOpenToolName:            "arrow.up.forward.app"
+        case MCPApprovalServer.obsidianCommandToolName:         "terminal"
+        case MCPApprovalServer.obsidianPluginsToolName:         "puzzlepiece.extension"
         default:                                                 nil
         }
     }
@@ -357,6 +409,56 @@ public enum SandboxToolDisplay {
 
         case MCPApprovalServer.knowledgeEditToolName:
             return editSummary(input)
+
+        case MCPApprovalServer.obsidianStatusToolName:
+            return arg("vault_id").map(singleLine) ?? "all vaults"
+
+        case MCPApprovalServer.obsidianListToolName:
+            let kind = arg("kind") ?? "notes"
+            return arg("path").map { "\(kind) — \(singleLine($0))" } ?? kind
+
+        case MCPApprovalServer.obsidianReadToolName:
+            return arg("path").map(singleLine)
+
+        case MCPApprovalServer.obsidianSearchToolName:
+            return arg("query").map(singleLine)
+
+        case MCPApprovalServer.obsidianGraphToolName:
+            let kind = arg("kind") ?? "graph"
+            return arg("path").map { "\(kind) — \(singleLine($0))" } ?? kind
+
+        case MCPApprovalServer.obsidianWatchToolName:
+            let action = arg("action") ?? "subscribe"
+            return arg("path_prefix").map { "\(action) — \(singleLine($0))" }
+                ?? arg("subscription_id").map { "\(action) — \(singleLine($0))" }
+                ?? action
+
+        case MCPApprovalServer.obsidianWriteToolName:
+            let mode = arg("mode") ?? "create"
+            return arg("path").map { "\(mode) — \(singleLine($0))" } ?? mode
+
+        case MCPApprovalServer.obsidianPatchToolName:
+            return arg("path").map(singleLine)
+
+        case MCPApprovalServer.obsidianMoveToolName:
+            let from = arg("from").map(singleLine)
+            let to = arg("to").map(singleLine)
+            return [from, to].compactMap { $0 }.joined(separator: " → ")
+
+        case MCPApprovalServer.obsidianDeleteToolName:
+            let suffix = input["permanent"]?.boolValue == true ? " (permanent)" : " (trash)"
+            return arg("path").map { singleLine($0) + suffix }
+
+        case MCPApprovalServer.obsidianOpenToolName:
+            return arg("path").map(singleLine) ?? "vault"
+
+        case MCPApprovalServer.obsidianCommandToolName:
+            let action = arg("action") ?? "list"
+            return arg("id").map { "\(action) — \(singleLine($0))" } ?? action
+
+        case MCPApprovalServer.obsidianPluginsToolName:
+            let action = arg("action") ?? "list"
+            return arg("id").map { "\(action) — \(singleLine($0))" } ?? action
 
         default:
             return nil

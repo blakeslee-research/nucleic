@@ -1260,6 +1260,33 @@ public actor MCPApprovalServer {
     /// Project knowledge graph: curate — rename, reclassify, retract, delete.
     public static let knowledgeEditToolName = "nucleic_knowledge_edit"
     public static let qualifiedKnowledgeEditToolName = "mcp__nucleic__nucleic_knowledge_edit"
+    /// Obsidian vault tools. One registration gates the full family.
+    public static let obsidianStatusToolName = "obsidian_status"
+    public static let qualifiedObsidianStatusToolName = "mcp__nucleic__obsidian_status"
+    public static let obsidianListToolName = "obsidian_list"
+    public static let qualifiedObsidianListToolName = "mcp__nucleic__obsidian_list"
+    public static let obsidianReadToolName = "obsidian_read"
+    public static let qualifiedObsidianReadToolName = "mcp__nucleic__obsidian_read"
+    public static let obsidianSearchToolName = "obsidian_search"
+    public static let qualifiedObsidianSearchToolName = "mcp__nucleic__obsidian_search"
+    public static let obsidianGraphToolName = "obsidian_graph"
+    public static let qualifiedObsidianGraphToolName = "mcp__nucleic__obsidian_graph"
+    public static let obsidianWatchToolName = "obsidian_watch"
+    public static let qualifiedObsidianWatchToolName = "mcp__nucleic__obsidian_watch"
+    public static let obsidianWriteToolName = "obsidian_write"
+    public static let qualifiedObsidianWriteToolName = "mcp__nucleic__obsidian_write"
+    public static let obsidianPatchToolName = "obsidian_patch"
+    public static let qualifiedObsidianPatchToolName = "mcp__nucleic__obsidian_patch"
+    public static let obsidianMoveToolName = "obsidian_move"
+    public static let qualifiedObsidianMoveToolName = "mcp__nucleic__obsidian_move"
+    public static let obsidianDeleteToolName = "obsidian_delete"
+    public static let qualifiedObsidianDeleteToolName = "mcp__nucleic__obsidian_delete"
+    public static let obsidianOpenToolName = "obsidian_open"
+    public static let qualifiedObsidianOpenToolName = "mcp__nucleic__obsidian_open"
+    public static let obsidianCommandToolName = "obsidian_command"
+    public static let qualifiedObsidianCommandToolName = "mcp__nucleic__obsidian_command"
+    public static let obsidianPluginsToolName = "obsidian_plugins"
+    public static let qualifiedObsidianPluginsToolName = "mcp__nucleic__obsidian_plugins"
     /// Pull-request review: file a structured verdict + findings on the PR this chat was opened
     /// for. Advertised only for a chat with a `PullRequestHandoff` (``registerPullRequestReview``).
     public static let pullRequestReviewToolName = PullRequestReview.toolName
@@ -1270,6 +1297,7 @@ public actor MCPApprovalServer {
     /// The `.denied` message every knowledge tool returns for a token with no graph registered.
     /// Shared so a direct call to a hidden tool reads the same whichever of the four it was.
     static let knowledgeUnavailableMessage = "Project knowledge tools are not enabled in this session."
+    static let obsidianUnavailableMessage = "Obsidian tools are not enabled in this session."
 
     private var controlTransport: ControlSocketServer?
     /// In-flight TCP bind, so concurrent `start(host:)` callers (the default once sessions share one
@@ -1315,6 +1343,8 @@ public actor MCPApprovalServer {
     /// ONE bundle serving all four `nucleic_knowledge_*` tools — the graph is a single capability, so
     /// a session that can read it can also write it, and none of the four exist without it.
     private var knowledgeHandlers: [String: KnowledgeToolHandlers] = [:]
+    /// ONE bundle serving the complete `obsidian_*` family.
+    private var obsidianHandlers: [String: ObsidianToolHandlers] = [:]
     private var pullRequestReviewHandlers: [String: PullRequestReviewServerHandler] = [:]
     private var gitReportHandlers: [String: GitReportHandler] = [:]
     private var ghReportHandlers: [String: GhReportHandler] = [:]
@@ -1449,6 +1479,7 @@ public actor MCPApprovalServer {
         commandReportHandlers.removeAll()
         shellReportHandlers.removeAll()
         knowledgeHandlers.removeAll()
+        obsidianHandlers.removeAll()
         pullRequestReviewHandlers.removeAll()
         skipHandlers.removeAll()
     }
@@ -1624,6 +1655,11 @@ public actor MCPApprovalServer {
     /// may also write it, and a session with no graph sees none of the tools at all.
     public func registerKnowledge(token: String, handlers: KnowledgeToolHandlers) {
         knowledgeHandlers[token] = handlers
+    }
+
+    /// Register the full per-session Obsidian vault tool family as one capability.
+    public func registerObsidian(token: String, handlers: ObsidianToolHandlers) {
+        obsidianHandlers[token] = handlers
     }
 
     /// Register the per-session `nucleic_pull_request_review` handler — advertises the tool and
@@ -1869,6 +1905,7 @@ public actor MCPApprovalServer {
         macVMControlHandlers.removeValue(forKey: token)
         linuxVMControlHandlers.removeValue(forKey: token)
         knowledgeHandlers.removeValue(forKey: token)
+        obsidianHandlers.removeValue(forKey: token)
         pullRequestReviewHandlers.removeValue(forKey: token)
         gitReportHandlers.removeValue(forKey: token)
         gitGateHandlers.removeValue(forKey: token)
@@ -2021,6 +2058,7 @@ public actor MCPApprovalServer {
             || macVMControlHandlers[token] != nil
             || linuxVMControlHandlers[token] != nil
             || knowledgeHandlers[token] != nil
+            || obsidianHandlers[token] != nil
             || pullRequestReviewHandlers[token] != nil
     }
 
@@ -3884,6 +3922,199 @@ public actor MCPApprovalServer {
                         ]),
                     ]))
             }
+            // Obsidian is one registered capability with thirteen focused operations. The schemas
+            // make the approval tier explicit so an agent knows which call will pause for a human.
+            if obsidianHandlers[token] != nil {
+                func obsidianTool(
+                    _ name: String, _ description: String,
+                    properties: [String: JSONValue], required: [String] = [],
+                    readOnly: Bool = false
+                ) -> JSONValue {
+                    var schema: [String: JSONValue] = [
+                        "name": .string(name),
+                        "description": .string(description),
+                        "inputSchema": .object([
+                            "type": .string("object"),
+                            "properties": .object(properties),
+                            "required": .array(required.map(JSONValue.string)),
+                        ]),
+                    ]
+                    if readOnly {
+                        schema["annotations"] = .object(["readOnlyHint": .bool(true)])
+                    }
+                    return .object(schema)
+                }
+                func obsidianString(_ description: String) -> JSONValue {
+                    .object(["type": .string("string"), "description": .string(description)])
+                }
+                func obsidianBool(_ description: String) -> JSONValue {
+                    .object(["type": .string("boolean"), "description": .string(description)])
+                }
+                func obsidianEnum(_ values: [String], _ description: String) -> JSONValue {
+                    .object([
+                        "type": .string("string"),
+                        "enum": .array(values.map(JSONValue.string)),
+                        "description": .string(description),
+                    ])
+                }
+                let vault = obsidianString(
+                    "Optional opaque vault id from obsidian_status or obsidian_list(kind=vaults).")
+                let path = obsidianString(
+                    "Vault-relative path. Call obsidian_list before guessing a note or folder path.")
+                let ifMatch = obsidianString(
+                    "Optional etag from obsidian_read; the mutation fails if the note changed.")
+
+                tools.append(obsidianTool(
+                    Self.obsidianStatusToolName,
+                    "Inspect Obsidian connectivity, capability tier, configured vaults, and the "
+                        + "selected vault. Read-only and unattended.",
+                    properties: ["vault_id": vault], readOnly: true))
+                tools.append(obsidianTool(
+                    Self.obsidianListToolName,
+                    "List vaults, notes, folders, canvases, plugins, commands, or templates. Paths "
+                        + "are vault-relative: CALL THIS BEFORE guessing a path. Read-only and unattended.",
+                    properties: [
+                        "vault_id": vault,
+                        "kind": obsidianEnum(
+                            ObsidianListKind.allCases.map(\.rawValue), "What to list (default notes)."),
+                        "path": path,
+                        "recursive": obsidianBool("Recurse below path (default true)."),
+                    ], readOnly: true))
+                tools.append(obsidianTool(
+                    Self.obsidianReadToolName,
+                    "Read one note or canvas. The path is vault-relative; call obsidian_list before "
+                        + "guessing it. Read-only and unattended; the result includes an etag for safe edits.",
+                    properties: ["vault_id": vault, "path": path], required: ["path"],
+                    readOnly: true))
+                tools.append(obsidianTool(
+                    Self.obsidianSearchToolName,
+                    "Search Obsidian content, optionally below a vault-relative path. Call "
+                        + "obsidian_list before guessing a path. Read-only and unattended.",
+                    properties: [
+                        "vault_id": vault,
+                        "query": obsidianString("Search text."),
+                        "mode": .object([
+                            "type": .string("string"),
+                            "enum": .array(["text", "tag", "property"].map(JSONValue.string)),
+                            "default": .string("text"),
+                            "description": .string(
+                                "Search mode: text = full-text; tag = tag search; property = frontmatter-property search."),
+                        ]),
+                        "path": path,
+                        "limit": .object([
+                            "type": .string("integer"),
+                            "minimum": .number(1),
+                            "maximum": .number(100),
+                            "description": .string("Maximum results (default 50, silently clamped to 1–100)."),
+                        ]),
+                    ], required: ["query"], readOnly: true))
+                tools.append(obsidianTool(
+                    Self.obsidianGraphToolName,
+                    "Inspect graph, backlink, link, unresolved-link, orphan, outline, or tag data. "
+                        + "Any path is vault-relative; call obsidian_list before guessing it. Read-only and unattended.",
+                    properties: [
+                        "vault_id": vault,
+                        "kind": obsidianEnum([
+                            "graph", "backlinks", "links", "unresolved", "orphans", "outline", "tags",
+                        ], "Graph query kind (default graph)."),
+                        "path": path,
+                    ], readOnly: true))
+                tools.append(obsidianTool(
+                    Self.obsidianWatchToolName,
+                    "Subscribe to filtered vault events, or unsubscribe by subscription_id. Paths "
+                        + "are vault-relative; call obsidian_list before guessing a prefix. Read-only and "
+                        + "unattended. Subscribed events arrive as fresh session turns; at most five may be active.",
+                    properties: [
+                        "action": obsidianEnum(["subscribe", "unsubscribe"], "Default subscribe."),
+                        "vault_id": vault,
+                        "subscription_id": obsidianString("Required to unsubscribe."),
+                        "path_prefix": obsidianString("Optional vault-relative path prefix."),
+                        "event_types": .object([
+                            "type": .string("array"),
+                            "items": .object(["type": .string("string")]),
+                            "description": .string("Optional event-type filter; empty means all events."),
+                        ]),
+                    ], readOnly: true))
+                tools.append(obsidianTool(
+                    Self.obsidianWriteToolName,
+                    "Create, overwrite, append to, or prepend to a note. The path is vault-relative; "
+                        + "call obsidian_list before guessing it. Requires approval; Allow Always is permitted.",
+                    properties: [
+                        "vault_id": vault, "path": path,
+                        "content": obsidianString("Text to write."),
+                        "mode": obsidianEnum(
+                            ["create", "overwrite", "append", "prepend"], "Write mode (default create)."),
+                        "if_match": ifMatch,
+                        "create_dirs": obsidianBool("Create missing parent folders (default false)."),
+                        "daily": obsidianBool("Target the configured daily note (default false)."),
+                        "template": obsidianString("Optional Obsidian template name."),
+                    ], required: ["path", "content", "mode"]))
+                tools.append(obsidianTool(
+                    Self.obsidianPatchToolName,
+                    "Apply a structured patch to a vault-relative note. Call obsidian_list before "
+                        + "guessing the path. Requires approval; Allow Always is permitted.",
+                    properties: [
+                        "vault_id": vault, "path": path,
+                        "patch": .object(["description": .string("Bridge-defined structured patch value.")]),
+                        "if_match": ifMatch,
+                    ], required: ["path", "patch"]))
+                tools.append(obsidianTool(
+                    Self.obsidianMoveToolName,
+                    "Move a note while Obsidian updates links. Both paths are vault-relative; call "
+                        + "obsidian_list before guessing them. Requires approval; Allow Always is permitted.",
+                    properties: [
+                        "vault_id": vault,
+                        "from": obsidianString("Existing vault-relative path."),
+                        "to": obsidianString("Destination vault-relative path."),
+                        "if_match": ifMatch,
+                        "create_dirs": obsidianBool("Create missing destination folders (default false)."),
+                    ], required: ["from", "to"]))
+                tools.append(obsidianTool(
+                    Self.obsidianDeleteToolName,
+                    "Delete a vault-relative note. Call obsidian_list before guessing the path. Moving "
+                        + "to trash requires approval and may be remembered; permanent=true always prompts "
+                        + "for a one-off decision and never permits Allow Always.",
+                    properties: [
+                        "vault_id": vault, "path": path,
+                        "permanent": obsidianBool("Permanently delete instead of trash (default false)."),
+                        "if_match": ifMatch,
+                    ], required: ["path"]))
+                tools.append(obsidianTool(
+                    Self.obsidianOpenToolName,
+                    "Open Obsidian, optionally at a vault-relative note. Call obsidian_list before "
+                        + "guessing the path. Requires approval; Allow Always is permitted.",
+                    properties: [
+                        "vault_id": vault, "path": path,
+                        "new_leaf": obsidianBool("Open in a new leaf (default false)."),
+                    ]))
+                tools.append(obsidianTool(
+                    Self.obsidianCommandToolName,
+                    "List or execute Obsidian commands. Prefer obsidian_list(kind=commands) for an "
+                        + "unattended inventory. Execution always prompts for a one-off decision and "
+                        + "never permits Allow Always.",
+                    properties: [
+                        "vault_id": vault,
+                        "action": obsidianEnum(["list", "execute"], "Default list."),
+                        "id": obsidianString("Command id; required for execute."),
+                    ]))
+                tools.append(obsidianTool(
+                    Self.obsidianPluginsToolName,
+                    "Mutate plugin state or settings. Use obsidian_list(kind=plugins) for unattended "
+                        + "inventory. Every call to this tool always prompts for a one-off decision and "
+                        + "never permits Allow Always.",
+                    properties: [
+                        "vault_id": vault,
+                        "action": obsidianEnum([
+                            "list", "enable", "disable", "install", "uninstall", "reload",
+                            "restrict", "settingsGet", "settingsSet",
+                        ], "Plugin operation (default list)."),
+                        "id": obsidianString("Plugin id."),
+                        "version": obsidianString("Plugin version for install."),
+                        "restricted": obsidianBool("Restricted-mode value."),
+                        "setting": obsidianString("Setting key."),
+                        "value": .object(["description": .string("Setting value for settingsSet.")]),
+                    ]))
+            }
             return rpcResult(id: id, result: .object(["tools": .array(tools)]))
 
         case "tools/call":
@@ -4328,6 +4559,97 @@ public actor MCPApprovalServer {
                             + "recorded — call again with the findings filled in.")
                 }
                 return toolResult(id: id, text: await pullRequestReviewHandler(review))
+
+            case Self.obsidianStatusToolName:
+                let request = Self.parseObsidianStatusRequest(arguments)
+                guard let handlers = obsidianHandlers[token] else {
+                    return toolResult(id: id, text: ObsidianWire.denied(Self.obsidianUnavailableMessage))
+                }
+                return toolResult(id: id, text: await handlers.status(request).wireJSON())
+
+            case Self.obsidianListToolName:
+                let request = Self.parseObsidianListRequest(arguments)
+                guard let handlers = obsidianHandlers[token] else {
+                    return toolResult(id: id, text: ObsidianWire.denied(Self.obsidianUnavailableMessage))
+                }
+                return toolResult(id: id, text: await handlers.list(request).wireJSON())
+
+            case Self.obsidianReadToolName:
+                let request = Self.parseObsidianReadRequest(arguments)
+                guard let handlers = obsidianHandlers[token] else {
+                    return toolResult(id: id, text: ObsidianWire.denied(Self.obsidianUnavailableMessage))
+                }
+                return toolResult(id: id, text: await handlers.read(request).wireJSON())
+
+            case Self.obsidianSearchToolName:
+                let request = Self.parseObsidianSearchRequest(arguments)
+                guard let handlers = obsidianHandlers[token] else {
+                    return toolResult(id: id, text: ObsidianWire.denied(Self.obsidianUnavailableMessage))
+                }
+                return toolResult(id: id, text: await handlers.search(request).wireJSON())
+
+            case Self.obsidianGraphToolName:
+                let request = Self.parseObsidianGraphRequest(arguments)
+                guard let handlers = obsidianHandlers[token] else {
+                    return toolResult(id: id, text: ObsidianWire.denied(Self.obsidianUnavailableMessage))
+                }
+                return toolResult(id: id, text: await handlers.graph(request).wireJSON())
+
+            case Self.obsidianWatchToolName:
+                let request = Self.parseObsidianWatchRequest(arguments)
+                guard let handlers = obsidianHandlers[token] else {
+                    return toolResult(id: id, text: ObsidianWire.denied(Self.obsidianUnavailableMessage))
+                }
+                return toolResult(id: id, text: await handlers.watch(request).wireJSON())
+
+            case Self.obsidianWriteToolName:
+                let request = Self.parseObsidianWriteRequest(arguments)
+                guard let handlers = obsidianHandlers[token] else {
+                    return toolResult(id: id, text: ObsidianWire.denied(Self.obsidianUnavailableMessage))
+                }
+                return toolResult(id: id, text: await handlers.write(request).wireJSON())
+
+            case Self.obsidianPatchToolName:
+                let request = Self.parseObsidianPatchRequest(arguments)
+                guard let handlers = obsidianHandlers[token] else {
+                    return toolResult(id: id, text: ObsidianWire.denied(Self.obsidianUnavailableMessage))
+                }
+                return toolResult(id: id, text: await handlers.patch(request).wireJSON())
+
+            case Self.obsidianMoveToolName:
+                let request = Self.parseObsidianMoveRequest(arguments)
+                guard let handlers = obsidianHandlers[token] else {
+                    return toolResult(id: id, text: ObsidianWire.denied(Self.obsidianUnavailableMessage))
+                }
+                return toolResult(id: id, text: await handlers.move(request).wireJSON())
+
+            case Self.obsidianDeleteToolName:
+                let request = Self.parseObsidianDeleteRequest(arguments)
+                guard let handlers = obsidianHandlers[token] else {
+                    return toolResult(id: id, text: ObsidianWire.denied(Self.obsidianUnavailableMessage))
+                }
+                return toolResult(id: id, text: await handlers.delete(request).wireJSON())
+
+            case Self.obsidianOpenToolName:
+                let request = Self.parseObsidianOpenRequest(arguments)
+                guard let handlers = obsidianHandlers[token] else {
+                    return toolResult(id: id, text: ObsidianWire.denied(Self.obsidianUnavailableMessage))
+                }
+                return toolResult(id: id, text: await handlers.open(request).wireJSON())
+
+            case Self.obsidianCommandToolName:
+                let request = Self.parseObsidianCommandRequest(arguments)
+                guard let handlers = obsidianHandlers[token] else {
+                    return toolResult(id: id, text: ObsidianWire.denied(Self.obsidianUnavailableMessage))
+                }
+                return toolResult(id: id, text: await handlers.command(request).wireJSON())
+
+            case Self.obsidianPluginsToolName:
+                let request = Self.parseObsidianPluginsRequest(arguments)
+                guard let handlers = obsidianHandlers[token] else {
+                    return toolResult(id: id, text: ObsidianWire.denied(Self.obsidianUnavailableMessage))
+                }
+                return toolResult(id: id, text: await handlers.plugins(request).wireJSON())
 
             case Self.knowledgeSearchToolName:
                 let request = Self.parseKnowledgeSearchRequest(arguments)
@@ -5023,6 +5345,122 @@ public actor MCPApprovalServer {
             return OrchestraFileScope(
                 path: path, region: trimmedNonEmpty(element["region"]?.stringValue))
         }
+    }
+
+    // MARK: - Obsidian argument parsing
+
+    /// Obsidian parsers are deliberately total: malformed or absent fields become safe request
+    /// defaults, and the no-throw handler returns a normal denied/failed payload when required data
+    /// is unusable. A malformed model call must never crash the MCP server or become an RPC error.
+    static func parseObsidianStatusRequest(_ arguments: JSONValue?) -> ObsidianStatusRequest {
+        ObsidianStatusRequest(vaultID: trimmedNonEmpty(arguments?["vault_id"]?.stringValue))
+    }
+
+    static func parseObsidianListRequest(_ arguments: JSONValue?) -> ObsidianListRequest {
+        ObsidianListRequest(
+            vaultID: trimmedNonEmpty(arguments?["vault_id"]?.stringValue),
+            kind: arguments?["kind"]?.stringValue.flatMap(ObsidianListKind.init(rawValue:)) ?? .notes,
+            path: trimmedNonEmpty(arguments?["path"]?.stringValue),
+            recursive: arguments?["recursive"]?.boolValue ?? true)
+    }
+
+    static func parseObsidianReadRequest(_ arguments: JSONValue?) -> ObsidianReadRequest {
+        ObsidianReadRequest(
+            vaultID: trimmedNonEmpty(arguments?["vault_id"]?.stringValue),
+            path: arguments?["path"]?.stringValue ?? "")
+    }
+
+    static func parseObsidianSearchRequest(_ arguments: JSONValue?) -> ObsidianSearchRequest {
+        ObsidianSearchRequest(
+            vaultID: trimmedNonEmpty(arguments?["vault_id"]?.stringValue),
+            query: arguments?["query"]?.stringValue ?? "",
+            mode: arguments?["mode"]?.stringValue.flatMap(ObsidianSearchMode.init(rawValue:)) ?? .text,
+            path: trimmedNonEmpty(arguments?["path"]?.stringValue),
+            limit: arguments?["limit"]?.intValue ?? 50)
+    }
+
+    static func parseObsidianGraphRequest(_ arguments: JSONValue?) -> ObsidianGraphRequest {
+        ObsidianGraphRequest(
+            vaultID: trimmedNonEmpty(arguments?["vault_id"]?.stringValue),
+            kind: arguments?["kind"]?.stringValue.flatMap(ObsidianGraphKind.init(rawValue:)) ?? .graph,
+            path: trimmedNonEmpty(arguments?["path"]?.stringValue))
+    }
+
+    static func parseObsidianWatchRequest(_ arguments: JSONValue?) -> ObsidianWatchRequest {
+        ObsidianWatchRequest(
+            action: arguments?["action"]?.stringValue.flatMap(ObsidianWatchAction.init(rawValue:))
+                ?? .subscribe,
+            vaultID: trimmedNonEmpty(arguments?["vault_id"]?.stringValue),
+            subscriptionID: trimmedNonEmpty(arguments?["subscription_id"]?.stringValue),
+            pathPrefix: trimmedNonEmpty(arguments?["path_prefix"]?.stringValue),
+            eventTypes: Set((arguments?["event_types"]?.arrayValue ?? []).compactMap {
+                trimmedNonEmpty($0.stringValue)
+            }))
+    }
+
+    static func parseObsidianWriteRequest(_ arguments: JSONValue?) -> ObsidianWriteRequest {
+        ObsidianWriteRequest(
+            vaultID: trimmedNonEmpty(arguments?["vault_id"]?.stringValue),
+            path: arguments?["path"]?.stringValue ?? "",
+            content: arguments?["content"]?.stringValue ?? "",
+            mode: arguments?["mode"]?.stringValue.flatMap(ObsidianWriteMode.init(rawValue:))
+                ?? .create,
+            ifMatch: trimmedNonEmpty(arguments?["if_match"]?.stringValue),
+            createDirs: arguments?["create_dirs"]?.boolValue ?? false,
+            daily: arguments?["daily"]?.boolValue ?? false,
+            template: trimmedNonEmpty(arguments?["template"]?.stringValue))
+    }
+
+    static func parseObsidianPatchRequest(_ arguments: JSONValue?) -> ObsidianPatchRequest {
+        ObsidianPatchRequest(
+            vaultID: trimmedNonEmpty(arguments?["vault_id"]?.stringValue),
+            path: arguments?["path"]?.stringValue ?? "",
+            patch: arguments?["patch"] ?? .object([:]),
+            ifMatch: trimmedNonEmpty(arguments?["if_match"]?.stringValue))
+    }
+
+    static func parseObsidianMoveRequest(_ arguments: JSONValue?) -> ObsidianMoveRequest {
+        ObsidianMoveRequest(
+            vaultID: trimmedNonEmpty(arguments?["vault_id"]?.stringValue),
+            from: arguments?["from"]?.stringValue ?? "",
+            to: arguments?["to"]?.stringValue ?? "",
+            ifMatch: trimmedNonEmpty(arguments?["if_match"]?.stringValue),
+            createDirs: arguments?["create_dirs"]?.boolValue ?? false)
+    }
+
+    static func parseObsidianDeleteRequest(_ arguments: JSONValue?) -> ObsidianDeleteRequest {
+        ObsidianDeleteRequest(
+            vaultID: trimmedNonEmpty(arguments?["vault_id"]?.stringValue),
+            path: arguments?["path"]?.stringValue ?? "",
+            permanent: arguments?["permanent"]?.boolValue ?? false,
+            ifMatch: trimmedNonEmpty(arguments?["if_match"]?.stringValue))
+    }
+
+    static func parseObsidianOpenRequest(_ arguments: JSONValue?) -> ObsidianOpenRequest {
+        ObsidianOpenRequest(
+            vaultID: trimmedNonEmpty(arguments?["vault_id"]?.stringValue),
+            path: trimmedNonEmpty(arguments?["path"]?.stringValue),
+            newLeaf: arguments?["new_leaf"]?.boolValue ?? false)
+    }
+
+    static func parseObsidianCommandRequest(_ arguments: JSONValue?) -> ObsidianCommandRequest {
+        ObsidianCommandRequest(
+            vaultID: trimmedNonEmpty(arguments?["vault_id"]?.stringValue),
+            action: arguments?["action"]?.stringValue.flatMap(ObsidianCommandAction.init(rawValue:))
+                ?? .list,
+            id: trimmedNonEmpty(arguments?["id"]?.stringValue))
+    }
+
+    static func parseObsidianPluginsRequest(_ arguments: JSONValue?) -> ObsidianPluginsRequest {
+        ObsidianPluginsRequest(
+            vaultID: trimmedNonEmpty(arguments?["vault_id"]?.stringValue),
+            action: arguments?["action"]?.stringValue.flatMap(ObsidianPluginsAction.init(rawValue:))
+                ?? .list,
+            id: trimmedNonEmpty(arguments?["id"]?.stringValue),
+            version: trimmedNonEmpty(arguments?["version"]?.stringValue),
+            restricted: arguments?["restricted"]?.boolValue,
+            setting: trimmedNonEmpty(arguments?["setting"]?.stringValue),
+            value: arguments?["value"])
     }
 
     // MARK: - Knowledge-graph argument parsing

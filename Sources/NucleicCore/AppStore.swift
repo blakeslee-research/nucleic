@@ -2364,6 +2364,26 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// one — in which case every intent below is a no-op and the poll never starts.
     @ObservationIgnored private let githubService: GitHubService?
 
+    /// The Obsidian vault connection (see ``ObsidianManager``), or `nil` in a build/test that
+    /// doesn't wire one — every Obsidian intent below is then a no-op and no session sees the
+    /// `obsidian_*` tools. See the "Obsidian" section at the end of this file.
+    @ObservationIgnored private let obsidianManager: ObsidianManager?
+    @ObservationIgnored private let obsidianProjectOverrides: ObsidianProjectOverrides?
+    @ObservationIgnored private var obsidianStateTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var obsidianSyncServices: [ProjectID: ObsidianKnowledgeSyncService] = [:]
+
+    /// Latest connection tier reported by the manager, mirrored for the Settings pane.
+    public private(set) var obsidianConnectionState: ObsidianConnectionState = .unconfigured
+    /// True while a manual "Sync Now" is running (the pane's spinner).
+    public private(set) var obsidianSyncInFlight = false
+    /// Full result of the most recent manual or background-triggered sync.
+    public private(set) var obsidianLastSyncReport: ObsidianSyncReport?
+    /// One-line result of the most recent knowledge-graph sync, or nil if none has run.
+    public private(set) var obsidianLastSyncSummary: String?
+    /// Conflicts the last sync had to resolve; a nonzero count invites the user to review them.
+    public private(set) var obsidianLastSyncConflictCount = 0
+
     /// The latest GitHub picture per project checkout root — the key every GitHub read and intent
     /// is addressed by, because a project *is* its root path and that's the only thing both the
     /// store and the service agree on without threading a `ProjectID` through the network layer.
@@ -3314,6 +3334,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         conflictCoordinator: ConflictCoordinator? = nil,
         hydrashellEventLog: HydrashellEventLog? = nil,
         githubService: GitHubService? = nil,
+        obsidianManager: ObsidianManager? = nil,
+        obsidianProjectOverrides: ObsidianProjectOverrides? = nil,
         codexSubscriptionPlanProvider: @escaping @Sendable () -> String? = {
             CodexAuthFile.currentSubscriptionPlanType()
         },
@@ -3385,6 +3407,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         self.macVMManager = macVMManager
         self.conflictCoordinator = conflictCoordinator
         self.githubService = githubService
+        self.obsidianManager = obsidianManager
+        self.obsidianProjectOverrides = obsidianProjectOverrides
         self.codexSubscriptionPlanProvider = codexSubscriptionPlanProvider
         self.codexSubscriptionPlan = codexSubscriptionPlanProvider()
         self.now = now
@@ -3402,6 +3426,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // this behind session/environment reconciliation made a fresh install idle through launch
         // and begin the multi-GB pull only after the user was already able to start a chat.
         prefetchSandboxImageIfNeeded()
+        // The overrides object is built before the store (the manager needs it at its own init), so
+        // this is where it learns which store to read `Project.obsidian` from.
+        obsidianProjectOverrides?.bind(self)
     }
 
     // MARK: - Claude authentication
@@ -4553,6 +4580,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             orchestraAskSupervisorHandler: orchestra.askSupervisor,
             meshMessagingHandlers: meshMessagingHandlers(for: session.id),
             monitorEventSink: monitorEventSink(for: session.id),
+            obsidianWiring: obsidianWiring(for: session.id, in: project),
+            obsidianEventSink: obsidianEventSink(for: session.id),
             knowledgeHandlers: knowledge.handlers,
             knowledgeDigestProvider: knowledge.digest,
             pullRequestReviewHandlers: pullRequestReviewWiring(for: session.id, in: project),
@@ -11015,6 +11044,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             orchestraAskSupervisorHandler: askSupervisorHandler,
             meshMessagingHandlers: meshMessagingHandlers(for: sessionID),
             monitorEventSink: monitorEventSink(for: sessionID),
+            obsidianWiring: obsidianWiring(for: sessionID, in: project),
+            obsidianEventSink: obsidianEventSink(for: sessionID),
             knowledgeHandlers: knowledge.handlers,
             knowledgeDigestProvider: knowledge.digest,
             pullRequestReviewHandlers: pullRequestReviewWiring(for: sessionID, in: project),
@@ -21993,5 +22024,190 @@ extension AppStore {
         } catch {
             lastError = "New chat failed to start: \(error)"
         }
+    }
+
+    // MARK: - Obsidian
+
+    /// Bridges `Project.obsidian` into NucleicCore's project-agnostic override seam. The app builds
+    /// this before the store because `ObsidianManager` needs it at its own init; the store binds
+    /// itself in afterwards, so the reference is weak and late.
+    public final class ObsidianProjectOverrides: ObsidianProjectOverrideProviding, @unchecked Sendable {
+        @MainActor private weak var store: AppStore?
+
+        public init() {}
+
+        @MainActor fileprivate func bind(_ store: AppStore) { self.store = store }
+
+        nonisolated public func obsidianOverride(
+            forProjectID projectID: String
+        ) async -> ObsidianProjectOverride? {
+            await MainActor.run {
+                guard let configuration = self.store?
+                    .projectsByID[ProjectID(rawValue: projectID)]?.obsidian
+                else { return nil }
+                return ObsidianProjectOverride(
+                    vaultID: configuration.vaultID, kgSyncFolder: configuration.kgSyncFolder)
+            }
+        }
+    }
+
+    /// Brings the vault connection up at launch and starts observing its state. Safe to call when
+    /// the integration is disabled or absent — the manager reports `.unconfigured` and stops there.
+    public func startObsidian() async {
+        guard let obsidianManager else { return }
+        observeObsidianConnection()
+        await obsidianManager.start()
+        await refreshObsidianKnowledgeSync()
+    }
+
+    /// Settings toggle. The preference itself is written by the pane's `@AppStorage` binding; this
+    /// brings the runtime in line with it.
+    public func setObsidianEnabled(_ enabled: Bool) async {
+        ObsidianSettings().enabled = enabled
+        guard let obsidianManager else { return }
+        if enabled {
+            observeObsidianConnection()
+            await obsidianManager.start()
+        } else {
+            await obsidianManager.stop()
+        }
+        await refreshObsidianKnowledgeSync()
+    }
+
+    /// Re-probes Obsidian after a settings change (vault selection, CLI path). A full stop/start so
+    /// the manager re-resolves the executable and re-runs the tier ladder from scratch.
+    public func refreshObsidianConnection() async {
+        guard let obsidianManager else { return }
+        await obsidianManager.stop()
+        observeObsidianConnection()
+        await obsidianManager.start()
+    }
+
+    /// Vaults from Obsidian's local registry. Empty when the integration is off, the registry is
+    /// missing, or it can't be parsed — the pane says as much rather than surfacing the error.
+    public func discoverObsidianVaults() async -> [ObsidianVaultDescriptor] {
+        guard let obsidianManager else { return [] }
+        return (try? await obsidianManager.discoverVaults()) ?? []
+    }
+
+    /// Version of the bridge already installed in `vault`, or nil when it isn't installed. The
+    /// bundled `resources` directory is injected because NucleicCore cannot see the app target's
+    /// resource bundle.
+    public func obsidianInstalledBridgeVersion(
+        in vault: ObsidianVaultDescriptor, resources: URL?
+    ) async -> String? {
+        guard let resources else { return nil }
+        return try? ObsidianBridgeInstaller(resourceDirectory: resources)
+            .installedVersion(in: URL(fileURLWithPath: vault.path))
+    }
+
+    /// Installs (or updates) the bundled bridge plugin in `vault` and re-probes the connection so
+    /// the pane immediately reflects the new tier.
+    @discardableResult
+    public func installObsidianBridge(
+        in vault: ObsidianVaultDescriptor, resources: URL
+    ) async throws -> ObsidianBridgeInstaller.InstallResult {
+        let installer = ObsidianBridgeInstaller(resourceDirectory: resources)
+        let result = try await installer.install(
+            in: URL(fileURLWithPath: vault.path), manager: obsidianManager, vaultID: vault.id)
+        await refreshObsidianConnection()
+        return result
+    }
+
+    /// Reconciles the background knowledge-graph sync with the current settings. Everything is torn
+    /// down first so a changed vault or folder can't leave a service pointed at the old one.
+    ///
+    /// Only the current project syncs: the pane's toggle reads "this project's knowledge graph",
+    /// each project can override the vault and folder, and one 120-second timer plus one vault
+    /// watch per registered project would be a real cost for graphs nobody is looking at.
+    public func refreshObsidianKnowledgeSync() async {
+        await stopObsidianKnowledgeSync()
+        let settings = ObsidianSettings()
+        guard settings.enabled, settings.kgSyncEnabled, let project = currentProject,
+              let service = obsidianSyncService(for: project)
+        else { return }
+        await service.start()
+    }
+
+    /// Runs one sync pass now and publishes its outcome for the Settings pane.
+    public func obsidianSyncNow(for project: Project) async {
+        guard !obsidianSyncInFlight, let service = obsidianSyncService(for: project) else { return }
+        obsidianSyncInFlight = true
+        let report = await service.syncNow()
+        obsidianSyncInFlight = false
+        obsidianLastSyncReport = report
+        obsidianLastSyncConflictCount = report.conflicts.count
+        obsidianLastSyncSummary = Self.obsidianSyncSummary(report)
+    }
+
+    /// The `obsidian_*` tool bundle for one session, or nil when the session should not see the
+    /// family at all: the integration is off, no manager was injected, or no vault is selected
+    /// (globally or by this project's override).
+    func obsidianWiring(for sessionID: SessionID, in project: Project) -> ObsidianToolHandlers? {
+        let settings = ObsidianSettings()
+        guard let obsidianManager, settings.enabled,
+              (project.obsidian?.vaultID ?? settings.defaultVaultID) != nil
+        else { return nil }
+        return ObsidianWiring.handlers(
+            manager: obsidianManager, eventSink: obsidianEventSink(for: sessionID))
+    }
+
+    /// Delivery for `obsidian_watch`: a vault event wakes the session as a fresh turn, exactly like
+    /// ``monitorEventSink(for:)`` and for the same single-shot-turn reason. The description already
+    /// carries its own `[Obsidian watch: …]` header, so nothing is prepended here.
+    func obsidianEventSink(for sessionID: SessionID) -> MonitorEventSink {
+        { [weak self] description, event in
+            guard let self, let controller = self.controllers[sessionID] else { return }
+            let payload = "\(description)\n\(event)"
+            await controller.note(payload, icon: "book.closed")
+            try? await controller.sendInput(AgentInput(text: payload), echoToTranscript: false)
+        }
+    }
+
+    private func observeObsidianConnection() {
+        guard let obsidianManager, obsidianStateTask == nil else { return }
+        obsidianStateTask = Task { [weak self] in
+            for await state in await obsidianManager.connectionStates() {
+                guard let self else { return }
+                self.obsidianConnectionState = state
+            }
+        }
+    }
+
+    /// Builds (and caches) the sync service for one project, resolving the vault and folder through
+    /// the project's override before the global defaults. Nil for the Scratch pseudo-project, which
+    /// has no knowledge graph to sync.
+    private func obsidianSyncService(for project: Project) -> ObsidianKnowledgeSyncService? {
+        guard let obsidianManager, hasKnowledgeGraph(project.id) else { return nil }
+        if let existing = obsidianSyncServices[project.id] { return existing }
+        let settings = ObsidianSettings()
+        let service = ObsidianKnowledgeSyncService(
+            manager: obsidianManager,
+            graph: KnowledgeStoreGraphAccess(projectID: project.id),
+            stateDirectory: NucleicPaths.projectDataDirectory(for: project.id.rawValue)
+                .appendingPathComponent("obsidian", isDirectory: true),
+            vaultID: project.obsidian?.vaultID ?? settings.defaultVaultID,
+            folder: project.obsidian?.kgSyncFolder ?? settings.kgSyncFolder)
+        obsidianSyncServices[project.id] = service
+        return service
+    }
+
+    private func stopObsidianKnowledgeSync() async {
+        let services = obsidianSyncServices.values
+        obsidianSyncServices.removeAll()
+        for service in services { await service.stop() }
+    }
+
+    private static func obsidianSyncSummary(_ report: ObsidianSyncReport) -> String {
+        var parts = [
+            "\(report.entitiesExported) exported",
+            "\(report.entitiesImported) imported",
+            "\(report.observationChanges) observation change(s)",
+        ]
+        if !report.conflicts.isEmpty { parts.append("\(report.conflicts.count) conflict(s)") }
+        if let error = report.errors.first {
+            parts.append(report.errors.count == 1 ? error : "\(error) (+\(report.errors.count - 1) more)")
+        }
+        return parts.joined(separator: " · ")
     }
 }

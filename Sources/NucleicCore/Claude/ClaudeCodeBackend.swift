@@ -970,6 +970,11 @@ public actor ClaudeCodeBackend: AgentBackend {
     /// across `--resume`, so every turn re-registers). A monitor armed in an earlier turn delivers
     /// through whatever sink the current turn installed; all sinks target the same session.
     private var monitorEventSink: MonitorEventSink?
+    /// The session's Obsidian watch closure and the subscriptions successfully armed through it.
+    /// These survive individual CLI turns and are reaped only when the backend session shuts down.
+    private var obsidianWatchHandler:
+        (@Sendable (ObsidianWatchRequest) async -> ObsidianWatchReply)?
+    private var obsidianWatchSubscriptions: Set<String> = []
     /// How to spawn monitor commands for this session; set at run start when the tool is registered.
     private var monitorSpawnContext: MonitorSpawnContext?
     /// The directory the agent's Bash tool runs in — the session container's workdir when
@@ -1252,6 +1257,35 @@ public actor ClaudeCodeBackend: AgentBackend {
         if let knowledge = run.knowledge {
             await server.registerKnowledge(token: token, handlers: knowledge)
         }
+        // Obsidian vault bridge: all thirteen tools are one capability. The watch closure is wrapped
+        // only to remember armed subscription ids, so session shutdown can unsubscribe deterministically;
+        // approval for mutating calls remains on Claude's generic permission path.
+        if let obsidian = run.obsidian {
+            obsidianWatchHandler = obsidian.watch
+            let watchDeliveryAvailable = run.obsidianEvents != nil
+            let wrapped = ObsidianToolHandlers(
+                status: obsidian.status,
+                list: obsidian.list,
+                read: obsidian.read,
+                search: obsidian.search,
+                graph: obsidian.graph,
+                watch: { [weak self] request in
+                    guard watchDeliveryAvailable else {
+                        return .denied(
+                            message: "Obsidian watch delivery is unavailable in this session.")
+                    }
+                    guard let self else { return .denied(message: "Session terminated.") }
+                    return await self.handleObsidianWatch(request, using: obsidian.watch)
+                },
+                write: obsidian.write,
+                patch: obsidian.patch,
+                move: obsidian.move,
+                delete: obsidian.delete,
+                open: obsidian.open,
+                command: obsidian.command,
+                plugins: obsidian.plugins)
+            await server.registerObsidian(token: token, handlers: wrapped)
+        }
         // Structured pull-request review: `nucleic_pull_request_review`. Present only when the app
         // wired this run to a chat that was opened *for* a pull request, so the tool cannot exist
         // somewhere there is nothing to review.
@@ -1322,6 +1356,8 @@ public actor ClaudeCodeBackend: AgentBackend {
             orchestraAskSupervisorHandler: resume.orchestraAskSupervisorHandler,
             meshMessaging: resume.meshMessaging,
             knowledge: resume.knowledge,
+            obsidian: resume.obsidian,
+            obsidianEvents: resume.obsidianEvents,
             pullRequestReview: resume.pullRequestReview,
             monitorEventSink: resume.monitorEventSink,
             appendSystemPrompt: resume.appendSystemPrompt)
@@ -1340,6 +1376,48 @@ public actor ClaudeCodeBackend: AgentBackend {
             MCPApprovalServer.qualifiedKnowledgeAddToolName,
             MCPApprovalServer.qualifiedKnowledgeEditToolName,
         ]
+    }
+
+    /// The unattended Obsidian reads a run contributes to `--allowedTools`. Gated on the same
+    /// `run.obsidian` condition as registration; mutations stay off this list so Claude routes them
+    /// through Nucleic's generic approval handler on every fresh or resumed turn.
+    static func obsidianAllowedToolNames(for run: RunSpec) -> [String] {
+        guard run.obsidian != nil else { return [] }
+        return [
+            MCPApprovalServer.qualifiedObsidianStatusToolName,
+            MCPApprovalServer.qualifiedObsidianListToolName,
+            MCPApprovalServer.qualifiedObsidianReadToolName,
+            MCPApprovalServer.qualifiedObsidianSearchToolName,
+            MCPApprovalServer.qualifiedObsidianGraphToolName,
+            MCPApprovalServer.qualifiedObsidianWatchToolName,
+        ]
+    }
+
+    private func handleObsidianWatch(
+        _ request: ObsidianWatchRequest,
+        using handler: @escaping @Sendable (ObsidianWatchRequest) async -> ObsidianWatchReply
+    ) async -> ObsidianWatchReply {
+        let reply = await handler(request)
+        guard case .result(let value) = reply else { return reply }
+        switch request.action {
+        case .subscribe:
+            if let id = value["subscription_id"]?.stringValue {
+                obsidianWatchSubscriptions.insert(id)
+            }
+        case .unsubscribe:
+            if let id = request.subscriptionID { obsidianWatchSubscriptions.remove(id) }
+        }
+        return reply
+    }
+
+    private func teardownObsidianWatches() async {
+        let ids = obsidianWatchSubscriptions
+        obsidianWatchSubscriptions.removeAll()
+        guard let handler = obsidianWatchHandler else { return }
+        obsidianWatchHandler = nil
+        for id in ids {
+            _ = await handler(ObsidianWatchRequest(action: .unsubscribe, subscriptionID: id))
+        }
     }
 
     public func send(_ input: AgentInput) async throws {
@@ -1401,6 +1479,7 @@ public actor ClaudeCodeBackend: AgentBackend {
     public func shutdown() async {
         terminating = true
         await approvals.cancelOutstanding(reason: "Session terminated")
+        await teardownObsidianWatches()
         // Kill any armed `nucleic_monitor` watches (their processes are owned by this actor, not the
         // CLI, so they'd otherwise outlive the session as orphans).
         await teardownMonitors()
@@ -1895,6 +1974,9 @@ public actor ClaudeCodeBackend: AgentBackend {
             // per-project store). Gated on the same `run.knowledge` condition as the single
             // registration above, so the advertised set and the allowlist can never disagree.
             allowedTools += Self.knowledgeAllowedToolNames(for: run)
+            // Obsidian reads and watches are unattended. Mutations are intentionally omitted so
+            // they flow through the generic approval handler (including remembered-allow policy).
+            allowedTools += Self.obsidianAllowedToolNames(for: run)
             // Same deal for the pull-request review tool: it only writes drafts into the app's own
             // pending-review store, and it exists at all only for a chat opened for a PR.
             if run.pullRequestReview != nil {

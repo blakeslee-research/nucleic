@@ -1,0 +1,19 @@
+{
+  "name": "@nucleic/obsidian-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "description": "First-party Obsidian bridge for Nucleic",
+  "type": "module",
+  "scripts": {
+    "build": "npm run typecheck && node esbuild.config.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@types/node": "^24.3.0",
+    "esbuild": "^0.25.9",
+    "obsidian": "^1.8.7",
+    "typescript": "^5.9.2",
+    "vitest": "^3.2.4"
+  }
+}

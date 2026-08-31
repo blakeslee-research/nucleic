@@ -1,0 +1,321 @@
+{
+  "verbs": {
+    "nucleic": {
+      "flags": {}
+    },
+    "nucleic:health": {
+      "flags": {}
+    },
+    "nucleic:note:get": {
+      "flags": {
+        "path": {
+          "kind": "string",
+          "required": true
+        },
+        "content": {
+          "kind": "boolean",
+          "required": false,
+          "default": "true"
+        },
+        "meta": {
+          "kind": "boolean",
+          "required": false,
+          "default": "true"
+        }
+      }
+    },
+    "nucleic:note:put": {
+      "flags": {
+        "path": {
+          "kind": "string",
+          "required": true
+        },
+        "content": {
+          "kind": "string",
+          "required": true
+        },
+        "mode": {
+          "kind": "enum",
+          "required": false,
+          "values": [
+            "create",
+            "overwrite",
+            "append",
+            "prepend"
+          ],
+          "default": "create"
+        },
+        "ifMatch": {
+          "kind": "string",
+          "required": false
+        },
+        "createDirs": {
+          "kind": "boolean",
+          "required": false
+        }
+      }
+    },
+    "nucleic:note:patch": {
+      "flags": {
+        "path": {
+          "kind": "string",
+          "required": true
+        },
+        "op": {
+          "kind": "enum",
+          "required": true,
+          "values": [
+            "replace",
+            "append",
+            "prepend",
+            "delete"
+          ]
+        },
+        "target": {
+          "kind": "string",
+          "required": true
+        },
+        "content": {
+          "kind": "string",
+          "required": false
+        },
+        "ifMatch": {
+          "kind": "string",
+          "required": false
+        }
+      }
+    },
+    "nucleic:note:frontmatter": {
+      "flags": {
+        "path": {
+          "kind": "string",
+          "required": true
+        },
+        "set": {
+          "kind": "string",
+          "required": false
+        },
+        "unset": {
+          "kind": "string",
+          "required": false
+        }
+      }
+    },
+    "nucleic:note:delete": {
+      "flags": {
+        "path": {
+          "kind": "string",
+          "required": true
+        },
+        "permanent": {
+          "kind": "boolean",
+          "required": false
+        },
+        "ifMatch": {
+          "kind": "string",
+          "required": false
+        }
+      }
+    },
+    "nucleic:note:move": {
+      "flags": {
+        "path": {
+          "kind": "string",
+          "required": true
+        },
+        "to": {
+          "kind": "string",
+          "required": true
+        },
+        "createDirs": {
+          "kind": "boolean",
+          "required": false
+        },
+        "ifMatch": {
+          "kind": "string",
+          "required": false
+        }
+      }
+    },
+    "nucleic:list": {
+      "flags": {
+        "path": {
+          "kind": "string",
+          "required": false
+        },
+        "recursive": {
+          "kind": "boolean",
+          "required": false
+        },
+        "kind": {
+          "kind": "enum",
+          "required": false,
+          "values": [
+            "notes",
+            "folders",
+            "all",
+            "canvas"
+          ],
+          "default": "all"
+        }
+      }
+    },
+    "nucleic:search": {
+      "flags": {
+        "query": {
+          "kind": "string",
+          "required": true
+        },
+        "mode": {
+          "kind": "enum",
+          "required": false,
+          "values": [
+            "text",
+            "tag",
+            "property"
+          ],
+          "default": "text"
+        },
+        "path": {
+          "kind": "string",
+          "required": false
+        },
+        "limit": {
+          "kind": "integer",
+          "required": false,
+          "min": 1,
+          "max": 100,
+          "default": "20"
+        }
+      }
+    },
+    "nucleic:graph": {
+      "flags": {
+        "path": {
+          "kind": "string",
+          "required": false
+        },
+        "kind": {
+          "kind": "enum",
+          "required": false,
+          "values": [
+            "graph",
+            "backlinks",
+            "links",
+            "unresolved",
+            "orphans",
+            "outline",
+            "tags"
+          ],
+          "default": "graph"
+        },
+        "direction": {
+          "kind": "enum",
+          "required": false,
+          "values": [
+            "in",
+            "out",
+            "both"
+          ],
+          "default": "both"
+        },
+        "depth": {
+          "kind": "integer",
+          "required": false,
+          "min": 1,
+          "max": 2,
+          "default": "1"
+        }
+      }
+    },
+    "nucleic:command": {
+      "flags": {
+        "id": {
+          "kind": "string",
+          "required": false
+        },
+        "list": {
+          "kind": "boolean",
+          "required": false
+        }
+      },
+      "exactlyOneOf": [
+        "list",
+        "id"
+      ]
+    },
+    "nucleic:workspace": {
+      "flags": {
+        "open": {
+          "kind": "string",
+          "required": false
+        },
+        "paneType": {
+          "kind": "enum",
+          "required": false,
+          "values": [
+            "tab",
+            "split",
+            "window"
+          ],
+          "default": "tab"
+        },
+        "reveal": {
+          "kind": "boolean",
+          "required": false
+        },
+        "active": {
+          "kind": "boolean",
+          "required": false
+        }
+      }
+    },
+    "nucleic:plugins": {
+      "flags": {
+        "list": {
+          "kind": "boolean",
+          "required": false
+        },
+        "settingsGet": {
+          "kind": "string",
+          "required": false
+        },
+        "settingsSet": {
+          "kind": "string",
+          "required": false
+        },
+        "data": {
+          "kind": "string",
+          "required": false,
+          "requiredWith": "settingsSet"
+        }
+      },
+      "exactlyOneOf": [
+        "list",
+        "settingsGet",
+        "settingsSet"
+      ]
+    },
+    "nucleic:events:info": {
+      "flags": {}
+    },
+    "nucleic:events:replay": {
+      "flags": {
+        "since": {
+          "kind": "integer",
+          "required": false,
+          "min": 0,
+          "max": 9007199254740991,
+          "default": "0"
+        },
+        "limit": {
+          "kind": "integer",
+          "required": false,
+          "min": 1,
+          "max": 1000,
+          "default": "100"
+        }
+      }
+    }
+  }
+}

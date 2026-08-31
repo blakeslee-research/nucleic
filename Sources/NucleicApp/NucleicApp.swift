@@ -112,6 +112,8 @@ struct NucleicApp: App {
             // `githubSnapshots`, and performs the PR/Actions mutations the UI invokes. Dormant
             // until a token is stored — signed out, its poll costs no network.
             let githubService = GitHubService()
+            let obsidianProjectOverrides = AppStore.ObsidianProjectOverrides()
+            let obsidianManager = ObsidianManager(projectOverrides: obsidianProjectOverrides)
             let store = AppStore(
                 database: database, worktrees: worktrees, transcriptsDir: transcriptsDir,
                 containerManager: containerManager,
@@ -119,7 +121,8 @@ struct NucleicApp: App {
                 codexCredentialBroker: codexCredentialBroker,
                 grokCredentialBroker: grokCredentialBroker,
                 macVMManager: macVMManager, conflictCoordinator: conflictCoordinator,
-                githubService: githubService
+                githubService: githubService,
+                obsidianManager: obsidianManager, obsidianProjectOverrides: obsidianProjectOverrides
             ) { session in
                 switch session.backend {
                 case .codex:
@@ -367,6 +370,7 @@ struct NucleicApp: App {
                     // it pins the service on when a Control project exists and, on a fresh
                     // install, adopts any leftover controlled repos under ~/.nucleic/control/.
                     await store.loadProjects()
+                    await store.startObsidian()
                     // Deferring mode splits the old inline maintenance tail off the launch path:
                     // lock/nvrsion reconciliation starts on its own task (commands gate on it —
                     // no turn can run against unreconciled lock state), and the orphan/GC
