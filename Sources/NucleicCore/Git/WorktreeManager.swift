@@ -529,14 +529,19 @@ public actor GitWorktreeManager: WorktreeManaging {
 
     /// Blob shas for `paths` as they exist in `ref` — the "has the parent itself moved?" input to
     /// the landed check (LOCKING §4.4). A path absent from `ref` is simply absent from the result.
-    /// One `ls-tree` per call, so a holder's whole held set costs a single process.
+    /// One `ls-tree` per call, so a holder's whole held set normally costs a single process.
+    ///
+    /// "Normally": the held set is sized by the session's whole divergence from its parent
+    /// (`AppStore.reconstructLocks` seeds one lock per unmerged file), so it can exceed what one
+    /// argv holds — which used to abort the app outright rather than fail the call. `runSpliced`
+    /// splits it; `ls-tree` is a pathspec-filtered read, so per-batch output concatenates cleanly.
     public func blobSHAs(
         of worktree: Worktree, ref: GitRef, paths: [String]
     ) async throws -> [String: String] {
         guard !paths.isEmpty else { return [:] }
         // `-z` so paths with spaces/newlines survive intact (and no C-quoting to unescape).
-        let out = try await git.checked(
-            ["-c", "core.quotePath=false", "ls-tree", "-z", ref.value, "--"] + paths,
+        let out = try await git.checkedSpliced(
+            ["-c", "core.quotePath=false", "ls-tree", "-z", ref.value, "--"], paths,
             in: worktree.path)
         var shas: [String: String] = [:]
         for entry in out.split(separator: "\0") {
@@ -1156,9 +1161,11 @@ public actor GitWorktreeManager: WorktreeManaging {
         let requested = Self.normalizedSet(requestedFiles)
         var changedFiles: [String] = []
         if !preHEAD.isEmpty, !requested.isEmpty {
-            let names = try await git.run(
-                ["-c", "core.quotePath=false", "diff", "--name-only", preHEAD, parentRef.value, "--"]
-                    + requested.sorted(), in: worktree.path)
+            // Spliced: `requested` is the caller's edit set, which an Orchestra fan-out or a
+            // codemod can push past what one argv holds (``GitRunner/maxArguments``).
+            let names = try await git.runSpliced(
+                ["-c", "core.quotePath=false", "diff", "--name-only", preHEAD, parentRef.value, "--"],
+                requested.sorted(), in: worktree.path)
             if names.ok {
                 changedFiles = names.stdout.split(separator: "\n")
                     .map { ConflictDetector.normalize(String($0)) }

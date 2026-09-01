@@ -246,6 +246,31 @@ func resolvedSpawnTarget(
     #endif
 }
 
+/// The hard ceiling Darwin's `NSTask` puts on a child's argument vector.
+///
+/// `-[NSConcreteTask launchWithDictionary:error:]` compares the argument count against 4096 and,
+/// over it, reports the overflow by *raising an Objective-C exception* ("too many arguments (%ld)
+/// -- limit is 4096") instead of returning an error. An ObjC `@throw` unwinds straight through a
+/// Swift `do`/`catch`, so a 4097-argument spawn did not fail its call — it unwound out of the
+/// spawn closure into libdispatch and `abort()`ed the whole app (nucleic-canary 0.7.1, 2026-08-29:
+/// a `git ls-tree -- <paths>` carrying a session's entire reconstructed lock set).
+///
+/// So every host spawn site checks the count itself and turns the condition into an ordinary Swift
+/// error. Enforced on all platforms rather than just Darwin: it's where the batching helpers
+/// (``GitRunner/maxArguments``) are calibrated, and an argv this size is pathological everywhere —
+/// Linux only defers the failure to `E2BIG` at `ARG_MAX`.
+public let maxSpawnArguments = 4096
+
+/// A diagnostic when `arguments` overflows ``maxSpawnArguments``, else nil.
+///
+/// Takes the **resolved** argv, which is what the OS actually sees: on POSIX a bare executable name
+/// is spawned through `/usr/bin/env` and spends one of the 4096 slots on itself
+/// (``resolvedSpawnTarget(executable:args:path:)``).
+func spawnArgumentOverflow(_ arguments: [String]) -> String? {
+    guard arguments.count > maxSpawnArguments else { return nil }
+    return "too many arguments (\(arguments.count)) -- limit is \(maxSpawnArguments)"
+}
+
 /// Spawns and monitors child processes with line-buffered stdio.
 public actor ProcessHost {
     public init() {}
@@ -302,6 +327,11 @@ final class ChildProcess: ProcessHandle, @unchecked Sendable {
             executable: spec.executable, args: spec.args, path: searchPath)
         else {
             throw BackendError.spawnFailed("\(spec.executable): not found on PATH")
+        }
+        // Before `run()`, because over the ceiling `NSTask` reports this by raising an ObjC
+        // exception that no Swift `catch` below can intercept — see ``maxSpawnArguments``.
+        if let overflow = spawnArgumentOverflow(target.arguments) {
+            throw BackendError.spawnFailed("\(spec.executable): \(overflow)")
         }
         process.executableURL = target.executableURL
         process.arguments = target.arguments

@@ -166,12 +166,18 @@ public actor NvrsionTrunk {
             for attempt in 0..<3 {
                 // Stage adds/mods/deletes scoped to these paths only — never another session's
                 // in-flight file (the per-edit isolation that keeps trunk consistent).
-                let add = try? await git.run(["add", "-A", "--"] + specs, in: trunkPath)
-                let commit = try? await git.run(
+                // Both calls carry `specs`, which is the turn's edited-file list and so unbounded
+                // (a codemod's rewrite, an Orchestra fan-out) — over the argv ceiling `NSTask`
+                // kills the app instead of failing the call (``maxSpawnArguments``). Staging is
+                // cumulative, so `add` splits into batches; the commit must stay ONE commit, so
+                // its pathspecs travel in a file instead (note: no trailing `--`, which git
+                // rejects alongside `--pathspec-from-file`).
+                let add = try? await git.runSpliced(["add", "-A", "--"], specs, in: trunkPath)
+                let commit = try? await git.runPathspecFile(
                     commitFlags + ["commit", "-m", message,
                      "--trailer", "Nucleic-Session: \(session.rawValue)",
-                     "--trailer", Self.coauthorTrailer, "--"] + specs,
-                    in: trunkPath, env: commitEnv)
+                     "--trailer", Self.coauthorTrailer],
+                    paths: specs, in: trunkPath, env: commitEnv)
                 guard let commit else {
                     if attempt < 2 { try? await Task.sleep(nanoseconds: 60_000_000); continue }
                     return .failed("git did not run")
@@ -657,7 +663,9 @@ public actor NvrsionTrunk {
                 if inTrunk { present.append(f) } else { absent.append(f) }
             }
             if !present.isEmpty {
-                let co = try? await git.run(["checkout", trunkBranch, "--"] + present, in: dir)
+                // Spliced: `present` is this chat's whole unshipped file set. Each batch stages an
+                // independent subset of paths, so splitting only changes the process count.
+                let co = try? await git.runSpliced(["checkout", trunkBranch, "--"], present, in: dir)
                 if co?.ok != true {
                     _ = try? await git.run(["reset", "--hard", "HEAD"], in: dir)
                     return .failed(co?.stderr ?? "could not stage trunk content")
@@ -785,7 +793,9 @@ public actor NvrsionTrunk {
                 if inTrunk { present.append(f) } else { absent.append(f) }
             }
             if !present.isEmpty {
-                let co = try? await git.run(["checkout", trunkBranch, "--"] + present, in: dir)
+                // Spliced: `present` is this chat's whole unshipped file set. Each batch stages an
+                // independent subset of paths, so splitting only changes the process count.
+                let co = try? await git.runSpliced(["checkout", trunkBranch, "--"], present, in: dir)
                 if co?.ok != true {
                     _ = try? await git.run(["reset", "--hard", "HEAD"], in: dir)
                     return .failed(co?.stderr ?? "could not stage trunk content")
@@ -874,8 +884,10 @@ public actor NvrsionTrunk {
 
         // Added/removed line counts for exactly this chat's files, base→trunk (one numstat scoped to
         // `mine`). Each line is "added\tremoved\tpath"; a "-" count (binary file) reads as 0.
-        let numstat = (try? await git.run(
-            ["diff", "--numstat", "--no-renames", base, trunkBranch, "--"] + mine, in: root))?
+        // Spliced: `mine` is unbounded (every unshipped file this chat authored). A numstat is a
+        // pathspec-filtered read, so the per-batch lines concatenate into the same record stream.
+        let numstat = (try? await git.runSpliced(
+            ["diff", "--numstat", "--no-renames", base, trunkBranch, "--"], mine, in: root))?
             .stdout ?? ""
         var added = 0, removed = 0
         for line in numstat.split(separator: "\n") {
@@ -917,13 +929,16 @@ public actor NvrsionTrunk {
         }
         guard !mine.isEmpty else { return Diff(stat: .empty, files: [], patch: "") }
 
-        let numstat = try await git.checked(
-            ["diff", "--numstat", "--no-renames", base, trunkBranch, "--"] + mine,
+        // All three reads below are spliced: `mine` is unbounded, and each is a pathspec-filtered
+        // diff whose per-batch output concatenates into the same stream (records for the first
+        // two, a valid concatenated patch for the third).
+        let numstat = try await git.checkedSpliced(
+            ["diff", "--numstat", "--no-renames", base, trunkBranch, "--"], mine,
             in: root)
         let counts = GitWorktreeManager.parseNumstat(numstat)
-        let nameStatus = try await git.checked(
+        let nameStatus = try await git.checkedSpliced(
             ["-c", "core.quotePath=false", "diff", "--name-status", "--no-renames",
-             base, trunkBranch, "--"] + mine,
+             base, trunkBranch, "--"], mine,
             in: root)
         let files = GitWorktreeManager.parseNameStatus(nameStatus).map { entry in
             let count = counts[entry.path] ?? (0, 0)
@@ -934,8 +949,8 @@ public actor NvrsionTrunk {
                 added: count.added,
                 removed: count.removed)
         }.sorted { $0.path < $1.path }
-        let patch = try await git.checked(
-            ["diff", "--no-renames", base, trunkBranch, "--"] + mine,
+        let patch = try await git.checkedSpliced(
+            ["diff", "--no-renames", base, trunkBranch, "--"], mine,
             in: root)
         return Diff(
             stat: DiffStat(

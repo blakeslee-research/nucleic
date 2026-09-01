@@ -13295,15 +13295,108 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         return await diagnosticReport(for: sessionID)
     }
 
+    /// Per-step ceiling for the capture below. Every step is a hop into another actor or a git
+    /// process, and this is the one flow whose whole purpose is to run against a chat that is
+    /// already misbehaving — so no step may be able to hang it. Generous enough that a big
+    /// transcript or a slow `git diff` finishes normally; short enough that a wedged one still
+    /// yields a report while the user is still looking at the window.
+    private static let diagnosticCaptureStepTimeout: TimeInterval = 20
+
+    /// Everything the capture needs from the controller actor, gathered in **one** bounded hop.
+    /// Separate hops would each pay the timeout over again against a wedged actor, turning one
+    /// 20-second wait into three.
+    private struct ControllerCapture: Sendable {
+        let snapshot: SessionController.Snapshot
+        let events: [AgentEvent]
+        let nativeTranscriptURL: URL?
+    }
+
+    /// A bounded diff attempt. `nil` from ``withTimeout`` means "didn't finish"; a non-nil value
+    /// with `failure` set means "finished, and failed" — the report distinguishes the two.
+    private struct DiffCapture: Sendable {
+        let diff: Diff?
+        let failure: String?
+    }
+
+    /// Fold a bounded diff attempt into the report's working-tree section, recording a capture
+    /// issue for either failure mode. `nil` is the timeout; a `failure` is a real error.
+    private static func workingTree(
+        from capture: DiffCapture?, timedOut: String,
+        issues: inout [SessionDiagnosticReport.CaptureIssue]
+    ) -> SessionDiagnosticReport.WorkingTreeState {
+        guard let capture, let diff = capture.diff else {
+            let message = capture?.failure ?? timedOut
+            issues.append(.init(component: "workingTree", message: message))
+            return .init(status: .failed, unavailableReason: message)
+        }
+        return .init(diff: diff)
+    }
+
+    private func boundedDiff(
+        _ operation: @escaping @Sendable () async throws -> Diff
+    ) async -> DiffCapture? {
+        await withTimeout(Self.diagnosticCaptureStepTimeout) { () async -> DiffCapture? in
+            do { return DiffCapture(diff: try await operation(), failure: nil) } catch {
+                return DiffCapture(
+                    diff: nil, failure: "\(type(of: error)): \(error.localizedDescription)")
+            }
+        }
+    }
+
     private func diagnosticReport(for sessionID: SessionID) async -> SessionDiagnosticReport? {
         guard let controller = await ensureController(
             for: sessionID, prioritizing: true) else { return nil }
 
-        let snapshot = await controller.snapshot
-        let events = await controller.transcriptSoFar()
-        let session = snapshot.session
-        let project = projectsByID[session.projectID]
         var issues: [SessionDiagnosticReport.CaptureIssue] = []
+
+        // Bounded, because an unresponsive controller is one of the things people report. Actors
+        // are reentrant, so a merely *busy* one answers between its own suspensions — but a turn
+        // stuck in a non-suspending stretch, or blocked on something that never returns, would
+        // otherwise park this `await` forever. The button is `.disabled(preparingSessionReport)`
+        // while a capture is in flight, so a hop that never returns doesn't just lose one press:
+        // it leaves Report a Problem permanently dead, with no sheet and no error, for exactly
+        // the chat that most needs to be reported.
+        let captured = await withTimeout(
+            Self.diagnosticCaptureStepTimeout
+        ) { () async -> ControllerCapture? in
+            let snapshot = await controller.snapshot
+            let events = await controller.transcriptSoFar()
+            // Keep this on the same explicit transfer allowlist: `nativeTranscriptURL()` is a
+            // Claude-home locator, so never probe it for another backend merely because that
+            // backend also has a session identifier.
+            let native: URL?
+            if snapshot.session.backend == .claudeCode, snapshot.session.backendSessionID != nil {
+                native = await controller.nativeTranscriptURL()
+            } else {
+                native = nil
+            }
+            return ControllerCapture(
+                snapshot: snapshot, events: events, nativeTranscriptURL: native)
+        }
+
+        // No snapshot ⇒ fall back to the persisted row, so a wedged controller costs the report
+        // its live actor state and nothing else: the transcript on disk, the working tree, and
+        // the session record are all still captured. Only a session that can't be read at all
+        // has nothing worth sending.
+        let session: Session
+        if let captured {
+            session = captured.snapshot.session
+        } else {
+            // Not `?? (try? await …)`: `??` takes its default as a non-async autoclosure.
+            var persisted = persistedSessionRecords[sessionID]
+            if persisted == nil { persisted = try? await database.loadSession(id: sessionID) }
+            guard let persisted else { return nil }
+            session = persisted
+            issues.append(.init(
+                component: "controller",
+                message: "The session actor did not respond within "
+                    + "\(Int(Self.diagnosticCaptureStepTimeout))s. Live controller state "
+                    + "(pending approvals, stalls, between-turns, user turn count) is a "
+                    + "placeholder, the normalized event history is empty, and the session "
+                    + "shown is the persisted record rather than the actor's copy."))
+        }
+        let events = captured?.events ?? []
+        let project = projectsByID[session.projectID]
 
         let canonicalURL = URL(fileURLWithPath: session.transcriptPath)
         let canonical: SessionDiagnosticReport.TextArtifact?
@@ -13326,15 +13419,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 message: "\(type(of: error)): \(error.localizedDescription)"))
         }
 
-        // Keep this on the same explicit transfer allowlist: `nativeTranscriptURL()` is a
-        // Claude-home locator, so never probe it for another backend merely because that backend
-        // also has a session identifier.
-        let nativeURL: URL?
-        if session.backend == .claudeCode, session.backendSessionID != nil {
-            nativeURL = await controller.nativeTranscriptURL()
-        } else {
-            nativeURL = nil
-        }
+        let nativeURL = captured?.nativeTranscriptURL
         let native: SessionDiagnosticReport.TextArtifact?
         if let nativeURL {
             do {
@@ -13350,36 +13435,40 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             if session.backend == .claudeCode, session.backendSessionID != nil {
                 issues.append(.init(
                     component: "transcript.providerNativeJSONL",
-                    message: "The provider-native transcript could not be located."))
+                    message: captured == nil
+                        ? "The provider-native transcript was not looked up: only the controller "
+                            + "knows where it lives, and it did not respond."
+                        : "The provider-native transcript could not be located."))
             }
         }
 
+        // Also bounded, and for a nearer reason than the controller hop: this is a `git` process
+        // in the session's own checkout, and a broken chat's checkout is exactly where git stalls
+        // — an interrupted operation leaving `index.lock` behind, a directory reclaimed out from
+        // under the process, a repo on a stalled network mount. The diff is the most expendable
+        // part of the report and it is the last thing gathered, so losing it costs the reader a
+        // patch, not the report.
         let workingTree: SessionDiagnosticReport.WorkingTreeState
+        let timedOut = "The capture did not finish within "
+            + "\(Int(Self.diagnosticCaptureStepTimeout))s and was abandoned."
         if let project, isNvrsionSession(session, in: project), let nvrsion = project.nvrsion {
-            do {
-                let diff = try await nvrsionTrunk.sessionDiff(
-                    root: project.rootPath,
-                    trunkBranch: nvrsion.trunkBranch,
-                    base: project.defaultBranch.value,
-                    session: session.id)
-                workingTree = .init(diff: diff)
-            } catch {
-                let message = "\(type(of: error)): \(error.localizedDescription)"
-                workingTree = .init(status: .failed, unavailableReason: message)
-                issues.append(.init(component: "workingTree", message: message))
+            let root = project.rootPath
+            let trunkBranch = nvrsion.trunkBranch
+            let base = project.defaultBranch.value
+            let id = session.id
+            let trunk = nvrsionTrunk
+            let capture = await boundedDiff {
+                try await trunk.sessionDiff(
+                    root: root, trunkBranch: trunkBranch, base: base, session: id)
             }
+            workingTree = Self.workingTree(from: capture, timedOut: timedOut, issues: &issues)
         } else if session.worktreePath == nil {
             workingTree = .init(
                 status: .notApplicable,
                 unavailableReason: "This session has no dedicated git worktree.")
         } else {
-            do {
-                workingTree = .init(diff: try await controller.diff())
-            } catch {
-                let message = "\(type(of: error)): \(error.localizedDescription)"
-                workingTree = .init(status: .failed, unavailableReason: message)
-                issues.append(.init(component: "workingTree", message: message))
-            }
+            let capture = await boundedDiff { try await controller.diff() }
+            workingTree = Self.workingTree(from: capture, timedOut: timedOut, issues: &issues)
         }
 
         let includesLastError = lastErrorSessionID == nil || lastErrorSessionID == session.id
@@ -13393,10 +13482,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 lastErrorIsBenign: includesLastError && lastErrorIsBenign,
                 sessionOwnedLocally: true),
             controller: .init(
-                pendingApprovals: snapshot.pendingApprovals,
-                activeProcessStalls: snapshot.activeStalls,
-                isBetweenTurns: snapshot.isBetweenTurns,
-                userTurnCount: snapshot.userTurnCount),
+                pendingApprovals: captured?.snapshot.pendingApprovals ?? [],
+                activeProcessStalls: captured?.snapshot.activeStalls ?? [],
+                isBetweenTurns: captured?.snapshot.isBetweenTurns ?? false,
+                userTurnCount: captured?.snapshot.userTurnCount ?? 0),
             transcript: .init(
                 header: header,
                 normalizedEvents: events,
@@ -13778,7 +13867,18 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 hydrangeaSweptRetiredSessions.insert(session.id)
                 retireHydrangeaAnchorRefs(sessionID: session.id, repoPath: repoPath)
             }
-            guard !transferring.contains(session.id),
+            // Never reclaim the checkout of the chat that is on screen right now. Archiving the
+            // open chat closes it (`setSessionArchived` clears `openSessionID`), so the two
+            // states looked mutually exclusive — but only that ordering is guarded. An archived
+            // chat is an ordinary clickable sidebar row, so opening one from the Archived group
+            // makes it the open chat *while it stays archived*, and nothing in the transcript
+            // then says so. Without this the sweep removes the working directory out from under
+            // a chat the user is reading and typing into, whose agent still holds that path as
+            // its cwd; every later git call in it fails, and the checkout only returns via an
+            // unarchive the user has no reason to perform. `sweepAutoArchive` and
+            // `sweepIdleContainers` both already spare `openSessionID`; this one didn't. Nothing
+            // is lost by waiting — it becomes eligible again the moment another chat is opened.
+            guard !transferring.contains(session.id), session.id != openSessionID,
                   session.archived, let archivedAt = session.archivedAt, archivedAt <= cutoff,
                   session.isCompleted || session.movedToDeviceID != nil,
                   let path = session.worktreePath, let branch = session.branch,
