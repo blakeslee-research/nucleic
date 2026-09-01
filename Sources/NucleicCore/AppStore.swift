@@ -20640,6 +20640,28 @@ extension AppStore: SyncHostBridge {
         meshDispatchAvailable(for: project) || RunnerSettings.serviceEnabled
     }
 
+    /// Whether this Mac is part of a Hydrangea mesh that could ever run a chat for it: at least one
+    /// paired device that can own sessions (`canOwnSessions` — a Mac or a runner, never an iPhone).
+    /// Deliberately indifferent to whether that host is connected *right now*.
+    public var hasMeshDispatchHosts: Bool {
+        pairedDevices.contains { $0.kind.canOwnSessions }
+    }
+
+    /// Whether the composer should *offer* the Here/Hydrangea destination control for `project` —
+    /// the visibility gate, as distinct from ``meshDispatchPossible(for:)``, which answers the
+    /// narrower "would a dispatch land on a host this instant?".
+    ///
+    /// The two were the same predicate until 2026-09-01, and the effect was that the control
+    /// vanished from the composer on every shipping channel unless a peer was connected *and* had
+    /// already published a presence card carrying this exact repository — so a user with a real
+    /// mesh had no way to say "run this over there", which is the whole point of the control.
+    /// Choosing Hydrangea with nothing free is not an error: the dispatch parks durably and starts
+    /// itself when a host comes online (`retryQueuedMeshDispatches`), and the parked card is
+    /// cancellable. So the control is offered whenever a mesh exists at all.
+    public func meshDispatchOfferable(for project: Project) -> Bool {
+        meshDispatchPossible(for: project) || hasMeshDispatchHosts
+    }
+
     /// Fold fresh presence casts into the dispatcher's candidate pool (latest per host).
     private func updateRunnerPresence(_ casts: [WireCast]) async {
         var changed = false
