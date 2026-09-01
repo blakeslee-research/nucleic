@@ -213,13 +213,21 @@ extension IntelligenceProviding {
 /// user something (`.awaitingInput`) or by reporting finished work (`.completed`).
 /// The fallback when Intelligence is off/unavailable, and the basis the model refines.
 public enum HeuristicTurnClassifier {
+    /// Case-fold and fold the typographic apostrophes models routinely emit onto ASCII, so a
+    /// marker written `"i'll wait"` still matches prose rendered `"I’ll wait"`. Every marker list
+    /// below is authored in ASCII and matched against this form.
+    static func normalized(_ text: String) -> String {
+        let curly: Set<Character> = ["\u{2019}", "\u{2018}", "\u{02BC}", "\u{00B4}"]
+        return String(text.lowercased().map { curly.contains($0) ? Character("'") : $0 })
+    }
+
     public static func classify(_ reply: String) -> TurnDisposition {
         let trimmed = reply.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .completed }
         // An agent's ask, if any, almost always lands at the very end — so weigh the
         // tail rather than the whole (often long) reply. `suffix` keeps punctuation,
         // so a trailing question mark still counts.
-        let tail = String(trimmed.suffix(400)).lowercased()
+        let tail = normalized(String(trimmed.suffix(400)))
         if tail.contains("?") { return .awaitingInput }
         let askMarkers = [
             "let me know", "would you like", "do you want", "want me to", "should i",
@@ -253,7 +261,7 @@ public enum HeuristicTurnClassifier {
         guard !trimmed.isEmpty else { return false }
         // A turn that ends by asking the user is ordinary awaiting-input, not a dead wait.
         if classify(reply) == .awaitingInput { return false }
-        let tail = String(trimmed.suffix(400)).lowercased()
+        let tail = normalized(String(trimmed.suffix(400)))
         // Explicitly user-directed waits: the user is the trigger, so let it await them normally.
         let userDirected = [
             "wait for your", "waiting for you", "for your response", "for your confirmation",
@@ -275,6 +283,79 @@ public enum HeuristicTurnClassifier {
         ]
         return waitMarkers.contains(where: tail.contains)
     }
+
+    /// Whether an agent's reply is **only a preamble** — it announces the work it is about to do
+    /// ("I'll start by reading the attached file.", "Let me check the tests.") and stops, without
+    /// reporting anything done.
+    ///
+    /// The companion failure to ``isWaitingPosture(_:)`` and, like it, a consequence of the
+    /// single-shot turn model (``ClaudeCodeBackend/Configuration/closeStdinAfterPrompt``): the
+    /// model emits its opening line, yields the turn, and nothing runs the announced work
+    /// afterwards. Worse, the prose carries no ask and no question, so ``classify(_:)`` reads it
+    /// as `.completed` and the chat ships and tears down having done nothing — the user sees the
+    /// agent "finish" after one line. The caller pairs this with hard evidence that the turn ran
+    /// *no* tools before nudging (AppStore §classifyDisposition); prose alone would misjudge a
+    /// reply that narrates work it actually performed.
+    ///
+    /// Screens, in order: an ask belongs to the user, a deferred wait belongs to the dead-wait
+    /// continuation, and a long reply is a real answer rather than an opening line — a preamble is
+    /// a sentence or two. What remains must *lead* with a first-person statement of intent, so
+    /// prose that merely mentions a next step in passing ("The parser is the bug; I'll note that
+    /// in the issue.") doesn't qualify.
+    public static func isPreamblePosture(_ reply: String) -> Bool {
+        let trimmed = reply.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= preambleCharacterLimit else { return false }
+        if classify(reply) == .awaitingInput { return false }
+        if isWaitingPosture(reply) { return false }
+        // The intent lands in the last thing said, so weigh that line rather than the whole reply.
+        guard let last = trimmed.split(separator: "\n").last(where: {
+            !$0.trimmingCharacters(in: .whitespaces).isEmpty
+        }) else { return false }
+        var tail = normalized(last.trimmingCharacters(in: .whitespaces))
+        // Strip list/quote/emphasis decoration, then any acknowledging opener, so "- Okay, let me
+        // read it." is judged on "let me read it." Repeats: openers stack ("Okay, first, I'll…").
+        tail = tail.drop(while: { "-*#>`0123456789. ".contains($0) })
+            .trimmingCharacters(in: .whitespaces)
+        var strippedOpener = true
+        while strippedOpener {
+            strippedOpener = false
+            for opener in acknowledgingOpeners {
+                let rest = tail.dropFirst(opener.count)
+                // Whole-word only: "so" must not eat the head of "something", nor "then" of
+                // "there" — the remainder has to begin at a boundary.
+                guard tail.hasPrefix(opener),
+                      rest.first.map({ !$0.isLetter && !$0.isNumber && $0 != "'" }) ?? true
+                else { continue }
+                tail = rest
+                    .drop(while: { ",:—- ".contains($0) })
+                    .trimmingCharacters(in: .whitespaces)
+                strippedOpener = true
+                break
+            }
+        }
+        return intentLeads.contains(where: tail.hasPrefix)
+    }
+
+    /// A preamble is an opening line, not an answer. Past this much prose the reply is saying
+    /// something substantive and a trailing "let me…" is a genuine next step, not a stall.
+    private static let preambleCharacterLimit = 600
+
+    /// Discourse openers an agent puts in front of its actual intent; stripped before the lead
+    /// test so they don't hide it. Matched as whole words followed by punctuation or a space.
+    private static let acknowledgingOpeners = [
+        "first of all", "first off", "alright", "understood", "got it", "perfect", "great",
+        "absolutely", "certainly", "of course", "sounds good", "makes sense", "okay", "sure",
+        "right", "first", "next", "then", "now", "so", "ok",
+    ]
+
+    /// First-person declarations of imminent action. Required at the *start* of the trailing
+    /// sentence: that placement is what distinguishes an announcement of the whole turn's work
+    /// from an aside about what comes after work already reported.
+    private static let intentLeads = [
+        "i'll ", "i will ", "let me ", "let's ", "let us ", "i'm going to ", "i am going to ",
+        "i'm about to ", "i am about to ", "i'd like to start", "starting with ", "starting by ",
+        "to start", "to begin", "beginning with ", "time to ", "here goes",
+    ]
 }
 
 /// Pure, local fallback — no model required.

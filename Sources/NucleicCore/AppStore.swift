@@ -1094,13 +1094,16 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     private var autoTitles: [SessionID: String] = [:]
     private var renamedSessions: Set<SessionID> = []
 
-    /// Sessions that ended a turn in a dead "I'll wait for an external event" posture and have
-    /// already received their one automatic continuation this streak (AppStore §classifyDisposition).
-    /// Nucleic's single-shot turn model means such a wait never resumes on its own; we nudge the
-    /// agent back to a *foreground* wait exactly once, then let the chat surface as awaiting-input
-    /// if it insists on waiting again. Cleared when the agent next makes progress (a non-waiting
-    /// turn end) or the user sends a fresh message, so a *later* distinct wait earns its own nudge.
-    private var autoContinuedWaiting: Set<SessionID> = []
+    /// Sessions that ended a turn in a *stalled* posture — a dead "I'll wait for an external
+    /// event", or a bare preamble that announced work and then ran nothing — and have already
+    /// received their one automatic continuation this streak (AppStore §classifyDisposition).
+    /// Nucleic's single-shot turn model means neither resumes on its own; we nudge the agent
+    /// exactly once, then let the chat surface as awaiting-input if it stalls again. One budget
+    /// covers both flavors, so an agent that alternates between them can't be nudged twice for
+    /// what is really one stall. Cleared when the agent next makes progress (a turn end in
+    /// neither posture) or the user sends a fresh message, so a *later* distinct stall earns its
+    /// own nudge.
+    private var autoContinuedStall: Set<SessionID> = []
 
     /// When true, `openTodos` is ordered by the stored triage ranking instead of FIFO.
     public private(set) var triageSortEnabled = false
@@ -6254,7 +6257,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty,
               let controller = await ensureController(for: id, prioritizing: true) else { return }
-        autoContinuedWaiting.remove(id)  // a fresh user message ends any dead-wait streak
+        autoContinuedStall.remove(id)  // a fresh user message ends any stalled-turn streak
         let worktree = await controller.snapshot.session.worktreePath
         let (augmented, queuedAttachments) = await augmentWithAttachments(
             trimmed, attachments, worktree: worktree)
@@ -12462,7 +12465,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // never start against not-yet-rebuilt lock state. Free once the gate completes; the
         // remote-peer branch above is exempt — the owning Mac's lock state governs that turn.
         await awaitStartupLockReconciliation()
-        autoContinuedWaiting.remove(sessionID)  // a fresh user message ends any dead-wait streak
+        autoContinuedStall.remove(sessionID)  // a fresh user message ends any stalled-turn streak
         // Drop any attached files into the session's working tree and fold their paths into the
         // message, so the agent (which reads that tree, even from inside the sandbox) can open them.
         // Keep the original text and per-file references separately so a message that ends up
@@ -15802,6 +15805,23 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         be resumed automatically.
         """
 
+    /// The sibling continuation for a turn that ended on its *opening line* — the agent announced
+    /// what it was about to do and yielded without running a single tool (see
+    /// `classifyDisposition`). Same delivery as `deadWaitContinuationPrompt`: backend-only
+    /// (`echoToTranscript: false`) so the recovery doesn't read as the user nagging, and prefixed
+    /// `[Nucleic]` so the agent takes it as a system injection. Deliberately says *don't* re-narrate
+    /// the plan: repeating the preamble is the failure mode being corrected, and a second
+    /// announcement would spend the session's one nudge for nothing.
+    static let preambleContinuationPrompt = """
+        [Nucleic] Your last turn ended right after announcing what you were about to do — no tool \
+        ran and nothing changed, so the work you described never happened and the chat went quiet \
+        one sentence in. This environment runs each turn as a single foreground turn: ending the \
+        turn *is* finishing, and nothing picks the work up afterwards. Carry out what you said you \
+        would do, now, in this turn — make the tool calls, do the work, and end the turn only once \
+        you have a real result to report or a specific question that genuinely blocks you. Don't \
+        restate the plan or mention this message; just do the work.
+        """
+
     /// The retained offer for any local session, including one detected while it was in the
     /// background. The selected-session mirror is `openContextSwitchOffer`.
     public func contextSwitchOffer(for sessionID: SessionID) -> ContextSwitchOffer? {
@@ -16546,7 +16566,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // It runs here rather than at the end of this task for two reasons. (1) Every ending
             // must sweep, and the paths below `return` early — a turn with no assistant prose (the
             // canonical "interrupted mid-tool-call" case, precisely the leak this sweep exists to
-            // reap) and the dead-wait continuation both skipped it entirely. (2) Everything below
+            // reap) and the stalled-turn continuations both skipped it entirely. (2) Everything below
             // awaits an on-device classification that takes seconds, during which a queued
             // follow-up turn starts and its edit gate pre-write-acquires paths; sweeping first
             // shrinks that staleness window to ~nothing (and the sweep's own in-flight guard
@@ -16569,43 +16589,60 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 return
             }
             let events = await controller.transcriptSoFar()
+            let turn = HeuristicSummary.lastTurn(events)
             // No assistant prose this turn → leave it as plain "awaiting input".
-            guard let reply = HeuristicSummary.lastTurn(events).reply,
+            guard let reply = turn.reply,
                   !reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             else { return }
             // Single-shot turn model: this environment runs each turn as one foreground process
             // (`ClaudeCodeBackend.closeStdinAfterPrompt`), so the CLI's own harness loop — the one
             // that would fire a ScheduleWakeup/Monitor/background-task notification and re-invoke
-            // the agent on a later tick — does not outlive the turn. An agent that ends a clean
-            // turn declaring it will wait for some *external* event therefore dead-ends: nothing
-            // re-activates it, and worse, a done-looking "…and I'll report back" reads to the
-            // classifier as `.completed` and would ship/tear the chat down. Detect that posture and
-            // inject one bounded automatic continuation steering it to a foreground wait (mirroring
-            // the Orchestra supervisor's own "waiting for the workers" recovery). Gated: a clean
-            // turn only; never an Orchestra supervisor (its dedicated continuation handles that in
-            // `ingestUI`); at most once per stuck streak (`autoContinuedWaiting`). A session parked
-            // in `nucleic_wait_for_message` never reaches here — that wait keeps the turn running.
-            if outcome == .completed,
+            // the agent on a later tick — does not outlive the turn. Two clean-turn postures
+            // therefore dead-end, and both read to the classifier as done-looking prose that would
+            // ship and tear the chat down:
+            //
+            // 1. The agent declares it will wait for some *external* event ("…and I'll report
+            //    back"). Nothing re-activates it — steer it to a foreground wait.
+            // 2. The agent emits only its opening line ("I'll start by reading the attached
+            //    file.") and yields before running a single tool. The user sees the chat go Done
+            //    one sentence in, having done nothing. Requires hard evidence — this turn
+            //    completed *no* tool calls and changed no files (`turn.actions`) — so a reply that
+            //    narrates work it actually performed is never mistaken for an empty promise.
+            //
+            // Either way, inject one bounded automatic continuation (mirroring the Orchestra
+            // supervisor's own "waiting for the workers" recovery). Gated: a clean turn only;
+            // never an Orchestra supervisor (its dedicated continuation handles that in
+            // `ingestUI`); at most once per stuck streak, across both flavors
+            // (`autoContinuedStall`). A session parked in `nucleic_wait_for_message` never reaches
+            // here — that wait keeps the turn running.
+            let stallContinuation: String?
+            if HeuristicTurnClassifier.isWaitingPosture(reply) {
+                stallContinuation = Self.deadWaitContinuationPrompt
+            } else if turn.actions.isEmpty, HeuristicTurnClassifier.isPreamblePosture(reply) {
+                stallContinuation = Self.preambleContinuationPrompt
+            } else {
+                stallContinuation = nil
+            }
+            if let stallContinuation, outcome == .completed,
                self.orchestraCoordinators[sessionID] == nil,
-               !self.autoContinuedWaiting.contains(sessionID),
-               HeuristicTurnClassifier.isWaitingPosture(reply),
+               !self.autoContinuedStall.contains(sessionID),
                // Genuinely idle: a user follow-up queued mid-turn already flipped the session back
                // to `.running` (it starts the instant this turn ends), so don't inject a nudge
                // behind the real message the user is about to have answered.
                await controller.snapshot.session.status == .awaitingInput {
-                self.autoContinuedWaiting.insert(sessionID)
+                self.autoContinuedStall.insert(sessionID)
                 // Not `.completed`: keep the chat out of the ship/teardown path while the
                 // continuation spins a fresh turn back up.
                 await controller.setDisposition(.awaitingInput)
                 // Backend-only: steers the next turn without echoing into the transcript as a
                 // user message.
                 try? await controller.sendInput(
-                    AgentInput(text: Self.deadWaitContinuationPrompt), echoToTranscript: false)
+                    AgentInput(text: stallContinuation), echoToTranscript: false)
                 return
             }
-            // A non-waiting ending is real progress — clear the one-nudge guard so a *later*
-            // distinct wait is eligible for its own continuation.
-            self.autoContinuedWaiting.remove(sessionID)
+            // An ending in neither stalled posture is real progress — clear the one-nudge guard so
+            // a *later* distinct stall is eligible for its own continuation.
+            self.autoContinuedStall.remove(sessionID)
             // Tag the classification with its session so omnisearch can filter the queue to it.
             let classifyRef = AFMSessionRef(
                 id: sessionID, title: self.summaries.first { $0.id == sessionID }?.title ?? "")
@@ -19923,7 +19960,7 @@ extension AppStore: SyncHostBridge {
         // `Read` tool can open them. A turn with no attachments passes through untouched, so the
         // ordinary text-only path is unaffected.
         let (materialized, display) = await materializeRemoteAttachments(input, forSession: id)
-        autoContinuedWaiting.remove(id)  // a fresh user message ends any dead-wait streak
+        autoContinuedStall.remove(id)  // a fresh user message ends any stalled-turn streak
         try await controller.sendInput(materialized, display: display)
         // Queueing a follow-up mid-turn emits no event, so push the refreshed summary
         // (carrying `queuedMessage`) so the phone's composer reflects the queued state.

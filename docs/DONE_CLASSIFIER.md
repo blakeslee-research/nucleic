@@ -17,7 +17,7 @@ external event (the dead-wait posture). That verdict is `TurnDisposition`
 (`Sources/NucleicProtocol/CoreIdentifiers.swift`), and it is load-bearing: it gates the
 sidebar's Done/Awaiting state, the unread dot, turn-end notifications, the fleet activity
 feed, VM/container reaping (`cancelDoneReap`), **whether an autoship turn ships**, and
-the one-shot dead-wait auto-continuation (`AppStore.classifyDisposition`).
+the one-shot stalled-turn auto-continuation (`AppStore.classifyDisposition`).
 
 Today that verdict comes from three stacked mechanisms:
 
@@ -25,7 +25,11 @@ Today that verdict comes from three stacked mechanisms:
    (`Sources/NucleicCore/Intelligence.swift`);
 2. `HeuristicTurnClassifier.isWaitingPosture` — a hand-grown keyword list detecting the
    external-wait posture, checked *before* classification to trigger the dead-wait
-   continuation;
+   continuation; and its sibling `isPreamblePosture`, which catches the *other* stalled
+   ending — a short reply that leads with a first-person announcement of imminent work
+   ("I'll start by reading the file…") on a turn that then ran nothing at all. That one
+   is evidence-gated at the call site (`turn.actions.isEmpty` — zero tool calls, zero
+   file changes), not text-only, and both flavors share one nudge budget;
 3. AFM guided generation (`AppleIntelligence.classifyTurn`) — a ~3B generalist chat model
    answering `DONE`/`AWAITING` over the last 600 characters, with a documented history of
    prompt-sensitivity regressions across macOS seeds (see the measurement notes in
@@ -83,9 +87,12 @@ The runtime path, end to end (`AppStore.classifyDisposition`, ~line 10359):
    resources and skips classification.
 2. Otherwise `classifyDisposition` extracts the agent's final reply
    (`HeuristicSummary.lastTurn(events).reply`; no reply → stays plain awaiting-input).
-3. **Dead-wait check:** on a clean completion, if `isWaitingPosture(reply)` fires (and
-   the session hasn't been nudged this streak), inject the one-shot
-   `deadWaitContinuationPrompt` steering the agent to a foreground wait, and stop.
+3. **Stalled-ending check:** on a clean completion, if `isWaitingPosture(reply)` fires —
+   or the turn ran no tools at all and `isPreamblePosture(reply)` fires — and the session
+   hasn't been nudged this streak, inject the matching one-shot continuation
+   (`deadWaitContinuationPrompt` steering the agent to a foreground wait,
+   `preambleContinuationPrompt` telling it to actually carry out what it announced),
+   backend-only so it never reads as the user nagging, and stop.
 4. Otherwise `intelligence.classifyTurn(lastReply:)`:
    - **AFM path** (`AppleIntelligence.classifyTurn`): tail-600 chars, classifier-not-
      assistant framing, one word `AWAITING`/`DONE`, heuristic fallback on ambiguity.
@@ -151,6 +158,13 @@ completions only, never an Orchestra supervisor, never a queued-follow-up race).
 monitor-armed `.waitingBackground` disposition remains structural and out of scope —
 by the time this classifier runs, `waitingOnBackground` was already false.
 
+The **announced-but-unstarted** stall (`isPreamblePosture`) is deliberately *not* a
+fourth label. Its decisive evidence isn't in the text — "I'll start by reading the file"
+is a perfectly good `done` opener on a turn that went on to read the file — it's the
+turn record (`turn.actions.isEmpty`). It stays a deterministic call-site check in
+`classifyDisposition`, layered *after* this classifier's label, and only ever on replies
+this classifier called `done`.
+
 Precedence on genuinely mixed endings (defined for labelers and datagen alike): a
 user-directed ask wins over an external wait ("I'll wait for CI — meanwhile, which of
 the two flags do you want?" → `awaitingUser`); an external wait wins over reported
@@ -175,8 +189,9 @@ contract, no fused-feature graph, trivially portable):
 ```
 
 - `outcome` — `RunFinished.Outcome` (a maxTurns ending is rarely a genuine `done`);
-- `nudged` — whether this streak already consumed its dead-wait continuation
-  (`autoContinuedWaiting`), so the model sees the same context the policy does;
+- `nudged` — whether this streak already consumed its stalled-turn continuation
+  (`autoContinuedStall`, shared by the dead-wait and announced-but-unstarted flavors), so
+  the model sees the same context the policy does;
 - `approvals` — open pending-approval count at turn end;
 - `tools` — count of tool calls in the final assistant block before the prose (a reply
   directly after heavy tool use ends differently than pure prose).
@@ -414,7 +429,7 @@ not in the WinUI renderer:
 4. **Latency:** lite p95 ≤ 20 ms CPU; deep p95 ≤ 150 ms on its gated accelerator;
    asserted in eval.py and a loose perf smoke test. Never on any user-visible path.
 5. **Behavioral invariants** (unit-tested against the runtime, not the model): the
-   dead-wait continuation still fires at most once per streak; a queued user follow-up
+   stalled-turn continuations still fire at most once per streak *between them*; a queued user follow-up
    still suppresses the nudge; Orchestra supervisors are still exempt; `.waitingBackground`
    turn ends still bypass classification entirely; a LOW-without-corroboration verdict
    reproduces today's heuristic behavior bit-for-bit.
@@ -425,6 +440,8 @@ not in the WinUI renderer:
    (and the mesh-delegated template with it) after two clean releases — that removal is
    this document's definition of done. `isWaitingPosture` stays in the tree as the L0
    corroborator/fallback but stops being the sole dead-wait trigger at default-flip.
+   `isPreamblePosture` is untouched by this project — it guards a different stall and
+   keys off the turn record rather than the label.
    Deep follows one cycle after lite, gated as in §5.2.
 
 ---
