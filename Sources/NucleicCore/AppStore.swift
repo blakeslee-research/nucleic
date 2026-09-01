@@ -10851,7 +10851,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // Control projects, where Orchestra actually runs (`orchestraActive`); the supervisor
         // default falls back to the ordinary model if unset.
         let resolvedModel: String?
-        // The supervisor's *effort* is configurable alongside its model ("Fable 5 (Max)"), so an
+        // The supervisor's *effort* is configurable alongside its model ("Fable 5.1 (Max)"), so an
         // Orchestra chat is stored with the qualified sentinel rather than the bare one. `xhigh`
         // still stores bare, so the default selection produces the same value it always did.
         var resolvedEffort = effort
@@ -11373,7 +11373,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     ///
     /// The fan-out's cost story only holds if the expensive model *supervises* — a worker on the
     /// supervisor's SKU is the supervisor's price paid twice for work that didn't ask for it. It is
-    /// also quota contention: on Claude, `claude-fable-5` is metered in its own weekly window, so a
+    /// also quota contention: on Claude, `claude-fable-5-1` is metered in its own weekly window, so a
     /// long fan-out on Fable can starve the conductor running it.
     ///
     /// `parent.model` is the truth of what is conducting; `defaultSupervisorModel` covers a

@@ -627,7 +627,7 @@ public actor ClaudeCodeBackend: AgentBackend {
     ]
 
     /// Claude Code 2.1.236 introduced an undocumented, server-configured "batching reminder" which
-    /// it injects into the model context immediately after a tool-result message. For Fable 5 the
+    /// it injects into the model context immediately after a tool-result message. For Fable, the
     /// server-provided text begins "First privately list …"; Fable's own safeguard then rejects the
     /// next request as `reasoning_extraction`. Orchestra makes this especially visible because each
     /// `nucleic_supervise` response is a tool result, but neither Orchestra's prompt nor the tool

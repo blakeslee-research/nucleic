@@ -27,7 +27,7 @@ import Testing
             sessionID: SessionID(rawValue: "t-session"),
             backend: .claudeCode,
             worktree: "/tmp/wt",
-            model: "claude-fable-5",
+            model: "claude-fable-5-1",
             createdAt: Date(timeIntervalSince1970: 1_750_000_000))
         let writer = try TranscriptWriter(url: url, header: header)
 

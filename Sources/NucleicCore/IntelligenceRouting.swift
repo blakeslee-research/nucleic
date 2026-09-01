@@ -93,7 +93,7 @@ public struct RoutingNote: Sendable, Equatable {
 /// per-cell comments): Opus 5 carries the heavy Claude lane and is allowed past `high` only
 /// at the top of the three rows that reward it (`debugging`/`adversarialReview` at Max on its
 /// `max` effort, `review` at Max on `xhigh`); GPT-5.6 Sol owns
-/// the backend lane at high+; Fable 5 is reserved for the two long-horizon Max cells
+/// the backend lane at high+; Fable 5.1 is reserved for the two long-horizon Max cells
 /// (`planning`, `refactor`); Grok 4.5 is the tertiary lane everywhere; and Luna at `max`
 /// carries every light stop outside the frontend row. Every cell
 /// carries one candidate per lane, so a single-provider user resolves inside its own row.
@@ -493,7 +493,7 @@ public enum IntelligenceRouter {
 
     /// The routing matrix. Per cell: ranked candidates, preferred lane first, each carrying
     /// the `competence` this (model, effort) pair shows on *this* kind of work. Claude lane
-    /// uses sonnet-5/opus-5/fable-5/haiku-4-5; GPT lane uses luna/terra/sol; the xAI lane is
+    /// uses sonnet-5/opus-5/fable-5.1/haiku-4-5; GPT lane uses luna/terra/sol; the xAI lane is
     /// grok-4.5, ranked last as the tertiary fallback (SWE-Bench Pro ceiling and hallucination
     /// risk). Research notes inline where a cell is deliberately *not* the obvious escalation.
     ///
@@ -509,7 +509,7 @@ public enum IntelligenceRouter {
             .deep:     [.init("claude-opus-5", "high", competence: 91),      .init("gpt-5.6-sol", "xhigh", competence: 94),        .init("grok-4.5", "high", competence: 83)],
             // The preferred lane here is the long-horizon specialist; max effort is reserved for it.
             // Grok serves as the final tertiary fallback due to its SWE-Bench Pro ceiling and hallucination risks.
-            .max:      [.init("claude-fable-5", "max", competence: 98),      .init("gpt-5.6-sol", "xhigh", competence: 94, ultraEligible: true), .init("grok-4.5", "high", competence: 83)],
+            .max:      [.init("claude-fable-5-1", "max", competence: 98),    .init("gpt-5.6-sol", "xhigh", competence: 94, ultraEligible: true), .init("grok-4.5", "high", competence: 83)],
         ],
         .backendImpl: [
             .quick:    [.init("gpt-5.6-luna", "max", competence: 86),        .init("grok-4.5", "low", competence: 70),             .init("claude-sonnet-5", "medium", competence: 82)],
@@ -547,7 +547,7 @@ public enum IntelligenceRouter {
             .light:    [.init("gpt-5.6-luna", "max", competence: 86),        .init("grok-4.5", "medium", competence: 80),          .init("claude-sonnet-5", "medium", competence: 82)],
             .balanced: [.init("claude-opus-5", "high", competence: 91),      .init("gpt-5.6-sol", "high", competence: 91),         .init("grok-4.5", "high", competence: 83)],
             .deep:     [.init("claude-opus-5", "medium", competence: 88),    .init("gpt-5.6-sol", "high", competence: 91),         .init("grok-4.5", "high", competence: 83)],
-            .max:      [.init("claude-fable-5", "high", competence: 91),     .init("gpt-5.6-sol", "xhigh", competence: 94),        .init("grok-4.5", "high", competence: 83)],
+            .max:      [.init("claude-fable-5-1", "high", competence: 91),   .init("gpt-5.6-sol", "xhigh", competence: 94),        .init("grok-4.5", "high", competence: 83)],
         ],
         .debugging: [
             .quick:    [.init("gpt-5.6-luna", "max", competence: 86),        .init("grok-4.5", "medium", competence: 80),          .init("claude-sonnet-5", "medium", competence: 82)],
