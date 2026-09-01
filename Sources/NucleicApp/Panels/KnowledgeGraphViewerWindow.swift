@@ -42,16 +42,25 @@ final class KnowledgeGraphViewerWindowController: NSObject, NSWindowDelegate {
             contentRect: NSRect(x: 0, y: 0, width: 1120, height: height),
             styleMask: [.titled, .closable, .resizable, .miniaturizable],
             backing: .buffered, defer: false)
-        window.title = "Knowledge Graph — \(project.name)"
+        window.title = "Knowledge"
         window.contentViewController = NSHostingController(rootView: content)
         window.isReleasedWhenClosed = false
         window.delegate = self
-        window.center()
-        // A second project's window lands offset from the first rather than exactly on top of it.
-        if !windows.isEmpty {
+        if let visibleFrame = NSScreen.main?.visibleFrame {
+            // Center in the *usable* display area, then cascade additional project windows. Fit the
+            // complete AppKit frame after both operations: `contentRect` excludes the title bar,
+            // and AppKit's generic `constrainFrameRect` only guarantees that enough chrome remains
+            // reachable — neither one guarantees that the whole viewer is visible.
             let step = CGFloat(windows.count) * 26
-            window.setFrameOrigin(NSPoint(
-                x: window.frame.origin.x + step, y: window.frame.origin.y - step))
+            var frame = window.frame
+            frame.origin = NSPoint(
+                x: visibleFrame.midX - frame.width / 2 + step,
+                y: visibleFrame.midY - frame.height / 2 - step)
+            window.setFrame(
+                KnowledgeViewerWindowGeometry.fitting(frame, in: visibleFrame),
+                display: false)
+        } else {
+            window.center()
         }
         window.guardedMakeKeyAndOrderFront()
         windows[project.id] = window
@@ -60,6 +69,24 @@ final class KnowledgeGraphViewerWindowController: NSObject, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         guard let closing = notification.object as? NSWindow else { return }
         windows = windows.filter { $0.value !== closing }
+    }
+}
+
+/// Geometry shared by initial placement and mode-driven resizing. AppKit's own window constraint
+/// deliberately permits most of a window to remain off-screen as long as its title bar is
+/// recoverable; the Knowledge viewer needs the stronger invariant that its entire frame is visible.
+enum KnowledgeViewerWindowGeometry {
+    static func fitting(_ frame: NSRect, in visibleFrame: NSRect) -> NSRect {
+        guard visibleFrame.width > 0, visibleFrame.height > 0 else { return frame }
+
+        var fitted = frame
+        fitted.size.width = min(fitted.width, visibleFrame.width)
+        fitted.size.height = min(fitted.height, visibleFrame.height)
+        fitted.origin.x = min(
+            max(fitted.origin.x, visibleFrame.minX), visibleFrame.maxX - fitted.width)
+        fitted.origin.y = min(
+            max(fitted.origin.y, visibleFrame.minY), visibleFrame.maxY - fitted.height)
+        return fitted
     }
 }
 
@@ -710,17 +737,25 @@ private struct WindowMinimumWidthSetter: NSViewRepresentable {
 
         func apply() {
             guard let window else { return }
+            let screen = window.screen ?? NSScreen.main
+            // A content minimum wider than the display would make the whole-window guarantee
+            // impossible. On compact displays, let the split view compress to the space that
+            // actually exists rather than placing the inspector beyond the right edge.
+            let availableContentWidth = screen.map {
+                window.contentRect(forFrameRect: $0.visibleFrame).width
+            }
+            let effectiveWidth = min(width, availableContentWidth ?? width)
             var minimum = window.contentMinSize
-            minimum.width = width
+            minimum.width = effectiveWidth
             window.contentMinSize = minimum
             let current = window.contentRect(forFrameRect: window.frame).width
-            guard current < width else { return }
+            guard current < effectiveWidth else { return }
             var frame = window.frame
-            frame.size.width += width - current
-            // Constrained to the screen, so a window near the right edge is nudged left to fit
-            // rather than growing off it.
-            window.setFrame(
-                window.constrainFrameRect(frame, to: window.screen), display: true, animate: false)
+            frame.size.width += effectiveWidth - current
+            if let visibleFrame = screen?.visibleFrame {
+                frame = KnowledgeViewerWindowGeometry.fitting(frame, in: visibleFrame)
+            }
+            window.setFrame(frame, display: true, animate: false)
         }
     }
 }
