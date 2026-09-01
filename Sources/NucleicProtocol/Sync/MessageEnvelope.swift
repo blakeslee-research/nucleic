@@ -171,11 +171,12 @@ public enum ClientMsg: Sendable, Equatable {
     /// the one-time secret doesn't stay armed. Same gating as `requestPairingCode`.
     case cancelPairingCode
     /// Approve or deny a Mac trying to join, forwarded here as `HostMsg.macPairRequested` — so the
-    /// phone that shared the join code can allow the join without walking to the Mac. `deviceID`
-    /// identifies the pending request; first responder wins (the accepting Mac can still answer on
+    /// phone that shared the join code can allow the join without walking to the Mac. `requestID`
+    /// identifies the exact pending attempt; nil is accepted on the wire for compatibility but a
+    /// current host fails it closed. First responder wins (the accepting Mac can still answer on
     /// its own screen). `.control` scope; send only when the host advertised
     /// `WireCapabilities.canMintPairingCode`.
-    case respondMacPair(String, Bool)
+    case respondMacPair(String, Bool, requestID: UUID? = nil)
 
     /// The answer to a delegated intelligence request (`HostMsg.intelligenceRequest`, runner §5) —
     /// an AFM-capable device ran one `IntelligenceProviding` call locally and returns the outputs
@@ -679,7 +680,8 @@ extension ClientMsg: Codable {
         case "respondMacPair":
             self = .respondMacPair(
                 try c.decode(String.self, forKey: .deviceID),
-                try c.decode(Bool.self, forKey: .approved))
+                try c.decode(Bool.self, forKey: .approved),
+                requestID: try c.decodeIfPresent(UUID.self, forKey: .requestID))
         case "intelligenceResult":
             self = .intelligenceResult(
                 try c.decode(WireIntelligenceResult.self, forKey: .intelligenceResult))
@@ -880,10 +882,11 @@ extension ClientMsg: Codable {
             try c.encode("requestPairingCode", forKey: .t)
         case .cancelPairingCode:
             try c.encode("cancelPairingCode", forKey: .t)
-        case .respondMacPair(let deviceID, let approve):
+        case .respondMacPair(let deviceID, let approve, let requestID):
             try c.encode("respondMacPair", forKey: .t)
             try c.encode(deviceID, forKey: .deviceID)
             try c.encode(approve, forKey: .approved)
+            try c.encodeIfPresent(requestID, forKey: .requestID)
         case .intelligenceResult(let result):
             try c.encode("intelligenceResult", forKey: .t)
             try c.encode(result, forKey: .intelligenceResult)

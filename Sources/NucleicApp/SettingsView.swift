@@ -146,6 +146,7 @@ struct SettingsView: View {
         case .virtualMachines: MacVMSettingsTab()
         case .control: ControlSettingsTab()
         case .git: GitSettingsTab()
+        case .obsidian: ObsidianSettingsTab()
         case .hydrangeaStorage: HydrangeaStorageSettingsTab()
         case .hydrangeaNetwork: HydrangeaNetworkSettingsTab()
         case .hydrangeaDevices: HydrangeaDevicesSettingsTab()
@@ -178,6 +179,7 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
     case hydrangeaNetwork = 13
     case hydrangeaDevices = 14
     case hydrangeaDiagnostics = 15
+    case obsidian = 16
 
     var id: Int { rawValue }
 
@@ -193,6 +195,7 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
         case .virtualMachines: "Virtual Machines"
         case .control: "Control"
         case .git: "Git"
+        case .obsidian: "Obsidian"
         case .hydrangeaStorage: "Storage"
         case .hydrangeaNetwork: "Network"
         case .hydrangeaDevices: "Devices"
@@ -213,6 +216,7 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
         case .virtualMachines: "desktopcomputer"
         case .control: "lock.shield"
         case .git: "arrow.triangle.branch"
+        case .obsidian: "book.closed"
         case .hydrangeaStorage: "circle.dotted.and.circle"
         case .hydrangeaNetwork: "network"
         case .hydrangeaDevices: "laptopcomputer.and.iphone"
@@ -248,7 +252,7 @@ private enum SettingsGroup: Int, Identifiable, CaseIterable {
         case .interface: [.general, .appearance, .notifications, .chats]
         case .agents: [.agents, .usage, .intelligence]
         case .environments: [.sandbox, .virtualMachines]
-        case .connectivity: [.git]
+        case .connectivity: [.git, .obsidian]
         // Hydrangea is what everything else in Nucleic stands on — one pane per facet (what this
         // Mac keeps, how it reaches your other machines, which machines those are, and how to
         // diagnose it) — and Control, which is who may reach it, sits with them.

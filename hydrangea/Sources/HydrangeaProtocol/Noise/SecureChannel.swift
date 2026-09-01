@@ -124,6 +124,24 @@ public final class SecureSession {
 
 // MARK: - Pairing QR payload (SYNC §4.2)
 
+/// One directly dialable LAN address for a peer. Kept separate from the legacy scalar LAN
+/// fields so a multihomed host can publish every active interface without breaking old decoders.
+public struct WireLANEndpoint: Codable, Sendable, Equatable, Hashable {
+    public let host: String
+    public let port: UInt16
+
+    public init(host: String, port: UInt16) {
+        self.host = host
+        self.port = port
+    }
+
+    /// The legacy `PeerAddresses.lanHint` spelling. IPv6 needs brackets so the final colon still
+    /// unambiguously separates the port.
+    public var legacyHint: String {
+        host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)"
+    }
+}
+
 /// What the Mac encodes into the pairing QR: its static public key, a one-time pairing
 /// secret (the Noise PSK), a human label, and a connection hint for whichever transport the
 /// host is listening on — LAN (`lanHost`/`lanPort`) or tailnet (`tailnetHost`/`tailnetPort`).
@@ -137,9 +155,15 @@ public struct PairingPayload: Sendable, Codable, Equatable {
     public let protocolVersion: Int
     public let hostName: String
     public let hostStaticKey: Data
+    /// The host's Ed25519 key for verifying Hydrangea rendezvous records. Additive and optional:
+    /// legacy pairing codes remain usable, but cannot consume rendezvous until Noise learns it.
+    public let hostSigningPublicKey: Data?
     public let pairingSecret: Data   // 32 bytes; the Noise PSK
     public let lanHost: String?
     public let lanPort: UInt16?
+    /// All listener-bound LAN endpoints in preferred dial order. Additive: old payloads omit it,
+    /// and `lanHost`/`lanPort` continue to mirror the first candidate for old clients.
+    public let lanCandidates: [WireLANEndpoint]?
     /// Which transport the host is listening on (`SyncTransportHint` raw value); nil = LAN.
     public let transport: String?
     /// The host's tailnet IP (v4 preferred) when `transport == .tailnet`.
@@ -156,16 +180,20 @@ public struct PairingPayload: Sendable, Codable, Equatable {
     public init(
         protocolVersion: Int = SyncProtocol.defaultOutboundVersion,
         hostName: String, hostStaticKey: Data, pairingSecret: Data,
+        hostSigningPublicKey: Data? = nil,
         lanHost: String? = nil, lanPort: UInt16? = nil,
+        lanCandidates: [WireLANEndpoint]? = nil,
         transport: String? = nil, tailnetHost: String? = nil, tailnetPort: UInt16? = nil,
         relayRoomID: String? = nil, relayMembershipToken: String? = nil, relayURL: String? = nil
     ) {
         self.protocolVersion = protocolVersion
         self.hostName = hostName
         self.hostStaticKey = hostStaticKey
+        self.hostSigningPublicKey = hostSigningPublicKey
         self.pairingSecret = pairingSecret
-        self.lanHost = lanHost
-        self.lanPort = lanPort
+        self.lanHost = lanHost ?? lanCandidates?.first?.host
+        self.lanPort = lanPort ?? lanCandidates?.first?.port
+        self.lanCandidates = lanCandidates
         self.transport = transport
         self.tailnetHost = tailnetHost
         self.tailnetPort = tailnetPort

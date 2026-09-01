@@ -152,10 +152,15 @@ import Testing
 
     @Test func macPairApprovalForwardingRoundTrips() throws {
         // Host forwards the confirm to a control client, which answers, and the host withdraws it.
-        let req = WireMacPairRequest(deviceID: "mac-c", label: "Studio")
+        let requestID = UUID(uuidString: "4E381C85-19E9-4E35-A9EC-EC562BDA1F20")!
+        let req = WireMacPairRequest(deviceID: "mac-c", label: "Studio", requestID: requestID)
         #expect(try roundTrip(req) == req)
         #expect(try roundTrip(HostMsg.macPairRequested(req)) == .macPairRequested(req))
         #expect(try roundTrip(HostMsg.macPairResolved("mac-c", true)) == .macPairResolved("mac-c", true))
+        #expect(try roundTrip(ClientMsg.respondMacPair(
+            "mac-c", false, requestID: requestID
+        )) == .respondMacPair("mac-c", false, requestID: requestID))
+        // Older peers omit the additive field; decoding remains compatible.
         #expect(try roundTrip(ClientMsg.respondMacPair("mac-c", false)) == .respondMacPair("mac-c", false))
     }
 

@@ -196,9 +196,12 @@ public struct PeerWireObservation: Sendable, Codable, Equatable, Hashable {
 /// paths it actually has (no LAN listener → no `lanHint`), and a record from a build that
 /// predates a field reads it as nil.
 public struct PeerAddresses: Sendable, Codable, Equatable, Hashable {
-    /// Last-known LAN endpoint as "host:port". The port is the OS-assigned listener port, so
-    /// this hint goes stale across restarts — fresh values arrive on every connect.
+    /// Legacy first LAN endpoint as "host:port". The listener normally reuses its channel-stable
+    /// port; fresh values still arrive on every connect for ephemeral fallback and interface churn.
     public var lanHint: String?
+    /// Every current listener-bound LAN endpoint in preferred dial order. `lanHint` mirrors the
+    /// first entry for peers that predate this additive field.
+    public var lanCandidates: [WireLANEndpoint]?
     /// The peer's tailnet IP (v4 preferred). The sync port on a tailnet is fixed
     /// (`SyncTransportSetting.tailnetPort`), so the host alone is enough to dial.
     public var tailnet: String?
@@ -209,22 +212,25 @@ public struct PeerAddresses: Sendable, Codable, Equatable, Hashable {
     public var updatedAt: Date?
 
     public init(
-        lanHint: String? = nil, tailnet: String? = nil,
+        lanHint: String? = nil, lanCandidates: [WireLANEndpoint]? = nil, tailnet: String? = nil,
         relayRoomID: String? = nil, updatedAt: Date? = nil
     ) {
-        self.lanHint = lanHint
+        self.lanHint = lanHint ?? lanCandidates?.first?.legacyHint
+        self.lanCandidates = lanCandidates
         self.tailnet = tailnet
         self.relayRoomID = relayRoomID
         self.updatedAt = updatedAt
     }
 
     /// Whether there is anything here to dial.
-    public var isEmpty: Bool { lanHint == nil && tailnet == nil && relayRoomID == nil }
+    public var isEmpty: Bool {
+        lanHint == nil && (lanCandidates?.isEmpty ?? true) && tailnet == nil && relayRoomID == nil
+    }
 
     /// Fold an incoming snapshot onto this one **per field**: a present (non-nil) field in
     /// `incoming` wins; a field `incoming` omits keeps the current value. This is deliberately
-    /// *not* a wholesale replace — the LAN hint is regenerated constantly (the OS-assigned
-    /// listener port rebinds late at startup and changes on every relaunch), and those frequent
+    /// *not* a wholesale replace — the LAN hints are regenerated constantly (interfaces can churn
+    /// and a blocked channel-stable port can fall back to an ephemeral one), and those frequent
     /// LAN-only refreshes are often produced at a moment when the tailnet IP isn't in the snapshot
     /// yet (the tsnet node is still coming up). A blob-replace on each one would erase a still-valid
     /// `tailnet`/`relayRoomID`, leaving nothing to dial once the peers are no longer on one LAN.
@@ -236,15 +242,19 @@ public struct PeerAddresses: Sendable, Codable, Equatable, Hashable {
     public func merged(with incoming: PeerAddresses) -> PeerAddresses {
         PeerAddresses(
             lanHint: incoming.lanHint ?? lanHint,
+            lanCandidates: incoming.lanCandidates ?? lanCandidates,
             tailnet: incoming.tailnet ?? tailnet,
             relayRoomID: incoming.relayRoomID ?? relayRoomID,
             updatedAt: incoming.updatedAt ?? updatedAt)
     }
 
-    private enum CodingKeys: String, CodingKey { case lanHint, tailnet, relayRoomID, updatedAt }
+    private enum CodingKeys: String, CodingKey {
+        case lanHint, lanCandidates, tailnet, relayRoomID, updatedAt
+    }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.lanHint = try c.decodeIfPresent(String.self, forKey: .lanHint)
+        self.lanCandidates = try c.decodeIfPresent([WireLANEndpoint].self, forKey: .lanCandidates)
         self.tailnet = try c.decodeIfPresent(String.self, forKey: .tailnet)
         self.relayRoomID = try c.decodeIfPresent(String.self, forKey: .relayRoomID)
         self.updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt)
@@ -467,6 +477,8 @@ public struct MeshMember: Sendable, Codable, Equatable {
     /// gossiping it leaks nothing. For a mac/cloud member the id is `sha256(key)`, so a receiver
     /// can verify `hostID(ofStaticKey:) == deviceID` and reject a forged (id, key) pair.
     public let staticPublicKey: Data
+    /// The member's Ed25519 rendezvous key, vouched for by the same trusted introducer.
+    public let signingPublicKey: Data?
     /// Where the member can be dialed (nil for a phone, which is never dialed by a Mac).
     public let addresses: PeerAddresses?
     /// When the *origin* member first pinned this device — carried verbatim through every hop of
@@ -478,6 +490,7 @@ public struct MeshMember: Sendable, Codable, Equatable {
     public init(
         deviceID: String, label: String, kind: PeerKind,
         capabilities: PeerCapabilities = .none, staticPublicKey: Data,
+        signingPublicKey: Data? = nil,
         addresses: PeerAddresses? = nil, pairedAt: Date, lastSeenAt: Date? = nil
     ) {
         self.deviceID = deviceID
@@ -485,13 +498,15 @@ public struct MeshMember: Sendable, Codable, Equatable {
         self.kind = kind
         self.capabilities = capabilities
         self.staticPublicKey = staticPublicKey
+        self.signingPublicKey = signingPublicKey
         self.addresses = addresses
         self.pairedAt = pairedAt
         self.lastSeenAt = lastSeenAt
     }
 
     private enum CodingKeys: String, CodingKey {
-        case deviceID, label, kind, capabilities, staticPublicKey, addresses, pairedAt, lastSeenAt
+        case deviceID, label, kind, capabilities, staticPublicKey, signingPublicKey
+        case addresses, pairedAt, lastSeenAt
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -500,6 +515,7 @@ public struct MeshMember: Sendable, Codable, Equatable {
         self.kind = try c.decodeIfPresent(PeerKind.self, forKey: .kind) ?? .iphone
         self.capabilities = try c.decodeIfPresent(PeerCapabilities.self, forKey: .capabilities) ?? .none
         self.staticPublicKey = try c.decode(Data.self, forKey: .staticPublicKey)
+        self.signingPublicKey = try c.decodeIfPresent(Data.self, forKey: .signingPublicKey)
         self.addresses = try c.decodeIfPresent(PeerAddresses.self, forKey: .addresses)
         self.pairedAt = try c.decodeIfPresent(Date.self, forKey: .pairedAt) ?? Date(timeIntervalSince1970: 0)
         self.lastSeenAt = try c.decodeIfPresent(Date.self, forKey: .lastSeenAt)

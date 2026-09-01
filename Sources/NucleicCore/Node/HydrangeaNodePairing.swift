@@ -20,6 +20,10 @@ public struct HydrangeaInboundPairingRequest: Codable, Sendable, Equatable {
     public let requestID: UUID
     public let deviceID: String
     public let label: String
+    /// The static key authenticated by the in-flight Noise handshake. `deviceID` is still a
+    /// plaintext preamble claim on a first pairing, so approval UIs must derive the fingerprint
+    /// they display from this key rather than trusting that claim.
+    public let staticPublicKey: Data?
     public let requestedAt: Date
     public let deadline: Date
 
@@ -27,12 +31,14 @@ public struct HydrangeaInboundPairingRequest: Codable, Sendable, Equatable {
         requestID: UUID,
         deviceID: String,
         label: String,
+        staticPublicKey: Data? = nil,
         requestedAt: Date,
         deadline: Date
     ) {
         self.requestID = requestID
         self.deviceID = deviceID
         self.label = label
+        self.staticPublicKey = staticPublicKey
         self.requestedAt = requestedAt
         self.deadline = deadline
     }
@@ -115,12 +121,35 @@ public struct HydrangeaPairedDevice: Codable, Sendable, Equatable {
 }
 
 struct HydrangeaPairingHints: Sendable {
+    struct Failure: Sendable, Equatable {
+        enum Reason: Sendable, Equatable {
+            case absentLAN
+            case absentTailnet
+            case relayMintFailed
+            case incompleteRelay
+        }
+
+        let transport: ListenerTransport
+        let reason: Reason
+        let message: String
+    }
+
+    let attemptedTransports: Set<ListenerTransport>
     let lanHost: String?
     let lanPort: UInt16?
+    let lanCandidates: [WireLANEndpoint]?
     let transport: SyncTransportHint?
     let tailnetHost: String?
     let tailnetPort: UInt16?
     let relay: WireRelayMembership?
+    let failures: [Failure]
+
+    var hasUsableCandidate: Bool {
+        let lanComplete = lanHost?.isEmpty == false && lanPort.map { $0 > 0 } == true
+        let tailnetComplete = tailnetHost?.isEmpty == false && tailnetPort.map { $0 > 0 } == true
+        let relayComplete = relay?.roomID.isEmpty == false && relay?.token.isEmpty == false
+        return lanComplete || tailnetComplete || relayComplete
+    }
 }
 
 final class HydrangeaPendingInboundPairing: @unchecked Sendable {
@@ -140,6 +169,17 @@ final class HydrangeaPendingInboundPairing: @unchecked Sendable {
     }
 }
 
+public enum HydrangeaPairingWindowError: Error, LocalizedError, Sendable, Equatable {
+    case noUsableCandidates
+
+    public var errorDescription: String? {
+        switch self {
+        case .noUsableCandidates:
+            "No reachable connection method is available. Check LAN, Tailnet, or Relay and retry."
+        }
+    }
+}
+
 enum HydrangeaNodeOperationError: Error, Sendable {
     case serverUnavailable
     case superseded
@@ -154,6 +194,25 @@ extension HydrangeaNode {
         else {
             throw HydrangeaNodeOperationError.serverUnavailable
         }
+        let hints = await committed.transports.pairingHints(
+            identityHostID: committed.identity.hostID)
+        guard currentCommittedServer(
+            expectedGenerationID: committed.generationID) != nil
+        else {
+            throw HydrangeaNodeOperationError.superseded
+        }
+        guard hints.hasUsableCandidate else {
+            diagnosticsLog.append(
+                subsystem: .server,
+                message: "pairing window unavailable; "
+                    + hints.failures.map { failure in
+                        "\(failure.transport.rawValue): \(failure.message)"
+                    }.joined(separator: "; "),
+                at: serverDependencies.clock.now())
+            throw HydrangeaPairingWindowError.noUsableCandidates
+        }
+        // A replacement is transactional at the viability boundary: until fresh hints can
+        // produce a usable code, retain the projected window and its still-active host secret.
         if pairingWindowSnapshot != nil {
             await closePairingState(reason: .superseded, cancelHostSecret: true)
         }
@@ -162,17 +221,19 @@ extension HydrangeaNode {
         else {
             throw HydrangeaNodeOperationError.superseded
         }
-
-        let hints = await committed.transports.pairingHints(
-            identityHostID: committed.identity.hostID)
-        guard currentCommittedServer(
-            expectedGenerationID: committed.generationID) != nil
-        else {
-            throw HydrangeaNodeOperationError.superseded
+        if !hints.failures.isEmpty {
+            diagnosticsLog.append(
+                subsystem: .server,
+                message: "pairing window degraded; "
+                    + hints.failures.map { failure in
+                        "\(failure.transport.rawValue): \(failure.message)"
+                    }.joined(separator: "; "),
+                at: serverDependencies.clock.now())
         }
         let payload = await committed.host.beginPairing(
             lanHost: hints.lanHost,
             lanPort: hints.lanPort,
+            lanCandidates: hints.lanCandidates,
             transport: hints.transport,
             tailnetHost: hints.tailnetHost,
             tailnetPort: hints.tailnetPort,
@@ -205,26 +266,28 @@ extension HydrangeaNode {
     func requestInboundPairing(
         generationID: UInt64,
         deviceID: String,
-        label: String
-    ) async -> Bool {
+        label: String,
+        staticPublicKey: Data
+    ) async -> MacPairingApprovalOutcome {
         guard currentCommittedServer(expectedGenerationID: generationID) != nil else {
-            return false
+            return .declined
         }
-        if configuration.inboundPairingPolicy == .autoApprove { return true }
-        guard pendingInboundPairing == nil,
-              pairingWindowSnapshot != nil,
+        if configuration.inboundPairingPolicy == .autoApprove { return .approved }
+        guard pendingInboundPairing == nil else { return .busy }
+        guard pairingWindowSnapshot != nil,
               pairingWindowGenerationID == generationID
-        else { return false }
+        else { return .declined }
 
         let requestedAt = serverDependencies.clock.now()
         let request = HydrangeaInboundPairingRequest(
             requestID: UUID(),
             deviceID: deviceID,
             label: label,
+            staticPublicKey: staticPublicKey,
             requestedAt: requestedAt,
             deadline: requestedAt.addingTimeInterval(120))
         let clock = serverDependencies.clock
-        return await withCheckedContinuation { continuation in
+        let approved: Bool = await withCheckedContinuation { continuation in
             let pending = HydrangeaPendingInboundPairing(
                 generationID: generationID,
                 request: request,
@@ -246,6 +309,7 @@ extension HydrangeaNode {
                 }
             }
         }
+        return approved ? .approved : .declined
     }
 
     func timeoutInboundPairing(requestID: UUID, generationID: UInt64) async {
@@ -258,9 +322,12 @@ extension HydrangeaNode {
     func respondToInboundPairing(
         generationID: UInt64,
         deviceID: String,
+        requestID: UUID?,
         approved: Bool
     ) async {
-        guard pendingInboundPairing?.generationID == generationID,
+        guard let requestID,
+              pendingInboundPairing?.generationID == generationID,
+              pendingInboundPairing?.request.requestID == requestID,
               pendingInboundPairing?.request.deviceID == deviceID
         else { return }
         await resolveInboundPairing(

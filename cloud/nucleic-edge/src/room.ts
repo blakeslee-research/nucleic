@@ -24,6 +24,8 @@ import type { Env } from "./env";
 // `.ts` extension so `node --experimental-strip-types` can resolve this value import when the
 // Room class is pulled into a test (test/room.test.ts); esbuild/wrangler accept it too.
 import { apnsConfig, approvalPayload, clearPayload, sendApns, sendApnsClear } from "./apns.ts";
+import { isRelayDeviceRevoked } from "./relayToken.ts";
+import type { RendezvousEnvelope } from "./rendezvous";
 
 interface SocketMeta {
   role: "host" | "client";
@@ -71,6 +73,14 @@ export interface RoomLogEntry {
 const ROOM_LOG_KEY = "roomlog";
 const ROOM_LOG_CAP = 200;
 
+export interface StoredRendezvous {
+  envelope: RendezvousEnvelope;
+  generationID: number;
+  sequence: number;
+  expiresAtMilliseconds: number;
+}
+const RENDEZVOUS_KEY = "rendezvous:v1";
+
 /** First 8 bytes of sha256(deviceId) — the routing tag the host addresses a peer by. */
 async function deviceTag(deviceId: string): Promise<Uint8Array> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(deviceId));
@@ -91,6 +101,9 @@ export class Room implements DurableObject {
   // The Worker has already verified the connection token; it forwards the resolved identity in
   // headers. We just accept the socket (hibernatable) and announce presence.
   async fetch(req: Request): Promise<Response> {
+    if (new URL(req.url).pathname === "/rendezvous") {
+      return this.handleRendezvous(req);
+    }
     // Room-log read (the Worker gates it behind the host's room credential — only this
     // room's owner can pull its trail).
     if (new URL(req.url).pathname === "/roomlog") {
@@ -104,6 +117,7 @@ export class Room implements DurableObject {
     }
     const role = req.headers.get("x-nucleic-role") === "host" ? "host" : "client";
     const deviceId = req.headers.get("x-nucleic-device") ?? "unknown";
+    const roomId = req.headers.get("x-nucleic-room");
     // The hibernation tags below are [role, deviceId] in one namespace, so a *client* claiming
     // the literal deviceId "host" would be matched by `getWebSockets("host")` — routing every
     // client→host frame into that client (a blackhole; E2EE keeps content safe, but the room
@@ -111,6 +125,11 @@ export class Room implements DurableObject {
     // client-influenced (it originates in the device's own hello), so reject the collision.
     if (role !== "host" && deviceId === "host") {
       return new Response("reserved deviceId", { status: 403 });
+    }
+    // Defense in depth: the Worker checks before dispatch, then the room checks again at the
+    // actual WebSocket admission boundary. Honor both owner-room and legacy global revocations.
+    if (!roomId || await isRelayDeviceRevoked(this.env.NUCLEIC_RELAY_TOKENS, roomId, deviceId)) {
+      return new Response("revoked", { status: 403 });
     }
 
     // Relay presence → runner wake (docs/HYDRANGEA_RUNNER.md §3): a client arriving in a room
@@ -145,6 +164,75 @@ export class Room implements DurableObject {
       `accept ${role} device=${shortId(deviceId)} peers=${this.state.getWebSockets().length}`);
     this.broadcastPresence();
     return new Response(null, { status: 101, webSocket: client });
+  }
+
+  // MARK: - Short-lived Hydrangea rendezvous record
+
+  private async handleRendezvous(req: Request): Promise<Response> {
+    if (req.method === "GET") {
+      const current = await this.state.storage.get<StoredRendezvous>(RENDEZVOUS_KEY);
+      if (!current) return new Response("not found", { status: 404 });
+      if (current.expiresAtMilliseconds <= Date.now()) {
+        await Promise.all([
+          this.state.storage.delete(RENDEZVOUS_KEY),
+          this.state.storage.deleteAlarm(),
+        ]);
+        return new Response("not found", { status: 404 });
+      }
+      return new Response(JSON.stringify(current.envelope), {
+        headers: { "content-type": "application/json" },
+      });
+    }
+
+    if (req.method === "PUT") {
+      let envelope: RendezvousEnvelope;
+      try {
+        envelope = await req.json<RendezvousEnvelope>();
+      } catch {
+        return new Response("invalid envelope", { status: 400 });
+      }
+      const current = await this.state.storage.get<StoredRendezvous>(RENDEZVOUS_KEY);
+      if (
+        current &&
+        current.generationID === envelope.generationID &&
+        envelope.sequence <= current.sequence
+      ) {
+        return new Response("stale rendezvous sequence", { status: 409 });
+      }
+      const stored: StoredRendezvous = {
+        envelope,
+        generationID: envelope.generationID,
+        sequence: envelope.sequence,
+        expiresAtMilliseconds: envelope.expiresAtMilliseconds,
+      };
+      await this.state.storage.put(RENDEZVOUS_KEY, stored);
+      await this.state.storage.setAlarm(envelope.expiresAtMilliseconds);
+      return new Response(null, { status: 204 });
+    }
+
+    if (req.method === "DELETE") {
+      await Promise.all([
+        this.state.storage.delete(RENDEZVOUS_KEY),
+        this.state.storage.deleteAlarm(),
+      ]);
+      return new Response(null, { status: 204 });
+    }
+
+    return new Response("method not allowed", {
+      status: 405,
+      headers: { allow: "GET, PUT, DELETE" },
+    });
+  }
+
+  async alarm(): Promise<void> {
+    const current = await this.state.storage.get<StoredRendezvous>(RENDEZVOUS_KEY);
+    if (!current) return;
+    if (current.expiresAtMilliseconds <= Date.now()) {
+      await this.state.storage.delete(RENDEZVOUS_KEY);
+      return;
+    }
+    // An alarm may fire early after a clock adjustment; retain the record and re-arm precisely.
+    await this.state.storage.setAlarm(current.expiresAtMilliseconds);
   }
 
   /** Append one structural event to the capped room log (best-effort — a storage hiccup

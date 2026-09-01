@@ -1791,6 +1791,84 @@ struct AppStoreTests {
         #expect(!FileManager.default.fileExists(atPath: wtPath))
     }
 
+    /// The sweep must never pull the checkout out from under the chat on screen. Archiving the
+    /// open chat closes it, so "open" and "archived" look mutually exclusive — but an archived
+    /// chat is an ordinary clickable sidebar row, and opening one from the Archived group makes
+    /// it the open chat while it stays archived. Reclaiming it there leaves the user reading and
+    /// typing into a chat whose working directory (and whose agent's cwd) no longer exists.
+    @Test func archivedWorktreeCleanupSparesTheChatThatIsOpen() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let clock = LockedBox(t0)
+        let store = makeStore(repo: repo, now: { clock.get() })
+
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")
+        let projectID = try #require(project?.id)
+        let sessionID = try await store.createSession(
+            in: store.project(projectID)!, title: "make a file", prompt: "go")
+        store.openSessionID = sessionID
+        await store.awaitOpenSessionSettled()
+
+        let wtPath = (repo.root as NSString).appendingPathComponent(".nucleic/worktrees/make-a-file")
+        await store.markSessionDone(sessionID)
+        await store.setSessionArchived(sessionID, true)
+        // Archiving closed it — the ordering that was already safe.
+        #expect(store.openSessionID == nil)
+
+        // The user clicks the row under Archived. `openSession` doesn't unarchive, so the chat is
+        // now both open and archived, and past the reclaim threshold.
+        let summary = try #require(store.summaries.first { $0.id == sessionID })
+        store.openSession(summary)
+        #expect(store.openSessionID == sessionID)
+        clock.set(t0.addingTimeInterval(AppStore.defaultArchivedWorktreeCleanupInterval * 3))
+
+        await store.sweepArchivedWorktrees()
+        #expect(FileManager.default.fileExists(atPath: wtPath))
+        #expect(FileManager.default.fileExists(
+            atPath: (wtPath as NSString).appendingPathComponent("made.txt")))
+
+        // Nothing is lost by waiting: it's eligible again the moment the user looks elsewhere.
+        store.openSessionID = nil
+        await store.sweepArchivedWorktrees()
+        #expect(!FileManager.default.fileExists(atPath: wtPath))
+    }
+
+    /// Report a Problem is pressed precisely when a chat is broken, so no single broken component
+    /// may sink the capture. With the checkout reclaimed out from under it — the worst case the
+    /// sweep above can produce — the report still comes back, carrying the session, the
+    /// transcript, and an explicit issue for the part that couldn't be gathered. A `nil` here is
+    /// what the button feels like when it "does nothing".
+    @Test func problemReportSurvivesAReclaimedWorktree() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let clock = LockedBox(t0)
+        let store = makeStore(repo: repo, now: { clock.get() })
+
+        let project = await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main")
+        let projectID = try #require(project?.id)
+        let sessionID = try await store.createSession(
+            in: store.project(projectID)!, title: "make a file", prompt: "go")
+        store.openSessionID = sessionID
+        await store.awaitOpenSessionSettled()
+
+        let wtPath = (repo.root as NSString).appendingPathComponent(".nucleic/worktrees/make-a-file")
+        await store.markSessionDone(sessionID)
+        await store.setSessionArchived(sessionID, true)
+        clock.set(t0.addingTimeInterval(AppStore.defaultArchivedWorktreeCleanupInterval))
+        await store.sweepArchivedWorktrees()
+        #expect(!FileManager.default.fileExists(atPath: wtPath))
+
+        store.openSessionID = sessionID
+        let report = try #require(await store.diagnosticReportForOpenSession())
+        #expect(report.session.id == sessionID)
+        #expect(!report.transcript.normalizedEvents.isEmpty)
+        // The one component that genuinely can't be captured says so, as data.
+        #expect(report.workingTree.status != .captured)
+        #expect(report.workingTree.unavailableReason != nil)
+    }
+
     @Test func archivedWorktreeCleanupDisabledByNeverSetting() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }

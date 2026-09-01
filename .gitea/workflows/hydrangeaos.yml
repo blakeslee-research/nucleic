@@ -475,7 +475,7 @@ jobs:
     # The hydrangeaos-vm rootfs flavors (HYDRANGEAOS.md §4, §7.4, milestones N4/N5). arm64 ONLY — the Linux VM
     # guest runs on Virtualization.framework (§2.2). Emitted as rootfs *tarball artifacts* (not OCI
     # images) that the Mac-host two-phase build boots (LINUX_VM.md): a bootable hydrangeaos base + systemd,
-    # onto which firstboot `apt install hydrangeaos-tier-vm`s the agent + tier. Published to R2 under images/.
+    # onto which firstboot `apt install hydrangeaos-tier-vm`s the agent + tier.
     #
     #   vm          headless.
     #   vm-desktop  GNOME 50 / Mutter from a pinned Debian FORKY snapshot (build-rootfs.sh maps
@@ -484,11 +484,24 @@ jobs:
     # ONE job over both flavors: they differed only in the build-rootfs.sh tier and their smoke
     # assertions (now os/tests/smoke-rootfs.sh). Every path derives from the flavor —
     # build-rootfs.sh emits hydrangeaos-<flavor>-<ver>-<arch>.tar.
+    #
+    # Each tarball is published TWICE, to the two things that read it:
+    #   • GHCR, as a single-blob OCI artifact — what the app pulls by default
+    #     (`MacVMSettings.defaultLinuxRootfsImage` → `resolveLinuxRootfs`), same channel and
+    #     credentials as the base/agent images above.
+    #   • R2 under images/ — the plain-URL mirror behind the `linuxRootfsURL` escape hatch.
+    # Keep both: having only the R2 half is what left `hydrangeaos-vm-desktop:26.07` unpublished
+    # while the app pinned it, so every Linux VM build 404'd on the rootfs.
+    #
+    # After the FIRST push of each flavor, set the package's visibility to Public in
+    # GitHub → blakeslee-research → Packages → hydrangeaos-<flavor> → Package settings. New GHCR
+    # packages start PRIVATE, and an unauthenticated app then gets an indistinguishable 404.
     name: hydrangeaos-${{ matrix.flavor }} rootfs (arm64)
     needs: packages
     runs-on: linux-arm64 # native arm64 — the VM guest is arm64-only
     env:
       HAS_SIGNING_KEY: ${{ secrets.HYDRANGEAOS_APT_SIGNING_KEY != '' }}
+      HAS_GHCR: ${{ secrets.GHCR_USER != '' && secrets.GHCR_TOKEN != '' }}
       HAS_R2: ${{ secrets.R2_ACCOUNT_ID != '' && secrets.R2_ACCESS_KEY_ID != '' && secrets.R2_SECRET_ACCESS_KEY != '' }}
       HYDRANGEAOS_RCLONE_VERSION: 1.74.2
       HYDRANGEAOS_RCLONE_LINUX_ARM64_SHA256: bc2b2eb8269b743ed7bcea869f3782cfb4931e41efa53fc8befc6dc8308b7a50
@@ -534,6 +547,36 @@ jobs:
           # exactly one flavor, so the vm glob cannot pick up a vm-desktop tarball.
           path: os/dist/hydrangeaos-${{ matrix.flavor }}-*-arm64.tar.gz
           if-no-files-found: error
+      # The rootfs goes to GHCR as a single-blob OCI artifact — one gzipped tar layer, no image
+      # manifest to assemble — because that is exactly what the app's puller understands: it reads
+      # `layers[0].digest` and downloads that one blob (OCIArtifact.fetchSingleBlob). Same shape as
+      # kernel-image.yml's vmlinux artifact. `oras` rather than `docker push` for the same reason:
+      # this is a payload tarball the Mac host bootstraps, never a runnable image.
+      #
+      # Tags mirror the index job's: the immutable `$VER` (what the app pins) plus the moving
+      # `$CHANNEL` alias. No `-arm64` suffix and no multi-arch index — the VM guest is arm64-only,
+      # so there is no second arch to fold in. `:$VER` is republished in place when os/ is rebuilt
+      # at the same version; the app's cache keys on the layer digest, so that is handled.
+      - uses: https://github.com/oras-project/setup-oras@v1
+        if: ${{ github.event_name != 'pull_request' && env.HAS_GHCR == 'true' }}
+      - name: Push rootfs to GHCR (version + channel alias)
+        if: ${{ github.event_name != 'pull_request' && env.HAS_GHCR == 'true' }}
+        env:
+          GHCR_USER: ${{ secrets.GHCR_USER }}
+          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
+        run: |
+          set -euo pipefail
+          VER="$(cat os/VERSION)"
+          img="ghcr.io/blakeslee-research/hydrangeaos-${{ matrix.flavor }}"
+          tarball="hydrangeaos-${{ matrix.flavor }}-$VER-arm64.tar.gz"
+          printf '%s' "$GHCR_TOKEN" | oras login ghcr.io --username "$GHCR_USER" --password-stdin
+          cd os/dist
+          oras push "$img:$VER" \
+            --artifact-type application/vnd.hydrangeaos.rootfs \
+            "$tarball:application/gzip"
+          # Tag the alias by copying within the registry rather than re-uploading the blob.
+          oras tag "$img:$VER" "$CHANNEL"
+          echo "published $img:$VER (aliased $CHANNEL)"
       # Pin the same upstream rclone release/checksum pattern as the packages job, using
       # the native arm64 archive for this runner.
       - name: Install rclone

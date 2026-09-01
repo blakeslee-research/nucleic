@@ -154,7 +154,10 @@ let darwinOnlyTargets: [Target] = [
         // Keep the precompiled Core ML directory opaque. `.process` descends into Core ML
         // artifacts and tries to synthesize model bindings; the runtime classifier deliberately
         // loads the checked-in `.mlmodelc` lazily on its own actor instead.
-        resources: [.copy("Resources/PurposeClassifier")],
+        resources: [
+            .copy("Resources/PurposeClassifier"),
+            .copy("Resources/ObsidianBridge"),
+        ],
         swiftSettings: [.define(channelDefine)] + appDisableIsolationChecks,
         // FoundationModels ships in macOS 26, but its Swift ABI is still shifting between the
         // 26/27 beta seeds: a symbol present in the SDK we build against (e.g.

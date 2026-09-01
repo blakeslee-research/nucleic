@@ -85,8 +85,12 @@ actor FakeSyncBridge: SyncHostBridge {
     var failApprovalWith: WireError?
 
     // Mesh P4 remainder instrumentation.
-    private var approveMacPairingResponse = true
-    private(set) var macPairingRequests: [(deviceID: String, label: String)] = []
+    private var approveMacPairingResponse: MacPairingApprovalOutcome = .approved
+    private var suspendNextMacPairingApproval = false
+    private var pendingMacPairingApproval:
+        CheckedContinuation<MacPairingApprovalOutcome, Never>?
+    private(set) var macPairingRequests:
+        [(deviceID: String, label: String, staticPublicKey: Data)] = []
     private(set) var peerSummariesCalls = 0
     private(set) var meshPeersChangedCount = 0
 
@@ -177,11 +181,28 @@ actor FakeSyncBridge: SyncHostBridge {
 
     var localAddresses: PeerAddresses? { localAddressesValue }
 
-    func approveMacPairing(deviceID: String, label: String) async -> Bool {
-        macPairingRequests.append((deviceID, label))
+    func approveMacPairing(
+        deviceID: String,
+        label: String,
+        staticPublicKey: Data
+    ) async -> MacPairingApprovalOutcome {
+        macPairingRequests.append((deviceID, label, staticPublicKey))
+        guard pendingMacPairingApproval == nil else { return .busy }
+        if suspendNextMacPairingApproval {
+            suspendNextMacPairingApproval = false
+            return await withCheckedContinuation { pendingMacPairingApproval = $0 }
+        }
         return approveMacPairingResponse
     }
-    func setApproveMacPairing(_ approve: Bool) { approveMacPairingResponse = approve }
+    func setApproveMacPairing(_ approve: Bool) {
+        approveMacPairingResponse = approve ? .approved : .declined
+    }
+    func suspendNextMacPairingApprovalRequest() { suspendNextMacPairingApproval = true }
+    func resolvePendingMacPairingApproval(_ outcome: MacPairingApprovalOutcome) {
+        let continuation = pendingMacPairingApproval
+        pendingMacPairingApproval = nil
+        continuation?.resume(returning: outcome)
+    }
 
     func meshPeersChanged() async { meshPeersChangedCount += 1 }
 
@@ -439,6 +460,24 @@ struct StubLANBrowser: PeerLANBrowsing {
     let byFingerprint: [String: PeerEndpoint]
     func endpoint(forFingerprint fingerprint: String) async -> PeerEndpoint? {
         byFingerprint[fingerprint]
+    }
+}
+
+/// Plural discovery fixture. Values retain caller order so tests can distinguish source ordering
+/// from the candidate planner's transport ordering.
+struct StubPeerDiscovery: PeerDiscovery {
+    let byFingerprint: [String: [PeerEndpoint]]
+
+    init(byFingerprint: [String: [PeerEndpoint]]) {
+        self.byFingerprint = byFingerprint
+    }
+
+    init(endpoints: [PeerEndpoint]) {
+        self.byFingerprint = ["*": endpoints]
+    }
+
+    func endpoints(forFingerprint fingerprint: String) async -> [PeerEndpoint] {
+        byFingerprint[fingerprint] ?? byFingerprint["*"] ?? []
     }
 }
 

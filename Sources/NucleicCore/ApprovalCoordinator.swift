@@ -129,6 +129,23 @@ extension ApprovalCoordinator {
         if toolName == MCPApprovalServer.qualifiedCopyArtifactToolName { return true }
         if toolName == GitHubPublishGate.qualifiedToolName { return true }
         if toolName == GitPublishGate.qualifiedToolName { return true }
+        if (toolName == MCPApprovalServer.obsidianCommandToolName
+                || toolName == MCPApprovalServer.qualifiedObsidianCommandToolName)
+            && input["action"]?.stringValue == ObsidianCommandAction.execute.rawValue
+        {
+            return true
+        }
+        if toolName == MCPApprovalServer.obsidianPluginsToolName
+            || toolName == MCPApprovalServer.qualifiedObsidianPluginsToolName
+        {
+            return true
+        }
+        if (toolName == MCPApprovalServer.obsidianDeleteToolName
+                || toolName == MCPApprovalServer.qualifiedObsidianDeleteToolName)
+            && input["permanent"]?.boolValue == true
+        {
+            return true
+        }
         return NucleicApprovalPolicy.requiresExplicitUserDecision(toolName: toolName, input: input)
     }
 }

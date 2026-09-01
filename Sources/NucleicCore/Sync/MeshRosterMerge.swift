@@ -8,7 +8,8 @@ public extension MeshMember {
     init(pinned d: PairedDevice) {
         self.init(
             deviceID: d.deviceID, label: d.label, kind: d.kind, capabilities: d.capabilities,
-            staticPublicKey: d.staticPublicKey, addresses: d.addresses,
+            staticPublicKey: d.staticPublicKey, signingPublicKey: d.signingPublicKey,
+            addresses: d.addresses,
             pairedAt: d.pairedAt, lastSeenAt: d.lastSeenAt)
     }
 }
@@ -53,6 +54,7 @@ public enum MeshRosterMerge {
             // Dominated by a known revocation → stays dead until deliberately re-paired later
             // (a fresh pin with `pairedAt > revokedAt`).
             if let death = deaths[m.deviceID], death.revokedAt >= m.pairedAt { continue }
+            let introducedSigningKey = m.signingPublicKey.flatMap { $0.count == 32 ? $0 : nil }
 
             if let existing = await store.device(m.deviceID) {
                 // Never trust a *key* change from gossip — a genuine rotation needs a fresh scan.
@@ -61,6 +63,9 @@ public enum MeshRosterMerge {
                 upd.label = m.label
                 upd.kind = m.kind
                 upd.capabilities = m.capabilities
+                // The authenticated introducer may fill a legacy missing pin, but gossip can
+                // never rotate one already learned through pairing/Noise.
+                upd.signingPublicKey = existing.signingPublicKey ?? introducedSigningKey
                 upd.addresses = fresher(existing.addresses, m.addresses)
                 // "Changed" is what the caller reconciles dial loops and re-gossips on — so it
                 // must mean something actionable moved: identity metadata or a dialable address
@@ -71,6 +76,7 @@ public enum MeshRosterMerge {
                 let meaningful = upd.label != existing.label
                     || upd.kind != existing.kind
                     || upd.capabilities != existing.capabilities
+                    || upd.signingPublicKey != existing.signingPublicKey
                     || !dialFieldsEqual(upd.addresses, existing.addresses)
                 upd.lastSeenAt = later(existing.lastSeenAt, m.lastSeenAt)
                 if upd != existing { await store.upsert(upd) }
@@ -81,6 +87,7 @@ public enum MeshRosterMerge {
                 // ordering stays correct across every hop.
                 await store.upsert(PairedDevice(
                     deviceID: m.deviceID, label: m.label, staticPublicKey: m.staticPublicKey,
+                    signingPublicKey: introducedSigningKey,
                     scope: .control, pairedAt: m.pairedAt, lastSeenAt: m.lastSeenAt,
                     kind: m.kind, capabilities: m.capabilities, addresses: m.addresses))
                 changed = true

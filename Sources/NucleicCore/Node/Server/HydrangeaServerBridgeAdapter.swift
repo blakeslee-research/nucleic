@@ -238,11 +238,16 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
     var localAddresses: PeerAddresses? {
         get async { await node?.localAddresses(generationID: generationID) }
     }
-    func approveMacPairing(deviceID: String, label: String) async -> Bool {
+    func approveMacPairing(
+        deviceID: String,
+        label: String,
+        staticPublicKey: Data
+    ) async -> MacPairingApprovalOutcome {
         await node?.requestInboundPairing(
             generationID: generationID,
             deviceID: deviceID,
-            label: label) ?? false
+            label: label,
+            staticPublicKey: staticPublicKey) ?? .declined
     }
     func meshPeersChanged() async {
         guard await node?.serverGenerationIsCurrent(generationID) == true else { return }
@@ -280,10 +285,11 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
         }
         await node?.closePairingWindow(id: window.id)
     }
-    func respondToMacPairing(deviceID: String, approve: Bool) async {
+    func respondToMacPairing(deviceID: String, requestID: UUID?, approve: Bool) async {
         await node?.respondToInboundPairing(
             generationID: generationID,
             deviceID: deviceID,
+            requestID: requestID,
             approved: approve)
     }
 

@@ -1,36 +1,171 @@
 import Foundation
+import HydrangeaProtocol
 
 #if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
-/// Best-effort primary LAN IPv4 of this Mac, embedded in the pairing QR so the phone can dial
-/// the host directly (SYNC §4.2 LAN hint) without relying on Bonjour discovery — far more
-/// robust on real networks. Prefers Wi‑Fi/Ethernet (`en*`), skips loopback and link-local.
+/// Listener-bound LAN addresses suitable for publishing to a remote pairing client.
 public enum LANAddress {
+    enum Family: Int, Sendable {
+        case ipv4
+        case ipv6
+    }
+
+    /// Injectable interface row used by the collector and its deterministic-ordering tests.
+    struct InterfaceAddress: Sendable, Equatable {
+        let interface: String
+        let family: Family
+        let host: String
+    }
+
+    private struct CanonicalAddress {
+        let interface: String
+        let family: Family
+        let host: String
+        let bytes: [UInt8]
+    }
+
+    /// Every usable address on an active, non-loopback interface, paired with the listener's
+    /// single bound port. Private IPv4, IPv6 ULA, and globally routed addresses are retained;
+    /// unspecified, multicast, loopback, and link-local addresses are not useful remotely.
+    public static func candidates(port: UInt16) -> [WireLANEndpoint] {
+        candidates(from: interfaceAddresses(), port: port)
+    }
+
+    /// The legacy single-IPv4 projection remains available to older publication paths. It now
+    /// uses the same deterministic interface preference and filtering as the candidate collector.
     public static func primaryIPv4() -> String? {
+        orderedAddresses(from: interfaceAddresses()).first { $0.family == .ipv4 }?.host
+    }
+
+    /// Ordering is deliberately stable: preferred interface class (`en*`, then `bridge*`, then
+    /// everything else), interface name, family (IPv4 before IPv6), then numeric address bytes.
+    /// Duplicate addresses exposed by more than one interface collapse to the first preferred row.
+    static func candidates(
+        from addresses: [InterfaceAddress], port: UInt16
+    ) -> [WireLANEndpoint] {
+        var seen: Set<String> = []
+        return orderedAddresses(from: addresses).compactMap { address in
+            guard seen.insert(address.host).inserted else { return nil }
+            return WireLANEndpoint(host: address.host, port: port)
+        }
+    }
+
+    private static func orderedAddresses(
+        from addresses: [InterfaceAddress]
+    ) -> [CanonicalAddress] {
+        addresses.compactMap(canonicalAddress).sorted { lhs, rhs in
+            let lhsPreference = interfacePreference(lhs.interface)
+            let rhsPreference = interfacePreference(rhs.interface)
+            if lhsPreference != rhsPreference { return lhsPreference < rhsPreference }
+            if lhs.interface != rhs.interface { return lhs.interface < rhs.interface }
+            if lhs.family != rhs.family { return lhs.family.rawValue < rhs.family.rawValue }
+            return lhs.bytes.lexicographicallyPrecedes(rhs.bytes)
+        }
+    }
+
+    private static func interfacePreference(_ name: String) -> Int {
+        if name.hasPrefix("en") { return 0 }
+        if name.hasPrefix("bridge") { return 1 }
+        return 2
+    }
+
+    private static func canonicalAddress(_ row: InterfaceAddress) -> CanonicalAddress? {
+        // A scope identifier is only meaningful for link-local IPv6, which is filtered below.
+        let unscoped = String(row.host.split(separator: "%", maxSplits: 1)[0])
+        switch row.family {
+        case .ipv4:
+            var address = in_addr()
+            guard unscoped.withCString({ inet_pton(AF_INET, $0, &address) }) == 1 else {
+                return nil
+            }
+            let bytes = withUnsafeBytes(of: &address) { Array($0) }
+            guard bytes.count == 4,
+                  bytes != [0, 0, 0, 0],
+                  bytes[0] != 127,
+                  !(bytes[0] == 169 && bytes[1] == 254),
+                  !(224 ... 239).contains(bytes[0]),
+                  bytes != [255, 255, 255, 255]
+            else { return nil }
+            var output = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            guard inet_ntop(AF_INET, &address, &output, socklen_t(output.count)) != nil else {
+                return nil
+            }
+            return CanonicalAddress(
+                interface: row.interface, family: row.family,
+                host: String(cString: output), bytes: bytes)
+        case .ipv6:
+            var address = in6_addr()
+            guard unscoped.withCString({ inet_pton(AF_INET6, $0, &address) }) == 1 else {
+                return nil
+            }
+            let bytes = withUnsafeBytes(of: &address) { Array($0) }
+            guard bytes.count == 16,
+                  bytes.contains(where: { $0 != 0 }),
+                  !(bytes.dropLast().allSatisfy { $0 == 0 } && bytes.last == 1),
+                  !(bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80),
+                  bytes[0] != 0xff
+            else { return nil }
+            var output = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+            guard inet_ntop(AF_INET6, &address, &output, socklen_t(output.count)) != nil else {
+                return nil
+            }
+            return CanonicalAddress(
+                interface: row.interface, family: row.family,
+                host: String(cString: output), bytes: bytes)
+        }
+    }
+
+    private static func interfaceAddresses() -> [InterfaceAddress] {
+        #if canImport(Darwin) || canImport(Glibc)
         var head: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&head) == 0, let first = head else { return nil }
+        guard getifaddrs(&head) == 0, let first = head else { return [] }
         defer { freeifaddrs(head) }
 
-        var best: String?
+        var result: [InterfaceAddress] = []
         for ptr in sequence(first: first, next: { $0.pointee.ifa_next }) {
             let flags = Int32(ptr.pointee.ifa_flags)
-            guard flags & IFF_UP == IFF_UP, flags & IFF_LOOPBACK == 0 else { continue }
-            guard let addr = ptr.pointee.ifa_addr, addr.pointee.sa_family == sa_family_t(AF_INET)
+            guard flags & Int32(IFF_UP) == Int32(IFF_UP),
+                  flags & Int32(IFF_LOOPBACK) == 0,
+                  let address = ptr.pointee.ifa_addr
             else { continue }
-            let name = String(cString: ptr.pointee.ifa_name)
+
+            let family: Family
+            let length: socklen_t
+            switch Int32(address.pointee.sa_family) {
+            case AF_INET:
+                family = .ipv4
+                #if canImport(Darwin)
+                length = socklen_t(address.pointee.sa_len)
+                #else
+                length = socklen_t(MemoryLayout<sockaddr_in>.size)
+                #endif
+            case AF_INET6:
+                family = .ipv6
+                #if canImport(Darwin)
+                length = socklen_t(address.pointee.sa_len)
+                #else
+                length = socklen_t(MemoryLayout<sockaddr_in6>.size)
+                #endif
+            default:
+                continue
+            }
 
             var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
             guard getnameinfo(
-                addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count),
-                nil, 0, NI_NUMERICHOST) == 0 else { continue }
-            let ip = String(decoding: host.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }, as: UTF8.self)
-            if ip.hasPrefix("169.254.") { continue }  // link-local, not routable
-
-            if name.hasPrefix("en") { return ip }     // Wi‑Fi/Ethernet — take immediately
-            if best == nil { best = ip }              // otherwise remember a fallback
+                address, length, &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0
+            else { continue }
+            result.append(InterfaceAddress(
+                interface: String(cString: ptr.pointee.ifa_name),
+                family: family,
+                host: String(cString: host)))
         }
-        return best
+        return result
+        #else
+        return []
+        #endif
     }
 }
-#endif

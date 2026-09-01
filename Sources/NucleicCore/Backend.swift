@@ -1176,6 +1176,21 @@ enum NucleicApprovalPolicy {
     /// independently.
     static func requiresExplicitUserDecision(toolName: String, input: JSONValue) -> Bool {
         if requiresExplicitUserDecision(toolName: toolName) { return true }
+        if toolName == MCPApprovalServer.obsidianCommandToolName
+            || toolName == MCPApprovalServer.qualifiedObsidianCommandToolName
+        {
+            return input["action"]?.stringValue == ObsidianCommandAction.execute.rawValue
+        }
+        if toolName == MCPApprovalServer.obsidianPluginsToolName
+            || toolName == MCPApprovalServer.qualifiedObsidianPluginsToolName
+        {
+            return true
+        }
+        if toolName == MCPApprovalServer.obsidianDeleteToolName
+            || toolName == MCPApprovalServer.qualifiedObsidianDeleteToolName
+        {
+            return input["permanent"]?.boolValue == true
+        }
         // `CodexToolGate.classify` for the extraction only: it already knows every spelling of "run
         // this shell command" the four backends produce (`Bash`, `shell`, `local_shell`,
         // `unified_exec`, and text typed into a live shell via `write_stdin`) and every input shape
@@ -1270,6 +1285,12 @@ public struct RunSpec: Sendable {
     /// / `_get` / `_add` / `_edit` and routes them to this project's store; nil means the session has
     /// no project-backed knowledge graph and sees none of the four tools.
     public let knowledge: KnowledgeToolHandlers?
+    /// Obsidian vault bridge. Nil means no vault is configured for this session, so none of the
+    /// `obsidian_*` tools are exposed.
+    public let obsidian: ObsidianToolHandlers?
+    /// Delivers subscribed Obsidian vault events back into the session as fresh turns. Nil disables
+    /// `obsidian_watch` delivery even when the other vault tools are available.
+    public let obsidianEvents: MonitorEventSink?
     /// Structured pull-request review bridge. When present, the backend exposes
     /// `nucleic_pull_request_review` and routes it to this chat's pull request; nil means the chat
     /// was not opened for a pull request and never sees the tool.
@@ -1310,6 +1331,8 @@ public struct RunSpec: Sendable {
         orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
         meshMessaging: MeshMessagingHandlers? = nil,
         knowledge: KnowledgeToolHandlers? = nil,
+        obsidian: ObsidianToolHandlers? = nil,
+        obsidianEvents: MonitorEventSink? = nil,
         pullRequestReview: PullRequestReviewHandlers? = nil,
         monitorEventSink: MonitorEventSink? = nil,
         mcpConfigPath: URL? = nil,
@@ -1343,6 +1366,8 @@ public struct RunSpec: Sendable {
         self.orchestraAskSupervisorHandler = orchestraAskSupervisorHandler
         self.meshMessaging = meshMessaging
         self.knowledge = knowledge
+        self.obsidian = obsidian
+        self.obsidianEvents = obsidianEvents
         self.pullRequestReview = pullRequestReview
         self.monitorEventSink = monitorEventSink
         self.mcpConfigPath = mcpConfigPath
@@ -1413,6 +1438,11 @@ public struct ResumeSpec: Sendable {
     /// Project knowledge-graph bridge for this resumed turn, re-applied each turn (the CLI doesn't
     /// persist `--allowedTools` across `--resume`). See `RunSpec.knowledge`.
     public let knowledge: KnowledgeToolHandlers?
+    /// Obsidian vault bridge for this resumed turn. Nil means no configured vault and no
+    /// `obsidian_*` tools. See `RunSpec.obsidian`.
+    public let obsidian: ObsidianToolHandlers?
+    /// Obsidian watch event delivery for this resumed turn. See `RunSpec.obsidianEvents`.
+    public let obsidianEvents: MonitorEventSink?
     /// Structured pull-request review bridge for this resumed turn, re-applied each turn (the CLI
     /// doesn't persist `--allowedTools` across `--resume`). See `RunSpec.pullRequestReview`.
     public let pullRequestReview: PullRequestReviewHandlers?
@@ -1441,6 +1471,8 @@ public struct ResumeSpec: Sendable {
         orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
         meshMessaging: MeshMessagingHandlers? = nil,
         knowledge: KnowledgeToolHandlers? = nil,
+        obsidian: ObsidianToolHandlers? = nil,
+        obsidianEvents: MonitorEventSink? = nil,
         pullRequestReview: PullRequestReviewHandlers? = nil,
         monitorEventSink: MonitorEventSink? = nil,
         appendSystemPrompt: String? = nil
@@ -1471,6 +1503,8 @@ public struct ResumeSpec: Sendable {
         self.orchestraAskSupervisorHandler = orchestraAskSupervisorHandler
         self.meshMessaging = meshMessaging
         self.knowledge = knowledge
+        self.obsidian = obsidian
+        self.obsidianEvents = obsidianEvents
         self.pullRequestReview = pullRequestReview
         self.monitorEventSink = monitorEventSink
         self.appendSystemPrompt = appendSystemPrompt

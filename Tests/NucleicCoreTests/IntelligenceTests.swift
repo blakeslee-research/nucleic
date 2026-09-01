@@ -542,6 +542,50 @@ struct IntelligenceTests {
         #expect(!HeuristicTurnClassifier.isWaitingPosture("   \n "))
     }
 
+    @Test func preamblePostureCatchesAnnouncedButUnstartedWork() {
+        // The reported failure: the agent emits its opening line and yields the turn. Reads as
+        // `.completed` to the plain classifier, which is exactly why it needs its own screen.
+        let opener = "I'll start by reading the attached file to understand what's being asked."
+        #expect(HeuristicTurnClassifier.classify(opener) == .completed)
+        #expect(HeuristicTurnClassifier.isPreamblePosture(opener))
+        #expect(HeuristicTurnClassifier.isPreamblePosture("Let me check the failing test first."))
+        #expect(HeuristicTurnClassifier.isPreamblePosture("I'm going to look at the router."))
+        // Typographic apostrophes are folded, so a curly "I’ll" matches the ASCII markers — the
+        // same fold that keeps "I’ll wait for the build" a wait rather than a silent miss.
+        #expect(HeuristicTurnClassifier.isPreamblePosture("I\u{2019}ll open the crash log."))
+        #expect(HeuristicTurnClassifier.isWaitingPosture(
+            "I\u{2019}ll wait for the build and report back."))
+        // Acknowledging openers and list/emphasis decoration are stripped before the lead test.
+        #expect(HeuristicTurnClassifier.isPreamblePosture("Okay — first, let me read the config."))
+        #expect(HeuristicTurnClassifier.isPreamblePosture(
+            "Got it.\n\n- I'll trace the crash through the parser."))
+        // Only the *trailing* line is weighed, so an opener followed by a real answer is not a
+        // preamble — the agent got somewhere.
+        #expect(!HeuristicTurnClassifier.isPreamblePosture(
+            "Let me check.\nThe timeout is set in Config.swift:42."))
+        // A next-step aside after reported work isn't a lead-off announcement.
+        #expect(!HeuristicTurnClassifier.isPreamblePosture(
+            "The parser drops the final token; I'll note that in the issue."))
+        // Whole-word opener stripping: "so"/"then" must not eat the head of the next word.
+        #expect(!HeuristicTurnClassifier.isPreamblePosture("Something is off in the lexer."))
+        #expect(!HeuristicTurnClassifier.isPreamblePosture("Then the retry path takes over."))
+        // A deferred wait belongs to `isWaitingPosture`, and an ask to the user belongs to
+        // ordinary awaiting-input — neither should be claimed here (one nudge, one owner).
+        #expect(!HeuristicTurnClassifier.isPreamblePosture(
+            "I'll wait for the build to finish and report back."))
+        #expect(!HeuristicTurnClassifier.isPreamblePosture(
+            "Let me know which approach you'd prefer."))
+        // Past the length bound the reply is substantive, not an opening line.
+        #expect(!HeuristicTurnClassifier.isPreamblePosture(
+            String(repeating: "I traced the failure through the call stack. ", count: 20)
+            + "Let me tidy the comment wording."))
+        // Plain completions and empties.
+        #expect(!HeuristicTurnClassifier.isPreamblePosture(
+            "Fixed the login bug and added a regression test. All tests pass."))
+        #expect(!HeuristicTurnClassifier.isPreamblePosture("Done."))
+        #expect(!HeuristicTurnClassifier.isPreamblePosture("   \n "))
+    }
+
     @Test func completedRecapMergesDoneAndJustNowDropsNextAndHeadings() {
         let sectioned = """
             **Done:**

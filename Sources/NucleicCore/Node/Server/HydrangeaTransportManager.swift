@@ -10,6 +10,19 @@ struct HydrangeaLANListenerCandidate: Sendable {
     let listener: any SyncListener
     let assignedPort: @Sendable () -> UInt16?
     let localHost: @Sendable () -> String?
+    let injectedCandidates: (@Sendable (UInt16) -> [WireLANEndpoint])?
+
+    init(
+        listener: any SyncListener,
+        assignedPort: @escaping @Sendable () -> UInt16?,
+        localHost: @escaping @Sendable () -> String?,
+        injectedCandidates: (@Sendable (UInt16) -> [WireLANEndpoint])? = nil
+    ) {
+        self.listener = listener
+        self.assignedPort = assignedPort
+        self.localHost = localHost
+        self.injectedCandidates = injectedCandidates
+    }
 }
 
 struct HydrangeaTailnetListenerCandidate: Sendable {
@@ -78,6 +91,34 @@ struct HydrangeaRelayCandidate: Sendable {
     let access: RelayAccess
     let listener: RelayListener
     let initialFailure: String?
+    let mintMembership: @Sendable (String) async throws -> WireRelayMembership
+    let mintPairingMembership: @Sendable (String) async throws -> WireRelayMembership
+
+    init(
+        access: RelayAccess,
+        listener: RelayListener,
+        initialFailure: String?,
+        mintMembership: (@Sendable (String) async throws -> WireRelayMembership)? = nil,
+        mintPairingMembership: (@Sendable (String) async throws -> WireRelayMembership)? = nil
+    ) {
+        self.access = access
+        self.listener = listener
+        self.initialFailure = initialFailure
+        self.mintMembership = mintMembership ?? { deviceID in
+            try await access.mintMembership(deviceID: deviceID)
+        }
+        if let mintPairingMembership {
+            self.mintPairingMembership = mintPairingMembership
+        } else if let mintMembership {
+            // Existing test seams that replace minting continue to cover pairing without making
+            // a network call; production passes neither closure and therefore sends `purpose=pair`.
+            self.mintPairingMembership = mintMembership
+        } else {
+            self.mintPairingMembership = { deviceID in
+                try await access.mintMembership(deviceID: deviceID, purpose: .pair)
+            }
+        }
+    }
 }
 
 struct HydrangeaRelayFactory: Sendable {
@@ -227,6 +268,14 @@ private final class HydrangeaTransportRuntimeState: @unchecked Sendable {
 }
 
 final class HydrangeaTransportManager: @unchecked Sendable {
+    /// Pairing candidates are embedded in a QR code, so keep only the most preferred addresses.
+    /// Four covers common Wi-Fi/Ethernet dual-stack combinations without making the code dense.
+    static let pairingLANCandidateLimit = 4
+
+    /// Authenticated Hello/Welcome/addressUpdate messages are not constrained by QR density.
+    /// Match the rendezvous endpoint ceiling while still bounding persisted roster growth.
+    static let exchangedLANCandidateLimit = 16
+
     typealias StatusChanged = @Sendable (
         ListenerTransport,
         HydrangeaTransportState,
@@ -243,6 +292,11 @@ final class HydrangeaTransportManager: @unchecked Sendable {
     private let transportIndex: [Int: ListenerTransport]
     private let failureBox: HydrangeaTransportFailureBox
     private let runtimeState: HydrangeaTransportRuntimeState
+    private let relayMembershipMinter:
+        (@Sendable (String) async throws -> WireRelayMembership)?
+    private let relayPairingMembershipMinter:
+        (@Sendable (String) async throws -> WireRelayMembership)?
+    private let identity: DeviceIdentity
     private let relayAccess: RelayAccess?
     private let relayListener: RelayListener?
     private let lanCandidate: HydrangeaLANListenerCandidate?
@@ -251,6 +305,7 @@ final class HydrangeaTransportManager: @unchecked Sendable {
     private let tailnetStatusTask: Task<Void, Never>?
     private let retirementLock = NSLock()
     private var retired = false
+    private var rendezvousPublisher: HydrangeaRendezvousPublisher?
 
     private init(
         listener: any SyncListener,
@@ -261,7 +316,11 @@ final class HydrangeaTransportManager: @unchecked Sendable {
         transportIndex: [Int: ListenerTransport],
         failureBox: HydrangeaTransportFailureBox,
         runtimeState: HydrangeaTransportRuntimeState,
+        identity: DeviceIdentity,
         relayAccess: RelayAccess?,
+        relayMembershipMinter: (@Sendable (String) async throws -> WireRelayMembership)?,
+        relayPairingMembershipMinter:
+            (@Sendable (String) async throws -> WireRelayMembership)?,
         relayListener: RelayListener?,
         lanCandidate: HydrangeaLANListenerCandidate?,
         tailnetCandidate: HydrangeaTailnetListenerCandidate?,
@@ -276,7 +335,10 @@ final class HydrangeaTransportManager: @unchecked Sendable {
         self.transportIndex = transportIndex
         self.failureBox = failureBox
         self.runtimeState = runtimeState
+        self.identity = identity
         self.relayAccess = relayAccess
+        self.relayMembershipMinter = relayMembershipMinter
+        self.relayPairingMembershipMinter = relayPairingMembershipMinter
         self.relayListener = relayListener
         self.lanCandidate = lanCandidate
         self.tailnetCandidate = tailnetCandidate
@@ -411,7 +473,10 @@ final class HydrangeaTransportManager: @unchecked Sendable {
             transportIndex: transportIndex,
             failureBox: failureBox,
             runtimeState: runtimeState,
+            identity: identity,
             relayAccess: relayCandidate?.access,
+            relayMembershipMinter: relayCandidate?.mintMembership,
+            relayPairingMembershipMinter: relayCandidate?.mintPairingMembership,
             relayListener: relayCandidate?.listener,
             lanCandidate: lanCandidate,
             tailnetCandidate: tailnetCandidate,
@@ -433,6 +498,20 @@ final class HydrangeaTransportManager: @unchecked Sendable {
     }
 
     var committedLANPort: UInt16? { lanCandidate?.assignedPort() }
+
+    private func localLANCandidates(port: UInt16) -> [WireLANEndpoint] {
+        if let injectedCandidates = lanCandidate?.injectedCandidates {
+            return injectedCandidates(port)
+        }
+        #if canImport(Network)
+        let collected = LANAddress.candidates(port: port)
+        #else
+        let collected: [WireLANEndpoint] = []
+        #endif
+        return collected.isEmpty
+            ? lanCandidate?.localHost().map { [WireLANEndpoint(host: $0, port: port)] } ?? []
+            : collected
+    }
 
     func networkPathChanged() {
         relayListener?.networkPathChanged()
@@ -475,13 +554,17 @@ final class HydrangeaTransportManager: @unchecked Sendable {
     func localAddresses(identityHostID: String) async -> PeerAddresses? {
         let active = activeTransportsAfterStart
         let lanHint: String?
+        let lanCandidates: [WireLANEndpoint]?
         if active.contains(.lan),
-           let host = lanCandidate?.localHost(),
            let port = lanCandidate?.assignedPort() {
-            lanHint = "\(host):\(port)"
+            let candidates = Array(localLANCandidates(port: port)
+                .prefix(Self.exchangedLANCandidateLimit))
+            lanCandidates = candidates.isEmpty ? nil : candidates
+            lanHint = candidates.first?.legacyHint
             UserDefaults.standard.set(Int(port), forKey: "nucleic.sync.lanPort")
         } else {
             lanHint = nil
+            lanCandidates = nil
         }
         let tailnet = active.contains(.tailnet)
             ? await tailnetFactory.addresses().map { $0.ip4 ?? $0.ip6 } ?? nil
@@ -489,6 +572,7 @@ final class HydrangeaTransportManager: @unchecked Sendable {
         let relayRoomID = active.contains(.relay) ? identityHostID : nil
         let addresses = PeerAddresses(
             lanHint: lanHint,
+            lanCandidates: lanCandidates,
             tailnet: tailnet,
             relayRoomID: relayRoomID,
             updatedAt: Date())
@@ -497,24 +581,138 @@ final class HydrangeaTransportManager: @unchecked Sendable {
 
     func pairingHints(identityHostID: String) async -> HydrangeaPairingHints {
         let active = activeTransportsAfterStart
+        let states = runtimeState.snapshot()
+        let attempted = Set(states.keys)
+        var failures: [HydrangeaPairingHints.Failure] = []
+
+        let lanPort = active.contains(.lan) ? lanCandidate?.assignedPort() : nil
+        let lanCandidates = lanPort.map { port -> [WireLANEndpoint] in
+            // Preserve LANAddress's deterministic preference order and bound the QR payload.
+            Array(localLANCandidates(port: port).prefix(Self.pairingLANCandidateLimit))
+        }.flatMap { candidates in
+            let complete = candidates.filter { !$0.host.isEmpty && $0.port > 0 }
+            return complete.isEmpty ? nil : complete
+        }
+        if attempted.contains(.lan), lanCandidates == nil {
+            failures.append(.init(
+                transport: .lan,
+                reason: .absentLAN,
+                message: states[.lan]?.message ?? "no LAN address and port are available"))
+        }
         let tailnetAddresses = active.contains(.tailnet)
             ? await tailnetFactory.addresses()
             : nil
+        let tailnetHost = (tailnetAddresses?.ip4 ?? tailnetAddresses?.ip6)
+            .flatMap { $0.isEmpty ? nil : $0 }
+        let tailnetPort = active.contains(.tailnet) ? tailnetCandidate?.port : nil
+        if attempted.contains(.tailnet), tailnetHost == nil || tailnetPort == nil {
+            failures.append(.init(
+                transport: .tailnet,
+                reason: .absentTailnet,
+                message: states[.tailnet]?.message
+                    ?? "no Tailnet address and port are available"))
+        }
+
+        var relay: WireRelayMembership?
+        if attempted.contains(.relay) {
+            if let relayPairingMembershipMinter {
+                do {
+                    let minted = try await relayPairingMembershipMinter(
+                        "pair-" + UUID().uuidString.prefix(8).lowercased())
+                    if minted.roomID.isEmpty || minted.token.isEmpty {
+                        failures.append(.init(
+                            transport: .relay,
+                            reason: .incompleteRelay,
+                            message: "minted Relay membership is incomplete"))
+                    } else {
+                        relay = minted
+                    }
+                } catch {
+                    failures.append(.init(
+                        transport: .relay,
+                        reason: .relayMintFailed,
+                        message: error.localizedDescription))
+                }
+            } else {
+                failures.append(.init(
+                    transport: .relay,
+                    reason: .relayMintFailed,
+                    message: "relay membership minting is unavailable"))
+            }
+        }
         return HydrangeaPairingHints(
-            lanHost: active.contains(.lan) ? lanCandidate?.localHost() : nil,
-            lanPort: active.contains(.lan) ? lanCandidate?.assignedPort() : nil,
-            transport: active.contains(.tailnet) ? .tailnet : .lan,
-            tailnetHost: tailnetAddresses?.ip4 ?? tailnetAddresses?.ip6,
-            tailnetPort: active.contains(.tailnet) ? tailnetCandidate?.port : nil,
-            relay: active.contains(.relay)
-                ? await mintRelayMembership(
-                    deviceID: "pair-" + UUID().uuidString.prefix(8).lowercased())
-                : nil)
+            attemptedTransports: attempted,
+            lanHost: lanCandidates?.first?.host,
+            lanPort: lanCandidates?.first?.port,
+            lanCandidates: lanCandidates,
+            transport: tailnetHost != nil && tailnetPort != nil
+                ? .tailnet
+                : (lanCandidates == nil ? nil : .lan),
+            tailnetHost: tailnetHost,
+            tailnetPort: tailnetPort,
+            relay: relay,
+            failures: failures)
     }
 
     func mintRelayMembership(deviceID: String) async -> WireRelayMembership? {
-        guard let relayAccess else { return nil }
-        return try? await relayAccess.mintMembership(deviceID: deviceID)
+        guard let relayMembershipMinter else { return nil }
+        return try? await relayMembershipMinter(deviceID)
+    }
+
+    /// Start publication only after the owning node has committed this server generation.
+    func startRendezvousPublisher(
+        diagnostic: @escaping HydrangeaRendezvousPublisher.Diagnostic
+    ) async {
+        guard rendezvousPublisher == nil, let relayAccess else { return }
+        let publisher = HydrangeaRendezvousPublisher(
+            identity: identity,
+            endpointProvider: { [weak self] in
+                await self?.rendezvousEndpoints() ?? []
+            },
+            publish: { envelope in
+                try await relayAccess.publishRendezvous(envelope)
+            },
+            delete: {
+                try await relayAccess.deleteRendezvous()
+            },
+            diagnostic: diagnostic)
+        rendezvousPublisher = publisher
+        await publisher.start()
+    }
+
+    func publishRendezvousNow() async {
+        await rendezvousPublisher?.publishNow()
+    }
+
+    func revokeRelayMembership(deviceID: String) async throws {
+        try await relayAccess?.revokeMembership(deviceID: deviceID)
+    }
+
+    private func rendezvousEndpoints() async -> [HydrangeaRendezvousEndpoint] {
+        let active = activeTransportsAfterStart
+        var result: [HydrangeaRendezvousEndpoint] = []
+        if active.contains(.lan), let port = lanCandidate?.assignedPort() {
+            #if canImport(Network)
+            let collected = LANAddress.candidates(port: port)
+            #else
+            let collected: [WireLANEndpoint] = []
+            #endif
+            let candidates = collected.isEmpty
+                ? lanCandidate?.localHost().map { [WireLANEndpoint(host: $0, port: port)] } ?? []
+                : collected
+            result.append(contentsOf: candidates.map {
+                HydrangeaRendezvousEndpoint(kind: "lan", host: $0.host, port: $0.port)
+            })
+        }
+        if active.contains(.tailnet), let port = tailnetCandidate?.port,
+           let addresses = await tailnetFactory.addresses()
+        {
+            for host in [addresses.ip4, addresses.ip6].compactMap({ $0 }) where !host.isEmpty {
+                result.append(HydrangeaRendezvousEndpoint(
+                    kind: "tailnet", host: host, port: port))
+            }
+        }
+        return HydrangeaRendezvousRecord.normalizedEndpoints(result)
     }
 
     // With no started host, abandon owns exactly one stop of every child listener.
@@ -526,6 +724,8 @@ final class HydrangeaTransportManager: @unchecked Sendable {
     private func retire(stopListener: Bool) async {
         guard claimRetirement() else { return }
         tailnetStatusTask?.cancel()
+        await rendezvousPublisher?.stopAndDelete()
+        rendezvousPublisher = nil
         if stopListener { listener.stop() }
         if tailnetCandidate != nil { await tailnetFactory.stop() }
     }

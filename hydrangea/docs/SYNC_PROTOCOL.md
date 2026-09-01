@@ -69,6 +69,45 @@ a dumb pipe and LAN gets the same guarantees. Swapping transports never touches 
 - Works only when co-located. No server to run. This was the entire v1 networking story; it is
   now one of three transports (`SyncTransportHint` — `lan`, `tailnet`, `relay`, plus the runtime
   `direct` state; `Sync/SyncTransportHint.swift`).
+- **Bonjour matching is fingerprint-only.** A browsed service is a candidate only when its TXT
+  `fp` key is present, is canonical lowercase hex, and equals the expected host fingerprint
+  byte-for-byte. The user-controlled instance name is never an identity hint. TXT also carries
+  `v` (the advertised protocol version). Every matching instance is kept — a multihomed host
+  legitimately advertises several — and duplicates collapse in the planner (§3.0).
+- **Listener port is channel-scoped and stable.** The listener binds, in order: the
+  compiled-in per-channel port (43760 stable, 43761 RC, 43762 beta, 43763 canary, 43764
+  otherwise — Tailnet's 43753 is deliberately outside the range), then the port persisted from
+  the previous launch, then an ephemeral port. Whatever it actually got is what is advertised
+  and persisted. A stable port is what lets a routed endpoint survive a relaunch when mDNS
+  cannot repair it from another VLAN.
+- **A host advertises every usable address, not just the primary one.** See `lanCandidates` in
+  §3.5.
+
+### 3.0 Candidate ordering
+
+One policy orders candidates for **both** initial pairing and managed reconnect
+(`Sync/PeerConnectionCandidatePlanner.swift`, twinned in `HydrangeaMesh`). Neither path encodes
+its own order.
+
+1. fingerprint-matched **live** Direct (LAN) discovery — Bonjour, routed DNS-SD (§3.1b), and
+   Hydrangea rendezvous (§3.4);
+2. **explicit or persisted** Direct (LAN) endpoints — from the pairing payload or the
+   paired-device record;
+3. Tailnet;
+4. Relay.
+
+The comparator is a deterministic total order — source rank, then transport-kind rank
+(`bonjour`, `lan`, `tailnet`, `relay`), then a case-folded canonical address, then port, then
+the original spelling — so ordering does not vary with the host's system path preference.
+Canonicalization lowercases, strips IPv6 brackets, and strips a trailing root dot; an identical
+normalized host/port is dialed exactly once even when discovery and persistence both offered it,
+and the earlier (live, or better-transport) entry wins. Live discovery input is filtered to LAN
+and Tailnet, so a discovery source cannot promote a Relay membership.
+
+Per-candidate bounds are 8 s connect, 130 s pairing handshake, 10 s reconnect handshake. A
+candidate that cannot connect or authenticate falls through to the next; a **sealed host decline
+or a channel mismatch is terminal for the whole ceremony** and is not retried on another
+transport. The per-endpoint v2→v1 protocol retry happens inside a single candidate's attempt.
 
 ### 3.1a Tailnet
 
@@ -76,6 +115,64 @@ a dumb pipe and LAN gets the same guarantees. Swapping transports never touches 
   tailnet IP — so it works from anywhere the tailnet reaches, with no relay in the path.
 - Dialed as a `PeerEndpoint.tailnet(host:port:)` candidate alongside `.lan`, `.bonjour`, and
   `.relay` (`Sync/PeerDialer.swift`); a pairing QR can name it as its transport hint.
+
+### 3.1b Wide-area (unicast) DNS-SD
+
+mDNS does not cross a subnet or VLAN without a reflector. A second Direct (LAN) discovery source
+queries **configured unicast domains** for the same `_nucleic._tcp` service
+(`Sync/WideAreaDiscovery.swift`).
+
+- **Off by default.** `nucleic.sync.discoveryDomainMode` (env
+  `NUCLEIC_SYNC_DISCOVERY_DOMAIN_MODE`) is `off` or `manual`; domains come from
+  `nucleic.sync.discoveryDomains` (env `NUCLEIC_SYNC_DISCOVERY_DOMAINS`) as an ordered list, and
+  domain order is source priority. Domains are normalized before use: empty names, `local`
+  (that is mDNS, already covered by §3.1), names with empty labels, and names over 253 bytes are
+  rejected, and one root dot is appended. Automatic derivation of a search domain from the
+  current network is deliberately not implemented — a machine that queries whatever domain a
+  network hands it advertises which host fingerprint it is hunting for.
+- **Aggregation is bounded.** Sources are queried through one aggregator with a 1.5 s per-source
+  deadline, first-win dedup, and a hard cap of four candidates, so a slow or hostile source
+  cannot stall a dial or enumerate a long dial list.
+- **Per-domain health** is reported as `looking`, `dnsError`, `noRecords`, or `servicesFound(n)`,
+  which is what lets diagnostics separate "no routed candidate discovered" from "candidate
+  discovered but refused."
+- **Non-goal: self-registration.** Nucleic does not perform dynamic DNS updates and has no plan
+  to. An administrator authors a static zone.
+
+**Zone recipe.** For discovery domain `example.com.`, host fingerprint
+`ab12cd34ef567890` (the 16-hex, 64-bit `DeviceIdentity` fingerprint), listener `mac1.example.com`
+port 43760:
+
+```dns
+; Service enumeration: one PTR per advertised host.
+_nucleic._tcp.example.com.                     PTR  ab12cd34ef567890._nucleic._tcp.example.com.
+
+; Where it listens. Priority/weight are unused; port must match the listener's advertised port.
+ab12cd34ef567890._nucleic._tcp.example.com.    SRV  0 0 43760 mac1.example.com.
+
+; Identity + protocol version. `fp` MUST be the canonical lowercase-hex fingerprint;
+; `v` mirrors SyncProtocol.defaultOutboundVersion (1 today) and is informational — clients
+; match on `fp` alone and negotiate the dialect in the handshake.
+ab12cd34ef567890._nucleic._tcp.example.com.    TXT  "fp=ab12cd34ef567890" "v=1"
+
+; Stable A/AAAA for the SRV target.
+mac1.example.com.                              A    198.51.100.24
+```
+
+By convention the **instance label is the fingerprint**, which keeps records self-describing and
+collision-free — but the label is cosmetic: clients match on `fp` alone, so a label that lies is
+simply ignored rather than trusted.
+
+Administrator prerequisites, all of which must hold or the record is worse than useless:
+
+1. **A stable listener port**, so the SRV port stays correct across relaunches — that is what the
+   channel-scoped port in §3.1 is for.
+2. **A stable address** for the SRV target, via DHCP reservation or a static assignment.
+3. **Routing and firewall policy** that actually permits the advertised port between the two
+   subnets. A reachable record over a blocked path just means the planner spends its 8 s connect
+   budget before moving to Tailnet.
+4. Records are hints only. A stale, wrong, or hostile record fails Noise against the pinned
+   static key and falls through; it can waste time, never trust.
 
 ### 3.2 Relay (Cloudflare — deployed)
 
@@ -89,11 +186,25 @@ verification `src/relayToken.ts`, enrollment `src/relayEnroll.ts`.
   sees only `roomID`, frame sizes, and timing.
 - Relay admission: a short-lived `relayToken` (issued at pairing, rotatable) gates who may
   occupy a room, so strangers can't squat or flood. It authorizes routing, not content.
-- Selection: when Relay is enabled, the client connects there first to establish a dependable
-  session immediately. It then checks LAN and switches when the authenticated peer is local;
-  otherwise it attempts the §3.3 STUN/direct upgrade and remains on Relay if punching fails.
-  Without Relay admission, LAN and tailnet remain the ordinary direct candidates. The host
-  registers with the relay whenever reachable.
+- Selection: **Relay is the last bootstrap candidate, not the first.** Both pairing and managed
+  reconnect dial in the §3.0 order — live Direct (LAN), then explicit/persisted Direct (LAN),
+  then Tailnet, then Relay — so a Relay session is what you get when no direct path answered
+  within its bounds. Once a Relay session is live it behaves as before: it checks LAN and
+  switches when the authenticated peer is local, otherwise it attempts the §3.3 STUN/direct
+  upgrade and remains on Relay if punching fails. One carve-out preserves the old behavior's
+  benefit without its cost: if a LAN probe succeeded on the *preceding* Relay session, that
+  proven endpoint is tried once ahead of Relay on the next reconnect, and Relay is the next
+  candidate if its authenticated session fails. Without Relay admission, LAN and tailnet remain
+  the ordinary direct candidates. The host registers with the relay whenever reachable.
+- Revocation is **room-scoped**: the denylist key is `revoked:<roomID>:<deviceID>`, with the
+  legacy global `revoked:<deviceID>` form still honored on read. A host revokes members of its
+  own room with `POST /v1/relay/revoke`, authenticated by its proof-of-possession bearer for
+  that room; entries carry the membership TTL and expire rather than accumulating. Unpairing,
+  roster tombstoning, device removal, and leaving the mesh all invoke it best-effort — a failed
+  revoke is a diagnostic, never a reason to abort the local removal.
+- A membership minted **for a pairing window** carries `purpose: "pair"` and a 600-second TTL,
+  against 90 days for an ordinary membership. A leaked join code buys ten minutes of relay
+  reachability, and the purpose tag keeps a pairing token from being mistaken for a durable one.
 
 ### 3.3 Direct upgrade (Hydrangea direct)
 
@@ -130,6 +241,105 @@ preferred, relay fallback), and the relay only brokers the first seconds of a se
   the upgrade (Durable Object hibernation makes it ≈free) for instant failback.
 - **Scope.** Only relay sessions upgrade (LAN/tailnet are already free and direct). The status
   chip reads `Connected · Direct` while frames bypass the relay, and reverts on failback.
+
+### 3.4 Hydrangea rendezvous (signed direct-endpoint records)
+
+A third Direct (LAN) discovery source, for peers that share a relay room but no DNS and no
+broadcast domain. A host publishes a short-lived, identity-signed list of its direct endpoints;
+an admitted client fetches it and dials those endpoints **before** opening a Relay data
+connection. `Sync/HydrangeaRendezvous.swift`, `Sync/HydrangeaRendezvousRuntime.swift`,
+`cloud/nucleic-edge/src/rendezvous.ts`.
+
+**Storage and API.** Records live in the host's existing relay Room Durable Object — no new
+service and no new trust boundary:
+
+| Method | Path | Authorization |
+| --- | --- | --- |
+| `PUT` | `/v1/relay/rendezvous/<hostID>` | The host's proof-of-possession bearer for its own room |
+| `GET` | `/v1/relay/rendezvous/<hostID>` | A membership token **for that exact room** |
+| `DELETE` | `/v1/relay/rendezvous/<hostID>` | The host's proof-of-possession bearer |
+
+`<hostID>` is the 64-character lowercase hex SHA-256 of the host's static key. The readership is
+therefore exactly the set already admitted to talk to that host through Relay. Responses are
+`cache-control: private, no-store`.
+
+**Envelope.** The body is a small JSON envelope whose `record` is opaque to the relay:
+
+```json
+{
+  "record":    "<base64url of the canonical-CBOR record>",
+  "signature": "<base64url of 64-byte Ed25519 signature>",
+  "hostID":    "<64-hex>",
+  "generationID": 1234567890,
+  "sequence": 7,
+  "expiresAtMilliseconds": 1756500000000
+}
+```
+
+The outer fields are routing/indexing copies; a client that finds them disagreeing with the
+signed record rejects the envelope (`envelopeMismatch`). The record itself carries `version` (1),
+`hostID`, `signingPublicKey`, `generationID`, `sequence`, `issuedAtMilliseconds`,
+`expiresAtMilliseconds`, and up to **16** endpoints of the form `{kind, host, port}` where
+`kind` is `lan` or `tailnet`. Encoded size is capped at **4096 bytes**.
+
+**Signing.** Ed25519 over the domain-separated context — the literal
+`nucleic-rendezvous-record-v1` followed by a `0x00` byte — with the record serialized as
+**deterministic CBOR (wire dialect v1)**. A client re-encodes what it decoded and rejects a
+record that does not round-trip (`nonCanonicalRecord`), so signature validity cannot be smuggled
+past a non-canonical encoding. Verification also enforces: the signing key equals the key the
+client has **pinned** for that host, the record's `hostID` equals the one requested, lifetime is
+at most **120 s**, issuance is at most **30 s** in the future, the record is not expired, and the
+sequence has not already been accepted for that `generationID`.
+
+**Publication.** The publisher chooses a random `generationID` at start, publishes immediately,
+and renews at ~60 s with ±5 s jitter (half the record TTL). `sequence` increments per publish; a
+`staleSequence` response is retried exactly once. With no direct endpoints to advertise the
+publisher deletes its record rather than publishing an empty one. Every error stays in
+diagnostics.
+
+**Trust.** Fetched endpoints are **routing hints only**: they are dialed like any other
+candidate, they must complete Noise against the already-pinned static key, they are never
+persisted into the paired-device record, and they are never pinned before Noise. Every failure —
+no record, expired, bad signature, replayed sequence, relay error — is soft: the client caches a
+15-second negative result and continues down the §3.0 list. A rendezvous outage degrades exactly
+to the pre-rendezvous behavior.
+
+### 3.5 Additive endpoint vocabulary and legacy decode rules
+
+Two fields were added in this generation of the vocabulary (this is independent of the
+`HydrangeaWireDialect` v1/v2 negotiation in §9 — these fields ride either dialect). Both are
+optional, both are decoded with `decodeIfPresent` everywhere they appear, and neither changes an
+existing field's meaning — an older peer decodes a newer message successfully and simply does not
+see them.
+
+**`lanCandidates: [WireLANEndpoint]?`** — on `PairingPayload` and `PeerAddresses`. Each entry is
+`{host, port}` where `host` is an IPv4 literal, a canonicalized IPv6 literal, or a DNS name.
+A host advertises every usable listener-bound address rather than only its primary IPv4:
+unspecified, loopback, link-local, multicast, and broadcast addresses are excluded; private,
+ULA, and global addresses are kept; IPv6 is canonicalized and any `%scope` suffix stripped. Order
+is total and platform-independent — interface class (`en*`, then `bridge*`, then the rest),
+interface name, address family (IPv4 first), then the numeric address bytes.
+
+Legacy decode rules:
+
+- `lanHost` / `lanPort` on `PairingPayload`, and `lanHint` on `PeerAddresses`, remain populated —
+  derived from the **first** candidate (`lanCandidates?.first`, and
+  `lanCandidates?.first?.legacyHint` for the hint). The collector's deterministic order is what
+  makes "first" a meaningful, reproducible choice.
+- A decoder that has never heard of `lanCandidates` reads the legacy pair and behaves as before.
+- `PeerAddresses.merged(with:)` overlays field by field, `lanCandidates` included
+  (`incoming.lanCandidates ?? lanCandidates`). A `Welcome` that omits the field does **not**
+  erase what the pairing payload supplied.
+
+**`hostSigningPublicKey` / `signingPublicKey: Data?`** — the Ed25519 identity signing key used to
+verify §3.4 records, carried additively on `PairingPayload`, `Hello`, `HostInfo`, `MeshMember`,
+and the persisted `PairedDevice`. Absent means "no rendezvous capability," never an error. The
+merge rule is `existing.signingPublicKey ?? introduced`: an authenticated introducer may **fill**
+a pin that is missing, but **gossip can never rotate a key already learned through pairing or
+Noise** — a genuine rotation needs a fresh scan, exactly as a static-key rotation does.
+
+Unknown future transports still produce `unsupportedTransport` rather than a decode failure, and
+the v2→v1 per-endpoint protocol retry is unchanged.
 
 ---
 

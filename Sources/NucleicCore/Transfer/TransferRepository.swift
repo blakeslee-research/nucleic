@@ -100,9 +100,20 @@ public actor GitHydrangeaTransferRepository: HydrangeaTransferRepository {
         try FileManager.default.createDirectory(
             at: request.destinationURL.deletingLastPathComponent(),
             withIntermediateDirectories: true)
-        var arguments = ["bundle", "create", request.destinationURL.path, request.branch]
-        arguments.append(contentsOf: request.haveSHAs.map { "^\($0)" })
-        let first = try await git.run(arguments, in: request.projectRoot.path)
+        // The rev list goes in on **stdin**, not argv: one `^sha` per already-present base commit
+        // is a set sized by the destination's history, and past the argv ceiling `NSTask` aborts
+        // the process instead of failing the call (``maxSpawnArguments``). Unlike a pathspec list
+        // this can't be batched — the whole negative set defines the ONE bundle's contents — and
+        // `bundle create` forwards its rev arguments to `rev-list`, which reads `--stdin`.
+        let revList = ([request.branch] + request.haveSHAs.map { "^\($0)" })
+            .joined(separator: "\n") + "\n"
+        let revFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nucleic-bundle-revs-\(UUID().uuidString)")
+        try Data(revList.utf8).write(to: revFile)
+        defer { try? FileManager.default.removeItem(at: revFile) }
+        let first = try await git.runRedirected(
+            ["bundle", "create", request.destinationURL.path, "--stdin"],
+            in: request.projectRoot.path, stdinFile: revFile)
         if !first.ok, !request.haveSHAs.isEmpty {
             try? FileManager.default.removeItem(at: request.destinationURL)
             _ = try await git.checked(

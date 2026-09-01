@@ -184,19 +184,29 @@ extension AppStore {
                 hydrangeaNodePairingWindowID = window?.id
                 pairingQR = window?.qrString
             case .inboundPairingRequested(let request):
-                hydrangeaInboundPairingRequestID = request.requestID
-                pendingMacPairRequest = MacPairRequest(
-                    deviceID: request.deviceID, label: request.label)
+                guard !retiredMacPairRequestIDs.contains(request.requestID) else { break }
+                if macPairApprovalState.request?.requestID == request.requestID { break }
+                guard case .closed = macPairApprovalState else { break }
+                let projected = MacPairRequest(
+                    requestID: request.requestID,
+                    deviceID: request.deviceID,
+                    label: request.label,
+                    staticPublicKey: request.staticPublicKey)
+                macPairApprovalState = .awaiting(projected)
+                pendingMacPairRequest = projected
                 broadcast(.macPairRequested(WireMacPairRequest(
-                    deviceID: request.deviceID, label: request.label)))
+                    deviceID: request.deviceID,
+                    label: request.label,
+                    requestID: request.requestID)))
             case .inboundPairingClosed(let requestID, let reason):
-                guard hydrangeaInboundPairingRequestID == requestID else { break }
-                if let pendingMacPairRequest {
-                    broadcast(.macPairResolved(
-                        deviceID: pendingMacPairRequest.deviceID,
-                        approved: reason == .approved))
-                }
-                hydrangeaInboundPairingRequestID = nil
+                retireMacPairRequestID(requestID)
+                guard let request = macPairApprovalState.request,
+                      request.requestID == requestID
+                else { break }
+                broadcast(.macPairResolved(
+                    deviceID: request.deviceID,
+                    approved: reason == .approved))
+                macPairApprovalState = .closed
                 pendingMacPairRequest = nil
             case .pairedDevicesChanged(let devices):
                 pairedDevices = devices.map(PairedDevice.init)

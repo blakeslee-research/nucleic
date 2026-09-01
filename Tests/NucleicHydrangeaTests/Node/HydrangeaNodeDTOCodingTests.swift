@@ -119,9 +119,17 @@ struct HydrangeaNodeDTOCodingTests {
                 requestID: requestID,
                 deviceID: "device-1",
                 label: "Travel Mac",
+                staticPublicKey: Data([1, 2, 3]),
                 requestedAt: instant,
                 deadline: instant.addingTimeInterval(60)),
-            pinned: #"{"deadline":"2024-01-02T03:05:05Z","deviceID":"device-1","label":"Travel Mac","requestID":"11111111-2222-3333-4444-555555555555","requestedAt":"2024-01-02T03:04:05Z"}"#)
+            pinned: #"{"deadline":"2024-01-02T03:05:05Z","deviceID":"device-1","label":"Travel Mac","requestID":"11111111-2222-3333-4444-555555555555","requestedAt":"2024-01-02T03:04:05Z","staticPublicKey":"AQID"}"#)
+
+        let legacyRequestJSON = #"{"deadline":"2024-01-02T03:05:05Z","deviceID":"device-1","label":"Travel Mac","requestID":"11111111-2222-3333-4444-555555555555","requestedAt":"2024-01-02T03:04:05Z"}"#
+        let legacyDecoder = JSONDecoder()
+        legacyDecoder.dateDecodingStrategy = .iso8601
+        #expect(try legacyDecoder.decode(
+            HydrangeaInboundPairingRequest.self,
+            from: Data(legacyRequestJSON.utf8)).staticPublicKey == nil)
 
         try expectCoding(
             HydrangeaInboundPairingResponse(requestID: requestID, approved: true),

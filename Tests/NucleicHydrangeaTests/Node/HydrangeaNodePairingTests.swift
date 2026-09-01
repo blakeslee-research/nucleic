@@ -89,17 +89,31 @@ struct HydrangeaNodePairingTests {
         await node.respondToInboundPairing(HydrangeaInboundPairingResponse(
             requestID: oldRequest.requestID,
             approved: true))
+        let currentBridge = runtime.bridge(generation: 2)
+        // A bridge from the old generation cannot resolve a current request, even with its ID.
         await oldBridge.respondToMacPairing(
             deviceID: freshDevice.deviceID,
+            requestID: freshRequest.requestID,
+            approve: true)
+        // Legacy phones have no request ID and fail closed. A delayed answer for the prior
+        // attempt also cannot resolve a newer attempt by the same device.
+        await currentBridge.respondToMacPairing(
+            deviceID: freshDevice.deviceID,
+            requestID: nil,
+            approve: true)
+        await currentBridge.respondToMacPairing(
+            deviceID: freshDevice.deviceID,
+            requestID: oldRequest.requestID,
             approve: true)
 
         #expect(await node.pendingInboundPairing?.request.requestID == freshRequest.requestID)
         #expect(await generationTwoStore.recordedUpserts() == 0)
         #expect(await runtime.store(generation: 1).recordedUpserts() == 0)
 
-        await node.respondToInboundPairing(HydrangeaInboundPairingResponse(
+        await currentBridge.respondToMacPairing(
+            deviceID: freshDevice.deviceID,
             requestID: freshRequest.requestID,
-            approved: true))
+            approve: true)
 
         #expect(await freshConfirmation.value == true)
         #expect(await generationTwoStore.recordedUpserts() == 1)

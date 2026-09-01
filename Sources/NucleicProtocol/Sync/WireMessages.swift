@@ -54,6 +54,8 @@ public struct Hello: Sendable, Codable, Equatable {
     public let protocolVersion: Int
     public let deviceID: String
     public let deviceLabel: String
+    /// This device's Ed25519 key, learned only inside the authenticated Noise channel.
+    public let signingPublicKey: Data?
     public let scopeClaim: DeviceScope
     /// APNs token for background wake (SYNC §6); nil until push ships (M5).
     public let pushToken: String?
@@ -82,6 +84,7 @@ public struct Hello: Sendable, Codable, Equatable {
     public init(
         protocolVersion: Int = SyncProtocol.version,
         deviceID: String, deviceLabel: String,
+        signingPublicKey: Data? = nil,
         scopeClaim: DeviceScope = .approve, pushToken: String? = nil,
         pushTopic: String? = nil,
         channel: ReleaseChannel? = nil,
@@ -91,6 +94,7 @@ public struct Hello: Sendable, Codable, Equatable {
         self.protocolVersion = protocolVersion
         self.deviceID = deviceID
         self.deviceLabel = deviceLabel
+        self.signingPublicKey = signingPublicKey
         self.scopeClaim = scopeClaim
         self.pushToken = pushToken
         self.pushTopic = pushTopic
@@ -101,7 +105,8 @@ public struct Hello: Sendable, Codable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case protocolVersion, deviceID, deviceLabel, scopeClaim, pushToken, pushTopic, channel
+        case protocolVersion, deviceID, deviceLabel, signingPublicKey
+        case scopeClaim, pushToken, pushTopic, channel
         case deviceKind, clientCaps, addresses
     }
 
@@ -110,6 +115,7 @@ public struct Hello: Sendable, Codable, Equatable {
         self.protocolVersion = try c.decode(Int.self, forKey: .protocolVersion)
         self.deviceID = try c.decode(String.self, forKey: .deviceID)
         self.deviceLabel = try c.decode(String.self, forKey: .deviceLabel)
+        self.signingPublicKey = try c.decodeIfPresent(Data.self, forKey: .signingPublicKey)
         self.scopeClaim = try c.decode(DeviceScope.self, forKey: .scopeClaim)
         self.pushToken = try c.decodeIfPresent(String.self, forKey: .pushToken)
         self.pushTopic = try c.decodeIfPresent(String.self, forKey: .pushTopic)
@@ -128,10 +134,13 @@ public struct Hello: Sendable, Codable, Equatable {
 public struct HostInfo: Sendable, Codable, Equatable {
     public let hostID: String
     public let hostName: String
+    /// The host's Ed25519 key, authenticated by the Noise session carrying this welcome.
+    public let signingPublicKey: Data?
 
-    public init(hostID: String, hostName: String) {
+    public init(hostID: String, hostName: String, signingPublicKey: Data? = nil) {
         self.hostID = hostID
         self.hostName = hostName
+        self.signingPublicKey = signingPublicKey
     }
 }
 
@@ -511,15 +520,19 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
 
 /// A Mac mid-pairing awaiting the user's allow/deny (mesh P4), forwarded to a control-scope client
 /// so the pairing can be approved from the phone that relayed the join code — not only on the
-/// accepting Mac's own screen (`HostMsg.macPairRequested`). `deviceID` keys the response
-/// (`ClientMsg.respondMacPair`) and the withdrawal (`HostMsg.macPairResolved`).
+/// accepting Mac's own screen (`HostMsg.macPairRequested`). `requestID` keys the response
+/// (`ClientMsg.respondMacPair`); `deviceID` identifies the joining Mac and keys the legacy
+/// withdrawal (`HostMsg.macPairResolved`).
 public struct WireMacPairRequest: Sendable, Codable, Equatable {
     public let deviceID: String
     public let label: String
+    /// Correlates the phone's answer to this exact attempt. Nil only when decoding an older host.
+    public let requestID: UUID?
 
-    public init(deviceID: String, label: String) {
+    public init(deviceID: String, label: String, requestID: UUID? = nil) {
         self.deviceID = deviceID
         self.label = label
+        self.requestID = requestID
     }
 }
 
@@ -985,8 +998,12 @@ public struct WireError: Sendable, Codable, Equatable, Error {
         case backpressure        // host overloaded; client should back off
         case protocolVersion     // version mismatch; client must upgrade
         case channelMismatch     // remote/host built from incompatible release channels
+        case pairingBusy         // accepting host is still deciding another pairing request
         case malformed           // undecodable frame
     }
+
+    public static let pairingBusyMessage =
+        "the host is still deciding about another pairing request"
 
     public let code: Code
     public let message: String

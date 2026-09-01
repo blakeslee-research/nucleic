@@ -464,8 +464,9 @@ import HydrangeaProtocol
         try await host.start(listener: OneShotListener(serverCh))
         let payload = await host.beginPairing()
 
+        let clientIdentity = DeviceIdentity()
         let client = SyncClient(
-            channel: clientCh, identity: DeviceIdentity(), hostStaticKey: payload.hostStaticKey,
+            channel: clientCh, identity: clientIdentity, hostStaticKey: payload.hostStaticKey,
             mode: .pair(secret: payload.pairingSecret), deviceID: "mac-b", deviceLabel: "Work Mac",
             scopeClaim: .control, deviceKind: PeerKind.mac.rawValue,
             clientCaps: WireClientCapabilities(mesh: 1, canHost: true, canRunAgents: true))
@@ -481,6 +482,7 @@ import HydrangeaProtocol
         #expect(await store.all().isEmpty)
         let asked = await bridge.macPairingRequests
         #expect(asked.first?.deviceID == "mac-b")
+        #expect(asked.first?.staticPublicKey == clientIdentity.staticPublicKey)
         await host.stop()
     }
 

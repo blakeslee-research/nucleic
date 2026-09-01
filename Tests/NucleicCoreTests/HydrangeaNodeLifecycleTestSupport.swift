@@ -546,6 +546,7 @@ final class AppHydrangeaNodeRuntime: @unchecked Sendable {
     private var durabilityRuntime: AppNodeDurabilityRuntime?
     private var durabilityFactoryMakes = 0
     private var identityWasReset = false
+    private let lanSucceeds: Bool
 
     init(
         durabilityTickGate: AppNodeSuspensionGate? = nil,
@@ -558,6 +559,7 @@ final class AppHydrangeaNodeRuntime: @unchecked Sendable {
         self.durabilityObserveGate = durabilityObserveGate
         self.durabilityEmittedHead = durabilityEmittedHead
         self.durabilityRemoteLockAuthority = durabilityRemoteLockAuthority
+        self.lanSucceeds = lanSucceeds
         self.lanListener = AppLifecycleListener(
             mode: lanSucceeds ? .succeeds : .fails("port unavailable"))
     }
@@ -576,12 +578,24 @@ final class AppHydrangeaNodeRuntime: @unchecked Sendable {
         dependencies.pairedStoreFactory = HydrangeaPairedStoreFactory(
             makeStore: { [pairedStore] _ in pairedStore },
             resetStore: { _, _ in })
+        let assignedLANPort: @Sendable () -> UInt16?
+        let injectedLANCandidates: (@Sendable (UInt16) -> [WireLANEndpoint])?
+        if lanSucceeds {
+            assignedLANPort = { 43_763 }
+            injectedLANCandidates = { port in
+                [WireLANEndpoint(host: "127.0.0.1", port: port)]
+            }
+        } else {
+            assignedLANPort = { nil }
+            injectedLANCandidates = nil
+        }
         dependencies.listenerFactory = HydrangeaListenerFactory(
-            makeLANListener: { [lanListener] _ in
+            makeLANListener: { [lanListener, assignedLANPort, injectedLANCandidates] _ in
                 HydrangeaLANListenerCandidate(
                     listener: lanListener,
-                    assignedPort: { nil },
-                    localHost: { nil })
+                    assignedPort: assignedLANPort,
+                    localHost: { nil },
+                    injectedCandidates: injectedLANCandidates)
             },
             makeComposite: live.listenerFactory.makeComposite)
 
@@ -648,9 +662,16 @@ final class AppHydrangeaNodeRuntime: @unchecked Sendable {
         return dependencies
     }
 
-    func requestInboundPairing(deviceID: String, label: String) async -> Bool {
+    func requestInboundPairing(
+        deviceID: String,
+        label: String,
+        staticPublicKey: Data = Data(repeating: 0x2a, count: 32)
+    ) async -> Bool {
         let bridge = lock.withLock { self.bridge }
-        return await bridge?.approveMacPairing(deviceID: deviceID, label: label) ?? false
+        return await bridge?.approveMacPairing(
+            deviceID: deviceID,
+            label: label,
+            staticPublicKey: staticPublicKey) == .approved
     }
 
     /// Whether the app's client-dependent slice had already been torn down when the node stopped

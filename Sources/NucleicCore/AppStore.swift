@@ -1094,13 +1094,16 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     private var autoTitles: [SessionID: String] = [:]
     private var renamedSessions: Set<SessionID> = []
 
-    /// Sessions that ended a turn in a dead "I'll wait for an external event" posture and have
-    /// already received their one automatic continuation this streak (AppStore §classifyDisposition).
-    /// Nucleic's single-shot turn model means such a wait never resumes on its own; we nudge the
-    /// agent back to a *foreground* wait exactly once, then let the chat surface as awaiting-input
-    /// if it insists on waiting again. Cleared when the agent next makes progress (a non-waiting
-    /// turn end) or the user sends a fresh message, so a *later* distinct wait earns its own nudge.
-    private var autoContinuedWaiting: Set<SessionID> = []
+    /// Sessions that ended a turn in a *stalled* posture — a dead "I'll wait for an external
+    /// event", or a bare preamble that announced work and then ran nothing — and have already
+    /// received their one automatic continuation this streak (AppStore §classifyDisposition).
+    /// Nucleic's single-shot turn model means neither resumes on its own; we nudge the agent
+    /// exactly once, then let the chat surface as awaiting-input if it stalls again. One budget
+    /// covers both flavors, so an agent that alternates between them can't be nudged twice for
+    /// what is really one stall. Cleared when the agent next makes progress (a turn end in
+    /// neither posture) or the user sends a fresh message, so a *later* distinct stall earns its
+    /// own nudge.
+    private var autoContinuedStall: Set<SessionID> = []
 
     /// When true, `openTodos` is ordered by the stored triage ranking instead of FIFO.
     public private(set) var triageSortEnabled = false
@@ -1763,7 +1766,6 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// node republishes on every presence update) doesn't re-log a transition that didn't happen.
     @ObservationIgnored var hydrangeaNodeClientState: HydrangeaClientState = .off
     var hydrangeaNodePairingWindowID: UUID?
-    var hydrangeaInboundPairingRequestID: UUID?
     /// Display name advertised to paired devices (the Mac's name).
     public var syncHostName: String = "Mac"
 
@@ -1799,6 +1801,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// Per-method start failures for the Settings status rows ("Tailnet: login pending…").
     /// A method missing here and present in `syncActiveTransports` is healthy.
     public internal(set) var syncTransportHealth: [SyncTransportHint: String] = [:]
+    /// Per configured wide-area DNS-SD domain, published by the node-owned discovery runtime.
+    public internal(set) var discoveryDomainHealth: [String: DiscoveryDomainHealth] = [:]
+    @ObservationIgnored private var discoveryDomainHealthTask: Task<Void, Never>?
     /// The canonical host identifier (full SHA-256 of the host static key) advertised in
     /// `Welcome.host.hostID` — rename-proof, unlike `syncHostName`. Set when the sync
     /// server loads the host identity.
@@ -2183,18 +2188,20 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// Single-flight guard for `recoverInterruptedTransfers` (mesh P5) — the launch call and the
     /// per-peer-connect call must not run the same reconcile twice concurrently.
     private var isRecoveringTransfers = false
-    /// A Mac is mid-pairing and needs the user's confirm (mesh P4 — pairing a Mac grants it
-    /// control of this one, so QR possession alone isn't enough). Drives a dialog on the
-    /// pairing sheet; `resolveMacPairing` answers it.
+    /// The awaiting portion of `macPairApprovalState`, exposed to SwiftUI. It becomes nil as soon
+    /// as a button synchronously claims the decision. The node's close callback normally moves the
+    /// underlying state to `.closed`; a missing node closes locally because no callback can arrive.
     public internal(set) var pendingMacPairRequest: MacPairRequest?
+    @ObservationIgnored var macPairApprovalState: MacPairApprovalState = .closed
+    /// A close can overtake the detached host-delegate request projection. Remembering closed IDs
+    /// prevents that late request callback from resurrecting an already retired trust prompt. The
+    /// bounded FIFO covers plausible callback reordering without growing for the lifetime of the app.
+    @ObservationIgnored var retiredMacPairRequestIDs: [UUID] = []
+    static let retiredMacPairRequestIDLimit = 64
     /// Inbound transfers stranded at `.ready` by a relaunch (mesh P5) — staged + verified here, but
     /// the source vanished before commit. The UI offers each an "Activate anyway" / "Discard".
     /// Populated by `recoverInterruptedTransfers`; cleared as the user resolves each.
     public private(set) var pendingArrivedTransfers: [ArrivedTransferPrompt] = []
-    private var macPairContinuation: CheckedContinuation<Bool, Never>?
-    /// The fail-closed timer for the pending confirm, cancelled the instant it resolves so a
-    /// stale timer from a prior attempt can never answer a later one.
-    private var macPairTimeoutTask: Task<Void, Never>?
     /// Sessions currently blocked in the `LockManager` queue, so the UI can show a "waiting"
     /// indicator on the blocked chat (LOCKING §4). Driven by `arbitrate` + `reconcileLocks`.
     public private(set) var sessionsWaitingForAccess: Set<SessionID> = []
@@ -2359,6 +2366,26 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// The GitHub read model (see ``GitHubService``), or `nil` in a build/test that doesn't wire
     /// one — in which case every intent below is a no-op and the poll never starts.
     @ObservationIgnored private let githubService: GitHubService?
+
+    /// The Obsidian vault connection (see ``ObsidianManager``), or `nil` in a build/test that
+    /// doesn't wire one — every Obsidian intent below is then a no-op and no session sees the
+    /// `obsidian_*` tools. See the "Obsidian" section at the end of this file.
+    @ObservationIgnored private let obsidianManager: ObsidianManager?
+    @ObservationIgnored private let obsidianProjectOverrides: ObsidianProjectOverrides?
+    @ObservationIgnored private var obsidianStateTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var obsidianSyncServices: [ProjectID: ObsidianKnowledgeSyncService] = [:]
+
+    /// Latest connection tier reported by the manager, mirrored for the Settings pane.
+    public private(set) var obsidianConnectionState: ObsidianConnectionState = .unconfigured
+    /// True while a manual "Sync Now" is running (the pane's spinner).
+    public private(set) var obsidianSyncInFlight = false
+    /// Full result of the most recent manual or background-triggered sync.
+    public private(set) var obsidianLastSyncReport: ObsidianSyncReport?
+    /// One-line result of the most recent knowledge-graph sync, or nil if none has run.
+    public private(set) var obsidianLastSyncSummary: String?
+    /// Conflicts the last sync had to resolve; a nonzero count invites the user to review them.
+    public private(set) var obsidianLastSyncConflictCount = 0
 
     /// The latest GitHub picture per project checkout root — the key every GitHub read and intent
     /// is addressed by, because a project *is* its root path and that's the only thing both the
@@ -3310,6 +3337,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         conflictCoordinator: ConflictCoordinator? = nil,
         hydrashellEventLog: HydrashellEventLog? = nil,
         githubService: GitHubService? = nil,
+        obsidianManager: ObsidianManager? = nil,
+        obsidianProjectOverrides: ObsidianProjectOverrides? = nil,
         codexSubscriptionPlanProvider: @escaping @Sendable () -> String? = {
             CodexAuthFile.currentSubscriptionPlanType()
         },
@@ -3381,6 +3410,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         self.macVMManager = macVMManager
         self.conflictCoordinator = conflictCoordinator
         self.githubService = githubService
+        self.obsidianManager = obsidianManager
+        self.obsidianProjectOverrides = obsidianProjectOverrides
         self.codexSubscriptionPlanProvider = codexSubscriptionPlanProvider
         self.codexSubscriptionPlan = codexSubscriptionPlanProvider()
         self.now = now
@@ -3398,6 +3429,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // this behind session/environment reconciliation made a fresh install idle through launch
         // and begin the multi-GB pull only after the user was already able to start a chat.
         prefetchSandboxImageIfNeeded()
+        // The overrides object is built before the store (the manager needs it at its own init), so
+        // this is where it learns which store to read `Project.obsidian` from.
+        obsidianProjectOverrides?.bind(self)
     }
 
     // MARK: - Claude authentication
@@ -4549,6 +4583,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             orchestraAskSupervisorHandler: orchestra.askSupervisor,
             meshMessagingHandlers: meshMessagingHandlers(for: session.id),
             monitorEventSink: monitorEventSink(for: session.id),
+            obsidianWiring: obsidianWiring(for: session.id, in: project),
+            obsidianEventSink: obsidianEventSink(for: session.id),
             knowledgeHandlers: knowledge.handlers,
             knowledgeDigestProvider: knowledge.digest,
             pullRequestReviewHandlers: pullRequestReviewWiring(for: session.id, in: project),
@@ -6221,7 +6257,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty,
               let controller = await ensureController(for: id, prioritizing: true) else { return }
-        autoContinuedWaiting.remove(id)  // a fresh user message ends any dead-wait streak
+        autoContinuedStall.remove(id)  // a fresh user message ends any stalled-turn streak
         let worktree = await controller.snapshot.session.worktreePath
         let (augmented, queuedAttachments) = await augmentWithAttachments(
             trimmed, attachments, worktree: worktree)
@@ -11011,6 +11047,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             orchestraAskSupervisorHandler: askSupervisorHandler,
             meshMessagingHandlers: meshMessagingHandlers(for: sessionID),
             monitorEventSink: monitorEventSink(for: sessionID),
+            obsidianWiring: obsidianWiring(for: sessionID, in: project),
+            obsidianEventSink: obsidianEventSink(for: sessionID),
             knowledgeHandlers: knowledge.handlers,
             knowledgeDigestProvider: knowledge.digest,
             pullRequestReviewHandlers: pullRequestReviewWiring(for: sessionID, in: project),
@@ -12427,7 +12465,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // never start against not-yet-rebuilt lock state. Free once the gate completes; the
         // remote-peer branch above is exempt — the owning Mac's lock state governs that turn.
         await awaitStartupLockReconciliation()
-        autoContinuedWaiting.remove(sessionID)  // a fresh user message ends any dead-wait streak
+        autoContinuedStall.remove(sessionID)  // a fresh user message ends any stalled-turn streak
         // Drop any attached files into the session's working tree and fold their paths into the
         // message, so the agent (which reads that tree, even from inside the sandbox) can open them.
         // Keep the original text and per-file references separately so a message that ends up
@@ -13257,15 +13295,108 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         return await diagnosticReport(for: sessionID)
     }
 
+    /// Per-step ceiling for the capture below. Every step is a hop into another actor or a git
+    /// process, and this is the one flow whose whole purpose is to run against a chat that is
+    /// already misbehaving — so no step may be able to hang it. Generous enough that a big
+    /// transcript or a slow `git diff` finishes normally; short enough that a wedged one still
+    /// yields a report while the user is still looking at the window.
+    private static let diagnosticCaptureStepTimeout: TimeInterval = 20
+
+    /// Everything the capture needs from the controller actor, gathered in **one** bounded hop.
+    /// Separate hops would each pay the timeout over again against a wedged actor, turning one
+    /// 20-second wait into three.
+    private struct ControllerCapture: Sendable {
+        let snapshot: SessionController.Snapshot
+        let events: [AgentEvent]
+        let nativeTranscriptURL: URL?
+    }
+
+    /// A bounded diff attempt. `nil` from ``withTimeout`` means "didn't finish"; a non-nil value
+    /// with `failure` set means "finished, and failed" — the report distinguishes the two.
+    private struct DiffCapture: Sendable {
+        let diff: Diff?
+        let failure: String?
+    }
+
+    /// Fold a bounded diff attempt into the report's working-tree section, recording a capture
+    /// issue for either failure mode. `nil` is the timeout; a `failure` is a real error.
+    private static func workingTree(
+        from capture: DiffCapture?, timedOut: String,
+        issues: inout [SessionDiagnosticReport.CaptureIssue]
+    ) -> SessionDiagnosticReport.WorkingTreeState {
+        guard let capture, let diff = capture.diff else {
+            let message = capture?.failure ?? timedOut
+            issues.append(.init(component: "workingTree", message: message))
+            return .init(status: .failed, unavailableReason: message)
+        }
+        return .init(diff: diff)
+    }
+
+    private func boundedDiff(
+        _ operation: @escaping @Sendable () async throws -> Diff
+    ) async -> DiffCapture? {
+        await withTimeout(Self.diagnosticCaptureStepTimeout) { () async -> DiffCapture? in
+            do { return DiffCapture(diff: try await operation(), failure: nil) } catch {
+                return DiffCapture(
+                    diff: nil, failure: "\(type(of: error)): \(error.localizedDescription)")
+            }
+        }
+    }
+
     private func diagnosticReport(for sessionID: SessionID) async -> SessionDiagnosticReport? {
         guard let controller = await ensureController(
             for: sessionID, prioritizing: true) else { return nil }
 
-        let snapshot = await controller.snapshot
-        let events = await controller.transcriptSoFar()
-        let session = snapshot.session
-        let project = projectsByID[session.projectID]
         var issues: [SessionDiagnosticReport.CaptureIssue] = []
+
+        // Bounded, because an unresponsive controller is one of the things people report. Actors
+        // are reentrant, so a merely *busy* one answers between its own suspensions — but a turn
+        // stuck in a non-suspending stretch, or blocked on something that never returns, would
+        // otherwise park this `await` forever. The button is `.disabled(preparingSessionReport)`
+        // while a capture is in flight, so a hop that never returns doesn't just lose one press:
+        // it leaves Report a Problem permanently dead, with no sheet and no error, for exactly
+        // the chat that most needs to be reported.
+        let captured = await withTimeout(
+            Self.diagnosticCaptureStepTimeout
+        ) { () async -> ControllerCapture? in
+            let snapshot = await controller.snapshot
+            let events = await controller.transcriptSoFar()
+            // Keep this on the same explicit transfer allowlist: `nativeTranscriptURL()` is a
+            // Claude-home locator, so never probe it for another backend merely because that
+            // backend also has a session identifier.
+            let native: URL?
+            if snapshot.session.backend == .claudeCode, snapshot.session.backendSessionID != nil {
+                native = await controller.nativeTranscriptURL()
+            } else {
+                native = nil
+            }
+            return ControllerCapture(
+                snapshot: snapshot, events: events, nativeTranscriptURL: native)
+        }
+
+        // No snapshot ⇒ fall back to the persisted row, so a wedged controller costs the report
+        // its live actor state and nothing else: the transcript on disk, the working tree, and
+        // the session record are all still captured. Only a session that can't be read at all
+        // has nothing worth sending.
+        let session: Session
+        if let captured {
+            session = captured.snapshot.session
+        } else {
+            // Not `?? (try? await …)`: `??` takes its default as a non-async autoclosure.
+            var persisted = persistedSessionRecords[sessionID]
+            if persisted == nil { persisted = try? await database.loadSession(id: sessionID) }
+            guard let persisted else { return nil }
+            session = persisted
+            issues.append(.init(
+                component: "controller",
+                message: "The session actor did not respond within "
+                    + "\(Int(Self.diagnosticCaptureStepTimeout))s. Live controller state "
+                    + "(pending approvals, stalls, between-turns, user turn count) is a "
+                    + "placeholder, the normalized event history is empty, and the session "
+                    + "shown is the persisted record rather than the actor's copy."))
+        }
+        let events = captured?.events ?? []
+        let project = projectsByID[session.projectID]
 
         let canonicalURL = URL(fileURLWithPath: session.transcriptPath)
         let canonical: SessionDiagnosticReport.TextArtifact?
@@ -13288,15 +13419,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 message: "\(type(of: error)): \(error.localizedDescription)"))
         }
 
-        // Keep this on the same explicit transfer allowlist: `nativeTranscriptURL()` is a
-        // Claude-home locator, so never probe it for another backend merely because that backend
-        // also has a session identifier.
-        let nativeURL: URL?
-        if session.backend == .claudeCode, session.backendSessionID != nil {
-            nativeURL = await controller.nativeTranscriptURL()
-        } else {
-            nativeURL = nil
-        }
+        let nativeURL = captured?.nativeTranscriptURL
         let native: SessionDiagnosticReport.TextArtifact?
         if let nativeURL {
             do {
@@ -13312,36 +13435,40 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             if session.backend == .claudeCode, session.backendSessionID != nil {
                 issues.append(.init(
                     component: "transcript.providerNativeJSONL",
-                    message: "The provider-native transcript could not be located."))
+                    message: captured == nil
+                        ? "The provider-native transcript was not looked up: only the controller "
+                            + "knows where it lives, and it did not respond."
+                        : "The provider-native transcript could not be located."))
             }
         }
 
+        // Also bounded, and for a nearer reason than the controller hop: this is a `git` process
+        // in the session's own checkout, and a broken chat's checkout is exactly where git stalls
+        // — an interrupted operation leaving `index.lock` behind, a directory reclaimed out from
+        // under the process, a repo on a stalled network mount. The diff is the most expendable
+        // part of the report and it is the last thing gathered, so losing it costs the reader a
+        // patch, not the report.
         let workingTree: SessionDiagnosticReport.WorkingTreeState
+        let timedOut = "The capture did not finish within "
+            + "\(Int(Self.diagnosticCaptureStepTimeout))s and was abandoned."
         if let project, isNvrsionSession(session, in: project), let nvrsion = project.nvrsion {
-            do {
-                let diff = try await nvrsionTrunk.sessionDiff(
-                    root: project.rootPath,
-                    trunkBranch: nvrsion.trunkBranch,
-                    base: project.defaultBranch.value,
-                    session: session.id)
-                workingTree = .init(diff: diff)
-            } catch {
-                let message = "\(type(of: error)): \(error.localizedDescription)"
-                workingTree = .init(status: .failed, unavailableReason: message)
-                issues.append(.init(component: "workingTree", message: message))
+            let root = project.rootPath
+            let trunkBranch = nvrsion.trunkBranch
+            let base = project.defaultBranch.value
+            let id = session.id
+            let trunk = nvrsionTrunk
+            let capture = await boundedDiff {
+                try await trunk.sessionDiff(
+                    root: root, trunkBranch: trunkBranch, base: base, session: id)
             }
+            workingTree = Self.workingTree(from: capture, timedOut: timedOut, issues: &issues)
         } else if session.worktreePath == nil {
             workingTree = .init(
                 status: .notApplicable,
                 unavailableReason: "This session has no dedicated git worktree.")
         } else {
-            do {
-                workingTree = .init(diff: try await controller.diff())
-            } catch {
-                let message = "\(type(of: error)): \(error.localizedDescription)"
-                workingTree = .init(status: .failed, unavailableReason: message)
-                issues.append(.init(component: "workingTree", message: message))
-            }
+            let capture = await boundedDiff { try await controller.diff() }
+            workingTree = Self.workingTree(from: capture, timedOut: timedOut, issues: &issues)
         }
 
         let includesLastError = lastErrorSessionID == nil || lastErrorSessionID == session.id
@@ -13355,10 +13482,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 lastErrorIsBenign: includesLastError && lastErrorIsBenign,
                 sessionOwnedLocally: true),
             controller: .init(
-                pendingApprovals: snapshot.pendingApprovals,
-                activeProcessStalls: snapshot.activeStalls,
-                isBetweenTurns: snapshot.isBetweenTurns,
-                userTurnCount: snapshot.userTurnCount),
+                pendingApprovals: captured?.snapshot.pendingApprovals ?? [],
+                activeProcessStalls: captured?.snapshot.activeStalls ?? [],
+                isBetweenTurns: captured?.snapshot.isBetweenTurns ?? false,
+                userTurnCount: captured?.snapshot.userTurnCount ?? 0),
             transcript: .init(
                 header: header,
                 normalizedEvents: events,
@@ -13740,7 +13867,18 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 hydrangeaSweptRetiredSessions.insert(session.id)
                 retireHydrangeaAnchorRefs(sessionID: session.id, repoPath: repoPath)
             }
-            guard !transferring.contains(session.id),
+            // Never reclaim the checkout of the chat that is on screen right now. Archiving the
+            // open chat closes it (`setSessionArchived` clears `openSessionID`), so the two
+            // states looked mutually exclusive — but only that ordering is guarded. An archived
+            // chat is an ordinary clickable sidebar row, so opening one from the Archived group
+            // makes it the open chat *while it stays archived*, and nothing in the transcript
+            // then says so. Without this the sweep removes the working directory out from under
+            // a chat the user is reading and typing into, whose agent still holds that path as
+            // its cwd; every later git call in it fails, and the checkout only returns via an
+            // unarchive the user has no reason to perform. `sweepAutoArchive` and
+            // `sweepIdleContainers` both already spare `openSessionID`; this one didn't. Nothing
+            // is lost by waiting — it becomes eligible again the moment another chat is opened.
+            guard !transferring.contains(session.id), session.id != openSessionID,
                   session.archived, let archivedAt = session.archivedAt, archivedAt <= cutoff,
                   session.isCompleted || session.movedToDeviceID != nil,
                   let path = session.worktreePath, let branch = session.branch,
@@ -15767,6 +15905,23 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         be resumed automatically.
         """
 
+    /// The sibling continuation for a turn that ended on its *opening line* — the agent announced
+    /// what it was about to do and yielded without running a single tool (see
+    /// `classifyDisposition`). Same delivery as `deadWaitContinuationPrompt`: backend-only
+    /// (`echoToTranscript: false`) so the recovery doesn't read as the user nagging, and prefixed
+    /// `[Nucleic]` so the agent takes it as a system injection. Deliberately says *don't* re-narrate
+    /// the plan: repeating the preamble is the failure mode being corrected, and a second
+    /// announcement would spend the session's one nudge for nothing.
+    static let preambleContinuationPrompt = """
+        [Nucleic] Your last turn ended right after announcing what you were about to do — no tool \
+        ran and nothing changed, so the work you described never happened and the chat went quiet \
+        one sentence in. This environment runs each turn as a single foreground turn: ending the \
+        turn *is* finishing, and nothing picks the work up afterwards. Carry out what you said you \
+        would do, now, in this turn — make the tool calls, do the work, and end the turn only once \
+        you have a real result to report or a specific question that genuinely blocks you. Don't \
+        restate the plan or mention this message; just do the work.
+        """
+
     /// The retained offer for any local session, including one detected while it was in the
     /// background. The selected-session mirror is `openContextSwitchOffer`.
     public func contextSwitchOffer(for sessionID: SessionID) -> ContextSwitchOffer? {
@@ -16511,7 +16666,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // It runs here rather than at the end of this task for two reasons. (1) Every ending
             // must sweep, and the paths below `return` early — a turn with no assistant prose (the
             // canonical "interrupted mid-tool-call" case, precisely the leak this sweep exists to
-            // reap) and the dead-wait continuation both skipped it entirely. (2) Everything below
+            // reap) and the stalled-turn continuations both skipped it entirely. (2) Everything below
             // awaits an on-device classification that takes seconds, during which a queued
             // follow-up turn starts and its edit gate pre-write-acquires paths; sweeping first
             // shrinks that staleness window to ~nothing (and the sweep's own in-flight guard
@@ -16534,43 +16689,60 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 return
             }
             let events = await controller.transcriptSoFar()
+            let turn = HeuristicSummary.lastTurn(events)
             // No assistant prose this turn → leave it as plain "awaiting input".
-            guard let reply = HeuristicSummary.lastTurn(events).reply,
+            guard let reply = turn.reply,
                   !reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             else { return }
             // Single-shot turn model: this environment runs each turn as one foreground process
             // (`ClaudeCodeBackend.closeStdinAfterPrompt`), so the CLI's own harness loop — the one
             // that would fire a ScheduleWakeup/Monitor/background-task notification and re-invoke
-            // the agent on a later tick — does not outlive the turn. An agent that ends a clean
-            // turn declaring it will wait for some *external* event therefore dead-ends: nothing
-            // re-activates it, and worse, a done-looking "…and I'll report back" reads to the
-            // classifier as `.completed` and would ship/tear the chat down. Detect that posture and
-            // inject one bounded automatic continuation steering it to a foreground wait (mirroring
-            // the Orchestra supervisor's own "waiting for the workers" recovery). Gated: a clean
-            // turn only; never an Orchestra supervisor (its dedicated continuation handles that in
-            // `ingestUI`); at most once per stuck streak (`autoContinuedWaiting`). A session parked
-            // in `nucleic_wait_for_message` never reaches here — that wait keeps the turn running.
-            if outcome == .completed,
+            // the agent on a later tick — does not outlive the turn. Two clean-turn postures
+            // therefore dead-end, and both read to the classifier as done-looking prose that would
+            // ship and tear the chat down:
+            //
+            // 1. The agent declares it will wait for some *external* event ("…and I'll report
+            //    back"). Nothing re-activates it — steer it to a foreground wait.
+            // 2. The agent emits only its opening line ("I'll start by reading the attached
+            //    file.") and yields before running a single tool. The user sees the chat go Done
+            //    one sentence in, having done nothing. Requires hard evidence — this turn
+            //    completed *no* tool calls and changed no files (`turn.actions`) — so a reply that
+            //    narrates work it actually performed is never mistaken for an empty promise.
+            //
+            // Either way, inject one bounded automatic continuation (mirroring the Orchestra
+            // supervisor's own "waiting for the workers" recovery). Gated: a clean turn only;
+            // never an Orchestra supervisor (its dedicated continuation handles that in
+            // `ingestUI`); at most once per stuck streak, across both flavors
+            // (`autoContinuedStall`). A session parked in `nucleic_wait_for_message` never reaches
+            // here — that wait keeps the turn running.
+            let stallContinuation: String?
+            if HeuristicTurnClassifier.isWaitingPosture(reply) {
+                stallContinuation = Self.deadWaitContinuationPrompt
+            } else if turn.actions.isEmpty, HeuristicTurnClassifier.isPreamblePosture(reply) {
+                stallContinuation = Self.preambleContinuationPrompt
+            } else {
+                stallContinuation = nil
+            }
+            if let stallContinuation, outcome == .completed,
                self.orchestraCoordinators[sessionID] == nil,
-               !self.autoContinuedWaiting.contains(sessionID),
-               HeuristicTurnClassifier.isWaitingPosture(reply),
+               !self.autoContinuedStall.contains(sessionID),
                // Genuinely idle: a user follow-up queued mid-turn already flipped the session back
                // to `.running` (it starts the instant this turn ends), so don't inject a nudge
                // behind the real message the user is about to have answered.
                await controller.snapshot.session.status == .awaitingInput {
-                self.autoContinuedWaiting.insert(sessionID)
+                self.autoContinuedStall.insert(sessionID)
                 // Not `.completed`: keep the chat out of the ship/teardown path while the
                 // continuation spins a fresh turn back up.
                 await controller.setDisposition(.awaitingInput)
                 // Backend-only: steers the next turn without echoing into the transcript as a
                 // user message.
                 try? await controller.sendInput(
-                    AgentInput(text: Self.deadWaitContinuationPrompt), echoToTranscript: false)
+                    AgentInput(text: stallContinuation), echoToTranscript: false)
                 return
             }
-            // A non-waiting ending is real progress — clear the one-nudge guard so a *later*
-            // distinct wait is eligible for its own continuation.
-            self.autoContinuedWaiting.remove(sessionID)
+            // An ending in neither stalled posture is real progress — clear the one-nudge guard so
+            // a *later* distinct stall is eligible for its own continuation.
+            self.autoContinuedStall.remove(sessionID)
             // Tag the classification with its session so omnisearch can filter the queue to it.
             let classifyRef = AFMSessionRef(
                 id: sessionID, title: self.summaries.first { $0.id == sessionID }?.title ?? "")
@@ -16944,11 +17116,23 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// node login for seconds, and a toggle-off or method change during that window is
     /// honored at the commit point).
     public func startSyncServer(additionalListeners: [any SyncListener] = []) async {
+        startDiscoveryDomainHealthObservation()
         let node = hydrangeaNodeForStart(additionalListeners: additionalListeners)
         await node.restartTransports(resolvedHydrangeaTransportSelection())
         await node.start()
         await refreshHydrangeaSettings()
         await foldHydrangeaNode(snapshot: await node.diagnostics.serverSnapshot())
+    }
+
+    private func startDiscoveryDomainHealthObservation() {
+        guard discoveryDomainHealthTask == nil else { return }
+        discoveryDomainHealthTask = Task { [weak self] in
+            let updates = await DiscoveryDomainHealthCenter.shared.updates()
+            for await snapshot in updates {
+                guard let self, !Task.isCancelled else { return }
+                discoveryDomainHealth = snapshot
+            }
+        }
     }
 
     /// Live relay room-socket health from `RelayListener`'s redial loop: each failed dial
@@ -17579,6 +17763,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     }
 
     public func stopSyncServer() async {
+        discoveryDomainHealthTask?.cancel()
+        discoveryDomainHealthTask = nil
+        discoveryDomainHealth = [:]
         guard let hydrangeaNode else { return }
         await hydrangeaNode.stop()
         await foldHydrangeaNode(snapshot: await hydrangeaNode.diagnostics.serverSnapshot())
@@ -17862,30 +18049,40 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         return addresses.isEmpty ? nil : addresses
     }
 
-    /// Answer (or clear) a pending Mac-pairing confirm. `approved: false` also runs when the
-    /// pairing window closes or the server stops, so the waiting handshake fails closed.
-    public func resolveMacPairing(_ approved: Bool) {
-        macPairTimeoutTask?.cancel()
-        macPairTimeoutTask = nil
-        // Withdraw the forwarded prompt on any phone showing it (harmless if none is).
-        if let pending = pendingMacPairRequest {
-            broadcast(.macPairResolved(deviceID: pending.deviceID, approved: approved))
+    /// Claim and answer exactly the node request rendered by the local pairing UI. This method is
+    /// intentionally synchronous: the state transition and presentation withdrawal happen on the
+    /// main actor before the response task can suspend, so a second button or presentation callback
+    /// cannot submit a competing decision.
+    public func answerPendingMacPairing(_ approved: Bool, requestID: UUID) {
+        guard case .awaiting(let request) = macPairApprovalState,
+              request.requestID == requestID
+        else { return }
+
+        guard let hydrangeaNode else {
+            retireMacPairRequestID(request.requestID)
+            macPairApprovalState = .closed
+            pendingMacPairRequest = nil
+            lastError = "Couldn’t answer the Mac pairing request because the pairing service stopped."
+            return
         }
+
+        macPairApprovalState = .submitting(request, approved: approved)
         pendingMacPairRequest = nil
-        macPairContinuation?.resume(returning: approved)
-        macPairContinuation = nil
+        Task {
+            await hydrangeaNode.respondToInboundPairing(
+                HydrangeaInboundPairingResponse(
+                    requestID: request.requestID,
+                    approved: approved))
+        }
     }
 
-    /// Answer a Mac-pair confirm relayed from a phone (`ClientMsg.respondMacPair`). Guards on the
-    /// pending request's `deviceID` so a stale answer (the request already resolved/withdrawn, or a
-    /// different Mac is now pending) is ignored.
-    public func respondToMacPairing(deviceID: String, approve: Bool) async {
-        guard pendingMacPairRequest?.deviceID == deviceID,
-              let requestID = hydrangeaInboundPairingRequestID,
-              let hydrangeaNode
-        else { return }
-        await hydrangeaNode.respondToInboundPairing(
-            HydrangeaInboundPairingResponse(requestID: requestID, approved: approve))
+    func retireMacPairRequestID(_ requestID: UUID) {
+        guard !retiredMacPairRequestIDs.contains(requestID) else { return }
+        retiredMacPairRequestIDs.append(requestID)
+        if retiredMacPairRequestIDs.count > Self.retiredMacPairRequestIDLimit {
+            retiredMacPairRequestIDs.removeFirst(
+                retiredMacPairRequestIDs.count - Self.retiredMacPairRequestIDLimit)
+        }
     }
 
     /// Pair this Mac to a sibling Mac by its pasted `nucleic://pair` link (mesh P4). Throws
@@ -18201,13 +18398,49 @@ public struct ArrivedTransferPrompt: Sendable, Equatable, Identifiable {
 /// A Mac mid-pairing awaiting the user's confirm (mesh P4) — what the accepting Mac's
 /// pairing sheet renders in its allow/deny dialog.
 public struct MacPairRequest: Sendable, Equatable, Identifiable {
-    public var id: String { deviceID }
+    public var id: UUID { requestID }
+    public let requestID: UUID
     public let deviceID: String
     public let label: String
+    /// Grouped, upper-case SHA-256 prefix of the Noise-authenticated static key. The device ID is
+    /// deliberately not a fallback: on an initial XX handshake it is only a plaintext claim.
+    public let fingerprint: String
 
-    public init(deviceID: String, label: String) {
+    public init(
+        requestID: UUID,
+        deviceID: String,
+        label: String,
+        staticPublicKey: Data?
+    ) {
+        self.requestID = requestID
         self.deviceID = deviceID
         self.label = label
+        if let staticPublicKey {
+            fingerprint = Self.formatFingerprint(
+                DeviceIdentity.fingerprint(ofStaticKey: staticPublicKey))
+        } else {
+            fingerprint = "Unavailable"
+        }
+    }
+
+    private static func formatFingerprint(_ raw: String) -> String {
+        let characters = Array(raw.uppercased())
+        return stride(from: 0, to: characters.count, by: 4).map { start in
+            String(characters[start..<min(start + 4, characters.count)])
+        }.joined(separator: " ")
+    }
+}
+
+enum MacPairApprovalState: Sendable, Equatable {
+    case awaiting(MacPairRequest)
+    case submitting(MacPairRequest, approved: Bool)
+    case closed
+
+    var request: MacPairRequest? {
+        switch self {
+        case .awaiting(let request), .submitting(let request, _): return request
+        case .closed: return nil
+        }
     }
 }
 
@@ -18473,32 +18706,19 @@ extension AppStore: SyncHostBridge {
         get async { await currentLocalAddresses() }
     }
 
-    /// A Mac completed the pairing handshake and wants in (mesh P4 locked decision: control
-    /// scope needs an explicit confirm on the accepting Mac, not just QR possession). Publishes
-    /// the request for the pairing sheet's dialog and waits for `resolveMacPairing` — or fails
-    /// closed after a timeout, when another confirm is already pending, or when it can't be
-    /// shown (no pairing window open).
-    public func approveMacPairing(deviceID: String, label: String) async -> Bool {
-        // Headless runner: no operator to confirm, and the one-shot pairing code already gates
-        // this join cryptographically — accept without a prompt (see `meshAutoApprovePairing`).
-        if meshAutoApprovePairing { return true }
-        guard macPairContinuation == nil, pairingQR != nil else { return false }
-        pendingMacPairRequest = MacPairRequest(deviceID: deviceID, label: label)
-        // Forward the confirm to control-scope clients too, so the phone that shared the join code
-        // can approve the join (first responder wins with this Mac's own dialog). Crucial for a
-        // phone-relayed mint, where this Mac's pairing sheet isn't even open to show the dialog.
-        broadcast(.macPairRequested(WireMacPairRequest(deviceID: deviceID, label: label)))
-        // The timer is stored and cancelled by `resolveMacPairing` the moment this confirm is
-        // answered, so it can only ever resolve the request it was armed for — no value-equality
-        // guard that a later, identical attempt could trip.
-        macPairTimeoutTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(120))
-            guard !Task.isCancelled else { return }
-            self?.resolveMacPairing(false)
-        }
-        return await withCheckedContinuation { continuation in
-            macPairContinuation = continuation
-        }
+    /// The AppStore is no longer a live `ConnectionHandler` bridge; every production host is
+    /// constructed by `HydrangeaNode` with `HydrangeaServerBridgeAdapter`. Keep an accidental
+    /// legacy construction fail-closed instead of inheriting `SyncHostBridge`'s permissive test
+    /// default. The node-owned route publishes and resolves the request through its delegate.
+    public func approveMacPairing(
+        deviceID: String,
+        label: String,
+        staticPublicKey: Data
+    ) async -> MacPairingApprovalOutcome {
+        _ = deviceID
+        _ = label
+        _ = staticPublicKey
+        return .declined
     }
 
     /// The peer table or presence changed (a device paired, connected, disconnected, or moved).
@@ -19840,7 +20060,7 @@ extension AppStore: SyncHostBridge {
         // `Read` tool can open them. A turn with no attachments passes through untouched, so the
         // ordinary text-only path is unaffected.
         let (materialized, display) = await materializeRemoteAttachments(input, forSession: id)
-        autoContinuedWaiting.remove(id)  // a fresh user message ends any dead-wait streak
+        autoContinuedStall.remove(id)  // a fresh user message ends any stalled-turn streak
         try await controller.sendInput(materialized, display: display)
         // Queueing a follow-up mid-turn emits no event, so push the refreshed summary
         // (carrying `queuedMessage`) so the phone's composer reflects the queued state.
@@ -20867,6 +21087,9 @@ extension AppStore: SyncHostBridge {
                 ? "none" : syncActiveTransports.map(\.label).sorted().joined(separator: ", ")))
         for (transport, failure) in syncTransportHealth.sorted(by: { $0.key.label < $1.key.label }) {
             out.append("Health \(transport.label): \(failure)")
+        }
+        for (domain, health) in discoveryDomainHealth.sorted(by: { $0.key < $1.key }) {
+            out.append("Discovery \(domain): \(health)")
         }
         for peer in meshPeers {
             out.append("Peer \(peer.label) [\(peer.deviceID.prefix(12))] "
@@ -21938,5 +22161,190 @@ extension AppStore {
         } catch {
             lastError = "New chat failed to start: \(error)"
         }
+    }
+
+    // MARK: - Obsidian
+
+    /// Bridges `Project.obsidian` into NucleicCore's project-agnostic override seam. The app builds
+    /// this before the store because `ObsidianManager` needs it at its own init; the store binds
+    /// itself in afterwards, so the reference is weak and late.
+    public final class ObsidianProjectOverrides: ObsidianProjectOverrideProviding, @unchecked Sendable {
+        @MainActor private weak var store: AppStore?
+
+        public init() {}
+
+        @MainActor fileprivate func bind(_ store: AppStore) { self.store = store }
+
+        nonisolated public func obsidianOverride(
+            forProjectID projectID: String
+        ) async -> ObsidianProjectOverride? {
+            await MainActor.run {
+                guard let configuration = self.store?
+                    .projectsByID[ProjectID(rawValue: projectID)]?.obsidian
+                else { return nil }
+                return ObsidianProjectOverride(
+                    vaultID: configuration.vaultID, kgSyncFolder: configuration.kgSyncFolder)
+            }
+        }
+    }
+
+    /// Brings the vault connection up at launch and starts observing its state. Safe to call when
+    /// the integration is disabled or absent — the manager reports `.unconfigured` and stops there.
+    public func startObsidian() async {
+        guard let obsidianManager else { return }
+        observeObsidianConnection()
+        await obsidianManager.start()
+        await refreshObsidianKnowledgeSync()
+    }
+
+    /// Settings toggle. The preference itself is written by the pane's `@AppStorage` binding; this
+    /// brings the runtime in line with it.
+    public func setObsidianEnabled(_ enabled: Bool) async {
+        ObsidianSettings().enabled = enabled
+        guard let obsidianManager else { return }
+        if enabled {
+            observeObsidianConnection()
+            await obsidianManager.start()
+        } else {
+            await obsidianManager.stop()
+        }
+        await refreshObsidianKnowledgeSync()
+    }
+
+    /// Re-probes Obsidian after a settings change (vault selection, CLI path). A full stop/start so
+    /// the manager re-resolves the executable and re-runs the tier ladder from scratch.
+    public func refreshObsidianConnection() async {
+        guard let obsidianManager else { return }
+        await obsidianManager.stop()
+        observeObsidianConnection()
+        await obsidianManager.start()
+    }
+
+    /// Vaults from Obsidian's local registry. Empty when the integration is off, the registry is
+    /// missing, or it can't be parsed — the pane says as much rather than surfacing the error.
+    public func discoverObsidianVaults() async -> [ObsidianVaultDescriptor] {
+        guard let obsidianManager else { return [] }
+        return (try? await obsidianManager.discoverVaults()) ?? []
+    }
+
+    /// Version of the bridge already installed in `vault`, or nil when it isn't installed. The
+    /// bundled `resources` directory is injected because NucleicCore cannot see the app target's
+    /// resource bundle.
+    public func obsidianInstalledBridgeVersion(
+        in vault: ObsidianVaultDescriptor, resources: URL?
+    ) async -> String? {
+        guard let resources else { return nil }
+        return try? ObsidianBridgeInstaller(resourceDirectory: resources)
+            .installedVersion(in: URL(fileURLWithPath: vault.path))
+    }
+
+    /// Installs (or updates) the bundled bridge plugin in `vault` and re-probes the connection so
+    /// the pane immediately reflects the new tier.
+    @discardableResult
+    public func installObsidianBridge(
+        in vault: ObsidianVaultDescriptor, resources: URL
+    ) async throws -> ObsidianBridgeInstaller.InstallResult {
+        let installer = ObsidianBridgeInstaller(resourceDirectory: resources)
+        let result = try await installer.install(
+            in: URL(fileURLWithPath: vault.path), manager: obsidianManager, vaultID: vault.id)
+        await refreshObsidianConnection()
+        return result
+    }
+
+    /// Reconciles the background knowledge-graph sync with the current settings. Everything is torn
+    /// down first so a changed vault or folder can't leave a service pointed at the old one.
+    ///
+    /// Only the current project syncs: the pane's toggle reads "this project's knowledge graph",
+    /// each project can override the vault and folder, and one 120-second timer plus one vault
+    /// watch per registered project would be a real cost for graphs nobody is looking at.
+    public func refreshObsidianKnowledgeSync() async {
+        await stopObsidianKnowledgeSync()
+        let settings = ObsidianSettings()
+        guard settings.enabled, settings.kgSyncEnabled, let project = currentProject,
+              let service = obsidianSyncService(for: project)
+        else { return }
+        await service.start()
+    }
+
+    /// Runs one sync pass now and publishes its outcome for the Settings pane.
+    public func obsidianSyncNow(for project: Project) async {
+        guard !obsidianSyncInFlight, let service = obsidianSyncService(for: project) else { return }
+        obsidianSyncInFlight = true
+        let report = await service.syncNow()
+        obsidianSyncInFlight = false
+        obsidianLastSyncReport = report
+        obsidianLastSyncConflictCount = report.conflicts.count
+        obsidianLastSyncSummary = Self.obsidianSyncSummary(report)
+    }
+
+    /// The `obsidian_*` tool bundle for one session, or nil when the session should not see the
+    /// family at all: the integration is off, no manager was injected, or no vault is selected
+    /// (globally or by this project's override).
+    func obsidianWiring(for sessionID: SessionID, in project: Project) -> ObsidianToolHandlers? {
+        let settings = ObsidianSettings()
+        guard let obsidianManager, settings.enabled,
+              (project.obsidian?.vaultID ?? settings.defaultVaultID) != nil
+        else { return nil }
+        return ObsidianWiring.handlers(
+            manager: obsidianManager, eventSink: obsidianEventSink(for: sessionID))
+    }
+
+    /// Delivery for `obsidian_watch`: a vault event wakes the session as a fresh turn, exactly like
+    /// ``monitorEventSink(for:)`` and for the same single-shot-turn reason. The description already
+    /// carries its own `[Obsidian watch: …]` header, so nothing is prepended here.
+    func obsidianEventSink(for sessionID: SessionID) -> MonitorEventSink {
+        { [weak self] description, event in
+            guard let self, let controller = self.controllers[sessionID] else { return }
+            let payload = "\(description)\n\(event)"
+            await controller.note(payload, icon: "book.closed")
+            try? await controller.sendInput(AgentInput(text: payload), echoToTranscript: false)
+        }
+    }
+
+    private func observeObsidianConnection() {
+        guard let obsidianManager, obsidianStateTask == nil else { return }
+        obsidianStateTask = Task { [weak self] in
+            for await state in await obsidianManager.connectionStates() {
+                guard let self else { return }
+                self.obsidianConnectionState = state
+            }
+        }
+    }
+
+    /// Builds (and caches) the sync service for one project, resolving the vault and folder through
+    /// the project's override before the global defaults. Nil for the Scratch pseudo-project, which
+    /// has no knowledge graph to sync.
+    private func obsidianSyncService(for project: Project) -> ObsidianKnowledgeSyncService? {
+        guard let obsidianManager, hasKnowledgeGraph(project.id) else { return nil }
+        if let existing = obsidianSyncServices[project.id] { return existing }
+        let settings = ObsidianSettings()
+        let service = ObsidianKnowledgeSyncService(
+            manager: obsidianManager,
+            graph: KnowledgeStoreGraphAccess(projectID: project.id),
+            stateDirectory: NucleicPaths.projectDataDirectory(for: project.id.rawValue)
+                .appendingPathComponent("obsidian", isDirectory: true),
+            vaultID: project.obsidian?.vaultID ?? settings.defaultVaultID,
+            folder: project.obsidian?.kgSyncFolder ?? settings.kgSyncFolder)
+        obsidianSyncServices[project.id] = service
+        return service
+    }
+
+    private func stopObsidianKnowledgeSync() async {
+        let services = obsidianSyncServices.values
+        obsidianSyncServices.removeAll()
+        for service in services { await service.stop() }
+    }
+
+    private static func obsidianSyncSummary(_ report: ObsidianSyncReport) -> String {
+        var parts = [
+            "\(report.entitiesExported) exported",
+            "\(report.entitiesImported) imported",
+            "\(report.observationChanges) observation change(s)",
+        ]
+        if !report.conflicts.isEmpty { parts.append("\(report.conflicts.count) conflict(s)") }
+        if let error = report.errors.first {
+            parts.append(report.errors.count == 1 ? error : "\(error) (+\(report.errors.count - 1) more)")
+        }
+        return parts.joined(separator: " · ")
     }
 }

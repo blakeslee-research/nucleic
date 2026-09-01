@@ -14,12 +14,18 @@ import { handleApply, handleReview } from "./testers";
 import {
   CONNECTION_TTL,
   MEMBERSHIP_TTL,
+  isRelayDeviceRevoked,
+  legacyRevocationKey,
+  membershipTTL,
   mintClaims,
+  roomRevocationKey,
   signToken,
+  type MembershipPurpose,
   type TokenClaims,
   verifyToken,
 } from "./relayToken";
 import { authedHostRoom, enrollChallenge, enrollComplete } from "./relayEnroll";
+import { handleRendezvous } from "./rendezvous";
 import { handleSessionReport, handleSessionReportDownload } from "./sessionReports";
 
 export { Room } from "./room";
@@ -50,6 +56,9 @@ export default {
     if (pathname === "/v1/relay/token") return method(request, "POST", () => mintMembership(request, env));
     if (pathname === "/v1/relay/connect") return method(request, "POST", () => mintConnection(request, env));
     if (pathname === "/v1/relay/revoke") return method(request, "POST", () => revoke(request, env));
+    if (pathname.startsWith("/v1/relay/rendezvous/")) {
+      return handleRendezvous(request, env, pathname.slice("/v1/relay/rendezvous/".length));
+    }
     // The room's structural event trail (accepts/closes/supersedes/wakes) for the host's
     // mesh-log export — debugging "the relay won't connect" from the cloud's point of view.
     if (pathname === "/v1/relay/roomlog") return method(request, "POST", () => roomLog(request, env));
@@ -117,7 +126,7 @@ async function handleRelay(request: Request, env: Env, url: URL): Promise<Respon
   if (v.claims.deviceId === "host" && v.claims.role !== "host") {
     return new Response("reserved deviceId", { status: 403 });
   }
-  if (await env.NUCLEIC_RELAY_TOKENS.get(`revoked:${v.claims.deviceId}`)) {
+  if (await isRelayDeviceRevoked(env.NUCLEIC_RELAY_TOKENS, v.claims.roomId, v.claims.deviceId)) {
     return new Response("revoked", { status: 403 });
   }
 
@@ -157,8 +166,16 @@ function writeRelayDau(env: Env, claims: TokenClaims): void {
 async function mintMembership(request: Request, env: Env): Promise<Response> {
   if (!env.RELAY_TOKEN_SECRET) return new Response("relay not configured", { status: 503 });
 
-  const body = (await safeJson(request)) as { roomId?: string; deviceId?: string; role?: string } | null;
+  const body = (await safeJson(request)) as {
+    roomId?: string;
+    deviceId?: string;
+    role?: string;
+    purpose?: string;
+  } | null;
   if (!body?.deviceId) return new Response("deviceId required", { status: 422 });
+  if (body.purpose !== undefined && body.purpose !== "pair") {
+    return new Response("purpose must be pair", { status: 422 });
+  }
   // "host" is the room's role tag in the DO's hibernation-tag namespace — a *client* named
   // "host" would be matched by `getWebSockets("host")` and blackhole the room's routing.
   if (body.deviceId === "host" && body.role !== "host") {
@@ -176,12 +193,14 @@ async function mintMembership(request: Request, env: Env): Promise<Response> {
     roomId = host.roomId; // ignore any client-supplied roomId
   }
 
+  const purpose = body.purpose as MembershipPurpose | undefined;
   const claims = mintClaims({
     roomId,
     deviceId: body.deviceId,
     role: body.role === "host" ? "host" : "client",
     typ: "m",
-    ttlSeconds: MEMBERSHIP_TTL,
+    purpose,
+    ttlSeconds: membershipTTL(purpose),
   });
   return json({ token: await signToken(env.RELAY_TOKEN_SECRET, claims), exp: claims.exp });
 }
@@ -193,7 +212,9 @@ async function mintConnection(request: Request, env: Env): Promise<Response> {
   const m = bearer(request);
   const v = m ? await verifyToken(env.RELAY_TOKEN_SECRET, m) : null;
   if (!v || !v.ok || v.claims.typ !== "m") return unauthorized();
-  if (await env.NUCLEIC_RELAY_TOKENS.get(`revoked:${v.claims.deviceId}`)) return new Response("revoked", { status: 403 });
+  if (await isRelayDeviceRevoked(env.NUCLEIC_RELAY_TOKENS, v.claims.roomId, v.claims.deviceId)) {
+    return new Response("revoked", { status: 403 });
+  }
 
   const claims = mintClaims({
     roomId: v.claims.roomId,
@@ -216,13 +237,24 @@ async function roomLog(request: Request, env: Env): Promise<Response> {
   return stub.fetch(new Request("https://room/roomlog", { method: "GET" }));
 }
 
-/** Revoke a device on unpair (admin). KV TTL outlives the longest membership token. */
+/** Revoke a device on unpair. Hosts write only inside their PoP-bound room; the operator-admin
+ * path retains the legacy global override. KV TTL covers the longest membership token. */
 async function revoke(request: Request, env: Env): Promise<Response> {
-  if (!adminOk(request, env)) return unauthorized();
   const body = (await safeJson(request)) as { deviceId?: string } | null;
   if (!body?.deviceId) return new Response("deviceId required", { status: 422 });
-  await env.NUCLEIC_RELAY_TOKENS.put(`revoked:${body.deviceId}`, "1", { expirationTtl: MEMBERSHIP_TTL });
-  return json({ revoked: body.deviceId });
+  if (adminOk(request, env)) {
+    await env.NUCLEIC_RELAY_TOKENS.put(legacyRevocationKey(body.deviceId), "1", {
+      expirationTtl: MEMBERSHIP_TTL,
+    });
+    return json({ revoked: body.deviceId });
+  }
+
+  const host = await authedHostRoom(env.NUCLEIC_RELAY_TOKENS, bearer(request));
+  if (!host) return unauthorized();
+  await env.NUCLEIC_RELAY_TOKENS.put(roomRevocationKey(host.roomId, body.deviceId), "1", {
+    expirationTtl: MEMBERSHIP_TTL,
+  });
+  return json({ revoked: body.deviceId, roomId: host.roomId });
 }
 
 // MARK: - Push (Phase C, out-of-band)

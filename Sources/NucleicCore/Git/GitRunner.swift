@@ -106,8 +106,113 @@ public struct GitRunner: Sendable {
         else {
             throw GitError.spawnFailed("\(executable): not found on PATH")
         }
+        // The single choke point for both `run` and `runRedirected`. Over the ceiling `NSTask`
+        // raises an ObjC exception rather than returning an error, and an ObjC `@throw` unwinds
+        // straight through the `do`/`catch` in `spawn`/`spawnRedirected` into libdispatch and
+        // `abort()` — see ``maxSpawnArguments``. Checking here converts the app-killing condition
+        // into an ordinary `GitError` the caller can handle.
+        if let overflow = spawnArgumentOverflow(target.arguments) {
+            throw GitError.spawnFailed("\(executable): \(overflow)")
+        }
         process.executableURL = target.executableURL
         process.arguments = target.arguments
+    }
+
+    /// How many arguments one invocation may carry: the hard ``maxSpawnArguments`` ceiling less the
+    /// slot the executable itself occupies when a bare name (`"git"`) is spawned through
+    /// `/usr/bin/env` (``resolvedSpawnTarget(executable:args:path:)``). One reserved slot on every
+    /// platform — Windows doesn't need it, but a budget that doesn't vary by host is one fewer way
+    /// for a call site to be right on one OS and fatal on another.
+    public static var maxArguments: Int { maxSpawnArguments - 1 }
+
+    /// Split `items` into runs that each fit in one invocation alongside `leading` fixed arguments.
+    /// Returns `[]` for empty input so a caller can tell "nothing to do" from "one empty batch".
+    public static func batches(_ items: [String], leading: Int) -> [[String]] {
+        guard !items.isEmpty else { return [] }
+        // `max(1, …)` only matters for a nonsensically long `leading`; the spawn guard still
+        // rejects that case with a clean error rather than letting this loop forever.
+        let room = max(1, maxArguments - leading)
+        guard items.count > room else { return [items] }
+        return stride(from: 0, to: items.count, by: room).map {
+            Array(items[$0..<min($0 + room, items.count)])
+        }
+    }
+
+    /// `run(leading + items)`, transparently split across as many invocations as the argument
+    /// ceiling requires — for the commands whose trailing pathspec/rev list is sized by the repo
+    /// rather than by the code (a holder's whole lock set, a branch's whole divergence).
+    ///
+    /// Only for arguments each invocation may carry a *subset* of: a pathspec-filtered read
+    /// (`ls-tree`, `diff`), or a repeated-application write (`add`, `checkout`). A command that
+    /// must see the whole set at once (a path-scoped `commit`) takes ``runPathspecFile`` instead.
+    ///
+    /// stdout is the batches' output concatenated in order, which is exactly what the single
+    /// invocation would have produced for every format used here (NUL- and newline-delimited
+    /// records, and concatenated patches). `status`/`stderr` come from the first failing batch, so
+    /// `ok` still means "all of it succeeded" and existing error handling is unchanged.
+    @discardableResult
+    public func runSpliced(
+        _ leading: [String], _ items: [String], in cwd: String, env: [String: String] = [:],
+        timeout: TimeInterval = GitRunner.defaultTimeout
+    ) async throws -> GitCommandResult {
+        // Empty input runs `leading` alone rather than nothing at all: for most git commands an
+        // absent pathspec means "everything", so skipping the call would silently change meaning.
+        let runs = Self.batches(items, leading: leading.count)
+        var stdout = ""
+        var failure: GitCommandResult?
+        var last: GitCommandResult?
+        for batch in (runs.isEmpty ? [[]] : runs) {
+            let result = try await run(leading + batch, in: cwd, env: env, timeout: timeout)
+            stdout += result.stdout
+            if !result.ok, failure == nil { failure = result }
+            last = result
+        }
+        let representative = failure ?? last
+        return GitCommandResult(
+            status: representative?.status ?? 0,
+            stdout: stdout,
+            stderr: representative?.stderr ?? "")
+    }
+
+    /// ``runSpliced`` with `checked`'s contract: trimmed stdout, or `GitError.commandFailed` when
+    /// any batch exited outside `acceptStatuses`.
+    @discardableResult
+    public func checkedSpliced(
+        _ leading: [String], _ items: [String], in cwd: String, env: [String: String] = [:],
+        acceptStatuses: Set<Int32> = [0], timeout: TimeInterval = GitRunner.defaultTimeout
+    ) async throws -> String {
+        let result = try await runSpliced(leading, items, in: cwd, env: env, timeout: timeout)
+        guard acceptStatuses.contains(result.status) else {
+            throw GitError.commandFailed(
+                command: "git " + leading.joined(separator: " ") + " (\(items.count) paths)",
+                status: result.status,
+                stderr: result.stderr)
+        }
+        return result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// `run(args)` with `paths` delivered through a NUL-delimited **pathspec file** instead of
+    /// argv — for the commands that must see the whole set in one invocation, where
+    /// ``runSpliced`` would change the meaning rather than just the shape (splitting a path-scoped
+    /// `commit` would split the commit). Supported by `add`/`commit`/`checkout`/`restore`/`rm`
+    /// since git 2.25.
+    ///
+    /// `args` must NOT carry a `--` separator or command-line pathspecs of its own; git rejects
+    /// the combination.
+    @discardableResult
+    public func runPathspecFile(
+        _ args: [String], paths: [String], in cwd: String, env: [String: String] = [:],
+        timeout: TimeInterval = GitRunner.defaultTimeout
+    ) async throws -> GitCommandResult {
+        let file = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nucleic-pathspec-\(UUID().uuidString)")
+        // NUL-delimited (`--pathspec-file-nul`) so paths containing spaces, quotes or newlines
+        // survive — the same reason the argv sites pass them as discrete arguments.
+        try Data(paths.joined(separator: "\0").utf8).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        return try await run(
+            args + ["--pathspec-from-file=\(file.path)", "--pathspec-file-nul"],
+            in: cwd, env: env, timeout: timeout)
     }
 
     /// Wall-clock bound for one invocation. Generous because it exists to catch the

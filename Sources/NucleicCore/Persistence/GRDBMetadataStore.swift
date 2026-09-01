@@ -445,6 +445,11 @@ public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPer
             // created before this column exists read NULL, exactly as an ordinary chat does.
             try db.execute(sql: "ALTER TABLE session ADD COLUMN pull_request_handoff TEXT;")
         }
+        migrator.registerMigration("v45-obsidian") { db in
+            // Per-project Obsidian choices, JSON-encoded like sandbox/nvrsion. NULL inherits the
+            // app-wide preferences without materializing a project-specific configuration.
+            try db.execute(sql: "ALTER TABLE project ADD COLUMN obsidian_config TEXT;")
+        }
         return migrator
     }
 
@@ -889,6 +894,7 @@ private struct ProjectRow: Codable, FetchableRecord, PersistableRecord {
     var setup_policy: String
     var sandbox_config: String?
     var nvrsion_config: String?
+    var obsidian_config: String?
     var created_at: Date
     var archived_at: Date?
 
@@ -908,6 +914,9 @@ private struct ProjectRow: Codable, FetchableRecord, PersistableRecord {
         }
         nvrsion_config = p.nvrsion.flatMap { nvrsion in
             (try? JSONEncoder().encode(nvrsion)).map { String(decoding: $0, as: UTF8.self) }
+        }
+        obsidian_config = p.obsidian.flatMap { configuration in
+            (try? JSONEncoder().encode(configuration)).map { String(decoding: $0, as: UTF8.self) }
         }
         created_at = p.createdAt
         archived_at = p.archivedAt
@@ -930,6 +939,9 @@ private struct ProjectRow: Codable, FetchableRecord, PersistableRecord {
             },
             nvrsion: nvrsion_config.flatMap { json in
                 try? JSONDecoder().decode(ProjectNvrsion.self, from: Data(json.utf8))
+            },
+            obsidian: obsidian_config.flatMap { json in
+                try? JSONDecoder().decode(ProjectObsidianConfiguration.self, from: Data(json.utf8))
             },
             createdAt: created_at,
             archivedAt: archived_at)

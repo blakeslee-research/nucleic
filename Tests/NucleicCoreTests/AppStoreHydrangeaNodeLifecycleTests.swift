@@ -7,8 +7,8 @@ import NucleicProtocol
 @MainActor
 @Suite("AppStore HydrangeaNode lifecycle", .serialized, .isolatedContainerSettings)
 struct AppStoreHydrangeaNodeLifecycleTests {
-    @Test func pairingWrappersUseNodeWindowAndRequestIDs() async throws {
-        let runtime = AppHydrangeaNodeRuntime()
+    @Test func uiPairingActionApprovesCancelsAndRejectsStaleRequestIDs() async throws {
+        let runtime = AppHydrangeaNodeRuntime(lanSucceeds: true)
         AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
             runtime.replaceDependencies(appStore: store, live: live)
         }
@@ -28,38 +28,188 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         #expect(fixture.store.pairingQR == window.qrString)
         #expect(fixture.store.hydrangeaNodePairingWindowID == window.id)
 
+        let staticKey = Data(repeating: 0x2a, count: 32)
         let firstResponse = Task {
-            await runtime.requestInboundPairing(deviceID: "mac-old", label: "Old Mac")
+            await runtime.requestInboundPairing(
+                deviceID: "same-mac",
+                label: "First Name",
+                staticPublicKey: staticKey)
         }
         #expect(await hydrangeaEventually {
             await MainActor.run {
-                fixture.store.pendingMacPairRequest?.deviceID == "mac-old"
+                fixture.store.pendingMacPairRequest?.deviceID == "same-mac"
             }
         })
-        await fixture.store.respondToMacPairing(deviceID: "mac-old", approve: true)
+        let firstRequest = try #require(fixture.store.pendingMacPairRequest)
+        #expect(firstRequest.fingerprint == "544E 62CE E803 3709")
+
+        fixture.store.answerPendingMacPairing(true, requestID: UUID())
+        #expect(fixture.store.macPairApprovalState == .awaiting(firstRequest))
+        #expect(fixture.store.pendingMacPairRequest == firstRequest)
+
+        // Claiming Join hides the surface before its response task can suspend. A competing local
+        // dismissal/Cancel for the same alert therefore cannot turn the approval into a decline.
+        fixture.store.answerPendingMacPairing(true, requestID: firstRequest.requestID)
+        #expect(fixture.store.pendingMacPairRequest == nil)
+        #expect(fixture.store.macPairApprovalState == .submitting(firstRequest, approved: true))
+        fixture.store.answerPendingMacPairing(false, requestID: firstRequest.requestID)
+        #expect(fixture.store.macPairApprovalState == .submitting(firstRequest, approved: true))
         #expect(await firstResponse.value)
-        #expect(fixture.store.pendingMacPairRequest == nil)
+        #expect(await hydrangeaEventually {
+            await MainActor.run { fixture.store.macPairApprovalState == .closed }
+        })
 
-        let currentResponse = Task {
-            await runtime.requestInboundPairing(deviceID: "mac-current", label: "Current Mac")
+        let newerResponse = Task {
+            await runtime.requestInboundPairing(
+                deviceID: "same-mac",
+                label: "New Name",
+                staticPublicKey: staticKey)
         }
         #expect(await hydrangeaEventually {
             await MainActor.run {
-                fixture.store.pendingMacPairRequest?.deviceID == "mac-current"
+                fixture.store.pendingMacPairRequest?.label == "New Name"
             }
         })
+        let newerRequest = try #require(fixture.store.pendingMacPairRequest)
+        #expect(newerRequest.requestID != firstRequest.requestID)
 
-        // The old device response cannot resolve a newer request, even though the window remains.
-        await fixture.store.respondToMacPairing(deviceID: "mac-old", approve: false)
-        #expect(fixture.store.pendingMacPairRequest?.deviceID == "mac-current")
-        #expect(fixture.store.hydrangeaInboundPairingRequestID != nil)
+        // Correlation is the request ID, not the reused device ID.
+        fixture.store.answerPendingMacPairing(true, requestID: firstRequest.requestID)
+        #expect(fixture.store.macPairApprovalState == .awaiting(newerRequest))
+        #expect(fixture.store.pendingMacPairRequest == newerRequest)
 
-        await fixture.store.respondToMacPairing(deviceID: "mac-current", approve: false)
-        #expect(await currentResponse.value == false)
-        #expect(fixture.store.pendingMacPairRequest == nil)
-        #expect(fixture.store.hydrangeaInboundPairingRequestID == nil)
+        fixture.store.answerPendingMacPairing(false, requestID: newerRequest.requestID)
+        #expect(await newerResponse.value == false)
+        #expect(await hydrangeaEventually {
+            await MainActor.run { fixture.store.macPairApprovalState == .closed }
+        })
 
         await fixture.store.stopSyncServer()
+    }
+
+    @Test func nodeFirstWriterWinsAgainstLocalRemoteTimeoutAndWindowClose() async throws {
+        let runtime = AppHydrangeaNodeRuntime(lanSucceeds: true)
+        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
+            runtime.replaceDependencies(appStore: store, live: live)
+        }
+        defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
+
+        let fixture = try await AppStoreHydrangeaFixture()
+        defer { fixture.cleanup() }
+        await fixture.store.startSyncServer(additionalListeners: [AppLifecycleListener()])
+        await fixture.store.beginPairing()
+        let node = try #require(fixture.store.hydrangeaNode)
+        let bridge = try #require(runtime.serverBridge())
+
+        let remoteWins = Task {
+            await runtime.requestInboundPairing(deviceID: "remote-wins", label: "Remote")
+        }
+        #expect(await hydrangeaEventually {
+            await MainActor.run {
+                fixture.store.pendingMacPairRequest?.deviceID == "remote-wins"
+            }
+        })
+        let remoteRequest = try #require(fixture.store.pendingMacPairRequest)
+        await bridge.respondToMacPairing(
+            deviceID: "remote-wins", requestID: nil, approve: true)
+        await bridge.respondToMacPairing(
+            deviceID: "remote-wins", requestID: UUID(), approve: true)
+        #expect(fixture.store.pendingMacPairRequest == remoteRequest)
+        #expect(fixture.store.macPairApprovalState == .awaiting(remoteRequest))
+        await bridge.respondToMacPairing(
+            deviceID: "remote-wins", requestID: remoteRequest.requestID, approve: false)
+        #expect(await remoteWins.value == false)
+        #expect(await hydrangeaEventually {
+            await MainActor.run { fixture.store.macPairApprovalState == .closed }
+        })
+        fixture.store.answerPendingMacPairing(true, requestID: remoteRequest.requestID)
+        #expect(fixture.store.macPairApprovalState == .closed)
+
+        let timeoutWins = Task {
+            await runtime.requestInboundPairing(deviceID: "timeout-wins", label: "Timeout")
+        }
+        #expect(await hydrangeaEventually {
+            await MainActor.run {
+                fixture.store.pendingMacPairRequest?.deviceID == "timeout-wins"
+            }
+        })
+        let timeoutRequest = try #require(fixture.store.pendingMacPairRequest)
+        let pending = try #require(await node.pendingInboundPairing)
+        await node.timeoutInboundPairing(
+            requestID: pending.request.requestID,
+            generationID: pending.generationID)
+        #expect(await timeoutWins.value == false)
+        #expect(await hydrangeaEventually {
+            await MainActor.run { fixture.store.macPairApprovalState == .closed }
+        })
+        fixture.store.answerPendingMacPairing(true, requestID: timeoutRequest.requestID)
+        #expect(fixture.store.macPairApprovalState == .closed)
+
+        let closeWins = Task {
+            await runtime.requestInboundPairing(deviceID: "close-wins", label: "Close")
+        }
+        #expect(await hydrangeaEventually {
+            await MainActor.run {
+                fixture.store.pendingMacPairRequest?.deviceID == "close-wins"
+            }
+        })
+        let closeRequest = try #require(fixture.store.pendingMacPairRequest)
+        let window = try #require((await node.diagnostics.serverSnapshot()).pairingWindow)
+        await node.closePairingWindow(id: window.id)
+        #expect(await closeWins.value == false)
+        #expect(await hydrangeaEventually {
+            await MainActor.run { fixture.store.macPairApprovalState == .closed }
+        })
+        fixture.store.answerPendingMacPairing(true, requestID: closeRequest.requestID)
+        #expect(fixture.store.macPairApprovalState == .closed)
+
+        await fixture.store.stopSyncServer()
+    }
+
+    @Test func unavailableNodeClosesClaimedPairingAndSurfacesError() async throws {
+        let fixture = try await AppStoreHydrangeaFixture()
+        defer { fixture.cleanup() }
+        let request = MacPairRequest(
+            requestID: UUID(),
+            deviceID: "departed-host",
+            label: "Departed Mac",
+            staticPublicKey: Data(repeating: 0x44, count: 32))
+        fixture.store.macPairApprovalState = .awaiting(request)
+        fixture.store.pendingMacPairRequest = request
+
+        fixture.store.answerPendingMacPairing(true, requestID: request.requestID)
+
+        #expect(fixture.store.macPairApprovalState == .closed)
+        #expect(fixture.store.pendingMacPairRequest == nil)
+        #expect(fixture.store.lastError?.contains("pairing service stopped") == true)
+        #expect(fixture.store.retiredMacPairRequestIDs.contains(request.requestID))
+    }
+
+    @Test func retiredPairingRequestIDsStayBoundedAndBlockRecentLateProjection() async throws {
+        let fixture = try await AppStoreHydrangeaFixture()
+        defer { fixture.cleanup() }
+        let requestIDs = (0...AppStore.retiredMacPairRequestIDLimit).map { _ in UUID() }
+
+        for requestID in requestIDs {
+            fixture.store.retireMacPairRequestID(requestID)
+        }
+        // Duplicate closures do not consume FIFO capacity or perturb eviction order.
+        fixture.store.retireMacPairRequestID(requestIDs.last!)
+
+        #expect(fixture.store.retiredMacPairRequestIDs.count == AppStore.retiredMacPairRequestIDLimit)
+        #expect(!fixture.store.retiredMacPairRequestIDs.contains(requestIDs.first!))
+        #expect(fixture.store.retiredMacPairRequestIDs.contains(requestIDs.last!))
+
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        await fixture.store.foldHydrangeaNode(event: .inboundPairingRequested(
+            HydrangeaInboundPairingRequest(
+                requestID: requestIDs.last!,
+                deviceID: "late-device",
+                label: "Late callback",
+                requestedAt: now,
+                deadline: now.addingTimeInterval(120))))
+        #expect(fixture.store.macPairApprovalState == .closed)
+        #expect(fixture.store.pendingMacPairRequest == nil)
     }
 
     // MARK: - Checkpoint 2b: node-owned mesh membership and peer state

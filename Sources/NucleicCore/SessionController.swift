@@ -64,6 +64,10 @@ public actor SessionController {
     /// when supplied. The app supplies it unconditionally; the backend uses it to re-invoke this
     /// session as a fresh turn when an armed monitor fires. See `MonitorEventSink`.
     private let monitorEventSink: MonitorEventSink?
+    /// Obsidian tool bridge. Nil means this session has no configured vault tools.
+    private let obsidianWiring: ObsidianToolHandlers?
+    /// Delivers `obsidian_watch` events back into this session as fresh turns.
+    private let obsidianEventSink: MonitorEventSink?
     /// Project knowledge-graph tool bridge — exposed as `nucleic_knowledge_search` / `_get` /
     /// `_add` / `_edit` on every run when supplied. The app supplies it for any chat on a real,
     /// persisted project; a Scratch chat gets `nil` and sees none of the four tools.
@@ -166,6 +170,8 @@ public actor SessionController {
         orchestraAskSupervisorHandler: OrchestraAskSupervisorHandler? = nil,
         meshMessagingHandlers: MeshMessagingHandlers? = nil,
         monitorEventSink: MonitorEventSink? = nil,
+        obsidianWiring: ObsidianToolHandlers? = nil,
+        obsidianEventSink: MonitorEventSink? = nil,
         knowledgeHandlers: KnowledgeToolHandlers? = nil,
         knowledgeDigestProvider: KnowledgeDigestProvider? = nil,
         pullRequestReviewHandlers: PullRequestReviewHandlers? = nil,
@@ -192,6 +198,8 @@ public actor SessionController {
         self.orchestraAskSupervisorHandler = orchestraAskSupervisorHandler
         self.meshMessagingHandlers = meshMessagingHandlers
         self.monitorEventSink = monitorEventSink
+        self.obsidianWiring = obsidianWiring
+        self.obsidianEventSink = obsidianEventSink
         self.knowledgeHandlers = knowledgeHandlers
         self.knowledgeDigestProvider = knowledgeDigestProvider
         self.pullRequestReviewHandlers = pullRequestReviewHandlers
@@ -1873,6 +1881,8 @@ public actor SessionController {
             orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
             meshMessaging: meshMessagingHandlers,
             knowledge: knowledgeHandlers,
+            obsidian: obsidianWiring,
+            obsidianEvents: obsidianEventSink,
             pullRequestReview: activePullRequestReviewHandlers,
             monitorEventSink: monitorEventSink,
             appendSystemPrompt: appendedSystemPrompt(knowledgeBriefing: knowledgeBriefing))
@@ -1920,6 +1930,8 @@ public actor SessionController {
             orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
             meshMessaging: meshMessagingHandlers,
             knowledge: knowledgeHandlers,
+            obsidian: obsidianWiring,
+            obsidianEvents: obsidianEventSink,
             pullRequestReview: activePullRequestReviewHandlers,
             monitorEventSink: monitorEventSink,
             appendSystemPrompt: appendedSystemPrompt(knowledgeBriefing: knowledgeBriefing))
@@ -2114,6 +2126,8 @@ public actor SessionController {
                 orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
                 meshMessaging: meshMessagingHandlers,
                 knowledge: knowledgeHandlers,
+                obsidian: obsidianWiring,
+                obsidianEvents: obsidianEventSink,
                 pullRequestReview: activePullRequestReviewHandlers,
                 monitorEventSink: monitorEventSink,
                 appendSystemPrompt: appendedSystemPrompt(knowledgeBriefing: knowledgeBriefing))
@@ -2141,6 +2155,8 @@ public actor SessionController {
                 orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
                 meshMessaging: meshMessagingHandlers,
                 knowledge: knowledgeHandlers,
+                obsidian: obsidianWiring,
+                obsidianEvents: obsidianEventSink,
                 pullRequestReview: activePullRequestReviewHandlers,
                 monitorEventSink: monitorEventSink,
                 appendSystemPrompt: appendedSystemPrompt(knowledgeBriefing: knowledgeBriefing))

@@ -249,6 +249,20 @@ public struct ProjectNvrsion: Sendable, Codable, Equatable {
     }
 }
 
+/// Per-project Obsidian choices. `nil` fields inherit the app-wide Obsidian settings; an absent
+/// configuration means the project has no overrides at all.
+public struct ProjectObsidianConfiguration: Sendable, Codable, Equatable {
+    /// The stable 16-character vault key from Obsidian's `obsidian.json`, never a display name.
+    public var vaultID: String?
+    /// Overrides the app-wide knowledge-graph export folder for this project when nonempty.
+    public var kgSyncFolder: String?
+
+    public init(vaultID: String? = nil, kgSyncFolder: String? = nil) {
+        self.vaultID = vaultID
+        self.kgSyncFolder = kgSyncFolder
+    }
+}
+
 /// App-wide container preferences, persisted in `UserDefaults`. These gate and seed the
 /// *per-project* `ProjectSandbox` config above — they never sandbox sessions on their own.
 /// Surfaced in Settings → General; read here so `NucleicCore` (e.g. `SessionController`,
@@ -1407,6 +1421,8 @@ public struct Project: Identifiable, Sendable, Codable, Equatable {
     /// nvrsion (Beta) settings. `nil`/`enabled == false` → classic per-session-worktree behavior
     /// (the default). See `nvrsionActive` for the full gate (NVRSION §10).
     public var nvrsion: ProjectNvrsion?
+    /// Optional project-local Obsidian vault and knowledge-sync folder overrides.
+    public var obsidian: ProjectObsidianConfiguration?
     public var createdAt: Date
     /// When the project was archived, or `nil` if it's active. Archiving hides the project
     /// from the active list and stops its live sessions, but leaves all files and records in
@@ -1426,6 +1442,7 @@ public struct Project: Identifiable, Sendable, Codable, Equatable {
         setupPolicy: SetupPolicy = .block,
         sandbox: ProjectSandbox? = nil,
         nvrsion: ProjectNvrsion? = nil,
+        obsidian: ProjectObsidianConfiguration? = nil,
         createdAt: Date = Date(),
         archivedAt: Date? = nil
     ) {
@@ -1441,6 +1458,7 @@ public struct Project: Identifiable, Sendable, Codable, Equatable {
         self.setupPolicy = setupPolicy
         self.sandbox = sandbox
         self.nvrsion = nvrsion
+        self.obsidian = obsidian
         self.createdAt = createdAt
         self.archivedAt = archivedAt
     }

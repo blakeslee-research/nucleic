@@ -2324,7 +2324,9 @@ final class RemoteStore: ObservableObject {
     /// the answer to the Mac that forwarded it and clears the prompt optimistically.
     func respondMacPair(_ approve: Bool) {
         guard let req = pendingMacPairRequest else { return }
-        if let id = pendingMacPairHostID { connections[id]?.send(.respondMacPair(req.deviceID, approve)) }
+        if let id = pendingMacPairHostID {
+            connections[id]?.respondToMacPairing(req, approved: approve)
+        }
         pendingMacPairRequest = nil
         pendingMacPairHostID = nil
     }

@@ -500,8 +500,9 @@ Mutter build) moves from being a *gate on shipping* to being N5's **acceptance t
   published stable tag (extending the existing tag-lockstep check in HYDRASHELL.md §12).
 - **CI** (`.gitea/workflows/hydrangeaos.yml`): package builds → Gitea Debian registry plus signed
   legacy apt repo publish to R2 → mmdebstrap per tier × arch → OCI images publish to GHCR
-  (primary) + VM rootfs tarballs publish to R2 → test suites (§10). Runner image CI
-  continues in `runner-image.yml`, now FROM hydrangeaos-agent.
+  (primary) + VM rootfs tarballs publish to GHCR as single-blob OCI artifacts (what the app
+  pulls) and mirror to R2 under `images/` (the plain-URL escape hatch) → test suites (§10).
+  Runner image CI continues in `runner-image.yml`, now FROM hydrangeaos-agent.
 - **GHCR namespace**: every Nucleic package lives in the `blakeslee-research` **org**
   (`ghcr.io/blakeslee-research/…`), matching the Gitea owner and the hydrashell artifact. That org
   is *not* the GitHub mirror's repo owner, so the `.github/` workflows hardcode the namespace and
@@ -533,7 +534,7 @@ os/
   images/                      # (N2) per-tier extras: agent CLI layer, playwright layer,
                                #   runner Dockerfile once rebased
 shell/hydrangeaos-init/              # init crate, in the existing cargo workspace
-.gitea/workflows/hydrangeaos.yml     # binaries → Gitea debs → rootfs → smoke → GHCR images + R2 rootfs tarballs
+.gitea/workflows/hydrangeaos.yml     # binaries → Gitea debs → rootfs → smoke → GHCR images + rootfs artifacts (mirrored to R2)
 docs/HYDRANGEAOS.md                  # this doc
 ```
 

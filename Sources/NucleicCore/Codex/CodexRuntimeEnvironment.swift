@@ -123,6 +123,23 @@ enum CodexRuntimeEnvironment {
             ])
         }
         if run.allowHostExec { names.append("host_exec") }
+        if run.obsidian != nil {
+            names.append(contentsOf: [
+                MCPApprovalServer.obsidianStatusToolName,
+                MCPApprovalServer.obsidianListToolName,
+                MCPApprovalServer.obsidianReadToolName,
+                MCPApprovalServer.obsidianSearchToolName,
+                MCPApprovalServer.obsidianGraphToolName,
+                MCPApprovalServer.obsidianWatchToolName,
+                MCPApprovalServer.obsidianWriteToolName,
+                MCPApprovalServer.obsidianPatchToolName,
+                MCPApprovalServer.obsidianMoveToolName,
+                MCPApprovalServer.obsidianDeleteToolName,
+                MCPApprovalServer.obsidianOpenToolName,
+                MCPApprovalServer.obsidianCommandToolName,
+                MCPApprovalServer.obsidianPluginsToolName,
+            ])
+        }
         return names
     }
 

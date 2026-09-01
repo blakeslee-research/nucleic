@@ -7,10 +7,9 @@ import NucleicTailnet
 public enum PeerEndpoint: Sendable, Equatable {
     case lan(host: String, port: UInt16)
     case tailnet(host: String, port: UInt16)
-    /// A peer rediscovered live on the LAN via Bonjour (`_nucleic._tcp`), matched on its static-key
-    /// fingerprint in the TXT record. Dialed as a `.service` endpoint (Bonjour resolves it to the
-    /// peer's *current* address at connect time), so it finds a sibling whose OS-assigned LAN port
-    /// changed on relaunch even before any stored hint refreshes. Same-subnet only.
+    /// A peer rediscovered through DNS-SD (`_nucleic._tcp`), matched on its static-key fingerprint
+    /// in the TXT record. `local.` is link-local Bonjour; any other domain is routed wide-area
+    /// DNS-SD. Both are dialed as `.service` endpoints and resolve at connect time.
     case bonjour(serviceName: String, domain: String)
     /// The peer's relay room, reached with the membership token it issued us. Port-independent:
     /// the room is the peer's permanent identity, so this reconnects a sibling Mac whose LAN port
@@ -25,6 +24,13 @@ public enum PeerEndpoint: Sendable, Equatable {
         case .tailnet: .tailnet
         case .relay: .relay
         }
+    }
+
+    /// Whether this Bonjour-shaped service came from a routed DNS-SD domain rather than mDNS.
+    public var isWideAreaDiscovery: Bool {
+        guard case .bonjour(_, let domain) = self else { return false }
+        let normalized = domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        return normalized != "local"
     }
 }
 

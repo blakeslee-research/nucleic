@@ -58,16 +58,23 @@ extension HydrangeaNode {
               await server.store.device(id) != nil,
               currentCommittedServer(expectedGenerationID: server.generationID) != nil
         else { return false }
+        // The durable local tombstone must not wait on the best-effort Relay request.
         await server.host.tombstone(deviceID: id)
         await refreshPairedDevices(expectedGenerationID: server.generationID)
-        guard let client = currentCommittedClient(
-            expectedGenerationID: server.generationID)
-        else { return true }
-        await client.runtime.reconcile()
-        guard currentCommittedClient(expectedGenerationID: server.generationID) != nil else {
-            return true
+        if let client = currentCommittedClient(expectedGenerationID: server.generationID) {
+            await client.runtime.reconcile()
+            if currentCommittedClient(expectedGenerationID: server.generationID) != nil {
+                await gossipRosterIfChanged(generationID: server.generationID)
+            }
         }
-        await gossipRosterIfChanged(generationID: server.generationID)
+        do { try await server.transports.revokeRelayMembership(deviceID: id) }
+        catch {
+            diagnosticsLog.append(
+                subsystem: .server,
+                message: "relay membership revoke failed for \(id): "
+                    + error.localizedDescription,
+                at: serverDependencies.clock.now())
+        }
         return true
     }
 
@@ -77,6 +84,7 @@ extension HydrangeaNode {
             .filter { $0.kind.canOwnSessions }
             .sorted { $0.deviceID < $1.deviceID }
         var tombstonedDeviceIDs: [String] = []
+        // Complete the whole local batch before the first best-effort Relay request.
         for device in devices {
             guard currentCommittedServer(expectedGenerationID: server.generationID) != nil else {
                 break
@@ -87,10 +95,19 @@ extension HydrangeaNode {
         await refreshPairedDevices(expectedGenerationID: server.generationID)
         if let client = currentCommittedClient(expectedGenerationID: server.generationID) {
             await client.runtime.reconcile()
-            guard currentCommittedClient(expectedGenerationID: server.generationID) != nil else {
-                return tombstonedDeviceIDs
+            if currentCommittedClient(expectedGenerationID: server.generationID) != nil {
+                await gossipRosterIfChanged(generationID: server.generationID)
             }
-            await gossipRosterIfChanged(generationID: server.generationID)
+        }
+        for deviceID in tombstonedDeviceIDs {
+            do { try await server.transports.revokeRelayMembership(deviceID: deviceID) }
+            catch {
+                diagnosticsLog.append(
+                    subsystem: .server,
+                    message: "relay membership revoke failed for \(deviceID): "
+                        + error.localizedDescription,
+                    at: serverDependencies.clock.now())
+            }
         }
         return tombstonedDeviceIDs
     }
