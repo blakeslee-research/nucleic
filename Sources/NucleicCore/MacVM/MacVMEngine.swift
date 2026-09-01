@@ -1294,6 +1294,20 @@ public actor MacVMEngine {
         }
     }
 
+    /// Every clone this process must not delete no matter what a keep-list says: a running guest,
+    /// and — just as important — one **suspended to disk**, whose saved runtime state lives in its
+    /// bundle and is the only thing a resume can restore from.
+    ///
+    /// ``reconcileDisk(keepNames:)`` is unconditional by design, because at launch nothing is live.
+    /// A mid-session reclamation pass has no such luxury, so it unions this in first.
+    func retainedInstanceNames() -> Set<String> {
+        Set(live.keys).union(diskSuspended.keys)
+    }
+
+    /// The engine's whole on-disk footprint — clones, both golden bases, the cached restore images
+    /// and Linux artifacts — so a reclamation pass can weigh it before and after.
+    nonisolated var localStorageRoot: URL { storageRoot }
+
     // MARK: - Background activity
 
     /// Hold the anti-nap assertion while **any** guest is running — a per-session `live` VM *or* the

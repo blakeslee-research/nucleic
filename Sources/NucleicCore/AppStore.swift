@@ -1328,6 +1328,16 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// isn't trying to hold everything anyway).
     public var hydrangeaFullStorageEnabled: Bool = false
 
+    /// Live state of the manual "Clean Up" pass (`reclaimStorageNow`) — its current stage while it
+    /// runs, and what it freed once it finishes. Settings observes this; it is not persisted, since
+    /// a result from a previous launch says nothing about the disk now.
+    public private(set) var storageReclamation = StorageReclamationReport()
+
+    /// The in-flight reclamation pass, so the button is single-flight: the sweeps it drives are the
+    /// same ones the background loop runs, and two of them racing over the same session directories
+    /// would fight over `sessionStorageMaintenanceTasks` slots for no gain.
+    @ObservationIgnored private var storageReclamationTask: Task<Void, Never>?
+
     /// Whether to summarize runs of tool calls (set by the app from Settings). The
     /// calls are coalesced into one block either way; when false the block lists them
     /// plainly, so the AFM summary work for tool-call groups is skipped entirely.
@@ -13787,15 +13797,21 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
 
     /// Reclaim ephemeral scratch directories with no live session — orphans left by a crash or by a
     /// truly-ephemeral chat whose window never got a clean close. Best-effort; failures are retried
-    /// next launch.
-    public func sweepOrphanedScratchDirs() {
+    /// next launch. Returns how many it removed, for the manual reclamation pass's report.
+    @discardableResult
+    public func sweepOrphanedScratchDirs() -> Int {
         let fm = FileManager.default
         guard let dirs = try? fm.contentsOfDirectory(
-            at: ephemeralScratchBase, includingPropertiesForKeys: nil) else { return }
+            at: ephemeralScratchBase, includingPropertiesForKeys: nil) else { return 0 }
         let live = Set(controllers.keys.map(\.rawValue))
+        var removed = 0
         for dir in dirs where !live.contains(dir.lastPathComponent) {
-            try? fm.removeItem(at: dir)
+            do {
+                try fm.removeItem(at: dir)
+                removed += 1
+            } catch { /* best-effort — retried next launch */ }
         }
+        return removed
     }
 
     /// Sessions whose anchor refs this launch's sweep has already retired. In memory and per
@@ -13921,19 +13937,35 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// archived or moved-away chat — "Never" means "don't reclaim a live chat's sandbox because it
     /// went quiet", not "never free anything".
     func sweepIdleContainers() async {
-        guard containerCloneRetentionInterval != nil || scratchContainerRetentionInterval != nil,
-              let containerManager
+        guard containerCloneRetentionInterval != nil || scratchContainerRetentionInterval != nil
         else { return }
         let cutoff =
             containerCloneRetentionInterval.map { now().addingTimeInterval(-$0) } ?? .distantPast
+        await reclaimIdleSandboxes(
+            cloneCutoff: cutoff, scratchIdleRetention: scratchContainerRetentionInterval)
+    }
+
+    /// The keep-list computation and reclamation both sweeps share. Split out from
+    /// ``sweepIdleContainers()`` so the manual pass can run it with a `.distantPast` cutoff even
+    /// when both retention settings say "Never" — "Never" means "don't reclaim a live chat's
+    /// sandbox because it went quiet", and an explicit Clean Up is not that.
+    ///
+    /// The same keep-list governs macOS/Linux **VM** clones, which are the larger artifact of the
+    /// two: whether a chat's environment is still worth its disk doesn't depend on which kind of
+    /// environment it is. Returns it so the VM pass doesn't recompute it.
+    @discardableResult
+    func reclaimIdleSandboxes(
+        cloneCutoff: Date, scratchIdleRetention: TimeInterval?
+    ) async -> [SessionID] {
         let activeProjectIDs = Set(projects.map(\.id))
         let busy = Set(summaries.filter { $0.status.hasTurnInFlight }.map(\.id))
         let allSessions = (try? await database.loadAllSessions()) ?? []
         let keep = Self.idleContainerKeepIDs(
             sessions: allSessions, activeProjectIDs: activeProjectIDs, busy: busy,
-            openSessionID: openSessionID, cutoff: cutoff)
-        await containerManager.reclaimIdleClones(
-            keepSessions: keep, scratchIdleRetention: scratchContainerRetentionInterval)
+            openSessionID: openSessionID, cutoff: cloneCutoff)
+        await containerManager?.reclaimIdleClones(
+            keepSessions: keep, scratchIdleRetention: scratchIdleRetention)
+        return keep
     }
 
     /// Archive listing itself decompresses the gzip stream, so bound both discovery and mutation.
@@ -13942,19 +13974,41 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     private static let maxRuntimeChecksPerSweep = 8
     private static let maxRuntimePrunesPerSweep = 2
 
+    /// What one storage sweep pass actually did. The background loop ignores it — it runs again in
+    /// a minute either way — but the manual reclamation pass loops until a round reports no
+    /// progress, and "no progress" has to distinguish *nothing left to do* from *this pass hit its
+    /// cap*. `examined` matters for the runtime prune specifically: its first rounds are all
+    /// discovery (stat-ing cold session homes) and start nothing, so a `started`-only test would
+    /// declare the backlog drained before it had looked at any of it.
+    struct SessionStorageSweepProgress: Sendable {
+        var examined = 0
+        var started = 0
+        var madeProgress: Bool { examined > 0 || started > 0 }
+        static func + (lhs: Self, rhs: Self) -> Self {
+            .init(examined: lhs.examined + rhs.examined, started: lhs.started + rhs.started)
+        }
+    }
+
     /// Migrate historic inactive sandbox storage after the configured idle window. Uncompressed
     /// homes are pruned in place; legacy whole-session archives are unpacked, pruned, and re-packed
     /// so existing installations benefit without wiping sessions or permanently expanding packed
     /// ones. This deliberately runs on Optimized-storage Macs as well as All-Copies Macs.
-    func sweepPrunableSessionRuntime() async {
-        guard let interval = sessionRuntimePruneInterval else { return }
+    @discardableResult
+    func sweepPrunableSessionRuntime(
+        interval overrideInterval: TimeInterval? = nil,
+        checkLimit: Int = AppStore.maxRuntimeChecksPerSweep,
+        pruneLimit: Int = AppStore.maxRuntimePrunesPerSweep
+    ) async -> SessionStorageSweepProgress {
+        guard let interval = overrideInterval ?? sessionRuntimePruneInterval else { return .init() }
+        var progress = SessionStorageSweepProgress()
         let cutoff = now().addingTimeInterval(-interval)
         let transferring = Set((try? await database.allActiveTransfers())?.map(\.sessionID) ?? [])
         let allSessions = (try? await database.loadAllSessions()) ?? []
         let unchecked = allSessions.filter {
             $0.updatedAt <= cutoff && runtimePruneCheckedUpdates[$0.id] != $0.updatedAt
                 && runtimePrunePendingUpdates[$0.id] != $0.updatedAt
-        }.prefix(Self.maxRuntimeChecksPerSweep)
+        }.prefix(checkLimit)
+        progress.examined = unchecked.count
         // Hundreds of cold homes can mean thousands of stats, and archived homes require a gzip
         // listing. Probe off-main once per persisted update stamp; the actor-owned safety gate is
         // repeated immediately before any mutation starts.
@@ -13977,7 +14031,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         for session in allSessions
         where runtimePrunePendingUpdates[session.id] == session.updatedAt
         {
-            guard started < Self.maxRuntimePrunesPerSweep else { break }
+            guard started < pruneLimit else { break }
             guard let dir = eligibleSessionStorageDirectory(
                     for: session, transferring: transferring, allowingArchive: true)
             else { continue }
@@ -13999,6 +14053,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             }
             started += 1
         }
+        progress.started = started
+        return progress
     }
 
     /// The most storage compressions one sweep pass may start. Each is a background `tar` of a
@@ -14023,8 +14079,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// on this same actor first, so "not being read" here can't go stale mid-pass. The tar
     /// itself runs detached at background priority; its main-actor map entry is what
     /// `ensureController` awaits before hydrating the same session.
-    func sweepCompressibleSessionStorage() async {
-        guard let interval = sessionStorageCompressionInterval else { return }
+    @discardableResult
+    func sweepCompressibleSessionStorage(
+        interval overrideInterval: TimeInterval? = nil,
+        limit: Int = AppStore.maxCompressionsPerSweep
+    ) async -> SessionStorageSweepProgress {
+        guard let interval = overrideInterval ?? sessionStorageCompressionInterval
+        else { return .init() }
         let cutoff = now().addingTimeInterval(-interval)
         // A transferring session's files belong to the transfer until it commits (mesh P5).
         let transferring = Set((try? await database.allActiveTransfers())?.map(\.sessionID) ?? [])
@@ -14034,12 +14095,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let allSessions = (try? await database.loadAllSessions()) ?? []
         var started = 0
         for session in allSessions {
-            guard started < Self.maxCompressionsPerSweep else { break }
+            guard started < limit else { break }
             guard session.updatedAt <= cutoff else { continue }
             if beginSessionStorageCompression(session, transferring: transferring) {
                 started += 1
             }
         }
+        return .init(started: started)
     }
 
     /// Start one session's storage compression if every safety guard passes; returns whether a
@@ -14138,6 +14200,177 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 deleted += 1
             }
         }
+    }
+
+    // MARK: - Manual storage reclamation
+
+    /// How many rounds the manual pass will loop its session-storage sweeps before giving up. Each
+    /// round packs or prunes up to `manualSessionSweepLimit` chats, so this ceiling is far above any
+    /// real backlog; it exists only so a sweep that somehow never converges (a tar that fails and
+    /// leaves its chat eligible forever) can't spin indefinitely.
+    private static let maxManualReclamationRounds = 400
+    /// Per-round caps for the manual pass. Much larger than the background loop's 2-and-4, because
+    /// the trickle there exists to stay invisible on a Mac someone is working on, and this is a
+    /// button the user pressed and is watching.
+    private static let manualSessionSweepLimit = 32
+
+    /// Drain, on demand, every storage backlog the background maintenance only nibbles at.
+    ///
+    /// The sweeps this drives all exist already, and each shipped forward-looking: compression when
+    /// compression landed, clone reclamation when the container sweep landed, shard collection when
+    /// GC landed. None of them went back for what was on disk before. Combined with per-pass caps
+    /// (two runtime prunes and four compressions a minute), an hourly shard collector that visits
+    /// **one project per pass**, and a VM reconcile that only ever ran at launch, a long-lived
+    /// install can carry many gigabytes that every one of those fixes was written to prevent.
+    /// This is the pass that goes and gets it.
+    ///
+    /// Nothing here is new destruction. Every stage is an existing reclaimer run over its full
+    /// backlog instead of a slice, plus the one gap where no caller existed at all: a deleted
+    /// project's Hydrangea shard directory, which `deleteProject` never evicted and no collector
+    /// ever visited (the hourly one iterates the projects the app knows, and a deleted project is
+    /// by definition not among them). Chats are never deleted — that is
+    /// `sessionDataRetentionInterval`'s opt-in policy, not a cleanup button's business.
+    ///
+    /// - Parameter compressionInterval: idle window for whole-session compression, supplied by the
+    ///   app layer because the *policy* lives there. Passing it explicitly is what lets the manual
+    ///   pass compress on an Optimized-storage Mac, where `sessionStorageCompressionInterval` is
+    ///   deliberately nil: the background gate says "don't take this on automatically", which is a
+    ///   different question from whether the user may ask for it. Nil falls back to the configured
+    ///   interval, so a caller that has no policy to offer gets the background behavior.
+    ///
+    /// Byte figures cover the four storage roots this measures — session storage, the Hydrangea
+    /// store, the sandbox engine's, and the VM engine's. Worktree checkouts reclaimed by the
+    /// archived-worktree stage live in the user's own repositories and are deliberately not walked,
+    /// so the reported total is a floor.
+    public func reclaimStorageNow(compressionInterval: TimeInterval? = nil) {
+        guard storageReclamationTask == nil else { return }
+        var starting = StorageReclamationReport()
+        starting.inProgress = true
+        starting.stage = "Starting…"
+        storageReclamation = starting
+        storageReclamationTask = Task { [weak self] in
+            await self?.runStorageReclamation(compressionInterval: compressionInterval)
+            self?.storageReclamationTask = nil
+        }
+    }
+
+    /// Cancel an in-flight pass. Work already handed to a detached task (a running tar) finishes —
+    /// interrupting one mid-archive is how you get a half-written `.tar.gz` — but no further stage
+    /// starts.
+    public func cancelStorageReclamation() {
+        storageReclamationTask?.cancel()
+    }
+
+    private func runStorageReclamation(compressionInterval: TimeInterval?) async {
+        var report = storageReclamation
+        func publish(_ stage: String) {
+            report.stage = stage
+            storageReclamation = report
+        }
+
+        // ── Archived worktrees, and the anchor refs that pin shards ──────────────────────────
+        // First, deliberately. Retiring an archived chat's `refs/nucleic/*` anchors is what makes
+        // its snapshot objects unreachable; run it after the collector and the collector still sees
+        // them as roots, so the whole Hydrangea stage would find nothing to free.
+        publish("Reclaiming archived worktrees…")
+        await sweepArchivedWorktrees()
+        report.orphanedScratchDirsRemoved = sweepOrphanedScratchDirs()
+
+        // ── Session storage: compression + runtime prune ─────────────────────────────────────
+        let sessionsRoot = transcriptsDir
+        let sessionsBefore = await measureAllocatedBytes(sessionsRoot)
+        var rounds = 0
+        while rounds < Self.maxManualReclamationRounds, !Task.isCancelled {
+            rounds += 1
+            let pruned = await sweepPrunableSessionRuntime(
+                interval: compressionInterval,
+                checkLimit: Self.manualSessionSweepLimit * 4,
+                pruneLimit: Self.manualSessionSweepLimit)
+            let packed = await sweepCompressibleSessionStorage(
+                interval: compressionInterval, limit: Self.manualSessionSweepLimit)
+            report.sessionsRuntimePruned += pruned.started
+            report.sessionsCompressed += packed.started
+            publish(
+                "Compressing chat storage… "
+                    + "\(report.sessionsCompressed + report.sessionsRuntimePruned) processed")
+            guard (pruned + packed).madeProgress else { break }
+            // Each sweep hands its work to a detached task and returns; without waiting, the next
+            // round would find every candidate already holding a maintenance slot and skip it.
+            await drainSessionStorageMaintenance()
+        }
+        report.sessionBytesReclaimed = max(0, sessionsBefore - (await measureAllocatedBytes(sessionsRoot)))
+        publish("Collecting Hydrangea shards…")
+
+        // ── Hydrangea shard store ───────────────────────────────────────────────────────────
+        let storeRoot = hydrangeaDurabilityStoreRoot
+        let hydrangeaBefore = await measureAllocatedBytes(storeRoot)
+        if let port = hydrangeaDurabilityPort {
+            // Active *and* archived: archiving a project doesn't discard its history, and the
+            // eviction seam treats anything missing from this set as a deleted project.
+            let known = Set(
+                (projects + archivedProjects).compactMap { hydrangeaProjectInput(for: $0)?.uuid })
+            report.orphanedProjectStoresEvicted =
+                await port.evictOrphanProjectStores(keeping: known).count
+            let stamp = now()
+            for projectUUID in known.sorted(by: { $0.uuidString < $1.uuidString }) {
+                guard !Task.isCancelled else { break }
+                guard let pass = await port.collectGarbageNow(
+                    projectUUID: projectUUID, now: stamp) else { continue }
+                report.shardProjectsCollected += 1
+                report.shardFilesRemoved += pass.manifestFilesRemoved + pass.shardFilesRemoved
+                    + pass.quarantineFilesRemoved
+                publish("Collecting Hydrangea shards… \(report.shardProjectsCollected)/\(known.count)")
+            }
+        }
+        report.hydrangeaBytesReclaimed =
+            max(0, hydrangeaBefore - (await measureAllocatedBytes(storeRoot)))
+
+        // ── Sandbox containers ──────────────────────────────────────────────────────────────
+        publish("Reclaiming sandbox containers…")
+        let containerRoot = containerManager?.sandboxStorageRoot
+        let containersBefore = await measureAllocatedBytes(containerRoot)
+        let keep = await reclaimIdleSandboxes(
+            cloneCutoff: containerCloneRetentionInterval.map { now().addingTimeInterval(-$0) }
+                ?? .distantPast,
+            scratchIdleRetention: scratchContainerRetentionInterval)
+        report.containerBytesReclaimed =
+            max(0, containersBefore - (await measureAllocatedBytes(containerRoot)))
+
+        // ── Virtual machines ────────────────────────────────────────────────────────────────
+        // The gap the container sweep's landing left open: nothing but launch reconcile has ever
+        // deleted a VM clone, and a clone is tens of gigabytes.
+        publish("Reclaiming virtual machines…")
+        let vmRoot = macVMManager?.storageRoot
+        let vmsBefore = await measureAllocatedBytes(vmRoot)
+        await macVMManager?.reclaimIdleClones(keepSessions: keep)
+        report.virtualMachineBytesReclaimed =
+            max(0, vmsBefore - (await measureAllocatedBytes(vmRoot)))
+
+        report.inProgress = false
+        report.stage = ""
+        report.finishedAt = now()
+        storageReclamation = report
+    }
+
+    /// Wait for every in-flight session-storage maintenance task to finish. Re-reads the map after
+    /// each batch because a task clears its own entry on completion, and bounded by a round count
+    /// so a task that reinstalls itself can't wedge the pass.
+    private func drainSessionStorageMaintenance() async {
+        var rounds = 0
+        while !sessionStorageMaintenanceTasks.isEmpty, rounds < Self.maxManualReclamationRounds {
+            rounds += 1
+            for task in Array(sessionStorageMaintenanceTasks.values) { _ = await task.value }
+        }
+    }
+
+    /// Allocated bytes under `url`, walked off the main actor. Allocated rather than logical size:
+    /// container rootfs images are sparse and VM bundles are APFS clones, so a logical sum reports
+    /// space the volume never gets back.
+    private func measureAllocatedBytes(_ url: URL?) async -> Int64 {
+        guard let url else { return 0 }
+        return await Task.detached(priority: .background) {
+            ProjectRelocator.directoryAllocatedSize(url.path)
+        }.value
     }
 
     /// Fetch subscription usage once, subject to throttling. Skips if a fetch ran within

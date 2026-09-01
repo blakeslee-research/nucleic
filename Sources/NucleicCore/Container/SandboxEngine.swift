@@ -96,6 +96,12 @@ public protocol SandboxEngine: Sendable {
     /// state of any container that is currently running (or mid-start) regardless of the keep-list.
     func reconcileDisk(keepNames: Set<String>, keepPrefixes: Set<String>) async
 
+    /// Where this engine keeps its on-disk state (rootfs clones, image store, per-instance dirs),
+    /// so a reclamation pass can weigh the directory before and after and report what it freed.
+    /// `nil` for an engine with no local store — a remote or in-memory one — which is why it is
+    /// defaulted: a fake in a test has nothing to measure and shouldn't have to say so.
+    var localStorageRoot: URL? { get }
+
     /// Delete the cached default sandbox image/rootfs so the next start rebuilds it fresh.
     func removeDefaultRootfs() async
 
@@ -121,6 +127,9 @@ public protocol SandboxEngine: Sendable {
 extension SandboxEngine {
     /// Default: no pre-container gateway (the macOS engine allocates one per container).
     public func sessionHostGateway() async throws -> String? { nil }
+
+    /// Default: nothing local to weigh.
+    public var localStorageRoot: URL? { nil }
 
     /// All current sandbox images carry Node (the agent CLIs require it), so use libc's resolver
     /// through `dns.lookup`: this exercises the same `/etc/resolv.conf` + `getaddrinfo` path whose

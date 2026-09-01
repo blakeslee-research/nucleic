@@ -144,6 +144,7 @@ struct SettingsView: View {
         case .intelligence: IntelligenceSettingsTab()
         case .sandbox: SandboxSettingsTab()
         case .virtualMachines: MacVMSettingsTab()
+        case .diskSpace: DiskSpaceSettingsTab()
         case .control: ControlSettingsTab()
         case .git: GitSettingsTab()
         case .obsidian: ObsidianSettingsTab()
@@ -180,6 +181,7 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
     case hydrangeaDevices = 14
     case hydrangeaDiagnostics = 15
     case obsidian = 16
+    case diskSpace = 17
 
     var id: Int { rawValue }
 
@@ -193,6 +195,7 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
         case .intelligence: "Intelligence"
         case .sandbox: "Sandbox"
         case .virtualMachines: "Virtual Machines"
+        case .diskSpace: "Disk Space"
         case .control: "Control"
         case .git: "Git"
         case .obsidian: "Obsidian"
@@ -214,6 +217,7 @@ private enum SettingsPane: Int, Identifiable, CaseIterable, Hashable {
         case .intelligence: "sparkles"
         case .sandbox: "shippingbox"
         case .virtualMachines: "desktopcomputer"
+        case .diskSpace: "internaldrive"
         case .control: "lock.shield"
         case .git: "arrow.triangle.branch"
         case .obsidian: "book.closed"
@@ -251,7 +255,7 @@ private enum SettingsGroup: Int, Identifiable, CaseIterable {
         switch self {
         case .interface: [.general, .appearance, .notifications, .chats]
         case .agents: [.agents, .usage, .intelligence]
-        case .environments: [.sandbox, .virtualMachines]
+        case .environments: [.sandbox, .virtualMachines, .diskSpace]
         case .connectivity: [.git, .obsidian]
         // Hydrangea is what everything else in Nucleic stands on — one pane per facet (what this
         // Mac keeps, how it reaches your other machines, which machines those are, and how to
@@ -1878,6 +1882,148 @@ private struct MacVMSettingsTab: View {
                 }
             }
         }
+    }
+}
+
+/// The Disk Space tab: one button that drains, on demand, every storage backlog Nucleic's
+/// background maintenance only nibbles at.
+///
+/// It exists because the storage reclaimers shipped forward-looking. Session compression, container
+/// clone reclamation and Hydrangea shard collection each began the day they landed and none went
+/// back for what was already on disk — and their steady-state pacing (a couple of chats a minute,
+/// one project's shards an hour) is tuned to stay invisible on a Mac someone is working on, not to
+/// chew through a year of accumulation. An install that predates any of them can be carrying many
+/// gigabytes those very fixes were written to prevent. This is where you ask for it back.
+///
+/// Every retention *policy* stays where it belongs — sandbox clones on the Sandbox tab, chat
+/// storage under Hydrangea → Storage. This pane deliberately holds no settings of its own: it is a
+/// verb, not a preference.
+private struct DiskSpaceSettingsTab: View {
+    @Environment(AppStore.self) private var store
+
+    /// The user's chosen idle window for packing a chat's storage, read *without* the All-Copies
+    /// gate `resolvedInterval(mode:)` applies. That gate answers "should this Mac take compression
+    /// on by itself?", which is a different question from whether the user may ask for it: on an
+    /// Optimized-storage Mac the background sweep is nil and the backlog never drains, and this
+    /// button is exactly the explicit request that should. "Never" still means never.
+    private var compressionInterval: TimeInterval? { SessionStorageCompressionPolicy.stored.interval }
+
+    private var report: StorageReclamationReport { store.storageReclamation }
+
+    var body: some View {
+        Form {
+            Section("Reclaim disk space") {
+                Text("Nucleic reclaims storage as it goes — packing idle chats, deleting unused "
+                     + "sandbox filesystems, collecting unreachable Hydrangea shards — but it does "
+                     + "so a little at a time, and each of those reclaimers only started counting "
+                     + "from the day it shipped. Run this to sweep the whole backlog at once.")
+                    .settingsCaption()
+
+                HStack(spacing: 10) {
+                    Button(report.inProgress ? "Cleaning Up…" : "Clean Up") {
+                        store.reclaimStorageNow(compressionInterval: compressionInterval)
+                    }
+                    .disabled(report.inProgress)
+
+                    if report.inProgress {
+                        ProgressView().controlSize(.small)
+                        Text(report.stage).settingsCaption()
+                        Spacer()
+                        Button("Stop") { store.cancelStorageReclamation() }
+                    }
+                }
+
+                if let finishedAt = report.finishedAt, !report.inProgress {
+                    resultSummary(finishedAt: finishedAt)
+                }
+            }
+
+            Section("What this removes") {
+                bullet("shippingbox",
+                       "Container filesystems for chats you aren't using, and leftover agent "
+                       + "scratch boxes. A chat that's open or mid-turn is never touched, and the "
+                       + "next turn rebuilds a sandbox from the image.")
+                bullet("desktopcomputer",
+                       "Virtual machine clones with no live session. Until now these were only "
+                       + "reconciled at launch, so a Mac that stays awake for weeks accumulates "
+                       + "them — tens of gigabytes each.")
+                bullet("circle.dotted.and.circle",
+                       "Hydrangea shards nothing can reach any more, across every project at once "
+                       + "instead of one project an hour — including the whole store of a project "
+                       + "you deleted, which nothing had ever cleaned up.")
+                bullet("archivebox",
+                       "Archived chats' worktree checkouts, regenerable agent runtime caches, and "
+                       + "idle chats' session storage packed into an archive. Branches are kept.")
+            }
+
+            Section("What this keeps") {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: "checkmark.shield").foregroundStyle(.green)
+                    Text("No chat, message or branch is deleted. Everything here is either "
+                         + "regenerable or already unreachable, and a packed chat opens exactly as "
+                         + "it did before — just slower the first time. Deleting old chats outright "
+                         + "is a separate, opt-in setting under Hydrangea → Storage.")
+                        .settingsCaption()
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    @ViewBuilder private func resultSummary(finishedAt: Date) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if report.foundNothing {
+                Label("Nothing left to reclaim — everything is already packed away.",
+                      systemImage: "checkmark.circle")
+                    .font(.caption)
+            } else {
+                Label("Reclaimed \(Self.bytes(report.totalBytesReclaimed))",
+                      systemImage: "checkmark.circle.fill")
+                    .font(.callout.weight(.medium))
+                Text(breakdown).settingsCaption()
+            }
+            Text("Finished \(finishedAt.formatted(date: .omitted, time: .shortened)).")
+                .settingsCaption()
+        }
+    }
+
+    /// The line under the headline total. Byte figures cover the four storage roots Nucleic
+    /// measures; a reclaimed worktree lives in your own repository and isn't weighed, so the total
+    /// is a floor rather than an estimate.
+    private var breakdown: String {
+        var parts: [String] = []
+        if report.sessionsCompressed > 0 { parts.append("\(report.sessionsCompressed) chats packed") }
+        if report.sessionsRuntimePruned > 0 {
+            parts.append("\(report.sessionsRuntimePruned) runtime caches pruned")
+        }
+        if report.shardProjectsCollected > 0 {
+            parts.append("\(report.shardFilesRemoved) shard files from "
+                         + "\(report.shardProjectsCollected) projects")
+        }
+        if report.orphanedProjectStoresEvicted > 0 {
+            parts.append("\(report.orphanedProjectStoresEvicted) deleted projects' stores")
+        }
+        if report.orphanedScratchDirsRemoved > 0 {
+            parts.append("\(report.orphanedScratchDirsRemoved) orphaned scratch directories")
+        }
+        if report.containerBytesReclaimed > 0 {
+            parts.append("\(Self.bytes(report.containerBytesReclaimed)) of containers")
+        }
+        if report.virtualMachineBytesReclaimed > 0 {
+            parts.append("\(Self.bytes(report.virtualMachineBytesReclaimed)) of virtual machines")
+        }
+        return parts.isEmpty ? "Worktree checkouts, which aren't measured." : parts.joined(separator: ", ")
+    }
+
+    private func bullet(_ symbol: String, _ text: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: symbol).foregroundStyle(.secondary).frame(width: 16)
+            Text(text).settingsCaption()
+        }
+    }
+
+    private static func bytes(_ count: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: count, countStyle: .file)
     }
 }
 

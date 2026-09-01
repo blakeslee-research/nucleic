@@ -2384,6 +2384,23 @@ final class NodeTestDurabilityRuntime: HydrangeaDurabilityRuntime, @unchecked Se
         return report
     }
 
+    /// Project directories this stub pretends the store holds. Set by a test that exercises the
+    /// orphan-eviction path; empty otherwise, which makes eviction a no-op for every other test.
+    var storeProjects: [UUID] = []
+    /// UUIDs `evictStoreProject` was called with, in order.
+    private(set) var evictedStoreProjects: [UUID] = []
+
+    func knownStoreProjects() async -> [UUID] { storeProjects }
+
+    func evictStoreProject(_ projectUUID: UUID) async {
+        beginProducing()
+        defer { endProducing() }
+        storeProjects.removeAll { $0 == projectUUID }
+        evictedStoreProjects.append(projectUUID)
+    }
+
+    func recordedStoreEvictions() -> [UUID] { evictedStoreProjects }
+
     func garbageCollectionCalls() -> [GarbageCollectionCall] { garbageCollections }
     func recordedGarbageCollectionReports() -> [HydrangeaGCProjectReport] {
         garbageCollectionReports
