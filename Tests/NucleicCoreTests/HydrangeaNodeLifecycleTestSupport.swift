@@ -384,6 +384,23 @@ final class AppNodeDurabilityRuntime: HydrangeaDurabilityRuntime, @unchecked Sen
 
     func garbageCollectionCalls() -> [GarbageCollectionCall] { garbageCollections }
 
+    /// Project directories the shard store holds, and their eviction — the seam the manual
+    /// reclamation pass uses to reach a *deleted* project's store, which no inventory-driven
+    /// collector can see (the inventory is built from projects the app still knows about).
+    var storeProjects: [UUID] = []
+    private var evictedStoreProjects: [UUID] = []
+
+    func knownStoreProjects() async -> [UUID] { storeProjects }
+
+    func evictStoreProject(_ projectUUID: UUID) async {
+        beginProducing()
+        defer { endProducing() }
+        storeProjects.removeAll { $0 == projectUUID }
+        evictedStoreProjects.append(projectUUID)
+    }
+
+    func storeEvictionCalls() -> [UUID] { evictedStoreProjects }
+
     func activateReplication(transport: HydrangeaSyncCoordinator.PeerTransport) {
         replicationTransport = transport
         activations += 1

@@ -2067,6 +2067,96 @@ struct AppStoreTests {
         #expect(store2.hasControllerForTesting(sessionID))
     }
 
+    /// Settings → Disk Space → "Clean Up", end to end on the case it exists for: a Mac where the
+    /// background compression sweep is switched off (the Optimized-storage role pushes no
+    /// interval), carrying a backlog deeper than one background pass would ever clear.
+    ///
+    /// Two things are pinned. The interval the button passes down overrides the nil the background
+    /// gate leaves in place — the gate answers "should this Mac compress on its own?", which is a
+    /// different question from "may the user ask for it" — and the pass *loops* rather than
+    /// stopping at the per-sweep cap, so a backlog drains in one press instead of over hours. The
+    /// chats themselves survive: every sidebar row is still there afterwards.
+    @Test func manualReclamationDrainsCompressionBacklogTheBackgroundSweepSkips() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let dbPath = (repo.container as NSString).appendingPathComponent("nucleic.sqlite")
+        let transcriptsDir = URL(fileURLWithPath: (repo.container as NSString)
+            .appendingPathComponent("transcripts"))
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let clock = LockedBox(t0)
+        let worktrees = GitWorktreeManager(now: { clock.get() })
+        let makeBackend: @Sendable (Session) -> any AgentBackend = { session in
+            ScriptedBackend { e, _ in
+                e.emit(.sessionStarted(SessionStarted(
+                    backendSessionID: "be", model: "m", cwd: session.worktreePath ?? "",
+                    toolNames: [])))
+                e.emit(.assistantText(TextChunk(
+                    messageID: "a", text: "Done.", isPartial: false)))
+                e.emit(.turnCompleted(TurnCompleted(stopReason: "end_turn", usage: nil)))
+                e.emit(.runFinished(RunFinished(outcome: .completed)))
+            }
+        }
+
+        // More chats than one background pass compresses (`maxCompressionsPerSweep` is 4), so a
+        // single capped sweep provably cannot finish what the manual pass must.
+        let backlog = 7
+        var sessionIDs: [SessionID] = []
+        let db = try GRDBMetadataStore(path: dbPath)
+        do {
+            let store = AppStore(
+                database: db, worktrees: worktrees,
+                transcriptsDir: transcriptsDir, now: { clock.get() }, backendFactory: makeBackend)
+            let project = await store.addProject(
+                name: "demo", rootPath: repo.root, defaultBranch: "main")!
+            for index in 0..<backlog {
+                let id = try await store.createSession(
+                    in: project, title: "old-\(index)", prompt: "go")
+                sessionIDs.append(id)
+                await waitFor { store.summaries.first { $0.id == id }?.status == .awaitingInput }
+                await waitFor {
+                    store.summaries.first { $0.id == id }?.disposition == .completed
+                }
+            }
+        }
+
+        // Pin every chat's idle stamp past whatever the first store's teardown wrote.
+        for id in sessionIDs {
+            var stored = try #require(await db.loadSession(id: id))
+            stored.updatedAt = t0
+            try await db.saveSession(stored)
+        }
+        clock.set(t0.addingTimeInterval(30 * 86_400))
+
+        let store2 = AppStore(
+            database: try GRDBMetadataStore(path: dbPath), worktrees: worktrees,
+            transcriptsDir: transcriptsDir, now: { clock.get() }, backendFactory: makeBackend)
+        await store2.loadProjects()
+        await store2.loadSessions()
+
+        let archives = sessionIDs.map { id in
+            URL(fileURLWithPath: transcriptsDir.appendingPathComponent(id.rawValue).path
+                + ".tar.gz")
+        }
+        func packedCount() -> Int {
+            archives.count { FileManager.default.fileExists(atPath: $0.path) }
+        }
+
+        // The Optimized-storage role pushes no interval, so background maintenance packs nothing
+        // however long these chats sit — this is the backlog that never drains on its own.
+        await store2.sweepCompressibleSessionStorage()
+        try? await Task.sleep(for: .milliseconds(300))
+        #expect(packedCount() == 0)
+
+        // The button supplies the interval and loops until the backlog is gone.
+        store2.reclaimStorageNow(compressionInterval: 7 * 86_400)
+        await waitFor({ store2.storageReclamation.finishedAt != nil }, timeoutMs: 60_000)
+        #expect(!store2.storageReclamation.inProgress)
+        #expect(packedCount() == backlog)
+        #expect(store2.storageReclamation.sessionsCompressed == backlog)
+        // Storage moved; not one chat was deleted.
+        #expect(Set(store2.summaries.map(\.id)) == Set(sessionIDs))
+    }
+
     @Test func runtimePruneMigratesHistoricStorageAndSkipsUnsafeSessions() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }

@@ -730,6 +730,28 @@ public actor MacVMManager {
         await engine.reconcileDisk(keepNames: keep)
     }
 
+    /// In-session disk reclamation — the running-app counterpart to ``reconcile(activeSessions:)``,
+    /// which until now was the **only** thing that ever deleted a VM clone. Containers got this
+    /// treatment when the idle-clone sweep landed; VMs did not, so a Mac left open for weeks kept
+    /// every guest bundle a finished chat ever booted, at tens of gigabytes each.
+    ///
+    /// The keep-list is unioned with everything this process must not touch mid-flight — a guest
+    /// with a turn in flight, one pinned for a background wait, one that is running, and one
+    /// **suspended to disk** (deleting that bundle throws away the saved state a resume restores
+    /// from). The engine's `reconcileDisk` is a blind directory drop, so that union has to be
+    /// complete here rather than trusted to a liveness check further down.
+    public func reclaimIdleClones(keepSessions: [SessionID]) async {
+        var keep = Set(keepSessions.map { Self.vmName(for: $0) })
+        keep.formUnion(keepSessions.map { Self.linuxVMName(for: $0) })
+        keep.formUnion(active.filter { $0.value > 0 }.keys)
+        keep.formUnion(pinned)
+        keep.formUnion(await engine.retainedInstanceNames())
+        await engine.reconcileDisk(keepNames: keep)
+    }
+
+    /// Where the VM engine keeps its clones and caches, for reclamation byte accounting.
+    public nonisolated var storageRoot: URL { engine.localStorageRoot }
+
     /// On launch, force a re-provision of any engine-built base whose provisioning recipe is older than
     /// the one this app version ships — i.e. a base whose baked-in toolchain/agent an app update has
     /// since changed. Long-running when it fires (it re-runs the provisioning pass), so callers run it

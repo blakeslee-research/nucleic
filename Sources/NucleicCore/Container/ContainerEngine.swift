@@ -225,6 +225,11 @@ public actor ContainerEngine {
 
     /// On-disk root for engine artifacts (rootfs cache, per-container clones, image content store).
     let storageRoot: URL
+
+    /// ``SandboxEngine/localStorageRoot`` — everything above lives under one directory, so a
+    /// reclamation pass can weigh it before and after. `nonisolated` because it reads an immutable
+    /// `let`: the actor hop would buy nothing and the protocol requirement is synchronous.
+    public nonisolated var localStorageRoot: URL? { storageRoot }
     /// Live containers keyed by name. Empty at launch (nothing survives the app process).
     var live: [String: LiveContainer] = [:]
     /// Last spec seen per name, so `restart` (which only has a name) can recreate from disk.

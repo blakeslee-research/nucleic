@@ -216,6 +216,10 @@ public actor ContainerManager {
     /// `ContainerEngine` on macOS, the wslc broker engine on Windows (docs/WINDOWS_PORT.md §3.1).
     private let engine: any SandboxEngine
 
+    /// Where the engine keeps its clones, caches and image store — nil for an engine with no local
+    /// store. Exposed so the manual reclamation pass can report the bytes it actually freed.
+    public nonisolated var sandboxStorageRoot: URL? { engine.localStorageRoot }
+
     /// Live per-container bookkeeping, keyed by **logical** container name (the stable name in this
     /// type's public API — `containerName(for:)` / `sharedContainerName(for:split:)`).
     private var active: [String: Int] = [:]              // in-flight turn count
