@@ -266,6 +266,7 @@ public actor CodexAppServerBackend: AgentBackend {
         self.interruptRequested = false
         self.autoApprove = run.autoApprove
         let nativeSubagentArgs = NativeSubagentPolicy.codexLaunchArguments(for: run)
+        let contextWindowArgs = AgentContextWindowSettings.codexLaunchArguments(for: run.model)
 
         let stderrTail = CodexStderrTail()
         do {
@@ -401,7 +402,7 @@ public actor CodexAppServerBackend: AgentBackend {
                     name: name, workdir: cspec.workdir, env: env,
                     // Keep the native-agent feature override last among global config so a seeded
                     // user config cannot put Codex's own collaboration tools back into Orchestra.
-                    argv: [configuration.executable] + externalMCPArgs + mcpArgs
+                    argv: [configuration.executable] + externalMCPArgs + contextWindowArgs + mcpArgs
                         + nativeSubagentArgs + ["app-server"],
                     uid: cspec.runAsUID, gid: cspec.runAsGID)
             } else {
@@ -409,7 +410,7 @@ public actor CodexAppServerBackend: AgentBackend {
                     ? [] : ["-c", "mcp_servers={}"]
                 let spec = ProcessSpec(
                     executable: configuration.executable,
-                    args: externalMCPArgs + nativeSubagentArgs + ["app-server"],
+                    args: externalMCPArgs + contextWindowArgs + nativeSubagentArgs + ["app-server"],
                     cwd: run.worktree,
                     env: run.extraEnv.merging(hostManagedGitEnv) { _, new in new },
                     stdinMode: .pipe)

@@ -235,6 +235,7 @@ public actor CodexExecBackend: AgentBackend {
             // container branch below so `codex exec` reaches Nucleic's platform tools.
             let externalMCPArgs = ExternalAgentIntegrationSettings.allows(.mcp, model: run.model)
                 ? [] : ["-c", "mcp_servers={}"]
+            let contextWindowArgs = AgentContextWindowSettings.codexLaunchArguments(for: run.model)
             let nativeSubagentArgs = NativeSubagentPolicy.codexLaunchArguments(for: run)
             // The `exec` subcommand and its flags (everything after any global `-c` overrides).
             var execArgs: [String] = ["exec"]
@@ -376,7 +377,8 @@ public actor CodexExecBackend: AgentBackend {
                     name: name, workdir: cspec.workdir, env: env,
                     // Isolation and cwd are global options so this shape is valid for both
                     // `codex exec` and `codex exec resume` (resume does not accept --sandbox/-C).
-                    argv: [configuration.executable] + externalMCPArgs + mcpArgs + isolationArgs
+                    argv: [configuration.executable] + externalMCPArgs + contextWindowArgs
+                        + mcpArgs + isolationArgs
                         + nativeSubagentArgs
                         + ["-C", run.worktree] + execArgs,
                     uid: cspec.runAsUID, gid: cspec.runAsGID)
@@ -384,7 +386,7 @@ public actor CodexExecBackend: AgentBackend {
             } else {
                 let spec = ProcessSpec(
                     executable: configuration.executable,
-                    args: externalMCPArgs + isolationArgs + nativeSubagentArgs
+                    args: externalMCPArgs + contextWindowArgs + isolationArgs + nativeSubagentArgs
                         + ["-C", run.worktree] + execArgs,
                     cwd: run.worktree,
                     env: run.extraEnv.merging(hostManagedGitEnv) { _, new in new }, stdinMode: .closed)

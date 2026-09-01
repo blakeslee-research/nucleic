@@ -344,9 +344,15 @@ enum ModelCatalog {
     }
 
     /// Approximate input context-window size (tokens) for a model SKU, used by the
-    /// composer's session context-usage indicator. The `[1m]` variant gets the 1M
-    /// window; standard Opus 4.8 gets 256K; every other Claude model uses 200K.
-    static func contextWindow(for sku: String) -> Int {
+    /// composer's session context-usage indicator. The opted-in GPT-5.6 Sol and `[1m]` Claude
+    /// variants get the 1M window; standard Opus 4.8 gets 256K.
+    static func contextWindow(
+        for sku: String,
+        defaults: UserDefaults = ContainerServiceSettings.defaults
+    ) -> Int {
+        if AgentContextWindowSettings.usesOneMillionContext(for: sku, defaults: defaults) {
+            return AgentContextWindowSettings.oneMillionContextTokens
+        }
         if sku.contains("[1m]") { return 1_000_000 }
         if sku.hasPrefix("claude-fable") { return 1_000_000 }  // Fable 5.1: 1M (max and default)
         if sku.hasPrefix("claude-sonnet-5") { return 1_000_000 }  // Sonnet 5: 1M
@@ -367,7 +373,13 @@ enum ModelCatalog {
     /// its context window — "1M" for Opus 5 and the `[1m]` Opus 4.8, "256K" for the
     /// standard Opus 4.8 — so the flagship models' windows are legible at a glance and
     /// the two same-named Opus 4.8 entries are distinguishable. Nil for other models.
-    static func contextBadge(for sku: String) -> String? {
+    static func contextBadge(
+        for sku: String,
+        defaults: UserDefaults = ContainerServiceSettings.defaults
+    ) -> String? {
+        if AgentContextWindowSettings.usesOneMillionContext(for: sku, defaults: defaults) {
+            return "1M"
+        }
         switch sku {
         case "claude-opus-5": return "1M"
         case "claude-opus-4-8[1m]": return "1M"

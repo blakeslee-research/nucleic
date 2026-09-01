@@ -1998,6 +1998,10 @@ public actor ClaudeCodeBackend: AgentBackend {
             }
             args += resumeArgs
             args += run.extraArgs
+            // GPT-5.6 Sol's translated upstream supports the million-token window, but Claude
+            // Code owns history compaction in this harness. Mirror the Settings headroom policy
+            // through its process-local flag so the opt-in survives first turns and resumes.
+            args += AgentContextWindowSettings.claudeLaunchArguments(for: run.model)
             // A permission-time denial is too late to keep a native Task/Agent lifecycle out of the
             // transcript. Remove both tool names from Claude's built-in set at launch. Append this
             // after caller-supplied args so an override cannot accidentally restore them.
