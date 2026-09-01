@@ -44,7 +44,7 @@ struct RemoteAccessSection: View {
                 }
 
                 if pairedPhones.isEmpty {
-                    Text("No paired iPhones yet.")
+                    Text("No paired peers yet.")
                         .font(.caption).foregroundStyle(.secondary)
                 } else {
                     ForEach(pairedPhones, id: \.deviceID) { device in
