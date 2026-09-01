@@ -84,8 +84,10 @@ struct NewChatComposer: View {
     @State private var mainCheckoutBusy = false
     /// Hydrangea (mesh work queue): run the new chat Here (false) or on Hydrangea (true) — auto-routed
     /// to the best eligible host on the mesh *other than this Mac*, and kept on the optimal host
-    /// between turns. Shown whenever the user has a mesh with a session-owning host paired; with
-    /// none free at send time the dispatch parks and starts itself when one appears.
+    /// between turns. The control is shown whenever the user has a session-owning host paired, and
+    /// Hydrangea is only *selectable* while one is actually free. It can still be true with none
+    /// free — the last host went away after the pick — and then the dispatch parks and starts
+    /// itself when one reappears rather than silently falling back to this Mac.
     @State private var runOnMesh = false
     /// Chat mode: when on, this composer starts an ephemeral, out-of-project (Scratch) chat instead
     /// of a project chat — the project/branch/worktree/ship/attach affordances are hidden and the
@@ -319,26 +321,37 @@ struct NewChatComposer: View {
     /// Destination selector (Hydrangea mesh work queue): "Here" runs the new chat on this Mac —
     /// its glyph tracks this Mac's form factor so it reads as *this* machine; "Hydrangea" routes
     /// it to the best OTHER host on the Hydrangea mesh (never this Mac) with an acknowledged,
-    /// idempotent start, and keeps it on the optimal host between turns. Offered whenever the user
-    /// has a mesh at all (`showsMeshSelector`), not only when a host is free this instant: the
-    /// choice is the user's to make, and picking Hydrangea with nothing free parks the chat
-    /// durably until a host comes online. Hidden in the genuine single-Mac case so the composer
-    /// stays uncluttered. Rendered inline on the project row for the pinned home bar, and on the
-    /// row's trailing edge (in place of the old Cancel button) for the floating panel.
+    /// idempotent start, and keeps it on the optimal host between turns.
+    ///
+    /// Two gates, deliberately distinct:
+    ///
+    /// - **Whether the control exists** — `showsMeshSelector`, i.e. whether the user has any paired
+    ///   peer *capable* of owning sessions. A lone Mac (or a mesh of nothing but iPhones) has no
+    ///   destination to choose between, so the composer stays uncluttered and shows nothing.
+    /// - **Whether Hydrangea can be picked** — `meshDispatchLandsNow`. Peers that are joined but
+    ///   not available right now keep the control visible with the Hydrangea row greyed out, so the
+    ///   mesh is legible ("that exists, it's just busy/offline") without offering a choice that
+    ///   wouldn't start anything.
+    ///
+    /// Rendered inline on the project row for the pinned home bar, and on the row's trailing edge
+    /// (in place of the old Cancel button) for the floating panel.
     @ViewBuilder
     private var destinationMenu: some View {
         if showsMeshSelector {
             Menu {
-                Picker("Run on", selection: $runOnMesh) {
-                    Text("Here").tag(false)
-                    Text("Hydrangea").tag(true)
+                // Buttons rather than a Picker: only a Button reliably renders as disabled inside a
+                // menu, and the greyed-out Hydrangea row is the whole point when no host is free.
+                Button { runOnMesh = false } label: {
+                    if runOnMesh { Text("Here") } else { Label("Here", systemImage: "checkmark") }
                 }
-                .pickerStyle(.inline)
-                // Say what Hydrangea means *right now*, so choosing it with nothing free is a
-                // deliberate "queue it", not a surprise. Renders as a disabled caption item.
+                Button { runOnMesh = true } label: {
+                    if runOnMesh { Label("Hydrangea", systemImage: "checkmark") } else { Text("Hydrangea") }
+                }
+                .disabled(!meshDispatchLandsNow)
+                // Say why it's greyed out; an unexplained disabled row reads as a bug.
                 if !meshDispatchLandsNow {
                     Divider()
-                    Text("No host free — Hydrangea queues the chat until one is.")
+                    Text("No host on your mesh is free right now.")
                 }
             } label: {
                 HStack(spacing: 4) {
@@ -350,10 +363,20 @@ struct NewChatComposer: View {
             .menuStyle(.button)
             .menuIndicator(.hidden)
             .fixedSize()
-            .help(runOnMesh && !meshDispatchLandsNow
-                ? "Where the new chat runs: Hydrangea. No host is free right now, so the chat waits in the queue and starts as soon as one is."
-                : "Where the new chat runs: Here (this Mac), or Hydrangea — auto-routed to the best other host on your Hydrangea mesh and moved between hosts as availability changes.")
+            .help(destinationHelp)
         }
+    }
+
+    /// Tooltip for ``destinationMenu``. Three states, because "Hydrangea is greyed out" and
+    /// "Hydrangea is picked but nothing is free any more" mean different things to the user.
+    private var destinationHelp: String {
+        if runOnMesh && !meshDispatchLandsNow {
+            return "Where the new chat runs: Hydrangea. No host is free right now, so the chat waits in the queue and starts as soon as one is."
+        }
+        if !meshDispatchLandsNow {
+            return "Where the new chat runs: Here (this Mac). Hydrangea is unavailable — no host on your mesh is free to take the chat right now."
+        }
+        return "Where the new chat runs: Here (this Mac), or Hydrangea — auto-routed to the best other host on your Hydrangea mesh and moved between hosts as availability changes."
     }
 
     /// The composer proper — the project/branch row, the text field with its send button,
@@ -623,8 +646,8 @@ struct NewChatComposer: View {
     }
 
     /// Whether a Hydrangea dispatch would land on a host immediately rather than parking in the
-    /// durable queue. Advisory only — it shapes the menu's caption and tooltip, never whether the
-    /// destination can be chosen.
+    /// durable queue. Enables the menu's Hydrangea row: a mesh whose hosts are all offline or busy
+    /// keeps the control visible but greys the row out, rather than hiding the mesh entirely.
     private var meshDispatchLandsNow: Bool {
         guard let project = selectedProject else { return false }
         return store.meshDispatchPossible(for: project)
@@ -1645,9 +1668,10 @@ struct NewChatComposer: View {
         // Mesh destination: hand the start to the dispatcher, which ranks eligible hosts and
         // routes with an acknowledged, idempotent start — and, when nothing is live but the
         // Hydrangea Cloud runner is enabled, auto-provisions one and lands the chat once it joins.
-        // With nothing free at all the dispatch parks durably and starts when a host comes online;
-        // that's the honest outcome of the user's pick, so gate on the same predicate that decides
-        // whether the destination could be chosen rather than quietly running it here instead.
+        // Hydrangea can only be *picked* while a host is free, but the mesh can empty out between
+        // the pick and Send. Then the dispatch parks durably and starts when a host comes online —
+        // the honest outcome of the user's pick, so this gates on the same predicate that decides
+        // whether the control is shown at all rather than quietly running it here instead.
         // Attachments can't ride a dispatch (same wire limits as a remote start) — say so, keep
         // them staged.
         if runOnMesh, let project = selectedProject, store.meshDispatchOfferable(for: project) {

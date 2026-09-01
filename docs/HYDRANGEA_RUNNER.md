@@ -114,11 +114,14 @@
 > surviving arm, so the Here/Hydrangea control simply vanished for users who *do* have a mesh.
 > Visibility now uses `AppStore.meshDispatchOfferable(for:)` — true whenever any paired device can
 > own sessions (`PeerKind.canOwnSessions`, so a lone paired iPhone doesn't count, and a genuine
-> single-Mac setup still sees no control). `meshDispatchPossible` survives as advisory only: it
-> drives the menu caption and tooltip ("No host free — Hydrangea queues the chat until one is").
-> The send path gates on the offer predicate too, so picking Hydrangea with nothing free **parks
-> the dispatch durably** (`queue.json`, drained by `retryQueuedMeshDispatches`, cancellable from
-> the pending row) rather than silently running it on this Mac. Pinned by
+> single-Mac setup still sees no control). `meshDispatchPossible` now decides only whether the
+> **Hydrangea row is selectable**: peers that are joined but offline/busy keep the control visible
+> with that row **greyed out** and a caption saying why, so the mesh stays legible without offering
+> a choice that wouldn't start anything. The menu is built from Buttons rather than a `Picker`
+> because only a Button renders reliably as disabled inside a macOS menu. The send path still gates
+> on the offer predicate, so a pick made while a host was free and sent after the mesh emptied
+> **parks the dispatch durably** (`queue.json`, drained by `retryQueuedMeshDispatches`, cancellable
+> from the pending row) rather than silently running it on this Mac. Pinned by
 > `Tests/NucleicCoreTests/AppStoreMeshDispatchOfferTests.swift`.
 
 ## 0. Status

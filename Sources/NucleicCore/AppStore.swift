@@ -20655,9 +20655,12 @@ extension AppStore: SyncHostBridge {
     /// vanished from the composer on every shipping channel unless a peer was connected *and* had
     /// already published a presence card carrying this exact repository — so a user with a real
     /// mesh had no way to say "run this over there", which is the whole point of the control.
-    /// Choosing Hydrangea with nothing free is not an error: the dispatch parks durably and starts
-    /// itself when a host comes online (`retryQueuedMeshDispatches`), and the parked card is
-    /// cancellable. So the control is offered whenever a mesh exists at all.
+    ///
+    /// So the control's *presence* follows the paired roster — a mesh the user built is worth
+    /// showing even while its hosts are asleep — and `meshDispatchPossible` instead decides whether
+    /// the Hydrangea row is *selectable*, greying it out while nothing is free. A pick made while a
+    /// host was free and sent after it left still dispatches: it parks durably and starts itself
+    /// when a host returns (`retryQueuedMeshDispatches`), and the parked card is cancellable.
     public func meshDispatchOfferable(for project: Project) -> Bool {
         meshDispatchPossible(for: project) || hasMeshDispatchHosts
     }
