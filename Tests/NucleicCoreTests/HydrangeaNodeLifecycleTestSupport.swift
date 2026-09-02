@@ -77,24 +77,68 @@ private struct AppLifecycleFailure: LocalizedError, Sendable {
     let errorDescription: String?
 }
 
+/// How long a *test-side* wait for a fixture signal tolerates before it gives up and fails.
+///
+/// Deliberately generous. These waits are paid only on the failing path, but the full
+/// NucleicCoreTests bundle runs ~100 tests concurrently against a saturated main actor, so a
+/// signal that will arrive can still take seconds of wall clock to get scheduled. A tight bound
+/// here would trade a hang for a flake; 20s is far beyond any healthy arrival and still bounded.
+let hydrangeaFixtureWaitTimeout: Duration = .seconds(20)
+
+/// Poll `condition` until it holds or `timeout` expires; on expiry record a failure at the
+/// caller's source location, naming what was still outstanding, and return.
+///
+/// Every test-side fixture wait in this file goes through here, and none of them park on a bare
+/// continuation any more. They used to: `waitUntilCount` / `waitUntilSleeping` / `waitUntilReached`
+/// each suspended on a `withCheckedContinuation` that only some *other* actor could resume. When
+/// a fixture mis-sequenced — most often a `releaseOne` that matched no parked sleeper and returned
+/// silently — nothing ever resumed the continuation and the test suspended forever. Its suite is
+/// `.serialized`, so the remaining tests never started and `swift test` stopped terminating at all:
+/// one timing-sensitive flake turned into a whole-bundle hang that read as an infinitely slow run.
+/// A bounded wait turns that back into a single legible red test.
+func hydrangeaWaitOrFail(
+    timeout: Duration = hydrangeaFixtureWaitTimeout,
+    fileID: String = #fileID,
+    filePath: String = #filePath,
+    line: Int = #line,
+    column: Int = #column,
+    outstanding: @Sendable () async -> String,
+    until condition: @Sendable () async -> Bool
+) async {
+    if await hydrangeaEventually(timeout: timeout, condition) { return }
+    Issue.record(
+        "fixture wait timed out after \(timeout) — \(await outstanding())",
+        sourceLocation: SourceLocation(
+            fileID: fileID, filePath: filePath, line: line, column: column))
+}
+
 actor AppNodeSuspensionGate {
     private var arrivals = 0
     private var released = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
-    private var arrivalWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
 
+    /// Suspends the *production* caller until `release()`. This one stays a continuation on
+    /// purpose: it is the gate the code under test blocks on, and the test always releases it.
     func wait() async {
         arrivals += 1
-        let ready = arrivalWaiters.filter { arrivals >= $0.0 }
-        arrivalWaiters.removeAll { arrivals >= $0.0 }
-        for (_, waiter) in ready { waiter.resume() }
         guard !released else { return }
         await withCheckedContinuation { waiters.append($0) }
     }
 
-    func waitUntilReached(_ count: Int = 1) async {
-        guard arrivals < count else { return }
-        await withCheckedContinuation { arrivalWaiters.append((count, $0)) }
+    func arrivalCount() -> Int { arrivals }
+
+    nonisolated func waitUntilReached(
+        _ count: Int = 1,
+        timeout: Duration = hydrangeaFixtureWaitTimeout,
+        fileID: String = #fileID,
+        filePath: String = #filePath,
+        line: Int = #line,
+        column: Int = #column
+    ) async {
+        await hydrangeaWaitOrFail(
+            timeout: timeout, fileID: fileID, filePath: filePath, line: line, column: column,
+            outstanding: { "gate saw \(await self.arrivalCount()) of \(count) arrivals" },
+            until: { await self.arrivalCount() >= count })
     }
 
     func release() {
@@ -107,18 +151,21 @@ actor AppNodeSuspensionGate {
 
 actor AppNodeCounterSignal {
     private var count = 0
-    private var waiters: [(Int, CheckedContinuation<Void, Never>)] = []
 
-    func record() {
-        count += 1
-        let ready = waiters.filter { count >= $0.0 }
-        waiters.removeAll { count >= $0.0 }
-        for (_, waiter) in ready { waiter.resume() }
-    }
+    func record() { count += 1 }
 
-    func waitUntilCount(_ expected: Int = 1) async {
-        guard count < expected else { return }
-        await withCheckedContinuation { waiters.append((expected, $0)) }
+    nonisolated func waitUntilCount(
+        _ expected: Int = 1,
+        timeout: Duration = hydrangeaFixtureWaitTimeout,
+        fileID: String = #fileID,
+        filePath: String = #filePath,
+        line: Int = #line,
+        column: Int = #column
+    ) async {
+        await hydrangeaWaitOrFail(
+            timeout: timeout, fileID: fileID, filePath: filePath, line: line, column: column,
+            outstanding: { "signal recorded \(await self.value()) of \(expected)" },
+            until: { await self.value() >= expected })
     }
 
     func value() -> Int { count }
@@ -141,7 +188,6 @@ actor AppNodeClockProbe {
     private var cancelled = 0
     private var completed = 0
     private var sleepers: [UUID: Sleeper] = [:]
-    private var arrivalWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
 
     func sleep(_ duration: Duration) async throws {
         let id = UUID()
@@ -149,23 +195,52 @@ actor AppNodeClockProbe {
             try await withCheckedThrowingContinuation { continuation in
                 started += 1
                 sleepers[id] = Sleeper(duration: duration, continuation: continuation)
-                let ready = arrivalWaiters.filter { started >= $0.0 }
-                arrivalWaiters.removeAll { started >= $0.0 }
-                for (_, waiter) in ready { waiter.resume() }
             }
         } onCancel: {
             Task { await self.cancel(id) }
         }
     }
 
-    func waitUntilSleeping(_ count: Int = 1) async {
-        guard started < count else { return }
-        await withCheckedContinuation { arrivalWaiters.append((count, $0)) }
+    nonisolated func waitUntilSleeping(
+        _ count: Int = 1,
+        timeout: Duration = hydrangeaFixtureWaitTimeout,
+        fileID: String = #fileID,
+        filePath: String = #filePath,
+        line: Int = #line,
+        column: Int = #column
+    ) async {
+        await hydrangeaWaitOrFail(
+            timeout: timeout, fileID: fileID, filePath: filePath, line: line, column: column,
+            outstanding: { "clock started \(await self.snapshot().started) of \(count) sleeps" },
+            until: { await self.snapshot().started >= count })
     }
 
-    func releaseOne(duration: Duration) {
+    /// Resume one sleeper parked on exactly `duration`.
+    ///
+    /// Reports when there is none, rather than returning silently. A no-op here is never benign:
+    /// the caller is about to wait on whatever that sleeper was supposed to produce, so a silent
+    /// miss shows up much later as an unexplained timeout — or, before the waits were bounded, as
+    /// a permanent park. Naming the durations actually outstanding points straight at the
+    /// mis-sequencing.
+    func releaseOne(
+        duration: Duration,
+        fileID: String = #fileID,
+        filePath: String = #filePath,
+        line: Int = #line,
+        column: Int = #column
+    ) {
         guard let (id, sleeper) = sleepers.first(where: { $0.value.duration == duration })
-        else { return }
+        else {
+            Issue.record(
+                """
+                no sleeper is parked on \(duration), so nothing was released \
+                (outstanding: \(sleepers.values.map { "\($0.duration)" }.sorted()), \
+                started: \(started), completed: \(completed), cancelled: \(cancelled))
+                """,
+                sourceLocation: SourceLocation(
+                    fileID: fileID, filePath: filePath, line: line, column: column))
+            return
+        }
         sleepers[id] = nil
         completed += 1
         sleeper.continuation.resume()

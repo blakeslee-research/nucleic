@@ -5,7 +5,9 @@ import NucleicProtocol
 @testable import NucleicCore
 
 @MainActor
-@Suite("Hydrangea dispatch construction", .serialized, .isolatedContainerSettings)
+@Suite(
+    "Hydrangea dispatch construction", .serialized, .isolatedContainerSettings,
+    .serializedHydrangeaNodeOverride)
 struct HydrangeaDispatchConstructionTests {
     @Test("Startup copies legacy rows, reconciles, and only then opens the injected store")
     func verifiedStartupOpensInjectedStore() async throws {

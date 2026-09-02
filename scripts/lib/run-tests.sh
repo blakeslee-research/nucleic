@@ -31,16 +31,23 @@
 # helper went on burning a core after its run was abandoned. Descendants are reaped explicitly.
 #
 # Knobs
-#   NUCLEIC_TEST_TIMEOUT   seconds before the run is declared wedged (default 1200).
-#                          The full suite takes ~60s; this is the "something is broken"
-#                          bound, not a tuning knob. 0 disables the deadline entirely.
+#   NUCLEIC_TEST_TIMEOUT   seconds before the run is declared wedged (default 5400).
+#                          This is the "something is broken" bound, not a tuning knob, and it
+#                          has to clear the suite's *honest* wall clock or it reports a wedge on
+#                          every healthy run. Measured 2026-09-02, one target at a time: every
+#                          target except NucleicCoreTests finishes in under a minute
+#                          (Protocol 8s, RemoteProjection 4s, MDM 16s, Hydrangea 44s, App 6s),
+#                          while NucleicCoreTests alone ran past 2100s without finishing —
+#                          ~2800 tests, and the bundle is throughput-bound on the main actor
+#                          rather than hung. The old 1200s default predated that growth and
+#                          fired on clean trees. 0 disables the deadline entirely.
 #   NUCLEIC_TEST_HEARTBEAT seconds of silence before printing an "elapsed" line (default 60).
 #
 # Exit status: the test run's own, or 124 on timeout (matching timeout(1)).
 
 set -uo pipefail
 
-timeout_s="${NUCLEIC_TEST_TIMEOUT:-1200}"
+timeout_s="${NUCLEIC_TEST_TIMEOUT:-5400}"
 heartbeat_s="${NUCLEIC_TEST_HEARTBEAT:-60}"
 report_dir="${TMPDIR:-/tmp}"
 # An explicit XXXXXX template, not `mktemp -t <prefix>`: the bare-prefix form is BSD-only, and
@@ -62,12 +69,21 @@ descendants() {
 # The tests started but never finished — the wedge, by elimination. swift-testing prints
 # "Test foo() started." and later "Test foo() passed/failed/skipped"; a name with the first and
 # no second is still running at the deadline. Usually exactly one, and it is the culprit.
+#
+# Both spellings of a test name have to be matched. swift-testing identifies a plain `@Test` by
+# its function name (`Test foo() started.`) but a `@Test("…")` by its DISPLAY NAME, quoted and
+# containing spaces (`Test "Both scheduler timers live in the node" started.`). This function
+# used to match only the first form, which made it silently useless in exactly the case it
+# exists for: on 2026-09-02 a display-named test wedged the bundle and the report named nothing
+# at all — the same blank screen this whole wrapper was written to abolish. `Suite "…"` lines
+# are excluded by the literal `Test ` prefix; a quoted name is kept with its quotes so the two
+# namespaces can never collide.
 unfinished_tests() {
     local started finished
-    started="$(grep -oE 'Test [A-Za-z0-9_]+\(\) started' "$log" 2>/dev/null |
-        awk '{print $2}' | sort -u)"
-    finished="$(grep -oE 'Test [A-Za-z0-9_]+\(\) (passed|failed|skipped)' "$log" 2>/dev/null |
-        awk '{print $2}' | sort -u)"
+    started="$(sed -nE 's/.*Test (("[^"]*")|([A-Za-z0-9_]+\(\))) started\..*/\1/p' \
+        "$log" 2>/dev/null | sort -u)"
+    finished="$(sed -nE 's/.*Test (("[^"]*")|([A-Za-z0-9_]+\(\))) (passed|failed|skipped).*/\1/p' \
+        "$log" 2>/dev/null | sort -u)"
     comm -23 <(printf '%s\n' "$started") <(printf '%s\n' "$finished") | grep -v '^$'
 }
 
@@ -132,7 +148,10 @@ while kill -0 "$test_pid" 2>/dev/null; do
         hung="$(unfinished_tests)"
         if [ -n "$hung" ]; then
             printf 'nucleic: started but never finished (the wedge is in here):\n' >&2
-            printf '  %s\n' $hung >&2
+            # Piped, not `printf '  %s\n' $hung`: an unquoted expansion word-splits, which would
+            # print a display name like "Both scheduler timers live in the node" as six separate
+            # bogus entries. One line per name, indented, whichever form the name takes.
+            printf '%s\n' "$hung" | sed 's/^/  /' >&2
         fi
 
         # Deepest-first, so the helper cannot outlive the run the way it did last time.

@@ -17265,8 +17265,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 await self.shipIfCompleted(sessionID)
                 return
             }
-            let events = await controller.transcriptSoFar()
-            let turn = HeuristicSummary.lastTurn(events)
+            // Derived inside the controller so the transcript array never escapes here. Holding
+            // one across the awaits below made every concurrent `history.append` copy the whole
+            // transcript — see `SessionController.lastTurnSoFar`.
+            let turn = await controller.lastTurnSoFar()
             // No assistant prose this turn → leave it as plain "awaiting input".
             guard let reply = turn.reply,
                   !reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

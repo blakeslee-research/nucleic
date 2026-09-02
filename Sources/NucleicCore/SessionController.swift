@@ -273,6 +273,17 @@ public actor SessionController {
     /// view before attaching the live `subscribe()` stream (RUNTIME §6.2).
     public func transcriptSoFar() -> [AgentEvent] { history }
 
+    /// The latest turn's grounded signal, derived **inside** the actor.
+    ///
+    /// Exists so a caller that only wants the turn never has to hold the transcript array. A
+    /// caller that does — `classifyDisposition` held one across the seconds-long on-device
+    /// classification — keeps a second reference to `history`'s buffer alive, so every
+    /// `history.append` during that window sees a non-unique buffer and copies the entire
+    /// transcript (`swift_arrayInitWithCopy`) instead of appending in place: O(n) per ingested
+    /// event, quadratic across a turn, on the main actor. Computing here keeps the borrow
+    /// synchronous, so the buffer is uniquely referenced again the moment this returns.
+    public func lastTurnSoFar() -> HeuristicSummary.Turn { HeuristicSummary.lastTurn(history) }
+
     /// A live fan-out of canonical events. Multiple subscribers are independent;
     /// each gets every event appended after it subscribes.
     ///
