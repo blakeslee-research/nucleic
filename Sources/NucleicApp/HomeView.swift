@@ -61,11 +61,6 @@ struct HomeView: View {
                         Text(subtitle).foregroundStyle(.secondary)
                     }
 
-                    // Offers to ride out a provider outage on a comparable model from another
-                    // provider (and to switch back on recovery). Hidden unless the default
-                    // model's provider is reporting an incident or a failover is in effect.
-                    ModelFailoverBanner()
-
                     // Keep the activity story together: the chart leads directly into the
                     // composer, while its streak summary sits at the chart's right edge.
                     activityRow(streak: streak)
