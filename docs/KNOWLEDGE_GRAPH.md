@@ -20,6 +20,9 @@ come after them. It is reached only through four MCP tools — `nucleic_knowledg
 `nucleic_knowledge_get`, `nucleic_knowledge_add`, `nucleic_knowledge_edit` — and it lives in its
 own SQLite file next to the project's other app-owned data, never in the repo.
 
+The graph can also be mirrored into an Obsidian vault as linked Markdown notes; see
+[Obsidian integration](OBSIDIAN.md) and the [user-facing guide](OBSIDIAN_INTEGRATION.md).
+
 ---
 
 ## 1. Thesis — programmatic shared context

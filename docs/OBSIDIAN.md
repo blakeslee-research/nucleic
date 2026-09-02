@@ -4,7 +4,8 @@
 > Nucleic Bridge plugin. It has no remote Obsidian service. The manager owns vault selection,
 > capability probing, fallback, event reconnect/replay, and the per-session tool handlers. When a
 > session is not wired with those handlers, it sees none of the `obsidian_*` tools. When this doc
-> and the implementation disagree, the implementation wins.
+> and the implementation disagree, the implementation wins. For the user-facing guide, see
+> [OBSIDIAN_INTEGRATION.md](OBSIDIAN_INTEGRATION.md).
 
 ## 1. Overview and architecture
 
@@ -164,7 +165,7 @@ updated: 2026-08-29T12:00:00Z
 - emits -> [[Vault Event]]
 
 ### Incoming (read-only)
-- documents -> [[Obsidian Bridge Guide]]
+- documents <- [[Obsidian Bridge Guide]]
 
 ## Anchors
 - `obsidian-bridge/src/main.ts` — Registers the bridge plugin and CLI verbs
