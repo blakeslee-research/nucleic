@@ -311,6 +311,7 @@ final class AppNodeDurabilityRuntime: HydrangeaDurabilityRuntime, @unchecked Sen
     private var manifestsServed = 0
     private var shardsServed = 0
     private var lockAppends = 0
+    private var stagedLockFolds: [UUID: HydrangeaLockFold] = [:]
     private var producingOperations = 0
     private var maximumConcurrentProducingOperations = 0
     private var replicationTransport: HydrangeaSyncCoordinator.PeerTransport?
@@ -327,6 +328,10 @@ final class AppNodeDurabilityRuntime: HydrangeaDurabilityRuntime, @unchecked Sen
         self.observeGate = observeGate
         self.emittedHead = emittedHead
         self.remoteLockAuthorityAnswer = remoteLockAuthority
+    }
+
+    func stageLockFold(_ fold: HydrangeaLockFold, projectUUID: UUID) {
+        stagedLockFolds[projectUUID] = fold
     }
 
     func tick(
@@ -501,8 +506,7 @@ final class AppNodeDurabilityRuntime: HydrangeaDurabilityRuntime, @unchecked Sen
     }
 
     func lockFold(projectUUID: UUID) async -> HydrangeaLockFold? {
-        _ = projectUUID
-        return nil
+        stagedLockFolds[projectUUID]
     }
 
     func storeSnapshot(peers: [String]) async -> HydrangeaStoreSnapshot {
@@ -793,6 +797,7 @@ final class AppNodePeerClientRuntime: HydrangeaPeerClientRuntime, @unchecked Sen
         let headObserverInstalls: Int
         let headFetchCalls: Int
         let lockAcquireCalls: Int
+        let lockReleaseCalls: Int
         let transferCapabilityCalls: Int
         let transferOpenCalls: Int
         let transferCloseCalls: Int
@@ -819,6 +824,7 @@ final class AppNodePeerClientRuntime: HydrangeaPeerClientRuntime, @unchecked Sen
     private var headObserverInstalls = 0
     private var headFetchCalls = 0
     private var lockAcquireCalls = 0
+    private var lockReleaseCalls = 0
     private var transferCapabilityCalls = 0
     private var transferOpenCalls = 0
     private var transferCloseCalls = 0
@@ -834,6 +840,7 @@ final class AppNodePeerClientRuntime: HydrangeaPeerClientRuntime, @unchecked Sen
     private var headObserver: (@Sendable (HydrangeaHead, String) async -> Void)?
     private var headFetchGate: AppNodeSuspensionGate?
     private var stagedLockOutcome: HydrangeaLockDecisionMsg.Outcome?
+    private var stagedLockReleaseResult = false
     private var stagedTransferChannel: (any TransferChannel)?
     private var transferOpenGate: AppNodeSuspensionGate?
     let headFetchEntered = AppNodeCounterSignal()
@@ -887,6 +894,10 @@ final class AppNodePeerClientRuntime: HydrangeaPeerClientRuntime, @unchecked Sen
         lock.withLock { stagedLockOutcome = outcome }
     }
 
+    func stageLockReleaseResult(_ result: Bool) {
+        lock.withLock { stagedLockReleaseResult = result }
+    }
+
     func stageTransfer(
         channel: (any TransferChannel)?,
         openGate: AppNodeSuspensionGate? = nil
@@ -918,6 +929,7 @@ final class AppNodePeerClientRuntime: HydrangeaPeerClientRuntime, @unchecked Sen
                 headObserverInstalls: headObserverInstalls,
                 headFetchCalls: headFetchCalls,
                 lockAcquireCalls: lockAcquireCalls,
+                lockReleaseCalls: lockReleaseCalls,
                 transferCapabilityCalls: transferCapabilityCalls,
                 transferOpenCalls: transferOpenCalls,
                 transferCloseCalls: transferCloseCalls,
@@ -1230,7 +1242,10 @@ final class AppNodePeerClientRuntime: HydrangeaPeerClientRuntime, @unchecked Sen
         _ = paths
         _ = requiredHeads
         _ = deviceID
-        return false
+        return lock.withLock {
+            lockReleaseCalls += 1
+            return stagedLockReleaseResult
+        }
     }
 
     func refreshAfterWake(reconnectStaleTransports: Bool) async { _ = reconnectStaleTransports }

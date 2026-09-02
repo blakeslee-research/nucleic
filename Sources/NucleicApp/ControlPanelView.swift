@@ -101,7 +101,7 @@ struct SidebarControlPanel: View {
     private func holderIDs(_ snapshot: ControlSnapshot) -> [SessionID] {
         var seen = Set<SessionID>()
         return snapshot.locks.files
-            .flatMap { $0.holders.map(\.sessionID) }
+            .flatMap { $0.holders.filter { $0.hostID == nil }.map(\.sessionID) }
             .filter { seen.insert($0).inserted }
     }
 
@@ -180,8 +180,11 @@ struct SidebarControlPanel: View {
         // Fenced paths have no session to match on — filter them by path. Dropping the field
         // entirely (what this did before) is what made a fence-blocked file invisible: the panel
         // showed no card at all for a path that was blocking every acquire on it.
-        let releasing = locks.releasing.filter { q.isEmpty || q.matches($0) }
-        return LockQueueSnapshot(files: files, waiters: waiters, releasing: releasing)
+        let releasing = locks.releasingLocations.filter {
+            q.isEmpty || q.matches($0.path) || q.matches($0.projectName ?? "")
+        }
+        return LockQueueSnapshot(
+            files: files, waiters: waiters, releasingLocations: releasing)
     }
 
     /// True when nothing is happening beyond the container itself — no locks, ships, or activity.
@@ -469,15 +472,17 @@ struct SidebarControlPanel: View {
         // release is already in the ledger — but they block acquires exactly like a held lock
         // until this device has the landed content, so a chat can sit "Waiting for access" on a
         // path with no holder and no card. This is that card.
-        if !locks.releasing.isEmpty {
+        if !locks.releasingLocations.isEmpty {
             sectionTitle("releasing", "Syncing files")
-            ForEach(locks.releasing, id: \.self) { path in
-                row("releasing.\(path)") {
+            ForEach(locks.releasingLocations) { location in
+                row("releasing.\(location.id)") {
                     ControlInfoRow(
                         symbol: "arrow.triangle.2.circlepath",
                         tint: .secondary,
-                        title: (path as NSString).lastPathComponent,
-                        subtitle: "releasing — syncing the landed version to this device",
+                        title: (location.path as NSString).lastPathComponent,
+                        subtitle: [location.projectName,
+                            "releasing — syncing the landed version to this device"]
+                            .compactMap { $0 }.joined(separator: " · "),
                         trailing: "blocked",
                         onOpen: {})
                 }
@@ -626,8 +631,18 @@ struct SidebarControlPanel: View {
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    private func open(_ participant: LockParticipant) {
+        store.openLockParticipant(participant)
+    }
+
     private func open(_ sessionID: SessionID) {
         store.openSessionID = sessionID
+    }
+
+    private func open(_ waiter: WaitingSession) {
+        store.openLockParticipant(LockParticipant(
+            sessionID: waiter.sessionID, title: waiter.title, task: waiter.task,
+            hostID: waiter.hostID, hostLabel: waiter.hostLabel))
     }
 
     private func release(_ sessionID: SessionID) {
@@ -966,7 +981,7 @@ struct MacVMRow: View {
 private struct FileLockCard: View {
     @Environment(\.appPalette) private var palette
     let lock: FileLock
-    let onOpen: (SessionID) -> Void
+    let onOpen: (LockParticipant) -> Void
     let onRelease: (SessionID) -> Void
 
     private var filename: String { (lock.path as NSString).lastPathComponent }
@@ -975,10 +990,14 @@ private struct FileLockCard: View {
         VStack(alignment: .leading, spacing: 2) {
             ForEach(lock.holders) { holder in
                 LockEntryRow(
-                    title: filename, subtitle: holder.title, fullPath: lock.path,
+                    title: filename,
+                    subtitle: [holder.title, lock.projectName]
+                        .compactMap { $0 }.joined(separator: " · "),
+                    fullPath: lock.path,
                     icon: "lock.fill", tint: palette.success,
-                    onOpen: { onOpen(holder.sessionID) },
-                    onRelease: { onRelease(holder.sessionID) })
+                    onOpen: { onOpen(holder) },
+                    onRelease: holder.hostID == nil
+                        ? { onRelease(holder.sessionID) } : nil)
             }
             ForEach(lock.waiters) { waiter in
                 // The file name is already shown on the holder row above, so waiting rows
@@ -988,7 +1007,7 @@ private struct FileLockCard: View {
                     icon: "hourglass", tint: palette.attention,
                     titleAsSubtext: true,
                     indent: 16,
-                    onOpen: { onOpen(waiter.sessionID) },
+                    onOpen: { onOpen(waiter) },
                     onRelease: nil)
             }
         }
@@ -1062,7 +1081,7 @@ private struct LockEntryRow: View {
 private struct WaiterCard: View {
     @Environment(\.appPalette) private var palette
     let waiter: WaitingSession
-    let onOpen: (SessionID) -> Void
+    let onOpen: (WaitingSession) -> Void
 
     private var subtitle: String? {
         if !waiter.blockedBy.isEmpty {
@@ -1075,6 +1094,6 @@ private struct WaiterCard: View {
         LockEntryRow(
             title: waiter.title, subtitle: subtitle, fullPath: nil,
             icon: "hourglass", tint: palette.attention,
-            onOpen: { onOpen(waiter.sessionID) }, onRelease: nil)
+            onOpen: { onOpen(waiter) }, onRelease: nil)
     }
 }

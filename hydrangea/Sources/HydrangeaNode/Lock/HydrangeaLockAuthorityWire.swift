@@ -73,7 +73,8 @@ extension HydrangeaLockAuthority {
         }
     }
 
-    func release(_ request: HydrangeaLockRequest, from deviceID: String) async {
+    @discardableResult
+    func release(_ request: HydrangeaLockRequest, from deviceID: String) async -> Bool {
         let sid = SessionID(rawValue: request.sessionID)
         // AUTHORIZATION (§17.5). Releasing is the destructive half of arbitration — it hands the
         // session's files to whoever is queued behind them — so it is honored ONLY from the device
@@ -84,17 +85,49 @@ extension HydrangeaLockAuthority {
         //
         // Refusing is safe: it leaves the lock held (fail closed, §17.3). The owning host's own
         // landing-driven release retries, and the manual force-release remains the escape hatch.
-        guard let origin = remoteLockSessions[sid] else {
+        // The in-memory binding is the fast path. After an authority process restart the lock
+        // engine and replicated fold are restored but this map is not; recover the authenticated
+        // origin from the ledger rather than making every legitimate release permanently fail.
+        let origin: RemoteLockSession?
+        if let live = remoteLockSessions[sid] {
+            origin = live
+        } else {
+            let contexts = await durability.lockContexts()
+            guard !isLocalLiveSession(request.sessionID, in: contexts) else {
+                lockAuthorityLog.error("LOCKTRACE wire-release REFUSED(local-session) session=\(sid.rawValue, privacy: .public) from=\(deviceID, privacy: .public)")
+                return false
+            }
+            let fold = await runtimeBox.withRuntime { runtime in
+                await runtime.lockFold(projectUUID: request.projectUUID)
+            } ?? nil
+            let domain = fold?.domains[request.domainRef]
+            // Preserve nil attribution as a refusal. `compactMap` would silently discard an
+            // unattributed path and could authorize from a different attributed sibling path.
+            let attributedDevices = (domain?.held.values.filter {
+                $0.sessionID == request.sessionID
+            }.map(\.deviceID) ?? []) + (domain?.releasing.values.filter {
+                $0.sessionID == request.sessionID
+            }.map(\.deviceID) ?? [])
+            if !attributedDevices.isEmpty && attributedDevices.allSatisfy({ $0 == deviceID }) {
+                let recovered = RemoteLockSession(
+                    deviceID: deviceID, projectUUID: request.projectUUID)
+                remoteLockSessions[sid] = recovered
+                origin = recovered
+            } else {
+                origin = nil
+            }
+        }
+        guard let origin else {
             lockAuthorityLog.error("LOCKTRACE wire-release REFUSED(not-a-remote-session) session=\(sid.rawValue, privacy: .public) from=\(deviceID, privacy: .public)")
-            return
+            return false
         }
         guard origin.deviceID == deviceID else {
             lockAuthorityLog.error("LOCKTRACE wire-release REFUSED(wrong-device) session=\(sid.rawValue, privacy: .public) from=\(deviceID, privacy: .public) owner=\(origin.deviceID, privacy: .public)")
-            return
+            return false
         }
         guard origin.projectUUID == request.projectUUID else {
             lockAuthorityLog.error("LOCKTRACE wire-release REFUSED(wrong-project) session=\(sid.rawValue, privacy: .public) from=\(deviceID, privacy: .public)")
-            return
+            return false
         }
         // The landing host produced (and replicated) the fence heads before sending; the
         // authority publishes `released(paths, requiredHeads)` with them (§17.4 stage 1).
@@ -107,11 +140,12 @@ extension HydrangeaLockAuthority {
             await engine.release(sid, paths: paths, requiredHeads: heads)
         } else {
             await engine.releaseAll(sid, requiredHeads: heads)
-            // Drop the origin record only after the release published (the ledger append
-            // resolves attribution through it).
-            await engine.ledgerQuiesce()
-            remoteLockSessions[sid] = nil
         }
+        // The acknowledgement is an applied/durable boundary. It cannot race ahead of the
+        // ledger append, because the origin host uses it to decide whether the claim is gone.
+        await engine.ledgerQuiesce()
+        if await engine.heldPaths(sid).isEmpty { remoteLockSessions[sid] = nil }
+        return true
     }
 }
 
@@ -163,9 +197,9 @@ extension HydrangeaNode {
         return await lockAuthority.acquire(request, from: deviceID)
     }
 
-    func lockRelease(_ request: HydrangeaLockRequest, from deviceID: String) async {
-        guard let lockAuthority else { return }
-        await lockAuthority.release(request, from: deviceID)
+    func lockRelease(_ request: HydrangeaLockRequest, from deviceID: String) async -> Bool {
+        guard let lockAuthority else { return false }
+        return await lockAuthority.release(request, from: deviceID)
     }
 
     /// §17.3 authority discovery for the app's arbitration path. nil ⇒ arbitrate locally, which is

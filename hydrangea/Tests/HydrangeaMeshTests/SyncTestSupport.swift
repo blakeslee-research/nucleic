@@ -161,8 +161,10 @@ actor FakeSyncBridge: SyncHostBridge {
         }
     }
 
-    func hydrangeaLockRelease(_ request: HydrangeaLockRequest, from deviceID: String) async {
-        guard let lockManager else { return }
+    func hydrangeaLockRelease(
+        _ request: HydrangeaLockRequest, from deviceID: String
+    ) async -> Bool {
+        guard let lockManager else { return false }
         let sid = SessionID(rawValue: request.sessionID)
         let heads = request.requiredHeads ?? []
         if let paths = request.paths {
@@ -170,6 +172,8 @@ actor FakeSyncBridge: SyncHostBridge {
         } else {
             await lockManager.releaseAll(sid, requiredHeads: heads)
         }
+        await lockManager.ledgerQuiesce()
+        return true
     }
 
     func sessionSummaries() async -> [WireSessionSummary] { sessions }

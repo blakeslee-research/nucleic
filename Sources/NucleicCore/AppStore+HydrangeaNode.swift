@@ -334,7 +334,7 @@ extension AppStore {
     ) async -> HydrangeaLockDecisionMsg.Outcome { .cancelled }
     public func hydrangeaLockRelease(
         _ request: HydrangeaLockRequest, from deviceID: String
-    ) async {}
+    ) async -> Bool { false }
 }
 
 // MARK: - Phase 6 dispatch host boundary

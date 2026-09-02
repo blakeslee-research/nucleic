@@ -194,8 +194,8 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
     }
     func hydrangeaLockRelease(
         _ request: HydrangeaLockRequest, from deviceID: String
-    ) async {
-        await node?.lockRelease(request, from: deviceID)
+    ) async -> Bool {
+        await node?.lockRelease(request, from: deviceID) ?? false
     }
 
     func broadcasts() async -> AsyncStream<HostBroadcast> {
@@ -702,7 +702,7 @@ final class HydrangeaHostDelegateBridge: SyncHostBridge, @unchecked Sendable {
     ) async -> HydrangeaLockDecisionMsg.Outcome { .cancelled }
     func hydrangeaLockRelease(
         _ request: HydrangeaLockRequest, from deviceID: String
-    ) async {}
+    ) async -> Bool { false }
     func credentialTombstones() async -> [CredentialTombstone]? { [] }
     func broadcasts() async -> AsyncStream<HostBroadcast> {
         let source = await observation.hostEvents()

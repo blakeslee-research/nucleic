@@ -304,14 +304,17 @@ public struct HydrangeaLockRequest: Sendable, Codable, Equatable {
     }
 }
 
-/// Lock authority → remote session: the arbitration outcome for one `hydrangeaLockAcquire`.
-/// `queued` is an interim notice (the waiter parked); a final `granted`/`cancelled` follows
-/// on the same `requestID`.
+/// Lock authority → remote session: the correlated outcome for one lock request.
+/// For acquire, `queued` is an interim notice and a final `granted`/`cancelled` follows on the
+/// same `requestID`. Release answers exactly once with `released`/`refused`; `released` means the
+/// authority applied the mutation and its ledger append quiesced, not merely that the frame landed.
 public struct HydrangeaLockDecisionMsg: Sendable, Codable, Equatable {
     public enum Outcome: String, Sendable, Codable {
         case granted
         case queued
         case cancelled
+        case released
+        case refused
     }
 
     public let requestID: String

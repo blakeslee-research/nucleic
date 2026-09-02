@@ -141,11 +141,50 @@ public struct LockParticipant: Sendable, Equatable, Identifiable {
     public let sessionID: SessionID
     public let title: String
     public let task: String
-    public var id: String { sessionID.rawValue }
-    public init(sessionID: SessionID, title: String, task: String) {
+    /// Origin-qualified identity. nil means this Mac owns the session and may offer destructive
+    /// lock actions; a non-nil host is a replicated, read-only participant in this viewer.
+    public let hostID: String?
+    public let hostLabel: String?
+    public var id: String { "\(hostID ?? "local")-\(sessionID.rawValue)" }
+    public init(
+        sessionID: SessionID, title: String, task: String,
+        hostID: String? = nil, hostLabel: String? = nil
+    ) {
         self.sessionID = sessionID
         self.title = title
         self.task = task
+        self.hostID = hostID
+        self.hostLabel = hostLabel
+    }
+}
+
+/// Project/domain-qualified lock path. A bare repo-relative path is not globally unique: two
+/// projects (or two root-tree domains in one project) can both lock `Sources/App.swift`.
+public struct LockLocation: Sendable, Equatable, Hashable, Identifiable {
+    public let projectID: ProjectID?
+    public let projectName: String?
+    public let domainRef: String
+    public let path: String
+    public var id: String { "\(projectID?.rawValue ?? "unknown")|\(domainRef)|\(path)" }
+
+    public init(
+        projectID: ProjectID? = nil, projectName: String? = nil,
+        domainRef: String = "", path: String
+    ) {
+        self.projectID = projectID
+        self.projectName = projectName
+        self.domainRef = domainRef
+        self.path = path
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.projectID == rhs.projectID && lhs.domainRef == rhs.domainRef && lhs.path == rhs.path
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(projectID)
+        hasher.combine(domainRef)
+        hasher.combine(path)
     }
 }
 
@@ -153,12 +192,25 @@ public struct LockParticipant: Sendable, Equatable, Identifiable {
 /// changes to the file are the implicit lock) and who is queued ("Wait for Access")
 /// behind it. Sorted holders first, then waiters, for the queue viewer.
 public struct FileLock: Sendable, Equatable, Identifiable {
-    public let path: String
+    public let location: LockLocation
+    public var path: String { location.path }
+    public var projectID: ProjectID? { location.projectID }
+    public var projectName: String? { location.projectName }
+    public var domainRef: String { location.domainRef }
     public let holders: [LockParticipant]
     public let waiters: [LockParticipant]
-    public var id: String { path }
-    public init(path: String, holders: [LockParticipant], waiters: [LockParticipant]) {
-        self.path = path
+    public var id: String { location.id }
+    public init(
+        path: String, holders: [LockParticipant], waiters: [LockParticipant],
+        projectID: ProjectID? = nil, projectName: String? = nil, domainRef: String = ""
+    ) {
+        self.location = LockLocation(
+            projectID: projectID, projectName: projectName, domainRef: domainRef, path: path)
+        self.holders = holders
+        self.waiters = waiters
+    }
+    public init(location: LockLocation, holders: [LockParticipant], waiters: [LockParticipant]) {
+        self.location = location
         self.holders = holders
         self.waiters = waiters
     }
@@ -173,16 +225,21 @@ public struct WaitingSession: Sendable, Equatable, Identifiable {
     public let task: String
     public let wantedFiles: [String]
     public let blockedBy: [LockParticipant]
-    public var id: String { sessionID.rawValue }
+    public let hostID: String?
+    public let hostLabel: String?
+    public var id: String { "\(hostID ?? "local")-\(sessionID.rawValue)" }
     public init(
         sessionID: SessionID, title: String, task: String,
-        wantedFiles: [String], blockedBy: [LockParticipant]
+        wantedFiles: [String], blockedBy: [LockParticipant],
+        hostID: String? = nil, hostLabel: String? = nil
     ) {
         self.sessionID = sessionID
         self.title = title
         self.task = task
         self.wantedFiles = wantedFiles
         self.blockedBy = blockedBy
+        self.hostID = hostID
+        self.hostLabel = hostLabel
     }
 }
 
@@ -195,13 +252,21 @@ public struct LockQueueSnapshot: Sendable, Equatable {
     public let waiters: [WaitingSession]
     /// Paths whose release is published but fenced on Hydrangea content this device doesn't
     /// hold yet (HYDRANGEA_SHARDING §17.4) — rendered `releasing — syncing files`.
-    public let releasing: [String]
+    public let releasingLocations: [LockLocation]
+    public var releasing: [String] { releasingLocations.map(\.path) }
     public init(files: [FileLock], waiters: [WaitingSession], releasing: [String] = []) {
         self.files = files
         self.waiters = waiters
-        self.releasing = releasing
+        self.releasingLocations = releasing.map { LockLocation(path: $0) }
     }
-    public var isEmpty: Bool { files.isEmpty && waiters.isEmpty && releasing.isEmpty }
+    public init(
+        files: [FileLock], waiters: [WaitingSession], releasingLocations: [LockLocation]
+    ) {
+        self.files = files
+        self.waiters = waiters
+        self.releasingLocations = releasingLocations
+    }
+    public var isEmpty: Bool { files.isEmpty && waiters.isEmpty && releasingLocations.isEmpty }
 }
 
 /// The seam the backend's edit gate calls. `AppStore` (which alone knows every

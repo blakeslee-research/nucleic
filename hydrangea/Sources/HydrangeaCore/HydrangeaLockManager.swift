@@ -452,6 +452,18 @@ public actor HydrangeaLockManager {
         Set(releasing.keys.map(\.path)).sorted()
     }
 
+    public struct RawRelease: Sendable, Equatable {
+        public let domain: LockDomain
+        public let path: String
+    }
+
+    /// Domain-qualified fenced paths for projections that span multiple projects/root trees.
+    public func allReleasingLocations() -> [RawRelease] {
+        releasing.keys
+            .map { RawRelease(domain: $0.domain, path: $0.path) }
+            .sorted { ($0.domain.ref, $0.path) < ($1.domain.ref, $1.path) }
+    }
+
     /// Seed held locks at launch (LOCKING §6) from the host's reconstruction (each live session's
     /// not-yet-landed files in its domain). Ownership only; grants each path to the first claimant
     /// and skips a path already held, so a stale double-claim can't overwrite.

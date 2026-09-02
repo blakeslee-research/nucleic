@@ -149,12 +149,38 @@ struct HydrangeaWireLoopbackTests {
         await client.send(.hydrangeaLockRelease(HydrangeaLockRequest(
             requestID: "lk-2", projectUUID: projectUUID, domainRef: "dev",
             sessionID: remoteB.rawValue, paths: nil, requiredHeads: [fence])))
+        let releaseDecision = await recorder.waitFor {
+            if case .hydrangeaLockDecision(let d) = $0 {
+                return d.requestID == "lk-2" && d.outcome == .released
+            }
+            return false
+        }
+        guard case .hydrangeaLockDecision(let decision) = releaseDecision else { return }
+        #expect(decision.outcome == .released)
         var waited = 0
         while await !lm.heldPaths(remoteB).isEmpty, waited < 2000 {
             try? await Task.sleep(for: .milliseconds(5))
             waited += 5
         }
         #expect(await lm.heldPaths(remoteB).isEmpty)
+    }
+
+    @Test func newerReleaseFormatIsCorrelatedAndRefused() async throws {
+        let store = try makeStore()
+        let (client, recorder) = try await makePaired(
+            store: store, lockManager: HydrangeaLockManager())
+        await client.send(.hydrangeaLockRelease(HydrangeaLockRequest(
+            requestID: "lk-newer", projectUUID: projectUUID, domainRef: "dev",
+            sessionID: "remote", paths: nil,
+            formatVersion: HydrangeaFormat.version + 1)))
+        let event = await recorder.waitFor {
+            if case .hydrangeaLockDecision(let d) = $0 {
+                return d.requestID == "lk-newer"
+            }
+            return false
+        }
+        guard case .hydrangeaLockDecision(let decision) = event else { return }
+        #expect(decision.outcome == .refused)
     }
 
     /// The §8.3 discipline, observed from the wire: 10 shards requested, the server parks
@@ -272,7 +298,7 @@ private actor TranscriptHoldingBridge: SyncHostBridge {
     ) async -> HydrangeaLockDecisionMsg.Outcome { .cancelled }
     func hydrangeaLockRelease(
         _ request: HydrangeaLockRequest, from deviceID: String
-    ) async {}
+    ) async -> Bool { false }
     func broadcasts() -> AsyncStream<HostBroadcast> { AsyncStream { _ in } }
 }
 

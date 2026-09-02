@@ -351,10 +351,9 @@ public actor PeerClient {
         let continuation: CheckedContinuation<[String: Data], Never>
     }
     private var hydrangeaBlobSinks: [String: HydrangeaBlobCollector] = [:]
-    /// In-flight remote lock acquires (HYDRANGEA_SHARDING §17.5), keyed by requestID. The
-    /// authority may answer twice: an interim `queued` (fires `onQueued`, keeps the sink) and
-    /// a final `granted`/`cancelled` (resumes). Entries remember their deviceID so a peer's
-    /// disconnect fails its acquires (resume nil → the caller retries; never fail-open).
+    /// In-flight remote lock requests (HYDRANGEA_SHARDING §17.5), keyed by requestID. Acquire may
+    /// answer twice (`queued`, then final); release answers once (`released`/`refused`). Entries
+    /// remember their deviceID so a peer's disconnect fails them closed.
     private struct HydrangeaLockSink {
         let deviceID: String
         let onQueued: @Sendable () -> Void
@@ -813,8 +812,9 @@ public actor PeerClient {
 
     /// Release a remote-arbitrated session's locks on the authority (`paths == nil` = all),
     /// carrying the §17.4 fence heads this landing host produced (already replicated by its
-    /// own Hydrangea producer before this call). Returns whether the request was sent — a false
-    /// leaves the authority's lock held until a later publish or its manual escape hatch.
+    /// own Hydrangea producer before this call). Returns true only after the authority confirms
+    /// the release was applied and its ledger append quiesced. Old peers that do not acknowledge
+    /// time out false, preserving the claim for retry rather than mistaking transport for commit.
     @discardableResult
     public func hydrangeaLockRelease(
         projectUUID: UUID, domainRef: String, sessionID: String, paths: [String]?,
@@ -822,15 +822,29 @@ public actor PeerClient {
     ) async -> Bool {
         guard let client = liveClients[deviceID],
               peerCapabilities[deviceID]?.canServeHydrangea == true else { return false }
-        await client.send(.hydrangeaLockRelease(HydrangeaLockRequest(
-            requestID: UUID().uuidString, projectUUID: projectUUID, domainRef: domainRef,
-            sessionID: sessionID, paths: paths,
-            requiredHeads: requiredHeads.isEmpty ? nil : requiredHeads)))
-        return true
+        let requestID = UUID().uuidString
+        let outcome = await withCheckedContinuation { continuation in
+            hydrangeaLockSinks[requestID] = HydrangeaLockSink(
+                deviceID: deviceID, onQueued: {}, continuation: continuation)
+            Task { [weak self] in
+                await client.send(.hydrangeaLockRelease(HydrangeaLockRequest(
+                    requestID: requestID, projectUUID: projectUUID, domainRef: domainRef,
+                    sessionID: sessionID, paths: paths,
+                    requiredHeads: requiredHeads.isEmpty ? nil : requiredHeads)))
+                try? await Task.sleep(for: .seconds(3))
+                await self?.expireHydrangeaLockRequest(requestID)
+            }
+        }
+        return outcome == .released
     }
 
-    /// A lock decision arrived (§17.5): interim `queued` keeps the sink parked; the final
-    /// outcome settles it.
+    private func expireHydrangeaLockRequest(_ requestID: String) {
+        guard let sink = hydrangeaLockSinks.removeValue(forKey: requestID) else { return }
+        sink.continuation.resume(returning: nil)
+    }
+
+    /// A lock decision arrived (§17.5): interim `queued` keeps the sink parked; any other
+    /// correlated outcome settles it.
     private func settleHydrangeaLockDecision(_ decision: HydrangeaLockDecisionMsg) {
         guard let sink = hydrangeaLockSinks[decision.requestID] else { return }
         if decision.outcome == .queued {

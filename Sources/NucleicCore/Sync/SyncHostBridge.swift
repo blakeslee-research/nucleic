@@ -133,8 +133,9 @@ public protocol SyncHostBridge: Sendable {
     /// the suspension just spans the wire.
     func hydrangeaLockAcquire(_ request: HydrangeaLockRequest, from deviceID: String) async
         -> HydrangeaLockDecisionMsg.Outcome
-    /// Release a remote session's locks (`paths == nil` = all).
-    func hydrangeaLockRelease(_ request: HydrangeaLockRequest, from deviceID: String) async
+    /// Release a remote session's locks (`paths == nil` = all). True only after the authority
+    /// accepted, applied, and durably observed the corresponding ledger mutation.
+    func hydrangeaLockRelease(_ request: HydrangeaLockRequest, from deviceID: String) async -> Bool
 
     /// Live host-side changes to fan out to subscribed clients. One shared stream; `SyncHost`
     /// multiplexes per-connection filtering/verbosity on top.

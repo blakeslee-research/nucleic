@@ -1490,6 +1490,18 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// process, or two Orchestra siblings contend instead of re-entering). Still app-owned and
     /// app-constructed; nothing outside `AppStore`'s own files reads it.
     let lockManager = LockManager()
+    /// Grants this app originated but whose authoritative lock table lives on another host
+    /// (§17.5). The local `LockManager` is intentionally empty for these, so lifecycle cleanup
+    /// and retry cannot infer them from `heldPaths`. Keep the exact authority/scope/path claim
+    /// until that authority acknowledges the corresponding release.
+    private struct ProxiedLockClaimKey: Hashable {
+        let sessionID: SessionID
+        let projectUUID: UUID
+        let domainRef: String
+        let authorityID: String
+    }
+    private var proxiedLockClaims: [ProxiedLockClaimKey: Set<String>] = [:]
+    private var proxiedLockReconcileTask: Task<Void, Never>?
     /// Host-side coordinator for the shared nvrsion trunk (NVRSION). Owns each nvrsion project's
     /// `nucleic/trunk` checkout and lands per-edit commits into it; nil-effect for non-nvrsion
     /// projects (it's only ever invoked when `project.nvrsionActive`).
@@ -5954,7 +5966,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // re-establish OR clear the control-era locks — stranding a phantom holder. Releasing
             // here keeps the lock table consistent; if the project is still controlled after the
             // move, `reconstructLocks` rebuilds the locks from git.
-            await lockManager.releaseAll(session.id)
+            await publishLockRelease(session.id, paths: nil, requiredHeads: [])
             if controllers[session.id] != nil {
                 await controllers[session.id]?.shutdown()
                 observers[session.id]?.cancel()
@@ -7561,29 +7573,133 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     private func publishLockRelease(
         _ sessionID: SessionID, paths: [String]?, requiredHeads: [HydrangeaHead]
     ) async {
-        if let controller = controllers[sessionID] {
-            let session = await controller.session
-            if let project = projectsByID[session.projectID],
-                let input = hydrangeaProjectInput(for: project),
-                let domain = lockDomain(for: session),
-                let authority = await remoteLockAuthority(projectUUID: input.uuid)
-            {
-                if await hydrangeaNodeClientLease?.hydrangeaLockRelease(
-                    projectUUID: input.uuid, domainRef: domain.ref,
-                    sessionID: sessionID.rawValue, paths: paths,
-                    requiredHeads: requiredHeads, from: authority) == true {
-                    return
+        var attemptedAuthorities: Set<String> = []
+        let claims = proxiedLockClaims.filter { $0.key.sessionID == sessionID }
+        for (key, claimedPaths) in claims {
+            let releasing = paths.map { claimedPaths.intersection($0) } ?? claimedPaths
+            guard !releasing.isEmpty else { continue }
+            attemptedAuthorities.insert(key.authorityID)
+            let released = await hydrangeaNodeClientLease?.hydrangeaLockRelease(
+                projectUUID: key.projectUUID, domainRef: key.domainRef,
+                sessionID: sessionID.rawValue, paths: Array(releasing).sorted(),
+                requiredHeads: requiredHeads, from: key.authorityID) == true
+            if released {
+                // Subtract only the snapshot we sent. A new edit can acquire another path while
+                // the request is in flight; an acknowledgement for the old snapshot must not
+                // erase that newer claim.
+                if var current = proxiedLockClaims[key] {
+                    current.subtract(releasing)
+                    proxiedLockClaims[key] = current.isEmpty ? nil : current
                 }
-                lockLog.notice("LOCKTRACE proxy-release unreachable authority=\(authority, privacy: .public) session=\(sessionID.rawValue, privacy: .public)")
-                // Fall through: the local manager holds nothing for a proxied session, so
-                // the local release is a harmless no-op — but a session whose project only
-                // *became* remote-authored mid-flight still frees its local locks.
+            } else {
+                lockLog.notice("LOCKTRACE proxy-release unacknowledged authority=\(key.authorityID, privacy: .public) session=\(sessionID.rawValue, privacy: .public)")
             }
         }
+
+        // Fold-recovery path: after an app restart the in-memory claim may be gone, but the
+        // persisted session still identifies the project/domain and the replicated ledger still
+        // identifies its held paths. Route to the current authority even without a claim.
+        let routingSession: Session?
+        if let controller = controllers[sessionID] {
+            routingSession = await controller.session
+        } else {
+            routingSession = persistedSessionRecords[sessionID]
+        }
+        if let session = routingSession,
+            let project = projectsByID[session.projectID],
+            let input = hydrangeaProjectInput(for: project),
+            let domain = lockDomain(for: session),
+            let authority = await remoteLockAuthority(projectUUID: input.uuid),
+            !attemptedAuthorities.contains(authority)
+        {
+            if await hydrangeaNodeClientLease?.hydrangeaLockRelease(
+                projectUUID: input.uuid, domainRef: domain.ref,
+                sessionID: sessionID.rawValue, paths: paths,
+                requiredHeads: requiredHeads, from: authority) != true {
+                lockLog.notice("LOCKTRACE proxy-release unacknowledged authority=\(authority, privacy: .public) session=\(sessionID.rawValue, privacy: .public)")
+            }
+        }
+        // Always clear the local table too. Authority succession can move a session between
+        // routes; one side being empty is harmless, while skipping either can strand the old side.
         if let paths {
             await lockManager.release(sessionID, paths: paths, requiredHeads: requiredHeads)
         } else {
             await lockManager.releaseAll(sessionID, requiredHeads: requiredHeads)
+        }
+    }
+
+    private func recordProxiedLockGrant(
+        sessionID: SessionID, projectUUID: UUID, domain: LockDomain,
+        authorityID: String, paths: [String]
+    ) {
+        let key = ProxiedLockClaimKey(
+            sessionID: sessionID, projectUUID: projectUUID,
+            domainRef: domain.ref, authorityID: authorityID)
+        proxiedLockClaims[key, default: []].formUnion(paths)
+        startProxiedLockReconcileIfNeeded()
+    }
+
+    /// Local fast-path claims plus the replicated ledger's durable view. The latter is what lets
+    /// completion cleanup recover after an origin-app restart; the former covers the interval
+    /// before the grant's asynchronous ledger append becomes visible in the fold.
+    private func allHeldLockPaths(_ sessionID: SessionID) async -> [String] {
+        var held = Set(await lockManager.heldPaths(sessionID))
+        for (key, paths) in proxiedLockClaims where key.sessionID == sessionID {
+            held.formUnion(paths)
+        }
+        let session: Session?
+        if let controller = controllers[sessionID] {
+            session = await controller.session
+        } else {
+            session = persistedSessionRecords[sessionID]
+        }
+        if let session, let project = projectsByID[session.projectID],
+            let input = hydrangeaProjectInput(for: project),
+            let domain = lockDomain(for: session),
+            let fold = await hydrangeaNode?.diagnostics.lockFold(projectUUID: input.uuid),
+            let foldedDomain = fold.domains[domain.ref]
+        {
+            for (path, holder) in foldedDomain.held
+            where holder.sessionID == sessionID.rawValue {
+                held.insert(path)
+            }
+        }
+        return held.sorted()
+    }
+
+    /// Retry remote lifecycle releases while a claim remains. A failed acknowledgement never
+    /// turns into success locally; Done/terminal sessions are re-evaluated on the same cadence as
+    /// local lock reconciliation until the authority confirms the release.
+    private func startProxiedLockReconcileIfNeeded() {
+        guard proxiedLockReconcileTask == nil else { return }
+        proxiedLockReconcileTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let interval = self?.lockReconcileInterval else { return }
+                try? await Task.sleep(for: interval)
+                if Task.isCancelled { return }
+                guard let self else { return }
+                let sessionIDs = Set(self.proxiedLockClaims.keys.map(\.sessionID))
+                if sessionIDs.isEmpty {
+                    self.proxiedLockReconcileTask = nil
+                    return
+                }
+                for sessionID in sessionIDs {
+                    let session: Session?
+                    if let controller = self.controllers[sessionID] {
+                        session = await controller.snapshot.session
+                    } else {
+                        session = self.persistedSessionRecords[sessionID]
+                    }
+                    guard let session else { continue }
+                    if session.archived || session.status.isTerminal {
+                        await self.publishLockRelease(
+                            sessionID, paths: nil, requiredHeads: [])
+                    } else if session.status == .awaitingInput
+                        && session.lastTurnDisposition == .completed {
+                        await self.releaseCompletedSessionLocks(sessionID)
+                    }
+                }
+            }
         }
     }
 
@@ -7645,10 +7761,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// The replicated lock-ledger fold for a project (§17.2) — the mesh-side lock view a
     /// non-authority member (or a test) reads.
     public func hydrangeaLockFold(projectID: ProjectID) async -> HydrangeaLockFold? {
-        guard let project = projectsByID[projectID],
-            let input = hydrangeaProjectInput(for: project)
-        else { return nil }
-        return await hydrangeaNode?.diagnostics.lockFold(projectUUID: input.uuid)
+        let uuid = UUID(uuidString: projectID.rawValue)
+            ?? HydrangeaService.derivedUUID(fromLegacyID: projectID.rawValue)
+        return await hydrangeaNode?.diagnostics.lockFold(projectUUID: uuid)
     }
 
     /// Update-on-grant hook for the LockManager (LOCKING §4.5): bring a just-granted session's
@@ -8051,6 +8166,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 })
             switch outcome {
             case .granted:
+                recordProxiedLockGrant(
+                    sessionID: sessionID, projectUUID: projectUUID, domain: domain,
+                    authorityID: authority, paths: files)
                 if requesterID != sessionID, let toolUseID, !toolUseID.isEmpty {
                     await requester.note(
                         "Lock acquired on \(Self.lockPathList(files)).",
@@ -8082,7 +8200,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                             files: paths,
                             parentRef: await controller.snapshot.session.parentRef))
                 }
-            case .cancelled:
+            case .cancelled, .released, .refused:
                 return ArbitrationOutcome(.cancelled)
             case .queued, nil:
                 // `queued` never arrives as the final answer; nil = the authority is
@@ -9538,8 +9656,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// classification-driven and awkward to combine with a manual lock acquire in a test.
     func releaseCompletedSessionLocks(_ sessionID: SessionID) async {
         guard !sessionIsTransferClaimed(sessionID) else { return }  // not gone — see reconcileLocks
+        let held = await allHeldLockPaths(sessionID)
+        guard !held.isEmpty else { return }
         guard let controller = controllers[sessionID] else {
-            await lockManager.releaseAll(sessionID); return
+            await publishLockRelease(sessionID, paths: nil, requiredHeads: [])
+            return
         }
         // Fail CLOSED on a STALE sweep. This is driven from a detached classify task, and a user
         // follow-up queued mid-turn starts the instant the previous turn ends — so the chat can
@@ -9554,8 +9675,6 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // Cheap check first: this runs at the head of EVERY turn end, and the overwhelming majority
         // of turns hold no locks at all (a conversational turn, a non-Control project). Bail before
         // any controller hop, so the common case costs one actor read and nothing else.
-        let held = await lockManager.heldPaths(sessionID)
-        guard !held.isEmpty else { return }
         guard !(await controller.snapshot.session.status.hasTurnInFlight) else {
             lockLog.notice("LOCKTRACE completion skip(turn-in-flight) session=\(sessionID.rawValue, privacy: .public)")
             return
@@ -10079,34 +10198,102 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     public func lockQueueSnapshot() async -> LockQueueSnapshot {
         let raw = await lockManager.rawState()
 
-        // Build a participant (title + objective) for every involved session, once.
+        // Build local participant/session metadata once. Replicated rows are folded below and
+        // resolve their origin from the ledger's deviceID, so raw SessionID collisions across
+        // hosts never alias.
         var ids = Set(raw.holds.map(\.session))
         for w in raw.waits { ids.insert(w.session) }
+        ids.formUnion(proxiedLockClaims.keys.map(\.sessionID))
+        var localSessions: [SessionID: Session] = [:]
+        for id in ids {
+            if let controller = controllers[id] {
+                localSessions[id] = await controller.snapshot.session
+            } else if let persisted = persistedSessionRecords[id] {
+                localSessions[id] = persisted
+            }
+        }
+
+        func participant(
+            _ id: SessionID, deviceID: String? = nil
+        ) -> LockParticipant {
+            let localHostID = syncHostID ?? verifiedHydrangeaIdentity()?.hostID
+            let isLocalOrigin = deviceID == nil || deviceID == localHostID
+            if isLocalOrigin, let s = localSessions[id] ?? persistedSessionRecords[id] {
+                let task = [s.title, s.summary]
+                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }.joined(separator: " — ")
+                return LockParticipant(sessionID: id, title: s.title, task: task)
+            }
+            if let deviceID,
+                let peer = meshPeers.first(where: { $0.deviceID == deviceID }),
+                let wire = peer.sessions.first(where: { $0.sessionID == id })
+            {
+                return LockParticipant(
+                    sessionID: id, title: wire.title, task: wire.title,
+                    hostID: deviceID,
+                    hostLabel: peer.label.isEmpty ? "another Mac" : peer.label)
+            }
+            let label = deviceID.flatMap { id in
+                meshPeers.first(where: { $0.deviceID == id })?.label
+            }
+            return LockParticipant(
+                sessionID: id, title: id.rawValue, task: "",
+                hostID: deviceID, hostLabel: label)
+        }
+
+        func location(
+            sessionID: SessionID, domain: LockDomain, path: String
+        ) -> LockLocation {
+            let session = localSessions[sessionID] ?? persistedSessionRecords[sessionID]
+            let project = session.flatMap { projectsByID[$0.projectID] }
+            return LockLocation(
+                projectID: project?.id, projectName: project?.name,
+                domainRef: domain.ref, path: path)
+        }
+
         var participants: [SessionID: LockParticipant] = [:]
         for id in ids {
-            let s = await controllers[id]?.snapshot.session
+            let s = localSessions[id]
             let task = [s?.title, s?.summary]
                 .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }.joined(separator: " — ")
             participants[id] = LockParticipant(sessionID: id, title: s?.title ?? id.rawValue, task: task)
         }
 
-        // Holders per path.
-        var fileHolders: [String: [LockParticipant]] = [:]
-        var orderedPaths: [String] = []
-        for hold in raw.holds.sorted(by: { $0.path < $1.path }) {
-            if fileHolders[hold.path] == nil { orderedPaths.append(hold.path) }
-            if let p = participants[hold.session] { fileHolders[hold.path, default: []].append(p) }
+        // Project/domain-qualified rows prevent same-named files in different repositories from
+        // collapsing into one card.
+        var fileHolders: [LockLocation: [LockParticipant]] = [:]
+        var fileWaiters: [LockLocation: [LockParticipant]] = [:]
+        for hold in raw.holds {
+            let key = location(sessionID: hold.session, domain: hold.domain, path: hold.path)
+            fileHolders[key, default: []].append(participant(hold.session))
         }
 
-        // Waiters mapped onto the held paths they overlap, plus who blocks them.
-        var fileWaiters: [String: [LockParticipant]] = [:]
+        // A proxied grant is absent from the local engine by design, and its acquired event can
+        // take a replication round trip to fold back. The origin-side claim closes that visibility
+        // gap so Control shows the lock immediately on the Mac that just received the grant.
+        for (claim, paths) in proxiedLockClaims {
+            let project = projects.first { project in
+                let uuid = UUID(uuidString: project.id.rawValue)
+                    ?? HydrangeaService.derivedUUID(fromLegacyID: project.id.rawValue)
+                return uuid == claim.projectUUID
+            }
+            for path in paths {
+                let key = LockLocation(
+                    projectID: project?.id ?? ProjectID(rawValue: claim.projectUUID.uuidString),
+                    projectName: project?.name, domainRef: claim.domainRef, path: path)
+                fileHolders[key, default: []].append(participant(claim.sessionID))
+            }
+        }
+
+        // Local waiters mapped onto the scoped held paths they overlap, plus who blocks them.
         var waitingSessions: [WaitingSession] = []
         for w in raw.waits {
             guard let p = participants[w.session] else { continue }
-            for path in orderedPaths
-            where w.delta.contains(where: { ConflictDetector.pathsOverlap($0, path) }) {
-                fileWaiters[path, default: []].append(p)
+            for key in fileHolders.keys
+            where key.domainRef == w.domain.ref
+                && w.delta.contains(where: { ConflictDetector.pathsOverlap($0, key.path) }) {
+                fileWaiters[key, default: []].append(p)
             }
             let blockedBy = raw.holds
                 .filter { hold in
@@ -10119,22 +10306,129 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 wantedFiles: w.delta, blockedBy: dedupedParticipants(blockedBy)))
         }
 
-        let files = orderedPaths.map { path in
-            FileLock(
-                path: path,
-                holders: dedupedParticipants(fileHolders[path] ?? []),
-                waiters: dedupedParticipants(fileWaiters[path] ?? []))
+        // Mesh-wide authoritative projection. Every peer folds the same per-project lock ledger;
+        // adding it here makes Control truthful even when this Mac is neither lock authority nor
+        // session owner. Local raw rows remain as the zero-latency fallback before an append folds.
+        var releasing = Set<LockLocation>()
+        var roots: [UUID: String] = [:]
+        for project in projects {
+            guard let input = hydrangeaProjectInput(for: project) else { continue }
+            roots[input.uuid] = project.rootPath
         }
+        for project in sidebarProjects where project.isNucleicControlled {
+            let projectUUID = UUID(uuidString: project.id.rawValue)
+                ?? HydrangeaService.derivedUUID(fromLegacyID: project.id.rawValue)
+            guard let fold = await hydrangeaNode?.diagnostics.lockFold(projectUUID: projectUUID)
+            else { continue }
+            for (domainRef, domain) in fold.domains {
+                for (path, holder) in domain.held {
+                    let key = LockLocation(
+                        projectID: project.id, projectName: project.name,
+                        domainRef: domainRef, path: path)
+                    fileHolders[key, default: []].append(participant(
+                        SessionID(rawValue: holder.sessionID), deviceID: holder.deviceID))
+                }
+                for waiter in domain.waiters {
+                    let waiterID = SessionID(rawValue: waiter.sessionID)
+                    let p = participant(waiterID, deviceID: waiter.deviceID)
+                    let blockedBy = domain.held.compactMap { path, holder -> LockParticipant? in
+                        guard holder.sessionID != waiter.sessionID,
+                            waiter.paths.contains(where: {
+                                ConflictDetector.pathsOverlap($0, path)
+                            })
+                        else { return nil }
+                        return participant(
+                            SessionID(rawValue: holder.sessionID), deviceID: holder.deviceID)
+                    }
+                    waitingSessions.append(WaitingSession(
+                        sessionID: waiterID, title: p.title, task: p.task,
+                        wantedFiles: waiter.paths,
+                        blockedBy: dedupedParticipants(blockedBy),
+                        hostID: p.hostID, hostLabel: p.hostLabel))
+                    for key in fileHolders.keys
+                    where key.projectID == project.id && key.domainRef == domainRef
+                        && waiter.paths.contains(where: {
+                            ConflictDetector.pathsOverlap($0, key.path)
+                        }) {
+                        fileWaiters[key, default: []].append(p)
+                    }
+                }
+                for (path, fence) in domain.releasing {
+                    let satisfied = await hydrangeaNode?.diagnostics.lockFenceSatisfied(
+                        fence.requiredHeads, projectRoots: roots) ?? false
+                    if !satisfied {
+                        releasing.insert(LockLocation(
+                            projectID: project.id, projectName: project.name,
+                            domainRef: domainRef, path: path))
+                    }
+                }
+            }
+        }
+
+        // Local fences can precede their ledger fold. Preserve them with the best domain→project
+        // mapping available from persisted sessions. If the same branch/domain exists in more
+        // than one project, leave the project unknown rather than mislabeling the fence.
+        for item in await lockManager.allReleasingLocations() {
+            let candidateProjectIDs = Set(persistedSessionRecords.values.compactMap { session in
+                lockDomain(for: session)?.ref == item.domain.ref ? session.projectID : nil
+            })
+            let project: Project? = if candidateProjectIDs.count == 1,
+                let projectID = candidateProjectIDs.first {
+                projectsByID[projectID]
+            } else {
+                nil
+            }
+            releasing.insert(LockLocation(
+                projectID: project?.id, projectName: project?.name,
+                domainRef: item.domain.ref, path: item.path))
+        }
+
+        let allLocations = Set(fileHolders.keys).union(fileWaiters.keys)
+        let files = allLocations.map { key in
+            FileLock(
+                location: key,
+                holders: dedupedParticipants(fileHolders[key] ?? []),
+                waiters: dedupedParticipants(fileWaiters[key] ?? []))
+        }.sorted {
+            ($0.projectName ?? "", $0.domainRef, $0.path)
+                < ($1.projectName ?? "", $1.domainRef, $1.path)
+        }
+        var seenWaiters = Set<String>()
+        waitingSessions = waitingSessions.filter { seenWaiters.insert($0.id).inserted }
         return LockQueueSnapshot(
             files: files, waiters: waitingSessions,
-            releasing: await lockManager.allReleasingPaths())
+            releasingLocations: releasing.sorted {
+                ($0.projectName ?? "", $0.domainRef, $0.path)
+                    < ($1.projectName ?? "", $1.domainRef, $1.path)
+            })
     }
 
     /// Drop repeat sessions (a session can hold/want a path via more than one entry),
     /// keeping first-seen order.
     private func dedupedParticipants(_ items: [LockParticipant]) -> [LockParticipant] {
-        var seen = Set<SessionID>()
-        return items.filter { seen.insert($0.sessionID).inserted }
+        var seen = Set<String>()
+        return items.filter { seen.insert($0.id).inserted }
+    }
+
+    /// Open a lock participant on its owning host. The ledger carries origin identity, so this
+    /// remains correct even when the same raw SessionID is also a moved-away local tombstone.
+    public func openLockParticipant(_ participant: LockParticipant) {
+        guard let hostID = participant.hostID else {
+            openSessionID = participant.sessionID
+            return
+        }
+        if let wire = meshPeers.first(where: { $0.deviceID == hostID })?
+            .sessions.first(where: { $0.sessionID == participant.sessionID })
+        {
+            openRemoteSession(wire, on: hostID)
+            return
+        }
+        if let mirror = hydrangeaMirrors[participant.sessionID],
+            mirror.hostID == hostID, let cached = mirror.summary {
+            openRemoteSession(cached, on: hostID)
+            return
+        }
+        lastError = "That lock belongs to \(participant.hostLabel ?? "another Mac"), which is offline."
     }
 
     /// Reduce an agent-supplied path to repo-relative by dropping its worktree prefix if
@@ -12913,10 +13207,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// the branch stayed stranded until someone integrated it by hand. `shipIfCompleted` re-checks
     /// eligibility (armed, Control-managed, has a worktree, non-empty footprint) and the merge
     /// queue re-validates again at merge time, so a mark on an unarmed or empty chat costs nothing.
-    /// Still deliberately does *not* release the chat's locks or sandbox — a hand-marked chat is
-    /// one the user is often still working with, and a landed autoship frees its locks anyway.
+    /// The same safe completion sweep as classifier-driven Done runs immediately: it releases only
+    /// landed, never-written, or reverted paths and preserves dirty unmerged work until it ships.
     public func markSessionDone(_ id: SessionID) async {
         await mutateSession(id) { await $0.setDisposition(.completed) }
+        await releaseCompletedSessionLocks(id)
         await suspendVMIfCompleted(id)
         await shipIfCompleted(id)
     }
@@ -12944,6 +13239,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let archiveGeneration = sessionArchiveGeneration[id] ?? 0
         await mutateSession(id) { await $0.setArchived(archived) }
         if archived {
+            // Archive is an explicit lifecycle boundary. Route through the same authority-aware
+            // path as local releases so a proxied claim cannot survive controller teardown.
+            await publishLockRelease(id, paths: nil, requiredHeads: [])
             autoshipPRSuggestions.removeAll(sessionID: id)
             if openSessionID == id { openSessionID = nil }
             // Archiving puts the chat away — free its sandbox container immediately.
