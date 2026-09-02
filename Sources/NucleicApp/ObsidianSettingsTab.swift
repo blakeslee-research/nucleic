@@ -112,8 +112,7 @@ struct ObsidianSettingsTab: View {
             HStack { ProgressView().controlSize(.small); Text("Connecting to Obsidian…") }
         case .connected(let tier, let bridgeVersion, let obsidianVersion):
             VStack(alignment: .leading, spacing: 2) {
-                Label("Connected via \(tierLabel(tier))", systemImage: "checkmark.circle.fill")
-                    .foregroundStyle(.green)
+                connectionTierLabel(tier)
                 if bridgeVersion != nil || obsidianVersion != nil {
                     Text([bridgeVersion.map { "Bridge \($0)" }, obsidianVersion.map { "Obsidian \($0)" }]
                         .compactMap { $0 }.joined(separator: " · "))
@@ -131,19 +130,27 @@ struct ObsidianSettingsTab: View {
         }
     }
 
+    @ViewBuilder private func connectionTierLabel(_ tier: ObsidianCapabilityTier) -> some View {
+        switch tier {
+        case .bridge:
+            Label("Connected via Nucleic Bridge", systemImage: "checkmark.circle.fill")
+                .foregroundStyle(.green)
+        case .builtinCLI:
+            Label("Connected via Obsidian CLI", systemImage: "terminal.fill")
+                .foregroundStyle(.yellow)
+        case .fileAccess:
+            Label("Connected via vault file access", systemImage: "folder.fill")
+                .foregroundStyle(.orange)
+        case .none:
+            Label("No available Obsidian capability", systemImage: "questionmark.circle.fill")
+                .foregroundStyle(.secondary)
+        }
+    }
+
     private func statusHint(_ title: String, _ hint: String) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Label(title, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
             Text(hint).font(.caption).foregroundStyle(.secondary)
-        }
-    }
-
-    private func tierLabel(_ tier: ObsidianCapabilityTier) -> String {
-        switch tier {
-        case .bridge: "Nucleic Bridge"
-        case .builtinCLI: "Obsidian CLI"
-        case .fileAccess: "vault file access"
-        case .none: "no available capability"
         }
     }
 
