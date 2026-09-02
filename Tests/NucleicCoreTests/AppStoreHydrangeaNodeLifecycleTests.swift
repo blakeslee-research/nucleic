@@ -5,7 +5,9 @@ import NucleicProtocol
 @testable import NucleicCore
 
 @MainActor
-@Suite("AppStore HydrangeaNode lifecycle", .serialized, .isolatedContainerSettings)
+@Suite(
+    "AppStore HydrangeaNode lifecycle", .serialized, .isolatedContainerSettings,
+    .serializedHydrangeaNodeOverride)
 struct AppStoreHydrangeaNodeLifecycleTests {
     @Test func uiPairingActionApprovesCancelsAndRejectsStaleRequestIDs() async throws {
         let runtime = AppHydrangeaNodeRuntime(lanSucceeds: true)

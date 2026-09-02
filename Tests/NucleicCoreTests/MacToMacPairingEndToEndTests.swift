@@ -5,7 +5,9 @@ import NucleicProtocol
 @testable import NucleicCore
 
 @MainActor
-@Suite("Mac-to-Mac pairing end to end", .serialized, .isolatedContainerSettings)
+@Suite(
+    "Mac-to-Mac pairing end to end", .serialized, .isolatedContainerSettings,
+    .serializedHydrangeaNodeOverride)
 struct MacToMacPairingEndToEndTests {
     @Test("Pairing QR keeps only the four preferred LAN candidates")
     func pairingQRCapsLANCandidates() async throws {
@@ -410,29 +412,57 @@ private actor PairingEndToEndClock {
     }
 
     private var sleepers: [UUID: Sleeper] = [:]
-    private var waiters: [(Duration, CheckedContinuation<Void, Never>)] = []
+    /// How many sleeps each duration has *ever* started. Monotonic on purpose: polling the live
+    /// `sleepers` set can miss a sleeper that arrives and is released between two polls, whereas a
+    /// counter that only grows cannot lose the edge.
+    private var startsByDuration: [Duration: Int] = [:]
 
     func sleep(for duration: Duration) async throws {
         let id = UUID()
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 sleepers[id] = Sleeper(duration: duration, continuation: continuation)
-                let ready = waiters.filter { $0.0 == duration }
-                waiters.removeAll { $0.0 == duration }
-                ready.forEach { $0.1.resume() }
+                startsByDuration[duration, default: 0] += 1
             }
         } onCancel: {
             Task { await self.cancel(id: id) }
         }
     }
 
-    func waitUntilSleeping(for duration: Duration) async {
-        guard !sleepers.values.contains(where: { $0.duration == duration }) else { return }
-        await withCheckedContinuation { waiters.append((duration, $0)) }
+    func startCount(for duration: Duration) -> Int { startsByDuration[duration] ?? 0 }
+
+    /// Bounded, and fails rather than parking — see `hydrangeaWaitOrFail`.
+    nonisolated func waitUntilSleeping(
+        for duration: Duration,
+        timeout: Duration = hydrangeaFixtureWaitTimeout,
+        fileID: String = #fileID,
+        filePath: String = #filePath,
+        line: Int = #line,
+        column: Int = #column
+    ) async {
+        await hydrangeaWaitOrFail(
+            timeout: timeout, fileID: fileID, filePath: filePath, line: line, column: column,
+            outstanding: { "no sleep on \(duration) ever started" },
+            until: { await self.startCount(for: duration) >= 1 })
     }
 
-    func releaseOne(for duration: Duration) {
+    /// Reports when no sleeper matches, instead of returning silently — a miss here strands
+    /// whatever the caller waits on next.
+    func releaseOne(
+        for duration: Duration,
+        fileID: String = #fileID,
+        filePath: String = #filePath,
+        line: Int = #line,
+        column: Int = #column
+    ) {
         guard let (id, sleeper) = sleepers.first(where: { $0.value.duration == duration }) else {
+            Issue.record(
+                """
+                no sleeper is parked on \(duration), so nothing was released \
+                (outstanding: \(sleepers.values.map { "\($0.duration)" }.sorted()))
+                """,
+                sourceLocation: SourceLocation(
+                    fileID: fileID, filePath: filePath, line: line, column: column))
             return
         }
         sleepers[id] = nil
