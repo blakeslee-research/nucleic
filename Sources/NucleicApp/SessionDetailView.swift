@@ -3591,16 +3591,33 @@ struct SessionDetailView: View {
     /// gradient that takes the prose to nothing a short way inside the glass, and nothing at all
     /// below that — so a line scrolling under the composer fades away instead of being sliced by
     /// the card's edge or showing through it half-legibly. Anchored to the measured cluster height,
-    /// so it rides up and down with the card.
+    /// so it rides up and down with the card. The cutout uses the composer's chat column rather
+    /// than the scroll surface's full width: the fade must not wash over the vertical scroller.
     private var transcriptBottomFade: some View {
         VStack(spacing: 0) {
             Color.black
-            LinearGradient(
-                colors: [.black, .black.opacity(0)], startPoint: .top, endPoint: .bottom)
+            transcriptColumnCutout(
+                LinearGradient(
+                    colors: [.clear, .black], startPoint: .top, endPoint: .bottom))
                 .frame(height: transcriptFadeDepth)
-            Color.clear
+            transcriptColumnCutout(Color.black)
                 .frame(height: max(0, floatingComposerHeight - transcriptFadeOverlap))
         }
+    }
+
+    /// Keeps the fade mask solid outside the floating composer's footprint. The destination-out
+    /// column is transparent at the bottom (or increasingly transparent through the gradient),
+    /// while the scrollbar and outer transcript surface retain the opaque mask they need.
+    private func transcriptColumnCutout<Mask: View>(_ mask: Mask) -> some View {
+        ZStack {
+            Color.black
+            mask
+                .blendMode(.destinationOut)
+                .chatColumn(
+                    maxWidth: contentMaxWidth, inset: transcriptInset,
+                    resizeWidth: columnWidth, settling: transcriptSettling)
+        }
+        .compositingGroup()
     }
 
     private var composer: some View {
