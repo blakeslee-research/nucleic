@@ -25,8 +25,7 @@ The integration solves two related problems:
    current project's accumulated components, decisions, gotchas, conventions, and relationships to
    a folder in the vault. Changes made there can flow back into Nucleic.
 
-These sides are independent. You can use the vault tools without enabling knowledge sync, or sync
-the knowledge graph without treating the rest of the vault as agent-maintained content.
+These sides are independent. You can use the vault tools without enabling knowledge sync, or sync the knowledge graph without treating the rest of the vault as agent-maintained content.
 
 ## 2. How the connection works
 
@@ -53,8 +52,7 @@ explanation instead of being approximated.
 ### What happens when a piece is missing
 
 - **Obsidian is closed, but its vault registry is readable:** Nucleic connects through vault file
-  access. Basic note work and knowledge sync continue; live events and Obsidian-aware operations do
-  not.
+  access. Basic note work and knowledge sync continue; live events and Obsidian-aware operations do not.
 - **The CLI is missing or cannot run, but the vault is registered:** the same vault-file fallback
   remains available. If no vault can be discovered either, the pane reports **Obsidian CLI
   unavailable** or **Obsidian is not running** instead.
