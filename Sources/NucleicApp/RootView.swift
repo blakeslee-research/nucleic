@@ -1190,7 +1190,7 @@ struct RootView: View {
     /// chats (and back). Shown only when there are more chats than that, and — while collapsed —
     /// only while `hidden` chats are actually folded away. Mirrors `archivedHeader`'s
     /// chevron-and-caption styling so it lines up with the session rows above it; the chevron
-    /// points down while expanded, right while collapsed.
+    /// points up while expanded, right while collapsed.
     @ViewBuilder
     private func collapseToggle(for project: ProjectSummary, hidden: Int, collapsed: Bool) -> some View {
         Button {
@@ -1203,7 +1203,7 @@ struct RootView: View {
                 Image(systemName: "chevron.right")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(AppTheme.softText)
-                    .rotationEffect(.degrees(collapsed ? 0 : 90))
+                    .rotationEffect(.degrees(collapsed ? 0 : -90))
                     .frame(width: 8, alignment: .leading)
                 Text(collapsed ? "Show \(hidden) more" : "Show less")
                     .font(.caption)
