@@ -59,10 +59,35 @@ later. See `KnowledgeTypes.swift`.
 
 | Part | What it is | Uniqueness |
 | --- | --- | --- |
-| **Entity** | A named, typed node — `MergeQueue` of type `component`. `type` is a free-form lowercase classifier the agent chooses (`component`, `decision`, `convention`, `person`, …), not a closed enum, so the vocabulary grows with the project. | `name` per project, folded by `nameKey` — trimmed, case-folded, Unicode-precomposed (§3.3) |
+| **Entity** | A named, typed node — `MergeQueue` of type `component`. `type` is a free-form lowercase classifier the agent chooses (`feature`, `component`, `decision`, `convention`, `person`, …), not a closed enum, so the vocabulary grows with the project. | `name` per project, folded by `nameKey` — trimmed, case-folded, Unicode-precomposed (§3.3) |
 | **Observation** | One **atomic** fact attached to an entity, stamped with the session that recorded it. Atomicity is the point: a later edit retracts exactly one claim. | exact text per entity (duplicate adds are skipped) |
 | **Relation** | A typed **directed** edge; the type reads as the verb from `from` to `to` — `MergeQueue` —`serializes`→ `WorktreeMerge`. | `(from, to, type)` |
 | **Anchor** | A repo-relative file path plus an optional `detail` (a symbol, a section) tying an entity to code, so "what do we already know about this file?" is a query. | `(entity, path)` |
+
+### 2.1 `feature` — a living design and implementation record
+
+`feature` is the canonical type for work whose useful state spans sessions. It lets the graph take
+over the job normally performed by repeatedly reopening a feature, design, or plan document. A
+feature entity should carry separate atomic observations for the durable parts of that state:
+
+- its description, desired outcome, and explicit non-goals;
+- approved design choices, invariants, and constraints;
+- ordered implementation milestones and their acceptance criteria;
+- current implementation progress, remaining work, and genuine blockers or open decisions.
+
+The distinction from forbidden transient task state is scope and lifetime. A scratch checklist or
+"fixed one test" note dies with the turn and does not belong in the graph. A milestone completing,
+the next durable phase becoming actionable, or a blocker changing is shared feature state and does.
+When that state changes, the agent uses `update_observation` or `delete_observation` on the old fact;
+it does not append a chronological progress journal that forces the next session to reconcile stale
+entries. Feature observations remain ordinary observations rather than a second schema: each has a
+stable id, participates in full-text search, carries provenance, and can be corrected independently.
+
+Implementation components point to the feature with `implements` relations (for example,
+`HydrangeaNode` —`implements`→ `HydrangeaSDKPlan`). The feature should be anchored to its
+originating design document when one exists and to the primary implementation surfaces as they
+land. The graph then becomes the current state; the document remains useful as historical depth,
+not mandatory startup reading.
 
 **Provenance.** `observation.created_by_session` and `relation.created_by_session` record the
 session id that wrote the row (`nil` for rows written outside a session — import, migration,

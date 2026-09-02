@@ -2821,8 +2821,16 @@ import Testing
         let addDescription = tool("nucleic_knowledge_add")?["description"]?.stringValue ?? ""
         #expect(addDescription.contains("unlinked_entities"))
         #expect(addDescription.contains("THIS SAME CALL"))
+        #expect(addDescription.contains("`feature` entity"))
+        #expect(addDescription.contains("current progress"))
+        #expect(addDescription.contains("Feature progress is explicitly in scope"))
+        let typeDescription = tool("nucleic_knowledge_add")?["inputSchema"]?["properties"]?
+            ["entities"]?["items"]?["properties"]?["type"]?["description"]?.stringValue ?? ""
+        #expect(typeDescription.contains("\"feature\""))
+        #expect(typeDescription.contains("implementation-progress"))
         let editDescription = tool("nucleic_knowledge_edit")?["description"]?.stringValue ?? ""
         #expect(editDescription.contains("degree-zero"))
+        #expect(editDescription.contains("`feature` plan and progress"))
         #expect(tool("nucleic_knowledge_get")?["inputSchema"]?["required"] == .array([.string("names")]))
 
         // search: snake_case arguments land on the request, and the reply is the contract's wire shape.

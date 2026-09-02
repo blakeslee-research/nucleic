@@ -186,6 +186,8 @@ struct KnowledgeWiringTests {
         // exists will never seed it.
         #expect(text.contains("knowledge graph"))
         #expect(text.contains("empty"))
+        #expect(text.contains("`feature`"))
+        #expect(text.contains("implementation progress"))
     }
 
     @Test func briefingAutomaticallyCarriesNamesAndConnectivityDebt() async throws {
@@ -212,6 +214,8 @@ struct KnowledgeWiringTests {
             entityCount: 2, relationCount: 1, observationCount: 4,
             typeCounts: [KnowledgeTypeCount(type: "component", count: 2)])
         let rendered = digest.renderBriefing()
+        #expect(rendered.contains("`feature` entity"))
+        #expect(rendered.contains("update superseded observations"))
         #expect(SessionController.knowledgeSystemPrompt(briefing: rendered) == rendered)
     }
 

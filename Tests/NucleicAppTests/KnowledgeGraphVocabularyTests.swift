@@ -4,9 +4,8 @@ import Testing
 
 @testable import NucleicApp
 
-/// The two pure halves of the viewer's relation form: the type menu's vocabulary and labels, and
-/// the ranking behind the "other entity" search field.
-@Suite("Knowledge graph viewer — relation vocabulary and entity search")
+/// The pure vocabulary and lookup pieces behind the viewer's entity and relation forms.
+@Suite("Knowledge graph viewer — vocabularies and entity search")
 struct KnowledgeGraphVocabularyTests {
     private func node(
         _ name: String, type: String = "component", relations: Int = 0
@@ -24,6 +23,24 @@ struct KnowledgeGraphVocabularyTests {
             node("Merge policy", type: "decision", relations: 7),
             node("Shared trunk", type: "decision", relations: 2),
         ]
+    }
+
+    // MARK: - Entity types
+
+    @Test func entityTypeStarterVocabularyMakesFeatureFirstClass() {
+        let options = KnowledgeEntityTypeMenu.options(existing: [])
+        #expect(options.used.isEmpty)
+        #expect(options.suggested.first == "feature")
+        #expect(options.suggested == KnowledgeEntityTypeVocabulary.suggested)
+    }
+
+    @Test func entityTypesAlreadyUsedComeFirstAndDoNotRepeatAsSuggestions() {
+        let options = KnowledgeEntityTypeMenu.options(
+            existing: ["decision", "Feature", " feature ", ""])
+        #expect(options.used == ["decision", "Feature"])
+        #expect(!options.suggested.contains("feature"))
+        #expect(!options.suggested.contains("decision"))
+        #expect(options.suggested.contains("component"))
     }
 
     // MARK: - Labels
