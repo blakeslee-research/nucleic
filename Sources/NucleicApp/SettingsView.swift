@@ -1681,7 +1681,7 @@ private struct MacVMSettingsTab: View {
             id: "macos27-devbeta",
             label: "macOS 27 Developer Beta",
             url: "https://updates.cdn-apple.com/2026SummerSeed/"
-                + "7b1c2bd9-7617-426d-92e5-ef204407ffaa/UniversalMac_27.0_26A5416b_Restore.ipsw"),
+                + "b3d7996f-4f91-4586-842a-345c550d7d47/UniversalMac_27.0_26A5425a_Restore.ipsw"),
         IPSWChoice(id: "macos27-publicbeta", label: "macOS 27 Public Beta", url: ""),
     ]
 
