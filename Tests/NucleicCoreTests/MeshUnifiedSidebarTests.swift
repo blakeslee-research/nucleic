@@ -44,16 +44,51 @@ struct MeshUnifiedSidebarTests {
 
     private func peer(
         _ deviceID: String = "peer-A", label: String = "Studio",
-        sessions: [WireSessionSummary] = [], projects: [WireProject] = []
+        sessions: [WireSessionSummary] = [], projects: [WireProject] = [],
+        activity: [ActivityDay] = []
     ) -> PeerClient.PeerPresence {
         PeerClient.PeerPresence(
             deviceID: deviceID, label: label, connected: true,
             sessions: sessions,
-            dashboard: projects.isEmpty ? nil : DashboardSnapshot(
+            dashboard: projects.isEmpty && activity.isEmpty ? nil : DashboardSnapshot(
                 counts: DashboardCounts(
                     projects: projects.count, chats: sessions.count, activeChats: 0,
                     messages: 0, activeDays: 0, tokens: 0),
-                activity: [], projects: projects, todos: []))
+                activity: activity, projects: projects, todos: []))
+    }
+
+    @Test func homeActivityAndUsageFoldAcrossConnectedDevices() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let calendar = Calendar.current
+        let firstDay = calendar.startOfDay(for: t0)
+        let secondDay = try #require(calendar.date(byAdding: .day, value: 1, to: firstDay))
+
+        store.setMeshPeersForTesting([
+            peer("peer-A", activity: [
+                ActivityDay(day: firstDay, count: 2, tokens: 120),
+            ]),
+            peer("peer-B", activity: [
+                ActivityDay(day: firstDay, count: 3, tokens: 80),
+                ActivityDay(day: secondDay, count: 1, tokens: 40),
+            ]),
+        ])
+
+        #expect(store.meshActivityByDay[firstDay] == 5)
+        #expect(store.meshActivityByDay[secondDay] == 1)
+        #expect(store.meshTokensByDay[firstDay] == 200)
+        #expect(store.meshTokensByDay[secondDay] == 40)
+        #expect(store.meshDashboard.activeDays == 2)
+
+        // A peer leaving removes its contribution from the cross-device Home projection.
+        store.setMeshPeersForTesting([
+            peer("peer-A", activity: [ActivityDay(day: firstDay, count: 2, tokens: 120)]),
+        ])
+        #expect(store.meshActivityByDay[firstDay] == 2)
+        #expect(store.meshActivityByDay[secondDay] == nil)
+        #expect(store.meshTokensByDay[firstDay] == 120)
+        #expect(store.meshDashboard.activeDays == 1)
     }
 
     // MARK: Wire → local summary mapping

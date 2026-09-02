@@ -1987,9 +1987,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// The Home stat counts folded across the mesh (mesh session sync): this Mac's counts plus every
     /// connected peer's, so the Home stat cards show the *union* — and, because summing is symmetric,
     /// every Mac in the mesh shows identical totals. Equal to the local counts when no peer is
-    /// connected. Per-session totals sum across Macs; `activeDays` takes the max (days can't be summed
-    /// without double-counting a day two Macs were both active, and the counts alone lack per-day
-    /// granularity). The activity grid + project/to-do lists stay per-Mac for now.
+    /// connected. Per-session totals sum across Macs; active days are recomputed from the merged
+    /// per-day activity so a day used on two Macs counts once while distinct days count separately.
     public var meshDashboard: DashboardStats {
         var merged = dashboard
         for peer in meshPeers {
@@ -1999,7 +1998,42 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             merged.activeChats += c.activeChats
             merged.messages += c.messages
             merged.tokens += c.tokens
-            merged.activeDays = max(merged.activeDays, c.activeDays)
+        }
+        merged.activeDays = meshActivityByDay.values.filter { $0 > 0 }.count
+        return merged
+    }
+
+    /// User-message activity folded across this Mac and every connected peer, keyed in this
+    /// device's calendar. `dashboardSnapshot()` deliberately continues to publish only the local
+    /// dictionaries; publishing this aggregate would make two peers echo and double-count each
+    /// other's activity on the next fold.
+    public var meshActivityByDay: [Date: Int] {
+        var merged: [Date: Int] = [:]
+        let calendar = Calendar.current
+        for (day, count) in activityByDay {
+            merged[calendar.startOfDay(for: day), default: 0] += count
+        }
+        for peer in meshPeers where peer.connected {
+            for activity in peer.dashboard?.activity ?? [] {
+                merged[calendar.startOfDay(for: activity.day), default: 0] += activity.count
+            }
+        }
+        return merged
+    }
+
+    /// Per-day token usage folded across this Mac and every connected peer. Home shades the
+    /// activity chart from these totals, falling back to ``meshActivityByDay`` for legacy days
+    /// that have no recorded usage.
+    public var meshTokensByDay: [Date: Int] {
+        var merged: [Date: Int] = [:]
+        let calendar = Calendar.current
+        for (day, tokens) in tokensByDay {
+            merged[calendar.startOfDay(for: day), default: 0] += tokens
+        }
+        for peer in meshPeers where peer.connected {
+            for activity in peer.dashboard?.activity ?? [] {
+                merged[calendar.startOfDay(for: activity.day), default: 0] += activity.tokens
+            }
         }
         return merged
     }

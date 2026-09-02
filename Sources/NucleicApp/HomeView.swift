@@ -31,9 +31,9 @@ struct HomeView: View {
     /// Current activity streak with streak freezes folded in (see `StreakState`): the run of
     /// consecutive days with at least one message, where a banked freeze (one earned per five
     /// days) bridges a missed day. Drives the badge and tells the grid which missed days a
-    /// freeze kept alive (rendered blue). Derived from the same activity data as the grid.
+    /// freeze kept alive (rendered blue). Derived from the same mesh-wide activity data as the grid.
     private var streakState: StreakState {
-        StreakState.compute(activityByDay: store.activityByDay)
+        StreakState.compute(activityByDay: store.meshActivityByDay)
     }
 
     private var firstName: String {
@@ -182,7 +182,7 @@ struct HomeView: View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Activity").font(.headline)
             ActivityGrid(
-                activityByDay: store.activityByDay, tokensByDay: store.tokensByDay,
+                activityByDay: store.meshActivityByDay, tokensByDay: store.meshTokensByDay,
                 frozenDays: frozenDays)
             HStack(spacing: 5) {
                 Text("Less").font(.caption2).foregroundStyle(.secondary)
