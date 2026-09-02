@@ -239,6 +239,16 @@ public actor PeerClient {
         /// (`ClientMsg.requestSessionTransfer`) — what makes "Transfer…" appear on a chat this Mac
         /// doesn't own. Learned from the welcome.
         public var canTransferOnRequest: Bool
+        /// Whether this peer answers `ClientMsg.startChatDirect` — the verb this Mac's composer
+        /// uses to start a chat in one of *this peer's* projects and get the created session's id
+        /// back, so the send can reveal it. Learned from the welcome; a peer that predates it
+        /// falls back to the silent legacy `startChat`.
+        public var canStartChatDirect: Bool
+        /// Whether this peer answers `ClientMsg.resolveProcessStall` — what lets a viewer press
+        /// Kill / Keep waiting on a hung-command card in one of *this peer's* chats instead of
+        /// reading an alert it can't answer. Learned from the welcome; a peer that predates it
+        /// shows the card without its buttons rather than offering a dead one.
+        public var canResolveProcessStall: Bool
         public var lastError: String?
 
         public init(
@@ -249,6 +259,8 @@ public actor PeerClient {
             canReceiveSessionTransfer: Bool = false,
             canAcknowledgeDispatch: Bool = false,
             canTransferOnRequest: Bool = false,
+            canStartChatDirect: Bool = false,
+            canResolveProcessStall: Bool = false,
             lastError: String? = nil
         ) {
             self.deviceID = deviceID
@@ -263,6 +275,8 @@ public actor PeerClient {
             self.canReceiveSessionTransfer = canReceiveSessionTransfer
             self.canAcknowledgeDispatch = canAcknowledgeDispatch
             self.canTransferOnRequest = canTransferOnRequest
+            self.canStartChatDirect = canStartChatDirect
+            self.canResolveProcessStall = canResolveProcessStall
             self.lastError = lastError
         }
     }
@@ -1335,6 +1349,8 @@ public actor PeerClient {
                     $0.canReceiveSessionTransfer = welcome.capabilities.canReceiveSessionTransfer
                     $0.canAcknowledgeDispatch = welcome.capabilities.canAcknowledgeDispatch
                     $0.canTransferOnRequest = welcome.capabilities.canTransferOnRequest
+                    $0.canStartChatDirect = welcome.capabilities.canStartChatDirect
+                    $0.canResolveProcessStall = welcome.capabilities.canResolveProcessStall
                     $0.lastError = nil
                 }
                 if transport == .lan { skipLANOptimization.remove(deviceID) }

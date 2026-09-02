@@ -882,6 +882,26 @@ import Testing
         #expect(carried.hydrangeaOriginDeviceID == "origin-legacy")
     }
 
+    /// A remote surface's composer resolves the Merge toggle and the worktree *mode* — not just
+    /// the resolved verdict — so the owner can re-apply the one veto only it can see. Both are
+    /// optional: an older client omits them and the owner falls back to its own defaults.
+    @Test func startChatRequestCarriesComposerShipAndWorktreeMode() throws {
+        let request = StartChatRequest(
+            projectID: ProjectID(rawValue: "p1"), message: "go", useWorktree: false,
+            requestID: "req-1", ship: true, worktreeMode: "auto")
+        #expect(try roundTrip(ClientMsg.startChat(request)) == .startChat(request))
+        let decoded = try CBORDecoder().decode(
+            StartChatRequest.self, from: CBOREncoder().encode(request))
+        #expect(decoded.ship == true)
+        #expect(decoded.worktreeMode == "auto")
+        // A client that predates the composer parity work omits both — the owner then takes
+        // `useWorktree` at face value and picks its own autoship default, as it always did.
+        let legacy = try CBORDecoder().decode(StartChatRequest.self, from: CBOREncoder().encode(
+            StartChatRequest(projectID: ProjectID(rawValue: "p1"), message: "go")))
+        #expect(legacy.ship == nil)
+        #expect(legacy.worktreeMode == nil)
+    }
+
     @Test func transferRecordCarriesHydrangeaOriginWithLegacyTolerance() throws {
         var offer = transferOffer
         #expect(try roundTrip(ClientMsg.transferOffer(offer)) == .transferOffer(offer))
@@ -1227,6 +1247,41 @@ import Testing
         #expect(decoded.usage == nil)
         #expect(decoded.statusFeeds.isEmpty)
         #expect(decoded.todos.first?.triage == nil)
+    }
+
+    /// The dashboard's project rows carry what a *remote* surface's new-chat composer needs to
+    /// present itself identically to the owner's: whether the project runs on nvrsion, whether
+    /// its sessions are sandboxed, and its branch names for the base-branch picker.
+    @Test func wireProjectCarriesComposerInputsWithLegacyTolerance() throws {
+        let project = WireProject(
+            id: ProjectID(rawValue: "p1"), name: "ProjA", defaultBranch: "main",
+            sessionCount: 3, activeCount: 1, isNucleicControlled: true,
+            nvrsionActive: true, sandboxed: true, branches: ["main", "dev"])
+        let snapshot = DashboardSnapshot(
+            counts: .empty, activity: [], projects: [project], todos: [])
+        let back = try roundTrip(HostMsg.dashboard(snapshot))
+        guard case .dashboard(let decoded) = back else { Issue.record("not a dashboard"); return }
+        let row = try #require(decoded.projects.first)
+        #expect(row.nvrsionActive)
+        #expect(row.sandboxed)
+        #expect(row.branches == ["main", "dev"])
+
+        // A host that predates the fields omits them. The composer then shows the picker holding
+        // the default branch alone and treats the project as a plain git one — the old behaviour,
+        // not a crash (SYNC §9).
+        struct LegacyProject: Encodable {
+            let id = ProjectID(rawValue: "p1")
+            let name = "ProjA"
+            let defaultBranch = "main"
+            let sessionCount = 3
+            let activeCount = 1
+        }
+        let legacy = try CBORDecoder().decode(
+            WireProject.self, from: CBOREncoder().encode(LegacyProject()))
+        #expect(!legacy.nvrsionActive)
+        #expect(!legacy.sandboxed)
+        #expect(legacy.branches.isEmpty)
+        #expect(!legacy.isNucleicControlled)
     }
 
     @Test func capabilitiesTolerateMissingCanFetchDiff() throws {

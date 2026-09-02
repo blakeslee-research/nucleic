@@ -1562,9 +1562,16 @@ public struct ProjectSummary: Identifiable, Sendable, Equatable, Hashable {
     public var name: String
     public var isNucleicControlled: Bool
     public var nvrsionActive: Bool
-    /// Whether sessions run in a sandbox container (drives the shield badge). Always false for
-    /// remote projects — the wire doesn't carry it, and the shield describes *this* Mac's runtime.
+    /// Whether sessions run in a sandbox container (drives the shield badge). Carried on the wire
+    /// for a peer Mac's projects too: the badge describes the runtime a chat would actually get,
+    /// which for a remote project is the owner's.
     public var sandboxed: Bool
+    /// The branch a new chat starts from unless one is picked. `nil` only for a summary
+    /// synthesized from a peer's session rows, where the project's own record never arrived.
+    public var defaultBranch: String?
+    /// The project's branch names, for the new-chat base-branch picker. Populated for a peer Mac's
+    /// projects off its dashboard; empty for local ones, whose picker reads the repo directly.
+    public var branches: [String]
     /// The `HostID` of the peer Mac this project lives on, or `nil` for a project on this Mac.
     public var hostID: String?
     /// The owning Mac's friendly name (resolved when the summary is built), for the globe
@@ -1579,6 +1586,7 @@ public struct ProjectSummary: Identifiable, Sendable, Equatable, Hashable {
     public init(
         id: ProjectID, name: String, isNucleicControlled: Bool = false,
         nvrsionActive: Bool = false, sandboxed: Bool = false,
+        defaultBranch: String? = nil, branches: [String] = [],
         hostID: String? = nil, hostLabel: String? = nil
     ) {
         self.id = id
@@ -1586,6 +1594,8 @@ public struct ProjectSummary: Identifiable, Sendable, Equatable, Hashable {
         self.isNucleicControlled = isNucleicControlled
         self.nvrsionActive = nvrsionActive
         self.sandboxed = sandboxed
+        self.defaultBranch = defaultBranch
+        self.branches = branches
         self.hostID = hostID
         self.hostLabel = hostLabel
     }
@@ -1595,7 +1605,8 @@ public struct ProjectSummary: Identifiable, Sendable, Equatable, Hashable {
             id: project.id, name: project.name,
             isNucleicControlled: project.isNucleicControlled,
             nvrsionActive: project.nvrsionActive,
-            sandboxed: project.sandbox?.enabled == true)
+            sandboxed: project.sandbox?.enabled == true,
+            defaultBranch: project.defaultBranch.value)
     }
 }
 

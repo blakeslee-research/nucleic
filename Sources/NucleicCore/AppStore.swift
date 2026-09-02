@@ -930,8 +930,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// Live "host command looks hung" alerts for the open chat — the composer's stall popup, the
     /// hang-alert sibling of `openApprovals`. Mirrored from the controller snapshot, so it holds
     /// only alerts whose command is genuinely in flight here; a resumed session's replayed history
-    /// never resurrects one, and a peer-owned (`openHostID`) chat has none (its commands run on the
-    /// owner, where the alert surfaces). The transcript still carries both notes as the record.
+    /// never resurrects one. A peer-owned (`openHostID`) chat has no controller here, so it fills
+    /// this from the mirrored transcript instead (`liveStalls(in:)`) — the alert and its resolution
+    /// are both notes, so the viewer sees the same card the owner does rather than a hung command
+    /// it can only read about.
     public private(set) var openStalls: [ProcessStallNote] = []
     /// Context Switch offer for the selected local chat. Background sessions retain theirs in the
     /// registry and project it here when opened; peer-owned sessions never originate a v1 offer.
@@ -2061,6 +2063,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 items.append(ProjectSummary(
                     id: wire.id, name: wire.name,
                     isNucleicControlled: wire.isNucleicControlled,
+                    nvrsionActive: wire.nvrsionActive, sandboxed: wire.sandboxed,
+                    defaultBranch: wire.defaultBranch, branches: wire.branches,
                     hostID: peer.deviceID, hostLabel: label))
             }
             for s in peer.sessions where !s.archived {
@@ -2183,6 +2187,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 return ProjectSummary(
                     id: wire.id, name: wire.name,
                     isNucleicControlled: wire.isNucleicControlled,
+                    nvrsionActive: wire.nvrsionActive, sandboxed: wire.sandboxed,
+                    defaultBranch: wire.defaultBranch, branches: wire.branches,
                     hostID: peer.deviceID, hostLabel: label)
             }
             if let s = peer.sessions.first(where: { $0.projectID == id.rawValue }) {
@@ -6170,11 +6176,27 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         intelligenceLevel: IntelligenceLevel? = nil, orchestra: Bool = false,
         model: String? = nil, effort: String? = nil, auto: Bool = false, autoShip: Bool = false
     ) -> String {
+        beginPendingNewChat(
+            in: project.id, message: message, attachmentCount: attachmentCount,
+            intelligenceLevel: intelligenceLevel, orchestra: orchestra,
+            model: model, effort: effort, auto: auto, autoShip: autoShip)
+    }
+
+    /// The same stand-in, addressed by project id — which is all it ever needed. A chat starting
+    /// in a project on a *peer* Mac has no local `Project` to hand over, and its send has exactly
+    /// the same gap to cover: the owner still has to cut a worktree before its session exists, and
+    /// a mesh round trip runs on top of that.
+    @discardableResult
+    public func beginPendingNewChat(
+        in projectID: ProjectID, message: String, attachmentCount: Int = 0,
+        intelligenceLevel: IntelligenceLevel? = nil, orchestra: Bool = false,
+        model: String? = nil, effort: String? = nil, auto: Bool = false, autoShip: Bool = false
+    ) -> String {
         let title = RandomName.generate()
         openSessionID = nil
         openPendingHydrangea = nil
         openPendingNewChat = PendingNewChat(
-            projectID: project.id, title: title,
+            projectID: projectID, title: title,
             message: message.trimmingCharacters(in: .whitespacesAndNewlines),
             attachmentCount: attachmentCount, startedAt: now(),
             intelligenceLevel: intelligenceLevel, orchestra: orchestra,
@@ -6390,6 +6412,45 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// Falls back to the project's default branch on any error.
     public func branches(in project: Project) async -> [String] {
         await branchNames(in: project, sort: nil)
+    }
+
+    /// The branch names last read for each project, as published on the dashboard so a peer Mac's
+    /// composer can offer the same base-branch picker the owner's does.
+    ///
+    /// Cached rather than read at push time on purpose: `dashboardSnapshot()` runs on every
+    /// mutation that touches Home, and fanning out a `git for-each-ref` per project from there
+    /// would put a subprocess storm on a hot path to populate a menu almost nobody has open. The
+    /// snapshot therefore publishes whatever this holds — possibly a minute stale, which for a
+    /// branch list is indistinguishable from fresh — and kicks off a refresh behind it.
+    private var dashboardBranchNames: [ProjectID: [String]] = [:]
+    private var dashboardBranchNamesReadAt: [ProjectID: Date] = [:]
+    /// A picker, not a branch browser: enough for any real repo, bounded for a pathological one.
+    static let dashboardBranchLimit = 100
+    private static let dashboardBranchTTL: TimeInterval = 60
+
+    /// Re-read the branch lists that have aged out, off the push path. The read stamp is claimed
+    /// *before* the work starts, so a burst of dashboard pushes schedules one refresh rather than
+    /// one per push — and the re-push at the end only happens when a list actually moved, which is
+    /// what keeps this from becoming a push → snapshot → refresh → push loop.
+    private func refreshDashboardBranchNamesIfStale() {
+        let cutoff = now().addingTimeInterval(-Self.dashboardBranchTTL)
+        let stale = projects.filter {
+            (dashboardBranchNamesReadAt[$0.id] ?? .distantPast) < cutoff
+        }
+        guard !stale.isEmpty else { return }
+        for project in stale { dashboardBranchNamesReadAt[project.id] = now() }
+        Task { [weak self] in
+            guard let self else { return }
+            var changed = false
+            for project in stale {
+                let names = Array(
+                    await self.branches(in: project).prefix(Self.dashboardBranchLimit))
+                guard self.dashboardBranchNames[project.id] != names else { continue }
+                self.dashboardBranchNames[project.id] = names
+                changed = true
+            }
+            if changed { await self.pushDashboard() }
+        }
     }
 
     /// Local branches, most recently committed-to first — the order the Version tab lists a
@@ -12753,6 +12814,30 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         return active.filter { !resolvedStalls.contains($0.id) }
     }
 
+    /// The same live set, rebuilt from a transcript rather than from a controller — what a chat
+    /// that runs on a *peer* Mac uses, where there is no local controller to ask.
+    ///
+    /// No new carrier was needed for this: the owner raises the alert as a visible note and closes
+    /// it out with a second note carrying the same `id` and a `resolution`, so both halves are
+    /// already in every mirror. Folding the pair back down here is what lets a viewer see (and,
+    /// with `canResolveProcessStall`, answer) exactly the card the owner is looking at.
+    ///
+    /// Order is the order the alerts were raised in, matching the controller's.
+    static func liveStalls(in events: [AgentEvent]) -> [ProcessStallNote] {
+        var live: [String: ProcessStallNote] = [:]
+        var order: [String] = []
+        for event in events {
+            guard case .note(let note) = event.kind, let stall = note.processStall else { continue }
+            if stall.resolution == nil {
+                if live.updateValue(stall, forKey: stall.id) == nil { order.append(stall.id) }
+            } else {
+                live.removeValue(forKey: stall.id)
+                order.removeAll { $0 == stall.id }
+            }
+        }
+        return order.compactMap { live[$0] }
+    }
+
     /// Record that the local user just answered `id`, and retire its card now. The authoritative
     /// `approvalResolved` clears the record when it lands (see `ingestUI` / the remote stream).
     private func markApprovalAnswered(_ id: ApprovalID) {
@@ -13015,9 +13100,27 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// Resolve a "host command looks hung" alert in the open session — the composer popup's Kill /
     /// Keep-waiting buttons. `kill` reaps the command's whole process tree; otherwise the alert is
     /// dismissed and the command runs on.
+    ///
+    /// A peer-owned chat answers over the mesh instead: the command is the owner's to reap, so the
+    /// press travels as `resolveProcessStall` and the owner emits the authoritative resolution
+    /// note, which retires the card everywhere. The optimistic retire is the same one the local
+    /// path does — the round-trip here is a network hop longer, so leaving the card up for it would
+    /// read as a button that did nothing.
     public func resolveOpenSessionStall(_ stallID: String, kill: Bool) async {
-        guard openHostID == nil, let sessionID = openSessionID else { return }
-        await resolveProcessStall(stallID, kill: kill, inSession: sessionID)
+        guard let sessionID = openSessionID else { return }
+        guard let hostID = openHostID else {
+            await resolveProcessStall(stallID, kill: kill, inSession: sessionID)
+            return
+        }
+        // Send only to an owner that advertised the verb; an older one throws on the unknown tag.
+        // `canResolveProcessStall` also gates the buttons in the view, so this is the backstop for
+        // a peer that dropped off between render and press.
+        guard meshPeers.first(where: { $0.deviceID == hostID })?.canResolveProcessStall == true
+        else { return }
+        resolvedStalls.insert(stallID)
+        openStalls.removeAll { $0.id == stallID }
+        _ = await hydrangeaNodeClientLease?
+            .sendCommand(.resolveProcessStall(sessionID, stallID: stallID, kill: kill), to: hostID)
     }
 
     /// Stop the open chat's armed background watches — the composer's Stop button while the chat
@@ -13234,23 +13337,142 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         _ = await hydrangeaNodeClientLease?.sendCommand(.listSessions, to: hostID)
     }
 
-    /// Start a new chat in a project that lives on a peer Mac (mesh session sync) — the same
-    /// wire verb a phone's composer uses, so the chat runs on the project's owner and appears
-    /// in everyone's sidebar through the owner's broadcasts (with a list/dashboard pull as
-    /// the convergence backstop for owners that don't broadcast creations).
+    /// How much attachment payload one remote start may carry. The whole request is a single
+    /// wire frame (`WireFraming.maxFrameSize`, 16 MiB), so this leaves generous headroom for the
+    /// prompt and the envelope around it.
+    static let remoteStartAttachmentBudget = 12 * 1024 * 1024
+
+    /// Start a new chat in a project that lives on a peer Mac (mesh session sync). The chat runs
+    /// on the project's owner and appears in everyone's sidebar through the owner's broadcasts
+    /// (with a list/dashboard pull as the convergence backstop for owners that don't broadcast
+    /// creations).
+    ///
+    /// This is *this Mac's own composer* sending, not a mesh dispatch, so it goes over
+    /// `startChatDirect`: the verb answers with the created session's id, which is what lets the
+    /// send reveal the new chat the way a local send does instead of leaving the user on the
+    /// previous view until a broadcast happens to arrive. It also carries everything the composer
+    /// resolved — base branch, worktree choice, attachments, Intelligence stop — because the
+    /// owner's `remoteStartChat` has always honoured those; the composer simply had nowhere to put
+    /// them. An owner that predates `canStartChatDirect` still gets the silent legacy `startChat`.
+    @discardableResult
     public func startRemoteChat(
         in project: ProjectSummary, message: String,
-        model: String? = nil, effort: String? = nil, auto: Bool = false
-    ) async {
-        guard let hostID = project.hostID else { return }
-        guard await hydrangeaNodeClientLease?.sendCommand(.startChat(StartChatRequest(
-            projectID: project.id, message: message, model: model, effort: effort,
-            auto: auto)), to: hostID) == true else {
-            lastError = "\(project.hostLabel ?? "That Mac") isn’t reachable right now — the chat wasn’t started."
-            return
+        model: String? = nil, effort: String? = nil, intelligence: Int? = nil,
+        auto: Bool = false,
+        base: GitRef? = nil, useWorktree: Bool = true, worktreeMode: WorktreeMode? = nil,
+        ship: Bool? = nil, runOnMesh: Bool = false,
+        attachments: [PendingAttachment] = [],
+        reveal: Bool = false
+    ) async -> SessionID? {
+        guard let hostID = project.hostID else { return nil }
+        let hostLabel = project.hostLabel ?? "That Mac"
+        let wireAttachments = attachments.map {
+            WireAttachment(filename: $0.filename, data: $0.data)
+        }
+        // The whole start is one frame, so the attachments have to fit inside it. Refusing before
+        // anything is created is the honest outcome — the alternative is a chat that quietly
+        // starts without the files it was about.
+        let payloadBytes = wireAttachments.reduce(0) { $0 + $1.data.count }
+        guard payloadBytes <= Self.remoteStartAttachmentBudget else {
+            let limit = ByteCountFormatter.string(
+                fromByteCount: Int64(Self.remoteStartAttachmentBudget), countStyle: .file)
+            failRemoteStart(
+                "That's too much to send to \(hostLabel) at once — attachments on a chat started "
+                    + "on another Mac have to stay under \(limit).")
+            return nil
+        }
+        func request(correlated: Bool) -> StartChatRequest {
+            StartChatRequest(
+                projectID: project.id, message: message, model: model, effort: effort,
+                baseBranch: base?.value, useWorktree: useWorktree, auto: auto,
+                attachments: wireAttachments,
+                requestID: correlated ? UUID().uuidString : nil,
+                // "Hydrangea" against a peer Mac's project means "on the mesh, but not on the Mac
+                // that owns it" — so the owner is the origin device. It creates the session,
+                // marks it Hydrangea-managed, and rebalances it off itself, which is the same
+                // verb the local path uses with this Mac in that role.
+                hydrangeaOriginDeviceID: runOnMesh ? hostID : nil,
+                intelligence: intelligence,
+                ship: ship, worktreeMode: worktreeMode?.rawValue)
+        }
+        guard meshPeers.first(where: { $0.deviceID == hostID })?.canStartChatDirect == true else {
+            // A peer from before the direct verb: the legacy arm starts the chat and reports
+            // nothing back, so there's no id to reveal and no failure to report either. Take the
+            // stand-in down rather than leaving it up forever waiting for a session it can't name.
+            guard await hydrangeaNodeClientLease?
+                .sendCommand(.startChat(request(correlated: false)), to: hostID) == true
+            else {
+                failRemoteStart("\(hostLabel) isn’t reachable right now — the chat wasn’t started.")
+                return nil
+            }
+            _ = await hydrangeaNodeClientLease?.sendCommand(.listSessions, to: hostID)
+            _ = await hydrangeaNodeClientLease?.sendCommand(.listDashboard, to: hostID)
+            if reveal {
+                clearPendingNewChat()
+                lastError = "Started on \(hostLabel) — it'll appear in the sidebar once that Mac "
+                    + "syncs. (Update it to open new chats there straight away.)"
+                lastErrorIsBenign = true
+            }
+            return nil
+        }
+        let outcome: WireChatStarted
+        do {
+            guard let lease = hydrangeaNodeClientLease else {
+                failRemoteStart("The mesh is offline — the chat wasn’t started.")
+                return nil
+            }
+            // Generous: the owner cuts a git worktree before it can answer, which is seconds on a
+            // large repo, and this is the deadline for a chat the user is watching a stand-in for.
+            outcome = try await lease.startDirectChat(
+                request(correlated: true), on: hostID,
+                options: HydrangeaRequestOptions(timeoutSeconds: 120))
+        } catch HydrangeaRemoteRequestError.timedOut {
+            failRemoteStart("\(hostLabel) didn’t answer — the chat may not have started.")
+            return nil
+        } catch {
+            failRemoteStart("\(hostLabel) isn’t reachable right now — the chat wasn’t started.")
+            return nil
+        }
+        if let error = outcome.error {
+            failRemoteStart("\(hostLabel) couldn’t start the chat: \(error)")
+            return nil
+        }
+        guard let sessionID = outcome.sessionID else {
+            failRemoteStart("\(hostLabel) couldn’t start the chat.")
+            return nil
         }
         _ = await hydrangeaNodeClientLease?.sendCommand(.listSessions, to: hostID)
         _ = await hydrangeaNodeClientLease?.sendCommand(.listDashboard, to: hostID)
+        if reveal { revealRemoteSession(sessionID, on: hostID, in: project) }
+        return sessionID
+    }
+
+    /// Report a failed remote start where the user is actually looking. When the composer put a
+    /// "preparing" stand-in up, the pane is showing that — so the reason belongs on it (which
+    /// keeps the message on screen), exactly as a failed local creation reports.
+    private func failRemoteStart(_ reason: String) {
+        if openPendingNewChat != nil { failPendingNewChat(reason) } else { lastError = reason }
+    }
+
+    /// Open a chat that was just created on a peer Mac. The owner's session list usually hasn't
+    /// landed yet — the reveal races the creation broadcast — so this falls back to opening it
+    /// from what the start already knows, which switches the pane on this turn.
+    /// `streamRemoteSession`'s snapshot replaces the placeholder with the owner's own summary the
+    /// moment it arrives, so the header settles on the real title a moment later.
+    private func revealRemoteSession(
+        _ id: SessionID, on hostID: String, in project: ProjectSummary
+    ) {
+        if remoteSessionLocation(id) != nil {
+            openSessionID = id          // the didSet routes it to its owner
+            return
+        }
+        let title = openPendingNewChat?.title ?? "New chat"
+        openRemoteSession(
+            WireSessionSummary(
+                sessionID: id, projectID: project.id.rawValue, projectName: project.name,
+                backend: .claudeCode, status: .running, title: title, branch: "",
+                lastSeq: 0, diffStat: nil, updatedAt: now()),
+            on: hostID)
     }
 
     /// Manually mark a chat "Done" from the sidebar — the recovery action for a chat stuck
@@ -15779,6 +16001,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 // rewrite, mirroring the local `revertOpenSession` path).
                 openTranscript = openTranscript.filter { $0.seq <= throughSeq }
                 openTranscriptVersion &+= 1
+                // The alerts are derived from that history, so a rewrite that drops the note an
+                // alert was raised by has to drop the card with it.
+                openStalls = visibleStalls(Self.liveStalls(in: openTranscript))
             case .disconnected:
                 // If the owner vanished mid-catch-up, show the best complete prefix we received
                 // instead of keeping an otherwise usable mirrored transcript hidden forever.
@@ -17599,6 +17824,16 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let toolStructureMaybeChanged = newSuffix.contains { Self.affectsToolGroups($0) }
         openTranscript = events
         openTranscriptVersion &+= 1
+        // A peer-owned chat has no controller here to report its live hang alerts, so it derives
+        // them from the transcript that already carries both halves of each one. Gated on the
+        // suffix actually containing a stall note: the fold is over the whole history, and this
+        // runs many times a second while a turn streams.
+        if openHostID != nil, newSuffix.contains(where: {
+            guard case .note(let note) = $0.kind else { return false }
+            return note.processStall != nil
+        }) {
+            openStalls = visibleStalls(Self.liveStalls(in: events))
+        }
         return toolStructureMaybeChanged
     }
 
@@ -20258,8 +20493,12 @@ extension AppStore: SyncHostBridge {
             return WireProject(
                 id: project.id, name: project.name, defaultBranch: project.defaultBranch.value,
                 sessionCount: sessions.count, activeCount: active,
-                isNucleicControlled: project.isNucleicControlled)
+                isNucleicControlled: project.isNucleicControlled,
+                nvrsionActive: project.nvrsionActive,
+                sandboxed: project.sandbox?.enabled == true,
+                branches: dashboardBranchNames[project.id] ?? [])
         }
+        refreshDashboardBranchNamesIfStale()
         let todos = self.todos.map { todo in
             WireTodo(
                 id: todo.id, text: todo.text, summary: todo.summary,
@@ -20370,6 +20609,16 @@ extension AppStore: SyncHostBridge {
             PendingAttachment(filename: $0.filename, data: $0.data)
         }
         let selection = await remoteStartSelection(request)
+        // "Auto" is the one worktree verdict the requester can only half-resolve: it applied the
+        // classifier and the structural vetoes, but whether *this* Mac already has a chat live in
+        // the main checkout is a fact only this Mac holds. So an automatic "no" is re-checked
+        // against that last veto; an automatic "yes" stands, since the veto only ever adds one.
+        var useWorktree = request.useWorktree
+        if !useWorktree, WorktreeMode(rawValue: request.worktreeMode ?? "") == .auto,
+           await hasLiveMainCheckoutSession(in: project)
+        {
+            useWorktree = true
+        }
         do {
             // Straight to `createSession` rather than through `startChat(in:)`: no reveal — a chat
             // started from another device (phone composer, a peer Mac's unified sidebar) must not
@@ -20382,7 +20631,8 @@ extension AppStore: SyncHostBridge {
                 prompt: request.message.trimmingCharacters(in: .whitespacesAndNewlines),
                 base: request.baseBranch.map { GitRef($0) },
                 model: selection.model, effort: selection.effort, routing: selection.routing,
-                useWorktree: request.useWorktree, auto: request.auto,
+                useWorktree: useWorktree, auto: request.auto,
+                autoShip: request.ship,
                 attachments: attachments,
                 hydrangeaOriginDeviceID: request.hydrangeaOriginDeviceID)
             await pushDashboard()
@@ -21047,6 +21297,32 @@ extension AppStore: SyncHostBridge {
     /// when a host returns (`retryQueuedMeshDispatches`), and the parked card is cancellable.
     public func meshDispatchOfferable(for project: Project) -> Bool {
         meshDispatchPossible(for: project) || hasMeshDispatchHosts
+    }
+
+    /// The same two questions for a project selected anywhere in the mesh, so the composer's
+    /// destination control is offered for a peer Mac's project on the same terms as a local one.
+    ///
+    /// A remote selection can't be scored against this Mac's presence cards — the repository is
+    /// the owner's, and this Mac holds no descriptor for it — so the answer is the roster-level
+    /// one: is there a mesh at all. The chat is started on the owner with itself marked as the
+    /// Hydrangea origin, which makes the owner the device that ranks hosts and moves the session
+    /// off itself. That is the same decision the local path makes, made by the machine that has
+    /// the facts for it.
+    public func meshDispatchOfferable(for summary: ProjectSummary) -> Bool {
+        guard let project = projectsByID[summary.id], !summary.isRemote else {
+            return hasMeshDispatchHosts
+        }
+        return meshDispatchOfferable(for: project)
+    }
+
+    public func meshDispatchPossible(for summary: ProjectSummary) -> Bool {
+        guard let project = projectsByID[summary.id], !summary.isRemote else {
+            // No presence card to consult, so no way to grey the row out honestly. Offer it: the
+            // owner parks the chat on itself if the mesh turns out to be empty, which never loses
+            // the chat — the same graceful outcome the local path's durable queue gives.
+            return hasMeshDispatchHosts
+        }
+        return meshDispatchPossible(for: project)
     }
 
     /// Fold fresh presence casts into the dispatcher's candidate pool (latest per host).

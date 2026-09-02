@@ -98,4 +98,39 @@ struct AppStoreMeshDispatchOfferTests {
         #expect(store.meshDispatchPossible(for: project))
         #expect(store.meshDispatchOfferable(for: project))
     }
+
+    /// The summary-addressed overloads the composer actually calls. A local selection resolves to
+    /// its `Project` and answers identically to the tests above; a peer Mac's project can't be
+    /// scored against this Mac's presence cards at all — the repository is the owner's — so it
+    /// answers the roster-level question instead, which is what keeps the destination control
+    /// present and selectable on a remote surface rather than silently missing.
+    @Test func aPeerProjectAnswersTheRosterLevelQuestion() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let tick = Date(timeIntervalSince1970: 1_704_067_200)
+        let store = try makeStore(repo: repo, tick: tick)
+        let project = try #require(
+            await store.addProject(name: "Summary sentinel", rootPath: repo.root, defaultBranch: "main"))
+
+        let local = ProjectSummary(project)
+        let remote = ProjectSummary(
+            id: ProjectID(rawValue: "p-remote"), name: "Peer repo",
+            defaultBranch: "main", hostID: "peer-sentinel", hostLabel: "Peer sentinel")
+
+        // No mesh: neither origin offers the control, so a remote surface is no more cluttered
+        // than a local one.
+        #expect(!store.meshDispatchOfferable(for: local))
+        #expect(!store.meshDispatchOfferable(for: remote))
+        #expect(!store.meshDispatchPossible(for: remote))
+
+        store.pairedDevices = [pairedMac("peer-sentinel", "Peer sentinel", at: tick)]
+        // The local summary still defers to the `Project` overload — offered, but not landing.
+        #expect(store.meshDispatchOfferable(for: local))
+        #expect(!store.meshDispatchPossible(for: local))
+        // The peer's project is offered *and* selectable: the owner does the host ranking, and it
+        // parks the chat on itself if the mesh turns out to be empty, so there is nothing to grey
+        // out honestly from here.
+        #expect(store.meshDispatchOfferable(for: remote))
+        #expect(store.meshDispatchPossible(for: remote))
+    }
 }

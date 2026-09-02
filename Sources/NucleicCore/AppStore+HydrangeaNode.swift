@@ -712,6 +712,12 @@ private extension PeerClient.PeerPresence {
             canReceiveSessionTransfer: peer.canReceiveSessionTransfer,
             canAcknowledgeDispatch: peer.canAcknowledgeDispatch,
             canTransferOnRequest: peer.canTransferOnRequest,
+            // Both of these had to be folded back too: with the node owning the client, this is
+            // the *only* path `meshPeers` is written by, so a capability dropped here reads as
+            // "the peer can't do it" everywhere — which is what silently pushed every remote
+            // start onto the legacy `startChat` arm even against a peer that answers directly.
+            canStartChatDirect: peer.canStartChatDirect,
+            canResolveProcessStall: peer.canResolveProcessStall,
             lastError: peer.lastError)
     }
 }

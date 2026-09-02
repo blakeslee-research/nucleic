@@ -342,7 +342,11 @@ struct NewChatComposer: View {
                 // Buttons rather than a Picker: only a Button reliably renders as disabled inside a
                 // menu, and the greyed-out Hydrangea row is the whole point when no host is free.
                 Button { runOnMesh = false } label: {
-                    if runOnMesh { Text("Here") } else { Label("Here", systemImage: "checkmark") }
+                    if runOnMesh {
+                        Text(localDestinationLabel)
+                    } else {
+                        Label(localDestinationLabel, systemImage: "checkmark")
+                    }
                 }
                 Button { runOnMesh = true } label: {
                     if runOnMesh { Label("Hydrangea", systemImage: "checkmark") } else { Text("Hydrangea") }
@@ -355,8 +359,10 @@ struct NewChatComposer: View {
                 }
             } label: {
                 HStack(spacing: 4) {
-                    Image(systemName: runOnMesh ? "circle.dotted.and.circle" : LocalMachine.symbolName)
-                    Text(runOnMesh ? "Hydrangea" : "Here")
+                    Image(systemName: runOnMesh
+                        ? "circle.dotted.and.circle"
+                        : (isRemoteProject ? "globe" : LocalMachine.symbolName))
+                    Text(runOnMesh ? "Hydrangea" : localDestinationLabel)
                     Image(systemName: "chevron.down").font(.caption2)
                 }
             }
@@ -370,13 +376,18 @@ struct NewChatComposer: View {
     /// Tooltip for ``destinationMenu``. Three states, because "Hydrangea is greyed out" and
     /// "Hydrangea is picked but nothing is free any more" mean different things to the user.
     private var destinationHelp: String {
+        // For a peer Mac's project the named machine is the owner, and Hydrangea means "on the
+        // mesh, but not there" — the owner does the routing, since it's the one with the repo.
+        let home = isRemoteProject
+            ? (selectedSummary?.hostLabel ?? "that Mac")
+            : "Here (this Mac)"
         if runOnMesh && !meshDispatchLandsNow {
             return "Where the new chat runs: Hydrangea. No host is free right now, so the chat waits in the queue and starts as soon as one is."
         }
         if !meshDispatchLandsNow {
-            return "Where the new chat runs: Here (this Mac). Hydrangea is unavailable — no host on your mesh is free to take the chat right now."
+            return "Where the new chat runs: \(home). Hydrangea is unavailable — no host on your mesh is free to take the chat right now."
         }
-        return "Where the new chat runs: Here (this Mac), or Hydrangea — auto-routed to the best other host on your Hydrangea mesh and moved between hosts as availability changes."
+        return "Where the new chat runs: \(home), or Hydrangea — auto-routed to the best other host on your Hydrangea mesh and moved between hosts as availability changes."
     }
 
     /// The composer proper — the project/branch row, the text field with its send button,
@@ -425,10 +436,10 @@ struct NewChatComposer: View {
                     .fixedSize()
                     // nvrsion projects have no per-session base branch and no per-session worktree —
                     // every session runs on the one shared workspace — so neither the branch picker
-                    // nor the worktree toggle has anything to control; hide both. A remote project
-                    // hides them too: the base branch and worktree are the owner's affairs (the
-                    // wire start uses the owner's defaults).
-                    if selectedProject?.nvrsionActive != true && !isRemoteProject {
+                    // nor the worktree toggle has anything to control; hide both. Read off the
+                    // *summary*, so a peer Mac's nvrsion project hides them for the same reason its
+                    // owner's composer does, and a peer Mac's ordinary project shows them.
+                    if !nvrsionActive {
                         branchMenu
                         worktreeMenu
                     }
@@ -473,11 +484,7 @@ struct NewChatComposer: View {
                     placeholder: ephemeralMode ? "Start a scratch chat…" : "Start a new chat…",
                     submitMode: submitMode, isEnabled: ephemeralMode || selectedSummary != nil,
                     height: $composerHeight, onSend: { start(background: $0) },
-                    // A remote project's files would need to ride the mesh start verb, which does
-                    // not carry them yet. Scratch chats are local and stage into their scratch dir.
-                    onAttach: {
-                        if ephemeralMode || !isRemoteProject { attachments.append(contentsOf: $0) }
-                    },
+                    onAttach: { attachments.append(contentsOf: $0) },
                     onDropTargetedChanged: { composerDropTargeted = $0 },
                     // Overlay affordances for the floating panel: Escape closes it even while the
                     // text view is first responder (an in-window overlay has no sheet cancel
@@ -540,19 +547,16 @@ struct NewChatComposer: View {
                 // and tucks back under it when Auto is turned off. Under nvrsion the trunk is
                 // promoted at the project level, so a per-chat Merge toggle is meaningless
                 // and hidden entirely.
-                // Hidden for a remote project too: autoship is configured on the owner (the
-                // wire start carries no ship flag), so a toggle here would promise a merge
-                // the owner may not run.
-                if effectiveAuto && !nvrsionActive && !isRemoteProject && !ephemeralMode {
+                if effectiveAuto && !nvrsionActive && !ephemeralMode {
                     shipToggle
                         .transition(.move(edge: .leading).combined(with: .opacity))
                 }
                 // Attach files/images. Sits with the left-hand controls (not beside the field) so
-                // it never indents the composer. Disabled for a remote project — attachments
-                // materialize into a local working directory and don't ride the mesh start verb.
-                // Scratch chats have their own local working directory, so they support attachments.
+                // it never indents the composer. Enabled for a project on a peer Mac too — the
+                // start verb carries the bytes and the owner materializes them into the new
+                // chat's working tree, exactly as a local start does.
                 ComposerAttachButton(
-                    isEnabled: ephemeralMode || (!isRemoteProject && selectedProject != nil)
+                    isEnabled: ephemeralMode || selectedSummary != nil
                 ) { picked in
                     attachments.append(contentsOf: picked)
                 }
@@ -595,7 +599,12 @@ struct NewChatComposer: View {
 
     private func loadBranches() async {
         guard let project = selectedProject else {
-            branches = []
+            // A peer Mac's project: the owner publishes its branch list on the dashboard this Mac
+            // already mirrors, so the picker fills in without a round trip. Whether the owner's
+            // main checkout is busy is a fact only the owner holds — it re-decides an automatic
+            // worktree verdict with it when the start lands (`AppStore.remoteStartChat`).
+            branches = selectedSummary?.branches ?? []
+            if let current = selectedBranch, !branches.contains(current) { selectedBranch = nil }
             mainCheckoutBusy = false
             return
         }
@@ -609,7 +618,7 @@ struct NewChatComposer: View {
     /// Base branch a new chat would start from: the explicit pick, else the
     /// project's default branch.
     private var effectiveBranch: String {
-        selectedBranch ?? selectedProject?.defaultBranch.value ?? "main"
+        selectedBranch ?? selectedSummary?.defaultBranch ?? "main"
     }
 
     /// The project a new chat would start in — anywhere in the mesh (mesh session sync): the
@@ -636,21 +645,30 @@ struct NewChatComposer: View {
         return store.project(summary.id)
     }
 
-    /// Whether the destination (Here/Hydrangea) selector is offered for the current selection: a
-    /// local project, and a mesh with somewhere other than this Mac to run it. Single source of
-    /// truth for the selector's presence in both presentations, and for whether the send path
-    /// honours `runOnMesh`.
+    /// Whether the destination selector is offered for the current selection: a project, and a mesh
+    /// with somewhere other than the machine that owns it to run the chat. Single source of truth
+    /// for the selector's presence in both presentations, and for whether the send path honours
+    /// `runOnMesh`. Offered for a peer Mac's project on the same terms — the first option names
+    /// that Mac instead of reading "Here", and the choice means the same thing either way.
     private var showsMeshSelector: Bool {
-        guard !ephemeralMode, !isRemoteProject, let project = selectedProject else { return false }
-        return store.meshDispatchOfferable(for: project)
+        guard !ephemeralMode, let summary = selectedSummary else { return false }
+        return store.meshDispatchOfferable(for: summary)
     }
 
     /// Whether a Hydrangea dispatch would land on a host immediately rather than parking in the
     /// durable queue. Enables the menu's Hydrangea row: a mesh whose hosts are all offline or busy
     /// keeps the control visible but greys the row out, rather than hiding the mesh entirely.
     private var meshDispatchLandsNow: Bool {
-        guard let project = selectedProject else { return false }
-        return store.meshDispatchPossible(for: project)
+        guard let summary = selectedSummary else { return false }
+        return store.meshDispatchPossible(for: summary)
+    }
+
+    /// What the selector's first option is called: this Mac for a local project, the owning Mac's
+    /// own name for a peer's. The control, its position and its meaning don't change — only the
+    /// name of the machine the chat would run on if you don't send it to the mesh.
+    private var localDestinationLabel: String {
+        guard let host = selectedSummary?.hostLabel, isRemoteProject else { return "Here" }
+        return "On \(host)"
     }
 
     // Effective concrete values for the chat about to be started: the user's
@@ -777,7 +795,9 @@ struct NewChatComposer: View {
     /// Whether the selected project is governed by nvrsion (shared trunk). When it is, the new
     /// chat lands on the shared trunk and merges by project-level promotion, so a per-chat Merge
     /// toggle is meaningless and hidden — mirrors the in-session composer.
-    private var nvrsionActive: Bool { selectedProject?.nvrsionActive == true }
+    /// Read off the summary, not the local record, so a peer Mac's nvrsion project reads as
+    /// nvrsion here too — and its ordinary projects keep the controls.
+    private var nvrsionActive: Bool { selectedSummary?.nvrsionActive == true }
 
     /// The accent palette for the composer: lavender when the selected project is Nucleic
     /// Control (matching how that project's own session is themed), the app default (teal)
@@ -1278,7 +1298,7 @@ struct NewChatComposer: View {
 
     /// Whether autoship can be enabled for the new chat: only Nucleic Control projects may
     /// autoship (the hardened, sandboxed path). Mirrors the in-session gate.
-    private var shipAvailable: Bool { selectedProject?.isNucleicControlled == true }
+    private var shipAvailable: Bool { selectedSummary?.isNucleicControlled == true }
 
     /// Autoship for the chat about to be started; defaults to the app-wide setting, but is
     /// clamped off for a non-Control project so the UI never promises a merge Core won't run.
@@ -1419,9 +1439,8 @@ struct NewChatComposer: View {
     }
 
     /// Whether the new chat can start: a typed prompt, or staged attachments on their own (an
-    /// attachment-only first message is allowed — the references become its body). A remote
-    /// project needs text: attachments can't ride the mesh start verb, so they must never be
-    /// the thing that lights the send button.
+    /// attachment-only first message is allowed — the references become its body). Same rule
+    /// wherever the project lives; the start verb carries attachments to a peer Mac too.
     private var canStart: Bool {
         guard routedRouteAvailable else { return false }
         guard displayedStartSelection(composerOverride: composerModelOverride?.selection) != nil
@@ -1429,10 +1448,10 @@ struct NewChatComposer: View {
         let prompt = composerModelOverride?.promptText(in: draft) ?? draft
         let hasText = !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if ephemeralMode { return hasText || !attachments.isEmpty }
-        // A project chat needs a resolved project selection (the send button would otherwise start
-        // nothing); a local one may also start attachment-only, a remote one needs text.
+        // A project chat needs a resolved project selection — the send button would otherwise
+        // start nothing.
         guard selectedSummary != nil else { return false }
-        return isRemoteProject ? hasText : hasText || !attachments.isEmpty
+        return hasText || !attachments.isEmpty
     }
 
     /// Whether the ⬇︎ button has anything to drop into the stash — typed text, or staged
@@ -1455,10 +1474,11 @@ struct NewChatComposer: View {
     }
 
     /// Whether a base branch and worktree choice mean anything for the current selection —
-    /// the same gate the branch picker and Worktree toggle are shown behind. Under nvrsion or
-    /// on a peer Mac's project they're the owner's affair, so they're not worth stashing.
+    /// the same gate the branch picker and Worktree toggle are shown behind. Under nvrsion
+    /// they're replaced rather than shown inert, so there's nothing to stash. A peer Mac's
+    /// project counts: its branches ride in on the dashboard, so the pick is real there too.
     private var branchChoiceApplies: Bool {
-        !ephemeralMode && !isRemoteProject && selectedProject?.nvrsionActive != true
+        !ephemeralMode && selectedSummary?.nvrsionActive != true
     }
 
     /// The composer's current setup, captured alongside the prompt. Automatic routing records
@@ -1483,20 +1503,17 @@ struct NewChatComposer: View {
             effort: composerModelOverride?.selection.effort ?? routedManualEffort
                 ?? (intelligenceRoutingActive || orchestraSelected ? nil : effectiveEffort),
             auto: effectiveAuto,
-            ship: ephemeralMode || isRemoteProject ? nil : effectiveShip,
+            ship: ephemeralMode ? nil : effectiveShip,
             runOnMesh: showsMeshSelector ? runOnMesh : nil,
             ephemeral: ephemeralMode ? true : nil)
     }
 
     /// Load a prompt pulled out of the stash back into this composer, with the settings it was
-    /// written under. Its media comes back as staged chips — except when the selected project is
-    /// remote and this isn't a Scratch chat, where the text still lands and the files are left out.
+    /// written under. Its media comes back as staged chips, wherever the selected project lives.
     private func pull(_ prompt: StashedPrompt) {
-        // Settings first: they decide whether this is a project or scratch chat, and so
-        // whether the attachments below can be staged at all.
+        // Settings first: they decide whether this is a project or scratch chat.
         if let settings = prompt.settings { apply(settings) }
         appendPulledPrompt(prompt.text, to: &draft)
-        guard ephemeralMode || !isRemoteProject else { return }
         attachments.append(contentsOf: prompt.attachments.map(\.composerAttachment))
     }
 
@@ -1629,30 +1646,60 @@ struct NewChatComposer: View {
             return
         }
         // A project on a peer Mac (mesh session sync): start the chat on its owner over the
-        // mesh — the same wire verb a phone's composer uses. The local-only affordances
-        // (branch, worktree, attachments, ship) are hidden for a remote selection; the new
-        // chat appears in the sidebar through the owner's broadcasts. Attachments staged
-        // before the picker moved to a remote project stay staged (they can't ride the wire
-        // and must not be silently thrown away) — the user is told, and they're still there
-        // if the picker returns to a local project.
+        // mesh. Everything the composer resolved travels with it — prompt, attachments, base
+        // branch, worktree mode and verdict, Merge, Intelligence stop, and whether the chat was
+        // pointed at Hydrangea rather than the owner itself — and the owner answers with the
+        // created session's id, so this send reveals the new chat exactly as a local one does.
         if isRemoteProject {
-            guard let summary = selectedSummary, !trimmed.isEmpty else { return }
+            guard let summary = selectedSummary,
+                  !trimmed.isEmpty || !attachments.isEmpty
+            else { return }
+            let staged = attachments
+            let stagedCount = staged.count
             draft = ""
-            if !attachments.isEmpty {
-                store.lastError = "Attachments can't be sent to a project on another Mac yet — "
-                    + "the chat started without them."
-            }
+            attachments = []
             let text = SingularityPreparation.prepare(trimmed)
             let auto = effectiveAuto
+            let base = branchChoiceApplies ? GitRef(effectiveBranch) : nil
+            let mode = branchChoiceApplies ? worktreeMode : .always
+            let ship = effectiveShip
+            let mesh = runOnMesh && showsMeshSelector
+            let decisionPrompt = routingPrompt
+            let orchestra = orchestraSelected
+            let level = intelligenceRoutingActive ? intelligenceLevel : nil
+            let reveal = !floating || !background
+            // Same stand-in as a local send, and for the same reason: the owner has to cut a
+            // worktree before its session exists, with a mesh round trip on top.
+            if reveal {
+                store.beginPendingNewChat(
+                    in: summary.id, message: trimmed, attachmentCount: stagedCount,
+                    intelligenceLevel: level, orchestra: orchestra,
+                    model: picked?.model, effort: picked?.effort, auto: auto, autoShip: ship)
+            }
             Task {
                 let resolved: NewChatStartSelection
                 if let picked { resolved = picked }
                 else { resolved = await pendingSelection!.value }
-                // The wire start carries only the concrete strings; the routing note stays
-                // local (the owner records its own if it routes).
+                // The owner decides nothing the composer already decided — but the worktree
+                // verdict needs the classifier, so resolve it here as the local path does. The
+                // busy-checkout half is the owner's checkout, which this Mac can't inspect, so
+                // an automatic decision is made without it and the mode travels alongside the
+                // verdict, letting the owner re-apply that one veto (`AppStore.remoteStartChat`).
+                let verdict = mode == .auto ? await purposeService?.resolveForSend(text) : nil
+                let decision = WorktreeNecessity.decide(
+                    mode: mode, verdict: verdict, prompt: decisionPrompt,
+                    attachmentCount: stagedCount, autoShip: ship, orchestra: orchestra,
+                    mainCheckoutBusy: false)
+                // Read each attachment's bytes off the main thread — media can be large.
+                let pending = await Task.detached { staged.compactMap { try? $0.pending() } }.value
+                // The wire start carries the concrete strings plus the rail's stop; the routing
+                // note stays local (the owner records its own provenance from the stop).
                 await store.startRemoteChat(
                     in: summary, message: text, model: resolved.model, effort: resolved.effort,
-                    auto: auto)
+                    intelligence: level?.rawValue, auto: auto,
+                    base: base, useWorktree: decision.useWorktree, worktreeMode: mode,
+                    ship: ship, runOnMesh: mesh,
+                    attachments: pending, reveal: reveal)
             }
             if floating { closeFloatingPanel(holdingDraft: false) }
             return

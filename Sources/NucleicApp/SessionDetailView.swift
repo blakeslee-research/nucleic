@@ -3002,12 +3002,28 @@ struct SessionDetailView: View {
         return store.lockWaits[id]
     }
 
-    /// The live platform-command hang alert the open chat should answer, when there is one. Archived
-    /// chats and peer-owned ones can't act on it (their commands don't run here), and the store only
-    /// tracks alerts for a local session's in-flight command, so this is the whole gate.
+    /// The live platform-command hang alert the open chat should answer, when there is one. A
+    /// peer-owned chat shows the same card: the store derives its alerts from the mirrored
+    /// transcript, and answering travels to the owner as `resolveProcessStall`. Archived chats have
+    /// nothing in flight to answer.
     private var openStall: ProcessStallNote? {
-        guard !isArchived, store.openHostID == nil else { return nil }
+        guard !isArchived else { return nil }
         return store.openStalls.first
+    }
+
+    /// Whether this chat's hang alert can actually be answered from here. Always true for a local
+    /// chat; for a peer-owned one it needs an owner that advertised the verb, so an older Mac shows
+    /// the alert as a read-only note rather than a Kill button that would throw.
+    private var canAnswerOpenStall: Bool {
+        guard let hostID = store.openHostID else { return true }
+        return store.meshPeers.first(where: { $0.deviceID == hostID })?
+            .canResolveProcessStall == true
+    }
+
+    /// The Mac a peer-owned chat's commands are running on, named for the alert's copy.
+    private var openStallOwnerLabel: String? {
+        guard let hostID = store.openHostID else { return nil }
+        return store.meshPeers.first(where: { $0.deviceID == hostID })?.label
     }
 
     /// Context Switch is the lowest-priority composer reveal. A permission, lock wait, or hung
@@ -3441,7 +3457,9 @@ struct SessionDetailView: View {
                         ProcessStallBar(
                             stall: stall,
                             onKill: { Task { await store.resolveOpenSessionStall(stall.id, kill: true) } },
-                            onDismiss: { Task { await store.resolveOpenSessionStall(stall.id, kill: false) } })
+                            onDismiss: { Task { await store.resolveOpenSessionStall(stall.id, kill: false) } },
+                            answerable: canAnswerOpenStall,
+                            ownerLabel: openStallOwnerLabel)
                             .id(stall.id)
                             .transition(ComposerMotion.inputTransition(reduceMotion))
                     }
@@ -5401,6 +5419,12 @@ struct ProcessStallBar: View {
     let stall: ProcessStallNote
     let onKill: () -> Void
     let onDismiss: () -> Void
+    /// False only for a peer-owned chat whose owner predates `resolveProcessStall`: the alert is
+    /// still worth showing (it explains why the chat has gone quiet), but its buttons would throw
+    /// on the far side, so it reads as a note instead of offering an answer it can't deliver.
+    var answerable: Bool = true
+    /// The owning Mac's name, for that explanation.
+    var ownerLabel: String?
 
     /// "3 processes" / "1 process" — what a Kill would actually reap (the command plus the tree
     /// its login shell forked), so the button's blast radius is stated before it's pressed.
@@ -5422,19 +5446,26 @@ struct ProcessStallBar: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
-            HStack(spacing: 8) {
-                Button(action: onKill) {
-                    Label("Kill", systemImage: "xmark.octagon")
-                        .font(.caption.weight(.semibold))
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .tint(palette.danger)
-                .help("Terminate the command's whole process tree (\(processCount)).")
-                Button("Keep waiting", action: onDismiss)
-                    .buttonStyle(.bordered)
+            if answerable {
+                HStack(spacing: 8) {
+                    Button(action: onKill) {
+                        Label("Kill", systemImage: "xmark.octagon")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
                     .controlSize(.small)
-                    .help("Dismiss this alert and let the command keep running.")
+                    .tint(palette.danger)
+                    .help("Terminate the command's whole process tree (\(processCount)).")
+                    Button("Keep waiting", action: onDismiss)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help("Dismiss this alert and let the command keep running.")
+                }
+            } else {
+                Text("Answer this on \(ownerLabel ?? "that Mac") — update it to kill hung "
+                    + "commands from here.")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
             }
         }
         .padding(12)
