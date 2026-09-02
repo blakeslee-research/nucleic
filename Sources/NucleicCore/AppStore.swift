@@ -295,6 +295,10 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
     /// The chat finished its work but the user hasn't opened it since — drives the
     /// sidebar's unread dot. Only meaningful together with `isCompleted`.
     public var unseenCompletion: Bool
+    /// When the current Done state was acknowledged. The project fold uses this rather than the
+    /// completion time so an unseen green-glow row remains visible indefinitely, then receives
+    /// its full grace period after the user actually opens it.
+    public var completionAcknowledgedAt: Date?
     /// Autoship was the most recent thing to happen in this chat (a merge-queue note,
     /// with nothing since) — drives the sidebar's autoship icon. See
     /// `Session.lastEventWasAutoship`.
@@ -368,6 +372,7 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         self.favorite = session.favorite
         self.archived = session.archived
         self.unseenCompletion = session.unseenCompletion
+        self.completionAcknowledgedAt = session.completionAcknowledgedAt
         self.lastEventWasAutoship = session.lastEventWasAutoship
         self.autoShipFailed = session.autoShipFailed
         self.autoShipConflict = session.autoShipConflict
@@ -409,6 +414,7 @@ public struct SessionSummary: Sendable, Identifiable, Equatable {
         self.favorite = wire.favorite
         self.archived = wire.archived
         self.unseenCompletion = false
+        self.completionAcknowledgedAt = nil
         self.lastEventWasAutoship = false
         self.autoShipFailed = false
         self.autoShipConflict = false
@@ -10585,19 +10591,31 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     }
 
     /// The chats a *collapsed* project still shows: its top `limit` rows in `sidebarOrder`'s
-    /// order, plus every chat whose agent is currently working — wherever that chat ranks.
+    /// order, plus every chat whose agent is currently working or whose Done state still needs
+    /// acknowledgement/has only recently been acknowledged — wherever that chat ranks.
     ///
     /// The fold is a user action, and it must never take a working chat off screen. Ordering
     /// keys on the last *user* message, so a long run started before the user moved on to other
     /// chats sinks below them within minutes; folding on rank alone would hide the one row that
     /// is actually doing something. `hasTurnInFlight` — provisioning, running, or blocked
-    /// mid-turn on an approval — is the exemption; an idle, waiting or finished chat folds
-    /// normally, so a busy project still collapses to something small.
+    /// mid-turn on an approval — is one exemption. An unseen completion is another and has no
+    /// timeout; acknowledging it starts a 30-minute grace period. Old Done rows with no stamp
+    /// predate this bookkeeping and fold normally.
+    public static let sidebarDoneAcknowledgementGrace: TimeInterval = 30 * 60
+
     public static func sidebarCollapsedRows(
-        _ list: [SessionSummary], limit: Int
+        _ list: [SessionSummary], limit: Int, now: Date = Date()
     ) -> [SessionSummary] {
         list.enumerated()
-            .filter { $0.offset < limit || $0.element.status.hasTurnInFlight }
+            .filter { item in
+                guard item.offset >= limit else { return true }
+                let summary = item.element
+                if summary.status.hasTurnInFlight { return true }
+                guard summary.isCompleted else { return false }
+                if summary.unseenCompletion { return true }
+                guard let acknowledgedAt = summary.completionAcknowledgedAt else { return false }
+                return now.timeIntervalSince(acknowledgedAt) < sidebarDoneAcknowledgementGrace
+            }
             .map(\.element)
     }
 
@@ -17561,16 +17579,17 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     }
 
     /// Reconcile a session's "completed but not yet opened" flag so the sidebar shows an
-    /// unread dot on a chat that finished its work while the user was elsewhere. The flag
-    /// is true exactly when the chat is completed and isn't the one currently open; opening
-    /// it (it becomes `openSessionID`) or starting a new turn (no longer completed) clears it.
+    /// unread dot on a chat that finished its work while the user was elsewhere. It also owns the
+    /// acknowledgement stamp used by the sidebar fold: unseen completion has no stamp, opening
+    /// the completed chat starts the grace timer, and a new turn clears both pieces of state.
     /// A no-op when nothing changed, so it's cheap to call on every ingested event.
     private func reconcileUnseenCompletion(_ sessionID: SessionID, _ snapshot: SessionController.Snapshot) async {
         guard let controller = controllers[sessionID] else { return }
         let summary = SessionSummary(snapshot.session, pendingApprovals: snapshot.pendingApprovals)
         let unseen = summary.isCompleted && sessionID != openSessionID
-        guard snapshot.session.unseenCompletion != unseen else { return }
-        await controller.setUnseenCompletion(unseen)
+        guard await controller.reconcileCompletionVisibility(
+            isCompleted: summary.isCompleted, unseen: unseen)
+        else { return }
         let updated = await controller.snapshot
         upsertSummary(SessionSummary(updated.session, pendingApprovals: updated.pendingApprovals))
         if sessionID == openSessionID { openSession = updated.session }

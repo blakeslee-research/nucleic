@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Combine
 import NucleicCore
 
 /// Sidebar (projects → sessions) + detail, the macOS information architecture
@@ -64,6 +65,11 @@ struct RootView: View {
     /// Projects collapsed down to their top `collapsedSessionLimit` chats (favorites +
     /// most-recent). A "Show N more" footer toggles membership; absent ⇒ all chats shown.
     @State private var collapsedProjects: Set<Project.ID> = []
+    /// Advances the collapsed-project Done grace checks even when no session event happens at the
+    /// expiry boundary. Minute precision matches the deliberately approximate 30-minute window.
+    @State private var sidebarCollapseNow = Date()
+    private let sidebarCollapseTicker = Timer.publish(
+        every: 60, on: .main, in: .common).autoconnect()
     /// Projects whose nvrsion trunk is mid-promotion from the sidebar integrate button —
     /// drives that button's spinner and disabled state so a double-tap can't double-promote.
     @State private var promotingProjects: Set<Project.ID> = []
@@ -327,6 +333,7 @@ struct RootView: View {
         // the split-view root so its veil dims the sidebar and detail pane together, the way
         // the sheet presentation used to read.
         .modifier(NewChatComposerPresenter())
+        .onReceive(sidebarCollapseTicker) { sidebarCollapseNow = $0 }
         // Pin the unified toolbar's background so it never falls through to the clear
         // host window. Full Glass keeps the system toolbar material; with Full Glass off,
         // explicitly paint the opaque app surface to match the detail pane below it.
@@ -706,12 +713,13 @@ struct RootView: View {
                 if sessions.isEmpty && !searching {
                     Text("No active chats").font(.caption).foregroundStyle(AppTheme.softText)
                 }
-                // Collapsed projects show only their top few chats — plus any chat whose agent
-                // is mid-turn, which the fold never hides (see `sidebarCollapsedRows`). The
-                // footer below toggles it, and a search overrides it so every match is visible.
+                // Collapsed projects show only their top few chats — plus protected rows: work in
+                // flight, unseen completions, and recently acknowledged Done chats (see
+                // `sidebarCollapsedRows`). The footer toggles it; search shows every match.
                 let isCollapsed = !searching && collapsedProjects.contains(project.id)
                 let visibleSessions = isCollapsed
-                    ? AppStore.sidebarCollapsedRows(sessions, limit: collapsedSessionLimit)
+                    ? AppStore.sidebarCollapsedRows(
+                        sessions, limit: collapsedSessionLimit, now: sidebarCollapseNow)
                     : sessions
                 ForEach(visibleSessions, id: \.sidebarRowID) { summary in
                     sessionRow(summary)
@@ -730,7 +738,7 @@ struct RootView: View {
                 }
                 // Only worth offering the collapse once there's something hidden by it (and
                 // never while searching, when the collapse is overridden). While collapsed
-                // that means the *actual* hidden count, which working chats can drive to zero
+                // that means the *actual* hidden count, which protected chats can drive to zero
                 // — then there's nothing left to reveal and the footer goes away with it.
                 let hiddenSessions = sessions.count - visibleSessions.count
                 if !searching && sessions.count > collapsedSessionLimit
@@ -934,7 +942,8 @@ struct RootView: View {
 
     /// When a project is collapsed, this many of its top chats (favorites + most-recent, the
     /// order `summaries(for:)` returns) stay visible above the "Show N more" footer — alongside
-    /// any working chat, which `AppStore.sidebarCollapsedRows` keeps visible at any rank.
+    /// any in-flight or completion-protected chat that `AppStore.sidebarCollapsedRows` keeps at
+    /// its existing rank.
     private let collapsedSessionLimit = 3
 
     @ViewBuilder

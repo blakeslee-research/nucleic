@@ -4619,6 +4619,7 @@ struct AppStoreTests {
         }, timeoutMs: 8000)
         #expect(store.summaries.first { $0.id == background }?.disposition == .completed)
         #expect(store.summaries.first { $0.id == background }?.unseenCompletion == true)
+        #expect(store.summaries.first { $0.id == background }?.completionAcknowledgedAt == nil)
 
         // Opening it marks it seen — the dot clears.
         store.openSessionID = background
@@ -4627,6 +4628,8 @@ struct AppStoreTests {
             store.summaries.first { $0.id == background }?.unseenCompletion == false
         }, timeoutMs: 8000)
         #expect(store.summaries.first { $0.id == background }?.unseenCompletion == false)
+        #expect(store.summaries.first { $0.id == background }?.completionAcknowledgedAt
+            == Date(timeIntervalSince1970: 1_700_000_000))
 
         // A chat that completes while it's the open one was never unread.
         let foreground = try await store.createSession(in: project, title: "fg", prompt: "go")
@@ -4636,6 +4639,8 @@ struct AppStoreTests {
             store.summaries.first { $0.id == foreground }?.disposition == .completed
         }, timeoutMs: 8000)
         #expect(store.summaries.first { $0.id == foreground }?.unseenCompletion == false)
+        #expect(store.summaries.first { $0.id == foreground }?.completionAcknowledgedAt
+            == Date(timeIntervalSince1970: 1_700_000_000))
     }
 
     @Test func classifiesTurnDispositionForSidebar() async throws {

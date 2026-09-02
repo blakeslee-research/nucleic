@@ -450,6 +450,12 @@ public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPer
             // app-wide preferences without materializing a project-specific configuration.
             try db.execute(sql: "ALTER TABLE project ADD COLUMN obsidian_config TEXT;")
         }
+        migrator.registerMigration("v46-completion-acknowledgement") { db in
+            // Starts the collapsed-sidebar Done grace period when the user actually sees the
+            // completion. NULL means unseen, not completed, or a legacy row with no known ack.
+            try db.execute(
+                sql: "ALTER TABLE session ADD COLUMN completion_acknowledged_at DATETIME;")
+        }
         return migrator
     }
 
@@ -995,6 +1001,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
     var arrived_at: Date?
     var covalence_origin_device_id: String?
     var unseen_completion: Bool
+    var completion_acknowledged_at: Date?
     var last_event_was_autoship: Bool
     var auto_ship_failed: Bool
     var auto_ship_conflict: Bool
@@ -1058,6 +1065,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
         container["arrived_from_device_id"] = arrived_from_device_id
         container["arrived_at"] = arrived_at
         container["unseen_completion"] = unseen_completion
+        container["completion_acknowledged_at"] = completion_acknowledged_at
         container["last_event_was_autoship"] = last_event_was_autoship
         container["auto_ship_failed"] = auto_ship_failed
         container["auto_ship_conflict"] = auto_ship_conflict
@@ -1123,6 +1131,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
         arrived_at = s.arrivedAt
         covalence_origin_device_id = s.hydrangeaOriginDeviceID
         unseen_completion = s.unseenCompletion
+        completion_acknowledged_at = s.completionAcknowledgedAt
         last_event_was_autoship = s.lastEventWasAutoship
         auto_ship_failed = s.autoShipFailed
         auto_ship_conflict = s.autoShipConflict
@@ -1194,6 +1203,7 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
             arrivedAt: arrived_at,
             hydrangeaOriginDeviceID: covalence_origin_device_id,
             unseenCompletion: unseen_completion,
+            completionAcknowledgedAt: completion_acknowledged_at,
             lastEventWasAutoship: last_event_was_autoship,
             autoShipFailed: auto_ship_failed,
             autoShipConflict: auto_ship_conflict,
