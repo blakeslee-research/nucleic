@@ -908,15 +908,7 @@ struct NewChatComposer: View {
     /// Backends whose provider currently reports an unresolved status incident — the router
     /// demotes (never drops) their candidates.
     private var degradedProviders: Set<BackendID> {
-        var degraded = Set<BackendID>()
-        for feed in store.statusFeeds where feed.hasActiveIncident {
-            switch feed.provider {
-            case .claude: degraded.insert(.claudeCode)
-            case .openai: degraded.insert(.codex)
-            case .xai: degraded.insert(.grok)
-            }
-        }
-        return degraded
+        store.degradedRoutingProviders
     }
 
     /// What the router would run right now. The pre-verdict `general` route remains an internal

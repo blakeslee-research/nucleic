@@ -49,8 +49,9 @@ struct StatusFeedIndicator: View {
     @ViewBuilder
     private var pill: some View {
         let feeds = store.statusFeeds
-        let active = feeds.flatMap(\.activeIncidents)
-        let providers = feeds.filter(\.hasActiveIncident).map(\.provider.displayName)
+        let active = feeds.flatMap { store.activeStatusIncidents(in: $0) }
+        let providers = feeds.filter { store.statusFeedHasActiveIncident($0) }
+            .map(\.provider.displayName)
         if feeds.isEmpty {
             Label("Status", systemImage: "dot.radiowaves.up.forward")
                 .foregroundStyle(.secondary)
@@ -70,7 +71,7 @@ struct StatusFeedIndicator: View {
     @ViewBuilder
     private var popover: some View {
         let feeds = store.statusFeeds
-        let active = feeds.filter(\.hasActiveIncident)
+        let active = feeds.filter { store.statusFeedHasActiveIncident($0) }
         VStack(alignment: .leading, spacing: 14) {
             header(active: active, hasData: !feeds.isEmpty)
             if feeds.isEmpty {
@@ -108,7 +109,7 @@ struct StatusFeedIndicator: View {
             Text(feed.provider.displayName)
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.secondary)
-            ForEach(feed.activeIncidents) { incident in
+            ForEach(store.activeStatusIncidents(in: feed)) { incident in
                 // Flush-left: title and meta start at the group's leading edge, and wrapped
                 // title lines stay flush rather than hanging-indenting under the first line.
                 VStack(alignment: .leading, spacing: 3) {

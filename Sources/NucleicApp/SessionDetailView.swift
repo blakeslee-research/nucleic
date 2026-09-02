@@ -947,15 +947,7 @@ struct SessionDetailView: View {
     }
 
     private var degradedRoutingProviders: Set<BackendID> {
-        var degraded = Set<BackendID>()
-        for feed in store.statusFeeds where feed.hasActiveIncident {
-            switch feed.provider {
-            case .claude: degraded.insert(.claudeCode)
-            case .openai: degraded.insert(.codex)
-            case .xai: degraded.insert(.grok)
-            }
-        }
-        return degraded
+        store.degradedRoutingProviders
     }
 
     private func routedResolution(
@@ -3259,7 +3251,7 @@ struct SessionDetailView: View {
         if StatusIndicatorVisibility(rawValue: statusVisibilityRaw) == .everywhere { return true }
         guard showStatusInChatOnIncident,
               let provider = StatusProvider.forModel(effectiveModel) else { return false }
-        return store.statusFeed(for: provider)?.hasActiveIncident == true
+        return store.providerHasActiveIncident(provider)
     }
 
     private var hasSendableContent: Bool {

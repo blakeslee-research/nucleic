@@ -13983,10 +13983,38 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         statusFeeds.first { $0.provider == provider }
     }
 
+    /// The authentication path Nucleic will use for this provider's Control sessions. Status
+    /// incidents can be explicitly scoped to subscription/OAuth or API-key traffic; using the
+    /// effective path here prevents an outage on the other account surface from demoting a model.
+    /// A selected key mode with no saved key falls back to OAuth, exactly as session launch does.
+    public func statusAuthMode(for provider: StatusProvider) -> ControlAuthMode {
+        switch provider {
+        case .claude:
+            return ContainerServiceSettings.controlAuthMode == .apiKey && ControlAPIKeyStore.hasKey
+                ? .apiKey : .oauth
+        case .openai:
+            return ContainerServiceSettings.codexControlAuthMode == .apiKey
+                && CodexControlAPIKeyStore.hasKey ? .apiKey : .oauth
+        case .xai:
+            return ContainerServiceSettings.grokControlAuthMode == .apiKey
+                && XAIControlAPIKeyStore.hasKey ? .apiKey : .oauth
+        }
+    }
+
+    /// Active inference incidents in one feed that apply to this user's selected auth path.
+    public func activeStatusIncidents(in feed: StatusFeed) -> [StatusIncident] {
+        feed.activeIncidents(for: statusAuthMode(for: feed.provider))
+    }
+
+    public func statusFeedHasActiveIncident(_ feed: StatusFeed) -> Bool {
+        feed.hasActiveIncident(for: statusAuthMode(for: feed.provider))
+    }
+
     /// Whether a provider currently has an unresolved incident on one of its watched
     /// components. False when its feed hasn't been fetched, so we never cry wolf on no data.
     public func providerHasActiveIncident(_ provider: StatusProvider) -> Bool {
-        statusFeed(for: provider)?.hasActiveIncident ?? false
+        guard let feed = statusFeed(for: provider) else { return false }
+        return statusFeedHasActiveIncident(feed)
     }
 
     /// Temporarily switch the default model to `alternative` (on a healthy provider) while
@@ -20210,7 +20238,7 @@ extension AppStore: SyncHostBridge {
             WireStatusFeed(
                 provider: feed.provider.rawValue,
                 providerName: feed.provider.displayName,
-                incidents: feed.activeIncidents.map { incident in
+                incidents: activeStatusIncidents(in: feed).map { incident in
                     WireStatusIncident(
                         id: incident.id, title: incident.title, url: incident.url,
                         updatedAt: incident.updatedAt, state: incident.state,
