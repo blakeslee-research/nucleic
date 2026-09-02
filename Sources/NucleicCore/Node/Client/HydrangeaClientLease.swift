@@ -61,6 +61,21 @@ actor HydrangeaNodeClientLease {
             generationID: generationID) ?? false
     }
 
+    /// Start a chat on the peer that owns the project, and wait for the created session's id.
+    /// The correlated sibling of `sendCommand(.startChat…)` — see `HydrangeaNode.startDirectChat`.
+    func startDirectChat(
+        _ request: StartChatRequest,
+        on deviceID: String,
+        options: HydrangeaRequestOptions
+    ) async throws -> WireChatStarted {
+        guard let node else { throw HydrangeaRemoteRequestError.meshOffline }
+        return try await node.startDirectChat(
+            request,
+            on: deviceID,
+            options: options,
+            generationID: generationID)
+    }
+
     func hydrangeaLockAcquire(
         projectUUID: UUID,
         domainRef: String,
@@ -184,6 +199,18 @@ extension HydrangeaNode {
             return false
         }
         return result
+    }
+
+    func startDirectChat(
+        _ request: StartChatRequest,
+        on deviceID: String,
+        options: HydrangeaRequestOptions,
+        generationID: UInt64
+    ) async throws -> WireChatStarted {
+        guard currentCommittedClient(expectedGenerationID: generationID) != nil else {
+            throw HydrangeaRemoteRequestError.meshOffline
+        }
+        return try await startDirectChat(request, on: deviceID, options: options)
     }
 
     func hydrangeaLockAcquire(

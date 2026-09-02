@@ -1681,7 +1681,7 @@ private struct MacVMSettingsTab: View {
             id: "macos27-devbeta",
             label: "macOS 27 Developer Beta",
             url: "https://updates.cdn-apple.com/2026SummerSeed/"
-                + "7b1c2bd9-7617-426d-92e5-ef204407ffaa/UniversalMac_27.0_26A5416b_Restore.ipsw"),
+                + "b3d7996f-4f91-4586-842a-345c550d7d47/UniversalMac_27.0_26A5425a_Restore.ipsw"),
         IPSWChoice(id: "macos27-publicbeta", label: "macOS 27 Public Beta", url: ""),
     ]
 
@@ -3156,6 +3156,8 @@ private struct AgentsSettingsTab: View {
     @AppStorage(ACPAgent.genericArgumentsDefaultsKey) private var genericACPArguments = ""
     @AppStorage(ContainerServiceSettings.gptViaClaudeEnabledKey) private var gptViaClaude = false
     @AppStorage(ContainerServiceSettings.grokViaClaudeEnabledKey) private var grokViaClaude = false
+    @AppStorage(AgentContextWindowSettings.gpt56SolOneMillionEnabledKey)
+    private var gpt56SolOneMillionContext = false
 
     /// Live install + auth state per provider, populated by an async probe on appearance and
     /// re-run whenever this tab comes back into view (so logging in/out elsewhere reflects).
@@ -3290,6 +3292,16 @@ private struct AgentsSettingsTab: View {
 
             Section("New chats") {
                 Toggle("Start new chats in Auto mode", isOn: $defaultAuto)
+            }
+
+            Section("Model context") {
+                Toggle("1M Context for GPT-5.6 Sol", isOn: $gpt56SolOneMillionContext)
+                Text(
+                    "Gives GPT-5.6 Sol a one-million-token context budget and compacts around "
+                        + "900K, leaving headroom for the response. Applies to Codex and to GPT "
+                        + "sessions running in the Claude Code harness. Takes effect on the next "
+                        + "agent turn; long-context requests can use substantially more quota.")
+                    .settingsCaption()
             }
 
             Section("Orchestra") {
@@ -3431,6 +3443,7 @@ private struct AgentsSettingsTab: View {
         .onChange(of: projectMisrouteEnabled) { _, _ in pushDefaults() }
         .onChange(of: defaultIntelligenceLevel) { _, _ in pushDefaults() }
         .onChange(of: intelligencePinnedProvider) { _, _ in pushDefaults() }
+        .onChange(of: gpt56SolOneMillionContext) { _, _ in pushDefaults() }
     }
 
     @ViewBuilder
@@ -3537,6 +3550,9 @@ private struct AgentsSettingsTab: View {
             intelligencePinnedProvider.isEmpty
                 ? nil : BackendID(rawValue: intelligencePinnedProvider)
         store.defaultAuto = defaultAuto
+        // Context badges/windows are part of the phone-facing catalog. Refresh it immediately so
+        // a paired composer and its usage meter agree with the newly selected launch policy.
+        store.setSyncModelCatalog(ModelCatalog.wireCatalog(codexPro: store.isCodexPro))
         // The rail a paired phone renders is projected from exactly the values just pushed, so
         // re-resolve and fan it out now rather than waiting for the next provider/quota poll.
         store.refreshRemoteIntelligenceCatalogAfterSettingsChange()

@@ -5,7 +5,9 @@ import NucleicProtocol
 @testable import NucleicCore
 
 @MainActor
-@Suite("AppStore HydrangeaNode lifecycle", .serialized, .isolatedContainerSettings)
+@Suite(
+    "AppStore HydrangeaNode lifecycle", .serialized, .isolatedContainerSettings,
+    .serializedHydrangeaNodeOverride)
 struct AppStoreHydrangeaNodeLifecycleTests {
     @Test func uiPairingActionApprovesCancelsAndRejectsStaleRequestIDs() async throws {
         let runtime = AppHydrangeaNodeRuntime(lanSucceeds: true)
@@ -518,7 +520,8 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         #expect(await hydrangeaEventually {
             await MainActor.run { durability.snapshot().lockAppends >= 1 }
         })
-        await bridge.hydrangeaLockRelease(lockRequest, from: "remote-lock-owner")
+        #expect(await bridge.hydrangeaLockRelease(
+            lockRequest, from: "remote-lock-owner"))
 
         await runtime.clock.releaseOne(duration: .seconds(10))
         await durability.tickEntered.waitUntilCount()
@@ -774,11 +777,11 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         #expect(await fixture.store.lockManager.allReleasingPaths().isEmpty)
         #expect(await fixture.store.lockManager.heldPaths(session).isEmpty)
 
-        await bridge.hydrangeaLockRelease(
+        #expect(await bridge.hydrangeaLockRelease(
             HydrangeaLockRequest(
                 requestID: "node-route-release-all", projectUUID: lockProjectUUID,
                 domainRef: "main", sessionID: session.rawValue, paths: nil),
-            from: "node-route-owner")
+            from: "node-route-owner"))
         #expect(await node.lockSessionIsRemote(session) == false)
         await fixture.store.stopSyncServer()
     }
@@ -952,6 +955,90 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         #expect(await fixture.store.lockManager.heldPaths(waiterID) == ["Sources"])
 
         await fixture.store.lockManager.releaseAll(waiterID)
+        await fixture.store.stopSyncServer()
+    }
+
+    /// A proxied grant never enters the app's local lock manager. Completion must therefore read
+    /// the origin-side claim (and, after restart, the replicated fold) rather than returning early
+    /// on local `heldPaths == []` — the Canary regression this suite previously could not express.
+    @Test func completedProxiedGrantPublishesAnAcknowledgedRelease() async throws {
+        let runtime = AppHydrangeaNodeRuntime(lanSucceeds: true)
+        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
+            runtime.replaceDependencies(appStore: store, live: live)
+        }
+        defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
+
+        let fixture = try await AppStoreHydrangeaFixture(controlled: true)
+        defer { fixture.cleanup() }
+        await fixture.store.activateConflictArbitration()
+        // Authority succession deliberately ignores a ledger writer that is no longer in the
+        // reachable roster. Keep this synthetic authority enrolled so the test exercises the
+        // proxied route instead of correctly succeeding it and arbitrating locally.
+        await runtime.pairedStore.upsert(macDevice(
+            "remote-authority", label: "Authority Mac", pairedAt: 1))
+        await fixture.store.startSyncServer()
+        let peer = try #require(runtime.clientRuntime())
+        peer.stageLockOutcome(.granted)
+        peer.stageLockReleaseResult(true)
+
+        let project = try #require(await fixture.store.addProject(
+            name: "proxied-completion-project", rootPath: fixture.repo.root,
+            defaultBranch: "main"))
+        let sessionID = try await fixture.store.createSession(
+            in: project, title: "proxied", prompt: "")
+
+        #expect(await fixture.store.arbitrate(
+            sessionID: sessionID, task: "declare", files: ["never-written.txt"]
+        ).resolution == .proceed)
+        #expect(await fixture.store.lockManager.heldPaths(sessionID).isEmpty)
+        let immediate = await fixture.store.lockQueueSnapshot()
+        #expect(immediate.files.map(\.path) == ["never-written.txt"])
+        #expect(immediate.files.first?.holders.first?.sessionID == sessionID)
+
+        await fixture.store.releaseCompletedSessionLocks(sessionID)
+
+        #expect(peer.snapshot().lockAcquireCalls == 1)
+        #expect(peer.snapshot().lockReleaseCalls == 1)
+        await fixture.store.stopSyncServer()
+    }
+
+    /// Control is a mesh projection, not an authority-local diagnostic: a holder published by a
+    /// different device must appear even though this app's `LockManager` has no corresponding row.
+    @Test func controlLockSnapshotIncludesReplicatedRemoteHolder() async throws {
+        let runtime = AppHydrangeaNodeRuntime(lanSucceeds: true)
+        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
+            runtime.replaceDependencies(appStore: store, live: live)
+        }
+        defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
+
+        let fixture = try await AppStoreHydrangeaFixture(controlled: true)
+        defer { fixture.cleanup() }
+        await fixture.store.activateConflictArbitration()
+        await fixture.store.startSyncServer()
+        let project = try #require(await fixture.store.addProject(
+            name: "replicated-lock-project", rootPath: fixture.repo.root,
+            defaultBranch: "main"))
+        let projectUUID = UUID(uuidString: project.id.rawValue)
+            ?? HydrangeaService.derivedUUID(fromLegacyID: project.id.rawValue)
+        let remoteID = SessionID(rawValue: "remote-lock-holder")
+        let fold = HydrangeaLockFold(domains: [
+            "main": HydrangeaLockFold.Domain(held: [
+                "Sources/Shared.swift": HydrangeaLockFold.Holder(
+                    sessionID: remoteID.rawValue, deviceID: "peer-device")
+            ])
+        ])
+        let durability = try #require(runtime.durability())
+        durability.stageLockFold(fold, projectUUID: projectUUID)
+
+        let snapshot = await fixture.store.lockQueueSnapshot()
+
+        let file = try #require(snapshot.files.first {
+            $0.projectID == project.id && $0.path == "Sources/Shared.swift"
+        })
+        #expect(file.domainRef == "main")
+        #expect(file.holders.map(\.sessionID) == [remoteID])
+        #expect(file.holders.map(\.hostID) == ["peer-device"])
+        #expect(await fixture.store.lockManager.heldPaths(remoteID).isEmpty)
         await fixture.store.stopSyncServer()
     }
 

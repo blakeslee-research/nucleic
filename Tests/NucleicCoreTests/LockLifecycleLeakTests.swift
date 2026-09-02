@@ -297,11 +297,13 @@ struct LockLifecycleLeakTests {
         }
 
         // A hostile/confused peer names that session and asks for a release. Refused outright.
-        await store.hydrangeaLockRelease(request(paths: nil), from: "peer-device")
+        #expect(await store.hydrangeaLockRelease(
+            request(paths: nil), from: "peer-device") == false)
         #expect(
             await store.lockQueueSnapshot().files.map(\.path) == ["made.txt"],
             "INTEGRITY VIOLATION: a peer released a local session's lock over the wire.")
-        await store.hydrangeaLockRelease(request(paths: ["made.txt"]), from: "peer-device")
+        #expect(await store.hydrangeaLockRelease(
+            request(paths: ["made.txt"]), from: "peer-device") == false)
         #expect(await store.lockQueueSnapshot().files.map(\.path) == ["made.txt"])
 
         // Nor can the peer launder it by first claiming the session id via the acquire verb: a
@@ -309,7 +311,8 @@ struct LockLifecycleLeakTests {
         let claim = await store.hydrangeaLockAcquire(
             request(paths: ["other.txt"]), from: "peer-device")
         #expect(claim == .cancelled)
-        await store.hydrangeaLockRelease(request(paths: nil), from: "peer-device")
+        #expect(await store.hydrangeaLockRelease(
+            request(paths: nil), from: "peer-device") == false)
         #expect(
             await store.lockQueueSnapshot().files.map(\.path) == ["made.txt"],
             "INTEGRITY VIOLATION: a peer claimed a local session id and then released its lock.")

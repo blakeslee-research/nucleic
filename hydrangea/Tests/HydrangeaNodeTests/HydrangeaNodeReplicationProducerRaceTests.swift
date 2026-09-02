@@ -100,7 +100,8 @@ struct HydrangeaNodeReplicationProducerRaceTests {
         #expect(await adapter.hydrangeaLockAcquire(
             lockRequest, from: "wrong-device") == .granted)
         #expect(await runtime.lockEngine.heldPaths(session) == ["Sources"])
-        await adapter.hydrangeaLockRelease(lockRequest, from: "wrong-device")
+        #expect(await adapter.hydrangeaLockRelease(
+            lockRequest, from: "wrong-device"))
         #expect(await runtime.lockEngine.heldPaths(session).isEmpty)
 
         let served = await durability.snapshot()

@@ -58,11 +58,10 @@ struct HydrangeaNodeLockAuthorityTests {
         // Refused, and the refusal is inert: device-1 still holds and is still the recorded origin.
         #expect(await engine.heldPaths(session) == ["Sources"])
 
-        // A scoped release frees the paths but keeps the origin record (only a full release
-        // retires it), which is exactly the "stale claim holding nothing" shape.
-        await authority.release(
+        // A scoped release that empties the claim frees the origin record too.
+        #expect(await authority.release(
             lockAuthorityTestRequest(session: "remote-session", project: projectUUID),
-            from: "device-1")
+            from: "device-1"))
         #expect(await engine.heldPaths(session).isEmpty)
         // Re-claimable: a session that moved hosts is not wedged out by its old host's record.
         #expect(await authority.acquire(request, from: "device-2") == .granted)
@@ -80,9 +79,9 @@ struct HydrangeaNodeLockAuthorityTests {
         // A session arbitrating locally: it holds through the engine, never through the wire.
         _ = await engine.acquire(session, domain: LockDomain("main"), files: ["Sources"])
 
-        await authority.release(
+        #expect(await authority.release(
             lockAuthorityTestRequest(session: "local-session", project: projectUUID, paths: nil),
-            from: "peer-device")
+            from: "peer-device") == false)
 
         // Fail closed: the lock stays HELD. Without this refusal any control-scope peer could
         // free a locally-running session's files mid-edit by naming its id.
@@ -101,15 +100,15 @@ struct HydrangeaNodeLockAuthorityTests {
         let request = lockAuthorityTestRequest(session: "remote-session", project: projectUUID)
         #expect(await authority.acquire(request, from: "device-1") == .granted)
 
-        await authority.release(
+        #expect(await authority.release(
             lockAuthorityTestRequest(session: "remote-session", project: projectUUID, paths: nil),
-            from: "device-2")
+            from: "device-2") == false)
         #expect(await engine.heldPaths(session) == ["Sources"])
 
         // The owning device's release is still honored — the refusal is about identity, not state.
-        await authority.release(
+        #expect(await authority.release(
             lockAuthorityTestRequest(session: "remote-session", project: projectUUID, paths: nil),
-            from: "device-1")
+            from: "device-1"))
         #expect(await engine.heldPaths(session).isEmpty)
     }
 
@@ -128,15 +127,15 @@ struct HydrangeaNodeLockAuthorityTests {
                 lockAuthorityTestRequest(session: "remote-session", project: projectUUID),
                 from: "device-1") == .granted)
 
-        await authority.release(
+        #expect(await authority.release(
             lockAuthorityTestRequest(
                 session: "remote-session", project: otherProjectUUID, paths: nil),
-            from: "device-1")
+            from: "device-1") == false)
         #expect(await engine.heldPaths(session) == ["Sources"])
 
-        await authority.release(
+        #expect(await authority.release(
             lockAuthorityTestRequest(session: "remote-session", project: projectUUID, paths: nil),
-            from: "device-1")
+            from: "device-1"))
         #expect(await engine.heldPaths(session).isEmpty)
     }
 
@@ -505,7 +504,7 @@ struct HydrangeaNodeLockAuthorityTests {
         // live. Every answer here leaves locks held and arbitration local.
         #expect(await fixture.node.lockWouldBlock(request, from: "device-1"))
         #expect(await fixture.node.lockAcquire(request, from: "device-1") == .cancelled)
-        await fixture.node.lockRelease(request, from: "device-1")
+        #expect(await fixture.node.lockRelease(request, from: "device-1") == false)
         #expect(await fixture.node.lockRemoteAuthority(projectUUID: projectUUID) == nil)
         #expect(await fixture.node.lockSessionIsRemote(session) == false)
         #expect(await fixture.engine.heldPaths(session).isEmpty)

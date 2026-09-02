@@ -523,7 +523,7 @@ public enum HeuristicSummary {
 
     /// One turn's worth of grounded signal: the user's request, the agent's concrete
     /// actions, and the gist of its reply.
-    public struct Turn {
+    public struct Turn: Sendable {
         public var request: String?
         public var actions: [String]
         public var reply: String?
@@ -531,9 +531,20 @@ public enum HeuristicSummary {
 
     /// Extracts the most recent turn (everything since the last user message).
     public static func lastTurn(_ events: [AgentEvent]) -> Turn {
+        // Scan BACKWARDS to the last `.userText` and stop there, rather than forwards over the
+        // whole transcript. Both find the same index, but this one is O(last turn) instead of
+        // O(session): every classification used to re-walk every event the session had ever
+        // produced, so the cost grew without bound as a chat went on, and in a debug build each
+        // step of that walk pays an unspecialized generic-metadata lookup. This was the single
+        // largest main-actor consumer in the test bundle.
         var start = events.startIndex
-        for index in events.indices {
-            if case .userText = events[index].kind { start = index }
+        var cursor = events.endIndex
+        while cursor > events.startIndex {
+            events.formIndex(before: &cursor)
+            if case .userText = events[cursor].kind {
+                start = cursor
+                break
+            }
         }
         var turn = Turn(request: nil, actions: [], reply: nil)
         var seen = Set<String>()

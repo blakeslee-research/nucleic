@@ -75,6 +75,12 @@ struct HydrangeaWireTests {
             .hydrangeaLockDecision(HydrangeaLockDecisionMsg(
                 requestID: "l1", projectUUID: projectUUID, domainRef: "dev",
                 sessionID: "sess-1", outcome: .granted)),
+            .hydrangeaLockDecision(HydrangeaLockDecisionMsg(
+                requestID: "l2", projectUUID: projectUUID, domainRef: "dev",
+                sessionID: "sess-1", outcome: .released)),
+            .hydrangeaLockDecision(HydrangeaLockDecisionMsg(
+                requestID: "l3", projectUUID: projectUUID, domainRef: "dev",
+                sessionID: "sess-1", outcome: .refused)),
             .hydrangeaLockLedgerAdvanced(head),
         ]
         for original in hostCases {

@@ -2566,10 +2566,11 @@ final class NodeTestHostBridge: SyncHostBridge, @unchecked Sendable {
     }
     func hydrangeaLockRelease(
         _ request: HydrangeaLockRequest, from deviceID: String
-    ) async {
+    ) async -> Bool {
         _ = request
         _ = deviceID
         lock.nodeTestWithLock { lockRelease += 1 }
+        return true
     }
 
     func snapshot() -> Snapshot {

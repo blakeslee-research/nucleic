@@ -182,6 +182,11 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
     /// local user hasn't opened yet — drives the sidebar's "unread" dot. Set when a
     /// turn finishes while the chat isn't the open one; cleared when the user opens it.
     public var unseenCompletion: Bool
+    /// When the user acknowledged the current completed state by having this chat open.
+    /// The sidebar keeps an acknowledged Done row outside a collapsed project's fold for a
+    /// short grace period measured from this stamp. Nil while completion is unseen, while a
+    /// turn is active, and for sessions created before acknowledgement timing was tracked.
+    public var completionAcknowledgedAt: Date?
     /// Whether the most recent thing to happen in this session was a *successful*
     /// autoship merge (the merge-queue's "merged" note). Set/cleared by the event
     /// pipeline as transcript events arrive; drives the sidebar's shipped-package icon.
@@ -301,6 +306,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         arrivedAt: Date? = nil,
         hydrangeaOriginDeviceID: String? = nil,
         unseenCompletion: Bool = false,
+        completionAcknowledgedAt: Date? = nil,
         lastEventWasAutoship: Bool = false,
         autoShipFailed: Bool = false,
         autoShipConflict: Bool = false,
@@ -360,6 +366,7 @@ public struct Session: Identifiable, Sendable, Codable, Equatable {
         self.arrivedAt = arrivedAt
         self.hydrangeaOriginDeviceID = hydrangeaOriginDeviceID
         self.unseenCompletion = unseenCompletion
+        self.completionAcknowledgedAt = completionAcknowledgedAt
         self.lastEventWasAutoship = lastEventWasAutoship
         self.autoShipFailed = autoShipFailed
         self.autoShipConflict = autoShipConflict

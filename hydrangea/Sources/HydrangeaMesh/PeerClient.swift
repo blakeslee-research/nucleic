@@ -240,6 +240,16 @@ public actor PeerClient {
         /// (`ClientMsg.requestSessionTransfer`) — what makes "Transfer…" appear on a chat this Mac
         /// doesn't own. Learned from the welcome.
         public var canTransferOnRequest: Bool
+        /// Whether this peer answers `ClientMsg.startChatDirect` — the verb this Mac's composer
+        /// uses to start a chat in one of *this peer's* projects and get the created session's id
+        /// back, so the send can reveal it. Learned from the welcome; a peer that predates it
+        /// falls back to the silent legacy `startChat`.
+        public var canStartChatDirect: Bool
+        /// Whether this peer answers `ClientMsg.resolveProcessStall` — what lets a viewer press
+        /// Kill / Keep waiting on a hung-command card in one of *this peer's* chats instead of
+        /// reading an alert it can't answer. Learned from the welcome; a peer that predates it
+        /// shows the card without its buttons rather than offering a dead one.
+        public var canResolveProcessStall: Bool
         public var lastError: String?
 
         public init(
@@ -250,6 +260,8 @@ public actor PeerClient {
             canReceiveSessionTransfer: Bool = false,
             canAcknowledgeDispatch: Bool = false,
             canTransferOnRequest: Bool = false,
+            canStartChatDirect: Bool = false,
+            canResolveProcessStall: Bool = false,
             lastError: String? = nil
         ) {
             self.deviceID = deviceID
@@ -264,6 +276,8 @@ public actor PeerClient {
             self.canReceiveSessionTransfer = canReceiveSessionTransfer
             self.canAcknowledgeDispatch = canAcknowledgeDispatch
             self.canTransferOnRequest = canTransferOnRequest
+            self.canStartChatDirect = canStartChatDirect
+            self.canResolveProcessStall = canResolveProcessStall
             self.lastError = lastError
         }
     }
@@ -352,10 +366,9 @@ public actor PeerClient {
         let continuation: CheckedContinuation<[String: Data], Never>
     }
     private var hydrangeaBlobSinks: [String: HydrangeaBlobCollector] = [:]
-    /// In-flight remote lock acquires (HYDRANGEA_SHARDING §17.5), keyed by requestID. The
-    /// authority may answer twice: an interim `queued` (fires `onQueued`, keeps the sink) and
-    /// a final `granted`/`cancelled` (resumes). Entries remember their deviceID so a peer's
-    /// disconnect fails its acquires (resume nil → the caller retries; never fail-open).
+    /// In-flight remote lock requests (HYDRANGEA_SHARDING §17.5), keyed by requestID. Acquire may
+    /// answer twice (`queued`, then final); release answers once (`released`/`refused`). Entries
+    /// remember their deviceID so a peer's disconnect fails them closed.
     private struct HydrangeaLockSink {
         let deviceID: String
         let onQueued: @Sendable () -> Void
@@ -814,8 +827,9 @@ public actor PeerClient {
 
     /// Release a remote-arbitrated session's locks on the authority (`paths == nil` = all),
     /// carrying the §17.4 fence heads this landing host produced (already replicated by its
-    /// own Hydrangea producer before this call). Returns whether the request was sent — a false
-    /// leaves the authority's lock held until a later publish or its manual escape hatch.
+    /// own Hydrangea producer before this call). Returns true only after the authority confirms
+    /// the release was applied and its ledger append quiesced. Old peers that do not acknowledge
+    /// time out false, preserving the claim for retry rather than mistaking transport for commit.
     @discardableResult
     public func hydrangeaLockRelease(
         projectUUID: UUID, domainRef: String, sessionID: String, paths: [String]?,
@@ -823,15 +837,29 @@ public actor PeerClient {
     ) async -> Bool {
         guard let client = liveClients[deviceID],
               peerCapabilities[deviceID]?.canServeHydrangea == true else { return false }
-        await client.send(.hydrangeaLockRelease(HydrangeaLockRequest(
-            requestID: UUID().uuidString, projectUUID: projectUUID, domainRef: domainRef,
-            sessionID: sessionID, paths: paths,
-            requiredHeads: requiredHeads.isEmpty ? nil : requiredHeads)))
-        return true
+        let requestID = UUID().uuidString
+        let outcome = await withCheckedContinuation { continuation in
+            hydrangeaLockSinks[requestID] = HydrangeaLockSink(
+                deviceID: deviceID, onQueued: {}, continuation: continuation)
+            Task { [weak self] in
+                await client.send(.hydrangeaLockRelease(HydrangeaLockRequest(
+                    requestID: requestID, projectUUID: projectUUID, domainRef: domainRef,
+                    sessionID: sessionID, paths: paths,
+                    requiredHeads: requiredHeads.isEmpty ? nil : requiredHeads)))
+                try? await Task.sleep(for: .seconds(3))
+                await self?.expireHydrangeaLockRequest(requestID)
+            }
+        }
+        return outcome == .released
     }
 
-    /// A lock decision arrived (§17.5): interim `queued` keeps the sink parked; the final
-    /// outcome settles it.
+    private func expireHydrangeaLockRequest(_ requestID: String) {
+        guard let sink = hydrangeaLockSinks.removeValue(forKey: requestID) else { return }
+        sink.continuation.resume(returning: nil)
+    }
+
+    /// A lock decision arrived (§17.5): interim `queued` keeps the sink parked; any other
+    /// correlated outcome settles it.
     private func settleHydrangeaLockDecision(_ decision: HydrangeaLockDecisionMsg) {
         guard let sink = hydrangeaLockSinks[decision.requestID] else { return }
         if decision.outcome == .queued {
@@ -1322,6 +1350,8 @@ public actor PeerClient {
                     $0.canReceiveSessionTransfer = welcome.capabilities.canReceiveSessionTransfer
                     $0.canAcknowledgeDispatch = welcome.capabilities.canAcknowledgeDispatch
                     $0.canTransferOnRequest = welcome.capabilities.canTransferOnRequest
+                    $0.canStartChatDirect = welcome.capabilities.canStartChatDirect
+                    $0.canResolveProcessStall = welcome.capabilities.canResolveProcessStall
                     $0.lastError = nil
                 }
                 if transport == .lan { skipLANOptimization.remove(deviceID) }

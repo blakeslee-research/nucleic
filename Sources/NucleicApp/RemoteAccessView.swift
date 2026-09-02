@@ -44,7 +44,7 @@ struct RemoteAccessSection: View {
                 }
 
                 if pairedPhones.isEmpty {
-                    Text("No paired iPhones yet.")
+                    Text("No paired peers yet.")
                         .font(.caption).foregroundStyle(.secondary)
                 } else {
                     ForEach(pairedPhones, id: \.deviceID) { device in
@@ -524,29 +524,6 @@ private struct MeshMacsView: View {
 
     var body: some View {
         Group {
-            HStack {
-                Button {
-                    showPairing = true
-                    Task { await store.beginPairing() }
-                } label: {
-                    Label("Add device…", systemImage: "qrcode")
-                }
-                .disabled(!store.syncRunning)
-
-                // Only offer joining when this Mac isn't already in a mesh — a member grows the
-                // group by having *new* Macs join it (scan/paste its code), not by joining outward
-                // again, which would be joining a group it's already in.
-                if !isMeshMember {
-                    Button {
-                        showPairMac = true
-                    } label: {
-                        Label("Join mesh…", systemImage: "link")
-                    }
-                }
-
-                Spacer()
-            }
-
             ForEach(pairedMacs, id: \.deviceID) { mac in
                 let presence = store.meshPeers.first { $0.deviceID == mac.deviceID }
                 let inbound = store.inboundConnectedDeviceIDs.contains(mac.deviceID)
@@ -577,6 +554,29 @@ private struct MeshMacsView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
+            }
+
+            HStack {
+                Button {
+                    showPairing = true
+                    Task { await store.beginPairing() }
+                } label: {
+                    Label("Add device…", systemImage: "qrcode")
+                }
+                .disabled(!store.syncRunning)
+
+                // Only offer joining when this Mac isn't already in a mesh — a member grows the
+                // group by having *new* Macs join it (scan/paste its code), not by joining outward
+                // again, which would be joining a group it's already in.
+                if !isMeshMember {
+                    Button {
+                        showPairMac = true
+                    } label: {
+                        Label("Join mesh…", systemImage: "link")
+                    }
+                }
+
+                Spacer()
             }
 
             if !pairedMacs.isEmpty {

@@ -97,6 +97,77 @@ extension Trait where Self == IsolatedContainerSettingsTrait {
     static var isolatedContainerSettings: Self { Self() }
 }
 
+/// Serializes every test that installs `AppStore.hydrangeaNodeServerDependenciesOverride`, and
+/// clears that slot when the test ends.
+///
+/// The override is a single process-global (`AppStore+HydrangeaNode.swift`), but three suites
+/// install it: `AppStoreHydrangeaNodeLifecycleTests`, `HydrangeaDispatchConstructionTests` and
+/// `MacToMacPairingEndToEndTests`. `.serialized` orders the tests *within* one suite and says
+/// nothing about two suites running concurrently with each other, so their tests interleaved over
+/// the one slot — whichever finished first ran its `defer { … = nil }` and tore the override out
+/// from under a test still running in a sibling suite. The victim's node then built with the real
+/// dependencies instead of the probe, so its probe clock never saw a sleep and its `runtime.*`
+/// accessors returned nil.
+///
+/// It presented as load-sensitive flakiness — each of these suites passes when run alone, and the
+/// failing line moved between runs — and on 2026-09-02 it wedged the whole bundle for 900s.
+///
+/// The gate polls rather than queueing continuations, and it is bounded: a test that somehow never
+/// releases costs one legible failure instead of an unbounded park, which is the same trade the
+/// Hydrangea fixture waits make.
+struct SerializedHydrangeaNodeOverrideTrait: TestTrait, SuiteTrait, TestScoping {
+    var isRecursive: Bool { true }
+
+    private actor Gate {
+        static let shared = Gate()
+        private var busy = false
+
+        func tryAcquire() -> Bool {
+            guard !busy else { return false }
+            busy = true
+            return true
+        }
+
+        func release() { busy = false }
+    }
+
+    func provideScope(
+        for test: Test, testCase: Test.Case?,
+        performing function: @Sendable () async throws -> Void
+    ) async throws {
+        let held = await acquire()
+        var thrown: (any Error)?
+        do { try await function() } catch { thrown = error }
+        // Deliberately not a `defer`: the clear and the release must happen in this order and both
+        // must finish before the next test can acquire. Two detached `Task`s in a `defer` would let
+        // the next test install its override and then have this test's cleanup nil it out —
+        // rebuilding the very race this trait exists to close. Clearing unconditionally also means
+        // a test that forgets its own `defer` cannot leak an override into whatever runs next.
+        await MainActor.run { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
+        if held { await Gate.shared.release() }
+        if let thrown { throw thrown }
+    }
+
+    private func acquire() async -> Bool {
+        let deadline = ContinuousClock.now + .seconds(120)
+        while !(await Gate.shared.tryAcquire()) {
+            guard ContinuousClock.now < deadline else {
+                Issue.record("""
+                    timed out after 120s waiting for the Hydrangea node-override gate — running \
+                    unserialized, so a concurrently running suite may clobber this test's override
+                    """)
+                return false
+            }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        return true
+    }
+}
+
+extension Trait where Self == SerializedHydrangeaNodeOverrideTrait {
+    static var serializedHydrangeaNodeOverride: Self { Self() }
+}
+
 enum Fixtures {
     static func url(_ name: String) -> URL {
         guard

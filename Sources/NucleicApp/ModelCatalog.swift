@@ -10,7 +10,7 @@ enum ModelCatalog {
     /// on Codex (`codex app-server`), and the `grok-*` SKUs on the first-class `grok -p` backend.
     static let models: [String] = [
         "claude-opus-5",
-        "claude-fable-5",
+        "claude-fable-5-1",
         "claude-opus-4-8[1m]",
         "claude-opus-4-8",
         "claude-sonnet-5",
@@ -163,7 +163,7 @@ enum ModelCatalog {
     static func displayName(_ sku: String) -> String {
         switch sku {
         case "claude-opus-5": return "Opus 5"
-        case "claude-fable-5": return "Fable 5"
+        case "claude-fable-5-1": return "Fable 5.1"
         case "claude-opus-4-8[1m]": return "Opus 4.8"
         case "claude-opus-4-8": return "Opus 4.8"
         case "claude-sonnet-5": return "Sonnet 5"
@@ -204,6 +204,18 @@ enum ModelCatalog {
     static let fallbackModel = "claude-opus-5"
     static let fallbackEffort = EffortLadder.fallbackEffort
 
+    /// SKUs dropped from `models` mapped to the SKU that replaced them. Only for a *strict*
+    /// successor — one that is better on every axis the old SKU was picked for — since the
+    /// remap is silent: Fable 5.1 supersedes Fable 5 (same lane, same 1M window, same price),
+    /// so an install that had chosen Fable keeps choosing Fable rather than being dropped onto
+    /// `fallbackModel` or left pointing at a SKU the picker no longer offers.
+    static let supersededModels: [String: String] = ["claude-fable-5": "claude-fable-5-1"]
+
+    /// `sku` with a superseded SKU replaced by its successor; anything else is returned as-is.
+    /// Applied when *reading* the stored defaults rather than by rewriting UserDefaults, so the
+    /// remap is idempotent and a downgrade to an older build still finds its own value intact.
+    static func currentModel(_ sku: String) -> String { supersededModels[sku] ?? sku }
+
     // MARK: - Orchestra supervisor & worker selection
 
     /// One "Supervisor model" choice: a model paired with the effort it conducts at. Orchestra used
@@ -211,7 +223,7 @@ enum ModelCatalog {
     /// second control, since the only supervisor efforts worth offering are the top two.
     ///
     /// The list is deliberately short. A supervisor plans, delegates, and synthesizes — long-horizon
-    /// reasoning work — so it is offered only the two models that lead that lane (Fable 5 on the
+    /// reasoning work — so it is offered only the two models that lead that lane (Fable 5.1 on the
     /// Claude side, GPT-5.6 Sol on the GPT side), one per provider, rather than the whole catalog.
     struct SupervisorChoice: Hashable, Identifiable {
         let model: String
@@ -226,21 +238,21 @@ enum ModelCatalog {
 
     /// The supervisor choices, Claude lane first (matching `models` order).
     static let supervisorChoices: [SupervisorChoice] = [
-        SupervisorChoice(model: "claude-fable-5", effort: "xhigh", levelName: "Deep"),
-        SupervisorChoice(model: "claude-fable-5", effort: "max", levelName: "Max"),
+        SupervisorChoice(model: "claude-fable-5-1", effort: "xhigh", levelName: "Deep"),
+        SupervisorChoice(model: "claude-fable-5-1", effort: "max", levelName: "Max"),
         SupervisorChoice(model: "gpt-5.6-sol", effort: "xhigh", levelName: "Deep"),
         SupervisorChoice(model: "gpt-5.6-sol", effort: "max", levelName: "Max"),
     ]
 
-    /// Fable 5 at `xhigh` — the model Orchestra already defaulted to, at the effort it already ran,
-    /// so an untouched install behaves exactly as before.
+    /// Fable 5.1 at `xhigh` — the Claude lane's long-horizon model at the effort Orchestra has
+    /// always conducted at, so an untouched install behaves as before on the current SKU.
     static let fallbackSupervisorChoice = supervisorChoices[0]
     static let fallbackSupervisorModel = fallbackSupervisorChoice.model
     static let fallbackSupervisorEffort = fallbackSupervisorChoice.effort
 
     /// The choice matching a stored (model, effort) pair. Falls back to the default for anything
     /// unrecognized — including a model stored before the list was shortened (an install that had
-    /// picked Opus 5 as its supervisor lands on Fable 5 (Deep) rather than on an empty picker).
+    /// picked Opus 5 as its supervisor lands on Fable 5.1 (Deep) rather than on an empty picker).
     static func supervisorChoice(model: String?, effort: String?) -> SupervisorChoice {
         if let exact = supervisorChoices.first(where: { $0.model == model && $0.effort == effort }) {
             return exact
@@ -320,7 +332,7 @@ enum ModelCatalog {
     static func crossProviderAlternative(for sku: String) -> String? {
         switch sku {
         case "claude-opus-5": return "gpt-5.5"
-        case "claude-fable-5": return "gpt-5.5"
+        case "claude-fable-5-1": return "gpt-5.5"
         case "claude-opus-4-8[1m]", "claude-opus-4-8": return "gpt-5.5"
         case "claude-sonnet-5", "claude-sonnet-4-6": return "gpt-5.4"
         case "claude-haiku-4-5": return "gpt-5.4-mini"
@@ -332,11 +344,17 @@ enum ModelCatalog {
     }
 
     /// Approximate input context-window size (tokens) for a model SKU, used by the
-    /// composer's session context-usage indicator. The `[1m]` variant gets the 1M
-    /// window; standard Opus 4.8 gets 256K; every other Claude model uses 200K.
-    static func contextWindow(for sku: String) -> Int {
+    /// composer's session context-usage indicator. The opted-in GPT-5.6 Sol and `[1m]` Claude
+    /// variants get the 1M window; standard Opus 4.8 gets 256K.
+    static func contextWindow(
+        for sku: String,
+        defaults: UserDefaults = ContainerServiceSettings.defaults
+    ) -> Int {
+        if AgentContextWindowSettings.usesOneMillionContext(for: sku, defaults: defaults) {
+            return AgentContextWindowSettings.oneMillionContextTokens
+        }
         if sku.contains("[1m]") { return 1_000_000 }
-        if sku.hasPrefix("claude-fable") { return 1_000_000 }  // Fable 5: 1M (max and default)
+        if sku.hasPrefix("claude-fable") { return 1_000_000 }  // Fable 5.1: 1M (max and default)
         if sku.hasPrefix("claude-sonnet-5") { return 1_000_000 }  // Sonnet 5: 1M
         if sku.hasPrefix("claude-opus-5") { return 1_000_000 }  // Opus 5: 1M
         if sku.hasPrefix("claude-opus-4-8") { return 256_000 }
@@ -355,7 +373,13 @@ enum ModelCatalog {
     /// its context window — "1M" for Opus 5 and the `[1m]` Opus 4.8, "256K" for the
     /// standard Opus 4.8 — so the flagship models' windows are legible at a glance and
     /// the two same-named Opus 4.8 entries are distinguishable. Nil for other models.
-    static func contextBadge(for sku: String) -> String? {
+    static func contextBadge(
+        for sku: String,
+        defaults: UserDefaults = ContainerServiceSettings.defaults
+    ) -> String? {
+        if AgentContextWindowSettings.usesOneMillionContext(for: sku, defaults: defaults) {
+            return "1M"
+        }
         switch sku {
         case "claude-opus-5": return "1M"
         case "claude-opus-4-8[1m]": return "1M"
@@ -391,13 +415,15 @@ enum ModelCatalog {
     static let intelligencePinnedProviderKey = "nucleic.intelligencePinnedProvider"
 
     static var storedDefaultModel: String {
-        UserDefaults.standard.string(forKey: defaultModelKey) ?? fallbackModel
+        currentModel(UserDefaults.standard.string(forKey: defaultModelKey) ?? fallbackModel)
     }
     static var storedDefaultEffort: String {
         UserDefaults.standard.string(forKey: defaultEffortKey) ?? fallbackEffort
     }
     static var storedDefaultSupervisorModel: String {
-        UserDefaults.standard.string(forKey: defaultSupervisorModelKey) ?? fallbackSupervisorModel
+        currentModel(
+            UserDefaults.standard.string(forKey: defaultSupervisorModelKey)
+                ?? fallbackSupervisorModel)
     }
     static var storedDefaultSupervisorEffort: String {
         UserDefaults.standard.string(forKey: defaultSupervisorEffortKey) ?? fallbackSupervisorEffort
@@ -409,7 +435,9 @@ enum ModelCatalog {
             model: storedDefaultSupervisorModel, effort: storedDefaultSupervisorEffort)
     }
     static var storedDefaultOrchestraWorkerModel: String {
-        UserDefaults.standard.string(forKey: defaultOrchestraWorkerModelKey) ?? fallbackOrchestraWorkerModel
+        currentModel(
+            UserDefaults.standard.string(forKey: defaultOrchestraWorkerModelKey)
+                ?? fallbackOrchestraWorkerModel)
     }
     /// The stored worker model, normalized through ``orchestraWorkerModel(stored:supervisor:)`` so a
     /// value that collides with the current supervisor reads as Intelligent — the counterpart of

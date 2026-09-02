@@ -6,7 +6,7 @@ import Testing
 @Suite struct HarnessRoutingTests {
     private let catalogSKUs = [
         "claude-opus-5",
-        "claude-fable-5",
+        "claude-fable-5-1",
         "claude-opus-4-8[1m]",
         "claude-opus-4-8",
         "claude-sonnet-5",

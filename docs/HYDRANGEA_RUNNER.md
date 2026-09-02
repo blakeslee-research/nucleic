@@ -104,6 +104,25 @@
 > peer fleet, same code that spreads chats across sibling Macs). The pool-side load balancer
 > (`placeSandbox`/`acquire`/`release`) and the tier-1 sandbox seam (§0.2 item 7) are removed;
 > §2/§4/§7/§8 describe the fleet model.
+>
+> **(2026-09-01) The composer's destination is gated on having a mesh, not on a host being free.**
+> Supersedes the rule stated in the 2026-07-13 entry above. `showsMeshSelector` delegated to
+> `AppStore.meshDispatchPossible`, which answers the narrow "would a dispatch land on a host this
+> instant?" — it demands a *connected* peer that has already published a presence card carrying
+> this exact repository. With cloud runners shipping dark on every release channel
+> (`RunnerSettings.isAvailable == false`, see `AppCloudRunnersHiddenAtLaunch`) that was the only
+> surviving arm, so the Here/Hydrangea control simply vanished for users who *do* have a mesh.
+> Visibility now uses `AppStore.meshDispatchOfferable(for:)` — true whenever any paired device can
+> own sessions (`PeerKind.canOwnSessions`, so a lone paired iPhone doesn't count, and a genuine
+> single-Mac setup still sees no control). `meshDispatchPossible` now decides only whether the
+> **Hydrangea row is selectable**: peers that are joined but offline/busy keep the control visible
+> with that row **greyed out** and a caption saying why, so the mesh stays legible without offering
+> a choice that wouldn't start anything. The menu is built from Buttons rather than a `Picker`
+> because only a Button renders reliably as disabled inside a macOS menu. The send path still gates
+> on the offer predicate, so a pick made while a host was free and sent after the mesh emptied
+> **parks the dispatch durably** (`queue.json`, drained by `retryQueuedMeshDispatches`, cancellable
+> from the pending row) rather than silently running it on this Mac. Pinned by
+> `Tests/NucleicCoreTests/AppStoreMeshDispatchOfferTests.swift`.
 
 ## 0. Status
 

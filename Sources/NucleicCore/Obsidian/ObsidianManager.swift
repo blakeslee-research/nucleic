@@ -157,10 +157,11 @@ public actor ObsidianManager {
             log("Vault discovery failed: \(error.localizedDescription)")
         }
         do {
-            let version = try await cli.run(ObsidianCLIInvocation("version"))
+            let version = try await cli.run(cliInvocation(
+                "version", vaultID: selectedVaultID(nil)))
                 .stdout.trimmingCharacters(in: .whitespacesAndNewlines)
             do {
-                let health = try await cli.bridge(ObsidianCLIInvocation(
+                let health = try await cli.bridge(cliInvocation(
                     "nucleic:health", vaultID: selectedVaultID(nil)))
                 let bridgeVersion = health["bridgeVersion"]?.stringValue
                     ?? health["version"]?.stringValue
@@ -247,7 +248,7 @@ public actor ObsidianManager {
             // rather than into the bridge is what stops each one from failing as an invalid kind.
             if state.capabilityTier == .bridge, Self.bridgeListKinds.contains(request.kind) {
                 do {
-                    return .result(try await cli.bridge(ObsidianCLIInvocation(
+                    return .result(try await cli.bridge(cliInvocation(
                         "nucleic:list", vaultID: vaultID,
                         flags: compactFlags([
                             "kind": request.kind.rawValue, "path": request.path,
@@ -260,7 +261,7 @@ public actor ObsidianManager {
                     return .denied(message:
                         "Listing \(request.kind.rawValue) requires Obsidian running with its CLI available.")
                 }
-                return .result(try await runBuiltin(ObsidianCLIInvocation(
+                return .result(try await runBuiltin(cliInvocation(
                     request.kind == .plugins ? "plugins" : "commands", vaultID: vaultID)))
             }
             let files = try await vaultFiles(vaultID).list(path: request.path, recursive: request.recursive) {
@@ -282,7 +283,7 @@ public actor ObsidianManager {
         do {
             if state.capabilityTier == .bridge {
                 do {
-                    return .result(try await cli.bridge(ObsidianCLIInvocation(
+                    return .result(try await cli.bridge(cliInvocation(
                         "nucleic:note:get", vaultID: vaultID, flags: ["path": request.path])))
                 } catch where isUnsupported(error) {}
             }
@@ -297,7 +298,7 @@ public actor ObsidianManager {
         do {
             if state.capabilityTier == .bridge {
                 do {
-                    return .result(try await cli.bridge(ObsidianCLIInvocation(
+                    return .result(try await cli.bridge(cliInvocation(
                         "nucleic:search", vaultID: vaultID,
                         flags: compactFlags([
                             "query": request.query, "mode": request.mode.rawValue,
@@ -314,7 +315,7 @@ public actor ObsidianManager {
             }
             if state.capabilityTier == .bridge || state.capabilityTier == .builtinCLI {
                 do {
-                    return .result(try await runBuiltin(ObsidianCLIInvocation(
+                    return .result(try await runBuiltin(cliInvocation(
                         "search", vaultID: vaultID,
                         flags: compactFlags(["query": request.query, "path": request.path,
                                              "limit": String(request.limit)]))))
@@ -337,7 +338,7 @@ public actor ObsidianManager {
         do {
             if state.capabilityTier == .bridge {
                 do {
-                    return .result(try await cli.bridge(ObsidianCLIInvocation(
+                    return .result(try await cli.bridge(cliInvocation(
                         "nucleic:graph", vaultID: vaultID,
                         flags: compactFlags(["kind": request.kind.rawValue, "path": request.path]))))
                 } catch where isUnsupported(error) {}
@@ -348,7 +349,7 @@ public actor ObsidianManager {
             guard state.capabilityTier == .bridge || state.capabilityTier == .builtinCLI else {
                 return .denied(message: "Graph queries require Obsidian running with its CLI available.")
             }
-            return .result(try await runBuiltin(ObsidianCLIInvocation(
+            return .result(try await runBuiltin(cliInvocation(
                 request.kind.rawValue, vaultID: vaultID,
                 flags: compactFlags(["path": request.path]))))
         } catch { return graphFailure(error) }
@@ -384,18 +385,18 @@ public actor ObsidianManager {
                 guard request.mode == .append || request.mode == .prepend else {
                     return .denied(message: "Built-in daily-note writes support append or prepend.")
                 }
-                return .ran(try await runBuiltin(ObsidianCLIInvocation(
+                return .ran(try await runBuiltin(cliInvocation(
                     "daily:\(request.mode.rawValue)", vaultID: vaultID,
                     flags: ["content": request.content])))
             }
             if let template = request.template {
-                return .ran(try await runBuiltin(ObsidianCLIInvocation(
+                return .ran(try await runBuiltin(cliInvocation(
                     "template:insert", vaultID: vaultID,
                     flags: ["name": template, "path": request.path])))
             }
             if state.capabilityTier == .bridge {
                 do {
-                    return .ran(try await cli.bridge(ObsidianCLIInvocation(
+                    return .ran(try await cli.bridge(cliInvocation(
                         "nucleic:note:put", vaultID: vaultID,
                         flags: compactFlags([
                             "path": request.path, "content": request.content,
@@ -421,7 +422,7 @@ public actor ObsidianManager {
             return .failed(message: Self.patchShapeMessage)
         }
         do {
-            return .ran(try await cli.bridge(ObsidianCLIInvocation(
+            return .ran(try await cli.bridge(cliInvocation(
                 "nucleic:note:patch", vaultID: vaultID,
                 flags: compactFlags([
                     "path": request.path, "op": patch.op, "target": patch.target,
@@ -457,7 +458,7 @@ public actor ObsidianManager {
         do {
             // The source is `path`, not `from`: `nucleic:note:move` requires `path` and never read
             // a `from` flag, so this call could not succeed until the name matched.
-            return .ran(try await cli.bridge(ObsidianCLIInvocation(
+            return .ran(try await cli.bridge(cliInvocation(
                 "nucleic:note:move", vaultID: vaultID,
                 flags: compactFlags([
                     "path": request.from, "to": request.to,
@@ -472,7 +473,7 @@ public actor ObsidianManager {
         do {
             if state.capabilityTier == .bridge {
                 do {
-                    return .ran(try await cli.bridge(ObsidianCLIInvocation(
+                    return .ran(try await cli.bridge(cliInvocation(
                         "nucleic:note:delete", vaultID: vaultID,
                         flags: compactFlags([
                             "path": request.path, "permanent": String(request.permanent),
@@ -494,7 +495,7 @@ public actor ObsidianManager {
         guard let vaultID = selectedVaultID(request.vaultID) else { return .denied(message: noVaultMessage) }
         if state.capabilityTier == .bridge || state.capabilityTier == .builtinCLI {
             do {
-                return .ran(try await runBuiltin(ObsidianCLIInvocation(
+                return .ran(try await runBuiltin(cliInvocation(
                     "open", vaultID: vaultID,
                     flags: compactFlags(["path": request.path, "newLeaf": String(request.newLeaf)]))))
             } catch { /* URI is the final UI-only fallback. */ }
@@ -520,7 +521,7 @@ public actor ObsidianManager {
                 do {
                     // `nucleic:command` requires exactly one of `list` or `id` and has no `action`
                     // flag at all, so send whichever one the action means and omit the other.
-                    return .ran(try await cli.bridge(ObsidianCLIInvocation(
+                    return .ran(try await cli.bridge(cliInvocation(
                         "nucleic:command", vaultID: vaultID,
                         flags: request.action == .list
                             ? ["list": "true"]
@@ -532,10 +533,10 @@ public actor ObsidianManager {
             }
             switch request.action {
             case .list:
-                return .ran(try await runBuiltin(ObsidianCLIInvocation("commands", vaultID: vaultID)))
+                return .ran(try await runBuiltin(cliInvocation("commands", vaultID: vaultID)))
             case .execute:
                 guard let id = request.id else { return .failed(message: "Command id is required.") }
-                return .ran(try await runBuiltin(ObsidianCLIInvocation(
+                return .ran(try await runBuiltin(cliInvocation(
                     "command", vaultID: vaultID, flags: ["id": id])))
             }
         } catch { return commandFailure(error) }
@@ -555,13 +556,13 @@ public actor ObsidianManager {
                 }
                 guard let id = request.id else { return .failed(message: "Plugin id is required.") }
                 if request.action == .settingsGet {
-                    return .ran(try await cli.bridge(ObsidianCLIInvocation(
+                    return .ran(try await cli.bridge(cliInvocation(
                         "nucleic:plugins", vaultID: vaultID, flags: ["settingsGet": id])))
                 }
                 guard let value = request.value else {
                     return .failed(message: "value is required for the settingsSet action.")
                 }
-                return .ran(try await cli.bridge(ObsidianCLIInvocation(
+                return .ran(try await cli.bridge(cliInvocation(
                     "nucleic:plugins", vaultID: vaultID,
                     flags: [
                         "settingsSet": id,
@@ -576,20 +577,20 @@ public actor ObsidianManager {
             let invocation: ObsidianCLIInvocation
             switch request.action {
             case .list:
-                invocation = ObsidianCLIInvocation("plugins", vaultID: vaultID)
+                invocation = cliInvocation("plugins", vaultID: vaultID)
             case .restrict:
                 guard let restricted = request.restricted else {
                     return .failed(message: "restricted is required for the restrict action.")
                 }
-                invocation = ObsidianCLIInvocation(
+                invocation = cliInvocation(
                     "plugins:restrict", vaultID: vaultID, positional: [restricted ? "on" : "off"])
             case .enable, .disable, .uninstall, .reload:
                 guard let id = request.id else { return .failed(message: "Plugin id is required.") }
-                invocation = ObsidianCLIInvocation(
+                invocation = cliInvocation(
                     "plugin:\(request.action.rawValue)", vaultID: vaultID, flags: ["id": id])
             case .install:
                 guard let id = request.id else { return .failed(message: "Plugin id is required.") }
-                invocation = ObsidianCLIInvocation(
+                invocation = cliInvocation(
                     "plugin:install", vaultID: vaultID,
                     positional: request.restricted == false ? [] : ["enable"],
                     flags: compactFlags(["id": id, "version": request.version]))
@@ -608,7 +609,7 @@ public actor ObsidianManager {
         vaultID: String, id: String, setting: String?, value: JSONValue
     ) async throws -> JSONValue {
         guard let setting else { return value }
-        let current = try await cli.bridge(ObsidianCLIInvocation(
+        let current = try await cli.bridge(cliInvocation(
             "nucleic:plugins", vaultID: vaultID, flags: ["settingsGet": id]))
         var document = current.objectValue ?? [:]
         document[setting] = value
@@ -631,7 +632,7 @@ public actor ObsidianManager {
         while !Task.isCancelled, started, state.capabilityTier == .bridge {
             do {
                 let info = try ObsidianEventHubInfo.decode(try await cli.bridge(
-                    ObsidianCLIInvocation("nucleic:events:info", vaultID: vaultID)))
+                    cliInvocation("nucleic:events:info", vaultID: vaultID)))
                 if let decision = eventTracker.observeBootID(info.bootID),
                    case .resyncRequired(let event) = decision { emit(event) }
                 let connection = try await eventConnector.connect(info: info)
@@ -661,7 +662,7 @@ public actor ObsidianManager {
         case .resyncRequired(let event): emit(event)
         case .replay(let since):
             do {
-                let replay = try await cli.bridge(ObsidianCLIInvocation(
+                let replay = try await cli.bridge(cliInvocation(
                     "nucleic:events:replay", vaultID: vaultID, flags: ["since": String(since)]))
                 let events = try Self.decodeReplay(replay).sorted { $0.seq < $1.seq }
                 var expected = since + 1
@@ -740,6 +741,20 @@ public actor ObsidianManager {
         let store = try ObsidianVaultFiles(rootURL: URL(fileURLWithPath: vault.path))
         fileStores[id] = store
         return store
+    }
+
+    /// Translate Nucleic's stable registry identity into an exact CLI target. Obsidian's
+    /// documented cwd targeting accepts a vault path directly, whereas its `vault=<id>` selector
+    /// does not reliably accept the opaque keys from `obsidian.json` across every verb.
+    private func cliInvocation(
+        _ verb: String, vaultID: String? = nil, positional: [String] = [],
+        flags: [String: String] = [:]
+    ) -> ObsidianCLIInvocation {
+        let path = vaultID.flatMap { id in
+            discoveredVaults.first(where: { $0.id == id })?.path
+        }
+        return ObsidianCLIInvocation(
+            verb, workingDirectory: path, positional: positional, flags: flags)
     }
 
     private func runBuiltin(_ invocation: ObsidianCLIInvocation) async throws -> JSONValue {

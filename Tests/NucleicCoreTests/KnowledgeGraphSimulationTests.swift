@@ -224,7 +224,13 @@ struct KnowledgeGraphSimulationTests {
     }
 
     /// An observation added to an existing entity resizes its badge but must not move the graph.
-    @Test func aCountChangeDoesNotRelayout() {
+    ///
+    /// A bigger badge can be touching a neighbor it used to clear, so the layout is allowed to go
+    /// looking — settling for the badge the entity has *now* is the whole point of sizing the
+    /// physics from the observation count. What it may not do is take the chance to relayout: the
+    /// poll comes round every two seconds, and a picture that rearranged itself each time an
+    /// observation landed would be unreadable to anyone actually recording something.
+    @Test func aCountChangeDoesNotRelayout() throws {
         var sim = settled(sample())
         let before = sim.positions
         let grown = snapshot(
@@ -235,8 +241,15 @@ struct KnowledgeGraphSimulationTests {
             },
             sample().edges)
         sim.sync(with: grown, seed: KnowledgeGraphLayout.positions(for: grown))
-        #expect(sim.positions == before)
-        #expect(sim.isSettled)
+        #expect(sim.positions == before, "the poll itself moved something")
+        for _ in 0..<600 { sim.step(1.0 / 60) }
+        #expect(sim.isSettled, "the layout never came back to rest after a count changed")
+        for (name, point) in sim.positions {
+            let was = try #require(before[name])
+            #expect(
+                distance(point, was) < 0.05,
+                "\(name) travelled because an unrelated entity grew an observation")
+        }
     }
 
     /// A new entity keeps everyone else where they were and reheats so the neighborhood makes room.
@@ -286,7 +299,139 @@ struct KnowledgeGraphSimulationTests {
         }
     }
 
+    // MARK: - Room
+
+    /// A graph the size a real project reaches: one big well-connected component, a few small ones,
+    /// and a loose remainder. Built by index rather than at random, so it is the same graph on every
+    /// run and a failure here can be reproduced.
+    private func large(_ count: Int = 120) -> KnowledgeGraphSnapshot {
+        var nodes: [KnowledgeGraphSnapshot.Node] = []
+        var edges: [KnowledgeGraphSnapshot.Edge] = []
+        let connected = count * 3 / 4
+        for i in 0..<count {
+            nodes.append(node("n\(i)", type: i % 2 == 0 ? "component" : "gotcha", observations: 1 + i % 17))
+        }
+        for i in 1..<connected {
+            // A tree, plus a chord every few nodes: a graph with cycles, which is what makes a
+            // component hard to lay out rather than merely large.
+            edges.append(edge("n\(i / 3)", "n\(i)"))
+            if i % 7 == 0 { edges.append(edge("n\(i)", "n\(i / 11)", "leans_on")) }
+        }
+        return snapshot(nodes, edges)
+    }
+
+    /// The property the whole layout exists for: two badges never cover each other, whatever the
+    /// graph. Checked on a graph big enough that the picture is fitted to the frame at a scale where
+    /// spacing has to be *earned* — the failure this replaced put three quarters of the nodes into a
+    /// central knot where thousands of pairs overlapped.
+    @Test func noTwoNodesOverlap() throws {
+        let sim = settled(large(), seconds: 20)
+        let positions = sim.positions
+        for (name, point) in positions {
+            let radius = try #require(sim.radius(of: name))
+            for (other, otherPoint) in positions where other < name {
+                let otherRadius = try #require(sim.radius(of: other))
+                #expect(
+                    distance(point, otherPoint) > radius + otherRadius,
+                    "\(name) and \(other) overlap")
+            }
+        }
+    }
+
+    /// Settling is not allowed to freeze an overlap in place. The forces cool on a schedule and each
+    /// frame only resolves part of an overlap, so a layout that called itself finished the moment
+    /// its forces faded would leave whatever interpenetration happened to be left at that instant —
+    /// which is exactly the overlap a reader would be looking at.
+    @Test func nothingOverlapsOnceItCallsItselfSettled() throws {
+        var sim = KnowledgeGraphSimulation()
+        let snapshot = large(80)
+        sim.sync(with: snapshot, seed: KnowledgeGraphLayout.positions(for: snapshot))
+        var frames = 0
+        while !sim.isSettled && frames < 3600 {
+            sim.step(1.0 / 60)
+            frames += 1
+        }
+        #expect(sim.isSettled, "the layout never came to rest")
+        let positions = sim.positions
+        for (name, point) in positions {
+            let radius = try #require(sim.radius(of: name))
+            for (other, otherPoint) in positions where other < name {
+                let otherRadius = try #require(sim.radius(of: other))
+                #expect(distance(point, otherPoint) > radius + otherRadius)
+            }
+        }
+    }
+
+    /// A relation must not pull its ends into each other. The rest length is measured in the two
+    /// nodes' own sizes, so the better connected a graph is the *more* room it takes — where a
+    /// single rest length shared by the whole graph meant every one of a project's relations was
+    /// actively pulling a pair of badges into overlap.
+    @Test func aRelationRestsFurtherApartThanItsEndsAreWide() throws {
+        let snapshot = large()
+        let sim = settled(snapshot, seconds: 20)
+        for edge in snapshot.edges {
+            let from = try #require(sim.position(of: edge.from))
+            let to = try #require(sim.position(of: edge.to))
+            let room = try #require(sim.radius(of: edge.from))
+                + #require(sim.radius(of: edge.to))
+            #expect(distance(from, to) > room, "\(edge.from) → \(edge.to) rests inside its own ends")
+        }
+    }
+
+    /// Density has to be roughly even across the picture, because the view *fits* whatever extent it
+    /// finds into the window: a layout that peaks in the middle spends the frame twice over, crushing
+    /// the middle into a knot while the rim sits empty. Uniform density would put about a ninth of
+    /// the nodes inside the inner third of the radius; the knot this replaced put three quarters
+    /// there.
+    @Test func theGraphSpreadsThroughTheFrameInsteadOfKnotting() {
+        let positions = settled(large(), seconds: 20).positions
+        let radii = positions.values.map(\.radius)
+        let extent = radii.max() ?? 1
+        let inner = radii.filter { $0 < extent / 3 }.count
+        #expect(
+            Double(inner) / Double(radii.count) < 0.3,
+            "\(inner) of \(radii.count) nodes are packed into the inner third of the picture")
+    }
+
+    /// An entity with more recorded about it is drawn bigger, so it has to be *given* more room —
+    /// otherwise the canvas draws a badge over a neighbor the layout thought it had cleared.
+    @Test func aWellDocumentedEntityClaimsMoreRoom() throws {
+        var sim = KnowledgeGraphSimulation()
+        sim.sync(with: snapshot([node("Small", observations: 1), node("Big", observations: 40)]))
+        #expect(try #require(sim.radius(of: "Big")) > #require(sim.radius(of: "Small")))
+    }
+
+    /// A graph of one shape and size settles at about the same extent as any other, so the ratio the
+    /// reader actually sees — node size against picture size — is this layout's to set rather than a
+    /// side effect of how much the project happens to have recorded.
+    @Test func theExtentDoesNotDependOnHowMuchIsRecorded() {
+        let spare = large()
+        let verbose = snapshot(
+            spare.nodes.map {
+                node($0.name, type: $0.type, observations: 40, relations: $0.relationCount)
+            }, spare.edges)
+        let extent = { (s: KnowledgeGraphSimulation) in s.positions.values.map(\.radius).max() ?? 0 }
+        let one = extent(settled(spare, seconds: 20)), other = extent(settled(verbose, seconds: 20))
+        #expect(abs(one - other) < 0.35 * max(one, other), "\(one) vs \(other)")
+    }
+
     // MARK: - Dragging
+
+    /// Dropping a node into a crowd has to push the crowd aside. Separation is a constraint rather
+    /// than a force precisely so that nothing — including the reader — can trade it away.
+    @Test func aNodeDroppedIntoACrowdPushesItAside() throws {
+        var sim = settled(large(60), seconds: 20)
+        let crowd = try #require(sim.position(of: "n20"))
+        sim.pin("n59", at: crowd)
+        for _ in 0..<(20 * 60) { sim.step(1.0 / 60) }
+        let dropped = try #require(sim.position(of: "n59"))
+        let radius = try #require(sim.radius(of: "n59"))
+        for (name, point) in sim.positions where name != "n59" {
+            #expect(
+                try distance(dropped, point) > radius + #require(sim.radius(of: name)),
+                "\(name) was left underneath the node dropped on it")
+        }
+    }
 
     @Test func aPinnedNodeStaysWhereItWasPut() throws {
         var sim = settled(sample())

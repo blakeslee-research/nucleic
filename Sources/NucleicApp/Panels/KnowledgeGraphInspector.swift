@@ -123,15 +123,26 @@ struct KnowledgeGraphInspector: View {
                 TextField("Type", text: $typeDraft)
                     .textFieldStyle(.roundedBorder)
                 Menu {
-                    ForEach(knownTypes, id: \.self) { type in
-                        Button(KnowledgeGraphStyle.typeLabel(type)) { typeDraft = type }
+                    let options = KnowledgeEntityTypeMenu.options(existing: knownTypes)
+                    if !options.used.isEmpty {
+                        Section("Used in this graph") {
+                            ForEach(options.used, id: \.self) { type in
+                                Button(KnowledgeGraphStyle.typeLabel(type)) { typeDraft = type }
+                            }
+                        }
+                    }
+                    if !options.suggested.isEmpty {
+                        Section("Suggested") {
+                            ForEach(options.suggested, id: \.self) { type in
+                                Button(KnowledgeGraphStyle.typeLabel(type)) { typeDraft = type }
+                            }
+                        }
                     }
                 } label: {
                     Image(systemName: "chevron.down")
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
-                .disabled(knownTypes.isEmpty)
                 Button("Set Type") {
                     let target = typeDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                     Task {
@@ -629,17 +640,28 @@ struct KnowledgeGraphNewEntitySheet: View {
             Form {
                 TextField("Name", text: $name)
                 HStack(spacing: 6) {
-                    TextField("Type (component, decision, convention…)", text: $type)
+                    TextField("Type (feature, component, decision…)", text: $type)
                     Menu {
-                        ForEach(model.snapshot.types, id: \.self) { existing in
-                            Button(KnowledgeGraphStyle.typeLabel(existing)) { type = existing }
+                        let options = KnowledgeEntityTypeMenu.options(existing: model.snapshot.types)
+                        if !options.used.isEmpty {
+                            Section("Used in this graph") {
+                                ForEach(options.used, id: \.self) { existing in
+                                    Button(KnowledgeGraphStyle.typeLabel(existing)) { type = existing }
+                                }
+                            }
+                        }
+                        if !options.suggested.isEmpty {
+                            Section("Suggested") {
+                                ForEach(options.suggested, id: \.self) { suggested in
+                                    Button(KnowledgeGraphStyle.typeLabel(suggested)) { type = suggested }
+                                }
+                            }
                         }
                     } label: {
                         Image(systemName: "chevron.down")
                     }
                     .menuStyle(.borderlessButton)
                     .fixedSize()
-                    .disabled(model.snapshot.types.isEmpty)
                 }
                 TextField("First observation (optional)", text: $observation, axis: .vertical)
                     .lineLimit(2...5)

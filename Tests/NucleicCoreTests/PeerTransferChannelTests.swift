@@ -55,7 +55,7 @@ import NucleicProtocol
         ) async -> HydrangeaLockDecisionMsg.Outcome { .cancelled }
         func hydrangeaLockRelease(
             _ request: HydrangeaLockRequest, from deviceID: String
-        ) async {}
+        ) async -> Bool { false }
         func broadcasts() -> AsyncStream<HostBroadcast> { AsyncStream { _ in } }
 
         func receiveTransferOffer(_ offer: TransferOffer, from deviceID: String) async -> [HostMsg] {

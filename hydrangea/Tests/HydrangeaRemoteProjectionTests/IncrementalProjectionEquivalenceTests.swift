@@ -31,7 +31,7 @@ import HydrangeaProtocol
 
         func started(cwd: String = "/repo/wt") {
             add(.sessionStarted(SessionStarted(
-                backendSessionID: "native", model: "claude-fable-5", cwd: cwd, toolNames: [])))
+                backendSessionID: "native", model: "claude-fable-5-1", cwd: cwd, toolNames: [])))
         }
         func user(_ id: String, _ text: String) {
             add(.userText(TextChunk(messageID: id, text: text, isPartial: false)))

@@ -44,16 +44,51 @@ struct MeshUnifiedSidebarTests {
 
     private func peer(
         _ deviceID: String = "peer-A", label: String = "Studio",
-        sessions: [WireSessionSummary] = [], projects: [WireProject] = []
+        sessions: [WireSessionSummary] = [], projects: [WireProject] = [],
+        activity: [ActivityDay] = []
     ) -> PeerClient.PeerPresence {
         PeerClient.PeerPresence(
             deviceID: deviceID, label: label, connected: true,
             sessions: sessions,
-            dashboard: projects.isEmpty ? nil : DashboardSnapshot(
+            dashboard: projects.isEmpty && activity.isEmpty ? nil : DashboardSnapshot(
                 counts: DashboardCounts(
                     projects: projects.count, chats: sessions.count, activeChats: 0,
                     messages: 0, activeDays: 0, tokens: 0),
-                activity: [], projects: projects, todos: []))
+                activity: activity, projects: projects, todos: []))
+    }
+
+    @Test func homeActivityAndUsageFoldAcrossConnectedDevices() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let calendar = Calendar.current
+        let firstDay = calendar.startOfDay(for: t0)
+        let secondDay = try #require(calendar.date(byAdding: .day, value: 1, to: firstDay))
+
+        store.setMeshPeersForTesting([
+            peer("peer-A", activity: [
+                ActivityDay(day: firstDay, count: 2, tokens: 120),
+            ]),
+            peer("peer-B", activity: [
+                ActivityDay(day: firstDay, count: 3, tokens: 80),
+                ActivityDay(day: secondDay, count: 1, tokens: 40),
+            ]),
+        ])
+
+        #expect(store.meshActivityByDay[firstDay] == 5)
+        #expect(store.meshActivityByDay[secondDay] == 1)
+        #expect(store.meshTokensByDay[firstDay] == 200)
+        #expect(store.meshTokensByDay[secondDay] == 40)
+        #expect(store.meshDashboard.activeDays == 2)
+
+        // A peer leaving removes its contribution from the cross-device Home projection.
+        store.setMeshPeersForTesting([
+            peer("peer-A", activity: [ActivityDay(day: firstDay, count: 2, tokens: 120)]),
+        ])
+        #expect(store.meshActivityByDay[firstDay] == 2)
+        #expect(store.meshActivityByDay[secondDay] == nil)
+        #expect(store.meshTokensByDay[firstDay] == 120)
+        #expect(store.meshDashboard.activeDays == 1)
     }
 
     // MARK: Wire → local summary mapping
@@ -430,6 +465,73 @@ struct MeshUnifiedSidebarTests {
         let rows = store.summaries(for: bravo)
         #expect(rows.map(\.id.rawValue) == ["s-moved"])
         #expect(rows.first?.foldedHostLabel == "Cloud")
+    }
+
+    /// A peer Mac's project carries everything its owner's new-chat composer reads off a local
+    /// one, so the composer presents identically on either surface: the nvrsion flag (which
+    /// replaces the branch/worktree controls rather than showing them inert), the sandbox flag
+    /// behind the shield badge, the default branch, and the branch names for the base picker.
+    @Test func aPeerProjectCarriesTheComposersInputs() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+
+        store.setMeshPeersForTesting([peer(
+            sessions: [wireSession("s-1", project: "remote-p1", projectName: "alpha")],
+            projects: [WireProject(
+                id: ProjectID(rawValue: "remote-p1"), name: "alpha", defaultBranch: "dev",
+                sessionCount: 1, activeCount: 1, isNucleicControlled: true,
+                nvrsionActive: true, sandboxed: true, branches: ["dev", "main", "wip"])])])
+
+        for alpha in [
+            try #require(store.sidebarProjects.first { $0.name == "alpha" }),
+            try #require(store.projectSummary(ProjectID(rawValue: "remote-p1"))),
+        ] {
+            #expect(alpha.isRemote)
+            #expect(alpha.nvrsionActive)
+            #expect(alpha.sandboxed)
+            #expect(alpha.defaultBranch == "dev")
+            #expect(alpha.branches == ["dev", "main", "wip"])
+        }
+
+        // A host that predates the fields publishes none of them. The composer then falls back to
+        // the picker holding the default branch alone — the old behaviour, not an empty one.
+        store.setMeshPeersForTesting([peer(
+            sessions: [wireSession("s-1", project: "remote-p1", projectName: "alpha")],
+            projects: [WireProject(
+                id: ProjectID(rawValue: "remote-p1"), name: "alpha", defaultBranch: "main",
+                sessionCount: 1, activeCount: 1)])])
+        let legacy = try #require(store.sidebarProjects.first { $0.name == "alpha" })
+        #expect(!legacy.nvrsionActive)
+        #expect(!legacy.sandboxed)
+        #expect(legacy.branches.isEmpty)
+        #expect(legacy.defaultBranch == "main")
+    }
+
+    /// The other half of the same contract: this Mac publishes those inputs for its own projects,
+    /// so a peer's composer can read them. The branch names come off a throttled cache rather than
+    /// a `git` read on the push path — the snapshot is rebuilt on every Home-touching mutation —
+    /// so they arrive on the refresh that follows the first snapshot rather than within it.
+    @Test func theOwnerPublishesItsComposerInputsOnTheDashboard() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let project = try #require(
+            await store.addProject(name: "alpha", rootPath: repo.root, defaultBranch: "main"))
+
+        var row = try #require((await store.dashboardSnapshot()).projects.first)
+        #expect(row.id == project.id)
+        #expect(!row.nvrsionActive)
+        #expect(!row.sandboxed)
+
+        // The first snapshot only *schedules* the branch read; poll for the warmed cache rather
+        // than assuming a turn count.
+        for _ in 0..<200 where row.branches.isEmpty {
+            try await Task.sleep(for: .milliseconds(10))
+            row = try #require((await store.dashboardSnapshot()).projects.first)
+        }
+        #expect(row.branches.contains(project.defaultBranch.value))
+        #expect(row.branches.count <= AppStore.dashboardBranchLimit)
     }
 
     // MARK: One project per repo, whatever device it's on

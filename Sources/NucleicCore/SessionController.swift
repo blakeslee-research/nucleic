@@ -273,6 +273,17 @@ public actor SessionController {
     /// view before attaching the live `subscribe()` stream (RUNTIME §6.2).
     public func transcriptSoFar() -> [AgentEvent] { history }
 
+    /// The latest turn's grounded signal, derived **inside** the actor.
+    ///
+    /// Exists so a caller that only wants the turn never has to hold the transcript array. A
+    /// caller that does — `classifyDisposition` held one across the seconds-long on-device
+    /// classification — keeps a second reference to `history`'s buffer alive, so every
+    /// `history.append` during that window sees a non-unique buffer and copies the entire
+    /// transcript (`swift_arrayInitWithCopy`) instead of appending in place: O(n) per ingested
+    /// event, quadratic across a turn, on the main actor. Computing here keeps the borrow
+    /// synchronous, so the buffer is uniquely referenced again the moment this returns.
+    public func lastTurnSoFar() -> HeuristicSummary.Turn { HeuristicSummary.lastTurn(history) }
+
     /// A live fan-out of canonical events. Multiple subscribers are independent;
     /// each gets every event appended after it subscribes.
     ///
@@ -2837,7 +2848,7 @@ public actor SessionController {
 
     /// Clear the sticky autoship-failure marker because the user opened the chat and so
     /// saw the failure note in the transcript — the sidebar's "needs attention" icon has
-    /// served its purpose. Like `setUnseenCompletion`, this is a view-state change and
+    /// served its purpose. Like `reconcileCompletionVisibility`, this is a view-state change and
     /// deliberately does not bump `updatedAt`, so seeing the error must not reorder the
     /// sidebar. Leaves `autoShip` off (the user must re-enable explicitly). A no-op when
     /// the marker isn't set.
@@ -2869,14 +2880,26 @@ public actor SessionController {
         try? await metadataStore?.saveSession(session)
     }
 
-    /// Mark (or clear) the "completed but not yet opened" flag that drives the sidebar's
-    /// unread dot. Set by the store when a turn completes off-screen; cleared on open.
-    public func setUnseenCompletion(_ unseen: Bool) async {
-        guard session.unseenCompletion != unseen else { return }
+    /// Reconcile the current completion's visibility state. An off-screen completion stays
+    /// unseen with no acknowledgement timestamp for as long as necessary. Once the completed
+    /// chat is open, its unread cue clears and its sidebar-fold grace period starts. Starting a
+    /// new turn clears the old completion's timestamp so a later completion gets a fresh cycle.
+    ///
+    /// Returns whether either persisted view-state field changed.
+    @discardableResult
+    public func reconcileCompletionVisibility(isCompleted: Bool, unseen: Bool) async -> Bool {
+        let acknowledgedAt = isCompleted && !unseen
+            ? (session.completionAcknowledgedAt ?? now())
+            : nil
+        guard session.unseenCompletion != unseen
+                || session.completionAcknowledgedAt != acknowledgedAt
+        else { return false }
         session.unseenCompletion = unseen
+        session.completionAcknowledgedAt = acknowledgedAt
         // Deliberately does not bump `updatedAt`: an unread marker is a view-state
         // change, and opening a chat to clear it must not reorder the sidebar.
         try? await metadataStore?.saveSession(session)
+        return true
     }
 
     public func setFavorite(_ favorite: Bool) async {

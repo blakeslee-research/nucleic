@@ -3,16 +3,19 @@ import NucleicProtocol
 
 public struct ObsidianCLIInvocation: Sendable, Equatable {
     public let verb: String
-    public let vaultID: String?
+    /// Exact selected-vault path. Obsidian's CLI resolves the current vault from cwd, which is
+    /// both unambiguous and compatible with the opaque registry IDs Nucleic persists. Those
+    /// registry IDs are not reliable `vault=` selectors across built-in and plugin verbs.
+    public let workingDirectory: String?
     public let positional: [String]
     public let flags: [String: String]
 
     public init(
-        _ verb: String, vaultID: String? = nil, positional: [String] = [],
+        _ verb: String, workingDirectory: String? = nil, positional: [String] = [],
         flags: [String: String] = [:]
     ) {
         self.verb = verb
-        self.vaultID = vaultID
+        self.workingDirectory = workingDirectory
         self.positional = positional
         self.flags = flags
     }
@@ -20,7 +23,6 @@ public struct ObsidianCLIInvocation: Sendable, Equatable {
     /// Every argument is a distinct argv element. No shell parsing ever occurs.
     public var arguments: [String] {
         var result = [verb]
-        if let vaultID { result.append("vault=\(vaultID)") }
         result.append(contentsOf: positional)
         result.append(contentsOf: flags.keys.sorted().map { "\($0)=\(flags[$0]!)" })
         return result
@@ -82,7 +84,8 @@ public actor ObsidianCLI: ObsidianCLITransport {
         let handle: any ProcessHandle
         do {
             handle = try await processHost.launch(ProcessSpec(
-                executable: target.path, args: args, cwd: NSHomeDirectory(), stdinMode: .closed))
+                executable: target.path, args: args,
+                cwd: invocation.workingDirectory ?? NSHomeDirectory(), stdinMode: .closed))
         } catch {
             throw ObsidianError.binaryMissing(target.path)
         }
@@ -141,6 +144,18 @@ public actor ObsidianCLI: ObsidianCLITransport {
     }
 
     private func resolveExecutable() throws -> (path: String, prefix: [String]) {
+        try Self.resolveExecutable(
+            executableOverride: executableOverride, fileManager: fileManager)
+    }
+
+    /// Resolve the registered shim first, then the binary bundled in Obsidian.app. CLI
+    /// registration is optional for Nucleic: the app bundle is already the authoritative install,
+    /// and launching its helper directly avoids dropping to file access merely because the user
+    /// declined or lost the `/usr/local/bin` symlink.
+    nonisolated static func resolveExecutable(
+        executableOverride: String?, fileManager: FileManager,
+        candidatePaths: [String]? = nil
+    ) throws -> (path: String, prefix: [String]) {
         if let override = executableOverride?.trimmingCharacters(in: .whitespacesAndNewlines),
            !override.isEmpty
         {
@@ -149,11 +164,24 @@ public actor ObsidianCLI: ObsidianCLITransport {
             }
             return (override, [])
         }
-        for path in ["/usr/local/bin/obsidian", "/opt/homebrew/bin/obsidian"]
+        let paths = candidatePaths ?? defaultExecutablePaths(
+            homeDirectory: fileManager.homeDirectoryForCurrentUser)
+        for path in paths
         where fileManager.isExecutableFile(atPath: path) {
             return (path, [])
         }
         return ("/usr/bin/env", ["obsidian"])
+    }
+
+    nonisolated static func defaultExecutablePaths(homeDirectory: URL) -> [String] {
+        [
+            "/usr/local/bin/obsidian",
+            "/opt/homebrew/bin/obsidian",
+            "/Applications/Obsidian.app/Contents/MacOS/obsidian-cli",
+            homeDirectory.appendingPathComponent(
+                "Applications/Obsidian.app/Contents/MacOS/obsidian-cli"
+            ).path,
+        ]
     }
 
     private nonisolated static func collect(

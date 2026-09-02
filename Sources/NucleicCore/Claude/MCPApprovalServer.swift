@@ -3582,9 +3582,9 @@ public actor MCPApprovalServer {
                                 "entity_type": .object([
                                     "type": .string("string"),
                                     "description": .string(
-                                        "Restrict to entities of this type, e.g. \"component\", "
-                                            + "\"decision\", \"convention\". The overview lists the "
-                                            + "types this project actually uses."),
+                                        "Restrict to entities of this type, e.g. \"feature\", "
+                                            + "\"component\", \"decision\", \"convention\". The "
+                                            + "overview lists the types this project actually uses."),
                                 ]),
                                 "path": .object([
                                     "type": .string("string"),
@@ -3640,12 +3640,20 @@ public actor MCPApprovalServer {
                         "description": .string(
                             "Record what you learned about this project in the shared knowledge "
                                 + "graph, so the next session starts where you finished. Store "
-                                + "DURABLE, NON-OBVIOUS knowledge: what a component is and where it "
-                                + "lives, an invariant the code relies on, why a design decision "
-                                + "went the way it did, a gotcha that cost you an hour, a "
-                                + "convention the repo follows. Do NOT store transient task state "
-                                + "(\"fixed the test\"), your todo list, or anything a reader "
-                                + "trivially derives from opening one file. Write observations as "
+                                + "DURABLE, NON-OBVIOUS knowledge: what a feature or component is, "
+                                + "where it lives, an invariant the code relies on, why a design "
+                                + "decision went the way it did, a gotcha that cost you an hour, or "
+                                + "a convention the repo follows. Use a `feature` entity as a living "
+                                + "cross-session record: capture its description and desired outcome, "
+                                + "chosen design and constraints, ordered implementation milestones, "
+                                + "current progress, and remaining or blocked work. Relate components "
+                                + "that deliver it with `implements` edges. Feature progress is "
+                                + "explicitly in scope, but ephemeral per-turn state (\"fixed the "
+                                + "test\") and scratch todo lists are not. When a feature plan or "
+                                + "progress fact changes, update or delete the superseded observation "
+                                + "with `nucleic_knowledge_edit` instead of appending a dated journal. "
+                                + "Do not store anything a reader trivially derives from opening one "
+                                + "file. Write observations as "
                                 + "ATOMIC facts — one claim per string — because a later session "
                                 + "retracts them one at a time. Anchor entities to the "
                                 + "repo-relative files they describe, and link them with typed "
@@ -3691,8 +3699,10 @@ public actor MCPApprovalServer {
                                                 "type": .string("string"),
                                                 "description": .string(
                                                     "Free-form lowercase classifier — "
-                                                        + "\"component\", \"decision\", "
-                                                        + "\"convention\", \"person\". Applied ONLY "
+                                                        + "\"feature\", \"component\", \"decision\", "
+                                                        + "\"convention\", \"person\". Use `feature` "
+                                                        + "for a living description, plan, and "
+                                                        + "implementation-progress record. Applied ONLY "
                                                         + "when the entity is created; it never "
                                                         + "reclassifies an existing entity."),
                                             ]),
@@ -3778,6 +3788,9 @@ public actor MCPApprovalServer {
                                 + "now false, FIX THE OBSERVATION rather than adding a contradicting "
                                 + "one; a graph full of mutually contradictory claims is worse than "
                                 + "no graph, because the next session cannot tell which claim won. "
+                                + "In particular, keep `feature` plan and progress observations "
+                                + "current by updating or deleting superseded state rather than "
+                                + "accumulating a chronological journal. "
                                 + "Observations are addressed by the `id` "
                                 + "`nucleic_knowledge_search`/`_get` handed you, entities by name. "
                                 + "`delete_entity` CASCADES — it takes the entity's observations, "

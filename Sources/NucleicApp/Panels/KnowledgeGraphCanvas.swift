@@ -29,6 +29,11 @@ struct KnowledgeGraphCanvas: View {
 
     /// Base node circle diameter, before the observation-count bump.
     private static let nodeDiameter: CGFloat = 34
+    /// Floor on a badge, whatever the layout's spacing works out to. A graph big enough to push
+    /// against this is one the reader has to zoom into anyway, and a node drawn smaller than this
+    /// stops reading as a node at all — better a row of dots that overlap slightly at the fitted
+    /// zoom than a scatter of specks.
+    private static let minimumBadgeDiameter: CGFloat = 9
     /// How wide a caption may get before it wraps onto another line.
     static let captionWidth: CGFloat = 104
     private static let zoomRange: ClosedRange<CGFloat> = 0.25...6
@@ -232,7 +237,10 @@ struct KnowledgeGraphCanvas: View {
             let center = layout.screenPoint(position)
             let dx = point.x - center.x, dy = point.y - center.y
             let distance = (dx * dx + dy * dy).squareRoot()
-            guard distance <= Self.badgeDiameter(node) / 2 + 3 else { continue }
+            // A generous floor on the target, so a badge the layout has shrunk to a dot in a big
+            // graph is still something a pointer can land on.
+            let target = max(11, badgeDiameter(node, scale: layout.pointsPerUnit) / 2 + 3)
+            guard distance <= target else { continue }
             if best == nil || distance < best!.distance { best = (name, distance) }
         }
         return best?.name
@@ -324,6 +332,7 @@ struct KnowledgeGraphCanvas: View {
             guard let position = points[node.name] else { continue }
             draw(
                 node, at: layout.screenPoint(position), in: context,
+                scale: layout.pointsPerUnit,
                 showsCaption: captioned?.contains(node.name) ?? true)
         }
     }
@@ -361,13 +370,13 @@ struct KnowledgeGraphCanvas: View {
     /// attention without moving anything.
     private func draw(
         _ node: KnowledgeGraphSnapshot.Node, at center: CGPoint, in context: GraphicsContext,
-        showsCaption: Bool
+        scale: CGFloat, showsCaption: Bool
     ) {
         let selected = model.selection == node.name
         let isHovered = hovered == node.name
         let tint = KnowledgeGraphStyle.color(forType: node.type)
         let alpha: Double = model.matchesFilter(node) ? 1 : 0.22
-        let diameter = Self.badgeDiameter(node)
+        let diameter = badgeDiameter(node, scale: scale)
         let circle = CGRect(
             x: center.x - diameter / 2, y: center.y - diameter / 2,
             width: diameter, height: diameter)
@@ -381,14 +390,22 @@ struct KnowledgeGraphCanvas: View {
                     : tint.opacity((isHovered ? 1 : 0.7) * alpha)),
             lineWidth: selected ? 2.5 : (isHovered ? 1.8 : 1))
 
-        context.draw(
-            context.resolve(
-                Text(Image(systemName: KnowledgeGraphStyle.symbol(forType: node.type)))
-                    .font(.system(size: 13))
-                    .foregroundStyle(Color.primary.opacity(alpha))),
-            at: center, anchor: .center)
+        // The glyph rides the badge down, and stops being drawn once it is too small to be a glyph
+        // rather than a smudge — at which point the badge's fill and tint still say what type it is.
+        if diameter >= 15 {
+            context.draw(
+                context.resolve(
+                    Text(Image(systemName: KnowledgeGraphStyle.symbol(forType: node.type)))
+                        .font(.system(size: min(13, diameter * 0.42)))
+                        .foregroundStyle(Color.primary.opacity(alpha))),
+                at: center, anchor: .center)
+        }
 
-        if node.anchorCount > 0 {
+        // The corner marks need a corner to sit in. On a badge shrunk to a dot there isn't one, and
+        // crowding them in would leave a smear that reads as neither mark nor node.
+        let marks = diameter >= 26
+        let markInset = diameter * 0.12 + 1
+        if node.anchorCount > 0, marks {
             // An anchored entity points at files — worth marking, since anchors are where a reader
             // is told to start reading code.
             context.draw(
@@ -396,10 +413,10 @@ struct KnowledgeGraphCanvas: View {
                     Text(Image(systemName: "paperclip"))
                         .font(.system(size: 8, weight: .bold))
                         .foregroundStyle(Color.secondary.opacity(alpha))),
-                at: CGPoint(x: center.x + diameter / 2 - 4, y: center.y - diameter / 2 + 4),
+                at: CGPoint(x: center.x + diameter / 2 - markInset, y: center.y - diameter / 2 + markInset),
                 anchor: .center)
         }
-        if sim.isPinned(node.name) {
+        if sim.isPinned(node.name), marks {
             // Parked by hand: it stays put until released, and saying so is the only way a reader
             // can tell a node they dragged from one the layout happened to settle there.
             context.draw(
@@ -407,7 +424,7 @@ struct KnowledgeGraphCanvas: View {
                     Text(Image(systemName: "pin.fill"))
                         .font(.system(size: 8, weight: .bold))
                         .foregroundStyle(Color.accentColor.opacity(alpha))),
-                at: CGPoint(x: center.x - diameter / 2 + 4, y: center.y - diameter / 2 + 4),
+                at: CGPoint(x: center.x - diameter / 2 + markInset, y: center.y - diameter / 2 + markInset),
                 anchor: .center)
         }
 
@@ -432,14 +449,28 @@ struct KnowledgeGraphCanvas: View {
     }
 
     /// Grows with the observation count, flattened by a square root so a 40-fact entity is bigger
-    /// than a 4-fact one without being ten times the size.
-    private static func badgeDiameter(_ node: KnowledgeGraphSnapshot.Node) -> CGFloat {
-        nodeDiameter + min(16, CGFloat(Double(node.observationCount).squareRoot() * 3.2))
+    /// than a 4-fact one without being ten times the size — but never wider than the room the layout
+    /// set aside for it.
+    ///
+    /// That cap is what makes "no two nodes overlap" a promise about the picture rather than about
+    /// the physics. The layout keeps every pair of nodes at least their two radii apart, in its own
+    /// unit space; `scale` converts one of those radii into points, and a badge drawn inside it
+    /// cannot reach its neighbor whatever the graph looks like or how far the reader has zoomed out.
+    /// Without it the two disagree, and they disagree worst exactly where it matters: a big graph is
+    /// fitted into the window at a small scale, so the room per node shrinks while a badge drawn at
+    /// its natural size does not.
+    ///
+    /// A shade under the full radius, since a badge that exactly fills its room leaves its ring
+    /// touching the neighbor's, and the arrowhead of a relation needs somewhere to land.
+    private func badgeDiameter(_ node: KnowledgeGraphSnapshot.Node, scale: CGFloat) -> CGFloat {
+        let natural = Self.nodeDiameter + min(16, CGFloat(Double(node.observationCount).squareRoot() * 3.2))
+        guard let unit = sim.radius(of: node.name) else { return natural }
+        return max(Self.minimumBadgeDiameter, min(natural, CGFloat(unit) * scale * 2 * 0.94))
     }
 
-    private func radius(of name: String) -> CGFloat {
+    private func radius(of name: String, scale: CGFloat) -> CGFloat {
         guard let node = nodesByName[name] else { return Self.nodeDiameter / 2 }
-        return Self.badgeDiameter(node) / 2
+        return badgeDiameter(node, scale: scale) / 2
     }
 
     /// One relation: a line from tail to head, an arrowhead so direction reads (relations are
@@ -465,8 +496,8 @@ struct KnowledgeGraphCanvas: View {
         let length = (dx * dx + dy * dy).squareRoot()
         guard length > 1 else { return }
         let ux = dx / length, uy = dy / length
-        let tailInset = radius(of: edge.from) + 3
-        let headInset = radius(of: edge.to) + 3
+        let tailInset = radius(of: edge.from, scale: layout.pointsPerUnit) + 3
+        let headInset = radius(of: edge.to, scale: layout.pointsPerUnit) + 3
         let tail = CGPoint(x: from.x + ux * tailInset, y: from.y + uy * tailInset)
         let head = CGPoint(x: to.x - ux * headInset, y: to.y - uy * headInset)
         // Two badges closer together than their own radii: the line would run backwards, so skip it.
@@ -572,7 +603,7 @@ private struct GraphCanvasLayout: Equatable {
 
     /// Points per unit, after fitting the framed extent into the canvas. Kept square (one scale for
     /// both axes) so a wide window doesn't stretch the graph into an ellipse.
-    private var pointsPerUnit: CGFloat {
+    var pointsPerUnit: CGFloat {
         let usableWidth = max(40, size.width - 2 * Self.inset.width)
         let usableHeight = max(40, size.height - 2 * Self.inset.height)
         return min(usableWidth, usableHeight) / (2 * max(framing.halfExtent, 0.01)) * zoom

@@ -75,10 +75,23 @@ public struct WireProject: Sendable, Codable, Equatable, Identifiable {
     /// Whether the project is under Nucleic Control. Gates control-only capabilities on the
     /// remote — notably Orchestra, which a non-Control project's sessions may not use.
     public let isNucleicControlled: Bool
+    /// Whether the project runs on nvrsion rather than git worktrees. A remote surface's composer
+    /// needs it for the same reason the owner's does: nvrsion projects have no branch to pick and
+    /// no worktree to choose, so the controls are replaced rather than shown inert.
+    public let nvrsionActive: Bool
+    /// Whether the project's sessions run in a sandbox container (the shield badge). Describes the
+    /// *owner's* runtime, which is exactly what a chat started here would run in.
+    public let sandboxed: Bool
+    /// The project's local branch names, so a remote surface's composer can offer the same
+    /// base-branch picker the owner's does. Capped by the publisher — this is a menu, not a branch
+    /// browser — and empty from a host that predates the field, which simply leaves the picker
+    /// showing the default branch alone.
+    public let branches: [String]
 
     public init(
         id: ProjectID, name: String, defaultBranch: String, sessionCount: Int, activeCount: Int,
-        isNucleicControlled: Bool = false
+        isNucleicControlled: Bool = false, nvrsionActive: Bool = false, sandboxed: Bool = false,
+        branches: [String] = []
     ) {
         self.id = id
         self.name = name
@@ -86,10 +99,14 @@ public struct WireProject: Sendable, Codable, Equatable, Identifiable {
         self.sessionCount = sessionCount
         self.activeCount = activeCount
         self.isNucleicControlled = isNucleicControlled
+        self.nvrsionActive = nvrsionActive
+        self.sandboxed = sandboxed
+        self.branches = branches
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, name, defaultBranch, sessionCount, activeCount, isNucleicControlled
+        case nvrsionActive, sandboxed, branches
     }
 
     public init(from decoder: Decoder) throws {
@@ -102,6 +119,11 @@ public struct WireProject: Sendable, Codable, Equatable, Identifiable {
         // Tolerate dashboards from a host that predates the field — they default to "not controlled".
         self.isNucleicControlled =
             try c.decodeIfPresent(Bool.self, forKey: .isNucleicControlled) ?? false
+        // Likewise for the two composer-shaping flags: an older host's projects read as plain
+        // git-worktree, unsandboxed projects, which is what its composer showed anyway.
+        self.nvrsionActive = try c.decodeIfPresent(Bool.self, forKey: .nvrsionActive) ?? false
+        self.sandboxed = try c.decodeIfPresent(Bool.self, forKey: .sandboxed) ?? false
+        self.branches = try c.decodeIfPresent([String].self, forKey: .branches) ?? []
     }
 }
 
@@ -231,12 +253,21 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
     /// Max), so it needs no field of its own. Optional/additive: a host that predates the field
     /// ignores it and starts the chat on its defaults.
     public let intelligence: Int?
+    /// Whether the new chat should ship its branch on completion (the composer's Merge toggle).
+    /// `nil` ⇒ the host's own default for the project, which is what an older client got.
+    public let ship: Bool?
+    /// The composer's worktree *mode* ("always"/"auto"/"never"), distinct from the resolved
+    /// `useWorktree` verdict: a remote surface resolves "auto" against its own classifier but
+    /// cannot see whether the owner's main checkout is busy, so it sends the mode too and lets
+    /// the owner re-decide with that half in hand. `nil` ⇒ take `useWorktree` at face value.
+    public let worktreeMode: String?
 
     public init(
         projectID: ProjectID, message: String, model: String? = nil, effort: String? = nil,
         baseBranch: String? = nil, useWorktree: Bool = true, auto: Bool? = nil,
         attachments: [WireAttachment] = [], requestID: String? = nil,
-        hydrangeaOriginDeviceID: String? = nil, intelligence: Int? = nil
+        hydrangeaOriginDeviceID: String? = nil, intelligence: Int? = nil,
+        ship: Bool? = nil, worktreeMode: String? = nil
     ) {
         self.projectID = projectID
         self.message = message
@@ -249,11 +280,13 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
         self.requestID = requestID
         self.hydrangeaOriginDeviceID = hydrangeaOriginDeviceID
         self.intelligence = intelligence
+        self.ship = ship
+        self.worktreeMode = worktreeMode
     }
 
     private enum CodingKeys: String, CodingKey {
         case projectID, message, model, effort, baseBranch, useWorktree, auto, attachments
-        case requestID, intelligence
+        case requestID, intelligence, ship, worktreeMode
         // Pinned to its pre-Hydrangea spelling — the wire key predates the rename.
         case hydrangeaOriginDeviceID = "covalenceOriginDeviceID"
         // Older wire key still emitted by peers from two renames ago. Decoded as a fallback and
@@ -276,6 +309,8 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
         hydrangeaOriginDeviceID = try c.decodeIfPresent(String.self, forKey: .hydrangeaOriginDeviceID)
             ?? c.decodeIfPresent(String.self, forKey: .legacyHydrangeaOriginDeviceID)
         intelligence = try c.decodeIfPresent(Int.self, forKey: .intelligence)
+        ship = try c.decodeIfPresent(Bool.self, forKey: .ship)
+        worktreeMode = try c.decodeIfPresent(String.self, forKey: .worktreeMode)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -293,6 +328,8 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
         try c.encodeIfPresent(requestID, forKey: .requestID)
         try c.encodeIfPresent(hydrangeaOriginDeviceID, forKey: .hydrangeaOriginDeviceID)
         try c.encodeIfPresent(intelligence, forKey: .intelligence)
+        try c.encodeIfPresent(ship, forKey: .ship)
+        try c.encodeIfPresent(worktreeMode, forKey: .worktreeMode)
         // Dual-emit the legacy key so pre-rename peers still read the origin marker.
         try c.encodeIfPresent(hydrangeaOriginDeviceID, forKey: .legacyHydrangeaOriginDeviceID)
     }

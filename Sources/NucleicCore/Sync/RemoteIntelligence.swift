@@ -29,9 +29,9 @@ extension AppStore {
     /// Backends with an unresolved provider incident right now. The router demotes these (never
     /// drops them), so a lane with a wobble loses a close call but still runs when it's the only
     /// thing connected. Mirrors the identically-shaped accessor in the Mac's own composers.
-    var degradedRoutingProviders: Set<BackendID> {
+    public var degradedRoutingProviders: Set<BackendID> {
         var degraded = Set<BackendID>()
-        for feed in statusFeeds where feed.hasActiveIncident {
+        for feed in statusFeeds where statusFeedHasActiveIncident(feed) {
             switch feed.provider {
             case .claude: degraded.insert(.claudeCode)
             case .openai: degraded.insert(.codex)

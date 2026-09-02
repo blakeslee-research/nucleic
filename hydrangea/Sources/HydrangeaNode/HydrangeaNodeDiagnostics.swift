@@ -1252,6 +1252,16 @@ public actor HydrangeaDiagnostics {
         } ?? nil
     }
 
+    /// Whether this observer has applied every content head guarding a published lock release.
+    /// Exposed with the fold so UI projections never mistake publication for local observability.
+    public func lockFenceSatisfied(
+        _ heads: [HydrangeaHead], projectRoots: [UUID: String]
+    ) async -> Bool {
+        await durabilityRuntimeBox.withRuntime { runtime in
+            await runtime.lockFenceSatisfied(heads, projectRoots: projectRoots)
+        } ?? false
+    }
+
     public func dispatchQueue() async -> [MeshDispatchRecord] {
         guard let dispatchStore else { return [] }
         return (try? await dispatchStore.queuedMeshDispatches()) ?? []

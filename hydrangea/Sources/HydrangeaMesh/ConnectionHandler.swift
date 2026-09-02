@@ -630,8 +630,17 @@ actor ConnectionHandler {
             // Same format gate as `hydrangeaLockAcquire`: a frame from a newer peer may carry
             // semantics this build doesn't implement, and acting on half-understood release
             // instructions frees files. Drop it — the lock stays held (fail closed).
-            guard req.formatVersion <= HydrangeaFormat.version else { return }
-            await bridge.hydrangeaLockRelease(req, from: deviceID)
+            guard req.formatVersion <= HydrangeaFormat.version else {
+                send(.hydrangeaLockDecision(HydrangeaLockDecisionMsg(
+                    requestID: req.requestID, projectUUID: req.projectUUID,
+                    domainRef: req.domainRef, sessionID: req.sessionID, outcome: .refused)))
+                return
+            }
+            let released = await bridge.hydrangeaLockRelease(req, from: deviceID)
+            send(.hydrangeaLockDecision(HydrangeaLockDecisionMsg(
+                requestID: req.requestID, projectUUID: req.projectUUID,
+                domainRef: req.domainRef, sessionID: req.sessionID,
+                outcome: released ? .released : .refused)))
         case .startChat(let request):
             guard requireControl() else { return }
             if let requestID = request.requestID {

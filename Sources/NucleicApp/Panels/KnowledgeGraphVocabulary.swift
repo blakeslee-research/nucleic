@@ -1,6 +1,25 @@
 import Foundation
 import NucleicCore
 
+/// Entity types as a person picks them. The store deliberately accepts free-form classifiers, but
+/// the viewer should still make the shared vocabulary discoverable — especially `feature`, whose
+/// living-plan semantics are useful only when authors choose it consistently.
+enum KnowledgeEntityTypeMenu {
+    /// Types already used by this graph, followed by starter types it has not used yet. The stored
+    /// spelling is never normalized here; as with relation types, the graph's own vocabulary wins.
+    static func options(existing: [String]) -> (used: [String], suggested: [String]) {
+        var seen = Set<String>()
+        let used = existing
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && seen.insert(KnowledgeGraphFilter.fold($0)).inserted }
+            .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+        let suggested = KnowledgeEntityTypeVocabulary.suggested.filter {
+            !seen.contains(KnowledgeGraphFilter.fold($0))
+        }
+        return (used, suggested)
+    }
+}
+
 /// Relation types as a person picks them, rather than as the store spells them.
 ///
 /// A relation type is a wire value — `depends_on`, `part_of`, `supersedes` — chosen by whichever

@@ -112,6 +112,44 @@ struct ObsidianCoreTests {
         #expect(!vaults[1].open)
     }
 
+    @Test func cliTargetsTheSelectedVaultByExactWorkingDirectory() async throws {
+        let fixture = try managerFixture()
+        let cli = FakeCLI([
+            "version": .success(ObsidianCLIOutput(stdout: "1.13.7")),
+            "nucleic:health": .success(bridgeOK(["bridgeVersion": "0.1.0"])),
+        ])
+        let manager = makeManager(fixture: fixture, cli: cli)
+
+        await manager.start()
+
+        let version = try #require(await cli.calls("version").first)
+        let health = try #require(await cli.calls("nucleic:health").first)
+        #expect(version.workingDirectory == fixture.vault.path)
+        #expect(health.workingDirectory == fixture.vault.path)
+        #expect(version.arguments == ["version"])
+        #expect(health.arguments == ["nucleic:health"])
+        await manager.stop()
+    }
+
+    @Test func cliResolverFallsBackToTheBundledAppExecutable() throws {
+        let root = try temporaryDirectory()
+        let bundledCLI = root.appendingPathComponent("Obsidian.app/Contents/MacOS/obsidian-cli")
+        try FileManager.default.createDirectory(
+            at: bundledCLI.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data().write(to: bundledCLI)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o755], ofItemAtPath: bundledCLI.path)
+
+        let target = try ObsidianCLI.resolveExecutable(
+            executableOverride: nil, fileManager: .default,
+            candidatePaths: [bundledCLI.path])
+
+        #expect(target.path == bundledCLI.path)
+        #expect(target.prefix.isEmpty)
+        #expect(ObsidianCLI.defaultExecutablePaths(homeDirectory: root).contains(
+            "/Applications/Obsidian.app/Contents/MacOS/obsidian-cli"))
+    }
+
     @Test func bridgeWireDecodesSuccessErrorMalformedAndTruncated() throws {
         let ok = ObsidianCLIOutput(stdout: #"{"ok":true,"data":{"etag":"abc"}}"#)
         #expect(try ObsidianCLI.decodeBridgeOutput(ok)["etag"]?.stringValue == "abc")

@@ -470,7 +470,7 @@ struct HydrangeaNodeDTOCodingTests {
 
         try expectCoding(
             clientPeer,
-            pinned: #"{"canAcknowledgeDispatch":false,"canReceiveSessionTransfer":true,"canTransferOnRequest":true,"connected":true,"deviceID":"peer-1","grantedScope":"control","kind":"cloud","label":"Studio Peer","lastError":"degraded","remotePeers":[],"sessions":[],"transport":"direct"}"#)
+            pinned: #"{"canAcknowledgeDispatch":false,"canReceiveSessionTransfer":true,"canResolveProcessStall":false,"canStartChatDirect":false,"canTransferOnRequest":true,"connected":true,"deviceID":"peer-1","grantedScope":"control","kind":"cloud","label":"Studio Peer","lastError":"degraded","remotePeers":[],"sessions":[],"transport":"direct"}"#)
 
         let peerSnapshot = HydrangeaPeerSnapshot(
             generationID: 7,
@@ -483,7 +483,7 @@ struct HydrangeaNodeDTOCodingTests {
         ).peers.map(\.deviceID) == ["peer-0", "peer-1"])
         try expectCoding(
             peerSnapshot,
-            pinned: #"{"generationID":7,"peers":[{"canAcknowledgeDispatch":false,"canReceiveSessionTransfer":true,"canTransferOnRequest":true,"connected":true,"deviceID":"peer-1","grantedScope":"control","kind":"cloud","label":"Studio Peer","lastError":"degraded","remotePeers":[],"sessions":[],"transport":"direct"}],"sequence":3}"#)
+            pinned: #"{"generationID":7,"peers":[{"canAcknowledgeDispatch":false,"canReceiveSessionTransfer":true,"canResolveProcessStall":false,"canStartChatDirect":false,"canTransferOnRequest":true,"connected":true,"deviceID":"peer-1","grantedScope":"control","kind":"cloud","label":"Studio Peer","lastError":"degraded","remotePeers":[],"sessions":[],"transport":"direct"}],"sequence":3}"#)
 
         try expectCoding(HydrangeaClientState.running, pinned: #""running""#)
         let clientDiagnostics = HydrangeaClientDiagnostics(
@@ -505,7 +505,7 @@ struct HydrangeaNodeDTOCodingTests {
             pinned: #"{"clientDiagnosticsChanged":{"_0":{"generationID":7,"lastError":{"code":"transportFailed","message":"relay unavailable"},"peerCount":1,"state":"running"}}}"#)
         try expectCoding(
             HydrangeaNode.Event.peersChanged(peerSnapshot),
-            pinned: #"{"peersChanged":{"_0":{"generationID":7,"peers":[{"canAcknowledgeDispatch":false,"canReceiveSessionTransfer":true,"canTransferOnRequest":true,"connected":true,"deviceID":"peer-1","grantedScope":"control","kind":"cloud","label":"Studio Peer","lastError":"degraded","remotePeers":[],"sessions":[],"transport":"direct"}],"sequence":3}}}"#)
+            pinned: #"{"peersChanged":{"_0":{"generationID":7,"peers":[{"canAcknowledgeDispatch":false,"canReceiveSessionTransfer":true,"canResolveProcessStall":false,"canStartChatDirect":false,"canTransferOnRequest":true,"connected":true,"deviceID":"peer-1","grantedScope":"control","kind":"cloud","label":"Studio Peer","lastError":"degraded","remotePeers":[],"sessions":[],"transport":"direct"}],"sequence":3}}}"#)
     }
 
     @Test func dispatchOutcomeDTOHasPinnedStableJSON() throws {

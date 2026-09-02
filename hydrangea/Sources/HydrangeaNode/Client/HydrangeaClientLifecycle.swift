@@ -538,6 +538,8 @@ extension MeshPeer {
             canReceiveSessionTransfer: presence.canReceiveSessionTransfer,
             canAcknowledgeDispatch: presence.canAcknowledgeDispatch,
             canTransferOnRequest: presence.canTransferOnRequest,
+            canStartChatDirect: presence.canStartChatDirect,
+            canResolveProcessStall: presence.canResolveProcessStall,
             lastError: presence.lastError)
     }
 }

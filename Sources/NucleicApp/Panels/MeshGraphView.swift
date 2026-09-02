@@ -14,10 +14,15 @@ struct MeshGraphView: View {
     @Binding var selection: String?
 
     /// Node circle diameter, and the inset the layout's unit square is mapped into so a node's
-    /// glyph *and* its caption stay inside the canvas at the rim.
+    /// glyph *and* its caption stay inside the canvas at the rim. The layout point is the glyph's
+    /// center, so the vertical inset covers the caption that hangs below it.
     private let nodeDiameter: CGFloat = 40
     private let horizontalInset: CGFloat = 54
-    private let verticalInset: CGFloat = 34
+    private let verticalInset: CGFloat = 38
+
+    /// Air between a glyph's rim and where the links touching it start, so a line reads as
+    /// arriving at a host rather than disappearing under it.
+    private let edgeGap: CGFloat = 3
 
     private var positions: [String: MeshGraphPoint] { graph.layout() }
 
@@ -69,10 +74,11 @@ struct MeshGraphView: View {
     /// for is dashed and neutral; a dial that's currently down is faint, so an unreachable peer
     /// reads as "we know the way there, it isn't working" rather than as no link at all.
     private func draw(_ edge: MeshGraph.Edge, in context: GraphicsContext, points: [String: CGPoint]) {
-        guard let from = points[edge.from], let to = points[edge.to] else { return }
+        guard let from = points[edge.from], let to = points[edge.to],
+              let (start, end) = trim(from, to) else { return }
         var path = Path()
-        path.move(to: from)
-        path.addLine(to: to)
+        path.move(to: start)
+        path.addLine(to: end)
         let color = MeshGraphStyle.color(for: edge)
         let style = StrokeStyle(
             lineWidth: edge.online ? (edge.kind == .reported ? 1 : 1.8) : 1,
@@ -82,7 +88,7 @@ struct MeshGraphView: View {
         // Only our own live dials get a label: their transport is first-hand truth, and it's the
         // single most useful thing on the canvas ("that peer is on the relay, not the LAN").
         guard edge.kind == .dialed, edge.online, let transport = edge.transport else { return }
-        let mid = CGPoint(x: (from.x + to.x) / 2, y: (from.y + to.y) / 2)
+        let mid = CGPoint(x: (start.x + end.x) / 2, y: (start.y + end.y) / 2)
         let text = context.resolve(
             Text(transport.label).font(.system(size: 9, weight: .medium)).foregroundStyle(color))
         let size = text.measure(in: CGSize(width: 200, height: 40))
@@ -94,12 +100,31 @@ struct MeshGraphView: View {
             with: .color(MeshGraphStyle.labelBackground))
         context.draw(text, at: mid, anchor: .center)
     }
+
+    /// Pull both ends of a link back to their glyph's rim. The layout's points are glyph *centers*,
+    /// so an untrimmed line runs under both discs; nil when the two hosts are close enough that
+    /// there'd be nothing left to draw.
+    private func trim(_ from: CGPoint, _ to: CGPoint) -> (CGPoint, CGPoint)? {
+        let inset = nodeDiameter / 2 + edgeGap
+        let (dx, dy) = (to.x - from.x, to.y - from.y)
+        let length = (dx * dx + dy * dy).squareRoot()
+        guard length > inset * 2 + 2 else { return nil }
+        let (ux, uy) = (dx / length, dy / length)
+        return (
+            CGPoint(x: from.x + ux * inset, y: from.y + uy * inset),
+            CGPoint(x: to.x - ux * inset, y: to.y - uy * inset))
+    }
 }
 
 // MARK: - Node
 
 /// One host on the canvas: kind glyph in a ring, the load arc when the host casts a presence
 /// card, and its name underneath. Offline hosts stay drawn but dimmed.
+///
+/// The badge's own size is the glyph alone and the caption hangs off it as an overlay, so that
+/// `.position()` centers the *glyph* on the layout point. Stacking the two would center their
+/// combined box instead, sliding every glyph up by half a caption — and leaving the links, which
+/// are drawn to the layout points, ending inside the text.
 private struct MeshGraphNodeBadge: View {
     let node: MeshGraph.Node
     let diameter: CGFloat
@@ -112,34 +137,34 @@ private struct MeshGraphNodeBadge: View {
     }
 
     var body: some View {
-        VStack(spacing: 4) {
-            ZStack {
+        ZStack {
+            Circle()
+                .fill(tint.opacity(node.online ? 0.16 : 0.08))
+            Circle()
+                .strokeBorder(
+                    selected ? Color.accentColor : tint.opacity(node.online ? 0.7 : 0.4),
+                    lineWidth: selected ? 2.5 : (node.isSelf ? 2 : 1))
+            if let ratio = node.loadRatio {
                 Circle()
-                    .fill(tint.opacity(node.online ? 0.16 : 0.08))
-                Circle()
-                    .strokeBorder(
-                        selected ? Color.accentColor : tint.opacity(node.online ? 0.7 : 0.4),
-                        lineWidth: selected ? 2.5 : (node.isSelf ? 2 : 1))
-                if let ratio = node.loadRatio {
-                    Circle()
-                        .trim(from: 0, to: max(0.02, min(ratio, 1)))
-                        .stroke(
-                            MeshGraphStyle.loadColor(ratio),
-                            style: StrokeStyle(lineWidth: 3, lineCap: .round))
-                        .rotationEffect(.degrees(-90))
-                        .padding(-3.5)
-                }
-                Image(systemName: MeshGraphStyle.symbol(for: node))
-                    .font(.system(size: 15))
-                    .foregroundStyle(node.online ? Color.primary : Color.secondary)
-                if node.lastError != nil, !node.online {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 9))
-                        .foregroundStyle(.orange)
-                        .offset(x: diameter / 2 - 4, y: -diameter / 2 + 4)
-                }
+                    .trim(from: 0, to: max(0.02, min(ratio, 1)))
+                    .stroke(
+                        MeshGraphStyle.loadColor(ratio),
+                        style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                    .padding(-3.5)
             }
-            .frame(width: diameter, height: diameter)
+            Image(systemName: MeshGraphStyle.symbol(for: node))
+                .font(.system(size: 15))
+                .foregroundStyle(node.online ? Color.primary : Color.secondary)
+            if node.lastError != nil, !node.online {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 9))
+                    .foregroundStyle(.orange)
+                    .offset(x: diameter / 2 - 4, y: -diameter / 2 + 4)
+            }
+        }
+        .frame(width: diameter, height: diameter)
+        .overlay(alignment: .top) {
             Text(node.isSelf ? "\(node.label) (this Mac)" : node.label)
                 .font(.caption2)
                 .fontWeight(node.isSelf ? .semibold : .regular)
@@ -147,6 +172,8 @@ private struct MeshGraphNodeBadge: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .frame(width: 96)
+                .fixedSize()
+                .offset(y: diameter + 4)
         }
         .contentShape(Rectangle())
         .help(MeshGraphStyle.tooltip(for: node))

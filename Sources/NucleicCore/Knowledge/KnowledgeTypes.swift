@@ -78,11 +78,27 @@ public enum KnowledgeWire {
 
 // MARK: - Domain values
 
+/// The starter vocabulary for entity types. Types remain free-form strings — a project may still
+/// introduce `runbook`, `service`, or any classifier that fits it — but these names carry shared
+/// semantics across the agent tools, the viewer, and the documentation.
+public enum KnowledgeEntityTypeVocabulary {
+    /// A living, cross-session record for a feature: what it is for, its durable design and plan,
+    /// implementation milestones, current progress, and remaining or blocked work. Those facets
+    /// stay as separate atomic observations so each can be corrected without rewriting the rest.
+    public static let feature = "feature"
+
+    /// Offered by the viewer before a project has used any types of its own. `feature` leads because
+    /// it is the type whose value depends most on being established before implementation begins.
+    public static let suggested = [
+        feature, "component", "decision", "convention", "gotcha", "reference", "person",
+    ]
+}
+
 /// A named, typed node of the graph. `name` is the agent's handle (unique per project, compared
 /// with case folded and Unicode composition normalized — one entity answers to `Café`, `café` and
 /// `CAFÉ`, and keeps the spelling it was created with); `type` is a free-form lowercase classifier
-/// the agent chooses (`component`, `decision`, `person`, `convention`, …) rather than a closed
-/// enum, so the vocabulary can grow with the project.
+/// the agent chooses (`feature`, `component`, `decision`, `person`, `convention`, …) rather than a
+/// closed enum, so the vocabulary can grow with the project.
 public struct KnowledgeEntity: Sendable, Equatable {
     public let id: Int64
     public let name: String
@@ -494,9 +510,11 @@ public struct KnowledgeDigest: Sendable, Equatable {
             return """
                 This project has a knowledge graph (`nucleic_knowledge_search` / `_get` / `_add` / \
                 `_edit`) and it is currently empty. Seed it as you learn the project: record \
-                components, decisions, and conventions as named entities with atomic observations, \
-                anchor them to the files they describe, and link them with typed relations, so the \
-                next session starts where you left off.
+                features, components, decisions, and conventions as named entities with atomic \
+                observations, anchor them to the files they describe, and link them with typed \
+                relations, so the next session starts where you left off. A `feature` is the living \
+                cross-session record of its description, durable plan, implementation progress, \
+                and remaining work; update superseded observations instead of appending a journal.
                 """
         }
         var lines: [String] = [
@@ -506,7 +524,10 @@ public struct KnowledgeDigest: Sendable, Equatable {
                 + "Before creating or renaming an entity, inspect the known names below and use "
                 + "`nucleic_knowledge_search` / `_get` to find the related existing concepts. "
                 + "Except for the graph's first entity or a genuinely independent concept, add "
-                + "at least one typed relation in the same `nucleic_knowledge_add` call."
+                + "at least one typed relation in the same `nucleic_knowledge_add` call. Use a "
+                + "`feature` entity as the living cross-session record for a feature's description, "
+                + "durable plan, implementation progress, and remaining work; update superseded "
+                + "observations instead of appending a journal."
         ]
         if !typeCounts.isEmpty {
             let shown = typeCounts.prefix(Self.briefingTypeLimit)

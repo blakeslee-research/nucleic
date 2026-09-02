@@ -18,6 +18,12 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
     public let canReceiveSessionTransfer: Bool
     public let canAcknowledgeDispatch: Bool
     public let canTransferOnRequest: Bool
+    /// Whether this peer answers `ClientMsg.startChatDirect` with the created session's id —
+    /// what lets this Mac's composer start a chat in one of the peer's projects and reveal it.
+    public let canStartChatDirect: Bool
+    /// Whether this peer answers `ClientMsg.resolveProcessStall` — what lets a viewer press
+    /// Kill / Keep waiting on a hung-command card in one of *this peer's* chats.
+    public let canResolveProcessStall: Bool
     public let lastError: String?
 
     public init(
@@ -33,6 +39,8 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
         canReceiveSessionTransfer: Bool = false,
         canAcknowledgeDispatch: Bool = false,
         canTransferOnRequest: Bool = false,
+        canStartChatDirect: Bool = false,
+        canResolveProcessStall: Bool = false,
         lastError: String? = nil
     ) {
         self.deviceID = deviceID
@@ -47,6 +55,8 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
         self.canReceiveSessionTransfer = canReceiveSessionTransfer
         self.canAcknowledgeDispatch = canAcknowledgeDispatch
         self.canTransferOnRequest = canTransferOnRequest
+        self.canStartChatDirect = canStartChatDirect
+        self.canResolveProcessStall = canResolveProcessStall
         self.lastError = lastError
     }
 }
@@ -133,6 +143,25 @@ public extension HydrangeaNode {
             options: options,
             send: { runtime in
                 await runtime.sendCommand(.startChat(request), to: peerDeviceID)
+            })
+    }
+
+    /// Remote control, not dispatch: start a chat in a project this Mac's composer has selected
+    /// but that lives on `peerDeviceID`. Correlates on the same `chatStarted` reply as dispatch,
+    /// so the composer learns the created session's id and can reveal it — the difference is the
+    /// verb, which skips the peer's "accept dispatched chats" gate (§7.2).
+    func startDirectChat(
+        _ request: StartChatRequest,
+        on peerDeviceID: String,
+        options: HydrangeaRequestOptions
+    ) async throws -> WireChatStarted {
+        try await runCorrelatedRequest(
+            kind: .chatStarted,
+            requestID: request.requestID,
+            peerDeviceID: peerDeviceID,
+            options: options,
+            send: { runtime in
+                await runtime.sendCommand(.startChatDirect(request), to: peerDeviceID)
             })
     }
 

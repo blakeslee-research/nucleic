@@ -13,7 +13,7 @@ import Testing
                 .sessionStarted(
                     SessionStarted(
                         backendSessionID: "sess-claude-001",
-                        model: "claude-fable-5",
+                        model: "claude-fable-5-1",
                         cwd: "/tmp/demo",
                         toolNames: ["Bash", "Read", "Edit"])),
                 .assistantText(

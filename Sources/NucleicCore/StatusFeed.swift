@@ -14,10 +14,11 @@ import FoundationXML
 /// (publishers encode an incident's current state differently), and the components we
 /// surface.
 ///
-/// Claude (Atlassian Statuspage) and OpenAI (incident.io) publish Atom; xAI publishes RSS.
-/// `FeedParser` reads either envelope. None of the feeds tag incidents with machine-readable
-/// component IDs — affected services appear only as prose (a title prefix or body text) — so
-/// component matching is by name (see `WatchedComponent` and `matchText`).
+/// Claude (Atlassian Statuspage) publishes JSON with explicit affected components, OpenAI
+/// (incident.io) publishes Atom whose body contains an affected-components list, and xAI publishes
+/// RSS. `FeedParser` reads the XML envelopes; the Claude JSON has a small Decodable projection.
+/// Component names are still interpreted here because the providers expose product labels rather
+/// than a stable cross-provider taxonomy (see `WatchedComponent` and `matchText`).
 public enum StatusProvider: String, Sendable, CaseIterable, Identifiable {
     case claude
     case openai
@@ -34,10 +35,10 @@ public enum StatusProvider: String, Sendable, CaseIterable, Identifiable {
         }
     }
 
-    /// The feed URL (Atom for Claude/OpenAI, RSS for xAI).
+    /// The feed URL (Statuspage JSON for Claude, Atom for OpenAI, RSS for xAI).
     public var feedURL: URL {
         switch self {
-        case .claude: return URL(string: "https://status.claude.com/history.atom")!
+        case .claude: return URL(string: "https://status.claude.com/api/v2/incidents.json")!
         case .openai: return URL(string: "https://status.openai.com/feed.atom")!
         case .xai: return URL(string: "https://status.x.ai/feed.xml")!
         }
@@ -50,22 +51,23 @@ public enum StatusProvider: String, Sendable, CaseIterable, Identifiable {
     public var watched: [WatchedComponent] {
         switch self {
         case .claude:
-            // status.claude.com scopes every incident to Claude, and Anthropic titles model outages
-            // by SKU — "Elevated errors on Claude Opus 4.8", "Elevated errors on Opus 4.5" — NOT
-            // "Claude API"/"Claude Code". The old two-pattern list matched neither of those, so it
-            // silently hid the exact incidents that stall the agent (an api_retry/overload storm).
-            // Watch Claude Code, the API, the model families, and a `claude` catch-all so no Claude
-            // incident is dropped — we'd rather over-surface (see `isResolvedState`).
+            // Model outages are often titled only by SKU, including new families before the app
+            // knows their exact model IDs. Do not use a broad `claude` catch-all: status.claude.com
+            // also reports Console billing, Office integrations, docs, and claude.ai-only issues.
             return [
                 WatchedComponent(name: "Claude Code", pattern: "claude code"),
-                WatchedComponent(name: "API", pattern: "apis?"),
-                WatchedComponent(name: "Models", pattern: "opus|sonnet|haiku"),
-                WatchedComponent(name: "Claude", pattern: "claude"),
+                WatchedComponent(name: "API", pattern: "claude api|api\\.anthropic\\.com|apis?"),
+                WatchedComponent(
+                    name: "Models",
+                    pattern: "multiple models|many models|all models|opus|sonnet|haiku|fable|mythos"),
             ]
         case .openai:
             return [
-                WatchedComponent(name: "Codex", pattern: "codex"),
-                WatchedComponent(name: "APIs", pattern: "apis?"),
+                // incident.io calls the local Codex surface simply "CLI" in affected-component
+                // lists. Web, cloud, review, and IDE-only incidents are rejected later by the
+                // relevance classifier even when their title contains "Codex".
+                WatchedComponent(name: "Codex", pattern: "codex|cli"),
+                WatchedComponent(name: "APIs", pattern: "codex api|responses|apis?"),
             ]
         case .xai:
             // xAI's build-relevant surface is the developer API (incl. the API Console, which
@@ -189,10 +191,15 @@ public struct StatusIncident: Sendable, Equatable, Identifiable {
     /// Watched components this incident matched — always non-empty (incidents matching no
     /// watched component are dropped during parsing).
     public let components: [String]
+    /// Which Nucleic authentication path the incident can impair. Broad inference/CLI incidents
+    /// use `.all`; incidents explicitly scoped to API authentication or subscription/access-token
+    /// authentication are narrowed so the router only demotes the path this user actually runs.
+    public let audience: StatusIncidentAudience
 
     public init(
         id: String, title: String, url: URL?, updatedAt: Date?,
-        state: String?, isResolved: Bool, components: [String]
+        state: String?, isResolved: Bool, components: [String],
+        audience: StatusIncidentAudience = .all
     ) {
         self.id = id
         self.title = title
@@ -201,6 +208,24 @@ public struct StatusIncident: Sendable, Equatable, Identifiable {
         self.state = state
         self.isResolved = isResolved
         self.components = components
+        self.audience = audience
+    }
+}
+
+/// Authentication audience inferred from a provider's affected components and incident prose.
+/// `subscription` corresponds to Nucleic's OAuth/ChatGPT-login mode; `apiKey` to its direct API-key
+/// mode. The distinction matters because both Claude Code and Codex support both paths, while
+/// providers regularly report an incident affecting only one of them.
+public enum StatusIncidentAudience: String, Sendable, Equatable {
+    case all
+    case subscription
+    case apiKey
+
+    public func includes(_ authMode: ControlAuthMode) -> Bool {
+        switch (self, authMode) {
+        case (.all, _), (.subscription, .oauth), (.apiKey, .apiKey): return true
+        default: return false
+        }
     }
 }
 
@@ -222,6 +247,15 @@ public struct StatusFeed: Sendable, Equatable {
 
     /// Whether any watched component currently has an unresolved incident.
     public var hasActiveIncident: Bool { incidents.contains { !$0.isResolved } }
+
+    /// Unresolved incidents that can affect the selected Nucleic authentication path.
+    public func activeIncidents(for authMode: ControlAuthMode) -> [StatusIncident] {
+        incidents.filter { !$0.isResolved && $0.audience.includes(authMode) }
+    }
+
+    public func hasActiveIncident(for authMode: ControlAuthMode) -> Bool {
+        incidents.contains { !$0.isResolved && $0.audience.includes(authMode) }
+    }
 }
 
 public enum StatusFeedError: Error, Sendable {
@@ -231,7 +265,7 @@ public enum StatusFeedError: Error, Sendable {
     case malformed
 }
 
-/// Fetches and parses a provider's status feed (Atom or RSS) into its watched-component
+/// Fetches and parses a provider's status feed (Statuspage JSON, Atom, or RSS) into its watched-component
 /// incidents. `nonisolated` and stateless: safe to call from the main actor — the network
 /// await runs off-main.
 public enum StatusFeedFetcher {
@@ -240,7 +274,8 @@ public enum StatusFeedFetcher {
         var request = URLRequest(url: provider.feedURL)
         request.timeoutInterval = 15
         request.httpMethod = "GET"
-        request.setValue("application/atom+xml, application/rss+xml, application/xml;q=0.9",
+        request.setValue(
+            "application/json, application/atom+xml, application/rss+xml, application/xml;q=0.9",
                          forHTTPHeaderField: "Accept")
 
         let (data, response) = try await URLSession.shared.data(for: request)
@@ -249,10 +284,52 @@ public enum StatusFeedFetcher {
         return try parse(data, provider: provider)
     }
 
-    /// Parse an Atom feed's bytes into the provider's watched-component incidents, newest
-    /// first. Separated from `fetch` so tests can exercise it against captured feeds.
+    /// Parse a provider response into watched-component incidents, newest first. Claude's current
+    /// endpoint is Statuspage JSON; accepting its legacy Atom envelope here as well keeps captured
+    /// regressions useful and makes a provider-side rollback harmless.
     static func parse(_ data: Data, provider: StatusProvider) throws -> StatusFeed {
+        if provider == .claude,
+           data.first(where: { !$0.isASCIIWhitespace }) == 0x7B {
+            return try parseClaudeStatuspage(data)
+        }
+
         let entries = try FeedParser.parse(data)
+        return makeFeed(
+            provider: provider,
+            entries: entries.map { entry in
+                ParsedIncident(
+                    id: entry.id,
+                    title: entry.title,
+                    url: entry.link,
+                    updatedRaw: entry.updatedRaw,
+                    state: currentState(of: entry.content, dialect: provider.dialect),
+                    body: htmlToText(entry.content),
+                    affectedComponents: provider == .openai
+                        ? affectedComponents(in: entry.content) : [])
+            })
+    }
+
+    private static func parseClaudeStatuspage(_ data: Data) throws -> StatusFeed {
+        guard let document = try? JSONDecoder().decode(StatuspageDocument.self, from: data) else {
+            throw StatusFeedError.malformed
+        }
+        return makeFeed(
+            provider: .claude,
+            entries: document.incidents.map { incident in
+                ParsedIncident(
+                    id: incident.id,
+                    title: incident.name,
+                    url: URL(string: "https://status.claude.com/incidents/\(incident.id)"),
+                    updatedRaw: incident.updatedAt,
+                    state: incident.status.capitalized,
+                    body: incident.updates.map(\.body).joined(separator: "\n"),
+                    affectedComponents: incident.components.map(\.name))
+            })
+    }
+
+    private static func makeFeed(
+        provider: StatusProvider, entries: [ParsedIncident]
+    ) -> StatusFeed {
         // Build one boundary-anchored, case-insensitive matcher per watched component.
         let matchers: [(name: String, regex: NSRegularExpression)] = provider.watched.compactMap { comp in
             guard let re = try? NSRegularExpression(
@@ -262,13 +339,24 @@ public enum StatusFeedFetcher {
 
         var incidents: [StatusIncident] = []
         for entry in entries {
-            let corpus = provider.matchText(title: entry.title, body: htmlToText(entry.content))
+            // Component labels are the strongest evidence, but historical feeds contain gaps and
+            // occasional mis-tags. Include title/body as a compatibility fallback, then let the
+            // relevance classifier reject explicit non-inference products and negative statements.
+            let prose = provider.matchText(title: entry.title, body: entry.body)
+            let corpus = entry.affectedComponents.joined(separator: "\n") + "\n" + prose
             let matched = matchers.compactMap { matcher -> String? in
                 matches(matcher.regex, corpus) ? matcher.name : nil
             }
             guard !matched.isEmpty else { continue }   // no watched component — skip
+            guard let audience = IncidentRelevance.audience(
+                provider: provider,
+                title: entry.title,
+                body: entry.body,
+                affectedComponents: entry.affectedComponents,
+                matchedComponents: matched)
+            else { continue }
 
-            let state = currentState(of: entry.content, dialect: provider.dialect)
+            let state = entry.state
             incidents.append(StatusIncident(
                 id: entry.id,
                 title: entry.title,
@@ -276,7 +364,8 @@ public enum StatusFeedFetcher {
                 updatedAt: parseDate(entry.updatedRaw),
                 state: state,
                 isResolved: isResolvedState(state),
-                components: matched))
+                components: matched,
+                audience: audience))
         }
         incidents.sort { ($0.updatedAt ?? .distantPast) > ($1.updatedAt ?? .distantPast) }
         return StatusFeed(provider: provider, incidents: incidents)
@@ -334,6 +423,29 @@ public enum StatusFeedFetcher {
         return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// incident.io's Atom body has a stable `<b>Affected components</b><ul><li>…` section.
+    /// Preserve the names (dropping the parenthesized live status) so relevance is based on the
+    /// provider's declared surface, not incidental words elsewhere in an update.
+    private static func affectedComponents(in html: String) -> [String] {
+        guard let heading = html.range(
+            of: "Affected components", options: [.caseInsensitive]),
+            let listEnd = html.range(
+                of: "</ul>", options: [.caseInsensitive], range: heading.upperBound..<html.endIndex)
+        else { return [] }
+        let section = String(html[heading.upperBound..<listEnd.upperBound])
+        guard let regex = try? NSRegularExpression(
+            pattern: "<li>\\s*([^<]+?)\\s*</li>", options: [.caseInsensitive])
+        else { return [] }
+        let range = NSRange(section.startIndex..., in: section)
+        return regex.matches(in: section, range: range).compactMap { match in
+            guard let capture = Range(match.range(at: 1), in: section) else { return nil }
+            return String(section[capture])
+                .replacingOccurrences(
+                    of: "\\s*\\([^()]+\\)\\s*$", with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+
     /// Parse a feed timestamp. Atom uses ISO-8601 — Statuspage stamps whole seconds (`…23Z`),
     /// incident.io adds milliseconds (`…27.053Z`); RSS (xAI) uses RFC-822
     /// (`Wed, 17 Jun 2026 12:13:15 GMT`). Try each in turn.
@@ -367,6 +479,164 @@ public enum StatusFeedFetcher {
         if let date = isoWithFraction.date(from: string) { return date }
         if let date = isoPlain.date(from: string) { return date }
         return rfc822.date(from: string)
+    }
+}
+
+private extension UInt8 {
+    var isASCIIWhitespace: Bool { self == 9 || self == 10 || self == 13 || self == 32 }
+}
+
+private struct ParsedIncident {
+    let id: String
+    let title: String
+    let url: URL?
+    let updatedRaw: String
+    let state: String?
+    let body: String
+    let affectedComponents: [String]
+
+    var link: URL? { url }
+}
+
+private struct StatuspageDocument: Decodable {
+    let incidents: [Incident]
+
+    struct Incident: Decodable {
+        let id: String
+        let name: String
+        let status: String
+        let updatedAt: String
+        let updates: [Update]
+        let components: [Component]
+
+        enum CodingKeys: String, CodingKey {
+            case id, name, status, components
+            case updatedAt = "updated_at"
+            case updates = "incident_updates"
+        }
+    }
+
+    struct Update: Decodable { let body: String }
+    struct Component: Decodable { let name: String }
+}
+
+/// Deterministic semantic filter derived from the providers' historical incident vocabulary.
+/// Public status pages mix inference with billing/admin consoles, private deployments, web/cloud
+/// products, integrations, and review services. Only an incident that can stop a local Nucleic
+/// agent reaches the router; explicit auth wording narrows it to the user's selected path.
+private enum IncidentRelevance {
+    static func audience(
+        provider: StatusProvider,
+        title: String,
+        body: String,
+        affectedComponents: [String],
+        matchedComponents: [String]
+    ) -> StatusIncidentAudience? {
+        let text = ([title, body] + affectedComponents).joined(separator: "\n").lowercased()
+        switch provider {
+        case .claude:
+            return claudeAudience(text, affectedComponents: affectedComponents)
+        case .openai:
+            return openAIAudience(
+                text, affectedComponents: affectedComponents, matchedComponents: matchedComponents)
+        case .xai:
+            return .all
+        }
+    }
+
+    private static func claudeAudience(
+        _ text: String, affectedComponents: [String]
+    ) -> StatusIncidentAudience? {
+        // Console commerce can produce API-looking error prose without impairing inference for
+        // funded accounts. Likewise, a provider explicitly saying core inference/API is healthy is
+        // stronger evidence than a broad component tag left attached to the incident.
+        if containsAny(text, [
+            "credit purchase", "purchased credits", "buying credits", "invoice", "billing",
+            "model picker",
+            "status.claude.com",
+            "core inference and the api are not impacted",
+            "core inference is not impacted",
+            "core functionality is not affected",
+        ]) { return nil }
+
+        let modelInference = containsAny(text, [
+            "requests to claude", "requests to multiple models", "requests to some claude models",
+            "elevated errors for multiple models", "elevated errors across many models",
+            "elevated errors across all models", "opus", "sonnet", "haiku", "fable", "mythos",
+        ])
+        // Claude Code's status component also covers its hosted web/mobile/review products and
+        // Desktop's picker. Those surfaces do not run through Nucleic's local CLI.
+        if !modelInference,
+           containsAny(text, [
+               "claude code on the web", "claude code web", "web sessions", "code review",
+               "claude code mobile", "cowork remote",
+           ]) { return nil }
+
+        if containsAny(text, ["api key authentication", "api-key authentication", "api keys"]) {
+            return .apiKey
+        }
+        if containsAny(text, [
+            "subscription for claude code", "subscriptions for claude code",
+            "claude code with subscription", "logging in via subscriptions",
+        ]) { return .subscription }
+
+        // Claude's Statuspage separates direct API traffic from Claude Code. A direct-API-only
+        // incident cannot impair a subscription-backed local CLI session, while a generic CLI
+        // incident remains relevant to both modes because Claude Code itself supports either.
+        let declared = affectedComponents.map { $0.lowercased() }
+        let hasClaudeCode = declared.contains { $0.contains("claude code") }
+        let hasClaudeAPI = declared.contains {
+            $0.contains("claude api") || $0.contains("api.anthropic.com")
+        }
+        if hasClaudeAPI && !hasClaudeCode { return .apiKey }
+        if affectedComponents.isEmpty,
+           text.contains("claude api"), !text.contains("claude code") {
+            return .apiKey
+        }
+        return .all
+    }
+
+    private static func openAIAudience(
+        _ text: String,
+        affectedComponents: [String],
+        matchedComponents: [String]
+    ) -> StatusIncidentAudience? {
+        // Nucleic has no FedRAMP/private-tenant execution mode. Treating those incidents as global
+        // made every ordinary Codex account look unhealthy despite the provider's explicit scope.
+        if containsAny(text, ["fedramp", "government workspace", "government workspaces"]) {
+            return nil
+        }
+
+        let declared = affectedComponents.map { $0.lowercased() }
+        let hasLocalCLI = declared.contains { $0 == "cli" }
+        let hasAPI = declared.contains {
+            $0 == "responses" || $0 == "api" || $0 == "apis" || $0 == "codex api"
+        }
+        if !hasLocalCLI, !hasAPI,
+           containsAny(text, [
+               "codex cloud", "cloud tasks", "codex web", "codex review",
+               "codex code review", "codex in chatgpt desktop", "vs code extension",
+           ]) { return nil }
+
+        if containsAny(text, [
+            "api authentication", "api key authentication", "api-key authentication",
+            "with api authentication", "api orgs", "api organizations",
+        ]) { return .apiKey }
+        if containsAny(text, [
+            "access token with codex", "codex access token", "sign in with chatgpt",
+            "chatgpt authentication",
+        ]) { return .subscription }
+
+        // Responses/API-only incidents affect Codex's usage-based path, while an incident naming
+        // local Codex/CLI remains relevant to both auth methods unless the provider narrows it.
+        if matchedComponents == ["APIs"] || (hasAPI && !hasLocalCLI && !text.contains("codex")) {
+            return .apiKey
+        }
+        return .all
+    }
+
+    private static func containsAny(_ text: String, _ needles: [String]) -> Bool {
+        needles.contains { text.contains($0) }
     }
 }
 

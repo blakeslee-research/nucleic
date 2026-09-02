@@ -278,4 +278,95 @@ struct MeshGraphTests {
         #expect(graph.nodes.isEmpty)
         #expect(graph.layout().isEmpty)
     }
+
+    // MARK: Layout — nothing is drawn through a host
+
+    /// Rings alone place hosts by reachability and know nothing about the links: an evenly spaced
+    /// ring puts host *i* exactly opposite host *i + n/2*, so a link between that pair passes
+    /// straight through this Mac, and a dial to an unreachable host passes through whichever
+    /// reachable one shares its bearing. Both are in this mesh, so the layout has to open up.
+    @Test func noLinkPassesThroughAHostItIsNotAttachedTo() {
+        // Four reachable peers — an even ring, so "A" and "C" seed diametrically opposite — with
+        // A reporting a link to C, plus two unreachable hosts still worth a faint dial.
+        let peers = [
+            peer(
+                "on-a", label: "A",
+                remotePeers: [
+                    PeerSummary(deviceID: "on-c", label: "C", kind: .mac, online: true),
+                    PeerSummary(deviceID: "on-d", label: "D", kind: .mac, online: true),
+                ]),
+            peer("on-b", label: "B"),
+            peer("on-c", label: "C"),
+            peer("on-d", label: "D"),
+            peer("off-a", label: "E", connected: false),
+            peer("off-b", label: "F", connected: false),
+        ]
+        let graph = MeshGraph.build(
+            selfID: "self", selfName: "Mac", peers: peers, presenceByHost: [:], devices: [],
+            inbound: [], hostLabel: hostLabel(peers: peers))
+        let layout = graph.layout()
+
+        #expect(layout.count == graph.nodes.count)
+        #expect(clearances(graph, layout).allSatisfy { $0 >= MeshGraph.nodeClearance - 0.001 })
+        // Two hosts on top of each other is the other way to draw one over the other.
+        for a in graph.nodes {
+            for b in graph.nodes where a.id < b.id {
+                #expect(distance(layout[a.id]!, layout[b.id]!) >= MeshGraph.nodeClearance - 0.001)
+            }
+        }
+        // Opening the picture up must not have moved anyone between reachability tiers.
+        #expect(layout["self"] == MeshGraphPoint(x: 0, y: 0))
+        let reachable = ["on-a", "on-b", "on-c", "on-d"].map { radius(layout[$0]!) }
+        let unreachable = ["off-a", "off-b"].map { radius(layout[$0]!) }
+        #expect(reachable.allSatisfy { abs($0 - 0.6) < 0.0001 })
+        #expect(unreachable.allSatisfy { abs($0 - 1) < 0.0001 })
+        // Still the same picture on the next refresh.
+        #expect(graph.layout() == layout)
+    }
+
+    /// A mesh with no links to route around is left on its rings untouched — the relaxation is a
+    /// repair for crowding, not a force that reshapes an already-readable picture.
+    @Test func anUnlinkedMeshKeepsItsSeededRing() {
+        let presence = ["card-a": presence("A"), "card-b": presence("B")]
+        let graph = MeshGraph.build(
+            selfID: "self", selfName: "Mac", peers: [], presenceByHost: presence, devices: [],
+            inbound: [], hostLabel: hostLabel(presence: presence))
+        let layout = graph.layout()
+        #expect(graph.edges.isEmpty)
+        // A host known only by its cast presence is not connected, so both sit on the outer ring —
+        // alone, so at 0.72 — and that ring carries the half-step offset, putting them at 0 and π.
+        #expect(radius(layout["card-a"]!) == 0.72)
+        #expect(radius(layout["card-b"]!) == 0.72)
+        #expect(layout["card-a"]!.x == 0.72)
+        #expect(layout["card-b"]!.x == -0.72)
+        #expect(abs(layout["card-a"]!.y) < 1e-15)
+        #expect(abs(layout["card-b"]!.y) < 1e-15)
+    }
+
+    private func radius(_ p: MeshGraphPoint) -> Double {
+        (p.x * p.x + p.y * p.y).squareRoot()
+    }
+
+    private func distance(_ a: MeshGraphPoint, _ b: MeshGraphPoint) -> Double {
+        ((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y)).squareRoot()
+    }
+
+    /// How close each link comes to each host it isn't attached to.
+    private func clearances(_ graph: MeshGraph, _ layout: [String: MeshGraphPoint]) -> [Double] {
+        var gaps: [Double] = []
+        for edge in graph.edges {
+            guard let a = layout[edge.from], let b = layout[edge.to] else { continue }
+            for node in graph.nodes where node.id != edge.from && node.id != edge.to {
+                guard let p = layout[node.id] else { continue }
+                let (dx, dy) = (b.x - a.x, b.y - a.y)
+                let lengthSquared = dx * dx + dy * dy
+                var t = 0.0
+                if lengthSquared > 0 {
+                    t = max(0, min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lengthSquared))
+                }
+                gaps.append(distance(p, MeshGraphPoint(x: a.x + dx * t, y: a.y + dy * t)))
+            }
+        }
+        return gaps
+    }
 }

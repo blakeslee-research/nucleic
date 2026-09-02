@@ -199,7 +199,7 @@ import Testing
     /// by SKU rather than dropping the rule keeps the splurge check live for everything else.
     @Test func maxEffortReservedForTheTopOfTheRowsThatEarnIt() {
         let allowed: [PromptPurpose: String] = [
-            .planning: "claude-fable-5", .debugging: "claude-opus-5",
+            .planning: "claude-fable-5-1", .debugging: "claude-opus-5",
             .adversarialReview: "claude-opus-5",
         ]
         for (purpose, row) in IntelligenceRouter.matrix {
@@ -302,8 +302,8 @@ import Testing
                 providerUtilization: [.claudeCode: 60, .codex: 60],
                 providerResets: [.claudeCode: halfway, .codex: halfway], asOf: now),
             .init(
-                modelUtilization: ["claude-opus-5": 99, "claude-fable-5": 99],
-                modelResets: ["claude-opus-5": halfway, "claude-fable-5": halfway],
+                modelUtilization: ["claude-opus-5": 99, "claude-fable-5-1": 99],
+                modelResets: ["claude-opus-5": halfway, "claude-fable-5-1": halfway],
                 asOf: now),
         ]
         for purpose in allPurposes {
@@ -500,7 +500,7 @@ import Testing
 
         #expect(limits.providers == [.claudeCode, .codex])
         #expect(limits.models.contains("claude-opus-5"))
-        #expect(limits.models.contains("claude-fable-5"))
+        #expect(limits.models.contains("claude-fable-5-1"))
         // The same stale snapshots stop excluding routes as soon as their reset passes.
         let reset = IntelligenceRouter.Limits(
             claudeUsage: claude, codexUsage: codex,
@@ -568,7 +568,7 @@ import Testing
             codexUsage: nil, claudeRateLimit: nil, now: now)
 
         #expect(!limits.providers.contains(.claudeCode))
-        #expect(limits.contains(model: "claude-fable-5"))
+        #expect(limits.contains(model: "claude-fable-5-1"))
         #expect(!limits.contains(model: "claude-opus-5"))
         let resolution = IntelligenceRouter.route(
             purpose: .planning, level: .max,
@@ -654,7 +654,7 @@ import Testing
             connected: [.claudeCode, .codex], limits: limits,
             fallback: fallback)
         #expect(resolution.model == "claude-opus-5")
-        #expect(limits.modelUtilization["claude-fable-5"] == 80)
+        #expect(limits.modelUtilization["claude-fable-5-1"] == 80)
     }
 
     /// Equal-to or below elapsed time is sustainable and therefore neutral. A raw 40/60 split
@@ -820,7 +820,7 @@ import Testing
             connected: [.claudeCode, .codex, .grok],
             limits: .init(providerUtilization: [.claudeCode: 0, .codex: 0]),
             fallback: fallback)
-        #expect(rested.model == "claude-fable-5")
+        #expect(rested.model == "claude-fable-5-1")
     }
 
     @Test func familyCapacityContributesToModelWorthwhileScore() {
@@ -1006,7 +1006,7 @@ import Testing
     /// can produce this SKU on its own.
     private let fallback = (model: "app-default-model", effort: "high")
     private let reserved = IntelligenceRouter.Exclusion(
-        model: "claude-fable-5", reason: "reserved for the supervisor")
+        model: "claude-fable-5-1", reason: "reserved for the supervisor")
 
     /// The first stop is a sibling at the *same* level — the slider's ask is preserved, only the
     /// SKU moves.
@@ -1015,13 +1015,13 @@ import Testing
             purpose: .planning, level: .max, connected: [.claudeCode, .codex, .grok],
             excluding: reserved, fallback: fallback)
 
-        #expect(resolution.model != "claude-fable-5")
+        #expect(resolution.model != "claude-fable-5-1")
         #expect(resolution.isAvailable)
         #expect(
             IntelligenceRouter.matrix[.planning]?[.max]?
                 .contains { $0.sku == resolution.model } == true,
             "an exclusion should not move the route out of the requested cell")
-        #expect(resolution.reason.contains("claude-fable-5 is reserved for the supervisor"))
+        #expect(resolution.reason.contains("claude-fable-5-1 is reserved for the supervisor"))
     }
 
     /// With one provider connected the sibling doesn't exist, so the walk drops a level within the
@@ -1036,7 +1036,7 @@ import Testing
         #expect(resolution.effort == "high")
         #expect(resolution.model != fallback.model)
         #expect(resolution.isAvailable)
-        #expect(resolution.reason.contains("claude-fable-5 is reserved for the supervisor"))
+        #expect(resolution.reason.contains("claude-fable-5-1 is reserved for the supervisor"))
     }
 
     /// The last-resort case the exclusion is explicitly documented as losing: every Adversarial
@@ -1081,7 +1081,7 @@ import Testing
             pinned: .claudeCode, excluding: reserved, fallback: fallback)
 
         #expect(BackendID.forModel(resolution.model) == .claudeCode)
-        #expect(resolution.model != "claude-fable-5")
+        #expect(resolution.model != "claude-fable-5-1")
         #expect(resolution.isAvailable)
     }
 
