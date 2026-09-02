@@ -2824,8 +2824,12 @@ import Testing
         #expect(addDescription.contains("`feature` entity"))
         #expect(addDescription.contains("current progress"))
         #expect(addDescription.contains("Feature progress is explicitly in scope"))
-        let typeDescription = tool("nucleic_knowledge_add")?["inputSchema"]?["properties"]?
-            ["entities"]?["items"]?["properties"]?["type"]?["description"]?.stringValue ?? ""
+        // Stepped rather than one chain: JSONValue has both a String and an Int subscript, so an
+        // eight-deep chain is 2^8 overload combinations and the type checker gives up on it.
+        let addSchema: JSONValue? = tool("nucleic_knowledge_add")?["inputSchema"]
+        let entitySchema: JSONValue? = addSchema?["properties"]?["entities"]?["items"]
+        let typeSchema: JSONValue? = entitySchema?["properties"]?["type"]
+        let typeDescription = typeSchema?["description"]?.stringValue ?? ""
         #expect(typeDescription.contains("\"feature\""))
         #expect(typeDescription.contains("implementation-progress"))
         let editDescription = tool("nucleic_knowledge_edit")?["description"]?.stringValue ?? ""
