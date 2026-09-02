@@ -5492,7 +5492,17 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         project.name = trimmed
         do {
             try await database.saveProject(project)
+            // The descriptor cache includes the user-facing name carried by runner presence.
+            // Drop it before loadProjects schedules that publication, or peers can receive the
+            // old name again even though the dashboard below is already current.
+            projectDescriptorCache[id] = nil
             await loadProjects()
+            // Project metadata is projected in two places on other instances: the dashboard owns
+            // project headers, while each session summary repeats its project name for fallback
+            // grouping and surfaces such as Live Activity. Push both snapshots immediately so a
+            // rename cannot remain stale until a reconnect or an unrelated session event.
+            broadcast(.dashboard(await dashboardSnapshot()))
+            broadcast(.sessionList(await sessionSummaries()))
         } catch {
             lastError = "Rename failed: \(error)"
         }
@@ -13563,16 +13573,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     private func mutateSession(_ id: SessionID, _ body: (SessionController) async -> Void) async {
         guard let controller = await ensureController(for: id, prioritizing: true) else { return }
         await body(controller)
-        let snapshot = await controller.snapshot
-        persistedSessionRecords[id] = snapshot.session
-        persistedPendingApprovals[id] = snapshot.pendingApprovals
-        if id == openSessionID { openSession = snapshot.session }
-        upsertSummary(SessionSummary(snapshot.session, pendingApprovals: snapshot.pendingApprovals))
         // These mutations (favorite/archive/rename/disposition) emit no transcript event, so
         // push the refreshed summary explicitly — connected viewers (phones, peer Macs
         // mirroring this sidebar) would otherwise not see the change until the next event.
-        broadcast(.sessionUpdated(
-            wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals)))
+        await pushSessionSummary(for: controller, id: id)
     }
 
     /// Append a system log line to the open session's chat (e.g. header git actions).
@@ -17504,9 +17508,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // Remember the provisional title so the post-run rename can tell it apart
             // from one the user has since edited.
             self.autoTitles[id] = name
-            let snapshot = await controller.snapshot
-            self.upsertSummary(SessionSummary(snapshot.session, pendingApprovals: snapshot.pendingApprovals))
-            if id == self.openSessionID { self.openSession = snapshot.session }
+            // A title mutation emits no transcript event. Publish the same immediate metadata
+            // update as a user-initiated rename so every connected instance converges even when
+            // this first turn has no later event to incidentally refresh the row.
+            await self.pushSessionSummary(for: controller, id: id)
             // Now that the chat has a real title, seed its search keywords (background AFM work).
             self.scheduleSessionKeywords(id)
         } }
@@ -17539,9 +17544,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             guard await controller.snapshot.session.title == autoTitle else { return }
             await controller.rename(better)
             self.autoTitles[id] = better
-            let snapshot = await controller.snapshot
-            self.upsertSummary(SessionSummary(snapshot.session, pendingApprovals: snapshot.pendingApprovals))
-            if id == self.openSessionID { self.openSession = snapshot.session }
+            await self.pushSessionSummary(for: controller, id: id)
             // The title changed — refresh the search keywords to match the new name.
             self.scheduleSessionKeywords(id)
         } }

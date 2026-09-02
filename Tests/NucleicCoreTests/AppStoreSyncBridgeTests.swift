@@ -84,6 +84,82 @@ struct AppStoreSyncBridgeTests {
         await host.stop()
     }
 
+    @Test func localRenamesPushFreshMetadataToConnectedInstances() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+
+        let project = try #require(
+            await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let sessionID = try await store.createSession(
+            in: project, title: "original chat", prompt: "go")
+        store.openSessionID = sessionID
+        await store.awaitOpenSessionSettled()
+
+        let host = SyncHost(
+            identity: DeviceIdentity(), bridge: store, store: InMemoryPairedDeviceStore())
+        let listener = ManualListener()
+        try await host.start(listener: listener)
+        let (clientChannel, serverChannel) = MemoryChannel.pair()
+        listener.push(serverChannel)
+        let payload = await host.beginPairing()
+        let client = SyncClient(
+            channel: clientChannel, identity: DeviceIdentity(),
+            hostStaticKey: payload.hostStaticKey,
+            mode: .pair(secret: payload.pairingSecret),
+            deviceID: "peer-mac", deviceLabel: "Peer Mac")
+        let recorder = EventRecorder()
+        await recorder.consume(client.start())
+        _ = await recorder.waitFor { if case .ready = $0 { true } else { false } }
+
+        await store.renameOpenSession(to: "renamed chat")
+        let renamedSession = await recorder.waitFor {
+            if case .sessionUpdated(let summary) = $0 {
+                return summary.sessionID == sessionID && summary.title == "renamed chat"
+            }
+            return false
+        }
+        guard case .sessionUpdated(let sessionSummary) = renamedSession else {
+            Issue.record("no renamed session update")
+            await host.stop()
+            return
+        }
+        #expect(sessionSummary.title == "renamed chat")
+
+        await store.renameProject(project.id, to: "Renamed Project")
+        let dashboard = await recorder.waitFor {
+            if case .dashboard(let snapshot) = $0 {
+                return snapshot.projects.contains {
+                    $0.id == project.id && $0.name == "Renamed Project"
+                }
+            }
+            return false
+        }
+        guard case .dashboard(let snapshot) = dashboard else {
+            Issue.record("no renamed project dashboard")
+            await host.stop()
+            return
+        }
+        #expect(snapshot.projects.first { $0.id == project.id }?.name == "Renamed Project")
+
+        let sessionList = await recorder.waitFor {
+            if case .sessionList(let summaries) = $0 {
+                return summaries.contains {
+                    $0.sessionID == sessionID && $0.projectName == "Renamed Project"
+                }
+            }
+            return false
+        }
+        guard case .sessionList(let summaries) = sessionList else {
+            Issue.record("no project-refreshed session list")
+            await host.stop()
+            return
+        }
+        #expect(summaries.first { $0.sessionID == sessionID }?.projectName == "Renamed Project")
+
+        await host.stop()
+    }
+
     // MARK: Full-transcript mesh sync — serving side
 
     @Test func bridgeAdvertisesTranscriptSyncCapability() async throws {
