@@ -19305,6 +19305,30 @@ extension AppStore: HydrangeaTransferClaimProjection {
     }
 }
 
+/// What a Hydrangea dispatch for a given project would do with the mesh as it stands right now —
+/// both the composer's selectable/greyed gate and the reason it can show for either.
+///
+/// The distinction that matters is holder vs cloner: `MeshDispatchScorer.rank` ranks every host
+/// already holding the repository ahead of every host that must clone it first, and a dispatch to
+/// a cloner spends a `createProject` round-trip (a real `git clone`) before the chat starts. That
+/// is worth saying out loud in the composer rather than surprising the user with a slow first send.
+public enum MeshDispatchOutlook: Sendable, Equatable {
+    /// No host on the mesh can take the chat right now; a pick made anyway parks in the durable
+    /// queue until one returns.
+    case unavailable
+    /// A dispatch lands, but this Mac can't name where: a peer Mac's project (its owner does the
+    /// ranking, against a repository identity only it holds), or a managed runner booted on demand.
+    case unattributed
+    /// `hostName` already holds this repository — the chat starts there directly.
+    case holder(hostName: String)
+    /// No host holds it, but `hostName` advertised `canCreateProjects` and the project has an
+    /// origin remote, so the dispatcher clones it there first and then starts the chat.
+    case cloner(hostName: String)
+
+    /// Whether a dispatch sent this instant would start on a host rather than park in the queue.
+    public var lands: Bool { self != .unavailable }
+}
+
 /// `AppStore` is the host authority the iPhone projects (SYNC_PROTOCOL §1). Conformance lives
 /// in this file so it can reach `controllers` and the broadcast continuation; everything is
 /// `@MainActor`, satisfying the protocol's `async` requirements via cross-actor hops.
@@ -21244,21 +21268,54 @@ extension AppStore: SyncHostBridge {
         return descriptors
     }
 
-    /// Whether the composer should offer the "Mesh" destination for `project`: some connected,
-    /// acknowledging peer's presence card holds a matching repo. Synchronous (drives a menu's
-    /// visibility every render) — identity matching uses the cached descriptor, falling back to
-    /// UUID-only until the first presence publish warms the cache.
-    public func meshDispatchAvailable(for project: Project) -> Bool {
-        let descriptor = projectDescriptorCache[project.id] ?? ProjectDescriptor(
-            projectID: project.id, name: project.name, rootCommitSHA: nil,
-            normalizedRemote: nil, defaultBranch: project.defaultBranch.value)
-        return runnerPresenceByHost.contains { hostID, presence in
-            guard hostID != castOriginID, presence.acceptsMeshDispatch,
-                  presence.canRunAgents, presence.kind.canOwnSessions else { return false }
-            guard let peer = meshPeers.first(where: { $0.deviceID == hostID }),
-                  peer.connected, peer.canAcknowledgeDispatch else { return false }
-            return presence.projects.contains { $0.matches(descriptor) }
+    /// Rankable dispatch candidates from this Mac's own view of the mesh: every peer's presence
+    /// card paired with the liveness and dispatch-ack facts only the local connection knows. The
+    /// cockpit twin of `HydrangeaNode.dispatchCandidates()`, so the composer previews a dispatch
+    /// with the same inputs the node routes it with. Excludes this Mac — "Hydrangea" means
+    /// anywhere but here.
+    private func meshDispatchCandidates() -> [MeshDispatchScorer.Candidate] {
+        runnerPresenceByHost.compactMap { hostID, presence in
+            guard hostID != castOriginID,
+                  let peer = meshPeers.first(where: { $0.deviceID == hostID })
+            else { return nil }
+            return MeshDispatchScorer.Candidate(
+                hostID: hostID, presence: presence, live: peer.connected,
+                canAcknowledgeDispatch: peer.canAcknowledgeDispatch,
+                canReceiveSessionTransfer: peer.canReceiveSessionTransfer)
         }
+    }
+
+    /// What a Hydrangea dispatch for `project` would do with the hosts visible right now, decided
+    /// by the very scorer that routes it (``MeshDispatchScorer/rank``) so the composer's offer can
+    /// never be narrower than the engine behind it. Synchronous (drives a menu every render) —
+    /// identity matching uses the cached descriptor, falling back to UUID-only until the first
+    /// presence publish warms the cache.
+    ///
+    /// Until 2026-09-03 this asked only whether some peer's card *held* a matching repo, which is
+    /// strictly narrower than `rank`: that accepts a non-holder advertising `canCreateProjects` as
+    /// a **cloner** (ranked after every holder) whenever a clone URL exists, and
+    /// `HydrangeaNodeDispatch.attemptDispatch` acts on it by sending `createProject` first. So a
+    /// mesh of hosts that simply hadn't cloned the repo yet — the ordinary state of a fresh runner,
+    /// whose store `createProject` exists to seed (HYDRANGEA_RUNNER §7) — greyed the row out and
+    /// blamed it on nobody being free, when the host was free and merely didn't hold the project.
+    public func meshDispatchOutlook(for project: Project) -> MeshDispatchOutlook {
+        let descriptor = descriptor(for: project)
+        // `rank` consults the clone URL only for nil-ness, and `normalizedRemote` is non-nil
+        // exactly when `git remote get-url origin` succeeds — the same command `projectCloneURL`
+        // runs to produce the real URL at dispatch time. So the cached descriptor answers
+        // "is there something to clone from" without a git round-trip on the main actor.
+        guard let pick = MeshDispatchScorer.rank(
+            candidates: meshDispatchCandidates(), project: descriptor,
+            backend: nil, cloneURL: descriptor.normalizedRemote).first
+        else { return .unavailable }
+        let host = meshHostLabel(pick.hostID)
+        return pick.mustClone ? .cloner(hostName: host) : .holder(hostName: host)
+    }
+
+    /// Whether the composer should offer the "Mesh" destination for `project`: the scorer finds a
+    /// connected, acknowledging peer that either holds the repo or can clone it.
+    public func meshDispatchAvailable(for project: Project) -> Bool {
+        meshDispatchOutlook(for: project).lands
     }
 
     /// Whether the composer should even *offer* the Hydrangea destination for `project`: a live
@@ -21317,12 +21374,32 @@ extension AppStore: SyncHostBridge {
 
     public func meshDispatchPossible(for summary: ProjectSummary) -> Bool {
         guard let project = projectsByID[summary.id], !summary.isRemote else {
-            // No presence card to consult, so no way to grey the row out honestly. Offer it: the
-            // owner parks the chat on itself if the mesh turns out to be empty, which never loses
-            // the chat — the same graceful outcome the local path's durable queue gives.
-            return hasMeshDispatchHosts
+            // The owner does the ranking — it holds the repo and this Mac has no descriptor to
+            // score against — so the only fact worth checking from here is whether the chat can
+            // be handed to it at all: connected, and acknowledging dispatch. Beyond that the
+            // owner parks the chat on itself if its mesh turns out to be empty, which never loses
+            // it. (Until 2026-09-03 this read the *offline* paired roster, so the row stayed
+            // selectable while pointing at a Mac that was asleep.)
+            guard let hostID = summary.hostID else { return hasMeshDispatchHosts }
+            return meshPeers.contains {
+                $0.deviceID == hostID && $0.connected && $0.canAcknowledgeDispatch
+            }
         }
         return meshDispatchPossible(for: project)
+    }
+
+    /// ``meshDispatchOutlook(for:)`` for a project selected anywhere in the mesh. A peer's project
+    /// resolves only as far as "a dispatch lands" — naming the host that would take it needs the
+    /// repository identity, which belongs to the owner.
+    public func meshDispatchOutlook(for summary: ProjectSummary) -> MeshDispatchOutlook {
+        guard let project = projectsByID[summary.id], !summary.isRemote else {
+            return meshDispatchPossible(for: summary) ? .unattributed : .unavailable
+        }
+        let outlook = meshDispatchOutlook(for: project)
+        // No host of the user's own, but a managed runner can be booted on demand: the dispatch
+        // lands, on a machine that doesn't exist yet and so can't be named.
+        if outlook == .unavailable, RunnerSettings.serviceEnabled { return .unattributed }
+        return outlook
     }
 
     /// Fold fresh presence casts into the dispatcher's candidate pool (latest per host).
