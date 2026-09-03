@@ -3,9 +3,9 @@ import Testing
 
 @testable import NucleicCore
 
-/// The live canvas layout. Three properties carry the whole feature: it **settles** (a graph view
-/// that never stops moving is unusable), it **survives a poll** (the viewer re-reads the store every
-/// two seconds, and the picture must not jump when nothing structural changed), and it stays
+/// The live layout. Three properties carry the whole feature: it **settles** (a graph view that
+/// never stops moving is unusable), it **survives a poll** (the viewer re-reads the store every two
+/// seconds, and the picture must not jump when nothing structural changed), and it stays
 /// **deterministic** for the same reason `KnowledgeGraphLayout` does.
 @Suite("KnowledgeGraphSimulation — magnetic layout")
 struct KnowledgeGraphSimulationTests {
@@ -83,19 +83,10 @@ struct KnowledgeGraphSimulationTests {
         return snapshot(nodes, edges)
     }
 
-    private func disc(
+    private func ball(
         _ prefix: String, in positions: [String: KnowledgeGraphPoint]
     ) -> (center: KnowledgeGraphPoint, radius: Double) {
-        let members = positions.filter { $0.key.hasPrefix(prefix) }.map(\.value)
-        #expect(members.count == 6)
-        let center = KnowledgeGraphPoint(
-            x: members.reduce(0) { $0 + $1.x } / Double(max(members.count, 1)),
-            y: members.reduce(0) { $0 + $1.y } / Double(max(members.count, 1)))
-        return (center, members.reduce(0.0) { max($0, distance($1, center)) })
-    }
-
-    private func distance(_ a: KnowledgeGraphPoint, _ b: KnowledgeGraphPoint) -> Double {
-        ((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y)).squareRoot()
+        KnowledgeGraphLayoutTests.ball(prefix, in: positions)
     }
 
     // MARK: - Clusters
@@ -103,12 +94,12 @@ struct KnowledgeGraphSimulationTests {
     /// Gravity pulls each *group's* middle toward the center, not each node — so groups that share
     /// no relation drift apart instead of being stacked into one pit where they interleave. This is
     /// the property that makes a hundred-entity graph legible at all.
-    @Test func unrelatedGroupsSettleIntoSeparatePatches() {
+    @Test func unrelatedGroupsSettleIntoSeparateRegions() {
         let positions = settled(clustered()).positions
-        let discs = ["alpha", "beta", "gamma"].map { disc($0, in: positions) }
-        for (i, one) in discs.enumerated() {
-            for other in discs[(i + 1)...] {
-                let gap = distance(one.center, other.center) - one.radius - other.radius
+        let balls = ["alpha", "beta", "gamma"].map { ball($0, in: positions) }
+        for (i, one) in balls.enumerated() {
+            for other in balls[(i + 1)...] {
+                let gap = one.center.distance(to: other.center) - one.radius - other.radius
                 #expect(gap > 0, "two unrelated groups settled on top of each other")
             }
         }
@@ -119,27 +110,43 @@ struct KnowledgeGraphSimulationTests {
     @Test func everyNodeStaysWithItsOwnGroup() {
         let positions = settled(clustered()).positions
         let groups = ["alpha", "beta", "gamma"]
-        let discs = groups.map { disc($0, in: positions) }
+        let balls = groups.map { ball($0, in: positions) }
         for (name, point) in positions {
             guard let own = groups.firstIndex(where: { name.hasPrefix($0) }) else { continue }
-            for (index, other) in discs.enumerated() where index != own {
+            for (index, other) in balls.enumerated() where index != own {
                 #expect(
-                    distance(point, discs[own].center) < distance(point, other.center),
+                    point.distance(to: balls[own].center) < point.distance(to: other.center),
                     "\(name) settled closer to \(groups[index]) than to its own group")
             }
         }
     }
 
-    /// Entities nothing relates to belong to no group, so they are parked outside whatever the
-    /// groups occupy rather than shoved into the middle of one.
-    @Test func looseEntitiesSitOutsideTheGroups() throws {
+    /// Entities nothing relates to belong to no group, so they gather in a cloud of their own that
+    /// is kept off every group — never shoved into the middle of one, and never wrapped around the
+    /// picture as a shell the reader has to look through.
+    @Test func looseEntitiesStayClearOfTheGroups() throws {
         let positions = settled(clustered()).positions
-        let clustersExtent = positions
-            .filter { !$0.key.hasPrefix("Loose") && !$0.key.hasPrefix("AlsoLoose") }
-            .reduce(0.0) { max($0, $1.value.radius) }
+        let balls = ["alpha", "beta", "gamma"].map { ball($0, in: positions) }
         for name in ["Loose", "AlsoLoose"] {
             let point = try #require(positions[name])
-            #expect(point.radius > clustersExtent, "\(name) was pulled in among the groups")
+            for (group, region) in zip(["alpha", "beta", "gamma"], balls) {
+                #expect(
+                    point.distance(to: region.center) > region.radius,
+                    "\(name) was pulled in among \(group)")
+            }
+        }
+    }
+
+    /// The loose cloud is a group like the others: pulled toward the middle so it stays part of the
+    /// picture, but not so far that it lands inside the structure.
+    @Test func theLooseCloudStaysWithThePicture() throws {
+        let sim = settled(clustered())
+        let positions = sim.positions
+        let extent = positions.values.map(\.radius).max() ?? 0
+        for name in ["Loose", "AlsoLoose"] {
+            let point = try #require(positions[name])
+            #expect(point.radius <= extent * 1.001)
+            #expect(point.radius < 2.5, "\(name) drifted away from the picture")
         }
     }
 
@@ -152,7 +159,7 @@ struct KnowledgeGraphSimulationTests {
     }
 
     /// The whole reason for the cooling schedule: damping alone lets a frustrated graph shiver
-    /// forever, and a canvas that never stops redrawing is both unreadable and a battery leak.
+    /// forever, and a view that never stops redrawing is both unreadable and a battery leak.
     @Test func theLayoutComesToRest() {
         var sim = KnowledgeGraphSimulation()
         let snapshot = sample()
@@ -163,7 +170,7 @@ struct KnowledgeGraphSimulationTests {
         #expect(sim.energy < 0.01)
     }
 
-    /// Stepping a settled layout must be a no-op, not a slow drift — the canvas calls `step` again
+    /// Stepping a settled layout must be a no-op, not a slow drift — the view calls `step` again
     /// the moment anything else reheats it.
     @Test func aSettledLayoutDoesNotMove() throws {
         var sim = settled(sample())
@@ -172,9 +179,9 @@ struct KnowledgeGraphSimulationTests {
         #expect(sim.positions == before)
     }
 
-    @Test func everythingStaysNearTheUnitDisc() throws {
+    @Test func everythingStaysNearTheUnitBall() throws {
         for point in settled(sample()).positions.values {
-            #expect(point.x.isFinite && point.y.isFinite)
+            #expect(point.x.isFinite && point.y.isFinite && point.z.isFinite)
             // The view frames whatever extent it finds, so this is a sanity bound on the physics
             // balancing rather than a hard clip: gravity must beat the summed repulsion.
             #expect(point.radius < 2)
@@ -185,9 +192,8 @@ struct KnowledgeGraphSimulationTests {
         let positions = settled(sample()).positions
         for (name, point) in positions {
             for (other, otherPoint) in positions where other != name {
-                let dx = point.x - otherPoint.x, dy = point.y - otherPoint.y
                 #expect(
-                    (dx * dx + dy * dy).squareRoot() > 0.05,
+                    point.distance(to: otherPoint) > 0.05,
                     "\(name) and \(other) landed on top of each other")
             }
         }
@@ -223,10 +229,10 @@ struct KnowledgeGraphSimulationTests {
         #expect(sim.isSettled, "an unchanged poll must not restart the animation")
     }
 
-    /// An observation added to an existing entity resizes its badge but must not move the graph.
+    /// An observation added to an existing entity resizes its node but must not move the graph.
     ///
-    /// A bigger badge can be touching a neighbor it used to clear, so the layout is allowed to go
-    /// looking — settling for the badge the entity has *now* is the whole point of sizing the
+    /// A bigger node can be touching a neighbor it used to clear, so the layout is allowed to go
+    /// looking — settling for the size the entity has *now* is the whole point of sizing the
     /// physics from the observation count. What it may not do is take the chance to relayout: the
     /// poll comes round every two seconds, and a picture that rearranged itself each time an
     /// observation landed would be unreadable to anyone actually recording something.
@@ -247,7 +253,7 @@ struct KnowledgeGraphSimulationTests {
         for (name, point) in sim.positions {
             let was = try #require(before[name])
             #expect(
-                distance(point, was) < 0.05,
+                point.distance(to: was) < 0.05,
                 "\(name) travelled because an unrelated entity grew an observation")
         }
     }
@@ -293,8 +299,7 @@ struct KnowledgeGraphSimulationTests {
         for (name, point) in positions {
             #expect(point.radius > 0.1, "\(name) started at the origin")
             for (other, otherPoint) in positions where other != name {
-                let dx = point.x - otherPoint.x, dy = point.y - otherPoint.y
-                #expect((dx * dx + dy * dy).squareRoot() > 0.01)
+                #expect(point.distance(to: otherPoint) > 0.01)
             }
         }
     }
@@ -320,7 +325,7 @@ struct KnowledgeGraphSimulationTests {
         return snapshot(nodes, edges)
     }
 
-    /// The property the whole layout exists for: two badges never cover each other, whatever the
+    /// The property the whole layout exists for: two nodes never cover each other, whatever the
     /// graph. Checked on a graph big enough that the picture is fitted to the frame at a scale where
     /// spacing has to be *earned* — the failure this replaced put three quarters of the nodes into a
     /// central knot where thousands of pairs overlapped.
@@ -332,7 +337,7 @@ struct KnowledgeGraphSimulationTests {
             for (other, otherPoint) in positions where other < name {
                 let otherRadius = try #require(sim.radius(of: other))
                 #expect(
-                    distance(point, otherPoint) > radius + otherRadius,
+                    point.distance(to: otherPoint) > radius + otherRadius,
                     "\(name) and \(other) overlap")
             }
         }
@@ -357,7 +362,7 @@ struct KnowledgeGraphSimulationTests {
             let radius = try #require(sim.radius(of: name))
             for (other, otherPoint) in positions where other < name {
                 let otherRadius = try #require(sim.radius(of: other))
-                #expect(distance(point, otherPoint) > radius + otherRadius)
+                #expect(point.distance(to: otherPoint) > radius + otherRadius)
             }
         }
     }
@@ -365,7 +370,7 @@ struct KnowledgeGraphSimulationTests {
     /// A relation must not pull its ends into each other. The rest length is measured in the two
     /// nodes' own sizes, so the better connected a graph is the *more* room it takes — where a
     /// single rest length shared by the whole graph meant every one of a project's relations was
-    /// actively pulling a pair of badges into overlap.
+    /// actively pulling a pair of nodes into overlap.
     @Test func aRelationRestsFurtherApartThanItsEndsAreWide() throws {
         let snapshot = large()
         let sim = settled(snapshot, seconds: 20)
@@ -374,15 +379,15 @@ struct KnowledgeGraphSimulationTests {
             let to = try #require(sim.position(of: edge.to))
             let room = try #require(sim.radius(of: edge.from))
                 + #require(sim.radius(of: edge.to))
-            #expect(distance(from, to) > room, "\(edge.from) → \(edge.to) rests inside its own ends")
+            #expect(from.distance(to: to) > room, "\(edge.from) → \(edge.to) rests inside its own ends")
         }
     }
 
     /// Density has to be roughly even across the picture, because the view *fits* whatever extent it
-    /// finds into the window: a layout that peaks in the middle spends the frame twice over, crushing
-    /// the middle into a knot while the rim sits empty. Uniform density would put about a ninth of
-    /// the nodes inside the inner third of the radius; the knot this replaced put three quarters
-    /// there.
+    /// finds into the frame: a layout that peaks in the middle spends the frame twice over, crushing
+    /// the middle into a knot while the rim sits empty. Uniform density in a ball would put about a
+    /// twenty-seventh of the nodes inside the inner third of the radius; the knot this replaced put
+    /// three quarters there.
     @Test func theGraphSpreadsThroughTheFrameInsteadOfKnotting() {
         let positions = settled(large(), seconds: 20).positions
         let radii = positions.values.map(\.radius)
@@ -393,8 +398,21 @@ struct KnowledgeGraphSimulationTests {
             "\(inner) of \(radii.count) nodes are packed into the inner third of the picture")
     }
 
+    /// The live layout has to keep using the depth the seed gave it: a graph whose physics let it
+    /// collapse onto a plane would lose exactly the room the third axis was added for.
+    @Test func theLayoutStaysThreeDimensional() {
+        let positions = settled(large(), seconds: 20).positions.values
+        let spread = { (axis: (KnowledgeGraphPoint) -> Double) -> Double in
+            let values = positions.map(axis)
+            return (values.max() ?? 0) - (values.min() ?? 0)
+        }
+        let x = spread(\.x), y = spread(\.y), z = spread(\.z)
+        let widest = max(x, y, z)
+        #expect(min(x, y, z) > widest * 0.45, "the layout flattened to \(x) × \(y) × \(z)")
+    }
+
     /// An entity with more recorded about it is drawn bigger, so it has to be *given* more room —
-    /// otherwise the canvas draws a badge over a neighbor the layout thought it had cleared.
+    /// otherwise the renderer draws a sphere over a neighbor the layout thought it had cleared.
     @Test func aWellDocumentedEntityClaimsMoreRoom() throws {
         var sim = KnowledgeGraphSimulation()
         sim.sync(with: snapshot([node("Small", observations: 1), node("Big", observations: 40)]))
@@ -428,14 +446,14 @@ struct KnowledgeGraphSimulationTests {
         let radius = try #require(sim.radius(of: "n59"))
         for (name, point) in sim.positions where name != "n59" {
             #expect(
-                try distance(dropped, point) > radius + #require(sim.radius(of: name)),
+                try dropped.distance(to: point) > radius + #require(sim.radius(of: name)),
                 "\(name) was left underneath the node dropped on it")
         }
     }
 
     @Test func aPinnedNodeStaysWhereItWasPut() throws {
         var sim = settled(sample())
-        let target = KnowledgeGraphPoint(x: 0.71, y: -0.33)
+        let target = KnowledgeGraphPoint(x: 0.71, y: -0.33, z: 0.2)
         sim.pin("SpokeA", at: target)
         #expect(sim.isPinned("SpokeA"))
         #expect(sim.pinnedNames == ["SpokeA"])
@@ -447,17 +465,16 @@ struct KnowledgeGraphSimulationTests {
     @Test func draggingAHubPullsItsNeighborhood() throws {
         var sim = settled(sample())
         let spokeBefore = try #require(sim.position(of: "SpokeB"))
-        sim.pin("Hub", at: KnowledgeGraphPoint(x: 1.6, y: 1.6))
+        sim.pin("Hub", at: KnowledgeGraphPoint(x: 1.6, y: 1.6, z: -1.2))
         for _ in 0..<180 { sim.step(1.0 / 60) }
         let spokeAfter = try #require(sim.position(of: "SpokeB"))
-        let dx = spokeAfter.x - spokeBefore.x, dy = spokeAfter.y - spokeBefore.y
-        #expect((dx * dx + dy * dy).squareRoot() > 0.1, "the spoke ignored its hub moving")
+        #expect(spokeAfter.distance(to: spokeBefore) > 0.1, "the spoke ignored its hub moving")
     }
 
     /// A pin survives the poll that lands mid-drag — it is tracked by name, not by array index.
     @Test func pinsSurviveAGraphChange() throws {
         var sim = settled(sample())
-        let target = KnowledgeGraphPoint(x: -0.4, y: 0.5)
+        let target = KnowledgeGraphPoint(x: -0.4, y: 0.5, z: 0.1)
         sim.pin("PairLeft", at: target)
         // An entity sorting *before* the pinned one, so a naive index-based pin would slip.
         let grown = snapshot(
@@ -470,7 +487,7 @@ struct KnowledgeGraphSimulationTests {
 
     @Test func releasingHandsANodeBackToThePhysics() throws {
         var sim = settled(sample())
-        sim.pin("SpokeC", at: KnowledgeGraphPoint(x: 1.5, y: 0))
+        sim.pin("SpokeC", at: KnowledgeGraphPoint(x: 1.5, y: 0, z: 0))
         for _ in 0..<120 { sim.step(1.0 / 60) }
         let held = try #require(sim.position(of: "SpokeC"))
         sim.unpinAll()
@@ -484,7 +501,7 @@ struct KnowledgeGraphSimulationTests {
     @Test func resetReturnsToTheDeterministicLayout() {
         let snapshot = sample()
         var sim = settled(snapshot)
-        sim.pin("Hub", at: KnowledgeGraphPoint(x: 1.9, y: 1.9))
+        sim.pin("Hub", at: KnowledgeGraphPoint(x: 1.9, y: 1.9, z: 0))
         for _ in 0..<120 { sim.step(1.0 / 60) }
         sim.reset(to: snapshot, seed: KnowledgeGraphLayout.positions(for: snapshot))
         #expect(sim.pinnedNames.isEmpty)
@@ -509,7 +526,7 @@ struct KnowledgeGraphSimulationTests {
         sim.sync(with: snapshot, seed: KnowledgeGraphLayout.positions(for: snapshot))
         #expect(sim.isSettled)
         sim.step(1.0 / 60)
-        #expect(sim.position(of: "Only") == KnowledgeGraphPoint(x: 0, y: 0))
+        #expect(sim.position(of: "Only") == KnowledgeGraphPoint(x: 0, y: 0, z: 0))
     }
 
     /// A self-relation is the only edge one entity can own; it must not become a zero-length spring
@@ -523,7 +540,7 @@ struct KnowledgeGraphSimulationTests {
         sim.sync(with: snapshot, seed: KnowledgeGraphLayout.positions(for: snapshot))
         for _ in 0..<600 { sim.step(1.0 / 60) }
         let point = try #require(sim.position(of: "Recursive"))
-        #expect(point.x.isFinite && point.y.isFinite)
+        #expect(point.x.isFinite && point.y.isFinite && point.z.isFinite)
     }
 
     /// Two entities seeded at exactly the same spot have no direction to separate along; the
@@ -533,13 +550,12 @@ struct KnowledgeGraphSimulationTests {
         let snapshot = KnowledgeGraphSnapshot(
             nodes: [node("A"), node("B")], totalEntities: 2)
         sim.sync(with: snapshot, seed: [
-            "A": KnowledgeGraphPoint(x: 0, y: 0), "B": KnowledgeGraphPoint(x: 0, y: 0),
+            "A": KnowledgeGraphPoint(x: 0, y: 0, z: 0), "B": KnowledgeGraphPoint(x: 0, y: 0, z: 0),
         ])
         for _ in 0..<600 { sim.step(1.0 / 60) }
         let a = try #require(sim.position(of: "A")), b = try #require(sim.position(of: "B"))
-        #expect(a.x.isFinite && a.y.isFinite && b.x.isFinite && b.y.isFinite)
-        let dx = a.x - b.x, dy = a.y - b.y
-        #expect((dx * dx + dy * dy).squareRoot() > 0.05)
+        #expect(a.radius.isFinite && b.radius.isFinite)
+        #expect(a.distance(to: b) > 0.05)
     }
 
     /// A frame that arrives late — a stalled run loop, a window that was just unhidden — must not
@@ -550,7 +566,7 @@ struct KnowledgeGraphSimulationTests {
         sim.sync(with: snapshot, seed: KnowledgeGraphLayout.positions(for: snapshot))
         for _ in 0..<20 { sim.step(5) }
         for point in sim.positions.values {
-            #expect(point.x.isFinite && point.y.isFinite)
+            #expect(point.x.isFinite && point.y.isFinite && point.z.isFinite)
             #expect(point.radius < 4)
         }
     }
