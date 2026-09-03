@@ -203,6 +203,7 @@ extension ProtocolJSON {
         case .hydrangeaHeads: wireDialect == .v2 ? "hydrangeaHeads" : "carbonHeads"
         case .hydrangeaHeadAdvanced:
             wireDialect == .v2 ? "hydrangeaHeadAdvanced" : "carbonHeadAdvanced"
+        case .hydrangeaStorageChanged: "hydrangeaStorageChanged"
         case .hydrangeaManifestData:
             wireDialect == .v2 ? "hydrangeaManifestData" : "carbonManifestData"
         case .hydrangeaManifestUnavailable:

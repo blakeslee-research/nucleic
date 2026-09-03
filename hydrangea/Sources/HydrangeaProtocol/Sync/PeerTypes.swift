@@ -49,6 +49,30 @@ public struct PeerCapabilities: Sendable, Codable, Equatable, Hashable {
     }
 }
 
+public enum WireHydrangeaStorageMode: String, Codable, Sendable, Equatable {
+    case all
+    case optimize
+}
+
+public struct WireHydrangeaStoragePresence: Codable, Sendable, Equatable, Hashable {
+    public let hydrangeaStorageMode: WireHydrangeaStorageMode
+    public let hydrangeaRemainingBudgetBytes: UInt64
+    public let hydrangeaAcceptsNewPlacements: Bool
+    public let hydrangeaAlwaysOn: Bool
+
+    public init(
+        hydrangeaStorageMode: WireHydrangeaStorageMode,
+        hydrangeaRemainingBudgetBytes: UInt64,
+        hydrangeaAcceptsNewPlacements: Bool,
+        hydrangeaAlwaysOn: Bool
+    ) {
+        self.hydrangeaStorageMode = hydrangeaStorageMode
+        self.hydrangeaRemainingBudgetBytes = hydrangeaRemainingBudgetBytes
+        self.hydrangeaAcceptsNewPlacements = hydrangeaAcceptsNewPlacements
+        self.hydrangeaAlwaysOn = hydrangeaAlwaysOn
+    }
+}
+
 /// What a peer's handshakes have said about its Hydrangea wire readiness (SDK design §7.1.1,
 /// §7.4 steps 2/5), recorded durably per paired device so the fleet gate survives a restart and
 /// still counts a device that is currently offline — which is the whole point, since the device
@@ -89,6 +113,9 @@ public struct PeerWireObservation: Sendable, Codable, Equatable, Hashable {
     public var negotiatedWireDialect: Int?
     /// The peer's release channel, because §7.6 measures the floor per channel.
     public var channel: ReleaseChannel?
+    /// The peer's most recently advertised storage posture. Unlike the sticky crypto facts above,
+    /// this is live state and is replaced only by a non-older observation.
+    public var hydrangeaStorage: WireHydrangeaStoragePresence?
     /// When this record was last written.
     public var observedAt: Date?
 
@@ -100,6 +127,7 @@ public struct PeerWireObservation: Sendable, Codable, Equatable, Hashable {
         maxDecodableWireDialect: Int? = nil,
         negotiatedWireDialect: Int? = nil,
         channel: ReleaseChannel? = nil,
+        hydrangeaStorage: WireHydrangeaStoragePresence? = nil,
         observedAt: Date? = nil
     ) {
         self.canOpenSealedV2At = canOpenSealedV2At
@@ -110,6 +138,7 @@ public struct PeerWireObservation: Sendable, Codable, Equatable, Hashable {
         self.maxDecodableWireDialect = maxDecodableWireDialect
         self.negotiatedWireDialect = negotiatedWireDialect
         self.channel = channel
+        self.hydrangeaStorage = hydrangeaStorage
         self.observedAt = observedAt
     }
 
@@ -155,6 +184,11 @@ public struct PeerWireObservation: Sendable, Codable, Equatable, Hashable {
         maxDecodableWireDialect = observed.maxDecodableWireDialect ?? maxDecodableWireDialect
         negotiatedWireDialect = observed.negotiatedWireDialect ?? negotiatedWireDialect
         channel = observed.channel ?? channel
+        // Assigned unconditionally, unlike the fields above: this is a live posture, not an
+        // accumulated fact, so a peer that has *stopped* advertising storage must go back to nil
+        // rather than keeping a stale budget forever. The not-older guard above is what makes that
+        // safe, and it matches the live `Welcome` folds.
+        hydrangeaStorage = observed.hydrangeaStorage
         observedAt = observed.observedAt ?? observedAt
     }
 
@@ -169,7 +203,7 @@ public struct PeerWireObservation: Sendable, Codable, Equatable, Hashable {
         case canOpenSealedV2At, lastAdvertisedCanOpenSealedV2, maxDecodableWireDialect
         case canRestoreHydrangeaRetainedRootsV1At
         case lastAdvertisedCanRestoreHydrangeaRetainedRootsV1
-        case negotiatedWireDialect, channel, observedAt
+        case negotiatedWireDialect, channel, hydrangeaStorage, observedAt
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -186,6 +220,8 @@ public struct PeerWireObservation: Sendable, Codable, Equatable, Hashable {
         self.negotiatedWireDialect =
             try c.decodeIfPresent(Int.self, forKey: .negotiatedWireDialect)
         self.channel = try c.decodeIfPresent(ReleaseChannel.self, forKey: .channel)
+        self.hydrangeaStorage =
+            try c.decodeIfPresent(WireHydrangeaStoragePresence.self, forKey: .hydrangeaStorage)
         self.observedAt = try c.decodeIfPresent(Date.self, forKey: .observedAt)
     }
 }
@@ -300,6 +336,8 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
     /// Whether this member is always-on (D4: a runner, or a user-pinned Mac) — pinned into
     /// every replica set it's eligible for (spec §5.2). Omitted ⇒ `false`.
     public let alwaysOn: Bool
+    /// The device's current Hydrangea storage posture. Omitted by clients that do not own a store.
+    public let hydrangeaStorage: WireHydrangeaStoragePresence?
     /// Whether this device can *open* a v2-sealed Hydrangea blob (SDK design §7.1.1, §7.4 step 5).
     /// Unlike every capability above it this gates **no verb** — nothing is sent or withheld on
     /// account of it, so do not go looking for the message it unlocks. It is a fleet-readiness
@@ -342,6 +380,7 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         canDirectConnect: Bool = false,
         canMirrorHydrangea: Bool = false,
         alwaysOn: Bool = false,
+        hydrangeaStorage: WireHydrangeaStoragePresence? = nil,
         canOpenSealedV2: Bool = false,
         maxDecodableWireDialect: Int = SyncProtocol.version,
         canRestoreHydrangeaRetainedRootsV1: Bool = false
@@ -356,6 +395,7 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         self.canDirectConnect = canDirectConnect
         self.canMirrorHydrangea = canMirrorHydrangea
         self.alwaysOn = alwaysOn
+        self.hydrangeaStorage = hydrangeaStorage
         self.canOpenSealedV2 = canOpenSealedV2
         self.maxDecodableWireDialect = maxDecodableWireDialect
         self.canRestoreHydrangeaRetainedRootsV1 = canRestoreHydrangeaRetainedRootsV1
@@ -370,6 +410,7 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         case canMirrorHydrangea = "canMirrorCarbon"
         case canMirrorHydrangeaV2 = "canMirrorHydrangea"
         case alwaysOn
+        case hydrangeaStorage
         // Must stay spelled exactly as `HydrangeaCryptoFloor.capabilityKey`.
         case canOpenSealedV2
         case maxDecodableWireDialect
@@ -391,6 +432,8 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
             ?? c.decodeIfPresent(Bool.self, forKey: .canMirrorHydrangea)
             ?? false
         self.alwaysOn = try c.decodeIfPresent(Bool.self, forKey: .alwaysOn) ?? false
+        self.hydrangeaStorage =
+            try c.decodeIfPresent(WireHydrangeaStoragePresence.self, forKey: .hydrangeaStorage)
         self.canOpenSealedV2 =
             try c.decodeIfPresent(Bool.self, forKey: .canOpenSealedV2) ?? false
         self.maxDecodableWireDialect =
@@ -415,6 +458,7 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
             try c.encode(canMirrorHydrangea, forKey: .canMirrorHydrangeaV2)
         }
         try c.encode(alwaysOn, forKey: .alwaysOn)
+        try c.encodeIfPresent(hydrangeaStorage, forKey: .hydrangeaStorage)
         try c.encode(canOpenSealedV2, forKey: .canOpenSealedV2)
         try c.encode(maxDecodableWireDialect, forKey: .maxDecodableWireDialect)
         try c.encode(

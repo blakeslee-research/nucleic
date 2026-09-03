@@ -276,6 +276,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// verbs). A mirror must not send any of the four unless this is set; an older peer throws
     /// on the unknown tag (same gating contract as `canTransferOnRequest`). Omitted ⇒ `false`.
     public let canServeHydrangea: Bool
+    /// The host's current Hydrangea storage posture. Omitted by hosts that do not own a store.
+    public let hydrangeaStorage: WireHydrangeaStoragePresence?
     /// Whether this host accepts `ClientMsg.markSessionDone` — a remote surface hand-marking a chat
     /// "Done" (its last turn's disposition flips to `.completed`), the wire counterpart of the Mac
     /// sidebar's "Mark Done". A client must not send it unless this is set; an older host throws on
@@ -350,6 +352,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         canResolveProcessStall: Bool = false,
         canTransferOnRequest: Bool = false,
         canServeHydrangea: Bool = false,
+        hydrangeaStorage: WireHydrangeaStoragePresence? = nil,
         canMarkSessionDone: Bool = false,
         canRouteIntelligence: Bool = false,
         canStartChatDirect: Bool = false,
@@ -382,6 +385,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canResolveProcessStall = canResolveProcessStall
         self.canTransferOnRequest = canTransferOnRequest
         self.canServeHydrangea = canServeHydrangea
+        self.hydrangeaStorage = hydrangeaStorage
         self.canMarkSessionDone = canMarkSessionDone
         self.canRouteIntelligence = canRouteIntelligence
         self.canStartChatDirect = canStartChatDirect
@@ -406,6 +410,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         // Pinned to its pre-Hydrangea spelling — hosts already advertise this key.
         case canServeHydrangea = "canServeCarbon"
         case canServeHydrangeaV2 = "canServeHydrangea"
+        case hydrangeaStorage
         case canMarkSessionDone
         case canRouteIntelligence
         case canStartChatDirect
@@ -463,6 +468,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canServeHydrangea = try c.decodeIfPresent(Bool.self, forKey: .canServeHydrangeaV2)
             ?? c.decodeIfPresent(Bool.self, forKey: .canServeHydrangea)
             ?? false
+        self.hydrangeaStorage =
+            try c.decodeIfPresent(WireHydrangeaStoragePresence.self, forKey: .hydrangeaStorage)
         self.canMarkSessionDone =
             try c.decodeIfPresent(Bool.self, forKey: .canMarkSessionDone) ?? false
         self.canRouteIntelligence =
@@ -508,6 +515,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         if encoder.hydrangeaWireDialect == .v2 {
             try c.encode(canServeHydrangea, forKey: .canServeHydrangeaV2)
         }
+        try c.encodeIfPresent(hydrangeaStorage, forKey: .hydrangeaStorage)
         try c.encode(canMarkSessionDone, forKey: .canMarkSessionDone)
         try c.encode(canRouteIntelligence, forKey: .canRouteIntelligence)
         try c.encode(canStartChatDirect, forKey: .canStartChatDirect)
