@@ -156,9 +156,8 @@ public actor HydrangeaNode {
         let transferClaimAuthority = HydrangeaTransferClaimAuthority()
         let persistenceCoordinator = HydrangeaPersistenceCoordinator(
             runtime: dependencies.persistenceRuntime,
-            settingsConsumer: { snapshot in
-                HydrangeaNodeSettings.publishRuntimeSnapshot(
-                    snapshot, durabilityStoreRoot: configuration.durabilityStoreRoot)
+            settingsConsumer: { [durabilityRuntimeBox] snapshot in
+                await durabilityRuntimeBox.updatePolicy(HydrangeaDurabilityPolicy(snapshot))
             })
         let initialDiagnostics = HydrangeaServerDiagnostics(
             state: .off,

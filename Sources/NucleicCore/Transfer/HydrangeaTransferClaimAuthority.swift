@@ -48,6 +48,12 @@ package struct HydrangeaTransferClaimLease: Sendable, Equatable {
     }
 }
 
+/// An exclusive, non-transfer session lease. It shares the writer lane so durability captures
+/// and session moves cannot enter while the holder mutates the session worktree.
+package struct HydrangeaExclusiveSessionLease: Sendable, Equatable {
+    fileprivate let transferLease: HydrangeaTransferClaimLease
+}
+
 /// FIFO writer-preferred arbitration between durability captures (readers) and session moves
 /// (writers). A queued writer immediately closes admission to later readers for its session.
 package actor HydrangeaTransferClaimAuthority {
@@ -116,6 +122,21 @@ package actor HydrangeaTransferClaimAuthority {
                 readersBySession[sessionID] = remaining
             }
         }
+    }
+
+    package func acquireExclusiveSessionLease(
+        sessionID: SessionID,
+        reason: String
+    ) async throws -> HydrangeaExclusiveSessionLease {
+        guard !reason.isEmpty else { throw SessionTransferError.alreadyTransferring(sessionID) }
+        let (lease, _) = try await acquireTransfer(
+            sessionID: sessionID,
+            transferID: "exclusive:\(reason):\(UUID().uuidString)")
+        return HydrangeaExclusiveSessionLease(transferLease: lease)
+    }
+
+    package func releaseExclusiveSessionLease(_ lease: HydrangeaExclusiveSessionLease) {
+        _ = releaseTransfer(lease.transferLease)
     }
 
     package func acquireTransfer(

@@ -4,6 +4,19 @@ import HydrangeaMesh
 import HydrangeaCore
 import HydrangeaTransfer
 
+private actor HydrangeaStorageEvictionSchedule {
+    static let shared = HydrangeaStorageEvictionSchedule()
+    private var lastAttemptByNode: [ObjectIdentifier: Date] = [:]
+
+    func claim(node: ObjectIdentifier, now: Date, interval: TimeInterval) -> Bool {
+        if let last = lastAttemptByNode[node], now.timeIntervalSince(last) < interval {
+            return false
+        }
+        lastAttemptByNode[node] = now
+        return true
+    }
+}
+
 /// One client-generation replication owner. Retirement closes admission before deactivation and
 /// drains every already-admitted reconcile, observe, and transport fetch operation.
 actor HydrangeaReplicationGeneration {
@@ -61,6 +74,10 @@ actor HydrangeaReplicationGeneration {
         guard await beginOperation() else { return }
         defer { finishOperation() }
         let candidates = Self.reconcileCandidates(peers)
+        let connections = Dictionary(
+            peers.map { ($0.deviceID, $0.connected) }, uniquingKeysWith: { _, newest in newest })
+        guard await operationIsCurrent() else { return }
+        await durability.updatePeerConnections(connections)
         guard await operationIsCurrent() else { return }
         _ = await durability.withRuntime { runtime in
             await runtime.reconcile(peers: candidates)
@@ -76,6 +93,10 @@ actor HydrangeaReplicationGeneration {
         let candidates = peers
             .filter { $0.connected && $0.deviceID != deviceID }
             .map(\.deviceID)
+        let connections = Dictionary(
+            peers.map { ($0.deviceID, $0.connected) }, uniquingKeysWith: { _, newest in newest })
+        guard await operationIsCurrent() else { return }
+        await durability.updatePeerConnections(connections)
         guard await operationIsCurrent() else { return }
         _ = await durability.withRuntime { runtime in
             await runtime.observePeerHead(
@@ -343,8 +364,40 @@ extension HydrangeaNode {
             return
         }
         let now = serverDependencies.clock.now()
+        // One predicate, one owner: the cadence pass and the turn-boundary path both ask the
+        // runtime the §7.3.1 question rather than re-deriving it here. A second copy of the rule
+        // is what let a pressure-evicted project start a fresh generation-1 chain on the next
+        // user turn while the cadence pass was correctly refusing it.
+        var admission: [UUID: HydrangeaCaptureAdmission] = [:]
+        var admittedSessions: [HydrangeaService.SessionInput] = []
+        for session in sessions {
+            let projectUUID = session.project.uuid
+            let outcome: HydrangeaCaptureAdmission
+            if let cached = admission[projectUUID] {
+                outcome = cached
+            } else {
+                guard let resolved = await durabilityRuntimeBox.withProducingRuntime({ runtime in
+                    await runtime.captureAdmission(projectUUID: projectUUID)
+                }) else {
+                    // Production admission closed under us; the tick below would be a no-op too.
+                    await transferClaimAuthority.releaseDurabilityCapture(capture)
+                    return
+                }
+                outcome = resolved
+                admission[projectUUID] = resolved
+            }
+            guard outcome == .admitted else {
+                diagnosticsLog.append(
+                    subsystem: .garbageCollection,
+                    message: "snapshot capture \(outcome.rawValue); "
+                        + "project=\(projectUUID.uuidString)",
+                    at: now)
+                continue
+            }
+            admittedSessions.append(session)
+        }
         let ran = await durabilityRuntimeBox.withProducingRuntime { runtime in
-            await runtime.tick(sessions: sessions, projects: projects, now: now)
+            await runtime.tick(sessions: admittedSessions, projects: projects, now: now)
             return true
         } ?? false
         await transferClaimAuthority.releaseDurabilityCapture(capture)
@@ -366,6 +419,27 @@ extension HydrangeaNode {
         else { return }
         let now = serverDependencies.clock.now()
         guard now >= firstEligibleAt else { return }
+
+        if await HydrangeaStorageEvictionSchedule.shared.claim(
+            node: ObjectIdentifier(self), now: now, interval: Self.garbageCollectionInterval)
+        {
+            let storageInventory = await delegates.durability.storageInventory()
+            let connectedPeers = Set(
+                (peerSnapshot?.peers ?? []).filter(\.connected).map(\.deviceID))
+            guard activeDurabilityProducerGenerationID == epoch,
+                  serverDependencies.ownerDeviceIDProvider.isResolved()
+            else { return }
+            _ = await durabilityRuntimeBox.withProducingRuntime { runtime in
+                await runtime.reconcileHoldingLedgers(now: now)
+                let report = await runtime.runStorageEvictionPass(
+                    inventory: storageInventory,
+                    connectedPeers: connectedPeers,
+                    now: now,
+                    inspectAll: false)
+                if report?.evicted != nil { await runtime.reevaluateBudget() }
+                return report
+            }
+        }
 
         let inventory = await delegates.durability.retentionInventory()
         guard activeDurabilityProducerGenerationID == epoch,
@@ -603,12 +677,33 @@ extension HydrangeaNode {
         lastTickAt: Date?,
         lastError: HydrangeaNodeFailure?
     ) async {
+        let connectedPeers = peerSnapshot?.peers.filter(\.connected).map(\.deviceID) ?? []
+        let store = await durabilityRuntimeBox.withRuntime { runtime in
+            await runtime.storeSnapshot(peers: connectedPeers)
+        }
+        let recovery = await durabilityRuntimeBox.evictionRecoveryCounts()
+        let storage = store.map {
+            HydrangeaStorageDiagnostics(
+                role: $0.role,
+                bytesUsed: $0.bytesUsed,
+                bytesCountedAgainstCap: $0.bytesCountedAgainstCap,
+                capBytes: $0.capBytes,
+                overCap: $0.overCap,
+                declinedProjectCount: $0.declinedForCap.count,
+                evictionCandidateCount: $0.evictionPreview.count,
+                unreadableLedgerCount: $0.unreadableLedgerCount,
+                diskPressure: $0.diskPressure,
+                evictionHistoryUnreadable: $0.evictionHistoryUnreadable,
+                recoveredEvictions: recovery.recovered,
+                unresolvedEvictions: recovery.unresolved)
+        }
         let snapshot = HydrangeaDurabilityDiagnostics(
             state: state,
             producerGenerationID: producerGenerationID,
             replicationGenerationID: replicationGenerationID,
             lastTickAt: lastTickAt,
-            lastError: lastError)
+            lastError: lastError,
+            storage: storage)
         durabilityDiagnosticSnapshot = snapshot
         await diagnostics.replaceDurabilitySnapshot(snapshot)
         eventsContinuation.yield(.durabilityDiagnosticsChanged(snapshot))
@@ -659,10 +754,55 @@ public extension HydrangeaNode {
             project: project,
             nativeTranscriptURL: session.nativeTranscriptURL,
             backendSessionID: session.backendSessionID)
+        // Same admission gate as the cadence pass (§7.3.1). Without it a project this device
+        // evicted under cap pressure would start a fresh generation-1 chain on the next turn.
+        let projectUUID = canonical.project.uuid
+        let admission = await durabilityRuntimeBox.withProducingRuntime { runtime in
+            await runtime.captureAdmission(projectUUID: projectUUID)
+        }
+        guard admission == .admitted else {
+            if let admission {
+                diagnosticsLog.append(
+                    subsystem: .garbageCollection,
+                    message: "snapshot capture \(admission.rawValue); "
+                        + "project=\(projectUUID.uuidString)",
+                    at: serverDependencies.clock.now())
+            }
+            await transferClaimAuthority.releaseDurabilityCapture(capture)
+            return
+        }
         _ = await durabilityRuntimeBox.withProducingRuntime { runtime in
             await runtime.tickSession(canonical)
         }
         await transferClaimAuthority.releaseDurabilityCapture(capture)
+    }
+
+    /// Rebuild one absent session worktree from Copies. The exclusive claim excludes both the
+    /// cadence producer and a concurrent transfer for this session while Git is reconstructed.
+    func rebuildDurabilitySession(
+        sessionID: String, projectUUID: UUID, repoPath: String, worktreePath: String,
+        manifestID: String? = nil,
+        progress: @escaping @Sendable (HydrangeaBackfillProgress) -> Void
+    ) async throws -> HydrangeaRestoreOutcome {
+        let transferSessionID = SessionID(rawValue: sessionID)
+        let rebuildLease = try await transferClaimAuthority.acquireExclusiveSessionLease(
+            sessionID: transferSessionID, reason: "rebuild")
+        let candidates = (peerSnapshot?.peers ?? [])
+            .filter { $0.connected && $0.transport != nil }
+            .map(\.deviceID)
+        let admitted = await durabilityRuntimeBox.withProducingRuntime { runtime in
+            do {
+                return Result<HydrangeaRestoreOutcome, any Error>.success(try await runtime.restoreWorktree(
+                    projectRepoPath: repoPath, projectUUID: projectUUID, sessionID: sessionID,
+                    at: worktreePath, manifestID: manifestID, candidates: candidates,
+                    progress: progress))
+            } catch {
+                return Result<HydrangeaRestoreOutcome, any Error>.failure(error)
+            }
+        }
+        await transferClaimAuthority.releaseExclusiveSessionLease(rebuildLease)
+        guard let admitted else { throw HydrangeaNodeOperationError.serverUnavailable }
+        return try admitted.get()
     }
 
     /// Session archive/delete (§7.3 rule 6): drop the session's hidden anchor refs so the repo's

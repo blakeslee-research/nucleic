@@ -42,6 +42,26 @@ import NucleicProtocol
         _ = await authority.releaseTransfer(first)
     }
 
+    @Test func exclusiveSessionLeaseBlocksCapturesAndTransfersUntilRelease() async throws {
+        let authority = HydrangeaTransferClaimAuthority()
+        let sessionID = SessionID(rawValue: "exclusive-rebuild")
+        let lease = try await authority.acquireExclusiveSessionLease(
+            sessionID: sessionID, reason: "rebuild")
+
+        let capture = await authority.acquireDurabilityCapture(sessionIDs: [sessionID])
+        #expect(capture.sessionIDs.isEmpty)
+        await #expect(throws: SessionTransferError.alreadyTransferring(sessionID)) {
+            _ = try await authority.acquireTransfer(
+                sessionID: sessionID, transferID: "move-during-rebuild")
+        }
+
+        await authority.releaseExclusiveSessionLease(lease)
+        let admitted = await authority.acquireDurabilityCapture(sessionIDs: [sessionID])
+        #expect(admitted.sessionIDs == [sessionID])
+        await authority.releaseDurabilityCapture(admitted)
+        await authority.releaseDurabilityCapture(capture)
+    }
+
     @Test func durabilityCaptureWinsAndQueuedWriterClosesLaterReaderAdmission() async throws {
         let authority = HydrangeaTransferClaimAuthority()
         let sessionID = SessionID(rawValue: "reader-first")

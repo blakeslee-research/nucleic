@@ -3822,7 +3822,7 @@ private struct HydrangeaDiagnosticsSettingsTab: View {
 /// Hydrangea keeps encrypted, content-addressed **Copies** of each project's uncommitted work
 /// replicated across every machine you own, so a session survives a device dying — see
 /// `docs/HYDRANGEA_SHARDING.md`. This pane reads and patches the node-owned settings document.
-/// Snapshot cadence is live; disk-cap enforcement remains a typed persistence-only policy input.
+/// Snapshot cadence and the per-Mac disk cap are both live.
 private struct HydrangeaStorageSettingsTab: View {
     @Environment(AppStore.self) private var store
     @AppStorage(SessionStorageCompressionPolicy.storageKey)
@@ -3873,9 +3873,8 @@ private struct HydrangeaStorageSettingsTab: View {
                         in: 1...512,
                         step: 1)
                     Text("The most disk Copies may use on this Mac. At the cap, Hydrangea "
-                        + "will stop taking on new Copies for the least-needed projects rather "
-                        + "than dropping rollback data. The limit is saved now; automatic "
-                        + "storage-GC enforcement is not active yet.")
+                        + "stops accepting new Copies and removes only safe, unassigned project "
+                        + "Copies. It never trims an assigned project’s rollback history.")
                         .settingsCaption()
                 }
 
@@ -3930,7 +3929,7 @@ private struct HydrangeaStorageSettingsTab: View {
 
     /// Resolve the storage role into the store's live knobs — the `pushDefaults()` pattern the
     /// Chats tab uses, so flipping either the role or the age takes effect without a relaunch.
-    /// Unlike the persistence-only disk/relay/paranoid policy inputs, these are live today: the
+    /// Unlike the persistence-only relay/paranoid policy inputs, these are live today: the
     /// role gates the idle-chat compression sweep and picks the retention
     /// sweep's compress-vs-delete branch (`AppStore.sweepExpiredSessionData`).
     private func pushCompressionPolicy() {

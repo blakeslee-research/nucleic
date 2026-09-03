@@ -174,6 +174,12 @@ public actor PeerClient {
 
         /// The `WireClientCapabilities` every dial advertises (pair + reconnect share it).
         var clientCaps: WireClientCapabilities {
+            clientCaps(hydrangeaStorage: nil)
+        }
+
+        func clientCaps(
+            hydrangeaStorage: WireHydrangeaStoragePresence?
+        ) -> WireClientCapabilities {
             WireClientCapabilities(
                 mesh: 1, canHost: true, canRunAgents: true, canSyncRoster: true,
                 canProvideIntelligence: intelligenceProfile != nil,
@@ -184,6 +190,7 @@ public actor PeerClient {
                 // marks pinned members (runners default true — D4).
                 canMirrorHydrangea: mirrorsHydrangea,
                 alwaysOn: alwaysOn,
+                hydrangeaStorage: hydrangeaStorage,
                 // Fleet-gate evidence (SDK design §7.1.1, §7.4 step 5). A Mac links
                 // `HydrangeaCore`, so it genuinely can open a v2-sealed blob and says so. This
                 // gates no verb and does not raise the floor — it only lets the owner see, per
@@ -249,6 +256,8 @@ public actor PeerClient {
         /// reading an alert it can't answer. Learned from the welcome; a peer that predates it
         /// shows the card without its buttons rather than offering a dead one.
         public var canResolveProcessStall: Bool
+        /// The peer's current Hydrangea storage posture, learned from Welcome or a live update.
+        public var hydrangeaStorage: WireHydrangeaStoragePresence?
         public var lastError: String?
 
         public init(
@@ -261,6 +270,7 @@ public actor PeerClient {
             canTransferOnRequest: Bool = false,
             canStartChatDirect: Bool = false,
             canResolveProcessStall: Bool = false,
+            hydrangeaStorage: WireHydrangeaStoragePresence? = nil,
             lastError: String? = nil
         ) {
             self.deviceID = deviceID
@@ -277,6 +287,7 @@ public actor PeerClient {
             self.canTransferOnRequest = canTransferOnRequest
             self.canStartChatDirect = canStartChatDirect
             self.canResolveProcessStall = canResolveProcessStall
+            self.hydrangeaStorage = hydrangeaStorage
             self.lastError = lastError
         }
     }
@@ -322,6 +333,7 @@ public actor PeerClient {
     /// Shared pairing/reconnect ordering policy and its injectable per-candidate deadlines.
     private let candidatePlanner: PeerConnectionCandidatePlanner
     private let config: Config
+    private let storageAdvertisement: @Sendable () async -> WireHydrangeaStoragePresence?
 
     private var running = false
     private var localAddresses: PeerAddresses?
@@ -427,7 +439,10 @@ public actor PeerClient {
         dialer: any PeerDialer, config: Config,
         discovery: (any PeerDiscovery)? = nil,
         rendezvousDiscovery: HydrangeaRendezvousDiscovery? = nil,
-        candidatePlanner: PeerConnectionCandidatePlanner = PeerConnectionCandidatePlanner()
+        candidatePlanner: PeerConnectionCandidatePlanner = PeerConnectionCandidatePlanner(),
+        storageAdvertisement: @escaping @Sendable () async -> WireHydrangeaStoragePresence? = {
+            nil
+        }
     ) {
         self.identity = identity
         self.store = store
@@ -436,6 +451,7 @@ public actor PeerClient {
         self.rendezvousDiscovery = rendezvousDiscovery
         self.candidatePlanner = candidatePlanner
         self.config = config
+        self.storageAdvertisement = storageAdvertisement
     }
 
     // MARK: - Lifecycle
@@ -740,12 +756,16 @@ public actor PeerClient {
         guard let client = liveClients[deviceID],
               peerCapabilities[deviceID]?.canServeHydrangea == true else { return nil }
         let requestID = UUID().uuidString
-        return await withCheckedContinuation { continuation in
-            hydrangeaHeadSinks[requestID] = (deviceID, continuation)
-            Task {
-                await client.send(.fetchHydrangeaHeads(
-                    HydrangeaHeadsFetch(requestID: requestID, projectUUID: projectUUID)))
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                hydrangeaHeadSinks[requestID] = (deviceID, continuation)
+                Task {
+                    await client.send(.fetchHydrangeaHeads(
+                        HydrangeaHeadsFetch(requestID: requestID, projectUUID: projectUUID)))
+                }
             }
+        } onCancel: {
+            Task { await self.cancelHydrangeaHeadFetch(requestID) }
         }
     }
 
@@ -778,26 +798,41 @@ public actor PeerClient {
         var out: [String: Data] = [:]
         var start = 0
         while start < ids.count {
+            guard !Task.isCancelled else { break }
             let batch = Array(ids[start..<min(start + batchLimit, ids.count)])
             start += batch.count
             guard let client = liveClients[deviceID] else { break }
             let requestID = UUID().uuidString
-            let served = await withCheckedContinuation {
-                (continuation: CheckedContinuation<[String: Data], Never>) in
-                hydrangeaBlobSinks[requestID] = HydrangeaBlobCollector(
-                    deviceID: deviceID, acksShards: asShards, remaining: Set(batch),
-                    continuation: continuation)
-                Task {
-                    await client.send(asShards
-                        ? .fetchHydrangeaShards(HydrangeaBlobsFetch(
-                            requestID: requestID, projectUUID: projectUUID, ids: batch))
-                        : .fetchHydrangeaManifests(HydrangeaBlobsFetch(
-                            requestID: requestID, projectUUID: projectUUID, ids: batch)))
+            let served = await withTaskCancellationHandler {
+                await withCheckedContinuation {
+                    (continuation: CheckedContinuation<[String: Data], Never>) in
+                    hydrangeaBlobSinks[requestID] = HydrangeaBlobCollector(
+                        deviceID: deviceID, acksShards: asShards, remaining: Set(batch),
+                        continuation: continuation)
+                    Task {
+                        await client.send(asShards
+                            ? .fetchHydrangeaShards(HydrangeaBlobsFetch(
+                                requestID: requestID, projectUUID: projectUUID, ids: batch))
+                            : .fetchHydrangeaManifests(HydrangeaBlobsFetch(
+                                requestID: requestID, projectUUID: projectUUID, ids: batch)))
+                    }
                 }
+            } onCancel: {
+                Task { await self.cancelHydrangeaBlobFetch(requestID) }
             }
             out.merge(served) { _, new in new }
         }
         return out
+    }
+
+    private func cancelHydrangeaHeadFetch(_ requestID: String) {
+        guard let sink = hydrangeaHeadSinks.removeValue(forKey: requestID) else { return }
+        sink.continuation.resume(returning: nil)
+    }
+
+    private func cancelHydrangeaBlobFetch(_ requestID: String) {
+        guard let collector = hydrangeaBlobSinks.removeValue(forKey: requestID) else { return }
+        collector.continuation.resume(returning: collector.blobs)
     }
 
     /// Acquire `paths` in a lock domain on the authority host `deviceID` (HYDRANGEA_SHARDING
@@ -938,7 +973,8 @@ public actor PeerClient {
             dialable.insert(record.deviceID)
             if presence[record.deviceID] == nil {
                 presence[record.deviceID] = PeerPresence(
-                    deviceID: record.deviceID, label: record.label, kind: record.kind)
+                    deviceID: record.deviceID, label: record.label, kind: record.kind,
+                    hydrangeaStorage: record.wireObservation?.hydrangeaStorage)
             }
             if loops[record.deviceID] == nil {
                 let id = record.deviceID
@@ -1057,7 +1093,8 @@ public actor PeerClient {
                     scopeClaim: .control,
                     releaseChannel: config.releaseChannel,
                     deviceKind: config.selfKind.rawValue,
-                    clientCaps: config.clientCaps,
+                    clientCaps: config.clientCaps(
+                        hydrangeaStorage: await storageAdvertisement()),
                     addresses: localAddresses,
                     protocolVersion: attemptVersion)
                 temporaryClient.install(client)
@@ -1182,6 +1219,7 @@ public actor PeerClient {
         var current = presence[deviceID] ?? PeerPresence(deviceID: deviceID, label: record.label)
         current.label = record.label
         current.grantedScope = welcome.grantedScope
+        current.hydrangeaStorage = welcome.capabilities.hydrangeaStorage
         presence[deviceID] = current
         publish()
         return record
@@ -1277,7 +1315,8 @@ public actor PeerClient {
                         scopeClaim: .control,
                         releaseChannel: config.releaseChannel,
                         deviceKind: config.selfKind.rawValue,
-                        clientCaps: config.clientCaps,
+                        clientCaps: config.clientCaps(
+                            hydrangeaStorage: await storageAdvertisement()),
                         addresses: localAddresses,
                         protocolVersion: attemptVersion)
                     if await consume(
@@ -1351,6 +1390,7 @@ public actor PeerClient {
                     $0.canTransferOnRequest = welcome.capabilities.canTransferOnRequest
                     $0.canStartChatDirect = welcome.capabilities.canStartChatDirect
                     $0.canResolveProcessStall = welcome.capabilities.canResolveProcessStall
+                    $0.hydrangeaStorage = welcome.capabilities.hydrangeaStorage
                     $0.lastError = nil
                 }
                 if transport == .lan { skipLANOptimization.remove(deviceID) }
@@ -1578,6 +1618,9 @@ public actor PeerClient {
                 if let observer = hydrangeaHeadObserver {
                     Task { await observer(head, deviceID) }
                 }
+            case .hydrangeaStorageChanged(let storage):
+                setPresence(deviceID) { $0.hydrangeaStorage = storage }
+                await recordStorageObservation(storage, from: deviceID)
             case .hydrangeaLockLedgerAdvanced(let head):
                 // Lock-ledger push (HYDRANGEA_SHARDING §17.5): a `lock`-stream head is chain-
                 // synced exactly like any other Hydrangea head; the observer's sync completion
@@ -1713,7 +1756,18 @@ public actor PeerClient {
             maxDecodableWireDialect: welcome.capabilities.maxDecodableWireDialect,
             negotiatedWireDialect: welcome.protocolVersion,
             channel: welcome.channel,
+            hydrangeaStorage: welcome.capabilities.hydrangeaStorage,
             observedAt: now)
+    }
+
+    private func recordStorageObservation(
+        _ storage: WireHydrangeaStoragePresence, from deviceID: String
+    ) async {
+        guard var record = await store.device(deviceID) else { return }
+        let now = Date()
+        record.wireObservation = (record.wireObservation ?? PeerWireObservation()).merging(
+            PeerWireObservation(hydrangeaStorage: storage, observedAt: now))
+        await store.upsert(record)
     }
 
     private func refreshRecord(deviceID: String, welcome: Welcome) async -> Bool {

@@ -320,7 +320,14 @@ extension HydrangeaNode {
                 generationID: generationID,
                 hostBridge: serverDependencies.hostBridge,
                 transferPayloadsAvailable: delegates.transferPayloads != nil,
-                mirrorServing: serverDependencies.mirrorServing)
+                mirrorServing: serverDependencies.mirrorServing,
+                storageAdvertisementProvider: { [durabilityRuntimeBox] in
+                    await durabilityRuntimeBox.withRuntime { runtime in
+                        guard let advertisement = await runtime.currentStorageAdvertisement()
+                        else { return nil }
+                        return toWire(advertisement)
+                    } ?? nil
+                })
             let pushRelay: PushRelayClient?
             do {
                 pushRelay = try desiredConfiguration.transports.pushRelay.map {
@@ -430,6 +437,16 @@ extension HydrangeaNode {
                 transports: transports)
             committedServer = committed
             startingGenerationID = nil
+            _ = await durabilityRuntimeBox.withRuntime { runtime in
+                runtime.advertisementDidChange = { [weak self, weak bridge] advertisement in
+                    guard let self, let bridge,
+                          let current = await self.currentCommittedServer(
+                            expectedGenerationID: generationID),
+                          current.bridge === bridge
+                    else { return }
+                    await bridge.publishStorageAdvertisement(toWire(advertisement))
+                }
+            }
             flushPendingDurabilityAnnouncements(to: bridge)
             let rows = transports.healthRowsAfterStart(now: serverDependencies.clock.now())
             let activeTransports = transports.activeTransportsAfterStart
@@ -504,7 +521,12 @@ extension HydrangeaNode {
         startingClientTask?.cancel()
         await startingClientTask?.value
         drainCorrelations(generationID: committed.generationID)
+        // Cancellation must reach every outbound pairing before callback teardown can suspend;
+        // otherwise a pairing can durably pin after its generation has been invalidated.
         await cancelAndDrainOutboundPairingTasks(generationID: committed.generationID)
+        _ = await durabilityRuntimeBox.withRuntime { runtime in
+            runtime.advertisementDidChange = nil
+        }
         await serverDependencies.migrationHook.nodeGenerationWillStop(
             HydrangeaNodeGenerationStopNotice(generationID: committed.generationID))
         if let client {
@@ -555,4 +577,14 @@ extension HydrangeaNode {
         else { return nil }
         return await committedServer.transports.mintRelayMembership(deviceID: deviceID)
     }
+}
+
+private func toWire(
+    _ advertisement: HydrangeaStorageAdvertisement
+) -> WireHydrangeaStoragePresence {
+    WireHydrangeaStoragePresence(
+        hydrangeaStorageMode: advertisement.role == .all ? .all : .optimize,
+        hydrangeaRemainingBudgetBytes: advertisement.advertisedRemainingBytes,
+        hydrangeaAcceptsNewPlacements: advertisement.acceptsNewPlacements,
+        hydrangeaAlwaysOn: advertisement.alwaysOn)
 }

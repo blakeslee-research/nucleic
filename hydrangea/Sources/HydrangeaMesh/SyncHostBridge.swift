@@ -524,6 +524,9 @@ public enum HostBroadcast: Sendable {
     /// runners; never phones, D13). Mirrors pull-fetch what they lack; a missed push is healed
     /// by the reconcile pass (heads are state).
     case hydrangeaHeadAdvanced(HydrangeaHead)
+    /// This host's Hydrangea storage posture changed. Mirror-capable clients use it to refresh
+    /// their live peer presence and durable offline observation.
+    case hydrangeaStorageChanged(WireHydrangeaStoragePresence)
     /// This host — as a lock authority — appended to a project's lock ledger (HYDRANGEA_SHARDING
     /// §17.5): fanned out as `HostMsg.hydrangeaLockLedgerAdvanced` to `canMirrorHydrangea` clients,
     /// which chain-sync the `lock` stream and re-fold. A missed push heals on reconcile.
