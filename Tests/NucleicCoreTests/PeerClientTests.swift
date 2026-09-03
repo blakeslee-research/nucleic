@@ -122,12 +122,89 @@ import NucleicProtocol
         }
     }
 
+    private final class BufferedOutboundChannel: FrameChannel, @unchecked Sendable {
+        let peerDescription: String
+        let transport: SyncTransportHint?
+        private let base: MemoryChannel
+        private let lock = NSLock()
+        private var paused = false
+        private var buffered: [Data] = []
+
+        init(base: MemoryChannel) {
+            self.base = base
+            peerDescription = base.peerDescription
+            transport = base.transport
+        }
+
+        func frames() -> AsyncStream<Data> { base.frames() }
+
+        func send(_ frame: Data) {
+            let forward = lock.withLock { () -> Bool in
+                guard paused else { return true }
+                buffered.append(frame)
+                return false
+            }
+            if forward { base.send(frame) }
+        }
+
+        func close() { base.close() }
+
+        func pause() {
+            lock.withLock {
+                buffered.removeAll()
+                paused = true
+            }
+        }
+
+        func resume() {
+            let frames = lock.withLock { () -> [Data] in
+                paused = false
+                let frames = buffered
+                buffered.removeAll()
+                return frames
+            }
+            for frame in frames { base.send(frame) }
+        }
+
+        var bufferedCount: Int { lock.withLock { buffered.count } }
+    }
+
+    private final class BufferedOutboundDialer: PeerDialer, @unchecked Sendable {
+        private let lock = NSLock()
+        private var routes: [String: ManualListener] = [:]
+        private var channel: BufferedOutboundChannel?
+
+        func route(host: String, to listener: ManualListener) {
+            lock.withLock { routes[host] = listener }
+        }
+
+        var lastChannel: BufferedOutboundChannel? { lock.withLock { channel } }
+
+        func dial(_ endpoint: PeerEndpoint) async throws -> any FrameChannel {
+            let host = switch endpoint {
+            case .lan(let host, _), .tailnet(let host, _): host
+            case .bonjour(let serviceName, _): serviceName
+            case .relay(_, let membershipToken): membershipToken
+            }
+            guard let listener = lock.withLock({ routes[host] }) else {
+                throw PeerDialError.unreachable("no buffered route")
+            }
+            let pair = MemoryChannel.pair()
+            let wrapped = BufferedOutboundChannel(base: pair.client)
+            lock.withLock { channel = wrapped }
+            listener.push(pair.server)
+            return wrapped
+        }
+    }
+
     private func makePeerClient(
         dialer: any PeerDialer, identity: DeviceIdentity = DeviceIdentity(),
         store: any PairedDeviceStore = InMemoryPairedDeviceStore(), label: String = "Mac B",
         discovery: (any PeerDiscovery)? = nil, directEnabled: Bool = false,
         outboundProtocolVersion: Int = SyncProtocol.defaultOutboundVersion,
-        candidatePlanner: PeerConnectionCandidatePlanner = PeerConnectionCandidatePlanner()
+        candidatePlanner: PeerConnectionCandidatePlanner = PeerConnectionCandidatePlanner(),
+        storageAdvertisement: @escaping @Sendable () async ->
+            WireHydrangeaStoragePresence? = { nil }
     ) -> (client: PeerClient, identity: DeviceIdentity, store: any PairedDeviceStore) {
         let client = PeerClient(
             identity: identity, store: store, dialer: dialer,
@@ -136,7 +213,8 @@ import NucleicProtocol
                 maxReconnectDelay: .milliseconds(50), idleRecheckDelay: .milliseconds(50),
                 directEnabled: directEnabled,
                 outboundProtocolVersion: outboundProtocolVersion),
-            discovery: discovery, candidatePlanner: candidatePlanner)
+            discovery: discovery, candidatePlanner: candidatePlanner,
+            storageAdvertisement: storageAdvertisement)
         return (client, identity, store)
     }
 
@@ -769,6 +847,136 @@ import NucleicProtocol
         await a.host.stop()
     }
 
+    @Test func helloAdvertisesHydrangeaStorage() async throws {
+        let advertised = WireHydrangeaStoragePresence(
+            hydrangeaStorageMode: .optimize,
+            hydrangeaRemainingBudgetBytes: 805_306_368,
+            hydrangeaAcceptsNewPlacements: true,
+            hydrangeaAlwaysOn: false)
+        let bridge = FakeSyncBridge(
+            localAddresses: PeerAddresses(lanHint: "mac-a.local:41000"))
+        let a = try await HostEnd(bridge: bridge)
+        let dialer = LoopbackPeerDialer()
+        dialer.route(host: "mac-a.local", to: a.listener)
+        let (b, bIdentity, _) = makePeerClient(
+            dialer: dialer, storageAdvertisement: { advertised })
+        _ = await b.start()
+        try await b.pair(with: (await a.host.beginPairing(
+            lanHost: "mac-a.local", lanPort: 41000)).qrString())
+
+        let observed = await poll {
+            (await a.store.all()).filter {
+                $0.deviceID == bIdentity.hostID
+                    && $0.wireObservation?.hydrangeaStorage == advertised
+            }
+        }
+        #expect(observed.count == 1)
+
+        await b.stop()
+        await a.host.stop()
+    }
+
+    @Test func welcomeIngestsHydrangeaStorageIntoPresenceAndPersistence() async throws {
+        let advertised = WireHydrangeaStoragePresence(
+            hydrangeaStorageMode: .all,
+            hydrangeaRemainingBudgetBytes: 1_610_612_736,
+            hydrangeaAcceptsNewPlacements: false,
+            hydrangeaAlwaysOn: true)
+        let bridge = FakeSyncBridge(
+            capabilities: WireCapabilities(
+                canModifyToolInput: true, allowAlwaysScopes: [],
+                hydrangeaStorage: advertised),
+            localAddresses: PeerAddresses(lanHint: "mac-a.local:41000"))
+        let a = try await HostEnd(bridge: bridge)
+        let dialer = LoopbackPeerDialer()
+        dialer.route(host: "mac-a.local", to: a.listener)
+        let (b, _, store) = makePeerClient(dialer: dialer)
+        _ = await b.start()
+        try await b.pair(with: (await a.host.beginPairing(
+            lanHost: "mac-a.local", lanPort: 41000)).qrString())
+
+        let present = await poll {
+            (await b.presences()).filter { $0.connected && $0.hydrangeaStorage == advertised }
+        }
+        #expect(present.first?.connected == true)
+        let persisted = await poll {
+            (await store.all()).filter { $0.wireObservation?.hydrangeaStorage == advertised }
+        }
+        #expect(persisted.count == 1)
+
+        await b.stop()
+        await a.host.stop()
+    }
+
+    @Test func liveHydrangeaStorageUpdateChangesOnlyStoragePresenceAndPersists() async throws {
+        let initial = WireHydrangeaStoragePresence(
+            hydrangeaStorageMode: .all,
+            hydrangeaRemainingBudgetBytes: 2_147_483_648,
+            hydrangeaAcceptsNewPlacements: true,
+            hydrangeaAlwaysOn: true)
+        let updated = WireHydrangeaStoragePresence(
+            hydrangeaStorageMode: .optimize,
+            hydrangeaRemainingBudgetBytes: 536_870_912,
+            hydrangeaAcceptsNewPlacements: false,
+            hydrangeaAlwaysOn: false)
+        let bridge = FakeSyncBridge(
+            capabilities: WireCapabilities(
+                canModifyToolInput: true, allowAlwaysScopes: [],
+                hydrangeaStorage: initial),
+            localAddresses: PeerAddresses(lanHint: "mac-a.local:41000"))
+        let a = try await HostEnd(bridge: bridge)
+        let dialer = LoopbackPeerDialer()
+        dialer.route(host: "mac-a.local", to: a.listener)
+        let (b, _, store) = makePeerClient(dialer: dialer)
+        _ = await b.start()
+        try await b.pair(with: (await a.host.beginPairing(
+            lanHost: "mac-a.local", lanPort: 41000)).qrString())
+        _ = await poll {
+            (await b.presences()).filter { $0.connected && $0.hydrangeaStorage == initial }
+        }
+
+        await bridge.push(.hydrangeaStorageChanged(updated))
+        let present = await poll {
+            (await b.presences()).filter { $0.hydrangeaStorage == updated }
+        }
+        #expect(present.first?.connected == true)
+        #expect(present.first?.transport == .lan)
+        let persisted = await poll {
+            (await store.all()).filter { $0.wireObservation?.hydrangeaStorage == updated }
+        }
+        #expect(persisted.count == 1)
+
+        await b.stop()
+        await a.host.stop()
+    }
+
+    @Test func offlinePresenceSeedsHydrangeaStorageFromWireObservation() async throws {
+        let advertised = WireHydrangeaStoragePresence(
+            hydrangeaStorageMode: .optimize,
+            hydrangeaRemainingBudgetBytes: 268_435_456,
+            hydrangeaAcceptsNewPlacements: false,
+            hydrangeaAlwaysOn: false)
+        let identity = DeviceIdentity()
+        let peer = DeviceIdentity()
+        let store = InMemoryPairedDeviceStore()
+        await store.upsert(PairedDevice(
+            deviceID: peer.hostID, label: "Offline Mac",
+            staticPublicKey: peer.staticPublicKey, scope: .control,
+            pairedAt: Date(), kind: .mac, capabilities: .hostAndAgents,
+            wireObservation: PeerWireObservation(
+                hydrangeaStorage: advertised, observedAt: Date())))
+        let (client, _, _) = makePeerClient(
+            dialer: LoopbackPeerDialer(), identity: identity, store: store)
+        _ = await client.start()
+
+        let seeded = await poll {
+            (await client.presences()).filter { $0.hydrangeaStorage == advertised }
+        }
+        #expect(seeded.first?.connected == false)
+
+        await client.stop()
+    }
+
     /// Truthful advertisement, dial side. A Mac/cloud build links the retained-root machinery, so
     /// every `Hello` it sends says so — and it is stated *here*, in the overlay, rather than on
     /// the protocol type's memberwise default, because the default has to stay honest-`false` for
@@ -866,6 +1074,74 @@ import NucleicProtocol
 
         await b.stop()
         await a.host.stop()
+    }
+
+    @Test func cancelledHydrangeaHeadFetchDropsItsSinkAndIgnoresLateReply() async throws {
+        let bridge = FakeSyncBridge(capabilities: WireCapabilities(
+            canModifyToolInput: true, allowAlwaysScopes: [], canServeHydrangea: true))
+        let host = try await HostEnd(bridge: bridge)
+        let dialer = BufferedOutboundDialer()
+        dialer.route(host: "mac-a.local", to: host.listener)
+        let (client, _, _) = makePeerClient(dialer: dialer)
+        _ = await client.start()
+        try await client.pair(with: (await host.host.beginPairing(
+            lanHost: "mac-a.local", lanPort: 41000)).qrString())
+        _ = await poll { (await client.presences()).filter(\.connected) }
+        let channel = try #require(dialer.lastChannel)
+        channel.pause()
+
+        let fetch = Task {
+            await client.fetchHydrangeaHeads(projectUUID: UUID(), from: host.identity.hostID)
+        }
+        for _ in 0..<200 where channel.bufferedCount == 0 {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(channel.bufferedCount > 0)
+        fetch.cancel()
+        #expect(await fetch.value == nil)
+
+        channel.resume()
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(await client.fetchHydrangeaHeads(
+            projectUUID: UUID(), from: host.identity.hostID) == [])
+        await client.stop()
+        await host.host.stop()
+    }
+
+    @Test func cancelledHydrangeaBlobFetchReturnsPartialAndIgnoresLateReply() async throws {
+        let projectUUID = UUID()
+        let id = String(repeating: "ab", count: 32)
+        let bridge = FakeSyncBridge(
+            capabilities: WireCapabilities(
+                canModifyToolInput: true, allowAlwaysScopes: [], canServeHydrangea: true))
+        let host = try await HostEnd(bridge: bridge)
+        let dialer = BufferedOutboundDialer()
+        dialer.route(host: "mac-a.local", to: host.listener)
+        let (client, _, _) = makePeerClient(dialer: dialer)
+        _ = await client.start()
+        try await client.pair(with: (await host.host.beginPairing(
+            lanHost: "mac-a.local", lanPort: 41000)).qrString())
+        _ = await poll { (await client.presences()).filter(\.connected) }
+        let channel = try #require(dialer.lastChannel)
+        channel.pause()
+
+        let fetch = Task {
+            await client.fetchHydrangeaManifests(
+                ids: [id], projectUUID: projectUUID, from: host.identity.hostID)
+        }
+        for _ in 0..<200 where channel.bufferedCount == 0 {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(channel.bufferedCount > 0)
+        fetch.cancel()
+        #expect(await fetch.value == [:])
+
+        channel.resume()
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(await client.fetchHydrangeaManifests(
+            ids: [id], projectUUID: projectUUID, from: host.identity.hostID) == [:])
+        await client.stop()
+        await host.host.stop()
     }
 
     /// Mesh casting over a real PeerClient↔SyncHost pair: the dial subscribes with the

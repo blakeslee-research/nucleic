@@ -699,6 +699,7 @@ private final class NPClientHandle: @unchecked Sendable {
         case .transcriptUnavailable(let value): .transcriptUnavailable(value)
         case .hydrangeaHeads(let value): .hydrangeaHeads(value)
         case .hydrangeaHeadAdvanced(let value): .hydrangeaHeadAdvanced(value)
+        case .hydrangeaStorageChanged(let value): .hydrangeaStorageChanged(value)
         case .hydrangeaManifestData(let value): .hydrangeaManifestData(value)
         case .hydrangeaManifestUnavailable(let value): .hydrangeaManifestUnavailable(value)
         case .hydrangeaShardData(let value): .hydrangeaShardData(value)

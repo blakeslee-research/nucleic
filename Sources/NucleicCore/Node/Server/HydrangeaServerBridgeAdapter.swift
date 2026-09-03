@@ -12,6 +12,8 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
     /// everywhere else, and a nil serving is exactly a no-op: the fetch answer is then whatever the
     /// host bridge returned, including its nil.
     private let mirrorServing: HydrangeaMirrorServing?
+    private let storageAdvertisementProvider:
+        @Sendable () async -> WireHydrangeaStoragePresence?
     private let broadcastLock = NSLock()
     private let broadcastStream: AsyncStream<HostBroadcast>
     private let broadcastContinuation: AsyncStream<HostBroadcast>.Continuation
@@ -24,7 +26,9 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
         generationID: UInt64,
         hostBridge: any SyncHostBridge,
         transferPayloadsAvailable: Bool,
-        mirrorServing: HydrangeaMirrorServing? = nil
+        mirrorServing: HydrangeaMirrorServing? = nil,
+        storageAdvertisementProvider: @escaping @Sendable () async ->
+            WireHydrangeaStoragePresence? = { nil }
     ) {
         let channel = AsyncStream<HostBroadcast>.makeStream()
         self.node = node
@@ -32,6 +36,7 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
         self.hostBridge = hostBridge
         self.transferPayloadsAvailable = transferPayloadsAvailable
         self.mirrorServing = mirrorServing
+        self.storageAdvertisementProvider = storageAdvertisementProvider
         self.broadcastStream = channel.stream
         self.broadcastContinuation = channel.continuation
         self.broadcastPump = Task { [weak self, hostBridge] in
@@ -47,12 +52,16 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
     var capabilities: WireCapabilities {
         get async {
             let base = await hostBridge.capabilities
+            let storageAdvertisement = await storageAdvertisementProvider()
             guard let enabled = await node?.directPathEnabled(generationID: generationID) else {
-                return base.replacingTransferEnabled(transferPayloadsAvailable)
+                return base.replacingTransferEnabled(
+                    transferPayloadsAvailable,
+                    hydrangeaStorage: .replaced(storageAdvertisement))
             }
             return base.replacingNodeCapabilities(
                 directPathEnabled: enabled,
-                transferEnabled: transferPayloadsAvailable)
+                transferEnabled: transferPayloadsAvailable,
+                hydrangeaStorage: .replaced(storageAdvertisement))
         }
     }
     var hostKind: PeerKind { get async { await hostBridge.hostKind } }
@@ -209,6 +218,10 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
             return true
         }
         if active { broadcastContinuation.yield(broadcast) }
+    }
+
+    func publishStorageAdvertisement(_ presence: WireHydrangeaStoragePresence) async {
+        yieldNodeBroadcast(.hydrangeaStorageChanged(presence))
     }
 
     func recordedNodeBroadcastCount() -> Int {
@@ -484,23 +497,47 @@ extension HydrangeaNode {
     }
 }
 
+/// Whether a capability overlay touches the storage posture at all. A plain
+/// `WireHydrangeaStoragePresence?` parameter cannot say that: `nil` means "advertise no storage",
+/// so defaulting it to `nil` made every overlay that only meant to flip a transport flag silently
+/// retract a live advertisement.
+enum WireHydrangeaStorageOverlay {
+    /// Keep whatever the receiver already advertises.
+    case unchanged
+    /// Advertise exactly this — including `nil`, which deliberately retracts the advertisement.
+    case replaced(WireHydrangeaStoragePresence?)
+
+    func applied(to current: WireHydrangeaStoragePresence?) -> WireHydrangeaStoragePresence? {
+        switch self {
+        case .unchanged: current
+        case .replaced(let presence): presence
+        }
+    }
+}
+
 // Internal rather than `private` so a test can reach `replacingNodeCapabilities` directly. This
 // overlay is a positional re-list of every capability, so a field forgotten here compiles cleanly
 // and silently advertises `false` for it on the whole node path — and that path is the one whose
 // advertisement decides whether the crypto floor may rise (SDK design §7.1.1). Exercising it
 // through the adapter would need a full node harness to pin one line of re-listing.
 extension WireCapabilities {
-    func replacingTransferEnabled(_ enabled: Bool) -> WireCapabilities {
+    func replacingTransferEnabled(
+        _ enabled: Bool,
+        hydrangeaStorage: WireHydrangeaStorageOverlay = .unchanged
+    ) -> WireCapabilities {
         replacingNodeCapabilities(
             directPathEnabled: canDirectConnect,
-            transferEnabled: enabled)
+            transferEnabled: enabled,
+            hydrangeaStorage: hydrangeaStorage)
     }
 
     func replacingNodeCapabilities(
         directPathEnabled: Bool,
-        transferEnabled: Bool
+        transferEnabled: Bool,
+        hydrangeaStorage: WireHydrangeaStorageOverlay = .unchanged
     ) -> WireCapabilities {
-        WireCapabilities(
+        let hydrangeaStorage = hydrangeaStorage.applied(to: self.hydrangeaStorage)
+        return WireCapabilities(
             canModifyToolInput: canModifyToolInput,
             allowAlwaysScopes: allowAlwaysScopes,
             canFetchDiff: canFetchDiff,
@@ -526,6 +563,7 @@ extension WireCapabilities {
             canResolveProcessStall: canResolveProcessStall,
             canTransferOnRequest: transferEnabled && canTransferOnRequest,
             canServeHydrangea: canServeHydrangea,
+            hydrangeaStorage: hydrangeaStorage,
             canMarkSessionDone: canMarkSessionDone,
             canRouteIntelligence: canRouteIntelligence,
             canStartChatDirect: canStartChatDirect,

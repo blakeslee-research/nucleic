@@ -38,6 +38,10 @@ public protocol HydrangeaDurabilityDataSource: Sendable {
     func capturableSessions() async -> [HydrangeaService.SessionInput]
     func projectInputs() async -> [HydrangeaService.ProjectInput]
 
+    /// Complete storage-policy inventory. Nil or `isComplete == false` disables destructive
+    /// eviction for the pass.
+    func storageInventory() async -> HydrangeaStorageInventorySnapshot?
+
     /// Every persisted project/session lifecycle row, including archived sessions. Returning no
     /// rows is fail-safe: no project is scheduled for collection.
     func retentionInventory() async -> [HydrangeaRetentionProjectInventory]
@@ -60,4 +64,9 @@ public protocol HydrangeaDurabilityDataSource: Sendable {
     /// locks over worktrees that were never re-grounded.
     func prepareWorktreesForLockGrant(_ batch: HydrangeaLockPreparationBatch) async
         -> HydrangeaLockPreparationBatchResult
+}
+
+public extension HydrangeaDurabilityDataSource {
+    /// Older embedding adapters fail closed until they can supply a complete inventory.
+    func storageInventory() async -> HydrangeaStorageInventorySnapshot? { nil }
 }

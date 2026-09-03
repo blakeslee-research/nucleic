@@ -25,6 +25,7 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
     /// Whether this peer answers `ClientMsg.resolveProcessStall` — what lets a viewer press
     /// Kill / Keep waiting on a hung-command card in one of *this peer's* chats.
     public let canResolveProcessStall: Bool
+    public let hydrangeaStorage: WireHydrangeaStoragePresence?
     public let lastError: String?
 
     public init(
@@ -42,6 +43,7 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
         canTransferOnRequest: Bool = false,
         canStartChatDirect: Bool = false,
         canResolveProcessStall: Bool = false,
+        hydrangeaStorage: WireHydrangeaStoragePresence? = nil,
         lastError: String? = nil
     ) {
         self.deviceID = deviceID
@@ -58,6 +60,7 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
         self.canTransferOnRequest = canTransferOnRequest
         self.canStartChatDirect = canStartChatDirect
         self.canResolveProcessStall = canResolveProcessStall
+        self.hydrangeaStorage = hydrangeaStorage
         self.lastError = lastError
     }
 }

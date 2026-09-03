@@ -14,6 +14,14 @@ struct HydrangeaWireTests {
 
     private let projectUUID = UUID(uuidString: "3D4E5F60-7182-4934-A5B6-C7D8E9F00112")!
 
+    private var storagePresence: WireHydrangeaStoragePresence {
+        WireHydrangeaStoragePresence(
+            hydrangeaStorageMode: .optimize,
+            hydrangeaRemainingBudgetBytes: 3 * 256 * 1_024 * 1_024,
+            hydrangeaAcceptsNewPlacements: true,
+            hydrangeaAlwaysOn: false)
+    }
+
     private var head: HydrangeaHead {
         HydrangeaHead(
             key: HydrangeaStreamKey(projectUUID: projectUUID, stream: .worktreeSnapshot, sessionID: "s1"),
@@ -41,6 +49,7 @@ struct HydrangeaWireTests {
         let cases: [HostMsg] = [
             .hydrangeaHeads(HydrangeaHeadsReply(requestID: "r1", heads: [head])),
             .hydrangeaHeadAdvanced(head),
+            .hydrangeaStorageChanged(storagePresence),
             .hydrangeaManifestData(HydrangeaBlobData(
                 requestID: "r3", projectUUID: projectUUID, id: "m1", blob: blob)),
             .hydrangeaManifestUnavailable(HydrangeaBlobUnavailable(
@@ -106,6 +115,7 @@ struct HydrangeaWireTests {
             """
         let caps = try JSONDecoder().decode(WireCapabilities.self, from: Data(hostJSON.utf8))
         #expect(caps.canServeHydrangea == false)
+        #expect(caps.hydrangeaStorage == nil)
 
         // A pre-Hydrangea client's hello omits `canMirrorHydrangea`/`alwaysOn`.
         let clientJSON = """
@@ -115,6 +125,88 @@ struct HydrangeaWireTests {
             WireClientCapabilities.self, from: Data(clientJSON.utf8))
         #expect(clientCaps.canMirrorHydrangea == false)
         #expect(clientCaps.alwaysOn == false)
+        #expect(clientCaps.hydrangeaStorage == nil)
+    }
+
+    @Test func storagePresenceRoundTripsInBothDialects() throws {
+        for dialect in HydrangeaWireDialect.allCases {
+            let cbor = try CBOREncoder(wireDialect: dialect).encode(storagePresence)
+            #expect(try CBORDecoder().decode(WireHydrangeaStoragePresence.self, from: cbor)
+                == storagePresence)
+            let json = try ProtocolJSON.encode(storagePresence, wireDialect: dialect)
+            #expect(try ProtocolJSON.decode(WireHydrangeaStoragePresence.self, from: json)
+                == storagePresence)
+            let text = String(decoding: json, as: UTF8.self)
+            #expect(text.contains(#""hydrangeaStorageMode":"optimize""#))
+            #expect(text.contains(#""hydrangeaRemainingBudgetBytes":805306368"#))
+            #expect(text.contains(#""hydrangeaAcceptsNewPlacements":true"#))
+            #expect(text.contains(#""hydrangeaAlwaysOn":false"#))
+        }
+    }
+
+    @Test func storageChangedUsesTheSameTagAndPayloadKeyInBothDialects() throws {
+        let message = HostMsg.hydrangeaStorageChanged(storagePresence)
+        for dialect in HydrangeaWireDialect.allCases {
+            let json = try ProtocolJSON.encode(message, wireDialect: dialect)
+            let object = try #require(
+                JSONSerialization.jsonObject(with: json) as? [String: Any])
+            #expect(object["t"] as? String == "hydrangeaStorageChanged")
+            #expect(object["hydrangeaStorage"] != nil)
+            #expect(try ProtocolJSON.decode(HostMsg.self, from: json) == message)
+            let cbor = try CBOREncoder(wireDialect: dialect).encode(message)
+            #expect(try CBORDecoder().decode(HostMsg.self, from: cbor) == message)
+        }
+    }
+
+    @Test func preStorageHostDecoderTreatsStorageChangeAsUnknown() throws {
+        let message = HostMsg.hydrangeaStorageChanged(storagePresence)
+        for dialect in HydrangeaWireDialect.allCases {
+            let json = try ProtocolJSON.decode(
+                FrozenPreStorageHostEnvelope.self,
+                from: ProtocolJSON.encode(message, wireDialect: dialect))
+            let cbor = try CBORDecoder().decode(
+                FrozenPreStorageHostEnvelope.self,
+                from: CBOREncoder(wireDialect: dialect).encode(message))
+            #expect(json.message == .unknown("hydrangeaStorageChanged"))
+            #expect(cbor.message == json.message)
+        }
+    }
+
+    @Test func storageObservationOnlyMovesWithANonOlderLiveObservation() {
+        let first = Date(timeIntervalSince1970: 1_700_000_000)
+        let newer = WireHydrangeaStoragePresence(
+            hydrangeaStorageMode: .all,
+            hydrangeaRemainingBudgetBytes: 8 * 256 * 1_024 * 1_024,
+            hydrangeaAcceptsNewPlacements: false,
+            hydrangeaAlwaysOn: true)
+        var observation = PeerWireObservation(
+            hydrangeaStorage: storagePresence, observedAt: first)
+        observation.merge(PeerWireObservation(
+            hydrangeaStorage: newer, observedAt: first.addingTimeInterval(-1)))
+        #expect(observation.hydrangeaStorage == storagePresence)
+        observation.merge(PeerWireObservation(
+            hydrangeaStorage: newer, observedAt: first.addingTimeInterval(1)))
+        #expect(observation.hydrangeaStorage == newer)
+    }
+
+    /// **A peer that stops advertising storage must go dark, not stay stale.** The posture is live
+    /// state, not an accumulated fact like the sticky capability dates, so a `??` fallback in the
+    /// merge would pin a budget from a mode the peer has since left — and a placement planner
+    /// reading that record would keep aiming shards at a Mac that no longer accepts them. The
+    /// not-older guard is what keeps the clear safe: an out-of-order older handshake still cannot
+    /// erase anything.
+    @Test func aNewerObservationWithNoStorageClearsTheRecordedPosture() {
+        let first = Date(timeIntervalSince1970: 1_700_000_000)
+        var observation = PeerWireObservation(
+            hydrangeaStorage: storagePresence, observedAt: first)
+
+        // Older and silent: dropped wholesale, so the known posture survives.
+        observation.merge(PeerWireObservation(observedAt: first.addingTimeInterval(-1)))
+        #expect(observation.hydrangeaStorage == storagePresence)
+
+        // Newer and silent: the peer is telling us it advertises nothing now.
+        observation.merge(PeerWireObservation(observedAt: first.addingTimeInterval(1)))
+        #expect(observation.hydrangeaStorage == nil)
     }
 
     // MARK: Retained restore roots (§10 GC) — `HydrangeaHead.retention`
@@ -203,11 +295,30 @@ struct HydrangeaWireTests {
 
     @Test func newBitsSurviveRoundTrip() throws {
         let caps = WireCapabilities(
-            canModifyToolInput: false, allowAlwaysScopes: [], canServeHydrangea: true)
+            canModifyToolInput: false, allowAlwaysScopes: [], canServeHydrangea: true,
+            hydrangeaStorage: storagePresence)
         #expect(try roundTrip(caps).canServeHydrangea == true)
-        let clientCaps = WireClientCapabilities(canMirrorHydrangea: true, alwaysOn: true)
+        #expect(try roundTrip(caps).hydrangeaStorage == storagePresence)
+        let clientCaps = WireClientCapabilities(
+            canMirrorHydrangea: true, alwaysOn: true, hydrangeaStorage: storagePresence)
         let decoded = try roundTrip(clientCaps)
         #expect(decoded.canMirrorHydrangea == true)
         #expect(decoded.alwaysOn == true)
+        #expect(decoded.hydrangeaStorage == storagePresence)
+    }
+
+    private enum FrozenPreStorageHostMsg: Equatable {
+        case unknown(String)
+    }
+
+    private struct FrozenPreStorageHostEnvelope: Decodable {
+        let message: FrozenPreStorageHostMsg
+
+        private enum CodingKeys: String, CodingKey { case t }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            message = .unknown(try c.decode(String.self, forKey: .t))
+        }
     }
 }

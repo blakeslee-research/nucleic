@@ -363,6 +363,7 @@ actor NodeTestCastMigrationPort: HydrangeaNodeCastMigrationPort {
 struct NodeTestEmptyDurabilityDataSource: HydrangeaDurabilityDataSource {
     func capturableSessions() async -> [HydrangeaService.SessionInput] { [] }
     func projectInputs() async -> [HydrangeaService.ProjectInput] { [] }
+    func storageInventory() async -> HydrangeaStorageInventorySnapshot? { nil }
     func retentionInventory() async -> [HydrangeaRetentionProjectInventory] { [] }
 
     func lockContexts() async -> [HydrangeaLockContext] { [] }
@@ -2001,6 +2002,7 @@ actor NodeTestDurabilityDataSource: HydrangeaDurabilityDataSource {
     private var sessions: [HydrangeaService.SessionInput]
     private var projects: [HydrangeaService.ProjectInput]
     private var retentionRows: [HydrangeaRetentionProjectInventory]
+    private var storageInventoryValue: HydrangeaStorageInventorySnapshot?
     private let sessionGate: NodeTestSuspensionGate?
     private let projectGate: NodeTestSuspensionGate?
     private var sessionCalls = 0
@@ -2014,12 +2016,14 @@ actor NodeTestDurabilityDataSource: HydrangeaDurabilityDataSource {
         sessions: [HydrangeaService.SessionInput] = [],
         projects: [HydrangeaService.ProjectInput] = [],
         retentionRows: [HydrangeaRetentionProjectInventory] = [],
+        storageInventory: HydrangeaStorageInventorySnapshot? = nil,
         sessionGate: NodeTestSuspensionGate? = nil,
         projectGate: NodeTestSuspensionGate? = nil
     ) {
         self.sessions = sessions
         self.projects = projects
         self.retentionRows = retentionRows
+        self.storageInventoryValue = storageInventory
         self.sessionGate = sessionGate
         self.projectGate = projectGate
     }
@@ -2040,6 +2044,10 @@ actor NodeTestDurabilityDataSource: HydrangeaDurabilityDataSource {
 
     func retentionInventory() async -> [HydrangeaRetentionProjectInventory] {
         retentionRows
+    }
+
+    func storageInventory() async -> HydrangeaStorageInventorySnapshot? {
+        storageInventoryValue
     }
 
     func lockContexts() async -> [HydrangeaLockContext] {
@@ -2143,17 +2151,21 @@ final class NodeTestDurabilityRuntime: HydrangeaDurabilityRuntime, @unchecked Se
 
     var onHeadAdvanced: (@MainActor (HydrangeaHead) -> Void)?
     var onLockLedgerAdvanced: (@MainActor (HydrangeaHead) -> Void)?
+    var advertisementDidChange:
+        (@Sendable (HydrangeaStorageAdvertisement) async -> Void)?
 
     let tickEntered = NodeTestCounterSignal()
     let reconcileEntered = NodeTestCounterSignal()
     let observeEntered = NodeTestCounterSignal()
     let baseProduceEntered = NodeTestCounterSignal()
+    let restoreEntered = NodeTestCounterSignal()
     let garbageCollectionEntered = NodeTestCounterSignal()
     let garbageCollectionOutcomeRecorded = NodeTestCounterSignal()
     private let ownerDeviceID: HydrangeaOwnerDeviceIDProvider
     private let tickGate: NodeTestSuspensionGate?
     private let observeGate: NodeTestSuspensionGate?
     private let baseProduceGate: NodeTestSuspensionGate?
+    private let restoreGate: NodeTestSuspensionGate?
     private let emittedHead: HydrangeaHead?
     private let garbageCollectionGate: NodeTestSuspensionGate?
     private var ticks = 0
@@ -2179,22 +2191,45 @@ final class NodeTestDurabilityRuntime: HydrangeaDurabilityRuntime, @unchecked Se
     private var garbageCollections: [GarbageCollectionCall] = []
     private var garbageCollectionReports: [HydrangeaGCProjectReport] = []
     private var garbageCollectionOutcomes: [HydrangeaGCOutcome]
+    private var policyUpdates: [HydrangeaDurabilityPolicy] = []
+    private var placementRosters: [HydrangeaPlacementRosterSnapshot] = []
+    private var storageAdvertisement: HydrangeaStorageAdvertisement?
+    private var peerConnectionUpdates: [[String: Bool]] = []
+    private var storageLifecycleEvents: [String] = []
+    private var evictionPassCalls: [HydrangeaStorageInventorySnapshot?] = []
+    /// The peer set each pass was handed. Recorded because a destructive pass's holder
+    /// confirmation is only as good as the peers it is allowed to ask, and the legacy port used
+    /// to hand it an empty set.
+    private var evictionPassPeers: [Set<String>] = []
+    private var holdingLedgerReconciliations: [Date] = []
+    private var pendingEvictionRecoveries = 0
+    private var budgetReevaluations = 0
+    var locallyEvictedProjectSet: Set<UUID>? = []
+    /// Every project the producer asked the capture gate about, in order.
+    private var captureAdmissionProbes: [UUID] = []
+    /// What install-time crash recovery should report to diagnostics.
+    var evictionRecoveryCountsValue: (recovered: Int, unresolved: Int) = (0, 0)
+    private let testStoragePolicy = HydrangeaStoragePolicy(selfDeviceID: "node-test")
 
     init(
         ownerDeviceID: HydrangeaOwnerDeviceIDProvider,
         tickGate: NodeTestSuspensionGate? = nil,
         observeGate: NodeTestSuspensionGate? = nil,
         baseProduceGate: NodeTestSuspensionGate? = nil,
+        restoreGate: NodeTestSuspensionGate? = nil,
         garbageCollectionGate: NodeTestSuspensionGate? = nil,
         garbageCollectionOutcomes: [HydrangeaGCOutcome] = [.reportOnly],
+        storageAdvertisement: HydrangeaStorageAdvertisement? = nil,
         emittedHead: HydrangeaHead? = nil
     ) {
         self.ownerDeviceID = ownerDeviceID
         self.tickGate = tickGate
         self.observeGate = observeGate
         self.baseProduceGate = baseProduceGate
+        self.restoreGate = restoreGate
         self.garbageCollectionGate = garbageCollectionGate
         self.garbageCollectionOutcomes = garbageCollectionOutcomes
+        self.storageAdvertisement = storageAdvertisement
         self.emittedHead = emittedHead
     }
 
@@ -2224,6 +2259,95 @@ final class NodeTestDurabilityRuntime: HydrangeaDurabilityRuntime, @unchecked Se
         tickSessions.append([session])
     }
 
+    func updatePolicy(_ policy: HydrangeaDurabilityPolicy) async {
+        policyUpdates.append(policy)
+    }
+
+    func replacePlacementRoster(_ roster: HydrangeaPlacementRosterSnapshot) async {
+        placementRosters.append(roster)
+        storageLifecycleEvents.append("roster")
+    }
+
+    func currentStorageAdvertisement() async -> HydrangeaStorageAdvertisement? {
+        storageAdvertisement
+    }
+
+    func updatePeerConnections(_ connections: [String: Bool]) async {
+        peerConnectionUpdates.append(connections)
+        storageLifecycleEvents.append("connections")
+    }
+
+    func storagePolicy() async -> HydrangeaStoragePolicy { testStoragePolicy }
+
+    func recordedPolicyUpdates() -> [HydrangeaDurabilityPolicy] { policyUpdates }
+    func recordedPlacementRosters() -> [HydrangeaPlacementRosterSnapshot] {
+        placementRosters
+    }
+    func recordedPeerConnectionUpdates() -> [[String: Bool]] { peerConnectionUpdates }
+    func recordedStorageLifecycleEvents() -> [String] { storageLifecycleEvents }
+    func hasAdvertisementChangeHook() -> Bool { advertisementDidChange != nil }
+    func emitStorageAdvertisement(_ advertisement: HydrangeaStorageAdvertisement) async {
+        await advertisementDidChange?(advertisement)
+    }
+
+    func recoverPendingEvictions() async -> [UUID] {
+        pendingEvictionRecoveries += 1
+        return []
+    }
+
+    func locallyEvictedProjects() async -> Set<UUID>? { locallyEvictedProjectSet }
+
+    /// The §7.3.1 capture predicate, reproduced from this stub's knobs: the eviction set while it
+    /// is readable, and otherwise the presence probe the service falls back to. Required by the
+    /// protocol rather than defaulted, so a stub cannot silently admit an evicted project.
+    func captureAdmission(projectUUID: UUID) async -> HydrangeaCaptureAdmission {
+        captureAdmissionProbes.append(projectUUID)
+        guard let locallyEvictedProjectSet else {
+            guard storeProjects.contains(projectUUID) else { return .blockedHistoryUnreadable }
+            return await headsSnapshot(projectUUID: projectUUID).isEmpty
+                ? .blockedHistoryUnreadable : .admitted
+        }
+        return locallyEvictedProjectSet.contains(projectUUID) ? .blockedLocallyEvicted : .admitted
+    }
+
+    func recordedCaptureAdmissionProbes() -> [UUID] { captureAdmissionProbes }
+
+    func evictionRecoveryCounts() async -> (recovered: Int, unresolved: Int) {
+        evictionRecoveryCountsValue
+    }
+
+    func reconcileHoldingLedgers(now: Date) async {
+        holdingLedgerReconciliations.append(now)
+    }
+
+    func reevaluateBudget() async { budgetReevaluations += 1 }
+
+    func runStorageEvictionPass(
+        inventory: HydrangeaStorageInventorySnapshot?, connectedPeers: Set<String>,
+        now: Date, inspectAll: Bool
+    ) async -> HydrangeaEvictionPassReport? {
+        _ = now
+        _ = inspectAll
+        evictionPassCalls.append(inventory)
+        evictionPassPeers.append(connectedPeers)
+        guard let inventory, inventory.isComplete else { return HydrangeaEvictionPassReport() }
+        let candidate = storeProjects.first { !inventory.openProjectUUIDs.contains($0) }
+        guard let candidate else { return HydrangeaEvictionPassReport() }
+        storeProjects.removeAll { $0 == candidate }
+        evictedStoreProjects.append(candidate)
+        return HydrangeaEvictionPassReport(
+            inspected: [candidate],
+            evicted: .init(projectUUID: candidate, bytesFreed: 0))
+    }
+
+    func recordedEvictionPassCount() -> Int { evictionPassCalls.count }
+    func recordedEvictionPassPeers() -> [Set<String>] { evictionPassPeers }
+    func recordedHoldingLedgerReconciliationCount() -> Int {
+        holdingLedgerReconciliations.count
+    }
+    func recordedRecoveryCount() -> Int { pendingEvictionRecoveries }
+    func recordedBudgetReevaluationCount() -> Int { budgetReevaluations }
+
     func retireSession(_ sessionID: String, repoPath: String) async {
         beginProducing()
         defer { endProducing() }
@@ -2233,6 +2357,35 @@ final class NodeTestDurabilityRuntime: HydrangeaDurabilityRuntime, @unchecked Se
     /// Read separately from `snapshot()` so the `Snapshot` struct — and every existing
     /// assertion that builds one — stays exactly as it was.
     func retireCalls() -> [RetireCall] { retires }
+
+    func fetchCopies(
+        projectUUID: UUID, candidates: [String],
+        progress: @escaping @Sendable (HydrangeaBackfillProgress) -> Void
+    ) async throws -> HydrangeaFetchOutcome {
+        _ = projectUUID
+        _ = candidates
+        progress(.discoveringHeads)
+        return .current
+    }
+
+    func restoreWorktree(
+        projectRepoPath: String, projectUUID: UUID, sessionID: String,
+        at worktreePath: String, manifestID: String?, candidates: [String],
+        progress: @escaping @Sendable (HydrangeaBackfillProgress) -> Void
+    ) async throws -> HydrangeaRestoreOutcome {
+        beginProducing()
+        defer { endProducing() }
+        _ = projectRepoPath
+        _ = projectUUID
+        _ = sessionID
+        _ = worktreePath
+        _ = manifestID
+        _ = candidates
+        progress(.discoveringHeads)
+        await restoreEntered.record()
+        if let restoreGate { await restoreGate.wait() }
+        return .nothingToRestore
+    }
 
     func activateReplication(transport: HydrangeaSyncCoordinator.PeerTransport) {
         replicationTransport = transport
@@ -2251,6 +2404,7 @@ final class NodeTestDurabilityRuntime: HydrangeaDurabilityRuntime, @unchecked Se
 
     func reconcile(peers: [String]) async {
         reconciles.append(peers)
+        storageLifecycleEvents.append("reconcile")
         await reconcileEntered.record()
         guard let replicationTransport else { return }
         for peer in peers {

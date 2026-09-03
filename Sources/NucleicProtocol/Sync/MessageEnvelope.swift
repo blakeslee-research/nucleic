@@ -314,6 +314,8 @@ public enum HostMsg: Sendable, Equatable {
     case hydrangeaHeads(HydrangeaHeadsReply)
     /// Owner push on every new manifest (§8.2 step 1) — mirrors pull-fetch what they lack.
     case hydrangeaHeadAdvanced(HydrangeaHead)
+    /// The host's current storage posture changed. Mirror-capable clients fold it into presence.
+    case hydrangeaStorageChanged(WireHydrangeaStoragePresence)
     /// One manifest ciphertext answering `fetchHydrangeaManifests`.
     case hydrangeaManifestData(HydrangeaBlobData)
     case hydrangeaManifestUnavailable(HydrangeaBlobUnavailable)
@@ -497,6 +499,8 @@ private enum EnvelopeKey: String, CodingKey {
     case hydrangeaAckV2 = "hydrangeaAck"
     case hydrangeaLockV2 = "hydrangeaLock"
     case hydrangeaLockDecisionV2 = "hydrangeaLockDecision"
+    // Storage advertisement is new and has the same spelling in both dialects.
+    case hydrangeaStorage
     // Collapsed tool-call summaries (mesh session sync).
     case toolSummaries
     // Transcript revert/undo fan-out (a truncate-to-tip across the mesh).
@@ -967,6 +971,9 @@ extension HostMsg: Codable {
             self = .hydrangeaHeadAdvanced(try c.decode(HydrangeaHead.self, forKey: .hydrangeaHead))
         case "hydrangeaHeadAdvanced":
             self = .hydrangeaHeadAdvanced(try c.decode(HydrangeaHead.self, forKey: .hydrangeaHeadV2))
+        case "hydrangeaStorageChanged":
+            self = .hydrangeaStorageChanged(
+                try c.decode(WireHydrangeaStoragePresence.self, forKey: .hydrangeaStorage))
         case "carbonManifestData":
             self = .hydrangeaManifestData(try c.decode(HydrangeaBlobData.self, forKey: .hydrangeaBlob))
         case "hydrangeaManifestData":
@@ -1098,6 +1105,9 @@ extension HostMsg: Codable {
         case .hydrangeaHeadAdvanced(let head):
             try c.encode(v2 ? "hydrangeaHeadAdvanced" : "carbonHeadAdvanced", forKey: .t)
             try c.encode(head, forKey: v2 ? .hydrangeaHeadV2 : .hydrangeaHead)
+        case .hydrangeaStorageChanged(let presence):
+            try c.encode("hydrangeaStorageChanged", forKey: .t)
+            try c.encode(presence, forKey: .hydrangeaStorage)
         case .hydrangeaManifestData(let data):
             try c.encode(v2 ? "hydrangeaManifestData" : "carbonManifestData", forKey: .t)
             try c.encode(data, forKey: v2 ? .hydrangeaBlobV2 : .hydrangeaBlob)

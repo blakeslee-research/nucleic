@@ -20,6 +20,8 @@ struct HydrangeaSyncCoordinatorTests {
         private let lock = NSLock()
         private var reachable: Set<String> = []
         private var relayOnly: Set<String> = []
+        private var manifestRequests: [String: Int] = [:]
+        private var shardRequests: [String: Int] = [:]
         var stores: [String: HydrangeaShardStore] = [:]
 
         func setReachable(_ peers: Set<String>) {
@@ -45,6 +47,30 @@ struct HydrangeaSyncCoordinatorTests {
             defer { lock.unlock() }
             return relayOnly.contains(peer) ? .relay : .direct
         }
+
+        func recordShardRequest(_ peer: String) {
+            lock.lock()
+            shardRequests[peer, default: 0] += 1
+            lock.unlock()
+        }
+
+        func recordManifestRequest(_ peer: String) {
+            lock.lock()
+            manifestRequests[peer, default: 0] += 1
+            lock.unlock()
+        }
+
+        func manifestRequestCount(_ peer: String) -> Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return manifestRequests[peer, default: 0]
+        }
+
+        func shardRequestCount(_ peer: String) -> Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return shardRequests[peer, default: 0]
+        }
     }
 
     private func makeMember(
@@ -65,6 +91,7 @@ struct HydrangeaSyncCoordinatorTests {
             fetchManifests: { [weak mesh] peer, project, ids in
                 guard let mesh, mesh.isReachable(peer), let peerStore = mesh.stores[peer]
                 else { return [:] }
+                mesh.recordManifestRequest(peer)
                 var out: [String: Data] = [:]
                 for id in ids {
                     if let blob = await peerStore.manifestBlob(id: id, projectUUID: project) {
@@ -76,6 +103,7 @@ struct HydrangeaSyncCoordinatorTests {
             fetchShards: { [weak mesh] peer, project, ids in
                 guard let mesh, mesh.isReachable(peer), let peerStore = mesh.stores[peer]
                 else { return [:] }
+                mesh.recordShardRequest(peer)
                 var out: [String: Data] = [:]
                 for id in ids {
                     if let blob = await peerStore.shard(id: id, projectUUID: project) {
@@ -87,7 +115,8 @@ struct HydrangeaSyncCoordinatorTests {
             transportClass: { [weak mesh] peer in mesh?.transportClass(peer) ?? .direct })
         let coordinator = HydrangeaSyncCoordinator(
             store: store, keyProvider: { _ in held }, transport: transport,
-            relayPayloadLimit: relayPayloadLimit)
+            relayPayloadLimit: relayPayloadLimit, holdDecision: { _, _ in .pinned },
+            capacityAdmission: { _ in .admitted(nil) }, ledgerWriter: { _, _, _ in })
         return (store, coordinator)
     }
 
@@ -218,6 +247,7 @@ struct HydrangeaSyncCoordinatorTests {
             ciphertext: sealed.ciphertext, expectedID: sealed.id, projectUUID: projectUUID)
         await a.coordinator.observeHeadAdvanced(produced.head, from: "owner")
         #expect(await a.store.heads(projectUUID: projectUUID)[chainKey] == produced.head)
+        #expect(await a.store.shard(id: shardID, projectUUID: projectUUID) != nil)
     }
 
     @Test func staleGenerationHeadIsIgnored() async throws {
@@ -276,6 +306,402 @@ struct HydrangeaSyncCoordinatorTests {
         await a.coordinator.reconcile(projectUUID: projectUUID, peers: ["owner"])
         #expect(await a.store.heads(projectUUID: projectUUID)[chainKey] == produced.head)
         #expect(await a.coordinator.chainsAwaitingDirectLink().isEmpty)
+    }
+
+    // MARK: - Back-fill preparation
+
+    private final class ProgressLog: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: [HydrangeaBackfillProgress] = []
+
+        func append(_ value: HydrangeaBackfillProgress) {
+            lock.lock()
+            stored.append(value)
+            lock.unlock()
+        }
+
+        func values() -> [HydrangeaBackfillProgress] {
+            lock.lock()
+            defer { lock.unlock() }
+            return stored
+        }
+    }
+
+    private final class HeadReplies: @unchecked Sendable {
+        private let lock = NSLock()
+        private var replies: [String: [HydrangeaHead]?]
+
+        init(_ replies: [String: [HydrangeaHead]?]) { self.replies = replies }
+
+        func reply(_ peer: String) -> [HydrangeaHead]? {
+            lock.lock()
+            defer { lock.unlock() }
+            return replies[peer] ?? nil
+        }
+
+        func set(_ peer: String, _ heads: [HydrangeaHead]?) {
+            lock.lock()
+            replies[peer] = heads
+            lock.unlock()
+        }
+    }
+
+    private func objectURL(_ root: URL, member: String, id: String) -> URL {
+        root.appendingPathComponent(member, isDirectory: true)
+            .appendingPathComponent(projectUUID.uuidString, isDirectory: true)
+            .appendingPathComponent("objects", isDirectory: true)
+            .appendingPathComponent(String(id.prefix(2)), isDirectory: true)
+            .appendingPathComponent(id)
+    }
+
+    @Test func directHolderBackfillAdvancesLastAndReportsOrderedProgress() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let mesh = Mesh()
+        let owner = makeMember("owner", mesh: mesh, root: root)
+        let receiver = makeMember("receiver", mesh: mesh, root: root)
+        mesh.setReachable(["owner", "receiver"])
+        let made = try await putWorktreeManifest(on: owner.store, seq: 1)
+        let head = made.manifest.head(manifestID: made.manifestID)
+        try await owner.store.advanceHead(head)
+        let progress = ProgressLog()
+
+        let result = try await receiver.coordinator.prepareRestore(
+            projectUUID: projectUUID, sessionID: "s1", manifestID: nil,
+            candidates: ["owner"], progress: { progress.append($0) })
+
+        #expect(result == .ready(manifestID: made.manifestID))
+        #expect(await receiver.store.heads(projectUUID: projectUUID)[worktreeKey] == head)
+        #expect(await receiver.store.shard(id: made.shardID, projectUUID: projectUUID) != nil)
+        let events = progress.values()
+        #expect(events.first == .discoveringHeads)
+        #expect(events.last == .materializing)
+        let fetching = events.firstIndex {
+            if case .fetching = $0 { return true }
+            return false
+        }
+        let verifying = events.firstIndex(of: .verifying)
+        #expect(fetching != nil && verifying != nil && fetching! < verifying!)
+        let counts = events.compactMap { event -> Int? in
+            if case .fetching(let completed, _) = event { return completed }
+            return nil
+        }
+        #expect(counts == counts.sorted())
+    }
+
+    @Test func relayBackfillAllowsSmallPayloadAndDefersLargePayloadBeforeShardRequest()
+        async throws
+    {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let mesh = Mesh()
+        let owner = makeMember("owner", mesh: mesh, root: root)
+        let small = makeMember("small", mesh: mesh, root: root, relayPayloadLimit: 1_024)
+        let large = makeMember("large", mesh: mesh, root: root, relayPayloadLimit: 1)
+        mesh.setReachable(["owner", "small", "large"])
+        mesh.setRelayOnly(["owner"])
+        let made = try await putWorktreeManifest(on: owner.store, seq: 1)
+        let head = made.manifest.head(manifestID: made.manifestID)
+        try await owner.store.advanceHead(head)
+
+        #expect(
+            try await small.coordinator.prepareRestore(
+                projectUUID: projectUUID, sessionID: "s1", manifestID: nil,
+                candidates: ["owner"], progress: { _ in })
+                == .ready(manifestID: made.manifestID))
+        let requestsAfterSmall = mesh.shardRequestCount("owner")
+        let deferred = try await large.coordinator.prepareRestore(
+            projectUUID: projectUUID, sessionID: "s1", manifestID: nil,
+            candidates: ["owner"], progress: { _ in })
+        guard case .needsDirectLink(let requirement) = deferred else {
+            Issue.record("expected direct-link deferral, got \(deferred)")
+            return
+        }
+        #expect(requirement.streams == [worktreeKey])
+        #expect(requirement.largestDeferredPayloadBytes > 1)
+        #expect(mesh.shardRequestCount("owner") == requestsAfterSmall)
+        #expect(await large.store.heads(projectUUID: projectUUID)[worktreeKey] == nil)
+
+        let manifestRequests = mesh.manifestRequestCount("owner")
+        mesh.setRelayOnly([])
+        #expect(
+            try await large.coordinator.prepareRestore(
+                projectUUID: projectUUID, sessionID: "s1", manifestID: nil,
+                candidates: ["owner"], progress: { _ in })
+                == .ready(manifestID: made.manifestID))
+        #expect(mesh.manifestRequestCount("owner") == manifestRequests)
+    }
+
+    @Test func emptyDirectPeerCannotBypassOversizeRelayGate() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let mesh = Mesh()
+        let owner = makeMember("owner", mesh: mesh, root: root)
+        _ = makeMember("empty-direct", mesh: mesh, root: root)
+        let receiver = makeMember("receiver", mesh: mesh, root: root, relayPayloadLimit: 1)
+        mesh.setReachable(["owner", "empty-direct", "receiver"])
+        mesh.setRelayOnly(["owner"])
+        let made = try await putWorktreeManifest(on: owner.store, seq: 1)
+        try await owner.store.advanceHead(made.manifest.head(manifestID: made.manifestID))
+
+        let result = try await receiver.coordinator.prepareRestore(
+            projectUUID: projectUUID, sessionID: "s1", manifestID: nil,
+            candidates: ["empty-direct", "owner"], progress: { _ in })
+
+        guard case .needsDirectLink = result else {
+            Issue.record("expected direct-link deferral, got \(result)")
+            return
+        }
+        #expect(mesh.shardRequestCount("empty-direct") == 1)
+        #expect(mesh.shardRequestCount("owner") == 0)
+        #expect(await receiver.store.heads(projectUUID: projectUUID)[worktreeKey] == nil)
+    }
+
+    @Test func partialLocalAncestorAndCorruptShardAreFetchedAndVerified() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let mesh = Mesh()
+        let owner = makeMember("owner", mesh: mesh, root: root)
+        let receiver = makeMember("receiver", mesh: mesh, root: root)
+        mesh.setReachable(["owner", "receiver"])
+        let first = try await putWorktreeManifest(on: owner.store, seq: 1)
+        let second = try await putWorktreeManifest(
+            on: owner.store, seq: 2, parent: first.manifestID)
+        let head = second.manifest.head(manifestID: second.manifestID)
+        try await owner.store.advanceHead(head)
+        let secondBlob = try #require(
+            await owner.store.manifestBlob(id: second.manifestID, projectUUID: projectUUID))
+        try await receiver.store.putManifest(
+            ciphertext: secondBlob, expectedID: second.manifestID, projectUUID: projectUUID)
+        let corrupt = try #require(
+            await owner.store.shard(id: second.shardID, projectUUID: projectUUID))
+        try await receiver.store.putShard(
+            ciphertext: corrupt, expectedID: second.shardID, projectUUID: projectUUID)
+        try Data("corrupt".utf8).write(
+            to: objectURL(root, member: "receiver", id: second.shardID))
+
+        #expect(
+            try await receiver.coordinator.prepareRestore(
+                projectUUID: projectUUID, sessionID: "s1", manifestID: nil,
+                candidates: ["owner"], progress: { _ in })
+                == .ready(manifestID: second.manifestID))
+        #expect(
+            try await receiver.store.manifest(id: first.manifestID, projectUUID: projectUUID)
+                != nil)
+        #expect(await receiver.store.shard(id: first.shardID, projectUUID: projectUUID) != nil)
+        #expect(await receiver.store.shard(id: second.shardID, projectUUID: projectUUID) != nil)
+    }
+
+    @Test func missingKeyAndCancellationNeverAdvanceAHead() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let mesh = Mesh()
+        let owner = makeMember("owner", mesh: mesh, root: root)
+        let keyless = makeMember("keyless", mesh: mesh, root: root, keyKnown: false)
+        let cancelled = makeMember("cancelled", mesh: mesh, root: root)
+        mesh.setReachable(["owner", "keyless", "cancelled"])
+        let made = try await putWorktreeManifest(on: owner.store, seq: 1)
+        try await owner.store.advanceHead(made.manifest.head(manifestID: made.manifestID))
+
+        await #expect(throws: HydrangeaBackfillError.keyMissing(projectUUID)) {
+            _ = try await keyless.coordinator.prepareRestore(
+                projectUUID: projectUUID, sessionID: "s1", manifestID: nil,
+                candidates: ["owner"], progress: { _ in })
+        }
+        #expect(mesh.manifestRequestCount("owner") == 0)
+        let cancelledDuringManifests = Task {
+            try await cancelled.coordinator.prepareRestore(
+                projectUUID: projectUUID, sessionID: "s1", manifestID: nil,
+                candidates: ["owner"], progress: { event in
+                    if case .discoveringManifests = event {
+                        withUnsafeCurrentTask { $0?.cancel() }
+                    }
+                })
+        }
+        await #expect(throws: HydrangeaBackfillError.cancelled) {
+            _ = try await cancelledDuringManifests.value
+        }
+        #expect(await cancelled.store.heads(projectUUID: projectUUID)[worktreeKey] == nil)
+
+        let cancelledShards = makeMember("cancelled-shards", mesh: mesh, root: root)
+        let cancelledDuringShards = Task {
+            try await cancelledShards.coordinator.prepareRestore(
+                projectUUID: projectUUID, sessionID: "s1", manifestID: nil,
+                candidates: ["owner"], progress: { event in
+                    if case .fetching(let completed, _) = event, completed == 1 {
+                        withUnsafeCurrentTask { $0?.cancel() }
+                    }
+                })
+        }
+        await #expect(throws: HydrangeaBackfillError.cancelled) {
+            _ = try await cancelledDuringShards.value
+        }
+        #expect(await cancelledShards.store.heads(projectUUID: projectUUID)[worktreeKey] == nil)
+    }
+
+    @Test func staleAndDisconnectedObservationsDoNotCountForDurability() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let mesh = Mesh()
+        let member = makeMember("member", mesh: mesh, root: root)
+        let head = HydrangeaHead(
+            key: worktreeKey, manifestID: "head", ownerGeneration: 1, snapshotSeq: 1)
+        await member.coordinator.replacePeerProjectHeads(
+            [head], peer: "peer", projectUUID: projectUUID,
+            observedAt: Date().addingTimeInterval(-181))
+        #expect((await member.coordinator.peerHeadState())["peer"] == nil)
+        #expect(
+            await member.coordinator.durability(of: head, replicaSet: ["peer"])
+                == .notProtected(reason: "no replica holds it yet"))
+
+        await member.coordinator.replacePeerProjectHeads(
+            [head], peer: "peer", projectUUID: projectUUID, observedAt: Date())
+        await member.coordinator.markPeerDisconnected("peer")
+        #expect(
+            await member.coordinator.durability(of: head, replicaSet: ["peer"])
+                == .notProtected(reason: "no replica holds it yet"))
+    }
+
+    @Test func confirmedHoldersRequireOneExactLiveFullSnapshot() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let historyKey = HydrangeaStreamKey(
+            projectUUID: projectUUID, stream: .history, sessionID: "s1")
+        let retention = HydrangeaHeadRetention(retainedRestoreRoots: [])
+        let worktree = HydrangeaHead(
+            key: worktreeKey, manifestID: "wt", ownerGeneration: 1, snapshotSeq: 1,
+            retention: retention)
+        let history = HydrangeaHead(
+            key: historyKey, manifestID: "history", ownerGeneration: 1, snapshotSeq: 1)
+        let exactKeyless = HydrangeaHead(
+            key: worktreeKey, manifestID: "wt", ownerGeneration: 1, snapshotSeq: 1,
+            keyMissing: true, retention: retention)
+        let replies = HeadReplies([
+            "exact": [exactKeyless, history],
+            "half-a": [worktree],
+            "half-b": [history],
+            "past-different": [
+                HydrangeaHead(
+                    key: worktreeKey, manifestID: "other", ownerGeneration: 2,
+                    snapshotSeq: 1),
+                history,
+            ],
+            "retention-different": [
+                HydrangeaHead(
+                    key: worktreeKey, manifestID: "wt", ownerGeneration: 1,
+                    snapshotSeq: 1),
+                history,
+            ],
+            "offline": nil,
+        ])
+        let store = HydrangeaShardStore(
+            root: root.appendingPathComponent("holder-check"), keyProvider: { [key] _ in key })
+        let coordinator = HydrangeaSyncCoordinator(
+            store: store, keyProvider: { [key] _ in key },
+            transport: .init(
+                fetchHeads: { peer, _ in replies.reply(peer) },
+                fetchManifests: { _, _, _ in [:] }, fetchShards: { _, _, _ in [:] }),
+            holdDecision: { _, _ in .pinned },
+            capacityAdmission: { _ in .admitted(nil) }, ledgerWriter: { _, _, _ in })
+        let expected = [worktreeKey: worktree, historyKey: history]
+
+        #expect(
+            await coordinator.confirmedHolders(
+                projectUUID: projectUUID, heads: expected,
+                among: [
+                    "exact", "half-a", "half-b", "past-different", "retention-different",
+                    "offline",
+                ]) == ["exact"])
+        #expect(
+            await coordinator.confirmedHolders(
+                projectUUID: projectUUID, heads: [:], among: ["exact"]) == [])
+
+        replies.set("exact", [worktree])
+        #expect(
+            await coordinator.confirmedHolders(
+                projectUUID: projectUUID, heads: expected, among: ["exact"]) == [])
+        #expect((await coordinator.peerHeadState())["exact"]?[historyKey] == nil)
+
+        await coordinator.replacePeerProjectHeads(
+            [worktree, history], peer: "equivocator", projectUUID: projectUUID,
+            observedAt: Date())
+        replies.set(
+            "equivocator",
+            [
+                HydrangeaHead(
+                    key: worktreeKey, manifestID: "rewrite", ownerGeneration: 1,
+                    snapshotSeq: 1, retention: retention),
+                history,
+            ])
+        #expect(
+            await coordinator.confirmedHolders(
+                projectUUID: projectUUID, heads: expected, among: ["equivocator"]) == [])
+    }
+
+    /// §7.3.1 confirmation runs *behind the eviction gate*: this device's heads are already parked
+    /// when it asks the mesh who else holds them. An unbounded fetch therefore hands a single
+    /// silent peer the power to keep a project retracted indefinitely — the pass never returns,
+    /// never reaches its cancel, and the heads stay dark until the next launch's crash recovery.
+    /// Each fetch is raced against a deadline, and a peer that misses it is not a holder: silence
+    /// is not evidence of a copy, so it can neither confirm the eviction nor block the restore.
+    @Test func confirmationDoesNotWaitOnASilentPeer() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let head = HydrangeaHead(
+            key: worktreeKey, manifestID: "wt", ownerGeneration: 1, snapshotSeq: 1,
+            retention: HydrangeaHeadRetention(retainedRestoreRoots: []))
+        let store = HydrangeaShardStore(
+            root: root.appendingPathComponent("deadline"), keyProvider: { [key] _ in key })
+        let coordinator = HydrangeaSyncCoordinator(
+            store: store, keyProvider: { [key] _ in key },
+            transport: .init(
+                fetchHeads: { peer, _ in
+                    // A peer that accepted the request and then went away: never answers, never
+                    // fails. Cancellation is what ends this, which is exactly the property the
+                    // deadline race depends on.
+                    if peer == "silent" { try? await Task.sleep(nanoseconds: 600 * 1_000_000_000) }
+                    return [head]
+                },
+                fetchManifests: { _, _, _ in [:] }, fetchShards: { _, _, _ in [:] }),
+            holdDecision: { _, _ in .pinned },
+            capacityAdmission: { _ in .admitted(nil) }, ledgerWriter: { _, _, _ in })
+
+        let started = Date()
+        let confirmed = await coordinator.confirmedHolders(
+            projectUUID: projectUUID, heads: [worktreeKey: head],
+            among: ["silent", "prompt"], deadline: 0.2)
+        let elapsed = Date().timeIntervalSince(started)
+
+        #expect(confirmed == ["prompt"])
+        // The bound is generous — the point is that it returned at all rather than in ten minutes.
+        #expect(elapsed < 30)
+        // And the timed-out peer left no observation behind for a later decision to read as a copy.
+        #expect((await coordinator.peerHeadState())["silent"] == nil)
+    }
+
+    @Test func equalPositionDifferentManifestIsAConflict() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let a = HydrangeaHead(
+            key: worktreeKey, manifestID: "a", ownerGeneration: 1, snapshotSeq: 1)
+        let b = HydrangeaHead(
+            key: worktreeKey, manifestID: "b", ownerGeneration: 1, snapshotSeq: 1)
+        let replies = HeadReplies(["a": [a], "b": [b]])
+        let store = HydrangeaShardStore(
+            root: root.appendingPathComponent("conflict"), keyProvider: { [key] _ in key })
+        let coordinator = HydrangeaSyncCoordinator(
+            store: store, keyProvider: { [key] _ in key },
+            transport: .init(
+                fetchHeads: { peer, _ in replies.reply(peer) },
+                fetchManifests: { _, _, _ in [:] }, fetchShards: { _, _, _ in [:] }),
+            holdDecision: { _, _ in .pinned },
+            capacityAdmission: { _ in .admitted(nil) }, ledgerWriter: { _, _, _ in })
+
+        await #expect(throws: HydrangeaBackfillError.conflictingHeads(worktreeKey)) {
+            _ = try await coordinator.prepareRestore(
+                projectUUID: projectUUID, sessionID: "s1", manifestID: nil,
+                candidates: ["a", "b"], progress: { _ in })
+        }
     }
 
     // MARK: - Durability accounting (§5.3)
@@ -380,7 +806,9 @@ struct HydrangeaSyncCoordinatorTests {
         return (
             store,
             HydrangeaSyncCoordinator(
-                store: store, keyProvider: { [key] _ in key }, transport: transport)
+                store: store, keyProvider: { [key] _ in key }, transport: transport,
+                holdDecision: { _, _ in .pinned },
+                capacityAdmission: { _ in .admitted(nil) }, ledgerWriter: { _, _, _ in })
         )
     }
 
@@ -428,9 +856,10 @@ struct HydrangeaSyncCoordinatorTests {
     }
 
     /// The §10 ordering, asserted where it is observable: a head that declares retained roots is
-    /// adopted only after this member holds *those* closures and *their* shards — before it has
-    /// even asked for the head's own chain. Adopting republishes the claim, and a member that
-    /// gossips a retention it cannot serve is precisely the dishonest head §5.3 forbids.
+    /// adopted only after this member holds *those* closures and *their* shards. The target
+    /// manifest and direct-path shard may be preflighted in memory first, but are persisted only
+    /// after the roots. Adopting republishes the claim, and a member that gossips a retention it
+    /// cannot serve is precisely the dishonest head §5.3 forbids.
     @Test func retainedRootsAreFetchedBeforeTheHeadAdvances() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -451,8 +880,8 @@ struct HydrangeaSyncCoordinatorTests {
         await a.coordinator.observeHeadAdvanced(head, from: "owner")
         #expect(
             log.order() == [
-                "m:\(severed.manifestID)", "s:\(severed.shardID)",
                 "m:\(checkpoint.manifestID)", "s:\(checkpoint.shardID)",
+                "m:\(severed.manifestID)", "s:\(severed.shardID)",
             ])
         #expect(await a.store.heads(projectUUID: projectUUID)[worktreeKey] == head)
         #expect(await a.coordinator.retainedRootBlocks().isEmpty)
@@ -491,14 +920,21 @@ struct HydrangeaSyncCoordinatorTests {
             roots: [retainedRoot(ghost, seq: 1, successor: checkpoint.manifestID)])
         try await owner.store.advanceHead(head)
 
+        let before = log.order().count
         await a.coordinator.observeHeadAdvanced(head, from: "owner")
         #expect(await a.store.heads(projectUUID: projectUUID)[worktreeKey] == firstHead)
         #expect(
             await a.coordinator.retainedRootBlocks()[worktreeKey]
                 == .rootUnavailable(ghost))
-        // The head's own chain was never even asked for: the roots come first, always.
-        #expect(!log.order().contains("m:\(checkpoint.manifestID)"))
-        #expect(log.order().contains("m:\(ghost)"))
+        // The target was only preflighted in memory: an unavailable root prevents its blobs and
+        // head from reaching the store.
+        #expect(
+            Array(log.order().dropFirst(before)) == [
+                "m:\(checkpoint.manifestID)", "s:\(checkpoint.shardID)", "m:\(ghost)",
+            ])
+        #expect(await a.store.manifestBlob(
+            id: checkpoint.manifestID, projectUUID: projectUUID) == nil)
+        #expect(await a.store.shard(id: checkpoint.shardID, projectUUID: projectUUID) == nil)
     }
 
     /// Legacy peers must stay syncable, so a retention-`nil` head takes the pre-§10 path
