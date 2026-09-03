@@ -1381,6 +1381,14 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     private let worktrees: any WorktreeManaging
     private let backendFactory: BackendFactory
     private let transcriptsDir: URL
+    /// Where each relocatable root resolved to at launch, and — via ``ResolvedStorageLocations``'s
+    /// `dataRoot` — where the roots that never move still live.
+    ///
+    /// Held rather than re-derived because the two used to be the same question: every path below
+    /// was spelled `transcriptsDir.deletingLastPathComponent()`, which silently assumed chat
+    /// storage is a child of the data root. It no longer is once the user moves chats to another
+    /// drive, so the assumption had to become an explicit value.
+    public nonisolated let storageLocations: ResolvedStorageLocations
     private let now: @Sendable () -> Date
     /// Shared sandbox orchestrator (nil in tests / non-sandbox builds). Same instance the
     /// backend factory hands to each `ClaudeCodeBackend`, so lifecycle stays consistent.
@@ -1448,11 +1456,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// per-session scratch dir instead of a project worktree; there's no branch, worktree, or ship.
     public static let ephemeralProjectID = ProjectID(rawValue: "nucleic.ephemeral")
 
-    /// Base directory for per-session ephemeral scratch workspaces: `<support>/scratch` (a sibling
-    /// of the owned `sessions/` transcript tree). Each ephemeral chat gets its own git-init'd
-    /// subdirectory `<base>/<sessionID>` so concurrent scratch chats never collide.
+    /// Base directory for per-session ephemeral scratch workspaces: `<support>/scratch`. Each
+    /// ephemeral chat gets its own git-init'd subdirectory `<base>/<sessionID>` so concurrent
+    /// scratch chats never collide.
+    ///
+    /// Anchored to the canonical data root rather than to `transcriptsDir`'s parent: a user who
+    /// moves chat storage to an external drive is moving their transcripts, not the working
+    /// directories of live scratch chats, which stay on the fast local disk.
     var ephemeralScratchBase: URL {
-        transcriptsDir.deletingLastPathComponent().appendingPathComponent("scratch", isDirectory: true)
+        storageLocations.dataRoot.appendingPathComponent("scratch", isDirectory: true)
     }
 
     /// The in-memory record backing ephemeral chats. Never persisted and never added to
@@ -1471,14 +1483,16 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// discard-on-close decision — a truly-ephemeral chat is absent from it.
     private var ephemeralPersistedSessions: Set<SessionID> = []
 
-    /// On-disk cache of transcripts synced from other devices (full-transcript mesh sync), a
-    /// sibling of the owned `sessions/` tree. Lets this Mac serve and instantly open a peer's
-    /// *full* history rather than a 200-event tail. Lazily created from `transcriptsDir`;
-    /// `@ObservationIgnored` because it's an actor handle, not observable UI state (and `@Observable`
-    /// forbids a plain `lazy var`).
+    /// On-disk cache of transcripts synced from other devices (full-transcript mesh sync). Lets
+    /// this Mac serve and instantly open a peer's *full* history rather than a 200-event tail.
+    /// Lazily created; `@ObservationIgnored` because it's an actor handle, not observable UI state
+    /// (and `@Observable` forbids a plain `lazy var`).
+    ///
+    /// Kept at the canonical data root: this is a regenerable cache of *other* devices' chats, and
+    /// moving chat storage to an external drive shouldn't take the mesh's read cache offline with
+    /// the drive.
     @ObservationIgnored lazy var mirrorStore = TranscriptMirrorStore(
-        root: transcriptsDir.deletingLastPathComponent()
-            .appendingPathComponent("mirrors", isDirectory: true))
+        root: storageLocations.dataRoot.appendingPathComponent("mirrors", isDirectory: true))
 
     /// Keeps transcript mirrors caught up with the mesh (full-transcript mesh sync). Created when
     /// the peer client starts; nil while the sync server is down. Driven by peer presence updates
@@ -3397,6 +3411,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         database: any SessionMetadataStore & MeshDispatchPersisting,
         worktrees: any WorktreeManaging,
         transcriptsDir: URL,
+        storageLocations: ResolvedStorageLocations? = nil,
         containerManager: ContainerManager? = nil,
         claudeCredentialBroker: ClaudeCredentialBroker? = nil,
         codexCredentialBroker: CodexCredentialBroker? = nil,
@@ -3422,12 +3437,19 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             preconditionFailure("The production defaults domain requires an app bundle identifier")
         }
         #endif
-        let applicationSupportRoot = transcriptsDir.deletingLastPathComponent()
-        // Resolved once here and reused for every path below it: the store root must be the same
-        // answer for the dispatch store, the import markers and the persistence paths, and a
+        // The roots resolved by the launch preflight. Absent (tests, and callers predating
+        // relocatable storage) it's derived from `transcriptsDir` exactly as this code used to
+        // derive it inline, so nothing moves for a caller that doesn't pass one.
+        let resolvedLocations =
+            storageLocations
+            ?? ResolvedStorageLocations.defaults(
+                dataRoot: transcriptsDir.deletingLastPathComponent())
+        self.storageLocations = resolvedLocations
+        let applicationSupportRoot = resolvedLocations.dataRoot
+        // Resolved once at launch and reused for every path below it: the store root must be the
+        // same answer for the dispatch store, the import markers and the persistence paths, and a
         // second probe could disagree if the disk changed underneath us mid-launch.
-        let durabilityStoreRoot = HydrangeaStoreLocation
-            .resolve(applicationSupport: applicationSupportRoot).root
+        let durabilityStoreRoot = resolvedLocations.hydrangeaStore
         let hydrangeaRoot = durabilityStoreRoot
             .appendingPathComponent("hydrangea", isDirectory: true)
         let primaryDispatchStore = FileMeshDispatchStore(
@@ -14865,6 +14887,49 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         storageReclamationTask?.cancel()
     }
 
+    // MARK: - Storage relocation
+
+    /// Shut down everything that holds `domain`'s root open, so it can be copied and deleted.
+    ///
+    /// Called by ``StorageRelocator`` between writing the move journal and copying the first byte.
+    /// It is a one-way door within the process — nothing here restarts, because the app relaunches
+    /// onto the new location as soon as the move lands. What it must guarantee is that no writer
+    /// is still appending to the source while a "verified" copy is being taken of it.
+    ///
+    /// Deliberately over-broad rather than surgical: the sync server, the sandbox engine and the VM
+    /// engine all touch more than one root (a session's container writes into the session tree; the
+    /// node writes dispatch state beside the shards), and the cost of stopping one too many is a
+    /// relaunch the user is getting anyway.
+    public func quiesceForStorageRelocation(domain: StorageDomain) async {
+        // The node writes shards, dispatch records and import markers, and serves them to peers.
+        // Stopped for every domain: even a chats-only move takes the transcripts it's mirroring.
+        await stopSyncServer()
+
+        // Live agents append to transcripts and to their session's home directory, and hold their
+        // sandboxes open. Shut the controllers down before the engines so nothing tries to restart
+        // a container on the way past.
+        for id in Array(controllers.keys) {
+            await controllers[id]?.shutdown()
+            observers[id]?.cancel()
+            observers[id] = nil
+            projectors[id] = nil
+            controllers[id] = nil
+        }
+
+        switch domain {
+        case .containers:
+            await containerManager?.stopAllForRelocation()
+        case .virtualMachines:
+            await macVMManager?.stopAllForRelocation()
+        case .hydrangeaStore, .sessions, .projects:
+            // A running sandbox bind-mounts the session tree and is the one thing that can still
+            // write into it after the controllers are down, so chats and Copies stop containers
+            // too. VMs are left alone: they mount worktrees, not these roots, and cutting power to
+            // a guest costs the user in-guest state for no gain here.
+            await containerManager?.stopAllForRelocation()
+        }
+    }
+
     private func runStorageReclamation(compressionInterval: TimeInterval?) async {
         var report = storageReclamation
         func publish(_ stage: String) {
@@ -17930,8 +17995,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     // MARK: - Sync server lifecycle (iPhone remote access)
 
     var hydrangeaNodePairedStoreURL: URL {
-        transcriptsDir.deletingLastPathComponent()
-            .appendingPathComponent("paired-devices.json")
+        storageLocations.dataRoot.appendingPathComponent("paired-devices.json")
     }
 
     /// Frozen beside the paired-device path: existing shards already live under
@@ -17940,9 +18004,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// `HydrangeaStoreLocation` is what makes "existing" load-bearing — an install that already
     /// has a store keeps it wherever it is, and only a brand-new one can land at the post-rename
     /// path (SDK design §7.1). Until that flip is activated this is the `carbon/` path verbatim.
+    ///
+    /// Reads the launch-resolved value rather than re-probing: the probe still decides the
+    /// *default*, but a user who moved their Copies to another drive has an answer that no amount
+    /// of probing `<support>` would find.
     var hydrangeaDurabilityStoreRoot: URL {
-        HydrangeaStoreLocation
-            .resolve(applicationSupport: transcriptsDir.deletingLastPathComponent()).root
+        storageLocations.hydrangeaStore
     }
 
     private func verifiedHydrangeaIdentity() -> DeviceIdentity? {
@@ -19774,7 +19841,7 @@ extension AppStore: SyncHostBridge {
             },
             repository: WorktreeTransferRepository(worktrees),
             mirrorSource: mirror,
-            stagingRoot: transcriptsDir.deletingLastPathComponent()
+            stagingRoot: storageLocations.dataRoot
                 .appendingPathComponent("transfers", isDirectory: true))
     }
 
@@ -20163,7 +20230,7 @@ extension AppStore: SyncHostBridge {
                 worktree: URL(fileURLWithPath: path), branch: branch, baseSHA: baseSHA,
                 branchTipSHA: tip, availableBaseSHAs: [baseSHA, tip]),
             payloads: inventory,
-            stagingRoot: transcriptsDir.deletingLastPathComponent()
+            stagingRoot: storageLocations.dataRoot
                 .appendingPathComponent("transfers", isDirectory: true),
             quiesce: quiesce)
         transferSourceLeaseContexts[leaseID] = TransferSourceLeaseContext(

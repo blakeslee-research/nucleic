@@ -28,6 +28,12 @@ public enum NucleicPaths {
     /// Overridden wholesale by ``dataDirEnvKey``. Read on every access (not memoized) so a test
     /// or a host that sets the override before touching any store is honored regardless of which
     /// path is consulted first.
+    ///
+    /// A user-chosen storage location never moves this. ``StorageDomain`` relocates individual
+    /// large roots; the root itself — and `nucleic.sqlite`, `Secrets/`, `run/` and the logs that
+    /// hang off it — stays put, so there is always one fixed place to read the relocation record
+    /// from. See ``canonicalDataRoot``, which is this by another name for call sites where the
+    /// distinction is the point.
     public static var dataRoot: URL {
         if let override = ProcessInfo.processInfo.environment[dataDirEnvKey], !override.isEmpty {
             return URL(fileURLWithPath: override, isDirectory: true)
@@ -75,11 +81,58 @@ public enum NucleicPaths {
         dataRoot.appendingPathComponent("Secrets", isDirectory: true)
     }
 
+    /// ``dataRoot`` under the name that says what it guarantees: the root that a storage
+    /// relocation can never move. Read it — rather than `dataRoot` — wherever the code's
+    /// correctness depends on the path being fixed, chiefly `storage-locations.json` itself.
+    public static var canonicalDataRoot: URL { dataRoot }
+
+    // MARK: - Relocatable roots
+
+    /// The relocated roots this process resolved at launch, or `nil` if nothing installed them.
+    ///
+    /// `nonisolated(unsafe)`: written exactly once, during app or headless startup, before any
+    /// store is opened or any session runs — then only read. Re-resolving mid-run is what this
+    /// design specifically avoids (see ``ResolvedStorageLocations``), so there is no second write
+    /// to race with.
+    private nonisolated(unsafe) static var installedLocations: ResolvedStorageLocations?
+
+    /// Publish the resolved storage locations for path lookups that can't take them as a
+    /// parameter. Call once at startup, before opening anything.
+    ///
+    /// Most consumers are injected instead — `AppStore`, `ContainerManager` and `MacVMManager`
+    /// each take their root explicitly — because a static back channel makes a test's paths
+    /// depend on execution order. This exists for the leaf lookups that have no injection point,
+    /// today just ``projectsDirectory``.
+    public static func install(_ locations: ResolvedStorageLocations) {
+        installedLocations = locations
+    }
+
+    /// Undo ``install(_:)``. Tests only: an installed override that outlives its test would leak
+    /// into whatever ran next.
+    public static func resetInstalledLocations() {
+        installedLocations = nil
+    }
+
+    /// The storage locations in force, defaulting to every domain at its canonical place when
+    /// startup never installed any (headless one-shots, tests, tools).
+    ///
+    /// The default branch probes the filesystem to place the Hydrangea store, so read this once
+    /// and hold it rather than calling it per lookup.
+    public static var storageLocations: ResolvedStorageLocations {
+        installedLocations ?? ResolvedStorageLocations.defaults(dataRoot: canonicalDataRoot)
+    }
+
     /// Per-project state that is too big, too churny, or too project-specific to live in the
     /// shared metadata store — currently each project's knowledge graph. One directory per
     /// project id, so removing a project is a single recursive delete.
+    ///
+    /// Relocatable (``StorageDomain/projects``): the user's chosen folder when one is installed.
+    /// With nothing installed this stays `<dataRoot>/projects`, computed the same way it always
+    /// was — re-read per access, so a test that sets ``dataDirEnvKey`` late is still honored, and
+    /// without the store probe a full ``storageLocations`` resolution would cost.
     public static var projectsDirectory: URL {
-        dataRoot.appendingPathComponent("projects", isDirectory: true)
+        installedLocations?[.projects]
+            ?? dataRoot.appendingPathComponent("projects", isDirectory: true)
     }
 
     /// This project's data directory. Takes the raw project id (a generated opaque string), so

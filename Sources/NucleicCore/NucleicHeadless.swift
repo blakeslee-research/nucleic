@@ -31,6 +31,20 @@ public enum NucleicHeadless {
             "a headless host on this platform must inject a SandboxEngine (none is defaultable)"
     }
 
+    /// A relocated storage root isn't reachable — the drive holding it isn't mounted, or the
+    /// settings file that records where things went can't be read.
+    ///
+    /// The app blocks at launch with a dialog and lets the user reconnect the drive or pick a new
+    /// location. A daemon has nobody to ask, so it refuses to start instead: coming up on the
+    /// default locations would silently open a second, empty store and start writing a divergent
+    /// history beside the user's real one.
+    public struct StorageRootUnavailable: Error, CustomStringConvertible {
+        public let details: [String]
+        public var description: String {
+            "refusing to start: " + details.joined(separator: "; ")
+        }
+    }
+
     /// The cockpit's object graph (NucleicApp.init), headless: same stores, same backend
     /// factory, no AppKit, no `AppleIntelligenceProvider` — intelligence stays on the Core
     /// default (heuristics) until the caller installs a provider (runner: delegated/mesh,
@@ -49,10 +63,26 @@ public enum NucleicHeadless {
     public static func makeStore(
         support: URL, sandboxEngine: (any SandboxEngine)? = nil
     ) throws -> AppStore {
+        // Resolve the user's storage locations before anything opens a store, and replay any move
+        // an earlier run didn't finish. Unlike the app there's no dialog to fall back on, so an
+        // unreachable root is fatal rather than negotiable — see ``StorageRootUnavailable``.
+        let preflight = StorageLocationPreflight.run(
+            store: StorageLocationStore(
+                fileURL: support.appendingPathComponent(StorageLocationStore.fileName)),
+            dataRoot: support)
+        if preflight.isBlocking {
+            throw StorageRootUnavailable(
+                details: preflight.unavailable.map { "\($0.domain.displayName) is at "
+                    + "\($0.expectedPath.path), which isn't available" }
+                    + (preflight.readError.map { ["storage settings unreadable: \($0)"] } ?? []))
+        }
+        let locations = preflight.locations
+        NucleicPaths.install(locations)
+
         let database = try GRDBMetadataStore(
             path: support.appendingPathComponent("nucleic.sqlite").path)
         let worktrees = GitWorktreeManager()
-        let transcriptsDir = support.appendingPathComponent("sessions", isDirectory: true)
+        let transcriptsDir = locations.sessions
         let approvalServerRegistry = ApprovalServerRegistry()
         let onSharedContainerRemoved: @Sendable (String) async -> Void = { name in
             await approvalServerRegistry.teardown(containerName: name)
@@ -63,13 +93,14 @@ public enum NucleicHeadless {
             engine: sandboxEngine, onSharedContainerRemoved: onSharedContainerRemoved)
         #elseif canImport(Containerization)
         let containerManager = ContainerManager(
-            engine: sandboxEngine ?? ContainerEngine(),
+            engine: sandboxEngine ?? ContainerEngine(storageRoot: locations.containers),
             onSharedContainerRemoved: onSharedContainerRemoved)
         #else
         _ = sandboxEngine  // Linux: the stub manager has no engine seam (see doc above)
         let containerManager = ContainerManager(onSharedContainerRemoved: onSharedContainerRemoved)
         #endif
-        let macVMManager = MacVMManager()
+        let macVMManager = MacVMManager(
+            engine: MacVMEngine(storageRoot: locations.virtualMachines))
         let conflictCoordinator = ConflictCoordinator()
         // One broker owns the rotating Claude refresh-token lineage for the whole host. The same
         // instance prepares turns and supplies every backend's per-request token proxy; constructing
@@ -87,6 +118,7 @@ public enum NucleicHeadless {
         #endif
         let store = AppStore(
             database: database, worktrees: worktrees, transcriptsDir: transcriptsDir,
+            storageLocations: locations,
             containerManager: containerManager,
             // Remote agent sign-in (docs/REMOTE_AGENT_LOGIN.md): a headless host brokers the
             // OAuth flows with NO local browser or loopback — the initiating device presents the

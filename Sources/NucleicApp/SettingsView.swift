@@ -1896,8 +1896,9 @@ private struct MacVMSettingsTab: View {
 /// gigabytes those very fixes were written to prevent. This is where you ask for it back.
 ///
 /// Every retention *policy* stays where it belongs — sandbox clones on the Sandbox tab, chat
-/// storage under Hydrangea → Storage. This pane deliberately holds no settings of its own: it is a
-/// verb, not a preference.
+/// storage under Hydrangea → Storage. The one setting that does live here is *where* the storage
+/// is: the question "how much disk is Nucleic using" and the answer "put it on the other drive"
+/// belong on the same screen, and `StorageLocationsSection` is that answer.
 private struct DiskSpaceSettingsTab: View {
     @Environment(AppStore.self) private var store
 
@@ -1966,6 +1967,8 @@ private struct DiskSpaceSettingsTab: View {
                         .settingsCaption()
                 }
             }
+
+            StorageLocationsSection()
         }
         .formStyle(.grouped)
     }
