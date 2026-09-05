@@ -29,6 +29,15 @@ carry their original v1 wording where it hasn't been corrected inline; §2, §6,
 5. **Risk-gated.** Destructive/network approvals require an extra deliberate step — today,
    opening the app (no banner action); biometric on top is still planned (§5.1, §11 Q1). Matches
    the Mac's "open detail" friction (UX_MACOS §4).
+6. **Renderer parity.** iOS links `HydrangeaProjectionStore` and `NucleicProjection` and folds the
+   same owner-authored host/project/session/facet rows as macOS. Phone-specific navigation and
+   density may differ; project/session meaning, worker rollups, approval presentation and
+   capability-derived affordances do not.
+7. **No partial old-host view.** Readiness is two-part: the generic `canServeUnifiedProjection`
+   bit *and* a `com.nucleic.projection` facet at an understood version. A host missing either
+   contributes no projects or sessions — the generic bit alone would allow rows whose Nucleic
+   fields are unknown once dual emit ends. Its device row says “Update Nucleic on <Mac>” and is the
+   only route for that host until it upgrades.
 
 ---
 
@@ -277,15 +286,25 @@ The connection chip (and detail action area) reflect transport truth:
 
 | iOS surface | Sync message | Notes |
 | --- | --- | --- |
-| Sessions home | `listSessions` → `sessionList`, live `sessionUpdated` | attention sort client-side |
-| Open a session | `subscribe(sessionID, sinceSeq, verbosity)` → `snapshot` + `events` | verbosity by transport/foreground |
-| Approval card / notification | push wake → pull `approvalRequested`; `approvalRespond(id, Decision)` | first-responder-wins; biometric on high-risk |
-| Prompt composer | `sendInput(sessionID, AgentInput)` | scope ≥ approve |
+| Sessions home | `listSessions` → wholesale `sessionList`; live `sessionUpdated` upsert → projection store | workers hidden from top level; supervisors show derived rollups |
+| Open a session | host-qualified projection + `subscribe(sessionID, sinceSeq, verbosity)` → `snapshot` + `events` → session-content store | same `fold`/`foldContent` split as Mac; verbosity by transport/foreground |
+| Workers screen | generic `workerParentSessionID`/`workerRootSessionID` tree + Nucleic batch/sequence facets | grouped queued/running/monitoring/blocked/done/failed rows; open worker detail |
+| Approval card / notification | tree snapshot/live `approvalRequested`; `approvalRespond(id, Decision)` | supervisor shows descendant worker approvals; request `sessionID` routes the answer; first-responder-wins |
+| Prompt composer | projected affordances → owner router → `sendInput(sessionID, AgentInput)` | scope ≥ approve; no origin branch |
 | Diff view | snapshot `diffStat` + on-demand diff fetch | read-only |
 | Connection chip | `SecureChannel` transport state | drives action enablement |
+| Host update notice | generic `canServeUnifiedProjection` **or** the `com.nucleic.projection` peer facet missing | sole row for that host; no projects/sessions admitted |
 
-The phone never holds canonical state — identical to the Mac (UX_MACOS §8). Two renderers, one
-host authority.
+`HostConnection` feeds each host's events into the shared projection store; disconnect clears that
+host's payload and reconnect begins a fresh generation. The phone never holds canonical state —
+identical to the Mac (UX_MACOS §8). Two renderers, one host authority. The current source has no
+worker-tree model and links only the protocol/tailnet products
+(`ios/NucleicRemote/NucleicRemote.xcodeproj/project.pbxproj:96–97,157–158`); Phase 5 of
+HYDRANGEA_SDK_DESIGN §10.14 adds both projection targets and the Workers navigation.
+
+> **Owner decision (2026-09-03).** iOS hides child workers from the ordinary Sessions list but
+> exposes supervisor rollups, descendant approvals and a Workers screen. A host below the unified
+> projection capability is hard-blocked, not heuristically rendered from its legacy summaries.
 
 ---
 

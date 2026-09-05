@@ -21,6 +21,7 @@ actor ConnectionHandler {
     private var protocolVersion = SyncProtocol.legacyVersion
     private var wireDialect: HydrangeaWireDialect = .v1
     private var deviceID = ""
+    private var deviceName = ""
     private var grantedScope: DeviceScope = .approve
     /// What kind of device the authenticated peer is (mesh P4/P5). Recorded at hello so the
     /// session-transfer verbs can be gated to mac peers only — a phone must never drive a transfer.
@@ -42,6 +43,10 @@ actor ConnectionHandler {
     /// metered relay bytes for nothing. Recorded at hello rather than re-read per broadcast so a
     /// client can't start receiving refreshes for a rail its welcome never gave it.
     private var clientRoutesIntelligence = false
+    private var clientServesTreeApprovals = false
+    private var clientRoutesAppMessages = false
+    private var clientServesUnifiedProjection = false
+    private var appEventTask: Task<Void, Never>?
     /// Whether both ends of this connection can run the direct-path upgrade (Hydrangea direct,
     /// SYNC §3.3): the peer advertised `canDirectConnect`, we advertise it, and the connection
     /// arrived on the relay wrapped in a `MultipathFrameChannel`. Set (and the mux armed) at
@@ -154,6 +159,7 @@ actor ConnectionHandler {
             self.session = secure
             try await helloWelcome()
             await host?.register(self, deviceID: deviceID)
+            startAppEventStreamIfNegotiated()
             registerIntelligenceWorkerIfOffered()
             try await messageLoop()
         } catch let error as WireError {
@@ -168,6 +174,7 @@ actor ConnectionHandler {
         guard !closed else { return }
         closed = true
         livenessTask?.cancel(); livenessTask = nil
+        appEventTask?.cancel(); appEventTask = nil
         withdrawIntelligenceWorker()
         await host?.unregister(self, deviceID: deviceID)
         connection.close()
@@ -273,6 +280,7 @@ actor ConnectionHandler {
         // What the peer says it is (mesh P4). A pre-mesh iPhone omits it → `.iphone`.
         let peerKind = hello.kind
         self.peerKind = peerKind
+        self.deviceName = hello.deviceLabel
         self.clientSyncsRoster = hello.clientCaps?.canSyncRoster ?? false
         self.clientCasts = hello.clientCaps?.canCast ?? false
         self.clientMirrorsHydrangea = hello.clientCaps?.canMirrorHydrangea ?? false
@@ -413,6 +421,12 @@ actor ConnectionHandler {
 
         let capabilities = await bridge.capabilities
         self.clientRoutesIntelligence = capabilities.canRouteIntelligence
+        self.clientServesTreeApprovals = capabilities.canServeTreeApprovals
+            && hello.clientCaps?.canServeTreeApprovals == true
+        self.clientRoutesAppMessages = capabilities.canRouteAppMessages
+            && hello.clientCaps?.canRouteAppMessages == true
+        self.clientServesUnifiedProjection = capabilities.canServeUnifiedProjection
+            && hello.clientCaps?.canServeUnifiedProjection == true
         let bridgeHostInfo = await bridge.hostInfo
         let welcome = Welcome(
             protocolVersion: protocolVersion,
@@ -420,7 +434,8 @@ actor ConnectionHandler {
             host: HostInfo(
                 hostID: bridgeHostInfo.hostID,
                 hostName: bridgeHostInfo.hostName,
-                signingPublicKey: identity.signingPublicKey),
+                signingPublicKey: identity.signingPublicKey,
+                appFacets: bridgeHostInfo.appFacets),
             capabilities: capabilities,
             modelCatalog: await bridge.modelCatalog,
             // Only when we actually route: an empty catalog is what tells a remote to keep its
@@ -483,7 +498,11 @@ actor ConnectionHandler {
             send(.sessionList(await bridge.sessionSummaries()))
         case .subscribe(let sub):
             subscriptions[sub.sessionID] = sub.verbosity
-            if let snapshot = await bridge.snapshot(sub.sessionID, sinceSeq: sub.sinceSeq) {
+            if let snapshot = await bridge.snapshot(
+                sub.sessionID,
+                sinceSeq: sub.sinceSeq,
+                includeDescendantApprovals: clientServesTreeApprovals)
+            {
                 send(.snapshot(snapshot))
             } else {
                 send(.error(WireError(code: .unknownSession, message: "no such session", sessionID: sub.sessionID)))
@@ -495,15 +514,52 @@ actor ConnectionHandler {
                 send(.error(WireError(code: .unauthorized, message: "scope too low"))); return
             }
             let responder = await responderLabel()
-            await guardedCall { try await self.bridge.respondToApproval(id, decision, by: responder) }
+            if clientServesTreeApprovals {
+                await guardedCall {
+                    try await self.bridge.resolveOwnedApproval(id, decision, by: responder)
+                }
+            } else {
+                await guardedCall {
+                    try await self.bridge.respondToApproval(id, decision, by: responder)
+                }
+            }
         case .sendInput(let id, let input):
             guard grantedScope >= .approve else {
                 send(.error(WireError(code: .unauthorized, message: "scope too low", sessionID: id))); return
             }
             await guardedCall(sessionID: id) { try await self.bridge.sendInput(id, input) }
-        case .interrupt(let id):
+        case .interrupt(let id, let reason):
             guard requireControl(id) else { return }
-            await guardedCall(sessionID: id) { try await self.bridge.interrupt(id) }
+            await guardedCall(sessionID: id) { try await self.bridge.interrupt(id, reason: reason) }
+        case .skipToolCall(let id, let toolCallID):
+            guard requireControl(id) else { return }
+            await guardedCall(sessionID: id) {
+                try await self.bridge.skipToolCall(id, toolCallID: toolCallID)
+            }
+        case .revert(let id, let toSeq):
+            guard requireControl(id) else { return }
+            await guardedCall(sessionID: id) { try await self.bridge.revert(id, toSeq: toSeq) }
+        case .stopBackgroundWatches(let id):
+            guard requireControl(id) else { return }
+            await guardedCall(sessionID: id) { try await self.bridge.stopBackgroundWatches(id) }
+        case .releaseLocks(let id):
+            guard requireControl(id) else { return }
+            await guardedCall(sessionID: id) { try await self.bridge.releaseLocks(id) }
+        case .appRequest(let namespace, let body):
+            guard requireControl(nil) else { return }
+            guard clientRoutesAppMessages else {
+                send(.error(WireError(code: .unsupported, message: "app messages not negotiated")))
+                return
+            }
+            guard SyncAppMessage.isValidNamespace(namespace) else {
+                send(.error(WireError(code: .malformed, message: "invalid app-message namespace")))
+                return
+            }
+            await guardedCall {
+                try await self.bridge.handleAppRequest(
+                    SyncAppMessage(namespace: namespace, body: body),
+                    from: self.appMessagePeer)
+            }
         case .resolveProcessStall(let id, let stallID, let kill):
             // A remote surface resolved a "host command looks hung" alert — Kill (tear down the
             // command's process tree) or Keep-waiting (dismiss). Control scope, matching the Mac's
@@ -1062,7 +1118,7 @@ actor ConnectionHandler {
 
     // MARK: - Broadcast fan-out (per-subscription + verbosity filtering, SYNC §5.5)
 
-    func deliver(_ broadcast: HostBroadcast) {
+    func deliver(_ broadcast: HostBroadcast) async {
         guard session != nil else { return }
         switch broadcast {
         case .events(let sid, let events):
@@ -1077,7 +1133,18 @@ actor ConnectionHandler {
             let filtered = verbosity == .full ? events : events.filter { !isPartialDelta($0) }
             if !filtered.isEmpty { send(.events(EventBatch(sessionID: sid, events: filtered))) }
         case .approvalRequested(let req):
-            if subscriptions[req.sessionID] != nil { send(.approvalRequested(req)) }
+            if subscriptions[req.sessionID] != nil {
+                send(.approvalRequested(req))
+            } else if clientServesTreeApprovals, !subscriptions.isEmpty {
+                // One tree per broadcast, not one per subscription: asking the bridge for each
+                // subscribed ancestor's descendants rebuilt the whole tree from the session list
+                // every time, so a viewer with N open sessions paid N list walks per approval.
+                let tree = WorkerSessionTree(await bridge.sessionSummaries())
+                let inSubtree = subscriptions.keys.contains {
+                    $0 != req.sessionID && tree.contains(req.sessionID, inSubtreeOf: $0)
+                }
+                if inSubtree { send(.approvalRequested(req)) }
+            }
         case .approvalResolved(let resolved):
             send(.approvalResolved(resolved))  // harmless to all; clients dismiss by id
         case .sessionUpdated(let summary):
@@ -1262,9 +1329,61 @@ actor ConnectionHandler {
 
     // MARK: - Sealing
 
+    private var appMessagePeer: SyncAppMessagePeer {
+        SyncAppMessagePeer(
+            deviceID: deviceID,
+            deviceName: deviceName,
+            grantedScope: grantedScope)
+    }
+
+    /// App events are the outbound half of the same control-scope channel as `.appRequest`, so
+    /// they carry the same two gates: the capability bit negotiated for *this* connection, and
+    /// `.control` scope. An observation-scope peer never opens the stream — otherwise a viewer
+    /// that is refused every inbound app request would still receive the app's outbound ones.
+    private func startAppEventStreamIfNegotiated() {
+        guard clientRoutesAppMessages, grantedScope >= .control else { return }
+        let stream = bridge.appEvents(for: appMessagePeer)
+        appEventTask = Task { [weak self] in
+            for await message in stream {
+                guard !Task.isCancelled else { return }
+                await self?.deliverAppEvent(message)
+            }
+        }
+    }
+
+    private func deliverAppEvent(_ message: SyncAppMessage) {
+        guard SyncAppMessage.isValidNamespace(message.namespace) else { return }
+        send(.appEvent(namespace: message.namespace, body: message.body))
+    }
+
     private func send(_ msg: HostMsg) {
         guard let session else { return }
-        if let frame = try? session.seal(msg, wireDialect: wireDialect) { connection.send(frame) }
+        if let frame = try? session.seal(outboundMessage(msg), wireDialect: wireDialect) {
+            connection.send(frame)
+        }
+    }
+
+    private func outboundMessage(_ message: HostMsg) -> HostMsg {
+        guard !clientServesUnifiedProjection else { return message }
+        switch message {
+        case .sessionList(let summaries): return .sessionList(summaries.map(downconvertQueued))
+        case .snapshot(let snapshot):
+            return .snapshot(SessionSnapshot(
+                summary: downconvertQueued(snapshot.summary), recentEvents: snapshot.recentEvents,
+                pendingApprovals: snapshot.pendingApprovals, cursor: snapshot.cursor,
+                toolSummaries: snapshot.toolSummaries,
+                treePendingApprovals: snapshot.treePendingApprovals))
+        case .sessionUpdated(let summary): return .sessionUpdated(downconvertQueued(summary))
+        default: return message
+        }
+    }
+
+    /// `.queued` is newer than the pre-queued dialect, so a client that predates the case sees the
+    /// nearest truthful older status instead. Every other field is carried by
+    /// `SessionSummary.withStatus` — this transport must not enumerate summary fields itself.
+    private func downconvertQueued(_ summary: WireSessionSummary) -> WireSessionSummary {
+        guard summary.status == .queued else { return summary }
+        return summary.withStatus(.running)
     }
     private func sendIfPossible(_ msg: HostMsg) { send(msg) }
 

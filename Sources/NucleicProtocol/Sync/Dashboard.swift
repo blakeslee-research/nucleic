@@ -87,11 +87,16 @@ public struct WireProject: Sendable, Codable, Equatable, Identifiable {
     /// browser — and empty from a host that predates the field, which simply leaves the picker
     /// showing the default branch alone.
     public let branches: [String]
+    /// Filesystem root on the owning host. Nil for a project kind with no filesystem root.
+    public let rootPath: String?
+    /// Schema-blind, reverse-DNS-namespaced application projection data.
+    public let appFacets: [String: JSONValue]?
 
     public init(
         id: ProjectID, name: String, defaultBranch: String, sessionCount: Int, activeCount: Int,
         isNucleicControlled: Bool = false, nvrsionActive: Bool = false, sandboxed: Bool = false,
-        branches: [String] = []
+        branches: [String] = [], rootPath: String? = nil,
+        appFacets: [String: JSONValue]? = nil
     ) {
         self.id = id
         self.name = name
@@ -102,11 +107,13 @@ public struct WireProject: Sendable, Codable, Equatable, Identifiable {
         self.nvrsionActive = nvrsionActive
         self.sandboxed = sandboxed
         self.branches = branches
+        self.rootPath = rootPath
+        self.appFacets = appFacets
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, name, defaultBranch, sessionCount, activeCount, isNucleicControlled
-        case nvrsionActive, sandboxed, branches
+        case nvrsionActive, sandboxed, branches, rootPath, appFacets
     }
 
     public init(from decoder: Decoder) throws {
@@ -124,6 +131,8 @@ public struct WireProject: Sendable, Codable, Equatable, Identifiable {
         self.nvrsionActive = try c.decodeIfPresent(Bool.self, forKey: .nvrsionActive) ?? false
         self.sandboxed = try c.decodeIfPresent(Bool.self, forKey: .sandboxed) ?? false
         self.branches = try c.decodeIfPresent([String].self, forKey: .branches) ?? []
+        self.rootPath = try c.decodeIfPresent(String.self, forKey: .rootPath)
+        self.appFacets = try c.decodeIfPresent([String: JSONValue].self, forKey: .appFacets)
     }
 }
 

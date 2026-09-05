@@ -94,6 +94,13 @@ let remoteProjectionTarget: Target = .target(
     name: "HydrangeaRemoteProjection",
     dependencies: ["HydrangeaProtocol"])
 
+// The unified projection store: schema-blind folding of wire DTOs into lineage, project pools,
+// connectivity and approval buckets. Foundation + HydrangeaProtocol only, so every platform the
+// protocol reaches — including iOS — can link it.
+let projectionStoreTarget: Target = .target(
+    name: "HydrangeaProjectionStore",
+    dependencies: ["HydrangeaProtocol"])
+
 let protocolTestsTarget: Target = .testTarget(
     name: "HydrangeaProtocolTests",
     dependencies: ["HydrangeaProtocol"])
@@ -135,6 +142,10 @@ let remoteProjectionTestsTarget: Target = .testTarget(
     name: "HydrangeaRemoteProjectionTests",
     dependencies: ["HydrangeaRemoteProjection", "HydrangeaProtocol"])
 
+let projectionStoreTestsTarget: Target = .testTarget(
+    name: "HydrangeaProjectionStoreTests",
+    dependencies: ["HydrangeaProjectionStore", "HydrangeaProtocol"])
+
 let package = Package(
     name: "Hydrangea",
     platforms: [.macOS("27.0"), .iOS("18.1")],
@@ -148,6 +159,7 @@ let package = Package(
         .library(name: "HydrangeaTransfer", targets: ["HydrangeaTransfer"]),
         .library(name: "HydrangeaNode", targets: ["HydrangeaNode"]),
         .library(name: "HydrangeaRemoteProjection", targets: ["HydrangeaRemoteProjection"]),
+        .library(name: "HydrangeaProjectionStore", targets: ["HydrangeaProjectionStore"]),
     ],
     dependencies: [
         .package(url: "https://github.com/apple/swift-crypto.git", from: "3.0.0"),
@@ -166,6 +178,7 @@ let package = Package(
         hydrangeaContinuityTarget,
         hydrangeaNodeTarget,
         remoteProjectionTarget,
+        projectionStoreTarget,
         protocolTestsTarget,
         hydrangeaTestsTarget,
         hydrangeaContinuityTestsTarget,
@@ -174,6 +187,7 @@ let package = Package(
         hydrangeaMirrorTestsTarget,
         hydrangeaTransferTestsTarget,
         remoteProjectionTestsTarget,
+        projectionStoreTestsTarget,
     ] + (tailscaleKitAvailable
         ? [.binaryTarget(
             name: "TailscaleKit",

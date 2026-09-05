@@ -268,6 +268,10 @@ import Testing
             .text("continue"), .attachment(WireAttachment(filename: "bytes.bin", data: bytes)),
         ])),
         .interrupt(sid),
+        .skipToolCall(sid, toolCallID: "tool-1"),
+        .revert(sid, toSeq: 4),
+        .stopBackgroundWatches(sid),
+        .releaseLocks(sid),
         .ping,
         .startChat(StartChatRequest(
             projectID: pid, message: "start", model: "claude-sonnet", effort: "high",
@@ -347,6 +351,9 @@ import Testing
         .agentLoginCallback(WireAgentLoginCallback(
             requestID: "request-1", code: "code", state: "state")),
         .agentLoginCancel("request-1"),
+        .appRequest(namespace: "com.example.command", body: [
+            "requestID": "request-1", "unknown": ["nested": true],
+        ]),
     ] }
 
     private static func hostMessages(protocolVersion: Int) -> [HostMsg] { [
@@ -443,6 +450,9 @@ import Testing
         .agentAuthStatus([WireProviderAuthStatus(
             provider: .codex, name: "Codex", installed: true, authenticated: true,
             method: "oauth", accountLabel: "user@example.com", canBrokerLogin: true)]),
+        .appEvent(namespace: "com.example.command", body: [
+            "requestID": "request-1", "type": "completed",
+        ]),
         .error(WireError(code: .backpressure, message: "busy", sessionID: sid)),
         .pong,
     ] }

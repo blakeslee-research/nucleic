@@ -31,6 +31,7 @@ public actor HydrangeaNode {
         case pairedDevicesChanged([HydrangeaPairedDevice])
         case clientDiagnosticsChanged(HydrangeaClientDiagnostics)
         case peersChanged(HydrangeaPeerSnapshot)
+        case appEvent(peerDeviceID: String, message: HydrangeaAppMessage)
         case runnerPresenceChanged(hostID: String, presence: RunnerPresence)
         case runnerPresenceRemoved(hostID: String)
         case dispatchOutcome(HydrangeaDispatchOutcome)
@@ -130,7 +131,8 @@ public actor HydrangeaNode {
             delegates: delegates,
             serverDependencies: .live(
                 hostObservation: delegates.hostObservation,
-                hostControl: delegates.hostControl))
+                hostControl: delegates.hostControl,
+                appMessages: delegates.appMessages))
     }
 
     /// Shared by the public facade and the app's dependency-injected construction route. The

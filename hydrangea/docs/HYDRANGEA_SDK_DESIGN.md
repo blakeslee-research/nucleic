@@ -17,6 +17,7 @@ It was written against the phase-0 foundation (protocol + durability + continuit
 7. [ABI rename-with-migration design](#7-abi-rename-with-migration-design)
 8. [Repo rollout](#8-repo-rollout)
 9. [Phasing summary & risks](#9-phasing-summary--risks)
+10. [Unified projection layering](#10-unified-projection-layering)
 
 ## 1. Vision & goals
 
@@ -48,9 +49,10 @@ facade, `HydrangeaNode` (§3).
    device, and mirror record (§6, §7). This constraint outranks schedule and aesthetics.
 4. **Deliberately daemon-ready.** The SDK ships as an in-process Swift library, but its API is
    shaped so the same surface can later sit behind a process boundary in `hydrangead` (§4).
-5. **Hydrangea owns the vocabulary.** The entire wire vocabulary — including chat, dashboard, and
-   approval messages — and the canonical session/project/worktree/transcript descriptor types are
-   Hydrangea's. Nucleic maps GUI state onto SDK DTOs, not the reverse.
+5. **Hydrangea owns the generic vocabulary.** The wire's transport, session, project, worktree,
+   transcript, approval, capability and schema-blind extension vocabulary is Hydrangea's. Product
+   meanings are not: Nucleic owns its facet schemas and app-message bodies and maps them onto the
+   generic carriers in §10. Hydrangea carries those values opaquely and never imports their names.
 6. **One SDK on every platform.** macOS, Linux, and Windows nodes run the full profile; iOS runs
    the same SDK with a phone profile (replication and lock authority inert; dispatch, observation,
    and mirroring active). Cloud services build from the same repository. "Mirroring active" on the
@@ -68,13 +70,19 @@ facade, `HydrangeaNode` (§3).
 - **No big-bang cutover.** A parallel period with bidirectional subtree projection (§8) precedes
   the flip; there is no moment where both repos must change in lockstep to stay working.
 - **Not absorbing the app.** Agent backends, container and sandbox management, Orchestra
-  supervision, and all UI stay in Nucleic. Hydrangea schedules and moves work; it does not run
-  agents.
+  **supervision**, Orchestra **projection vocabulary**, and all UI stay in Nucleic. Hydrangea
+  schedules and moves work; it does not run agents. Generic parent/root lineage, liveness and
+  opaque facets are SDK data, but interpreting a row as an Orchestra worker is not.
 - **No early rename of frozen spellings.** The historical `carbon`/`covalence` literals in the
   README's compatibility table stay byte-frozen until the automated dual-read/dual-write
   migration of §7 ships. Target names rename now (§2); wire and storage spellings do not.
 - **Not yet a public SDK.** The child repository starts private (§8). API stability guarantees
   for third parties are out of scope for this document.
+
+> **Owner decision (2026-09-03) — supervision and projection are different boundaries.**
+> Orchestra supervision remains app-side and unchanged. Hydrangea owns only the generic tree,
+> liveness, approval-carriage and extension primitives in §10; Nucleic owns the Orchestra facet
+> vocabulary and every product fold. No Orchestra identifier may enter `hydrangea/Sources`.
 
 ## 2. Module graph & rename map
 
@@ -254,12 +262,20 @@ public struct Delegates: Sendable {
     public var credentials: (any HydrangeaCredentialDelegate)?
     public var intelligence: (any HydrangeaIntelligenceExecutor)?
     public var transferPayloads: (any HydrangeaTransferPayloadDelegate)?
+    public var appMessages: (any HydrangeaAppMessageDelegate)?
 }
 ```
+
+The optional `appMessages` slot is the one schema-blind escape hatch specified in §10.6. It does
+not enlarge `HydrangeaHostDelegate`: `ConnectionHandler` authenticates and capability-gates an
+app request, then forwards its namespace and `JSONValue` body unopened. The delegate is absent for
+an SDK embedding with no app protocol.
 
 *(As-built, 2026-08-16 — factual reconciliation of the sketch above with HEAD after Phase 6; the
 shape of the contract is unchanged, the spelling is not.
 `hydrangea/Sources/HydrangeaNode/HydrangeaNodeConfiguration.swift:140–156`. Four differences.
+The 2026-09-03 `appMessages` slot is prospective §10 work and is not counted among these four
+differences from the earlier sketch.
 **One:** the single `host` slot became the pair `hostObservation: any
 HydrangeaHostObservationDelegate` (required) and `hostControl: (any HydrangeaHostControlDelegate)?`
 — the observation/control split landed in `b2e3138d3`, so a headless or observe-only host can
@@ -468,9 +484,18 @@ record behind `AppStore.meshPeers`), `MeshGraph`/`MeshGraphPoint` (promoted from
 `HydrangeaService.ProjectInput`/`SessionInput`, `HydrangeaStoreSnapshot`, `MeshGraph`,
 `MeshDispatchRecord`, `MeshDiagnosticsEvent`, `HydrangeaSessionDiagnostic`, and
 `SessionTransferLock` — are currently only `Sendable`, not `Codable`; their promoted SDK forms
-must add stable coding keys and fixtures rather than merely being exposed as-is. The rule of
-thumb: if a viewer window or the phone renders
-it, it is SDK vocabulary; if only the Mac GUI renders it (palettes, panel layout), it is not.
+must add stable coding keys and fixtures rather than merely being exposed as-is. The rule is about
+**semantic ownership**, not the number of renderers. A fact with product-neutral meaning to any
+agent host — parent/root lineage, owner paths, session liveness, capabilities and approvals — is
+SDK vocabulary. A Nucleic feature may render on Mac and iPhone and still remain Nucleic
+vocabulary: Orchestra grouping, nvrsion state, autoship alarms and card actions ride `appFacets`
+or `appRequest`/`appEvent` (§10) and are never interpreted by Hydrangea. Palettes and layout remain
+UI-only.
+
+> **Owner decision (2026-09-03) — one opaque extension mechanism, not product DTO creep.**
+> Hydrangea gains one optional namespaced facet map and one namespaced app-message envelope pair.
+> It carries, compares and routes them; it never promotes a Nucleic facet key or command case into
+> SDK vocabulary.
 
 *(As-built, 2026-08-16 — the `Codable` promotion list above is now discharged for the continuity
 half. Six of the named shapes carry stable coding keys in `HydrangeaContinuity` at HEAD (paths
@@ -868,6 +893,12 @@ The app's second pair of construction sites, added when the node client slice la
 `:336`.)*
 **Ships:** mirroring inside the node; **Nucleic after:** transcript views read via SDK queries.
 
+**Unified-projection boundary (owner decision 2026-09-03).** Transcript mirroring remains the
+canonical event-history path, but it is not a session-list or worker-tree projection. Mac and iOS
+render session identity, lineage, liveness, approvals and project membership from the §10 store;
+opening a row may then subscribe to or fetch its transcript. A mirrored transcript must never be
+used to reconstruct missing parentage, Orchestra grouping or current liveness.
+
 **Disambiguation.** `HydrangeaMirror` in this section means the **transcript** mirror — a peer's
 canonical transcript JSONL, replicated verbatim so any Mac can open or re-serve full history
 (`TranscriptMirrorStore` / `TranscriptSyncCoordinator`). It is unrelated to the cloud-runner
@@ -990,6 +1021,11 @@ persistence swaps from `MeshDispatchPersisting`-over-GRDB to the node store (§6
 **Ships:** a `HydrangeaContinuityTests` target at last (the seam the README calls out — today's
 tests ride `AppStore`); **Nucleic after:** dispatch is `node.dispatch(chat:)` plus delegate
 callbacks.
+
+**Vocabulary boundary (owner decision 2026-09-03).** The continuity queue in this section is the
+generic mesh dispatch/park/rebalance queue. It is not the Orchestra worker concurrency queue.
+Orchestra supervisors continue to own worker scheduling; they publish generic `.queued` liveness
+and Nucleic-owned grouping facets into the §10 projection.
 
 **Status (executed 2026-08-16).** Phase 6 landed across seven stage commits — `6bc364859` (A, pin
 `committedButUnconfirmed`-as-moved *before* moving it), `d03c3282c` (B, node dispatch store,
@@ -1555,6 +1591,14 @@ equality checks in `Sources/NucleicCore/Sync/ConnectionHandler.swift:209–210,2
 supported-version negotiation: a v2 host accepts 1 and 2, while a v2 client that the old host
 rejects reconnects with v1. The selected version is fixed before application messages flow.
 
+The unified-projection additions in §10 are **additive capability changes, not a third dialect**.
+New optional fields use `decodeIfPresent`/`encodeIfPresent`; new message tags are sent only after
+their capability is observed. The `.queued` value is the exception because the deployed enum
+decoder is strict: a publisher down-converts it to `.running` unless the connection's
+`Hello.clientCaps.canServeUnifiedProjection` is true. The same semantic bit appears in `Hello`
+and `Welcome`, following the asymmetric fleet-advertisement precedent at
+`Sources/NucleicProtocol/Sync/WireMessages.swift:307–333`.
+
 **Amendment (2026-08-22): the old host's rejection is not observable, so the redial cannot key
 off it.** This paragraph originally said the client "receives the old host's v2 rejection." It
 does not. The deployed host throws `WireError(code: .protocolVersion)` from inside its own
@@ -1654,6 +1698,18 @@ What remains wire-breaking and unshipped is only the *emit* flip: until step 3 r
 retained, byte-frozen, and still enforced** — it now pins the legacy-decode (and
 legacy-encode-to-v1-peer) path, which is exactly the path a regression would split the mesh
 through. Under this design v1 decode is permanent, so v1 fixtures are permanent too.
+
+§10 follows the same fixture discipline in both convergent trees. Nil `SessionSummary`,
+`WireProject`, `MeshPeer` and `SessionSnapshot` additions leave all existing v1 fixture bytes
+unchanged. `appRequest` and `appEvent` add one `.json` and one `.cbor.hex` fixture per message per dialect per
+tree (16 new files total); each additional message case follows the same four-files-per-corpus,
+eight-files-across-twins rule. Capability keys encode unconditionally, so the v1 and v2 `welcome`
+fixtures in both corpora change — 8 files. The mirrored client capability changes **4** `hello`
+files, not 8: the v1 `hello` representative pins `clientCaps == nil` and only the v2 one constructs
+`WireClientCapabilities` (`Tests/NucleicProtocolTests/ProtocolABIFixtureTests.swift:248`), and that
+nil pin is retained. A v1 hello *with* client capabilities is a round-trip vector in
+`ProtocolProjectionVectorTests`, not a discriminator fixture. No existing non-handshake fixture is
+regenerated merely to reorder keys.
 
 ### 7.4 Ordering relative to the repo flip
 
@@ -2259,6 +2315,14 @@ releasable. Dependencies run downward unless noted.
 Phases 3–7 are parallelizable after 2; the facade is the critical path. Phases 10–13 are
 independent of each other.
 
+**Unified-projection delivery track (approved 2026-09-03).** The extraction phase numbers above
+remain historical and unchanged. The new, ordered projection Phases 1–7 run as the separate
+roadmap in §10.14: protocol/store, product fold, owner publisher/router, Mac cutover, iOS cutover,
+mixed-version enforcement, then one-release legacy cleanup. It is one long-lived branch and one
+PR through Phase 6; retiring the *authoring and reading* of dual-emitted fields after the release
+cycle is a separate follow-up PR. Their v1 encode/decode and golden fixtures are permanent, per the
+frozen-corpus rule in §7.3.
+
 Phase 7's naming reconciliation is now explicit: `durabilityStoreRoot` means the store directory
 the launch resolver hands back (§7.1.2) — `<support>/carbon` on every install to date — while the
 new persistence documents live below its `hydrangea/` child. The runner-pool credential remains in
@@ -2624,3 +2688,1514 @@ the facade critical path; the public end state and phase numbers do not change.
    opaque backend-payload item; `lockContexts()`/`prepareWorktreesForLockGrant(_:)` approved as
    sketched). The licensing sentence **stays OPEN** — the child repo's visibility remains gated on
    a separate licensing decision, and it is the only remaining open item in this list.
+
+## 10. Unified projection layering
+
+> **Status (2026-09-03): APPROVED PHASE-0 DESIGN; implementation has not started.** This section is
+> normative for the local/peer UI-parity work. It was derived from the six reports under
+> `docs/parity-audit/raw/`; current-code anchors were rechecked against this worktree. No Swift
+> implementation is part of Phase 0.
+
+> **Owner decision (2026-09-03) — one projection for every origin.** A locally owned session does
+> not receive a privileged UI model. Its owner publishes the same wire DTOs into the same
+> host-qualified store used for a peer, under the local Mac's real host id. Local is a loopback
+> transport choice, not a nullable ownership state.
+
+### 10.1 The six layers
+
+Data moves in one direction. **Layer 1, Hydrangea**, defines generic wire additions, the
+schema-blind `HydrangeaProjectionStore` (rows) and `HydrangeaSessionContentStore` (open-session
+content), and opaque extension carriers. **Layer 2, `NucleicProjection`**, decodes Nucleic facets
+and folds store rows *and content state* into UI-facing projects, sessions, worker trees,
+approvals, rollups and open sessions. **Layer 3, `NucleicCore` on Mac**, remains the authority: it
+authors summaries/facets, serves commands, feeds local loopback and peer events into both stores,
+and implements the product app-message delegate. **Layer 4, `NucleicApp`**, renders only Layer-2
+output and sends intents through one owner router. **Layer 5, iOS**, links Layers 1 and 2, feeds
+the same stores from `HostConnection`, and renders the same rows plus mobile-specific layout.
+**Layer 6, enforcement**, rejects product vocabulary in Hydrangea and origin branches in the UI.
+
+> **Design-author correction (2026-09-04) — the local feed is unconditional.** Layer 3's broadcast
+> helper (`AppStore.broadcast(_:)`) always applies the event to this Mac's own projection and
+> content stores, and only its peer fan-out depends on a sync server being attached — so no caller
+> may skip constructing a DTO because no phone is connected, which would blind the loopback along
+> with the wire.
+
+> **Design-author correction (2026-09-03) — the fold has two generic inputs, not one.** An earlier
+> draft said Layer 2 folds “store rows plus four viewer overlays,” which cannot produce a chat
+> pane: the row store holds no transcript, readiness, tool summaries, revert epoch, live stall,
+> activity or token tally, and the detail UI needs all of them
+> (`Sources/NucleicCore/AppStore.swift:898–909`, `:16032–16045`). Rather than smuggle a
+> controller back into Layer 4, Layer 1 gains a second, equally schema-blind store for
+> **open-session content** (§10.8.1). “Layer 4 renders only Layer-2 output” is retained verbatim;
+> what widened is Layer 2's input, which is now `(rowSnapshot, contentSnapshot, overlays)` and is
+> still a pure function of them. `UX_MACOS.md`'s “scoped transcript stream” is that content store's
+> feed, not an escape hatch.
+
+The boundary is deliberately asymmetric: Hydrangea may derive a generic parent/child tree and a
+per-project pool, but it cannot derive “Orchestra,” “autoship,” “nvrsion,” a card action, or a
+Nucleic badge. Nucleic may interpret its own facet namespaces but cannot reach back into an
+owner-only `SessionController` to complete a view. The current split fails both rules: remote wire
+summaries lose lineage in `SessionSummary.init(wire:hostID:)`
+(`Sources/NucleicCore/AppStore.swift:411–430`), while UI helpers read the local `summaries` pool
+(`Sources/NucleicCore/AppStore.swift:11065–11190`).
+
+> **Owner decision (2026-09-03) — older hosts are hard-blocked per host.** A connected peer that
+> does not advertise `canServeUnifiedProjection` contributes no project or session rows. Its only
+> sidebar representation is “Update Nucleic on <Mac>.” The same rule applies on iOS; partial,
+> plausibly-correct rendering is forbidden.
+
+> **Design-author correction (2026-09-03) — readiness is two capabilities, and it gates movement
+> too.** `canServeUnifiedProjection` is a Hydrangea bit and by construction promises no Nucleic
+> namespace (§10.7), so a host could advertise it truthfully and still omit `com.nucleic.session`
+> and `com.nucleic.project` — a partial modern row, which §10.1 forbids. A second, product-owned
+> capability `com.nucleic.projection/v1` is therefore advertised inside the peer facet map, and
+> **Nucleic admits a host's rows only when both are present**. Absent on a v1-dialect peer
+> resolves to the update row, never to a half-populated project list. The gate is also applied to
+> *movement*, not only rendering: `transferDestinations()`
+> (`Sources/NucleicCore/AppStore.swift:20055–20061`) and `meshDispatchPossible(for:)`
+> (`Sources/NucleicCore/AppStore.swift:21442–21455`) currently require only connection, ownership
+> kind and the transfer/dispatch bit, so a session could be moved to an old host and vanish behind
+> the render block. Both candidate sets add the same two-part readiness test (§10.12).
+
+### 10.2 Generic descriptor additions
+
+All added stored properties are optional so a nil-bearing value is omitted and every existing
+non-handshake v1 fixture remains byte-identical. A host that advertises
+`canServeUnifiedProjection` must populate every value it knows; “optional on the wire” is a rolling
+upgrade rule, not permission for a new host to omit required projection facts.
+
+```swift
+// HydrangeaProtocol/Sync/WireMessages.swift
+public struct SessionSummary: Sendable, Codable, Equatable {
+    // existing fields unchanged
+    public let workerParentSessionID: SessionID?
+    public let workerRootSessionID: SessionID?
+    public let dependencyParentSessionID: SessionID?
+    public let worktreePath: String?
+    public let createdAt: Date?
+    public let parentRef: String?
+    public let appFacets: [String: JSONValue]?
+
+    private enum CodingKeys: String, CodingKey {
+        // existing keys unchanged
+        case workerParentSessionID = "workerParentSessionID"
+        case workerRootSessionID = "workerRootSessionID"
+        case dependencyParentSessionID = "dependencyParentSessionID"
+        case worktreePath = "worktreePath"
+        case createdAt = "createdAt"
+        case parentRef = "parentRef"
+        case appFacets = "appFacets"
+    }
+}
+
+// HydrangeaProtocol/Sync/Dashboard.swift
+public struct WireProject: Sendable, Codable, Equatable, Identifiable {
+    // existing fields unchanged
+    public let rootPath: String?
+    public let appFacets: [String: JSONValue]?
+
+    private enum CodingKeys: String, CodingKey {
+        // existing keys unchanged
+        case rootPath = "rootPath"
+        case appFacets = "appFacets"
+    }
+}
+
+// HydrangeaNode/HydrangeaNodeClient.swift
+public struct MeshPeer: Sendable, Codable, Equatable, Identifiable {
+    // existing fields unchanged
+    public let appFacets: [String: JSONValue]?
+
+    private enum CodingKeys: String, CodingKey {
+        // existing keys unchanged
+        case appFacets = "appFacets"
+    }
+}
+
+// HydrangeaMesh/PeerClient.swift (live, non-Codable connection state)
+extension PeerClient {
+    public struct PeerPresence: Sendable, Equatable, Identifiable {
+        // existing fields unchanged
+        public var appFacets: [String: JSONValue]?
+    }
+}
+```
+
+Every initializer gives these parameters a default of `nil`. Decoders use `decodeIfPresent`.
+Encoders use `encodeIfPresent`; where encoding is synthesized, optional nil retains that behavior.
+`SessionSummary`'s hand decoder and explicit coding-key list are the compatibility-sensitive sites
+at `Sources/NucleicProtocol/Sync/WireMessages.swift:827–872`; `WireProject` already defaults
+additive fields in its hand decoder at `Sources/NucleicProtocol/Sync/Dashboard.swift:107–127`.
+`PeerPresence` carries the same map internally after decoding `MeshPeer`; it is not a second wire
+schema and has no `CodingKeys`. The current shapes are `MeshPeer` at
+`hydrangea/Sources/HydrangeaNode/HydrangeaNodeClient.swift:7–62` and `PeerPresence` at
+`hydrangea/Sources/HydrangeaMesh/PeerClient.swift:212–283`; every construction/copy path forwards
+the optional map unchanged.
+
+**Two ancestries, two carriers.** An earlier draft carried one `parentSessionID`/`rootSessionID`
+pair and derived the Workers tree from it. That is wrong in this codebase: `Session.parentSessionID`
+is *worktree/lock* ancestry — set for ordinary nested forks and nil for nvrsion sessions — while
+`spawnedBySessionID`/`rootSpawnedBySessionID` are explicitly the distinct *Orchestra worker*
+ancestry (`Sources/NucleicCore/Session.swift:70–87`). Worker creation assigns them independently:
+`parentSessionID` is inherited from the donated worktree while `spawnedBySessionID` is the
+supervisor (`Sources/NucleicCore/AppStore.swift:11379–11395`), so a direct worker of a top-level
+chat commonly has `parentSessionID == nil` and `spawnedBySessionID == supervisor`. Folding them
+together would hide workers under the wrong row and orphan nvrsion forks.
+
+The wire therefore carries both, under names that cannot be mistaken for each other:
+
+- `workerParentSessionID` / `workerRootSessionID` publish `spawnedBySessionID` /
+  `rootSpawnedBySessionID`. **All** Workers nesting, supervisor rollups, top-level-row suppression
+  and tree approvals derive from this pair and no other.
+- `dependencyParentSessionID` publishes `Session.parentSessionID` — the LOCKING §5 dependency/
+  cascade edge. It feeds the dependency tree view and lock attribution only.
+
+The existing `parentSessionID` **name is not reused for spawn ancestry** at any layer. Lineage
+conventions are exact and apply to the worker pair: a worker-tree root has
+`workerParentSessionID == nil` and `workerRootSessionID == sessionID`; every descendant names its
+direct spawner and the same root. `dependencyParentSessionID` is nil at a project branch and has
+no denormalized root on the wire (`rootRef` already names the lock domain). A capable publisher
+never rewrites either root to the viewer's open row. `worktreePath` and `WireProject.rootPath`
+are paths on the **owning host** and may genuinely be nil only for a worktree-less session or a
+project kind with no filesystem root. `createdAt` is the real creation instant; legacy nil falls
+back to `updatedAt` only for display ordering. `parentRef` is the ref the session branched from and
+completes the existing ship-destination derivation without publishing a product-named base branch.
+
+> **Design-author decision (2026-09-03) — roots name themselves.** `workerRootSessionID` equals
+> the root's own id rather than nil. This makes partial mirrors and cycle repair deterministic: nil
+> means “legacy/unknown,” not both “root” and “unknown.”
+
+> **Design-author decision (2026-09-03, revised) — spawn ancestry and dependency ancestry are
+> separate wire fields.** Three optional lineage fields ship, not two. Every projection surface
+> that says “tree,” “worker,” “supervisor” or “descendant” means the `worker*` pair; every surface
+> that says “dependency,” “cascade” or “lock domain” means `dependencyParentSessionID` plus the
+> existing `parentRef`/`rootRef`. A reviewer or implementer who sees a bare `parentSessionID` in a
+> projection context should treat it as a bug.
+
+### 10.3 Queued is `SessionStatus`, not `TurnDisposition`
+
+```swift
+public enum SessionStatus: String, Sendable, Codable {
+    // existing cases unchanged
+    case queued = "queued"
+}
+```
+
+`.queued` means **created and prepared, but parked on a host-side concurrency slot before its turn
+starts**. It is current liveness, so it belongs beside `.provisioning` and `.running` in
+`SessionStatus` (`Sources/NucleicProtocol/CoreIdentifiers.swift:256–303`). `TurnDisposition`
+describes how the most recent turn ended and is cleared when a new turn begins
+(`Sources/NucleicProtocol/CoreIdentifiers.swift:308–318` and
+`Sources/NucleicCore/SessionController.swift:1841`); using it for a never-started queued worker
+would make the previous turn describe the present state. Today Nucleic instead keeps a local-only
+`orchestraQueuedWorkers` set and stamps queued workers `.running`
+(`Sources/NucleicCore/AppStore.swift:11574`, `:11381`, `:11951`), which is the drift.
+The owner stamps `SessionStatus.queued` into every published summary for a prepared or parked
+worker, including a re-bound worker whose stored status still describes its previous settled turn.
+
+Compatibility is per connection. `canServeUnifiedProjection` is mirrored into
+`WireClientCapabilities`; a host emits `.queued` only when that `Hello` bit is true and otherwise
+encodes the same summary with `.running`. This is required because the shipped raw-value decoder is
+strict; the existing transfer comment calls out that adding a status can break iPhones
+(`Sources/NucleicCore/Session.swift:159–164`). New exhaustive switches treat queued as in-flight:
+`isTerminal == false`, `hasTurnInFlight == true`, display name “Queued,” no attention signal.
+
+**Where the down-conversion happens is part of the contract.** There is no such seam today:
+`AppStore` emits one shared `HostBroadcast.sessionUpdated`
+(`Sources/NucleicCore/AppStore.swift:15501–15510`), each `ConnectionHandler` forwards
+`sessionUpdated` and `sessionList` unchanged
+(`Sources/NucleicCore/Sync/ConnectionHandler.swift:1082–1085`), and `send` applies only the wire
+dialect (`Sources/NucleicCore/Sync/ConnectionHandler.swift:1261–1265`). Left as-is, one queued
+worker would be broadcast verbatim to a strict old iPhone and fail its decode.
+
+The design adds a **connection-local outbound summary mapper**:
+
+- `ConnectionHandler` records the client's `canServeUnifiedProjection` bit at handshake, beside
+  `grantedScope` and `wireDialect`, as a stored `servesUnifiedProjection: Bool`.
+- Immediately before sealing, and after dialect selection, every outbound summary passes through
+  one `downConvert(_ summary: SessionSummary) -> SessionSummary`. When the bit is false it rewrites
+  `.queued` to `.running` and leaves every other field untouched; when true it is the identity.
+- It is applied at **all three carriers**, which is the whole reason it lives at the connection and
+  not at the broadcast: `sessionList` (both the `listSessions` reply and the deletion push),
+  `snapshot.summary`, and `sessionUpdated`. A mapper that covers only the live update still ships a
+  queued row in the cold snapshot.
+- Tests assert per-connection behavior with a capable and an incapable client attached to the same
+  host simultaneously, across all three carriers, and that no other field differs between the two
+  encodings of the same source summary.
+
+The enum choice itself is unaffected: queued remains non-terminal and in-flight, so it never makes
+`isTurnDone` or `isQuiescent` true.
+
+> **Design-author decision (2026-09-03) — one bidirectional semantic bit.** The owner-approved
+> `canServeUnifiedProjection` spelling appears in both `WireCapabilities` and
+> `WireClientCapabilities`. The Welcome direction hard-blocks an old host; the Hello direction
+> protects an old strict client from `.queued`. It is one negotiated feature, not two product
+> capabilities.
+
+### 10.4 Generic owner verbs
+
+```swift
+public enum ClientMsg: Sendable, Equatable {
+    case interrupt(SessionID, reason: String?)
+    case skipToolCall(SessionID, toolCallID: String)
+    case revert(SessionID, toSeq: UInt64)
+    case stopBackgroundWatches(SessionID)
+    case releaseLocks(SessionID)
+}
+
+public struct WireCapabilities: Sendable, Codable, Equatable {
+    public let canSkipToolCall: Bool
+    public let canRevertSession: Bool
+    public let canStopBackgroundWatches: Bool
+    public let canReleaseLocks: Bool
+}
+```
+
+The envelope tags are exactly `"skipToolCall"`, `"revert"`,
+`"stopBackgroundWatches"`, and `"releaseLocks"`. `EnvelopeKey` adds
+`toolCallID = "toolCallID"` and `toSeq = "toSeq"`; all four use the existing
+`sessionID = "sessionID"`, and interrupt reuses the existing `reason = "reason"` key. Decoding
+requires the session id and each named non-optional payload, while interrupt uses
+`decodeIfPresent(String.self, forKey: .reason)`. Encoding writes required payloads and uses
+`encodeIfPresent` for reason, so the legacy interrupt frame is unchanged.
+
+The four booleans default false on decode and in memberwise construction and encode
+unconditionally, each gating only its named verb. All require control scope and target the session
+on the receiving owner. `skipToolCall` includes the active tool-call id because
+`SessionController.skipToolCall(_:)` currently receives a concrete `ToolCall`
+(`Sources/NucleicCore/SessionController.swift:2560–2565`); the host resolves that id against the
+active session and no-ops or returns `unknownSession`/`malformed` if stale. `revert` uses the
+canonical transcript `UInt64` sequence expected by `SessionController.revert(toSeq:)`
+(`Sources/NucleicCore/SessionController.swift:2326–2344`). `stopBackgroundWatches` stops every
+armed watch for the session, matching `SessionController.stopBackgroundWatches()`
+(`Sources/NucleicCore/SessionController.swift:2573–2584`). `releaseLocks` releases that session's
+effective holder scope; it never accepts viewer-supplied filesystem paths.
+
+`interrupt` is not a new case semantically. Its encoder omits `reason` when nil, keeping the old
+frame byte-identical; its decoder accepts the legacy session-id-only shape. An older host ignores
+the additive reason and still interrupts. The reason is owner-authored into the transcript before
+the interrupt when understood.
+
+> **Owner decision (2026-09-03) — capability, not origin, gates an action.** UI affordances for
+> these verbs depend on the four bits. They never test whether the owner is local. Existing
+> `integrate`, remote input attachments, `revertEpoch` and `transcriptReverted` remain in place;
+> they are already generic protocol support and are not duplicated.
+
+### 10.5 Tree approvals
+
+```swift
+public struct SessionSnapshot: Sendable, Codable, Equatable {
+    // existing fields unchanged
+    public let treePendingApprovals: [ApprovalRequest]?
+
+    private enum CodingKeys: String, CodingKey {
+        // existing keys unchanged
+        case treePendingApprovals = "treePendingApprovals"
+    }
+}
+
+public struct WireCapabilities: Sendable, Codable, Equatable {
+    public let canServeTreeApprovals: Bool
+}
+
+public struct WireClientCapabilities: Sendable, Codable, Equatable {
+    public let canServeTreeApprovals: Bool
+}
+```
+
+The legacy `pendingApprovals` field remains **own-session only**. On a cold subscription, when
+both ends advertise the tree bit, `treePendingApprovals` is non-nil and contains every unresolved
+request whose `ApprovalRequest.sessionID` is the subscribed session or one of its descendants in
+the owner's current **worker** graph (`workerParentSessionID`/`workerRootSessionID`, §10.2). It is
+sorted oldest-first by `createdAt`, with `ApprovalID.rawValue` as the deterministic tie-breaker. An
+empty capable snapshot encodes `[]`, not nil; nil means the carrier was not negotiated. Decode is
+`decodeIfPresent`, encode is `encodeIfPresent`.
+
+**Matching is host-side.** An earlier draft proposed relaxing only the receiving-side `PeerClient`
+filter. That cannot work: a frame the host never sent cannot be recovered by a client, and the host
+sends `approvalRequested` only on an exact subscription match
+(`Sources/NucleicCore/Sync/ConnectionHandler.swift:1078–1079`). Cold negotiation was likewise
+unimplementable through the stated interface — `SyncHostBridge.snapshot(_:sinceSeq:)` takes no
+client capability (`Sources/NucleicCore/Sync/SyncHostBridge.swift:40`), `ConnectionHandler` calls
+it without one (`Sources/NucleicCore/Sync/ConnectionHandler.swift:483–487`), and the snapshot it
+builds carries that one session's approvals
+(`Sources/NucleicCore/AppStore.swift:20498–20505`). The design therefore changes the host:
+
+- `SyncHostBridge` gains `func snapshot(_ id: SessionID, sinceSeq: UInt64?, includeDescendantApprovals: Bool) async -> SessionSnapshot?`,
+  defaulted to `false` so existing/minimal/test bridges keep compiling, plus
+  `func descendantSessions(of id: SessionID) async -> [SessionID]` (default `[]`) as the
+  authoritative worker-descendant predicate. Only the owner knows the live graph; no client
+  re-derives it to decide delivery.
+- `SyncHostBridge` also gains `func pendingApprovals(for id: SessionID) async -> [ApprovalRequest]`
+  — the descendant fan-out's own accessor, so assembling a tree snapshot does not take a full cold
+  `snapshot` (transcript tail, tool summaries, cursor) per descendant merely to read its approval
+  list. It is defaulted to `await snapshot(id, sinceSeq: nil)?.pendingApprovals ?? []`, so a legacy
+  or test bridge keeps compiling with identical content at the old cost; a host that can read its
+  approval table directly overrides it. The node's server adapter forwards it to the delegate.
+- `ConnectionHandler` records the client's `canServeTreeApprovals` bit at handshake and passes it
+  as `includeDescendantApprovals`. When false, `treePendingApprovals` is nil and the frame is
+  byte-identical to today's.
+- The live fan-out builds the `WorkerSessionTree` **once per broadcast**, not once per
+  subscription: asking the bridge for each subscribed ancestor's descendants rebuilt the tree from
+  the whole session list every time, so a viewer with N open sessions paid N list walks per
+  approval. `WorkerSessionTree.init` also uniques on session id (last wins) — its input is a wire
+  list from a peer, not a local invariant, and a duplicated id must not trap the host.
+- For live requests it sends **one frame per connection** when *any* of that connection's
+  subscriptions matches — exact session, or an ancestor of `req.sessionID` per
+  `descendantSessions(of:)` — and never one frame per matching subscription. Fail closed to exact
+  equality when lineage is unknown.
+- `PeerClient` then upserts the received request into **every** local subscription bucket it
+  matches (`Sources/NucleicCore/Sync/PeerClient.swift:1536–1539`), so a viewer holding both the
+  supervisor and the worker subscription open sees it under both without a duplicate frame. Layer 2
+  deduplicates by approval id before presenting. `approvalResolved` remains device-wide and retires
+  the id from every bucket (`Sources/NucleicCore/Sync/PeerClient.swift:1540–1543`).
+- The mandatory test is exactly that shape: one connection subscribed to a supervisor *and* one of
+  its workers simultaneously, asserting one frame, both buckets populated, one presented approval,
+  and clean retirement.
+
+The answer does not acquire a supervisor carrier. `ApprovalRequest.sessionID` already names the
+actual worker (`Sources/NucleicProtocol/Approval.swift:28–59`), so
+`approvalRespond(request.id, decision)` routes to that owner session. A tree snapshot is
+replacement state for this subscription; a live request upserts by approval id and a resolution
+deletes by id.
+
+**The host's responder path must not consult viewer UI state.** `ConnectionHandler` obtains the
+authenticated responder label and calls `bridge.respondToApproval`
+(`Sources/NucleicCore/Sync/ConnectionHandler.swift:492–496`), but `AppStore.respondToApproval`
+first checks `openHostID` and, if this Mac merely has a peer-owned chat open, forwards the answer
+to that peer before searching its own controllers
+(`Sources/NucleicCore/AppStore.swift:20975–20982`). An inbound answer could therefore be relayed to
+a third Mac and re-attributed to this one, losing the original device in `decidedBy`. The design
+splits the two roles:
+
+- an **owner-only resolver** — the `SyncHostBridge` conformance — never reads `openHostID`,
+  searches only locally owned pending approvals by id, preserves the authenticated responder label
+  end to end, and throws `WireError(.alreadyResolved)` when the id is not held locally;
+- the existing **viewer router** keeps the peer-forwarding branch and remains the entry point for
+  this Mac's own UI only.
+
+First-responder-wins is then a property of the owner resolver alone, and a tree answer from a
+supervisor projection reaches the worker's real owner with the real responder recorded.
+
+> **Owner decision (2026-09-03) — tree approvals are owner-authored.** The subscribed supervisor's
+> snapshot and live stream include descendant requests behind one capability. A viewer does not
+> subscribe to every worker transcript merely to make the supervisor usable.
+
+> **Design resolution (2026-09-03) — carry requests, derive rollups.** The audit reports appeared
+> to disagree: report 02 proposed presented approvals in the snapshot, while report 05 observed
+> that viewers can compute counts. Counts, worker status and supervisor attention are derived from
+> rows; the full `ApprovalRequest` bodies are carried because a count cannot render risk/input or
+> route an answer. `treePendingApprovals` is generic source data; `presentedApprovals` is the
+> Layer-2 Nucleic fold and is not put on the wire.
+
+### 10.6 Opaque facets and app messages
+
+`appFacets` is exactly one optional map on `SessionSummary`, `WireProject`, and `MeshPeer` (and the
+app's corresponding `PeerPresence`). Keys are lower-case reverse-DNS namespaces matching
+`^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$`; values are the
+existing lenient `JSONValue`. A namespace owns its entire value. Hydrangea:
+
+- preserves unknown namespaces and unknown nested keys through decode, storage and re-encode;
+- includes the complete map in `Equatable`/change detection, so a facet-only update advances the
+  projection revision and emits a store change;
+- treats absent and nil as no facets, omits nil when encoding, and does not rewrite `{}` to nil;
+- imposes the ordinary encrypted-frame size limit but no product schema or version policy; and
+- treats the map as complete for that DTO. A newer summary replaces the prior map wholesale; it
+  never merges namespaces or nested objects.
+
+Nucleic owns `com.nucleic.session` and `com.nucleic.project`; `com.nucleic.peer` is reserved but
+has no Phase-0 schema. Third-party embedders use domains they control. A bare key such as
+`orchestra` is malformed and is dropped with a diagnostic, not promoted into SDK vocabulary.
+
+> **Design-author decision (2026-09-03) — namespaces are lower-case reverse DNS.** Namespace
+> ownership is at the whole map value, not per nested key. Phase 0 fixes the two active Nucleic
+> facet names above, reserves the peer name, and rejects malformed bare keys at the generic edge.
+
+```swift
+public enum ClientMsg: Sendable, Equatable {
+    case appRequest(namespace: String, body: JSONValue)
+}
+
+public enum HostMsg: Sendable, Equatable {
+    case appEvent(namespace: String, body: JSONValue)
+}
+
+public struct HydrangeaAppMessage: Sendable, Equatable {
+    public let namespace: String
+    public let body: JSONValue
+}
+
+public struct HydrangeaAppMessagePeer: Sendable, Equatable {
+    public let deviceID: String
+    public let deviceName: String
+    public let grantedScope: DeviceScope
+}
+
+public protocol HydrangeaAppMessageDelegate: Sendable {
+    func handleAppRequest(
+        _ message: HydrangeaAppMessage,
+        from peer: HydrangeaAppMessagePeer
+    ) async throws
+
+    func appEvents(
+        for peer: HydrangeaAppMessagePeer
+    ) -> AsyncStream<HydrangeaAppMessage>
+}
+
+public struct HydrangeaNode.Delegates: Sendable {
+    // existing slots unchanged
+    public var appMessages: (any HydrangeaAppMessageDelegate)?
+}
+
+public struct WireCapabilities: Sendable, Codable, Equatable {
+    public let canRouteAppMessages: Bool
+}
+
+public struct WireClientCapabilities: Sendable, Codable, Equatable {
+    public let canRouteAppMessages: Bool
+}
+```
+
+The envelope tags are exactly `"appRequest"` and `"appEvent"`. `EnvelopeKey` adds
+`namespace = "namespace"` and `body = "body"`; both decoders require both values and both
+encoders write both values. There is no nil/empty-body shorthand: `.null` is a valid explicit
+`JSONValue` body. The capability fields use those exact `CodingKeys` spellings and the ordinary
+absent/false, unconditional-encode convention in §10.7.
+
+`ConnectionHandler` accepts `appRequest` only after authentication, control-scope authorization,
+both app-message bits, namespace validation, and presence of the delegate. It then forwards the
+two values **unopened**. It does not switch on namespace, inspect object keys, manufacture an
+acknowledgement, or persist the body. During connection setup it consumes the delegate's per-peer
+event stream and encodes each item as `HostMsg.appEvent`; cancelling the connection cancels that
+task. The client forwards an accepted event to the app listener unopened. A delegate error becomes
+the ordinary sanitized `WireError`; app-level correlation and detailed failure live inside the
+body.
+
+> **Design-author decision (2026-09-03) — app requests require control scope.** Every approved
+> Phase-0 Nucleic app command mutates product state or asks the owner to create an artifact. The
+> generic envelope therefore uses control scope as its floor; a future read-only namespace must
+> use an existing typed read verb or obtain an explicit scope design rather than weakening the
+> whole envelope.
+
+### 10.7 Capability and ABI ledger
+
+The complete new capability surface is:
+
+```swift
+// Welcome: absent decodes false; encoder writes every key.
+public struct WireCapabilities: Sendable, Codable, Equatable {
+    public let canSkipToolCall: Bool
+    public let canRevertSession: Bool
+    public let canStopBackgroundWatches: Bool
+    public let canReleaseLocks: Bool
+    public let canServeTreeApprovals: Bool
+    public let canRouteAppMessages: Bool
+    public let canServeUnifiedProjection: Bool
+}
+
+// Hello: same absent/false and unconditional-encode rule for negotiated receive features.
+public struct WireClientCapabilities: Sendable, Codable, Equatable {
+    public let canServeTreeApprovals: Bool
+    public let canRouteAppMessages: Bool
+    public let canServeUnifiedProjection: Bool
+}
+```
+
+The `CodingKeys` spellings are exactly the property names. The four verbs have four bits; tree
+approvals, app messages, and the unified core each have one semantic bit mirrored into Hello only
+where receive-side safety/routing requires it. `canServeUnifiedProjection` covers generic lineage,
+root/path/time/ref data, `.queued`, opaque facets and the projection-store contract. It does not
+promise any Nucleic namespace or command.
+
+**Because it promises no namespace, it cannot by itself satisfy §10.1's hard-block invariant.** A
+host may advertise it truthfully and omit `com.nucleic.session`/`com.nucleic.project`, leaving
+every Nucleic field unknown once dual emit ends — a partial modern row. Readiness is therefore
+two-part, and the product half lives in the product's own carrier rather than in `WireCapabilities`
+(which Hydrangea owns and the purity gate protects):
+
+| Half | Carrier | Meaning |
+| --- | --- | --- |
+| Generic | `WireCapabilities.canServeUnifiedProjection` | Hydrangea lineage/liveness/facet/store contract |
+| Product | `com.nucleic.projection` in the peer facet map (`MeshPeer.appFacets`), value `{ "version": 1, "sessionFacet": 1, "projectFacet": 1 }` | this host authors the Nucleic facet schemas at those versions |
+
+`NucleicProjection` admits a host's projects and sessions only when the generic bit is true **and**
+the product facet advertises a `sessionFacet`/`projectFacet` version this build understands.
+Anything else — including a v1-dialect peer with no facet map at all — resolves to the
+update-required row. This keeps Hydrangea free of the product name (the string lives in
+`NucleicProjection`, not in `hydrangea/Sources`) while making the invariant enforceable.
+
+`SessionSummary`, `WireProject`, `MeshPeer` and `SessionSnapshot` optional additions change no
+existing fixture when nil. `.queued` and non-nil descriptor/tree/facet values get explicit new
+variant vectors; they never rewrite the representative old vectors.
+
+The arithmetic must respect how the corpus is actually shaped. The discriminator directories hold
+**exactly one pair per wire tag**: filenames come solely from `ProtocolJSON.tag(of:)` and the
+directory's contents are compared as a set, so a second value of an existing tag would overwrite
+the first and fail one of the two comparisons
+(`Tests/NucleicProtocolTests/ProtocolABIFixtureTests.swift:68–101`). A reason-bearing `interrupt`
+is therefore *not* a new file, and `.queued` is nested data inside `sessionUpdated`, not a
+discriminator at all. Fixture impact is exact:
+
+| Change | Existing vectors changed | New discriminator vectors |
+| --- | --- | ---: |
+| Optional DTO fields, nil facets/tree carrier, nil interrupt reason | none | none |
+| Four new generic ClientMsg verbs | none | 4 tags × v1/v2 × `.json`/`.cbor.hex` × 2 trees = **32** |
+| `appRequest` + `appEvent` | none | 2 tags × v1/v2 × 2 encodings × 2 trees = **16** |
+| Reason-bearing interrupt | none — the v1/v2 representative keeps `reason: nil` | none (separate suite) |
+| `.queued` summary | none — legacy capable=false output stays `.running` | none (separate suite) |
+| Seven Welcome capability keys | v1/v2 `host/welcome.{json,cbor.hex}` in both trees = **8 changed** | none |
+| Three mirrored Hello capability keys | v2 only: `client/hello.{json,cbor.hex}` in both trees = **4 changed** | none |
+
+**48 new discriminator files**, 12 changed. Hello counts four, not eight, because the v1
+representative pins `clientCaps == nil` and only v2 constructs `WireClientCapabilities`
+(`Tests/NucleicProtocolTests/ProtocolABIFixtureTests.swift:248–256`); that nil pin is deliberately
+retained rather than replaced. Welcome counts eight because both dialects construct
+`WireCapabilities` (`:348–351`).
+
+Everything the discriminator corpus cannot express — reason-bearing interrupt, `.queued` summaries,
+non-nil descriptor/facet/tree carriers, and a v1 Hello *with* client capabilities — goes into a
+separate named golden/round-trip suite (`ProtocolProjectionVectorTests`) outside the pinned
+directories, where multiple values of one tag are legal. The corpus and codec topology are pinned
+by `Tests/NucleicProtocolTests/ProtocolABIFixtureTests.swift` and its Hydrangea twin (there is no
+`ProtocolABITests.swift`); do not regenerate unrelated frames. Host unknown tags remain lenient,
+while client unknown tags throw, so capability checks precede every new ClientMsg send.
+
+### 10.8 `HydrangeaProjectionStore`
+
+Add a library target and product named `HydrangeaProjectionStore` immediately after
+`HydrangeaProtocol` in `hydrangea/Package.swift`, at
+`hydrangea/Sources/HydrangeaProjectionStore/`, depending only on `HydrangeaProtocol` and
+Foundation. Its monorepo twin is `Sources/HydrangeaProjectionStore/`, with the same target name and
+only `NucleicProtocol` as a dependency. It must not import SwiftUI, AppKit/UIKit,
+`HydrangeaNode`, `HydrangeaCore`, `NucleicCore`, GRDB, or product code.
+
+There is no `tools/hydrangea-convergence/manifest.json`; the manifest is executable Python, so the
+additions are named concretely:
+
+- a `PROJECTION_STORE_FILES` tuple and a `PROJECTION_STORE_TEST_FILES` tuple beside the existing
+  file-group tuples (`tools/hydrangea-convergence/check.py:333–348`);
+- `PROJECTION_STORE_RENAMES = PROTOCOL_RENAMES` — only `HydrangeaProtocol` → `NucleicProtocol`, as
+  the existing remote-projection mapping does (`check.py:349–371`);
+- two `TreeMapping` entries in `TREE_MAPPINGS` (`check.py:386+`), “projection store sources”
+  (`hydrangea/Sources/HydrangeaProjectionStore` ↔ `Sources/HydrangeaProjectionStore`) and
+  “projection store tests”, with the same target name in both trees; and
+- their expected group counts in `EXPECTED_GROUP_COUNTS`, which `validate_manifest` enforces
+  (`check.py:1564–1575`).
+
+Root-package placement is likewise not satisfied by declaring the target next to the projection
+template. The target must be inserted into `crossPlatformTargets` (`Package.swift:468+`) and its
+`.library` product into `coreProducts` (`Package.swift:294+`); a target absent from those arrays is
+not built by any platform list. The same applies to `NucleicProjection` in §10.10.
+
+The schema-blind API is:
+
+```swift
+public typealias HydrangeaProjectionHostID = String
+
+public struct HydrangeaProjectionConnectionID: Hashable, Sendable, Codable {
+    public let rawValue: UUID
+}
+
+public enum HydrangeaProjectionConnectivity: Sendable, Equatable {
+    case connecting
+    case connected(transport: SyncTransportHint)
+    case disconnected
+}
+
+public enum HydrangeaProjectionAvailability: Sendable, Equatable {
+    case ready
+    case requiresUpdate(hostLabel: String)
+}
+
+/// Built from `workerParentSessionID`/`workerRootSessionID` only (§10.2).
+public struct HydrangeaProjectionTree: Sendable, Equatable {
+    public let parentBySession: [SessionID: SessionID]
+    public let childrenBySession: [SessionID: [SessionID]]
+    public let rootBySession: [SessionID: SessionID]
+}
+
+/// Built from `dependencyParentSessionID` only. Never merged with the worker tree.
+public struct HydrangeaDependencyTree: Sendable, Equatable {
+    public let parentBySession: [SessionID: SessionID]
+    public let childrenBySession: [SessionID: [SessionID]]
+}
+
+public struct HydrangeaHostProjection: Sendable, Equatable, Identifiable {
+    public let id: HydrangeaProjectionHostID
+    public let hostLabel: String
+    public let capabilities: WireCapabilities?
+    public let projects: [WireProject]
+    public let sessions: [SessionSummary]
+    public let dashboard: DashboardSnapshot?
+    public let approvalsBySubscription: [SessionID: [ApprovalRequest]]
+    public let peerFacets: [String: JSONValue]?
+    public let connectivity: HydrangeaProjectionConnectivity
+    public let availability: HydrangeaProjectionAvailability
+    public let revision: UInt64
+    public let tree: HydrangeaProjectionTree
+    public let dependencyTree: HydrangeaDependencyTree
+    public let sessionsByProject: [ProjectID: [SessionSummary]]
+}
+
+public struct HydrangeaProjectionSnapshot: Sendable, Equatable {
+    public let revision: UInt64
+    public let hosts: [HydrangeaHostProjection]
+}
+
+public enum HydrangeaProjectionChange: Sendable, Equatable {
+    case replaced(HydrangeaProjectionSnapshot)
+}
+
+public actor HydrangeaProjectionStore {
+    /// A stream of this store's changes, minted per call.
+    public nonisolated func changes() -> AsyncStream<HydrangeaProjectionChange>
+
+    @discardableResult
+    public func connect(
+        hostID: HydrangeaProjectionHostID,
+        hostLabel: String,
+        capabilities: WireCapabilities,
+        connectivity: HydrangeaProjectionConnectivity
+    ) -> HydrangeaProjectionConnectionID
+
+    public func replaceProjects(
+        _ projects: [WireProject],
+        for hostID: HydrangeaProjectionHostID,
+        connection: HydrangeaProjectionConnectionID
+    )
+
+    public func replaceSessions(
+        _ sessions: [SessionSummary],
+        for hostID: HydrangeaProjectionHostID,
+        connection: HydrangeaProjectionConnectionID
+    )
+
+    public func upsertSession(
+        _ session: SessionSummary,
+        for hostID: HydrangeaProjectionHostID,
+        connection: HydrangeaProjectionConnectionID
+    )
+
+    public func setDashboard(
+        _ dashboard: DashboardSnapshot?,
+        for hostID: HydrangeaProjectionHostID,
+        connection: HydrangeaProjectionConnectionID
+    )
+
+    public func replaceApprovals(
+        _ approvals: [ApprovalRequest],
+        for subscription: SessionID,
+        hostID: HydrangeaProjectionHostID,
+        connection: HydrangeaProjectionConnectionID
+    )
+
+    public func upsertApproval(
+        _ approval: ApprovalRequest,
+        for subscription: SessionID,
+        hostID: HydrangeaProjectionHostID,
+        connection: HydrangeaProjectionConnectionID
+    )
+
+    public func resolveApproval(
+        _ approvalID: ApprovalID,
+        for hostID: HydrangeaProjectionHostID,
+        connection: HydrangeaProjectionConnectionID
+    )
+
+    public func setPeerFacets(
+        _ facets: [String: JSONValue]?,
+        for hostID: HydrangeaProjectionHostID,
+        connection: HydrangeaProjectionConnectionID
+    )
+
+    public func disconnect(
+        hostID: HydrangeaProjectionHostID,
+        connection: HydrangeaProjectionConnectionID
+    )
+
+    public func snapshot() -> HydrangeaProjectionSnapshot
+}
+```
+
+`sessionList` calls `replaceSessions`: it is authoritative wholesale state, including deletions.
+`sessionUpdated` calls `upsertSession`: it replaces one `(hostID, sessionID)` row and cannot delete
+siblings. Dashboard/project lists are likewise wholesale for their host. Duplicate raw session ids
+on different hosts never collide. Inputs are canonicalized to stable host/project/session order
+before publication so equivalent arrival orders produce equal snapshots.
+
+A cold `SessionSnapshot` calls `replaceApprovals` for its subscribed session, using
+`treePendingApprovals` when negotiated and legacy `pendingApprovals` otherwise. A live
+`approvalRequested` calls `upsertApproval` for every subscription to which `PeerClient` delivered
+it; `approvalResolved` removes that id from every subscription set on the host. The store keeps
+these generic request bodies rather than a Nucleic presented model, and the Layer-2 fold
+deduplicates an id visible through more than one open ancestor before joining it to worker rows.
+
+**`changes()` is per-subscriber, not a single shared stream.** A stored
+`nonisolated let changes: AsyncStream` hands every caller iterators over *one* stream, so two
+viewer surfaces iterating it race for each element and each sees an arbitrary subset — the sidebar
+would silently miss the replacement the chat pane consumed. `changes()` instead mints a stream and
+registers its continuation before returning (synchronously, so nothing published in between is
+lost), and drops it again in `onTermination`. Buffering stays `.bufferingNewest(1)` *per
+subscriber*: each element is a whole replacement snapshot, so a slow subscriber wants the latest,
+not a backlog. The registry is a lock-guarded box rather than actor state, because registration
+must not take an actor hop and `deinit` — which cannot touch isolated state — still has to finish
+every live subscriber.
+
+`connect` creates a fresh opaque connection id, clears payload left by an earlier connection, and
+increments both the host revision and global revision. Every public mutation must present that id;
+late work from a disconnected/replaced generation is ignored. `disconnect` clears capabilities,
+projects, sessions, dashboard, approval sets and facets, records `.disconnected`, rebuilds empty
+derivations and increments revisions. The host identity/label row may remain so connection UI can
+say what went away; it contributes no sidebar projects/sessions. Revisions are store-local
+monotonically increasing counters, never compared to a remote seq and never reset on reconnect.
+An Equatable no-op — including an identical opaque facet map — does not increment.
+
+On `connect`, if `canServeUnifiedProjection == false`, availability becomes `.requiresUpdate`,
+all payload mutation methods discard content, and the derivations stay empty. This is the generic
+hard-block state. Hydrangea supplies the host label but no product copy or URL.
+
+Worker-tree derivation uses only `workerParentSessionID` and `workerRootSessionID`; dependency-tree
+derivation uses only `dependencyParentSessionID`. The two are built independently and never merged
+— a session may be a worker-tree child and a dependency-tree root, or the reverse. Missing parents
+become roots for navigation while preserving the advertised root id; self-parenting and cycles are
+cut at the lexicographically lowest `SessionID.rawValue` and emit diagnostics. Sibling order is
+`createdAt ?? updatedAt`, then id. `sessionsByProject` groups by the wire project id and uses the
+same order. No queued rollup, worker batch, approval presentation, badge or product name is
+computed here.
+
+> **Owner decision (2026-09-03) — schema-blind, cross-platform and twinned.** The store is a
+> protocol-only Hydrangea module linked by macOS and iOS. It holds per-host capabilities, projects,
+> sessions, facets, dashboard, connectivity and revision; session lists replace, updates upsert,
+> disconnects clear, and generic derivation stops at tree/project pools/hard-block state.
+
+> **Design-author decision (2026-09-03) — stale generations are rejected explicitly.** The
+> public connection token is required on every write. A plain `hostID` cannot distinguish a late
+> event from the old socket after a rapid reconnect and would let cleared rows reappear.
+
+> **Design-author decision (2026-09-03) — approval subscriptions live in the generic store.**
+> Full approval requests are owner-authored projection input, not viewer overlays. Keeping their
+> snapshot/upsert/resolve state beside the host rows makes the pure Layer-2 fold and
+> snapshot-versus-incremental equivalence test well-defined without giving Hydrangea a presented
+> approval model.
+
+#### 10.8.1 `HydrangeaSessionContentStore` — the second generic input
+
+The row store deliberately holds no transcript. A chat pane needs one, plus readiness, tool
+summaries, revert epoch, live stall and the raw material for activity/token lines — none of which
+is derivable from `SessionSummary`
+(`Sources/NucleicCore/AppStore.swift:898–909`, `:16032–16045`,
+`:11084–11089`, `:11201–11206`). Rather than let Layer 4 reach back into a `SessionController`,
+Layer 1 gains a second actor in the same module, equally schema-blind, keyed the same way:
+
+```swift
+public struct HydrangeaSessionContentKey: Hashable, Sendable {
+    public let hostID: HydrangeaProjectionHostID
+    public let sessionID: SessionID
+}
+
+public struct HydrangeaSessionContent: Sendable, Equatable {
+    public let events: [AgentEvent]          // ordered by seq, deduplicated
+    public let cursor: UInt64
+    public let revertEpoch: UInt64
+    public let toolSummaries: [String: String]
+    public let historyReady: Bool            // authoritative initial history installed
+    public let version: UInt64               // increments only on real content change
+}
+
+public enum HydrangeaSessionContentChange: Sendable, Equatable {
+    case updated(HydrangeaSessionContentKey, HydrangeaSessionContent)
+    case cleared(HydrangeaSessionContentKey)
+}
+
+public struct HydrangeaSessionContentEvent: Sendable, Equatable {
+    public let sequence: UInt64
+    public let change: HydrangeaSessionContentChange
+}
+
+public actor HydrangeaSessionContentStore {
+    public static let defaultBufferDepth = 64
+
+    /// A stream of this store's changes, minted per call and bounded per subscriber.
+    public nonisolated func changes(
+        bufferDepth: Int = HydrangeaSessionContentStore.defaultBufferDepth
+    ) -> AsyncStream<HydrangeaSessionContentEvent>
+
+    public func applySnapshot(_ snapshot: SessionSnapshot, for key: HydrangeaSessionContentKey,
+                              connection: HydrangeaProjectionConnectionID)
+    public func appendEvents(_ events: [AgentEvent], for key: HydrangeaSessionContentKey,
+                             connection: HydrangeaProjectionConnectionID)
+    public func applyToolSummaries(_ summaries: [String: String], for key: HydrangeaSessionContentKey,
+                                   connection: HydrangeaProjectionConnectionID)
+    public func applyRevert(toEpoch epoch: UInt64, cursor: UInt64,
+                            for key: HydrangeaSessionContentKey,
+                            connection: HydrangeaProjectionConnectionID)
+    public func close(_ key: HydrangeaSessionContentKey)
+    public func content(for key: HydrangeaSessionContentKey) -> HydrangeaSessionContent?
+    public func snapshot() -> [HydrangeaSessionContentKey: HydrangeaSessionContent]
+}
+```
+
+Three properties are load-bearing:
+
+1. **Incremental, never refolding.** `appendEvents` merges by `seq` and touches nothing else; a
+   wholesale *row* replacement (`sessionList`) does not invalidate content. The existing
+   snapshot-merge behavior — keep mirror-seeded history, append only events past the cursor
+   (`Sources/NucleicCore/AppStore.swift:16032–16041`) — and the existing render-index/version cache
+   are preserved as-is. Refolding a complete transcript on every store replacement is explicitly
+   forbidden.
+2. **Bounded residency.** Content exists only for keys the viewer has opened; `close` clears one
+   and `disconnect` clears every key for that host. The store is not a mirror.
+3. **Origin-neutral.** A local session's content arrives through the loopback leg and a peer's
+   through `PeerClient`/`HostConnection`. Layer 4 cannot tell which.
+4. **Lossy but detectably so.** `changes()` is per-subscriber for the same reason as the row
+   store's, but its buffer holds `bufferDepth` elements rather than one, because a content change
+   is a delta and the newest alone is not the state. A bounded buffer still drops under a burst,
+   so every emitted element carries a **store-wide** change sequence: it starts at 1, increases by
+   exactly one per published element, and is stamped in one place, so a gap in what a subscriber
+   receives means precisely "my buffer dropped something" and never "the store skipped a number".
+   The sequence is store-wide rather than per key on purpose — what a dropped element costs is
+   knowing that *something* changed, not which key it was, and a per-key counter would leave a
+   subscriber that lost an element for a key it has since closed unable to tell a real gap from an
+   irrelevant one.
+
+   **The reconciliation obligation is the consumer's.** A consumer that observes the sequence
+   advance by more than one must reconcile rather than carry on: `snapshot()` returns the current
+   content for every open key and `openKeys()` names them, so a key absent from the snapshot was
+   closed or cleared while the consumer was behind. The store does not replay; it guarantees only
+   that the sequence makes the loss visible.
+
+Retired connection generations are **bounded per host**. Refusing late work from a dead generation
+needs a memory of which generations died, and remembering every one lets a flapping link grow the
+store without limit. The store keeps the most recent `retiredConnectionMemory` (8) ids per host,
+oldest evicted first. One is not enough: with generations `c1 → c2 → c3`, remembering only `c2`
+makes late work from `c1` look like an *unseen* — therefore newer — generation, which retires `c3`
+and clears the host, resurrecting exactly the stale transcript the token exists to refuse.
+
+Live stalls arrive as the existing `AgentEvent` stall carrier, so they need no new state. Lock
+waits and deadlocks come from the mesh lock-ledger fold (§10.12), not from here. Worker activity
+and token tallies are transcript-derived and are folded in Layer 2 from this content
+(`Sources/NucleicCore/AppStore.swift:11084–11089`, `:11201–11206`); they are not session-row
+fields and are not published as such.
+
+Acceptance is quantitative, because “it renders” is not the risk — cadence is:
+
+- a 20 000-event transcript opens, appends 500 streamed events, and reverts, with per-append work
+  proportional to the appended batch and **not** to transcript length;
+- an unrelated `sessionList` replacement while that pane is open performs no transcript work at
+  all; and
+- steady-state streaming produces no more UI-visible fold output per second than the current
+  implementation, measured on the same large-session fixture before and after.
+
+### 10.9 Hydrangea purity gate
+
+Add a CI lint over Swift identifiers and string literals under `hydrangea/Sources` (comments do
+not count) for the case-insensitive stems:
+
+```
+nvrsion  autoship  autoShip  shipBranch  orchestra  nucleicControlled  isNucleicControlled
+routedLevel  routedPurpose  knowledgeGraph  obsidian  misroute  buildRun
+pullRequestSuggestion  contextSwitch
+```
+
+`shipBranch`, `routedLevel` and `routedPurpose` are in the stem list because the previous draft
+allowlisted two of them without scanning for any of them — an allowlist entry for a stem the scan
+never emits is dead configuration.
+
+New hits always fail. But the allowlist cannot be “only the five migrated row fields and the
+Orchestra sentinel,” because executable Hydrangea source already contains more product vocabulary
+than that, and the scan above catches all of it:
+
+- autoship event fields and the literal note prefix
+  (`hydrangea/Sources/HydrangeaProtocol/AgentEvent.swift:434–439`, `:529–535`);
+- the `setSessionAutoShip` / `setSessionShipBranch` wire cases
+  (`hydrangea/Sources/HydrangeaProtocol/Sync/MessageEnvelope.swift:60–61`);
+- their host-delegate verbs
+  (`hydrangea/Sources/HydrangeaMesh/SyncHostBridge.swift:92–94`);
+- Orchestra display/schema fields beyond the effort sentinel
+  (`hydrangea/Sources/HydrangeaProtocol/Sync/IntelligenceCatalog.swift:88–93`); and
+- lock/transfer types spelling `isNucleicControlled` and `nvrsionActive`.
+
+So the gate is defined by a **generated baseline, classified item by item**, not by an aspirational
+short list. Phase 1 generates the complete identifier/literal hit set under `hydrangea/Sources` and
+assigns every hit exactly one disposition, with no unclassified remainder:
+
+| Disposition | Meaning | Expiry |
+| --- | --- | --- |
+| `MIGRATE` | active product semantics that move behind `com.nucleic.*` — the autoship/ship-branch verbs and delegate methods become app-namespace commands (§10.11), the Orchestra catalog fields become owner-supplied generic display data | must be empty at the end of Phase 3 |
+| `DUAL-EMIT` | a pre-existing row field written in both forms for one release: session `autoShip`, `routedLevel`, `routedPurpose`; project `isNucleicControlled`, `nvrsionActive`; the Orchestra effort sentinel | removed by the Phase 7 follow-up |
+| `ABI-PERMANENT` | the **codec and storage surface of any frozen v1 field** — its stored property, memberwise parameter and assignment, `CodingKeys` case, decode and encode, and any status-only copy helper that must reproduce the field list verbatim. Not limited to the dual-emit six: a v1 key cannot be renamed at all, whatever its interpretation elsewhere is classified as | permanent, pinned per path+symbol |
+
+The two dispositions divide a frozen field, they do not compete for it. `shipBranch` is the worked
+example: its storage/codec rows in `hydrangea/Sources/HydrangeaProtocol/Sync/WireMessages.swift`
+are `ABI-PERMANENT`, because a v1 wire key is bytes on the wire and renaming it breaks every
+shipped peer; its *interpretation* — the mesh delegate verb, the host bridge method, the node
+delegate forward — stays `MIGRATE`, because that is the part that moves behind `com.nucleic.*`.
+`SessionSummary.withStatus(_:)` is `ABI-PERMANENT` for the same reason: it exists so the transport
+stops open-coding a 38-field copy, and carrying every frozen field by name is the whole point of
+it. `MIGRATE`'s "must be empty" target therefore governs interpretation sites only; the
+`ABI-PERMANENT` codec rows are expected to remain forever and fail if they disappear.
+
+Entries are path+symbol-specific. No directory glob, comment-only occurrence, or new source may be
+added, and `NucleicProjection` itself is never allowlisted. The lint fails on a stale `MIGRATE` or
+`DUAL-EMIT` entry so removal cannot silently become permanent; an `ABI-PERMANENT` entry is instead
+required to remain and fails if it disappears without a protocol-version break. The end state is a
+**non-empty** allowlist containing only `ABI-PERMANENT` rows — the earlier “allowlist becomes
+empty” goal was unreachable and is withdrawn.
+
+Two additional tests make the boundary provable rather than declared: `SyncHostBridge` and
+`HydrangeaHostDelegate` expose no product verb (asserted against the method-name set, so a
+re-added `setSessionAutoShip` fails), and no `hydrangea/Sources` symbol outside the pinned
+`ABI-PERMANENT` set matches the stem list.
+
+Before the gate becomes required, product interpretation now in
+`HydrangeaRemoteProjection/TranscriptProjection.swift` — including the hard-coded Nucleic worker
+tool names at `hydrangea/Sources/HydrangeaRemoteProjection/TranscriptProjection.swift:110–128` —
+moves to `NucleicProjection` or becomes injected generic data. Product-named transfer/lock modes
+become generic shared-trunk/control facts. At the end of the compatibility cycle the separate
+cleanup PR removes the allowlisted legacy spellings and the empty allowlist; it does not weaken the
+scan.
+
+> **Owner decision (2026-09-03) — purity is enforced.** Facets and app-message bodies may contain
+> arbitrary opaque JSON at runtime, but Nucleic product identifiers may not be compiled into
+> Hydrangea source. The allowlist expires with the dual-emit removal follow-up.
+
+> **Design-author decision (2026-09-03) — comments are excluded, literals are not.** Documentation
+> may explain the boundary without breaking CI; a hard-coded product discriminator or namespace in
+> executable SDK source still fails even if it is not a Swift identifier.
+
+### 10.10 `NucleicProjection`: product schemas and fold
+
+Add a cross-platform library target/product named `NucleicProjection`, with sources at
+`Sources/NucleicProjection/` and dependencies **only** on `NucleicProtocol` and
+`HydrangeaProjectionStore`. Declare it alongside the pure `NucleicRemoteProjection` target
+template at `Package.swift:108–138`, outside Darwin-only target arrays. It must never import
+`NucleicCore`, SwiftUI, AppKit/UIKit, GRDB, a backend, git, or filesystem services. The Mac app
+links it. The iOS `NucleicRemote` target adds both `HydrangeaProjectionStore` and
+`NucleicProjection` to its synchronized source/package dependencies and Link Binary With
+Libraries build phase; the existing project currently links only `NucleicProtocol` and
+`NucleicTailnet` (`ios/NucleicRemote/NucleicRemote.xcodeproj/project.pbxproj:96–97,157–158`).
+
+Nucleic reserves two facet namespaces and decodes them with these v1 shapes:
+
+```swift
+public struct NucleicSessionFacet: Sendable, Codable, Equatable {
+    public let version: Int
+    public let orchestra: Bool?
+    public let orchestraBatch: NucleicOrchestraBatchFacet?
+    public let orchestraSequence: NucleicOrchestraSequenceFacet?
+    public let autoShip: Bool?
+    public let routedLevel: Int?
+    public let routedPurpose: String?
+    public let autoShipFailed: Bool?
+    public let autoShipConflict: Bool?
+    public let lastEventWasAutoship: Bool?
+    public let contextSwitchOffer: NucleicContextSwitchOfferFacet?
+    public let projectMisroute: NucleicProjectMisrouteFacet?
+    public let autoshipPRSuggestion: NucleicAutoshipPRSuggestionFacet?
+}
+
+public struct NucleicContextSwitchOfferFacet: Sendable, Codable, Equatable {
+    public let offerID: String
+    public let suggestedProjectID: ProjectID?
+    public let suggestedProjectName: String?
+    public let rationale: String?
+}
+
+public struct NucleicProjectMisrouteFacet: Sendable, Codable, Equatable {
+    public let alertID: String
+    public let suggestedProjectID: ProjectID?
+    public let suggestedProjectName: String?
+    public let rationale: String?
+}
+
+public struct NucleicAutoshipPRSuggestionFacet: Sendable, Codable, Equatable {
+    public let suggestionID: String
+    public let branch: String?
+    public let title: String?
+}
+
+public struct NucleicOrchestraBatchFacet: Sendable, Codable, Equatable {
+    public let id: String
+    public let name: String
+    public let purpose: String?
+}
+
+public struct NucleicOrchestraSequenceFacet: Sendable, Codable, Equatable {
+    public let id: String
+    public let name: String
+    public let purpose: String?
+    public let step: Int
+    public let count: Int
+    public let dependsOnWorkerID: SessionID?
+}
+
+public struct NucleicProjectFacet: Sendable, Codable, Equatable {
+    public let version: Int
+    public let isNucleicControlled: Bool?
+    public let nvrsionActive: Bool?
+    public let nvrsionTrunk: NucleicNvrsionTrunkFacet?
+    public let knowledgeGraphAvailable: Bool?
+    public let buildRun: NucleicBuildRunFacet?
+    public let autoShipBranch: String?
+}
+
+public struct NucleicNvrsionTrunkFacet: Sendable, Codable, Equatable {
+    public let branch: String
+    public let baseBranch: String
+    public let hasPendingChanges: Bool
+    public let integrationFailure: String?
+}
+
+public struct NucleicBuildRunFacet: Sendable, Codable, Equatable {
+    public let buildAvailable: Bool
+    public let runAvailable: Bool
+}
+```
+
+The keys are exactly the property names; `version` is required and is `1` for these schemas. The
+publisher encodes these structs as `JSONValue` at `com.nucleic.session` and
+`com.nucleic.project`. Decoding is **decode-if-present discipline**: an absent namespace produces
+no facet; a malformed required field produces no facet plus a diagnostic; a newer `version`
+decodes known keys and ignores unknown keys rather than rejecting the row; every optional member
+defaults nil. Nested Orchestra placement mirrors the app-owned structures at
+`Sources/NucleicCore/Backend.swift:406–491`. Explicit `orchestra` replaces inference from the
+effort sentinel. `autoShip`, `routedLevel` and `routedPurpose` migrate from the current
+`SessionSummary` fields (`Sources/NucleicProtocol/Sync/WireMessages.swift:740–756`);
+`isNucleicControlled` and `nvrsionActive` migrate from `WireProject`
+(`Sources/NucleicProtocol/Sync/Dashboard.swift:75–84`). The three composer-card facets exist
+because the corresponding commands in §10.11 have no state to act on otherwise: today
+`openContextSwitchOffer`, `openProjectMisroute` and `openAutoshipPRSuggestion` are computed only
+when `openHostID == nil` (`Sources/NucleicCore/AppStore.swift:829–831`, `:940–943`, `:7433–7445`),
+so publishing the command without publishing the card leaves a peer viewer with an action and no
+trigger. Each facet carries the owner-minted id the command echoes back, so a dismissal cannot
+race a newly published card.
+The fold returns facet diagnostics with the host, row key, namespace and failure reason so malformed
+owner payloads remain observable without rejecting unrelated rows.
+
+`NucleicProjection` is a new SwiftPM target and product, so it must be inserted into the hoisted
+`crossPlatformTargets` array (`Package.swift:468+`) and its `.library` into `coreProducts`
+(`Package.swift:294+`) — appending inside the `Package(...)` call is what the hoisting in §10.8
+exists to prevent.
+
+The pure fold API is:
+
+```swift
+public struct NucleicProjectionSessionKey: Hashable, Sendable, Codable {
+    public let hostID: String
+    public let sessionID: SessionID
+}
+
+public struct NucleicProjectionProjectKey: Hashable, Sendable, Codable {
+    public let hostID: String
+    public let projectID: ProjectID
+}
+
+public struct NucleicViewerSessionOverlay: Sendable, Equatable {
+    public let unseenCompletion: Bool
+    public let completionAcknowledgedAt: Date?
+    public let keywords: [String]
+    public let answeredApprovalIDs: Set<ApprovalID>
+}
+
+public struct NucleicViewerOverlays: Sendable, Equatable {
+    public let sessions: [NucleicProjectionSessionKey: NucleicViewerSessionOverlay]
+}
+
+public enum NucleicWorkerRunState: Sendable, Equatable {
+    case queued, running, monitoring, blocked, done, failed
+}
+
+public struct NucleicProjectionEngine: Sendable {
+    public init()
+
+    /// Rows, lineage, liveness and facets. Cheap; folded on every store change.
+    public func fold(
+        store: HydrangeaProjectionSnapshot,
+        overlays: NucleicViewerOverlays
+    ) -> NucleicUIProjection
+
+    /// Detail content for the keys the UI currently has open. Folded separately so a
+    /// list-wide row change does no transcript work (§10.8.1).
+    public func foldContent(
+        _ content: HydrangeaSessionContentSnapshot,
+        row: NucleicSessionRowProjection,
+        overlay: NucleicViewerSessionOverlay?
+    ) -> NucleicSessionContentProjection
+}
+
+public struct NucleicUIProjection: Sendable, Equatable {
+    public let hosts: [NucleicHostProjection]
+    public let projects: [NucleicProjectProjection]
+    public let sessionRows: [NucleicSessionRowProjection]
+    public let workerTrees: [NucleicProjectionSessionKey: NucleicWorkerTreeProjection]
+    public let supervisorRollups: [NucleicProjectionSessionKey: NucleicSupervisorRollup]
+    public let presentedApprovals: [NucleicPresentedApproval]
+    public let openSessions: [NucleicProjectionSessionKey: NucleicOpenSessionProjection]
+}
+```
+
+The named output types are value models, not service handles. `NucleicHostProjection` exposes
+ready/update-required/connectivity. `NucleicProjectProjection` contains the wire project plus its
+decoded project facet and capability-derived affordances. `NucleicSessionRowProjection` contains
+one host-qualified wire row, decoded facet, attention/badge/subtitle state and its project key.
+`NucleicWorkerTreeProjection` emits each sequence or batch group at the position of its first member,
+matching `WorkerPanelGroup.arrange`, while preserving created-time order for ungrouped workers.
+Rollup scope matches `workerSummaries`: a root includes its whole spawn tree, while an intermediate
+node includes only its direct children. `NucleicSupervisorRollup` derives counts/tokens/attention and the
+run states `.queued`, `.running`, `.monitoring`, `.blocked`, `.done`, `.failed` from rows,
+disposition and approvals. Monitoring remains
+`TurnDisposition.waitingBackground`, not queued. `NucleicPresentedApproval` joins a carried tree
+request to its worker and supervisor rows, then removes ids in the viewer overlay's answered set.
+`NucleicOpenSessionProjection` contains all display data and owner-routable affordances for one
+key; it contains no controller or local `Project`. `NucleicSessionContentProjection` is the
+detail-pane half — rendered transcript items, tool summaries, revert epoch, readiness and the
+composer's enablement — and is produced only by `foldContent`, so it is recomputed when that
+session's content changes rather than when any row in the mesh changes.
+
+Viewer-only state is never published by the owner. It is keyed by the full `(hostID, sessionID)`
+key, so a transfer tombstone and a live row cannot share unseen/keyword/approval state. The four
+overlay fields are exactly `unseenCompletion`, `completionAcknowledgedAt`, `keywords`, and
+`answeredApprovalIDs`; fold output is a pure function of store snapshot plus overlays.
+
+> **Owner decision (2026-09-03) — product projection is a separate cross-platform module.**
+> Nucleic owns facet schemas, worker grouping/run-state semantics, supervisor rollups, approval
+> presentation, open-session projection, product commands and viewer overlays. The module depends
+> on protocol plus the Hydrangea store only and is linked by both apps.
+
+> **Design-author decision (2026-09-03) — absent facet is unknown, not false.** Optional booleans
+> preserve the distinction between a legacy dual-emit fallback and an explicit false. During the
+> compatibility cycle the fold reads facet first, legacy field second, then uses the conservative
+> default; after removal it reads facet only.
+
+### 10.11 Nucleic app-command schema and owner router
+
+The envelope namespace is `com.nucleic.command`. Its body is one of these versioned shapes:
+
+```swift
+public struct NucleicAppRequest: Sendable, Codable, Equatable {
+    public let version: Int                 // 1
+    public let requestID: String
+    public let command: NucleicAppCommand
+}
+
+public enum NucleicAppCommand: Sendable, Codable, Equatable {
+    case acknowledgeAutoShipAlarm(session: NucleicProjectionSessionKey)
+    case promoteTrunk(project: NucleicProjectionProjectKey)
+    case promoteSession(session: NucleicProjectionSessionKey)
+    case openPullRequest(session: NucleicProjectionSessionKey)
+    case buildRun(project: NucleicProjectionProjectKey, kind: NucleicBuildRunKind)
+    case autoshipPRSuggestion(
+        session: NucleicProjectionSessionKey,
+        suggestionID: String,
+        action: NucleicAutoshipPRSuggestionAction)
+    case contextSwitch(
+        session: NucleicProjectionSessionKey,
+        offerID: String,
+        action: NucleicContextSwitchAction)
+    case projectMisroute(
+        session: NucleicProjectionSessionKey,
+        alertID: String,
+        action: NucleicProjectMisrouteAction)
+    case note(session: NucleicProjectionSessionKey, text: String, icon: String?)
+    case export(session: NucleicProjectionSessionKey)
+    case diagnosticReport(session: NucleicProjectionSessionKey)
+}
+
+// Each of these commands echoes the owner-minted card ID from its corresponding facet (§10.10);
+// the owner validates that ID against the currently presented card and answers a stale ID with a
+// failed event.
+
+public enum NucleicBuildRunKind: String, Sendable, Codable { case build, run }
+public enum NucleicAutoshipPRSuggestionAction: String, Sendable, Codable {
+    case openPullRequest, dismiss, doNotSuggestAgain
+}
+public enum NucleicContextSwitchAction: String, Sendable, Codable {
+    case accept, dismiss, doNotSuggestAgain
+}
+public enum NucleicProjectMisrouteAction: String, Sendable, Codable {
+    case restartInSuggestedProject, dismiss, doNotSuggestAgain
+}
+
+public struct NucleicAppEvent: Sendable, Codable, Equatable {
+    public let version: Int                 // 1
+    public let requestID: String?
+    public let event: NucleicAppEventKind
+}
+
+public enum NucleicAppEventKind: Sendable, Codable, Equatable {
+    case accepted
+    case completed(message: String?, artifact: NucleicAppArtifact?)
+    case failed(message: String)
+    case projectionInvalidated
+}
+
+public struct NucleicAppArtifact: Sendable, Codable, Equatable {
+    public let artifactID: String           // opaque, owner-minted, single-use
+    public let name: String                 // display only
+    public let kind: String
+    public let byteCount: Int64?
+    public let expiresAt: Date?
+}
+```
+
+Enums use an explicit adjacent-tag representation (`type` plus `payload`), never synthesized enum
+coding, so tags are stable and unknown tags can be rejected as an app-level failed event without
+breaking Hydrangea decode. The event uses the same envelope namespace.
+
+Artifact bytes never ride this envelope, but a name alone is not a retrieval mechanism: `export`
+and `diagnosticReport` exist precisely to hand the operator a file, and a viewer that receives only
+`name` and `kind` has nothing to open. So `artifactID` is an opaque owner-minted handle, and the
+app-command layer defines exactly one authenticated retrieval path for it — a chunked fetch on the
+same authenticated connection that issued the request, addressed by `artifactID`, authorized by the
+same scope as the originating command, resolvable only by the owner that minted it, and single-use
+with an owner-side expiry. It is not a filesystem path and not a URL the viewer constructs. Until
+that path is implemented, `export` and `diagnosticReport` are an **explicit owner-only exception**
+recorded in `docs/UI_PARITY_AUDIT.md`, rendered on a peer as disabled with the owning Mac named —
+they are not shipped as a command that reports `completed` and delivers nothing.
+
+Layer 3 exposes one router to the app. The router is addressed by a destination, not by a session
+key, because three of the commands above act on a project and one acts on the host:
+
+```swift
+public enum NucleicOwnerCommand: Sendable, Equatable {
+    case generic(NucleicGenericSessionCommand)
+    case app(NucleicAppCommand)
+}
+
+public enum NucleicCommandDestination: Sendable, Equatable, Hashable {
+    case host(hostID: String)
+    case project(NucleicProjectionProjectKey)
+    case session(NucleicProjectionSessionKey)
+
+    public var hostID: String { get }
+}
+
+public protocol NucleicOwnerRouting: Sendable {
+    func route(
+        _ command: NucleicOwnerCommand,
+        to destination: NucleicCommandDestination
+    ) async throws
+}
+```
+
+> **Design-author correction (2026-09-03) — the router takes a destination, not a session key.**
+> The earlier `route(_:to: NucleicProjectionSessionKey)` could not express `promoteTrunk` or
+> `buildRun`, which carry a `NucleicProjectionProjectKey`; calling them would have required
+> inventing a placeholder session id, which is exactly the nullable-ownership pattern §10.1
+> forbids. `NucleicCommandDestination` also gives every command a well-defined `hostID` for the
+> capability check, including future host-scoped commands with neither key. Generic session verbs
+> are still rejected at compile time by their payload type, and the router asserts that the
+> command's own payload key equals `destination`.
+
+The router verifies that command payload keys agree with the destination. For the local host it invokes the
+same owner bridge methods `ConnectionHandler` would invoke; for a peer it emits the matching typed
+`ClientMsg` or `appRequest`. It owns capability checks, request correlation, optimistic state and
+error text. The UI never branches on transport/origin. This generalizes the proven
+`sendToOpenSessionOwner` seam at `Sources/NucleicCore/AppStore.swift:13277–13302` rather than
+duplicating it per control.
+
+> **Owner decision (2026-09-03) — one owner router.** Local commands are in-process bridge calls;
+> peer commands use the wire. Both enter through the same host-qualified API, and UI actions do not
+> know which route was selected.
+
+> **Design-author decision (2026-09-03) — correlated events, not a generic response union.**
+> `requestID` lives inside the Nucleic body because Hydrangea must not prescribe app RPC semantics.
+> `accepted/completed/failed` gives cards and artifact-producing actions a stable product result;
+> `projectionInvalidated` asks clients to await/fetch ordinary projection state instead of
+> duplicating rows in app events.
+
+### 10.12 Mac publication, dual emit and UI enforcement
+
+The owner publishes every local project/session by constructing `WireProject` and
+`SessionSummary`, including Nucleic facets, then feeding the encoded/decoded DTOs to the local
+`HydrangeaProjectionStore` under the Mac's real host id. Peer `sessionList`, `sessionUpdated`,
+dashboard and presence events enter the same store. There is no shortcut that initializes a
+different local row type. Worker lifecycle transitions — spawn, queued, turn start, approval,
+monitoring, resume, completion, failure and cancellation — publish a summary update after the
+single owner mutation; §5.1's monitoring semantics remain authoritative and §5.2 specifies their
+projection publication.
+
+For exactly one shipped release cycle, the owner writes the new facets **and** the migrated legacy
+fields: session `autoShip`, `routedLevel`, `routedPurpose`; project `isNucleicControlled`,
+`nvrsionActive`; and the legacy Orchestra effort/catalog sentinel. The new facet is authoritative.
+New viewers read facet first and fall back to legacy only when the namespace/member is absent. Old
+viewers see legacy. The explicit `orchestra` facet is always authored for a capable host, even
+false, so no new viewer infers the sentinel. Auto-ship alarm/placement fields new to facets have no
+legacy wire twin.
+
+The clock is release-based, not date-based. Phase 6 ships the dual form. After that release has
+completed its supported upgrade window, a separate follow-up PR stops *authoring* the legacy fields
+and stops *reading* them for UI semantics. It is not folded into the long-lived implementation PR
+and does not happen early because telemetry “looks quiet.”
+
+> **Design-author correction (2026-09-03) — cleanup stops writing, it does not delete the shim.**
+> An earlier draft said the follow-up PR removes “legacy encode/decode, fixtures, model fields and
+> the purity allowlist.” That contradicts the frozen-corpus promise this same design rests on:
+> §7 and `fixtures/protocol-abi/README.md` pin v1 vectors as permanently frozen exact bytes, and
+> `autoShip`, `routedLevel`, `routedPurpose`, `isNucleicControlled` and `nvrsionActive` are
+> non-optional stored properties that v1 always encodes
+> (`Sources/NucleicProtocol/Sync/WireMessages.swift:740–756`,
+> `Sources/NucleicProtocol/Sync/Dashboard.swift:75–84`). Deleting the properties changes v1 bytes,
+> which is exactly the break the corpus exists to prevent. So the three artifacts are separated:
+>
+> | Artifact | Phase 7 action |
+> | --- | --- |
+> | v1 coding keys, decode paths, encoders, defaulted property storage | **retained indefinitely**; removed only by a deliberate protocol-version break that retires v1 |
+> | v1 golden fixtures for those messages | **retained indefinitely**; they are the frozen corpus |
+> | owner authoring of the legacy values, and viewer fallback that reads them | removed in Phase 7 — the owner writes the facet only, the fold reads the facet only |
+>
+> The properties survive as compatibility shims carrying a fixed conservative default (the same
+> value a v1 host would have sent for a session with no product opinion), so v1 output stays
+> byte-identical while nothing in the product consults them. The purity gate therefore keeps a
+> narrow, permanent `ABI-PERMANENT` class for exactly those path+symbol pairs (§10.9); its
+> `MIGRATE` and `DUAL-EMIT` classes are what must be empty.
+
+Layer 4 receives no local-only `AppStore` collections or controller/project lookup. Make those
+members internal to `NucleicCore` or expose them only to owner adapters, so importing
+`NucleicProjection` is the UI's only projection path. Add a CI lint over `Sources/NucleicApp`
+rejecting `openHostID`, `hostID == nil`, `isRemote`, and `isRemoteProject` outside the checked-in
+PRODUCT allowlist in `docs/UI_PARITY_AUDIT.md`. Capability and owner-router decisions use projected
+affordances/keys, not raw origin tests. The mesh-wide lock-ledger fold at
+`Sources/NucleicCore/AppStore.swift:10451–10487` becomes the source for projected
+`deadlockedSessions` and `sessionsWaitingForAccess`; local `LockManager` sets are not UI input.
+
+Mesh dispatch and transfer target selection are gated on the same two-part readiness as the
+projection itself (§10.7), not on connectivity alone. `transferDestinations()`
+(`Sources/NucleicCore/AppStore.swift:20055–20061`) and `meshDispatchPossible(for:)`
+(`:21442–21455`) filter peers to those advertising both `WireCapabilities.canServeUnifiedProjection`
+and the `com.nucleic.projection` facet at a version this build understands. A peer that is reachable
+but not projection-ready is shown in the update-required state rather than offered as a destination,
+so a dispatch cannot land on a host whose replies the viewer could not fold.
+
+> **Owner decision (2026-09-03) — one-release dual emit, then a separate cleanup.** The
+> compatibility fields are authored for one release cycle, while the facet is immediately
+> authoritative. Retiring their *authoring and reading* is a follow-up PR after the single
+> long-lived implementation PR; their wire representation is permanent.
+
+> **Owner decision (2026-09-03) — origin branches are mechanically policed.** Local-only core
+> members become inaccessible to the UI module, and CI rejects host-vs-remote conditionals outside
+> the curated PRODUCT allowlist.
+
+### 10.13 Platform switches and verification
+
+Every closed enum addition must update both convergent trees and every platform switch. The
+implementation checklist is deliberately exhaustive:
+
+1. `SessionStatus`: transition helpers, `isTerminal`, `hasTurnInFlight`, display names, Mac theme
+   and labels, worker-state fold, iOS status label/attention sort, Live Activity mapping,
+   persistence fallback and diagnostics.
+2. `ClientMsg`: enum, `MessageEnvelope` encoder/decoder, `ProtocolJSON` tag, `EnvelopeKey`,
+   `ConnectionHandler`, `SyncClient` event/command surfaces, smoke fixtures and all test fake
+   bridges in monorepo and package twins.
+3. `HostMsg`: enum, both codecs/tag maps, `SyncClient.Event`, its message loop, `PeerClient`, iOS
+   `HostConnection`, iOS store/event reducer, demo-host switches and test fakes.
+4. Capabilities: properties, initializer defaults, coding keys, explicit decode/encode,
+   host/client construction overlays, MeshPeer/PeerPresence copy paths, iOS models, C ABI only if
+   exposed, and hello/welcome fixtures in v1/v2 and both trees.
+5. Descriptor fields and tree approvals: initializers, coding keys/decoders, summary publishers,
+   change comparison, store reducer, iOS cache, transfer/copy constructors and fixture pins. All
+   **three** lineage fields — `workerParentSessionID`, `workerRootSessionID` and
+   `dependencyParentSessionID` — are separate switch/copy obligations; a copy path that carries two
+   of the three silently merges the worker tree with the dependency tree (§10.2).
+6. The content store: `HydrangeaSessionContentStore` reducers for snapshot/append/tool-summary/
+   revert/close, its eviction policy, the `foldContent` seam, and both convergent twins (§10.8.1).
+7. Owner-side approval resolution: the owner-only resolver and the viewer router are distinct
+   entry points (§10.5); a new approval kind must be added to both, and a test must show the
+   resolver never consults `openHostID`.
+
+Linux verification owns HydrangeaProtocol codec/ABI tests, store actor tests, tree/cycle/orphan
+tests, capability defaults, schema opacity/purity lint, convergence, and pure NucleicProjection
+fold tests. Darwin verification owns owner publication, app-message delegate/router,
+SessionController verb behavior, mesh lock fold, the Mac app module boundary and SwiftUI snapshot/
+interaction tests. iOS verification owns target linking, every enum switch, multi-host reducer,
+Workers navigation, descendant approval response, update-required state, background/reconnect and
+simulator UI snapshots. Phase 0 runs none of these builds.
+
+Two integration gates are mandatory:
+
+- **Two-store loopback end to end.** One owner bridge publishes the same summaries/facets through
+  the wire codec to Store A as local loopback and Store B as a peer. After canonical host-id
+  substitution appropriate to each viewer, `NucleicProjectionEngine.fold` produces equal project,
+  session, worker, approval and affordance projections. Commands from each viewer reach the same
+  owner implementation through different router legs and produce equal subsequent projections.
+- **Snapshot/incremental equivalence.** For every generated sequence of session/dashboard/list,
+  update, approval request/resolution, disconnect/reconnect and facet-only changes, folding a fresh
+  wholesale snapshot equals folding the same final state reached incrementally. Run with events
+  permuted within protocol-legal ordering and with duplicate deliveries.
+
+Additional required tests cover: nil-field v1 byte identity; explicit hello/welcome fixture diffs;
+queued down-conversion to old clients; each verb withheld independently; app body round-trip with
+unknown nested JSON; tree-approval snapshot/live parity and first-responder resolution; facet-only
+revision increments; stale-generation rejection; host-qualified id collisions; hard-block rows;
+facet-first legacy fallback; the UI lint allowlist; and purity allowlist expiry.
+
+> **Owner decision (2026-09-03) — iOS consumes the projection.** iOS links both cross-platform
+> modules, feeds the store from `HostConnection`, hides worker sessions from the ordinary list,
+> renders supervisor rollups and worker approvals, adds a Workers screen, and shows the same
+> per-host update notice as Mac.
+
+### 10.14 Ordered implementation sequence
+
+This is one long-lived branch and one PR through Phase 6. Do not land an intermediate phase that
+makes local sessions use a different model again.
+
+| Phase | Work | Acceptance |
+| --- | --- | --- |
+| **1 — generic protocol + store** | Add the three lineage fields, `.queued`, verbs/capabilities, tree approvals, opaque facets/envelopes, delegate slot, and both twins of `HydrangeaProjectionStore` **and** `HydrangeaSessionContentStore`. Generate the classified purity baseline. | Linux protocol/store suites pass; v1 nil fixtures are byte-identical; the intended hello/welcome diffs, **48 new** discriminator vectors (12 changed) and 8 queued-summary variants are reviewed; convergence, `Package.swift` array placement and queued down-conversion pass; a 20 000-event content-store append is proportional to the batch, not the transcript; the purity baseline has no unclassified hit. |
+| **2 — Nucleic projection** | Add cross-platform `NucleicProjection`, v1 facet/command schemas, `fold`/`foldContent` and viewer overlays. Move existing product transcript interpretation needed by the purity gate. | Linux fold tests cover all worker states/grouping, approvals, malformed/newer facets, the three card facets and host-id collisions; snapshot/incremental equivalence passes; a row-only change performs zero transcript work; dependency audit proves no `NucleicCore`/UI import. |
+| **3 — owner publication + routing** | Mac authors facets, implements app-message delegate and four generic verbs, splits the owner-only approval resolver from the viewer router, re-derives locks from the mesh ledger, introduces the destination-addressed router, and feeds local loopback plus peer events to both stores. Begin dual emit. | Darwin owner/router tests pass; two-store loopback E2E passes; local and peer command legs hit the same owner semantics; project- and session-destination commands both route; the resolver never reads `openHostID` and preserves the authenticated responder label; the purity `MIGRATE` class is empty. |
+| **4 — macOS cutover** | Convert sidebar, project/session detail, Workers/Orchestra panels, composer cards, menus and sheets to `NucleicProjection`; delete origin guards and hide local-only core state from `NucleicApp`. | The 162-site checklist has no open DRIFT/IMPLICIT DRIFT; UI lint passes; peer workers are nested and excluded from top-level rows; remote supervisor shows WorkersWorkingBar and descendant approvals; steady-state detail-pane cadence is no worse than the pre-migration baseline; PRODUCT/physical exceptions match the audited allowlist only. |
+| **5 — iOS cutover** | Link both modules, replace the switch-active remote model with the host-qualified store, add Workers, rollups/worker approvals and hard-block notice. | iOS builds and simulator snapshots pass; all exhaustive switches compile; workers are hidden from ordinary sessions; a worker approval can be answered from its supervisor; mixed connected hosts remain independent. |
+| **6 — fleet/mixed-version gate** | Exercise old/new Mac and iOS pairs, reconnect races, capability withholding, two-part readiness, update-required UX, lints and all cross-platform integration tests. Ship the one long-lived PR with dual emit. | Old clients never receive `.queued` or new verbs; a capable and an incapable client on one host are served correctly at the same time; a peer advertising only one half of readiness is update-required and is offered by neither `transferDestinations()` nor `meshDispatchPossible(for:)`; old hosts contribute exactly one update row; Linux, Darwin and iOS suites plus convergence, purity and UI lints are green. |
+| **7 — one-release cleanup (separate PR)** | After one full supported release cycle, stop authoring the migrated legacy fields/sentinels and stop reading them in the fold. Retain their v1 encode/decode, defaulted storage and golden fixtures permanently. | Supported-version release gate is approved; facet-only new↔new and explicit update-required new↔old tests pass; the purity `DUAL-EMIT` class is empty while the pinned `ABI-PERMANENT` class is intact; v1 golden fixtures are still byte-identical; no UI or fold path reads a retired product field. |
+
+The migration does not broaden physical access. Opening a worktree in Terminal or Finder, copying
+its owner-local path, and configuring/opening an Obsidian vault are disabled for a peer-owned
+project and name the owning Mac. Their path values may be displayed/relativized as projection data,
+but the viewer must not pretend its filesystem can open them. These are the only parity exceptions
+whose limitation is physical ownership rather than capability/scope/product policy; the exact
+sites are tracked in `docs/UI_PARITY_AUDIT.md`.
+
+> **Owner decision (2026-09-03) — explicit physical-owner exception.** Remote filesystem actions
+> render a disabled explanation naming the owner. They are not hidden, silently no-op, or routed to
+> the viewer's filesystem.
+
+> **Owner decision (2026-09-03) — delivery shape.** Phases 1–6 live on one long-lived branch and
+> ship as a single PR. Phase 7 is a separate follow-up after one release cycle.
+
+### 10.15 Deferred review notes
+
+The 2026-09-03 adversarial review of this section raised eleven findings, all rated BLOCKER, HIGH
+or MEDIUM. Every one was re-verified against this worktree and applied in place above; none was
+rated LOW, so nothing was deferred on the grounds of being non-local or ambiguous. Two follow-on
+items are recorded here because they are real work that this section deliberately does not
+specify, rather than corrections it declined:
+
+- **The artifact fetch wire shape is named but not drawn.** §10.11 fixes the requirement — an
+  opaque `artifactID` retrieved over the same authenticated connection, owner-resolvable, single-
+  use, expiring — and fixes the fallback if it is not built (export/diagnostic report becomes an
+  explicit owner-only parity exception). The framing, chunk size and backpressure rules belong with
+  the transfer surface in `docs/MESH_TRANSFER.md` and are settled when Phase 3 lands, not here.
+- **The purity baseline is generated, not transcribed.** §10.9 fixes the classification scheme and
+  the disposition each class carries, but the concrete path+symbol rows are the output of running
+  the scan in Phase 1. Writing today's guess at that list into the design would create a second
+  source of truth that drifts against `hydrangea/Sources` on the first unrelated commit.
+
+### 10.16 Review findings rejected
+
+None. All eleven findings were checked against the cited code before being applied, and each
+citation held:
+
+| # | Claim spot-checked | Verified at |
+| --- | --- | --- |
+| 1 | worktree ancestry and spawn ancestry are distinct fields | `Sources/NucleicCore/Session.swift:70–87`, `Sources/NucleicCore/AppStore.swift:11379–11395` |
+| 2 | host sends approvals only for an exact subscription; `snapshot` takes no capability | `Sources/NucleicCore/Sync/ConnectionHandler.swift:1078`, `:483`, `Sources/NucleicCore/Sync/SyncHostBridge.swift:40` |
+| 3 | `respondToApproval` consults viewer state before local ownership | `Sources/NucleicCore/AppStore.swift:20975` |
+| 4 | the row store holds no transcript/readiness/tally; cards are local-only | `Sources/NucleicCore/AppStore.swift:898–909`, `:16032–16045`, `:829–831` |
+| 5 | transfer and dispatch gate on connectivity, not projection readiness | `Sources/NucleicCore/AppStore.swift:20055–20061`, `:21442–21455` |
+| 6 | v1 corpus is permanently frozen; the migrated fields are non-optional | `fixtures/protocol-abi/README.md:9`, `Sources/NucleicProtocol/Sync/WireMessages.swift:751` |
+| 7 | product vocabulary already exists in executable Hydrangea source | `hydrangea/Sources/HydrangeaProtocol/Sync/MessageEnvelope.swift:60–61`, `hydrangea/Sources/HydrangeaMesh/SyncHostBridge.swift:92–94` |
+| 8 | Build/Run is project-scoped; export returns contents the viewer writes | `Sources/NucleicApp/ProjectView.swift:95`, `Sources/NucleicApp/SessionDetailView.swift:4393` |
+| 9 | one shared broadcast, forwarded unchanged; `send` applies only the dialect | `Sources/NucleicCore/AppStore.swift:15501`, `Sources/NucleicCore/Sync/ConnectionHandler.swift:1082`, `:1261` |
+| 10 | one fixture pair per discriminator tag; v1 Hello pins `clientCaps == nil` | `Tests/NucleicProtocolTests/ProtocolABIFixtureTests.swift:68`, `:248` |
+| 11 | the convergence manifest is executable Python, not JSON | `tools/hydrangea-convergence/check.py:333`, `:386`, `:1564` |

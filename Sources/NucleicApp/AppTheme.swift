@@ -606,7 +606,7 @@ struct AppPalette: Equatable {
         if status == .awaitingInput, disposition == .waitingBackground { return active }
         switch status {
         case .idle, .provisioning: return neutral
-        case .running: return active
+        case .queued, .running: return active
         case .awaitingApproval: return attention   // urgent: blocked on your decision
         case .awaitingInput: return accent         // calm "ready for you" — matches the theme
         case .finished: return success

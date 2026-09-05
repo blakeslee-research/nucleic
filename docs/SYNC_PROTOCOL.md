@@ -406,7 +406,12 @@ enum ClientMsg: Codable {
     case unsubscribe(SessionID)
     case approvalRespond(ApprovalID, Decision)
     case sendInput(SessionID, AgentInput)   // scope ≥ approve; queued per backend rules
-    case interrupt(SessionID)               // scope ≥ control
+    case interrupt(SessionID, reason: String?) // scope ≥ control; nil preserves old bytes
+    case skipToolCall(SessionID, toolCallID: String) // each new verb has its own capability
+    case revert(SessionID, toSeq: UInt64)
+    case stopBackgroundWatches(SessionID)
+    case releaseLocks(SessionID)
+    case appRequest(namespace: String, body: JSONValue)
     case fetchDiff(SessionID)               // full worktree patch on demand (read-only; gate
                                             // on WireCapabilities.canFetchDiff)
     case ping
@@ -424,6 +429,15 @@ struct Subscribe: Codable {
 enum Verbosity: String, Codable { case statusOnly, coalesced, full }
 ```
 
+`skipToolCall`, `revert`, `stopBackgroundWatches`, and `releaseLocks` are independently gated by
+`canSkipToolCall`, `canRevertSession`, `canStopBackgroundWatches`, and `canReleaseLocks`.
+`appRequest` is gated by `canRouteAppMessages`, requires control scope, and carries an opaque
+lenient `JSONValue`; Hydrangea validates only the reverse-DNS namespace and frame limits before
+forwarding it to the optional app delegate. The corresponding `HostMsg.appEvent(namespace:body:)`
+is likewise opaque. An old host throws on an unknown client tag, so a client never sends any of
+these cases without its bit (`ClientMsg` is strict today at
+`Sources/NucleicProtocol/Sync/MessageEnvelope.swift:5–264`).
+
 ### 5.2 Host → Client (core subset)
 
 ```swift
@@ -435,6 +449,7 @@ enum HostMsg: Codable {
     case approvalRequested(ApprovalRequest) // pushed to all subscribers
     case approvalResolved(ApprovalResolved) // dismiss on other clients (first wins)
     case sessionUpdated(SessionSummary)     // status/diff-stat changes
+    case appEvent(namespace: String, body: JSONValue)
     case sessionDiff(WireSessionDiff)       // fetchDiff's answer: files + capped unified patch
     case error(WireError)
     case pong
@@ -447,6 +462,10 @@ enum HostMsg: Codable {
 // after a session is deleted (a deletion has no per-session "updated" shape). Clients treat
 // any `sessionList` as a wholesale replacement of their mirrored list — the same handling
 // they already do on connect — so a removed row disappears without waiting for a reconnect.
+// `sessionUpdated` is an upsert into that same host-qualified list. It never removes another row.
+// A reconnect begins a new host epoch: discard pre-disconnect rows, wait for the fresh list, then
+// apply updates from that connection. The projection store owns a monotonic local revision for
+// each accepted replacement/upsert; it does not compare revisions from different connections.
 
 // The dashboard snapshot also rides account-level projections for the phone's home
 // surfaces: `usage` (subscription quota windows — the Mac's gauges) and `statusFeeds`
@@ -457,26 +476,49 @@ struct SessionSummary: Codable {
     let sessionID: SessionID
     let projectName: String
     let backend: BackendID
-    let status: SessionStatus          // idle/running/awaitingApproval/awaitingInput/finished/error
+    let status: SessionStatus          // idle/queued/provisioning/running/awaiting…/terminal
     let title: String
     let branch: String
     let lastSeq: UInt64
     let diffStat: DiffStat?            // +added / −removed / files
     let updatedAt: Date
+    let workerParentSessionID: SessionID?   // direct spawn parent (Orchestra ancestry)
+    let workerRootSessionID: SessionID?     // denormalized spawn root for partial mirrors
+    let dependencyParentSessionID: SessionID? // worktree/lock ancestry (LOCKING §5); distinct
+    let worktreePath: String?          // path on the owning host
+    let createdAt: Date?
+    let parentRef: String?
+    let appFacets: [String: JSONValue]? // reverse-DNS keys; opaque to Hydrangea
 }
 
 struct SessionSnapshot: Codable {
     let summary: SessionSummary
     let recentEvents: [AgentEvent]     // tail window, oldest→newest
     let pendingApprovals: [ApprovalRequest]
+    let treePendingApprovals: [ApprovalRequest]? // subscribed row + descendants, capability-gated
     let cursor: UInt64                 // client continues from here
 }
 ```
 
+`WireProject` adds optional `rootPath` and the same optional `appFacets`; `MeshPeer`/peer presence
+adds the facet carrier as well. Nil maps are omitted, and Hydrangea carries and compares their
+values without interpreting keys. A facet namespace is a lower-case reverse-DNS name such as
+`com.nucleic.session`; unknown namespaces and unknown keys remain preserved.
+
+`SessionStatus.queued` means prepared but parked on a host concurrency slot. It is current
+liveness, not how the preceding turn ended, so it does not belong in the presentation-only
+`TurnDisposition` (`Sources/NucleicProtocol/CoreIdentifiers.swift:256–318`). Because deployed
+clients strictly decode that enum — a hazard already recorded at
+`Sources/NucleicCore/Session.swift:163` — the host emits `.queued` only to a client advertising
+`WireClientCapabilities.canServeUnifiedProjection`; otherwise it emits `.running`.
+
 ### 5.3 Catch-up & history
 
 - **Cold subscribe** (`sinceSeq == nil`): host returns a `snapshot` — current status, pending
-  approvals, and the last *N* events — not the whole transcript (which can be huge).
+  approvals, and the last *N* events — not the whole transcript (which can be huge). When both
+  ends advertise `canServeTreeApprovals`, `treePendingApprovals` contains unresolved requests for
+  the subscribed session and every descendant in the current session list, ordered by
+  `(createdAt, id)`; legacy `pendingApprovals` remains the subscribed session's own requests.
 - **Full-transcript sync** (`fetchTranscript(sessionID, afterSeq)` → `transcriptChunk`* →
   `transcriptFetchComplete` | `transcriptUnavailable`): a device pulls a session's *entire*
   transcript after a seq cursor (`afterSeq == 0` = whole history, with the header), streamed as
@@ -506,6 +548,38 @@ struct SessionSnapshot: Codable {
 ### 5.4 Approvals across multiple clients (first-responder-wins)
 
 The host broadcasts `approvalRequested` to every subscriber of that session (and the Mac UI).
+With `canServeTreeApprovals`, it also sends the request to a subscriber of any ancestor. The
+ancestor match is made **on the host**, over the worker graph
+(`workerParentSessionID`/`workerRootSessionID`), not on the client: today `ConnectionHandler`
+sends an approval only for an exact subscription
+(`Sources/NucleicCore/Sync/ConnectionHandler.swift:1078`), so a client-side filter cannot recover
+a frame that was never sent. The host bridge gains a descendant predicate, and cold subscribes
+pass the negotiated tree support into `snapshot` — which today takes no capability argument
+(`Sources/NucleicCore/Sync/SyncHostBridge.swift:40`) and returns only that session's approvals
+(`Sources/NucleicCore/AppStore.swift:20498`). One frame is sent per connection when any of its
+subscriptions matches, then upserted into every matching local bucket. The full
+request must be carried: viewers can derive worker counts and supervisor rollups from session rows,
+but a count cannot render or answer an approval. The answer remains
+`approvalRespond(request.id, decision)` and is routed by the request's existing
+`ApprovalRequest.sessionID` (`Sources/NucleicProtocol/Approval.swift:28–59`), so no supervisor ID
+is substituted. `approvalResolved` continues to fan out by approval ID and retires the matching
+tree item.
+
+The generic projection store keys this transient source state by `(hostID, subscribedSessionID)`:
+a snapshot replaces that subscription's request set, a live request upserts into every ancestor
+subscription that received it, and a resolution removes the id from every set on that host.
+Layer 2 deduplicates an approval visible through multiple open ancestors before deriving its
+presented form. Disconnect clears the sets with the rest of that host's projection; viewer-only
+answered ids remain a separate host-qualified overlay.
+
+An inbound `approvalRespond` is resolved by an **owner-only** path that never consults this Mac's
+viewer state. The existing `AppStore.respondToApproval` forwards to a peer when a peer-owned chat
+happens to be open (`Sources/NucleicCore/AppStore.swift:20975`), which would relay a remote
+answer to a third Mac and attribute it to the intermediate device. `ConnectionHandler` therefore
+calls a resolver that searches only locally owned pending approvals by id, preserves the
+authenticated responder label, and throws `.alreadyResolved` when the id is absent. Peer
+forwarding stays in the UI owner router, where it acts for this Mac's own user.
+
 The **first** valid `approvalRespond` the host accepts wins; it forwards the `Decision` to the
 backend (BACKEND_PROTOCOL §4) and broadcasts `approvalResolved` so other clients dismiss the
 prompt. Late responses get `error(.alreadyResolved)`. `decidedBy` on `ApprovalResolved`
@@ -596,6 +670,31 @@ enum Code: String, Codable {
   with v1.)
 - Messages decode leniently; unknown enum cases/fields are ignored (forward-compatible), so a
   newer host can add `HostMsg` cases without breaking older clients.
+- The preceding sentence is directional: `HostMsg` has an `.unknown` fallback, but unknown
+  `ClientMsg` tags currently throw. Every new client verb therefore has a separately advertised
+  host capability and is never sent speculatively. Optional fields default absent; boolean
+  capabilities decode absent as `false` and encode explicitly, so adding a bit intentionally
+  changes the `hello`/`welcome` ABI fixtures.
+- `canServeUnifiedProjection` covers the generic lineage/root/path/liveness core plus opaque
+  facets. It appears in both `WireCapabilities` and `WireClientCapabilities`: the host bit tells a
+  renderer whether to admit that host at all, while the client bit prevents strict older clients
+  from receiving `.queued`. A connected host without the host bit contributes no project/session
+  rows and renders one update-required row.
+- Readiness is **two-part**. The generic bit above promises only the Hydrangea contract; it does
+  not promise that the host authors any Nucleic facet, so a host advertising it alone would emit
+  rows whose product fields are unknown once dual emit ends — the partial modern row the hard
+  block exists to prevent. The product half is a `com.nucleic.projection` entry in the peer's
+  `appFacets`, carrying `{ "version": 1, "sessionFacet": 1, "projectFacet": 1 }`. Nucleic rows are
+  admitted only when both halves are present at understood versions; either half alone resolves to
+  the update-required row. The same pair gates transfer destinations and mesh dispatch candidates
+  (`Sources/NucleicCore/AppStore.swift:20055–20061`, `:21442–21455`), so a session cannot be moved
+  to a host whose rows the viewer would then refuse to render.
+- The client bit is enforced by a **connection-local outbound mapper**, not by the broadcast
+  producer. `AppStore` emits one shared `sessionUpdated` (`:15501`) that each connection forwards
+  unchanged (`Sources/NucleicCore/Sync/ConnectionHandler.swift:1082`), and `send` applies only the
+  wire dialect (`:1261`). The negotiated bit is stored at handshake beside `grantedScope`, and a
+  single down-conversion runs immediately before sealing on all three carriers that can contain a
+  summary: `sessionList`, `snapshot.summary` and `sessionUpdated`.
 
 ## 10. Open questions
 

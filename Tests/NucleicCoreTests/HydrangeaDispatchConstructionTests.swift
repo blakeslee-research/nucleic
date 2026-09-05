@@ -104,9 +104,7 @@ struct HydrangeaDispatchConstructionTests {
     @Test("Both scheduler timers live in the node")
     func nodeOwnsPresenceAndRebalanceTimers() async throws {
         let runtime = AppHydrangeaNodeRuntime()
-        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
-            runtime.replaceDependencies(appStore: store, live: live)
-        }
+        runtime.installOverride()
         defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
         let fixture = try await AppStoreHydrangeaFixture()
         defer { fixture.cleanup() }

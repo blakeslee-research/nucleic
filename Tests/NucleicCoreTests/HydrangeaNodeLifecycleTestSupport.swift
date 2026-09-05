@@ -33,6 +33,10 @@ struct AppStoreHydrangeaFixture {
                 events.emit(.runFinished(RunFinished(outcome: .completed)))
             }
         }
+        // Bind this store to whichever probe is installed right now. The node-dependency override is
+        // one process-global consulted on every construction, so a probe must serve only the stores
+        // its own test created — see `AppHydrangeaNodeRuntime.installedProbe`.
+        AppHydrangeaNodeRuntime.installedProbe?.bind(self.store)
     }
 
     func seedRemoteArtifacts(deviceID: String) async throws -> SessionID {
@@ -697,6 +701,12 @@ final class AppNodeDurabilityRuntime: HydrangeaDurabilityRuntime, @unchecked Sen
     private func endProducing() { producingOperations -= 1 }
 }
 
+/// A weakly-held `AppStore`, so a probe's binding list neither keeps a finished test's store alive
+/// nor lets a recycled `ObjectIdentifier` make a new store look bound.
+struct WeakAppStoreRef {
+    weak var store: AppStore?
+}
+
 final class AppHydrangeaNodeRuntime: @unchecked Sendable {
     let identity = DeviceIdentity()
     let replacementIdentity = DeviceIdentity()
@@ -719,6 +729,7 @@ final class AppHydrangeaNodeRuntime: @unchecked Sendable {
     private var durabilityFactoryMakes = 0
     private var identityWasReset = false
     private let lanSucceeds: Bool
+    private var boundStores: [WeakAppStoreRef] = []
 
     init(
         durabilityTickGate: AppNodeSuspensionGate? = nil,
@@ -736,11 +747,63 @@ final class AppHydrangeaNodeRuntime: @unchecked Sendable {
             mode: lanSucceeds ? .succeeds : .fails("port unavailable"))
     }
 
+    // MARK: Store binding
+    //
+    // `AppStore.hydrangeaNodeServerDependenciesOverride` is one process-global closure consulted on
+    // EVERY `hydrangeaNodeForStart`, including the ones a concurrently running, *untraited* suite
+    // makes — AppStoreTests alone builds a great many stores and starts sync servers on them. While
+    // a probe was installed, `replaceDependencies` rewrote those foreign stores' dependencies too
+    // and, worse, overwrote its own captured `host`/`bridge`/`durability` with the foreign node's,
+    // so the installing test then read a clock and a durability runtime that belonged to somebody
+    // else's node. That is what left `HydrangeaDispatchConstructionTests`'s "Both scheduler timers
+    // live in the node" failing in a full parallel bundle while passing alone.
+    //
+    // The probe therefore serves only the stores bound to it and hands every other store the live
+    // dependencies untouched. Binding is by object identity through a weak reference, so a released
+    // store can never be impersonated by a later allocation reusing its address.
+
+    /// The probe whose closure currently occupies `AppStore.hydrangeaNodeServerDependenciesOverride`
+    /// via `installOverride()`. `AppStoreHydrangeaFixture` consults this when it creates a store, so
+    /// the fixtures a test builds while its probe is installed — and only those — get bound to it.
+    /// The `.serializedHydrangeaNodeOverride` trait clears it alongside the override itself.
+    @MainActor private(set) static weak var installedProbe: AppHydrangeaNodeRuntime?
+
+    /// Install this probe as the process-wide override. Prefer this over assigning the closure by
+    /// hand: a hand-rolled closure that forwards *every* store into `replaceDependencies` is exactly
+    /// the unbound shape this seam exists to prevent.
+    @MainActor
+    func installOverride() {
+        AppHydrangeaNodeRuntime.installedProbe = self
+        AppStore.hydrangeaNodeServerDependenciesOverride = { [self] store, live in
+            replaceDependencies(appStore: store, live: live)
+        }
+    }
+
+    /// Forget the installed probe. Called by the trait when a test ends, so a probe that outlives
+    /// its test cannot adopt a store some later suite creates.
+    @MainActor
+    static func clearInstalledProbe() { installedProbe = nil }
+
+    /// Serve `store` from this probe. Fixtures bind themselves; a test that builds an `AppStore`
+    /// directly and wants the probe applied to it calls this.
+    @MainActor
+    func bind(_ store: AppStore) {
+        lock.withLock { boundStores.append(WeakAppStoreRef(store: store)) }
+    }
+
+    @MainActor
+    func isBound(_ store: AppStore) -> Bool {
+        lock.withLock { boundStores.contains { $0.store === store } }
+    }
+
     @MainActor
     func replaceDependencies(
         appStore: AppStore,
         live: HydrangeaNodeServerDependencies
     ) -> HydrangeaNodeServerDependencies {
+        // A store this probe was never bound to belongs to another suite running concurrently: hand
+        // it the real dependencies and capture nothing from it.
+        guard isBound(appStore) else { return live }
         var dependencies = live
         dependencies.identityLoader = HydrangeaNodeIdentityLoader(
             load: { [self] in
@@ -903,6 +966,7 @@ enum AppNodeClientHandler: String, CaseIterable, Hashable, Sendable {
     case revert
     case chatStarted
     case projectCreated
+    case appMessage
 }
 
 final class AppNodeTransferChannel: TransferChannel, @unchecked Sendable {
@@ -983,6 +1047,7 @@ final class AppNodePeerClientRuntime: HydrangeaPeerClientRuntime, @unchecked Sen
     private var sentCommands: [AppNodeSentCommand] = []
     private var chatStartedHandler: (@Sendable (WireChatStarted, String) async -> Void)?
     private var projectCreatedHandler: (@Sendable (WireProjectCreated, String) async -> Void)?
+    private var appMessageHandler: (@Sendable (String, JSONValue, String) async -> Void)?
     private var pairingDevice: PairedDevice?
     private var chatReply: ((String) -> WireChatStarted)?
     private var projectReply: ((String?) -> WireProjectCreated)?
@@ -1153,6 +1218,13 @@ final class AppNodePeerClientRuntime: HydrangeaPeerClientRuntime, @unchecked Sen
     ) async {
         lock.withLock { projectCreatedHandler = handler }
         install(.projectCreated)
+    }
+
+    func setAppMessageHandler(
+        _ handler: @escaping @Sendable (String, JSONValue, String) async -> Void
+    ) async {
+        lock.withLock { appMessageHandler = handler }
+        install(.appMessage)
     }
 
     // MARK: Lifecycle

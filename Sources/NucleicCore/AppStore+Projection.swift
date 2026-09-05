@@ -1,0 +1,1688 @@
+import Foundation
+import HydrangeaProjectionStore
+import NucleicProjection
+import NucleicProtocol
+
+enum NucleicAppRequestCorrelationError: Error, LocalizedError, Sendable, Equatable {
+    case timedOut(hostID: String)
+    case disconnected(hostID: String)
+    case endedBeforeTerminal(hostID: String)
+    case terminalBeforeAccepted(hostID: String)
+
+    var errorDescription: String? {
+        switch self {
+        case .timedOut(let hostID):
+            "The command timed out waiting for \(hostID) to finish."
+        case .disconnected(let hostID):
+            "\(hostID) disconnected before the command finished."
+        case .endedBeforeTerminal(let hostID):
+            "\(hostID) ended the command reply before reporting a result."
+        case .terminalBeforeAccepted(let hostID):
+            "\(hostID) reported a command result before accepting the request."
+        }
+    }
+}
+
+/// Correlates the product app-message protocol without imposing RPC semantics on Hydrangea.
+/// Registration is an actor operation that completes before the request is sent, so even a fake
+/// or loopback peer that answers synchronously cannot beat its waiter into existence.
+actor NucleicAppRequestCorrelator {
+    struct Key: Hashable, Sendable {
+        let hostID: String
+        let requestID: String
+    }
+
+    typealias Events = AsyncThrowingStream<NucleicAppEventKind, Error>
+    private struct Pending {
+        let token: UUID
+        let continuation: Events.Continuation
+        let timeoutTask: Task<Void, Never>
+    }
+    private var pending: [Key: Pending] = [:]
+
+    func register(hostID: String, requestID: String, timeout: Duration) -> Events {
+        let key = Key(hostID: hostID, requestID: requestID)
+        if let replaced = pending.removeValue(forKey: key) {
+            replaced.timeoutTask.cancel()
+            replaced.continuation.finish(throwing: CancellationError())
+        }
+        let (stream, continuation) = Events.makeStream(bufferingPolicy: .unbounded)
+        let token = UUID()
+        continuation.onTermination = { [weak self] _ in
+            Task { await self?.remove(key, token: token) }
+        }
+        let timeoutTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: timeout)
+            } catch {
+                return
+            }
+            await self?.expire(key, token: token)
+        }
+        pending[key] = Pending(
+            token: token, continuation: continuation, timeoutTask: timeoutTask)
+        return stream
+    }
+
+    func receive(_ event: NucleicAppEvent, from hostID: String) {
+        guard let requestID = event.requestID else { return }
+        let key = Key(hostID: hostID, requestID: requestID)
+        guard let request = pending[key] else { return }
+        request.continuation.yield(event.event)
+        switch event.event {
+        case .completed, .failed:
+            pending.removeValue(forKey: key)
+            request.timeoutTask.cancel()
+            request.continuation.finish()
+        case .accepted, .projectionInvalidated:
+            break
+        }
+    }
+
+    func cancel(hostID: String, requestID: String, error: Error) {
+        let key = Key(hostID: hostID, requestID: requestID)
+        guard let request = pending.removeValue(forKey: key) else { return }
+        request.timeoutTask.cancel()
+        request.continuation.finish(throwing: error)
+    }
+
+    func disconnect(hostID: String) {
+        let keys = pending.keys.filter { $0.hostID == hostID }
+        for key in keys {
+            guard let request = pending.removeValue(forKey: key) else { continue }
+            request.timeoutTask.cancel()
+            request.continuation.finish(
+                throwing: NucleicAppRequestCorrelationError.disconnected(hostID: hostID))
+        }
+    }
+
+    func count(hostID: String? = nil) -> Int {
+        guard let hostID else { return pending.count }
+        return pending.keys.filter { $0.hostID == hostID }.count
+    }
+
+    private func remove(_ key: Key, token: UUID) {
+        guard pending[key]?.token == token,
+              let request = pending.removeValue(forKey: key)
+        else { return }
+        request.timeoutTask.cancel()
+    }
+
+    private func expire(_ key: Key, token: UUID) {
+        guard pending[key]?.token == token,
+              let request = pending.removeValue(forKey: key)
+        else { return }
+        request.continuation.finish(
+            throwing: NucleicAppRequestCorrelationError.timedOut(hostID: key.hostID))
+    }
+}
+
+// MARK: - Unified projection: the viewer half (SDK design §10)
+//
+// Every host this app renders — this Mac included — is *connected* to one schema-blind row store
+// under its real host id, and one product fold turns that store into the rows, projects, worker
+// trees and approval buckets the surfaces read. Local is a loopback transport choice, not a
+// nullable ownership state (§10.12): the local rows travel exactly the DTO pipeline a peer's do,
+// so there is one fold to be right about instead of two that drift.
+//
+// The store, the fold and the overlays are declared in `AppStore.swift` (Swift has no stored
+// properties in extensions); everything that *drives* them lives here.
+
+extension AppStore {
+
+    // MARK: Identity
+
+    /// This Mac's host id in the projection store — the same id it publishes to peers, so a
+    /// session's origin key is stable whichever side folded it.
+    public var projectionLocalHostID: String {
+        let cast = castOriginID
+        if !cast.isEmpty { return cast }
+        return syncHostName.isEmpty ? "local" : syncHostName
+    }
+
+    var projectionLocalHostLabel: String {
+        syncHostName.isEmpty ? "This Mac" : syncHostName
+    }
+
+    // MARK: Lifecycle
+
+    /// Start the projection pipeline: the two observer loops and this Mac's loopback connection.
+    /// Idempotent, and safe to call from a render path — `AppStore.init` belongs to the owner
+    /// half of this file pair, so the viewer starts itself lazily on first use instead.
+    public func startUnifiedProjection() {
+        projectionEnsureStarted()
+    }
+
+    func projectionEnsureStarted() {
+        guard projectionObserverTask == nil else { return }
+
+        // `changes()` registers its subscriber synchronously, so taking the streams here (before
+        // any await) means no change published between start-up and the first loop iteration can
+        // slip past us.
+        let rows = projectionStore.changes()
+        let content = projectionContentStore.changes()
+
+        projectionObserverTask = Task { @MainActor [weak self] in
+            for await _ in rows {
+                self?.projectionScheduleFold()
+            }
+        }
+        projectionContentObserverTask = Task { @MainActor [weak self] in
+            for await event in content {
+                await self?.projectionApplyContentEvent(event)
+            }
+        }
+        Task { @MainActor [weak self] in
+            await self?.projectionConnectLocal()
+        }
+    }
+
+    /// Connect this Mac to its own store under its real id, then seed it from the same
+    /// `sessionSummaries()`/`dashboardSnapshot()` DTOs a peer's first list pull would receive.
+    func projectionConnectLocal() async {
+        await projectionRebindLocalIfNeeded()
+    }
+
+    /// The loopback's current (id, generation) pair, rebinding first if this Mac's id has changed
+    /// since the last apply. Every local write goes through here rather than reading
+    /// `projectionLocalHostID` directly: the id is a moving target until the sync server and the
+    /// Hydrangea identity have both resolved, and a write addressed to the previous id is dropped
+    /// silently by the store — which is exactly how a loopback goes quietly dead.
+    func projectionLocalBinding() async -> (
+        hostID: String, connection: HydrangeaProjectionConnectionID
+    )? {
+        await projectionRebindLocalIfNeeded()
+        let hostID = projectionLocalHostID
+        guard let connection = await projectionStore.currentConnection(for: hostID) else {
+            return nil
+        }
+        return (hostID, connection)
+    }
+
+    /// Connect (or reconnect) the loopback under this Mac's id of the moment. Serialised through
+    /// one task: a rebind clears and re-seeds the host's payload, so two of them racing would
+    /// leave the store holding whichever seed finished second.
+    private func projectionRebindLocalIfNeeded() async {
+        if let inFlight = projectionLocalRebindTask { await inFlight.value }
+        let hostID = projectionLocalHostID
+        guard projectionConnectedLocalHostID != hostID else { return }
+        let token = UUID()
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.projectionPerformRebind(to: hostID, token: token)
+        }
+        projectionLocalRebindToken = token
+        projectionLocalRebindTask = task
+        await task.value
+        guard projectionLocalRebindToken == token else { return }
+        projectionLocalRebindTask = nil
+        projectionLocalRebindToken = nil
+    }
+
+    private func projectionPerformRebind(to hostID: String, token: UUID) async {
+        let previous = projectionConnectedLocalHostID
+        guard previous != hostID else { return }
+
+        // Keep publishing the old, complete generation while the new id is assembled. Store
+        // mutations still produce change notifications, but `projectionPublish` defers them until
+        // rows, dashboard, approvals and open content are all ready to swap in one main-actor turn.
+        projectionRebindPublicationToken = token
+
+        let capturedSequence = projectionLocalApplicationSequence
+        let list = await sessionSummaries()
+        let dashboard = await dashboardSnapshot()
+        let openSnapshot: (SessionID, SessionSnapshot)?
+        if openHostID == nil, let openSessionID,
+            let snapshot = await snapshot(
+                openSessionID, sinceSeq: nil, includeDescendantApprovals: true)
+        {
+            openSnapshot = (openSessionID, snapshot)
+        } else {
+            openSnapshot = nil
+        }
+        guard projectionLocalRebindToken == token else {
+            if projectionRebindPublicationToken == token {
+                projectionRebindPublicationToken = nil
+            }
+            return
+        }
+
+        let caps = capabilities
+        let info = hostInfo
+        let connection = await projectionStore.connect(
+            hostID: hostID,
+            hostLabel: projectionLocalHostLabel,
+            capabilities: caps,
+            connectivity: .connected(transport: .lan))
+        await projectionStore.setPeerFacets(info.appFacets, for: hostID, connection: connection)
+        await projectionStore.replaceSessions(list, for: hostID, connection: connection)
+        await projectionStore.setDashboard(dashboard, for: hostID, connection: connection)
+
+        let previousOpenKey = projectionOpenContentKey
+        if let (sessionID, snapshot) = openSnapshot {
+            let key = HydrangeaSessionContentKey(hostID: hostID, sessionID: sessionID)
+            await projectionContentStore.applySnapshot(
+                snapshot, for: key, connection: connection)
+            await projectionStore.replaceApprovals(
+                snapshot.treePendingApprovals ?? snapshot.pendingApprovals,
+                for: sessionID, hostID: hostID, connection: connection)
+            if let content = await projectionContentStore.content(for: key) {
+                projectionOpenContentKey = key
+                projectionContentSequence = 0
+                openContent = projectionEngine.foldContent(
+                    content,
+                    for: NucleicProjectionSessionKey(hostID: hostID, sessionID: sessionID))
+            }
+        }
+
+        // Commit the generation only after every input is present. Drop the old host in the same
+        // held publication window so no fold can expose both copies or an empty interval.
+        projectionConnections[hostID] = connection
+        projectionConnectedLocalHostID = hostID
+        if projectionLocalApplicationSequence == capturedSequence {
+            projectionLocalWireSummaries = Dictionary(
+                list.map { ($0.sessionID, $0) }, uniquingKeysWith: { _, new in new })
+        }
+        if let previous {
+            projectionConnections[previous] = nil
+            await projectionStore.forget(hostID: previous)
+        }
+        projectionLocalReady = true
+
+        if projectionRebindPublicationToken == token {
+            let stagedSnapshot = await projectionStore.snapshot()
+            let stagedProjection = projectionEngine.fold(
+                store: stagedSnapshot,
+                localHostID: hostID,
+                overlays: projectionOverlaySnapshot(),
+                workerTokenTallies: projectionWorkerTokenTallies())
+            guard projectionRebindPublicationToken == token else { return }
+            projection = stagedProjection
+            projectionRebindPublicationToken = nil
+            projectionFoldDeferred = false
+        }
+
+        if let previousOpenKey, previousOpenKey != projectionOpenContentKey {
+            await projectionContentStore.close(previousOpenKey)
+            projectionEngine.removeContent(
+                for: NucleicProjectionSessionKey(
+                    hostID: previousOpenKey.hostID,
+                    sessionID: previousOpenKey.sessionID))
+        }
+    }
+
+    /// The current generation for a host, read from the store itself rather than a local cache —
+    /// a mutation carrying a stale generation is silently dropped, and the store is the only
+    /// authority on which generation is live.
+    func projectionConnection(for hostID: String) async -> HydrangeaProjectionConnectionID? {
+        await projectionStore.currentConnection(for: hostID)
+    }
+
+    // Deliberately no `projectionLocalConnection` shorthand: reading the local generation without
+    // rebinding first is how the loopback goes silently dead when this Mac's id resolves late.
+    // `projectionLocalBinding()` is the only local entry point.
+
+    // MARK: Folding and publication
+
+    /// Coalesce a burst into one fold. The store publishes `.replaced(snapshot)` per mutation, and
+    /// a streaming turn mutates it many times per second; one scheduled fold per main-actor turn
+    /// re-reads the newest snapshot, so a burst costs one fold and never folds a stale state.
+    func projectionScheduleFold() {
+        if projectionRebindPublicationToken != nil {
+            projectionFoldDeferred = true
+            return
+        }
+        guard !projectionFoldScheduled else { return }
+        projectionFoldScheduled = true
+        Task { @MainActor [weak self] in
+            await Task.yield()
+            guard let self else { return }
+            self.projectionFoldScheduled = false
+            await self.projectionPublish()
+        }
+    }
+
+    /// Re-fold the whole store and publish it. `HydrangeaProjectionChange` has one case —
+    /// `.replaced` — so the incremental and the whole-snapshot paths are the same fold anyway.
+    func projectionPublish() async {
+        guard projectionRebindPublicationToken == nil else {
+            projectionFoldDeferred = true
+            return
+        }
+        let snapshot = await projectionStore.snapshot()
+        projection = projectionEngine.fold(
+            store: snapshot,
+            localHostID: projectionLocalHostID,
+            overlays: projectionOverlaySnapshot(),
+            workerTokenTallies: projectionWorkerTokenTallies())
+    }
+
+    /// Viewer-only state the wire never carries. Sourced from this Mac's own records (which the
+    /// owner half writes through `upsertSummary`, not from the projection — so this is a feed,
+    /// not a cycle) plus the answered-approval mirror the composer maintains.
+    func projectionOverlaySnapshot() -> NucleicViewerOverlays {
+        var sessions = projectionOverlays.snapshot.sessions
+        let hostID = projectionLocalHostID
+        for summary in summaries {
+            let key = NucleicProjectionSessionKey(hostID: hostID, sessionID: summary.id)
+            sessions[key] = NucleicViewerSessionOverlay(
+                unseenCompletion: summary.unseenCompletion,
+                completionAcknowledgedAt: summary.completionAcknowledgedAt,
+                keywords: Self.projectionKeywords(summary.keywords),
+                answeredApprovalIDs: sessions[key]?.answeredApprovalIDs ?? [])
+        }
+        return NucleicViewerOverlays(sessions: sessions)
+    }
+
+    /// Record the composer's answered-approval set against the open chat's origin key, so the
+    /// fold can drop answered-but-in-flight cards for a peer-owned chat the same way it does here.
+    func projectionMirrorAnsweredApprovals(_ ids: Set<ApprovalID>) {
+        guard let sessionID = openSessionID else { return }
+        let key = NucleicProjectionSessionKey(
+            hostID: openHostID ?? projectionLocalHostID, sessionID: sessionID)
+        var overlay = projectionOverlays.snapshot.sessions[key] ?? NucleicViewerSessionOverlay()
+        overlay = NucleicViewerSessionOverlay(
+            unseenCompletion: overlay.unseenCompletion,
+            completionAcknowledgedAt: overlay.completionAcknowledgedAt,
+            keywords: overlay.keywords,
+            answeredApprovalIDs: ids)
+        projectionOverlays.set(overlay, for: key)
+        projectionScheduleFold()
+    }
+
+    /// The per-worker token tallies the fold can't derive: the wire carries no usage, so the
+    /// supervisor rollup is fed from this Mac's transcript folds (§10, "where the projection
+    /// cannot supply an input, keep the existing local source").
+    func projectionWorkerTokenTallies() -> [NucleicProjectionSessionKey: Int] {
+        let hostID = projectionLocalHostID
+        var tallies: [NucleicProjectionSessionKey: Int] = [:]
+        for (sessionID, tally) in workerTokenTallies {
+            tallies[NucleicProjectionSessionKey(hostID: hostID, sessionID: sessionID)] = tally.tokens
+        }
+        return tallies
+    }
+
+    static func projectionKeywords(_ joined: String?) -> [String] {
+        guard let joined, !joined.isEmpty else { return [] }
+        return joined.split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
+
+    // MARK: Loopback — this Mac's own broadcasts, applied to its own host state
+
+    /// Hooked from `broadcast(_:)`, which is the single funnel every peer-facing publication goes
+    /// through — so a new broadcast can never forget to update the local store. Assignment to the
+    /// tail is synchronous on the main actor; each task waits for its predecessor, making arrival
+    /// order identical to application order even though the store hops through actors.
+    @discardableResult
+    func projectionApplyLocalBroadcast(_ event: HostBroadcast) -> UInt64 {
+        projectionEnsureStarted()
+        projectionLocalApplicationSequence &+= 1
+        let sequence = projectionLocalApplicationSequence
+
+        // This cache is an arrival-order mirror, not an asynchronously applied one. A list is
+        // authoritative wholesale state (including deletion), while an update replaces one row.
+        switch event {
+        case .sessionList(let list):
+            projectionLocalWireSummaries = Dictionary(
+                list.map { ($0.sessionID, $0) }, uniquingKeysWith: { _, new in new })
+        case .sessionUpdated(let summary):
+            projectionLocalWireSummaries[summary.sessionID] = summary
+        default:
+            break
+        }
+
+        let predecessor = projectionLocalApplicationTask
+        let task = Task { @MainActor [weak self] in
+            await predecessor?.value
+            guard let self else { return }
+            await self.projectionApplyLocalBroadcastInOrder(event, sequence: sequence)
+        }
+        projectionLocalApplicationTask = task
+        return sequence
+    }
+
+    /// Wait through the task that owns `sequence`. Capturing the current tail before the await
+    /// deliberately does not wait for unrelated broadcasts enqueued later.
+    func projectionAwaitLocalApplication(_ sequence: UInt64) async {
+        guard projectionLocalAppliedSequence < sequence else { return }
+        let task = projectionLocalApplicationTask
+        await task?.value
+    }
+
+    private func projectionApplyLocalBroadcastInOrder(
+        _ event: HostBroadcast, sequence: UInt64
+    ) async {
+        var changesRows = false
+        switch event {
+        case .sessionList(let list):
+            await projectionApplyLocalSessions(list)
+            changesRows = true
+
+        case .sessionUpdated(let summary):
+            await projectionApplyLocalSession(summary)
+            changesRows = true
+
+        case .dashboard(let dashboard):
+            await projectionApplyLocalDashboard(dashboard)
+            changesRows = true
+
+        case .events(let sessionID, let events):
+            await projectionApplyLocalContent(sessionID) { store, key, connection in
+                await store.appendEvents(events, for: key, connection: connection)
+            }
+
+        case .toolSummaries(let sessionID, let lines):
+            let map = Dictionary(lines.map { ($0.toolCallID, $0.line) }, uniquingKeysWith: { _, l in l })
+            await projectionApplyLocalContent(sessionID) { store, key, connection in
+                await store.applyToolSummaries(map, for: key, connection: connection)
+            }
+
+        case .transcriptReverted(let sessionID, let throughSeq, let revertEpoch):
+            await projectionApplyLocalContent(sessionID) { store, key, connection in
+                let held = await store.content(for: key)?.revertEpoch ?? 0
+                await store.applyRevert(
+                    toEpoch: revertEpoch ?? held, cursor: throughSeq,
+                    for: key, connection: connection)
+            }
+
+        case .approvalRequested(let approval):
+            await projectionRefreshLocalApprovals(for: approval.sessionID)
+            changesRows = true
+
+        case .approvalResolved(let resolved):
+            // `ApprovalResolved` carries no session id, and the store's resolve is host-wide by
+            // design — an approval id is unique within a host, so this is exact, not a widening.
+            guard let binding = await projectionLocalBinding() else { break }
+            await projectionStore.resolveApproval(
+                resolved.id, for: binding.hostID, connection: binding.connection)
+            changesRows = true
+
+        case .macPairRequested, .macPairResolved, .casts, .settings, .intelligenceCatalog,
+             .hydrangeaHeadAdvanced, .hydrangeaLockLedgerAdvanced, .hydrangeaStorageChanged:
+            // Nothing the product fold reads: pairing and cast traffic are their own surfaces, and
+            // the two Hydrangea heads are storage-layer replication signals (a manifest, a lock
+            // ledger tip) that reach the projection, when they matter at all, as the *folded*
+            // session/lock state a later `.sessionList` or `refreshMeshLockFold()` carries.
+            break
+        }
+
+        projectionLocalAppliedSequence = max(projectionLocalAppliedSequence, sequence)
+        if changesRows { await projectionPublish() }
+    }
+
+    private func projectionApplyLocalSessions(_ list: [WireSessionSummary]) async {
+        guard let binding = await projectionLocalBinding() else { return }
+        await projectionStore.replaceSessions(
+            list, for: binding.hostID, connection: binding.connection)
+        projectionLocalReady = true
+    }
+
+    private func projectionApplyLocalSession(_ summary: WireSessionSummary) async {
+        guard let binding = await projectionLocalBinding() else { return }
+        await projectionStore.upsertSession(
+            summary, for: binding.hostID, connection: binding.connection)
+    }
+
+    private func projectionApplyLocalDashboard(_ dashboard: DashboardSnapshot) async {
+        guard let binding = await projectionLocalBinding() else { return }
+        await projectionStore.setDashboard(
+            dashboard, for: binding.hostID, connection: binding.connection)
+    }
+
+    /// Feed one mutation to the local transcript key — but only while that chat is the one open.
+    /// The content store drops batches for keys nobody opened, so this is a cheap no-op otherwise.
+    private func projectionApplyLocalContent(
+        _ sessionID: SessionID,
+        _ body: @escaping @Sendable (HydrangeaSessionContentStore, HydrangeaSessionContentKey,
+            HydrangeaProjectionConnectionID) async -> Void
+    ) async {
+        let key = HydrangeaSessionContentKey(hostID: projectionLocalHostID, sessionID: sessionID)
+        guard projectionOpenContentKey == key else { return }
+        guard let binding = await projectionLocalBinding(), binding.hostID == key.hostID else {
+            return
+        }
+        await body(projectionContentStore, key, binding.connection)
+    }
+
+    /// One `sessionSummaries()`/`dashboardSnapshot()` pull, converging the local host state
+    /// against the same DTOs a peer's list pull would serve.
+    func projectionRefreshLocalList() async {
+        guard let binding = await projectionLocalBinding() else { return }
+        await projectionSeedLocal(hostID: binding.hostID, connection: binding.connection)
+    }
+
+    /// The pull itself, against an already-resolved binding — a rebind seeds through this directly,
+    /// so it never re-enters the rebind it is in the middle of.
+    private func projectionSeedLocal(
+        hostID: String, connection: HydrangeaProjectionConnectionID
+    ) async {
+        // A full pull may suspend in the database. If a newer upsert has already folded by the
+        // time it returns, this snapshot is stale and must not replace it. A newer broadcast that
+        // is merely queued is safe: the replacement enters the store first and the FIFO upsert
+        // follows it. Startup/rebind callers retry on their next explicit refresh if this loses
+        // the fence; there is intentionally no periodic timer.
+        let capturedSequence = projectionLocalApplicationSequence
+        let list = await sessionSummaries()
+        if projectionLocalAppliedSequence <= capturedSequence {
+            if projectionLocalApplicationSequence == capturedSequence {
+                projectionLocalWireSummaries = Dictionary(
+                    list.map { ($0.sessionID, $0) }, uniquingKeysWith: { _, new in new })
+            }
+            await projectionStore.replaceSessions(list, for: hostID, connection: connection)
+        }
+        let dashboard = await dashboardSnapshot()
+        if projectionLocalAppliedSequence <= capturedSequence {
+            await projectionStore.setDashboard(dashboard, for: hostID, connection: connection)
+        }
+        projectionLocalReady = true
+        await projectionPublish()
+    }
+
+    /// Refresh one local chat's approval bucket from the *presented* set — the very
+    /// `treePendingApprovals` DTO the snapshot serves a peer, so the composer here and a phone
+    /// rendering the same chat agree card for card (§10.5).
+    func projectionRefreshLocalApprovals(for sessionID: SessionID) async {
+        guard let binding = await projectionLocalBinding() else { return }
+        let presented: [ApprovalRequest]
+        // `sinceSeq: .max` asks for no transcript tail — this pull is only after the approval set.
+        if let snapshot = await snapshot(
+            sessionID, sinceSeq: UInt64.max, includeDescendantApprovals: true) {
+            presented = snapshot.treePendingApprovals ?? snapshot.pendingApprovals
+        } else {
+            presented = await pendingApprovals(for: sessionID)
+        }
+        await projectionStore.replaceApprovals(
+            presented, for: sessionID, hostID: binding.hostID, connection: binding.connection)
+    }
+
+    // MARK: Loopback — the open local transcript
+
+    /// Open (or re-open) the content key for a chat this Mac owns, seeded from the same
+    /// `SessionSnapshot` DTO a subscribing peer receives. `applySnapshot` is what *opens* a key,
+    /// so until this lands the append/tool-summary/revert arms above are deliberately inert.
+    func projectionOpenLocalContent(_ sessionID: SessionID) async {
+        guard let binding = await projectionLocalBinding() else { return }
+        let key = HydrangeaSessionContentKey(hostID: binding.hostID, sessionID: sessionID)
+        projectionSetOpenContentKey(key)
+        guard let snapshot = await snapshot(
+            sessionID, sinceSeq: nil, includeDescendantApprovals: true) else { return }
+        // The selection can move while that snapshot is being built; re-opening a key the user
+        // already navigated away from would leave the store folding the wrong transcript.
+        guard projectionOpenContentKey == key else { return }
+        await projectionContentStore.applySnapshot(
+            snapshot, for: key, connection: binding.connection)
+        await projectionStore.replaceApprovals(
+            snapshot.treePendingApprovals ?? snapshot.pendingApprovals,
+            for: sessionID, hostID: binding.hostID, connection: binding.connection)
+    }
+
+    /// Aim the content store at the chat that is open right now, whatever its origin. Called from
+    /// the one selection path (`openSessionID.didSet`) and again from `openRemoteSession` once the
+    /// owner is known, so both entries converge on the same key.
+    func projectionRetargetOpenContent() {
+        guard let sessionID = openSessionID else {
+            projectionSetOpenContentKey(nil)
+            return
+        }
+        if let hostID = openHostID {
+            projectionOpenRemoteContent(sessionID, on: hostID)
+            return
+        }
+        projectionSetOpenContentKey(
+            HydrangeaSessionContentKey(hostID: projectionLocalHostID, sessionID: sessionID))
+        Task { @MainActor [weak self] in await self?.projectionOpenLocalContent(sessionID) }
+    }
+
+    /// Point the content store at one transcript, closing whatever was open. Switching chats must
+    /// close the old key or its owner keeps paying to fold a transcript nobody is looking at.
+    func projectionSetOpenContentKey(_ key: HydrangeaSessionContentKey?) {
+        let previous = projectionOpenContentKey
+        guard previous != key else { return }
+        projectionOpenContentKey = key
+        openContent = nil
+        projectionContentSequence = 0
+        if let previous {
+            let store = projectionContentStore
+            let engine = projectionEngine
+            Task {
+                await store.close(previous)
+                engine.removeContent(
+                    for: NucleicProjectionSessionKey(
+                        hostID: previous.hostID, sessionID: previous.sessionID))
+            }
+        }
+    }
+
+    // MARK: Content-store observation
+
+    func projectionApplyContentEvent(_ event: HydrangeaSessionContentEvent) async {
+        let expected = projectionContentSequence &+ 1
+        let gapped = projectionContentSequence != 0 && event.sequence != expected
+        projectionContentSequence = event.sequence
+
+        switch event.change {
+        case .cleared(let key):
+            guard key == projectionOpenContentKey else { return }
+            openContent = nil
+
+        case .updated(let key, let content):
+            guard key == projectionOpenContentKey else { return }
+            let foldKey = NucleicProjectionSessionKey(
+                hostID: key.hostID, sessionID: key.sessionID)
+            // The store's buffer is bounded: a sequence that jumped means events were dropped, so
+            // the incremental fold's cache is behind and only a re-read can be trusted.
+            let value = gapped ? await projectionContentStore.content(for: key) : content
+            guard let value else { return }
+            openContent = projectionEngine.foldContent(value, for: foldKey)
+        }
+    }
+
+    // MARK: Peers
+
+    /// Apply one mesh presence roster to the store: connectivity, capabilities, the opaque product
+    /// facets readiness is decided on, the session list and the dashboard. `meshPeers` stays
+    /// populated for its remaining readers, but no surface derives a session *row* from it now.
+    func projectionFoldPeers(
+        _ peers: [PeerClient.PeerPresence], transportGeneration: UInt64? = nil
+    ) async {
+        projectionEnsureStarted()
+        var seen: Set<String> = [projectionLocalHostID]
+
+        for peer in peers {
+            let hostID = peer.deviceID
+            guard !hostID.isEmpty, hostID != projectionLocalHostID else { continue }
+            seen.insert(hostID)
+
+            let label = peer.label.isEmpty ? hostID : peer.label
+            let capabilities = Self.projectionCapabilities(of: peer)
+            let existing = await projectionStore.host(hostID)
+            let current = await projectionStore.currentConnection(for: hostID)
+            let generationChanged: Bool
+            if let transportGeneration,
+                let previousGeneration = projectionPeerTransportGenerations[hostID]
+            {
+                generationChanged = previousGeneration != transportGeneration
+            } else {
+                generationChanged = false
+            }
+
+            // A disconnected generation owns no payload and no outstanding product requests.
+            // Retiring its row/content tokens here is what makes reconnect mint a fresh store
+            // generation instead of reviving the old socket's authority.
+            guard peer.connected else {
+                if let current {
+                    await projectionStore.disconnect(hostID: hostID, connection: current)
+                    await projectionContentStore.disconnect(hostID: hostID, connection: current)
+                }
+                projectionConnections[hostID] = nil
+                if let transportGeneration {
+                    projectionPeerTransportGenerations[hostID] = transportGeneration
+                }
+                await projectionAppRequestCorrelator.disconnect(hostID: hostID)
+                continue
+            }
+
+            let connectivity = HydrangeaProjectionConnectivity.connected(
+                transport: peer.transport ?? .lan)
+            let wasConnected: Bool
+            if case .connected? = existing?.connectivity { wasConnected = true } else {
+                wasConnected = false
+            }
+
+            // `connect()` clears payload and mints the stale-write fence. Reuse is valid only
+            // within one continuously-connected transport generation with unchanged identity
+            // metadata; disconnected→connected and node-generation changes always reconnect.
+            let connection: HydrangeaProjectionConnectionID
+            if let current, wasConnected, !generationChanged,
+                existing?.capabilities == capabilities, existing?.hostLabel == label
+            {
+                await projectionStore.setConnectivity(
+                    connectivity, for: hostID, connection: current)
+                connection = current
+            } else {
+                if let current {
+                    await projectionContentStore.disconnect(hostID: hostID, connection: current)
+                }
+                connection = await projectionStore.connect(
+                    hostID: hostID, hostLabel: label,
+                    capabilities: capabilities, connectivity: connectivity)
+            }
+            projectionConnections[hostID] = connection
+            if let transportGeneration {
+                projectionPeerTransportGenerations[hostID] = transportGeneration
+            }
+
+            await projectionStore.setPeerFacets(peer.appFacets, for: hostID, connection: connection)
+            await projectionStore.replaceSessions(
+                peer.sessions, for: hostID, connection: connection)
+            await projectionStore.setDashboard(
+                peer.dashboard, for: hostID, connection: connection)
+        }
+
+        // A host that left the roster entirely leaves with its rows — forgetting it is what makes
+        // "a peer's rows disappear with the peer" a property of the store rather than of a filter
+        // every reader has to remember.
+        for host in await projectionStore.snapshot().hosts where !seen.contains(host.id) {
+            if let connection = await projectionStore.currentConnection(for: host.id) {
+                await projectionContentStore.disconnect(
+                    hostID: host.id, connection: connection)
+            }
+            await projectionStore.forget(hostID: host.id)
+            projectionConnections[host.id] = nil
+            projectionPeerTransportGenerations[host.id] = nil
+            await projectionAppRequestCorrelator.disconnect(hostID: host.id)
+        }
+    }
+
+    /// Rebuild a peer's `WireCapabilities` from the presence card. Everything the memberwise init
+    /// doesn't take defaults to `false`, so this carries exactly what the peer advertised.
+    static func projectionCapabilities(of peer: PeerClient.PeerPresence) -> WireCapabilities {
+        WireCapabilities(
+            // A presence card carries only the mesh capability bits; the rest of the wire card is
+            // a *client's* affordances, which nothing on the viewer path reads.
+            canModifyToolInput: false, allowAlwaysScopes: [],
+            canReceiveSessionTransfer: peer.canReceiveSessionTransfer,
+            canAcknowledgeDispatch: peer.canAcknowledgeDispatch,
+            canResolveProcessStall: peer.canResolveProcessStall,
+            canTransferOnRequest: peer.canTransferOnRequest,
+            canStartChatDirect: peer.canStartChatDirect,
+            canSkipToolCall: peer.canSkipToolCall,
+            canRevertSession: peer.canRevertSession,
+            canStopBackgroundWatches: peer.canStopBackgroundWatches,
+            canReleaseLocks: peer.canReleaseLocks,
+            canServeTreeApprovals: peer.canServeTreeApprovals,
+            canRouteAppMessages: peer.canRouteAppMessages,
+            canServeUnifiedProjection: peer.canServeUnifiedProjection)
+    }
+
+    // MARK: The open remote subscription's content and approvals
+
+    func projectionOpenRemoteContent(_ sessionID: SessionID, on hostID: String) {
+        projectionSetOpenContentKey(
+            HydrangeaSessionContentKey(hostID: hostID, sessionID: sessionID))
+    }
+
+    /// Seed the content store from this Mac's on-disk transcript mirror, so a remote open that
+    /// resumes at `sinceSeq` (the owner then replays only the gap) still folds the *whole* history
+    /// rather than the tail. `applySnapshot` merges rather than replaces, so the owner's real
+    /// snapshot lands on top of this without losing either side.
+    func projectionSeedRemoteContent(
+        _ events: [AgentEvent], summary: WireSessionSummary, on hostID: String
+    ) async {
+        guard !events.isEmpty, let connection = await projectionConnection(for: hostID) else {
+            return
+        }
+        let key = HydrangeaSessionContentKey(hostID: hostID, sessionID: summary.sessionID)
+        let seed = SessionSnapshot(
+            summary: summary, recentEvents: events, pendingApprovals: [],
+            cursor: events.last?.seq ?? 0)
+        await projectionContentStore.applySnapshot(seed, for: key, connection: connection)
+    }
+
+    func projectionApplyRemoteSnapshot(
+        _ snapshot: SessionSnapshot, _ sessionID: SessionID, on hostID: String
+    ) async {
+        guard let connection = await projectionConnection(for: hostID) else { return }
+        let key = HydrangeaSessionContentKey(hostID: hostID, sessionID: sessionID)
+        await projectionContentStore.applySnapshot(snapshot, for: key, connection: connection)
+        await projectionStore.replaceApprovals(
+            snapshot.treePendingApprovals ?? snapshot.pendingApprovals,
+            for: sessionID, hostID: hostID, connection: connection)
+    }
+
+    func projectionApplyRemoteEvents(
+        _ events: [AgentEvent], _ sessionID: SessionID, on hostID: String
+    ) async {
+        guard let connection = await projectionConnection(for: hostID) else { return }
+        await projectionContentStore.appendEvents(
+            events,
+            for: HydrangeaSessionContentKey(hostID: hostID, sessionID: sessionID),
+            connection: connection)
+    }
+
+    func projectionApplyRemoteToolSummaries(
+        _ lines: [ToolSummaryLine], _ sessionID: SessionID, on hostID: String
+    ) async {
+        guard let connection = await projectionConnection(for: hostID) else { return }
+        let map = Dictionary(lines.map { ($0.toolCallID, $0.line) }, uniquingKeysWith: { _, l in l })
+        await projectionContentStore.applyToolSummaries(
+            map,
+            for: HydrangeaSessionContentKey(hostID: hostID, sessionID: sessionID),
+            connection: connection)
+    }
+
+    /// The remote revert arm carries a cursor but no epoch (`RemoteSessionUpdate.reverted`), so the
+    /// epoch is taken from the owner's advertised summary and falls back to the epoch already held.
+    func projectionApplyRemoteRevert(
+        throughSeq: UInt64, _ sessionID: SessionID, on hostID: String
+    ) async {
+        guard let connection = await projectionConnection(for: hostID) else { return }
+        let key = HydrangeaSessionContentKey(hostID: hostID, sessionID: sessionID)
+        let advertised = meshPeers.first { $0.deviceID == hostID }?
+            .sessions.first { $0.sessionID == sessionID }?.revertEpoch
+        let held = await projectionContentStore.content(for: key)?.revertEpoch ?? 0
+        await projectionContentStore.applyRevert(
+            toEpoch: advertised ?? held, cursor: throughSeq, for: key, connection: connection)
+    }
+
+    func projectionApplyRemoteApproval(
+        _ approval: ApprovalRequest, _ sessionID: SessionID, on hostID: String
+    ) async {
+        guard let connection = await projectionConnection(for: hostID) else { return }
+        await projectionStore.upsertApproval(
+            approval, for: sessionID, hostID: hostID, connection: connection)
+    }
+
+    func projectionApplyRemoteApprovalResolved(
+        _ resolved: ApprovalResolved, on hostID: String
+    ) async {
+        guard let connection = await projectionConnection(for: hostID) else { return }
+        await projectionStore.resolveApproval(resolved.id, for: hostID, connection: connection)
+    }
+
+    func projectionCloseRemoteSubscription(_ sessionID: SessionID, on hostID: String) async {
+        guard let connection = await projectionConnection(for: hostID) else { return }
+        await projectionStore.clearApprovals(
+            for: sessionID, hostID: hostID, connection: connection)
+    }
+
+    // MARK: Projection-backed reads
+
+    /// The published projection's local key is the read key. This matters from the instant the
+    /// identity source changes — before the rebind task has even entered and raised its publication
+    /// hold — until the staged generation swaps in. Before the first fold, use the live identity.
+    private var projectionReadLocalHostID: String {
+        if projectionLocalReady, !projection.localHostID.isEmpty {
+            return projection.localHostID
+        }
+        return projectionLocalHostID
+    }
+
+    /// The open chat's folded projection — its row, project, worker tree and presented approvals,
+    /// origin-qualified so a peer-owned chat resolves exactly like a local one.
+    public var openProjection: NucleicOpenSessionProjection? {
+        guard let sessionID = openSessionID else { return nil }
+        return projection.openSessions[
+            NucleicProjectionSessionKey(
+                hostID: openHostID ?? projectionReadLocalHostID, sessionID: sessionID)]
+    }
+
+    /// Whether the projection can answer for this Mac yet. Until the loopback has folded a session
+    /// list once, the projection-backed accessors fall back to the local records they always read,
+    /// so the first frame after launch isn't an empty sidebar.
+    var projectionAnswers: Bool { projectionLocalReady }
+
+    /// Every row the mesh currently projects — this Mac's and every ready peer's. A peer that
+    /// fails the §10.7 readiness gate contributes none (see `projection.updateRequiredEntries`).
+    public var projectionRows: [NucleicSessionRow] { projection.sessionRows }
+
+    /// The rows of one project, whatever host owns it, in the shared sidebar order.
+    public func projectionRows(for project: ProjectSummary) -> [NucleicSessionRow] {
+        let hostID = project.hostID
+        return projection.sessionRows
+            .filter { row in
+                guard row.projectID == project.id else { return false }
+                guard let hostID else { return true }   // a local project folds mesh rows in
+                return row.hostID == hostID
+            }
+            .sorted(by: NucleicProjectProjection.sidebarOrder)
+    }
+
+    /// The worker rows of one lineage, oldest first — the Workers panel's list.
+    public func projectionWorkerRows(for sessionID: SessionID, on hostID: String? = nil) -> [NucleicSessionRow] {
+        let host = hostID ?? projectionReadLocalHostID
+        let key = NucleicProjectionSessionKey(hostID: host, sessionID: sessionID)
+        guard let tree = projection.workerTrees[key] else { return [] }
+        return tree.workers.map(\.row)
+    }
+
+    /// Whether a host is admitted by the two-part readiness gate (§10.7). Unknown is not ready:
+    /// movement and dispatch fail closed until both capabilities have been positively observed.
+    public func projectionHostIsReady(_ hostID: String) -> Bool {
+        guard let host = projection.hosts.first(where: { $0.id == hostID }) else { return false }
+        return host.isReady
+    }
+
+    /// The hosts the viewer is hard-blocking behind an "Update Nucleic on <Mac>" row.
+    public var projectionUpdateRequired: [NucleicUpdateRequiredEntry] {
+        projection.updateRequiredEntries
+    }
+
+    // MARK: Bridged reads (the SwiftUI step still speaks `SessionSummary`)
+
+    func projectionSummaries(for project: ProjectSummary) -> [SessionSummary]? {
+        guard projectionAnswers else { return nil }
+        let local = projectionLocalHostID
+        return projectionRows(for: project).map { SessionSummary(row: $0, localHostID: local) }
+    }
+
+    func projectionSummaries(
+        forProjectID projectID: ProjectID, includingArchived: Bool = false
+    ) -> [SessionSummary]? {
+        guard projectionAnswers else { return nil }
+        let local = projectionLocalHostID
+        return projection.sessionRows
+            .filter { row in
+                row.hostID == local && row.projectID == projectID
+                    && (includingArchived || !row.archived)
+            }
+            .sorted(by: NucleicProjectProjection.sidebarOrder)
+            .map { SessionSummary(row: $0, localHostID: local) }
+    }
+
+    /// The whole pool a project's sidebar section draws from, folded once across origins: this
+    /// Mac's rows, every peer row that maps onto the same local project, and the cloud-runner rows
+    /// the caller passes in (their mirror bookkeeping is local-only, so it can't come from the
+    /// fold). A remote project's section is just that host's rows. Deduped by session id with the
+    /// later origin winning, matching the dictionary fold this replaces.
+    func projectionSessionPool(
+        of project: ProjectSummary, cloud: [SessionSummary]
+    ) -> [SessionSummary]? {
+        guard projectionAnswers else { return nil }
+        let local = projectionLocalHostID
+
+        if let hostID = project.hostID {
+            return projection.sessionRows
+                .filter { $0.hostID == hostID && $0.projectID == project.id }
+                .map { SessionSummary(row: $0, localHostID: local) }
+        }
+
+        var folded: [SessionID: SessionSummary] = [:]
+        for cached in cloud { folded[cached.id] = cached }
+        for row in projection.sessionRows where row.hostID != local {
+            guard localProjectID(
+                forPeerProject: row.projectID, on: row.hostID, named: row.projectName
+            ) == project.id else { continue }
+            var summary = SessionSummary(row: row, localHostID: local)
+            summary.foldedHostLabel = meshHostLabel(row.hostID)
+            folded[summary.id] = summary
+        }
+        let own = projection.sessionRows
+            .filter { $0.hostID == local && $0.projectID == project.id }
+            .map { SessionSummary(row: $0, localHostID: local) }
+        return own + Array(folded.values)
+    }
+
+    /// Every non-archived row across the mesh, newest first — the Recents feed. Deduped by
+    /// session id with a local row winning, matching the old `remoteSummaries()` contract.
+    func projectionRecentRows() -> [NucleicSessionRow] {
+        var seen: Set<SessionID> = []
+        var result: [NucleicSessionRow] = []
+        let local = projection.sessionRows.filter { $0.hostID == projectionLocalHostID }
+        let remote = projection.sessionRows.filter { $0.hostID != projectionLocalHostID }
+        for row in local + remote where !row.archived && !row.isWorker {
+            guard seen.insert(row.sessionID).inserted else { continue }
+            result.append(row)
+        }
+        return result.sorted { $0.updatedAt > $1.updatedAt }
+    }
+
+    /// The Recents pool — `projectionRecentRows` bridged, or `nil` before the first fold so the
+    /// caller keeps its `summaries + remoteSummaries()` derivation.
+    func projectionRecentSummaries() -> [SessionSummary]? {
+        guard projectionAnswers else { return nil }
+        let local = projectionLocalHostID
+        return projectionRecentRows().map { SessionSummary(row: $0, localHostID: local) }
+    }
+
+    func projectionRemoteSummaries() -> [SessionSummary]? {
+        guard projectionAnswers else { return nil }
+        let local = projectionLocalHostID
+        var seen = Set(summaries.lazy.filter { !$0.archived }.map(\.id))
+        var result: [SessionSummary] = []
+        for row in projection.sessionRows where row.hostID != local && !row.archived {
+            guard seen.insert(row.sessionID).inserted else { continue }
+            result.append(SessionSummary(row: row, localHostID: local))
+        }
+        return result
+    }
+
+    func projectionWorkerSummaries(for sessionID: SessionID) -> [SessionSummary]? {
+        guard projectionAnswers else { return nil }
+        let local = projectionLocalHostID
+        let key = NucleicProjectionSessionKey(hostID: local, sessionID: sessionID)
+        guard let tree = projection.workerTrees[key] else { return [] }
+        // A projected worker tree deliberately preserves its root-wide shape even when requested
+        // through a descendant (the shared tree is constructed once). `AppStore.workerSummaries`,
+        // however, has always scoped an intermediate worker to its direct children. Preserve that
+        // public contract at the bridge instead of accidentally returning the descendant itself
+        // and its siblings from the root-wide tree.
+        let workers = key == tree.anchorSession
+            ? tree.workers
+            : tree.workers.filter { $0.parentSessionID == sessionID }
+        return workers.map { SessionSummary(row: $0.row, localHostID: local) }
+    }
+
+    func projectionWorkerAnchor(for sessionID: SessionID) -> SessionID? {
+        guard projectionAnswers else { return nil }
+        let key = NucleicProjectionSessionKey(
+            hostID: openHostID ?? projectionLocalHostID, sessionID: sessionID)
+        guard let row = projection.sessionRows.first(where: { $0.id == key }) else { return nil }
+        return row.workerRootSessionID ?? row.workerParentSessionID ?? sessionID
+    }
+
+    func projectionWorkerTokenRollup(for sessionID: SessionID) -> WorkerTokenRollup?? {
+        guard projectionAnswers else { return nil }
+        let key = NucleicProjectionSessionKey(
+            hostID: projectionLocalHostID, sessionID: sessionID)
+        guard let tree = projection.workerTrees[key], tree.hasWorkers else {
+            return .some(nil)
+        }
+        let rollup = tree.tokenRollup
+        return .some(WorkerTokenRollup(
+            workers: rollup?.workers ?? tree.workers.count, tokens: rollup?.tokens ?? 0))
+    }
+
+    /// A project resolved anywhere in the mesh, from the projection's project fold rather than by
+    /// walking `meshPeers` dashboards by hand.
+    func projectionProjectSummary(_ id: ProjectID) -> ProjectSummary? {
+        guard projectionAnswers else { return nil }
+        // Prefer this Mac's own copy: every device holds the same projects, and a project we hold
+        // is never a *remote* summary just because a peer also folded it (`sidebarProjects`).
+        let candidates = projection.projects.filter { $0.projectID == id }
+        let projected = candidates.first { !$0.isRemote } ?? candidates.first
+        guard let projected else { return nil }
+        return ProjectSummary(
+            id: projected.projectID, name: projected.name,
+            isNucleicControlled: projected.isNucleicControlled ?? false,
+            nvrsionActive: projected.nvrsionActive ?? false, sandboxed: projected.sandboxed,
+            defaultBranch: projected.defaultBranch, branches: projected.branches,
+            hostID: projected.isRemote ? projected.hostID : nil,
+            hostLabel: projected.isRemote ? projected.hostLabel : nil)
+    }
+
+    /// The open chat's project id, resolved through the projection so a *peer-owned* open chat
+    /// names its project too — the old `openSession?.projectID` read only ever saw local rows.
+    var projectionOpenProjectID: ProjectID? {
+        openProjection?.row.projectID ?? openSession?.projectID
+    }
+
+    // MARK: Readiness gating (§10.7)
+
+    /// Peers admitted as a transfer destination: the existing capability test, plus the projection
+    /// readiness gate — a Mac too old to serve the unified projection is a Mac whose rows we're
+    /// already hiding, and offering to move a chat onto it would be offering a black hole.
+    func projectionTransferReady(_ peer: PeerClient.PeerPresence) -> Bool {
+        projectionHostIsReady(peer.deviceID)
+    }
+
+    // MARK: Mesh-wide lock fold
+
+    /// Fold every Nucleic-controlled project's shared lock ledger — the same fold
+    /// `lockQueueSnapshot` reads — into the two published sets, so a chat blocked behind a lock
+    /// held on *another* Mac shows its waiting indicator here too.
+    func refreshMeshLockFold() async {
+        var waiting: Set<SessionID> = []
+        // The wait-for graph, mesh-wide: waiter → each session holding a path it wants.
+        var waitsFor: [SessionID: Set<SessionID>] = [:]
+
+        for project in sidebarProjects where project.isNucleicControlled {
+            guard let fold = await hydrangeaLockFold(projectID: project.id) else { continue }
+            for (_, domain) in fold.domains {
+                for waiter in domain.waiters {
+                    let waiterID = SessionID(rawValue: waiter.sessionID)
+                    waiting.insert(waiterID)
+                    for (path, holder) in domain.held
+                    where holder.sessionID != waiter.sessionID
+                        && waiter.paths.contains(where: {
+                            ConflictDetector.pathsOverlap($0, path)
+                        }) {
+                        waitsFor[waiterID, default: []]
+                            .insert(SessionID(rawValue: holder.sessionID))
+                    }
+                }
+            }
+        }
+
+        projectionMeshLockWaiters = waiting
+        projectionMeshDeadlocks = Self.projectionCycleMembers(in: waitsFor)
+    }
+
+    /// Every session on a cycle in the wait-for graph. The shared ledger publishes queue order,
+    /// not verdicts, so the cycle detection the local `LockManager` does for its own queue is
+    /// repeated here over the mesh-wide edges (LOCKING §8) — a chat waiting on a peer that is
+    /// waiting back on it is a genuine deadlock no single Mac can see alone.
+    static func projectionCycleMembers(
+        in graph: [SessionID: Set<SessionID>]
+    ) -> Set<SessionID> {
+        var members: Set<SessionID> = []
+        var state: [SessionID: Int] = [:]   // 1 = on the current path, 2 = finished
+        var stack: [SessionID] = []
+
+        func visit(_ node: SessionID) {
+            state[node] = 1
+            stack.append(node)
+            for next in graph[node] ?? [] {
+                switch state[next] {
+                case 1:
+                    // Everything from `next` up to the top of the stack is on the cycle.
+                    if let start = stack.firstIndex(of: next) {
+                        members.formUnion(stack[start...])
+                    }
+                case 2:
+                    break
+                default:
+                    visit(next)
+                }
+            }
+            stack.removeLast()
+            state[node] = 2
+        }
+
+        for node in graph.keys where state[node] == nil { visit(node) }
+        return members
+    }
+}
+
+// MARK: - Row → summary bridge
+//
+// The SwiftUI surfaces still speak `NucleicCore.SessionSummary`; switching them to
+// `NucleicSessionRow` is the *next* step, and doing it in the same change would mean rewriting
+// every list view before this fold had run once. So the accessors keep their return type and
+// source it from the projection through this bridge, and `projectionRows`/`openProjection` expose
+// the row type directly for the surfaces as they move over.
+
+extension SessionSummary {
+    /// Fold a projected row back into the summary shape.
+    ///
+    /// The row's `hostID` is always populated (origin is carried by the key, never by mutating
+    /// display payload), but `SessionSummary.hostID` means "lives on a *peer*" — every id-addressed
+    /// local verb keys on it being nil. So a local row's origin markers are nilled here, exactly
+    /// reproducing what `init(_ session:)` used to produce.
+    public init(row: NucleicSessionRow, localHostID: String) {
+        let isLocal = row.hostID == localHostID
+        self.id = row.sessionID
+        self.projectID = row.projectID
+        self.title = row.title
+        self.keywords = row.keywords.isEmpty ? nil : row.keywords.joined(separator: ",")
+        self.status = row.status
+        self.disposition = row.disposition
+        self.diffStat = row.diffStat
+        self.pendingApprovalCount = row.pendingApprovalCount
+        self.pendingQuestionCount = row.pendingQuestionCount
+        self.workerApprovalCount = row.workerApprovalCount
+        self.workerQuestionCount = row.workerQuestionCount
+        self.workerAttentionCount = row.workerAttentionCount
+        self.auto = row.auto
+        self.effort = row.effort
+        self.favorite = row.favorite
+        self.archived = row.archived
+        self.unseenCompletion = row.unseenCompletion
+        self.completionAcknowledgedAt = row.completionAcknowledgedAt
+        self.lastEventWasAutoship = row.lastEventWasAutoship ?? false
+        self.autoShipFailed = row.autoShipFailed ?? false
+        self.autoShipConflict = row.autoShipConflict ?? false
+        self.createdAt = row.createdAt
+        self.updatedAt = row.updatedAt
+        self.lastUserMessageAt = row.lastUserMessageAt
+        self.movedTo = row.movedTo
+        self.arrivedFromDeviceID = row.arrivedFrom?.deviceID
+        self.hostID = isLocal ? nil : row.hostID
+        self.spawnedBySessionID = row.workerParentSessionID
+        self.rootSpawnedBySessionID = row.workerRootSessionID
+        self.orchestraSequence = row.orchestraSequence.map {
+            OrchestraSequencePlacement(
+                id: $0.id, name: $0.name, purpose: $0.purpose, step: $0.step, count: $0.count,
+                dependsOnWorkerID: $0.dependsOnWorkerID)
+        }
+        self.orchestraBatch = row.orchestraBatch.map {
+            OrchestraBatchPlacement(id: $0.id, name: $0.name, purpose: $0.purpose)
+        }
+        self.foldedHostLabel = isLocal ? nil : row.foldedHostLabel
+    }
+}
+
+// MARK: - Destination-addressed owner router (SDK design §10.11)
+
+/// Where one routed command ended up. Returned rather than swallowed so a caller — and a test —
+/// can tell "ran here", "handed to its owner", "that owner is too old for this verb" and "that Mac
+/// isn't reachable" apart, instead of inferring all four from a `Bool`.
+public enum NucleicOwnerRouteOutcome: Sendable, Equatable {
+    /// Ran in-process against this Mac's authority.
+    case local
+    /// Handed to the owning Mac over the mesh.
+    case sent(hostID: String)
+    /// A product command was accepted and reached its terminal event. The terminal payload is
+    /// carried rather than discarded so callers can present completion artifacts or failures.
+    case app(hostID: String, terminal: NucleicAppEventKind)
+    /// The owner doesn't advertise the capability this verb needs.
+    case unsupported(hostID: String)
+    /// The owner isn't reachable right now; nothing was changed.
+    case unreachable(hostID: String)
+
+    public var delivered: Bool {
+        switch self {
+        case .local, .sent, .app: true
+        case .unsupported, .unreachable: false
+        }
+    }
+}
+
+/// The one place a viewer verb decides *where* it runs.
+///
+/// Every surface acts on a row that already knows its origin, so a verb no longer has to ask
+/// "is this local?" in a dozen call sites with a dozen slightly different answers: it hands the
+/// command to the router, which either calls this Mac's authority in-process or sends the typed
+/// `ClientMsg` (or `appRequest`) to the owning Mac, capability-gated, and converges the mirrored
+/// row with a `listSessions` pull on success.
+@MainActor
+public struct NucleicOwnerRouter {
+    private unowned let store: AppStore
+
+    public init(store: AppStore) {
+        self.store = store
+    }
+
+    // MARK: Destination
+
+    /// Whether `hostID` names this Mac. A nil host is local by construction — a summary with no
+    /// `hostID` is one of ours.
+    public func isLocal(_ hostID: String?) -> Bool {
+        guard let hostID, !hostID.isEmpty else { return true }
+        return hostID == store.projectionLocalHostID
+    }
+
+    public func isLocal(_ destination: NucleicCommandDestination) -> Bool {
+        isLocal(destination.hostID)
+    }
+
+    // MARK: Transport
+
+    /// Send one typed verb to a peer, gated on the capability it needs. `capability` reads the
+    /// owner's advertised card; a nil keypath means "v1 verb, every peer has it".
+    @discardableResult
+    public func send(
+        _ message: ClientMsg,
+        to hostID: String,
+        requiring capability: (@Sendable (PeerClient.PeerPresence) -> Bool)? = nil,
+        about title: String? = nil,
+        converge: Bool = true
+    ) async -> NucleicOwnerRouteOutcome {
+        if let capability {
+            let peer = store.meshPeers.first { $0.deviceID == hostID }
+            guard let peer, capability(peer) else {
+                store.lastError = Self.unsupportedMessage(title, store.meshHostLabel(hostID))
+                return .unsupported(hostID: hostID)
+            }
+        }
+        guard await store.projectionSendPeerCommand(message, to: hostID) else {
+            store.lastError = Self.unreachableMessage(title)
+            return .unreachable(hostID: hostID)
+        }
+        if converge {
+            _ = await store.projectionSendPeerCommand(.listSessions, to: hostID)
+        }
+        return .sent(hostID: hostID)
+    }
+
+    static func unreachableMessage(_ title: String?) -> String {
+        let what = title.map { "“\($0)”" } ?? "That chat"
+        return "\(what)’s Mac isn’t reachable right now — nothing was changed."
+    }
+
+    static func unsupportedMessage(_ title: String?, _ host: String) -> String {
+        let what = title.map { "“\($0)”" } ?? "That chat"
+        return "\(what) lives on \(host), which is running an older Nucleic that doesn’t support this yet."
+    }
+
+    // MARK: Typed generic verbs
+    //
+    // Each takes the row's origin, so a call site passes `summary.hostID` (or `openHostID`) and
+    // stops caring where the work happens.
+
+    @discardableResult
+    public func interrupt(
+        _ id: SessionID, on hostID: String?, reason: String? = nil, about title: String? = nil
+    ) async -> NucleicOwnerRouteOutcome {
+        guard let hostID, !isLocal(hostID) else {
+            try? await store.interrupt(id, reason: reason)
+            return .local
+        }
+        return await send(.interrupt(id, reason: reason), to: hostID, about: title, converge: false)
+    }
+
+    @discardableResult
+    public func skipToolCall(
+        _ id: SessionID, toolCallID: String, on hostID: String?, about title: String? = nil
+    ) async -> NucleicOwnerRouteOutcome {
+        guard let hostID, !isLocal(hostID) else {
+            try? await store.skipToolCall(id, toolCallID: toolCallID)
+            return .local
+        }
+        return await send(
+            .skipToolCall(id, toolCallID: toolCallID), to: hostID,
+            requiring: { $0.canSkipToolCall }, about: title, converge: false)
+    }
+
+    @discardableResult
+    public func revert(
+        _ id: SessionID, toSeq seq: UInt64, on hostID: String?, about title: String? = nil
+    ) async -> NucleicOwnerRouteOutcome {
+        guard let hostID, !isLocal(hostID) else {
+            try? await store.revert(id, toSeq: seq)
+            return .local
+        }
+        return await send(
+            .revert(id, toSeq: seq), to: hostID,
+            requiring: { $0.canRevertSession }, about: title, converge: false)
+    }
+
+    @discardableResult
+    public func stopBackgroundWatches(
+        _ id: SessionID, on hostID: String?, about title: String? = nil
+    ) async -> NucleicOwnerRouteOutcome {
+        guard let hostID, !isLocal(hostID) else {
+            try? await store.stopBackgroundWatches(id)
+            return .local
+        }
+        return await send(
+            .stopBackgroundWatches(id), to: hostID,
+            requiring: { $0.canStopBackgroundWatches }, about: title, converge: false)
+    }
+
+    @discardableResult
+    public func releaseLocks(
+        _ id: SessionID, on hostID: String?, about title: String? = nil
+    ) async -> NucleicOwnerRouteOutcome {
+        guard let hostID, !isLocal(hostID) else {
+            try? await store.releaseLocks(id)
+            return .local
+        }
+        return await send(
+            .releaseLocks(id), to: hostID,
+            requiring: { $0.canReleaseLocks }, about: title, converge: false)
+    }
+
+    @discardableResult
+    public func respondToApproval(
+        _ id: ApprovalID, _ decision: Decision, on hostID: String?, by who: String
+    ) async -> NucleicOwnerRouteOutcome {
+        guard let hostID, !isLocal(hostID) else {
+            try? await store.respondToApproval(id, decision, by: who)
+            return .local
+        }
+        return await send(
+            .approvalRespond(id, decision), to: hostID, converge: false)
+    }
+
+    @discardableResult
+    public func resolveProcessStall(
+        _ id: SessionID, stallID: String, kill: Bool, on hostID: String?, about title: String? = nil
+    ) async -> NucleicOwnerRouteOutcome {
+        guard let hostID, !isLocal(hostID) else {
+            try? await store.resolveProcessStall(id, stallID: stallID, kill: kill)
+            return .local
+        }
+        return await send(
+            .resolveProcessStall(id, stallID: stallID, kill: kill), to: hostID,
+            requiring: { $0.canResolveProcessStall }, about: title, converge: false)
+    }
+
+    @discardableResult
+    public func rename(
+        _ id: SessionID, to title: String, on hostID: String?
+    ) async -> NucleicOwnerRouteOutcome {
+        guard let hostID, !isLocal(hostID) else {
+            try? await store.renameSession(id, to: title)
+            return .local
+        }
+        return await send(.renameSession(id, title), to: hostID, about: title)
+    }
+
+    @discardableResult
+    public func setFavorite(
+        _ id: SessionID, _ favorite: Bool, on hostID: String?, about title: String? = nil
+    ) async -> NucleicOwnerRouteOutcome {
+        guard let hostID, !isLocal(hostID) else {
+            try? await store.setFavorite(id, favorite)
+            return .local
+        }
+        return await send(.setFavorite(id, favorite), to: hostID, about: title)
+    }
+
+    @discardableResult
+    public func setArchived(
+        _ id: SessionID, _ archived: Bool, on hostID: String?, about title: String? = nil
+    ) async -> NucleicOwnerRouteOutcome {
+        guard let hostID, !isLocal(hostID) else {
+            try? await store.setArchived(id, archived)
+            return .local
+        }
+        return await send(.setArchived(id, archived), to: hostID, about: title)
+    }
+
+    @discardableResult
+    public func delete(
+        _ id: SessionID, on hostID: String?, about title: String? = nil
+    ) async -> NucleicOwnerRouteOutcome {
+        guard let hostID, !isLocal(hostID) else {
+            try? await store.deleteSessionRemote(id)
+            return .local
+        }
+        return await send(.deleteSession(id), to: hostID, about: title)
+    }
+
+    @discardableResult
+    public func setModel(
+        _ id: SessionID, _ model: String?, on hostID: String?, about title: String? = nil
+    ) async -> NucleicOwnerRouteOutcome {
+        guard let hostID, !isLocal(hostID) else {
+            try? await store.setSessionModel(id, model)
+            return .local
+        }
+        return await send(.setSessionModel(id, model), to: hostID, about: title)
+    }
+
+    @discardableResult
+    public func setEffort(
+        _ id: SessionID, _ effort: String?, on hostID: String?, about title: String? = nil
+    ) async -> NucleicOwnerRouteOutcome {
+        guard let hostID, !isLocal(hostID) else {
+            try? await store.setSessionEffort(id, effort)
+            return .local
+        }
+        return await send(.setSessionEffort(id, effort), to: hostID, about: title)
+    }
+
+    @discardableResult
+    public func setAuto(
+        _ id: SessionID, _ auto: Bool, on hostID: String?, about title: String? = nil
+    ) async -> NucleicOwnerRouteOutcome {
+        guard let hostID, !isLocal(hostID) else {
+            try? await store.setSessionAuto(id, auto)
+            return .local
+        }
+        return await send(.setSessionAuto(id, auto), to: hostID, about: title)
+    }
+
+    @discardableResult
+    public func setAutoShip(
+        _ id: SessionID, _ autoShip: Bool, on hostID: String?, about title: String? = nil
+    ) async -> NucleicOwnerRouteOutcome {
+        guard let hostID, !isLocal(hostID) else {
+            try? await store.setSessionAutoShip(id, autoShip)
+            return .local
+        }
+        return await send(.setSessionAutoShip(id, autoShip), to: hostID, about: title)
+    }
+
+    @discardableResult
+    public func setShipBranch(
+        _ id: SessionID, _ branch: String?, on hostID: String?, about title: String? = nil
+    ) async -> NucleicOwnerRouteOutcome {
+        guard let hostID, !isLocal(hostID) else {
+            try? await store.setSessionShipBranch(id, branch)
+            return .local
+        }
+        return await send(.setSessionShipBranch(id, branch), to: hostID, about: title)
+    }
+
+    // MARK: Product commands (§10.11)
+
+    /// Route one product-level command to whichever Mac owns its destination. Local runs through
+    /// the very dispatcher the sync server hands a peer's request to, so the in-process path and
+    /// the wire path can't diverge; remote rides `ClientMsg.appRequest` in the `com.nucleic.command`
+    /// namespace, and the owner's reply lands in `hydrangeaAppMessageInbox` correlated by
+    /// `requestID`.
+    @discardableResult
+    public func route(
+        _ command: NucleicAppCommand, requestID: String = UUID().uuidString
+    ) async -> NucleicOwnerRouteOutcome {
+        let hostID = command.destination.hostID
+        let request = NucleicAppRequest(requestID: requestID, command: command)
+        let correlation = await store.projectionAppRequestCorrelator.register(
+            hostID: hostID, requestID: requestID,
+            timeout: store.projectionAppRequestTimeout)
+
+        if isLocal(hostID) {
+            // Subscribe before dispatch: the in-process owner emits `accepted` synchronously from
+            // `handleAppRequest`, so installing this pump afterward would lose the first event.
+            let replies = store.appEventHub.stream(for: hostID)
+            let pump = Task {
+                for await body in replies {
+                    await store.projectionReceiveAppEvent(
+                        HydrangeaAppMessage(
+                            namespace: NucleicFacetNamespace.command, body: body),
+                        from: hostID)
+                }
+            }
+            defer { pump.cancel() }
+            let peer = SyncAppMessagePeer(
+                deviceID: store.projectionLocalHostID,
+                deviceName: store.projectionLocalHostLabel,
+                grantedScope: .control)
+            do {
+                let body = try request.jsonValue()
+                try await store.handleAppRequest(
+                    SyncAppMessage(namespace: NucleicFacetNamespace.command, body: body),
+                    from: peer)
+                return try await completedAppOutcome(
+                    correlation, hostID: hostID)
+            } catch {
+                await store.projectionAppRequestCorrelator.cancel(
+                    hostID: hostID, requestID: requestID,
+                    error: NucleicAppRequestCorrelationError.endedBeforeTerminal(hostID: hostID))
+                store.lastError = error.localizedDescription
+                return .unreachable(hostID: hostID)
+            }
+        }
+        let peer = store.meshPeers.first { $0.deviceID == hostID }
+        guard let peer, peer.canRouteAppMessages else {
+            await store.projectionAppRequestCorrelator.cancel(
+                hostID: hostID, requestID: requestID,
+                error: NucleicAppRequestCorrelationError.endedBeforeTerminal(hostID: hostID))
+            store.lastError = Self.unsupportedMessage(nil, store.meshHostLabel(hostID))
+            return .unsupported(hostID: hostID)
+        }
+        guard await store.projectionSendAppRequest(request, to: hostID) else {
+            await store.projectionAppRequestCorrelator.cancel(
+                hostID: hostID, requestID: requestID,
+                error: NucleicAppRequestCorrelationError.disconnected(hostID: hostID))
+            store.lastError = Self.unreachableMessage(nil)
+            return .unreachable(hostID: hostID)
+        }
+        do {
+            return try await completedAppOutcome(
+                correlation, hostID: hostID)
+        } catch {
+            await store.projectionAppRequestCorrelator.cancel(
+                hostID: hostID, requestID: requestID,
+                error: NucleicAppRequestCorrelationError.endedBeforeTerminal(hostID: hostID))
+            store.lastError = error.localizedDescription
+            return .unreachable(hostID: hostID)
+        }
+    }
+
+    private func completedAppOutcome(
+        _ correlation: NucleicAppRequestCorrelator.Events,
+        hostID: String
+    ) async throws -> NucleicOwnerRouteOutcome {
+        var accepted = false
+        for try await event in correlation {
+            switch event {
+            case .accepted:
+                accepted = true
+            case .completed, .failed:
+                guard accepted else {
+                    throw NucleicAppRequestCorrelationError.terminalBeforeAccepted(
+                        hostID: hostID)
+                }
+                if case .failed(let message) = event { store.lastError = message }
+                return .app(hostID: hostID, terminal: event)
+            case .projectionInvalidated:
+                continue
+            }
+        }
+        throw NucleicAppRequestCorrelationError.endedBeforeTerminal(hostID: hostID)
+    }
+
+    /// The `com.nucleic.command` replies retained from one Mac, decoded and correlated. The inbox
+    /// keeps the last bodies per (device, namespace), so a caller that just routed a command can
+    /// find its own `requestID` here without holding a continuation open across a reconnect.
+    public func events(from hostID: String, correlating requestID: String) -> [NucleicAppEvent] {
+        store.hydrangeaAppMessageInbox
+            .bodies(from: hostID, namespace: NucleicFacetNamespace.command)
+            .compactMap { try? NucleicAppEvent(jsonValue: $0) }
+            .filter { $0.requestID == requestID }
+    }
+}
+
+extension AppStore {
+    /// The one router every viewer verb goes through.
+    public var ownerRouter: NucleicOwnerRouter { NucleicOwnerRouter(store: self) }
+
+    /// Hand an opaque Layer-1 app event to the Nucleic router after retaining it for diagnostics.
+    /// Correlated replies settle their pre-registered waiter; an uncorrelated invalidation asks
+    /// only this host for fresh list/dashboard state instead of refreshing the whole mesh.
+    func projectionReceiveAppEvent(
+        _ message: HydrangeaAppMessage, from hostID: String
+    ) async {
+        hydrangeaAppMessageInbox.append(
+            message.body, from: hostID, namespace: message.namespace)
+        guard message.namespace == NucleicFacetNamespace.command,
+              let event = try? NucleicAppEvent(jsonValue: message.body)
+        else { return }
+        if case .projectionInvalidated = event.event {
+            projectionScheduleInvalidationRefresh(for: hostID)
+        }
+        await projectionAppRequestCorrelator.receive(event, from: hostID)
+    }
+
+    private func projectionScheduleInvalidationRefresh(for hostID: String) {
+        guard projectionInvalidationRefreshTasks[hostID] == nil else { return }
+        let token = UUID()
+        projectionInvalidationRefreshTokens[hostID] = token
+        projectionInvalidationRefreshTasks[hostID] = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await Task.yield()
+            if hostID == self.projectionLocalHostID {
+                await self.projectionRefreshLocalList()
+            } else {
+                _ = await self.projectionSendPeerCommand(.listSessions, to: hostID)
+                _ = await self.projectionSendPeerCommand(.listDashboard, to: hostID)
+            }
+            guard self.projectionInvalidationRefreshTokens[hostID] == token else { return }
+            self.projectionInvalidationRefreshTasks[hostID] = nil
+            self.projectionInvalidationRefreshTokens[hostID] = nil
+        }
+    }
+
+    /// Peer transport, behind a test seam. Production sends over the node's client lease.
+    func projectionSendPeerCommand(_ message: ClientMsg, to hostID: String) async -> Bool {
+        if let sender = projectionPeerCommandSender {
+            return await sender(message, hostID)
+        }
+        return await hydrangeaNodeClientLease?.sendCommand(message, to: hostID) == true
+    }
+
+    func projectionSendAppRequest(_ request: NucleicAppRequest, to hostID: String) async -> Bool {
+        if let sender = projectionAppRequestSender {
+            return await sender(request, hostID)
+        }
+        guard let body = try? request.jsonValue() else { return false }
+        return await projectionSendPeerCommand(
+            .appRequest(namespace: NucleicFacetNamespace.command, body: body), to: hostID)
+    }
+}

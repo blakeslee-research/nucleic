@@ -390,6 +390,11 @@ struct NucleicApp: App {
                     // no turn can run against unreconciled lock state), and the orphan/GC
                     // maintenance waits for runDeferredStartupMaintenanceOnce() below.
                     await store.loadSessions(deferringStartupMaintenance: true)
+                    // Start the unified projection deterministically, right after the sessions it
+                    // folds are installed — rather than leaving it to whichever view happens to
+                    // read it first. Idempotent, so the lazy start behind every accessor stays a
+                    // safety net instead of the thing that decides when the pipeline begins.
+                    store.startUnifiedProjection()
                     // Warm the Systems sidebar before it is opened and retain its VM, container,
                     // and Hydrangea snapshots on AppStore across sidebar-mode switches.
                     store.startSystemsPolling()

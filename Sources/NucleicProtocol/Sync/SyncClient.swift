@@ -117,6 +117,8 @@ public actor SyncClient {
         /// The host's per-provider install/auth state (and which providers it can broker a
         /// sign-in for) — pushed post-hello and on every change.
         case agentAuthStatus([WireProviderAuthStatus])
+        /// A schema-blind application event. The namespace owner interprets the body.
+        case appEvent(namespace: String, body: JSONValue)
         /// The host answered this client's `directOffer` (Hydrangea direct, SYNC §3.3) with its
         /// own candidates/NAT/token — start punching.
         case directAnswer(DirectPunchOffer)
@@ -434,6 +436,8 @@ public actor SyncClient {
             case .agentLoginChallenge(let challenge): emit?.yield(.agentLoginChallenge(challenge))
             case .agentLoginResult(let result): emit?.yield(.agentLoginResult(result))
             case .agentAuthStatus(let statuses): emit?.yield(.agentAuthStatus(statuses))
+            case .appEvent(let namespace, let body):
+                emit?.yield(.appEvent(namespace: namespace, body: body))
             case .directAnswer(let offer): emit?.yield(.directAnswer(offer))
             case .directGo: emit?.yield(.directGo)
             case .directDecline(let reason): emit?.yield(.directDecline(reason))

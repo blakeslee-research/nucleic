@@ -1396,7 +1396,7 @@ public enum HeuristicSummary {
         switch session.status {
         case .awaitingApproval: return "Approve or deny the pending action"
         case .awaitingInput, .finished: return "Send your next instruction"
-        case .running, .provisioning: return "Wait for the current run to finish"
+        case .queued, .running, .provisioning: return "Wait for the current run to finish"
         case .interrupted: return "Resume or send a new message"
         case .error: return "Review the error and retry"
         case .idle: return nil

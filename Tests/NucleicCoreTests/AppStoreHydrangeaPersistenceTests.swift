@@ -5,7 +5,9 @@ import NucleicProtocol
 @testable import NucleicCore
 
 @MainActor
-@Suite("AppStore Hydrangea persistence", .serialized, .isolatedContainerSettings)
+@Suite(
+    "AppStore Hydrangea persistence", .serialized, .isolatedContainerSettings,
+    .serializedHydrangeaNodeOverride)
 struct AppStoreHydrangeaPersistenceTests {
     private let now = Date(timeIntervalSince1970: 1_700_000_000)
 

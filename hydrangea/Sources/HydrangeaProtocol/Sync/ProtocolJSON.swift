@@ -106,6 +106,10 @@ extension ProtocolJSON {
         case .approvalRespond: "approvalRespond"
         case .sendInput: "sendInput"
         case .interrupt: "interrupt"
+        case .skipToolCall: "skipToolCall"
+        case .revert: "revert"
+        case .stopBackgroundWatches: "stopBackgroundWatches"
+        case .releaseLocks: "releaseLocks"
         case .ping: "ping"
         case .startChat: "startChat"
         case .startChatDirect: "startChatDirect"
@@ -169,6 +173,7 @@ extension ProtocolJSON {
         case .agentLoginBegin: "agentLoginBegin"
         case .agentLoginCallback: "agentLoginCallback"
         case .agentLoginCancel: "agentLoginCancel"
+        case .appRequest: "appRequest"
         }
     }
 
@@ -239,6 +244,7 @@ extension ProtocolJSON {
         case .agentLoginChallenge: "agentLoginChallenge"
         case .agentLoginResult: "agentLoginResult"
         case .agentAuthStatus: "agentAuthStatus"
+        case .appEvent: "appEvent"
         case .error: "error"
         case .pong: "pong"
         case .unknown: "unknown"

@@ -371,6 +371,12 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
     /// overlays that do link one set it explicitly. Encoded unconditionally in both dialects, like
     /// the fleet-gate bits above. Omitted ⇒ `false`.
     public let canRestoreHydrangeaRetainedRootsV1: Bool
+    /// Negotiated receive-side support for descendant approval carriers.
+    public let canServeTreeApprovals: Bool
+    /// Whether this client can receive schema-blind application events.
+    public let canRouteAppMessages: Bool
+    /// Whether this client understands the unified generic projection contract.
+    public let canServeUnifiedProjection: Bool
 
     public init(
         mesh: Int = 0, canHost: Bool = false, canRunAgents: Bool = false,
@@ -383,7 +389,10 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         hydrangeaStorage: WireHydrangeaStoragePresence? = nil,
         canOpenSealedV2: Bool = false,
         maxDecodableWireDialect: Int = SyncProtocol.version,
-        canRestoreHydrangeaRetainedRootsV1: Bool = false
+        canRestoreHydrangeaRetainedRootsV1: Bool = false,
+        canServeTreeApprovals: Bool = false,
+        canRouteAppMessages: Bool = false,
+        canServeUnifiedProjection: Bool = false
     ) {
         self.mesh = mesh
         self.canHost = canHost
@@ -399,6 +408,9 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         self.canOpenSealedV2 = canOpenSealedV2
         self.maxDecodableWireDialect = maxDecodableWireDialect
         self.canRestoreHydrangeaRetainedRootsV1 = canRestoreHydrangeaRetainedRootsV1
+        self.canServeTreeApprovals = canServeTreeApprovals
+        self.canRouteAppMessages = canRouteAppMessages
+        self.canServeUnifiedProjection = canServeUnifiedProjection
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -415,6 +427,7 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         case canOpenSealedV2
         case maxDecodableWireDialect
         case canRestoreHydrangeaRetainedRootsV1
+        case canServeTreeApprovals, canRouteAppMessages, canServeUnifiedProjection
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -441,6 +454,12 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
             ?? HydrangeaWireDialect.v1.rawValue
         self.canRestoreHydrangeaRetainedRootsV1 =
             try c.decodeIfPresent(Bool.self, forKey: .canRestoreHydrangeaRetainedRootsV1) ?? false
+        self.canServeTreeApprovals =
+            try c.decodeIfPresent(Bool.self, forKey: .canServeTreeApprovals) ?? false
+        self.canRouteAppMessages =
+            try c.decodeIfPresent(Bool.self, forKey: .canRouteAppMessages) ?? false
+        self.canServeUnifiedProjection =
+            try c.decodeIfPresent(Bool.self, forKey: .canServeUnifiedProjection) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -463,6 +482,9 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         try c.encode(maxDecodableWireDialect, forKey: .maxDecodableWireDialect)
         try c.encode(
             canRestoreHydrangeaRetainedRootsV1, forKey: .canRestoreHydrangeaRetainedRootsV1)
+        try c.encode(canServeTreeApprovals, forKey: .canServeTreeApprovals)
+        try c.encode(canRouteAppMessages, forKey: .canRouteAppMessages)
+        try c.encode(canServeUnifiedProjection, forKey: .canServeUnifiedProjection)
     }
 }
 

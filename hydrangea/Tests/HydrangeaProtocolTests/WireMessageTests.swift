@@ -16,6 +16,53 @@ import Testing
         pendingApprovalCount: 1, favorite: true, archived: false,
         updatedAt: Date(timeIntervalSince1970: 1_700_000_000))
 
+    /// `withStatus` exists so no call site has to open-code a 38-field memberwise copy; the
+    /// value of that only holds if it carries *every* field, including ones added after it was
+    /// written. A property added to the type and forgotten here comes back as the initializer's
+    /// default instead of the source value, which is exactly what the field-by-field walk sees.
+    @Test func withStatusReplacesOnlyTheStatus() {
+        let full = SessionSummary(
+            sessionID: SessionID(rawValue: "s1"), projectID: "p1", projectName: "ProjA",
+            backend: .claudeCode, status: .queued, disposition: .completed,
+            title: "auth-refactor", branch: "nucleic/auth", lastSeq: 120, revertEpoch: 4,
+            diffStat: DiffStat(filesChanged: 3, added: 312, removed: 40),
+            pendingApprovalCount: 1, pendingQuestionCount: 2,
+            firstApprovalID: ApprovalID(rawValue: "a1"), firstApprovalIsHighRisk: true,
+            favorite: true, archived: true, queuedMessage: "later",
+            queuedMessages: [QueuedMessage(
+                id: UUID(uuidString: "00000000-0000-0000-0000-0000000000AA")!, text: "later")],
+            model: "opus", effort: "high", routedLevel: 3, routedPurpose: "code",
+            auto: true, autoShip: true, shipBranch: "ship/auth", contextInputTokens: 4096,
+            updatedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            lastUserMessageAt: Date(timeIntervalSince1970: 1_700_000_100),
+            movedTo: MovedDestination(deviceID: "d2", deviceName: "Studio"),
+            arrivedFrom: ArrivedFrom(deviceID: "d3", deviceName: "Air"),
+            workerParentSessionID: SessionID(rawValue: "parent"),
+            workerRootSessionID: SessionID(rawValue: "root"),
+            dependencyParentSessionID: SessionID(rawValue: "dep"),
+            worktreePath: "/tmp/wt", createdAt: Date(timeIntervalSince1970: 1_699_000_000),
+            parentRef: "dev", appFacets: ["com.example": .object(["k": .string("v")])])
+
+        let restatused = full.withStatus(.running)
+        #expect(restatused.status == .running)
+
+        let source = Array(Mirror(reflecting: full).children)
+        let copy = Array(Mirror(reflecting: restatused).children)
+        #expect(source.count == 38)
+        #expect(copy.count == source.count)
+        for (lhs, rhs) in zip(source, copy) {
+            #expect(lhs.label == rhs.label)
+            if lhs.label == "status" {
+                #expect(String(describing: rhs.value) != String(describing: lhs.value))
+            } else if String(describing: rhs.value) != String(describing: lhs.value) {
+                Issue.record("withStatus dropped \(lhs.label ?? "an unlabelled field")")
+            }
+        }
+
+        // Round-tripping the status back yields the original value outright.
+        #expect(restatused.withStatus(full.status) == full)
+    }
+
     @Test func releaseChannelCompatibility() {
         // Same channel always matches.
         for ch: ReleaseChannel in [.local, .canary, .beta, .releaseCandidate, .release] {

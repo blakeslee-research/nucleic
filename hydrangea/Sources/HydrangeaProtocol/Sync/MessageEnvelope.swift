@@ -11,7 +11,11 @@ public enum ClientMsg: Sendable, Equatable {
     case unsubscribe(SessionID)
     case approvalRespond(ApprovalID, Decision)
     case sendInput(SessionID, AgentInput)     // scope ≥ approve
-    case interrupt(SessionID)                 // scope ≥ control
+    case interrupt(SessionID, reason: String? = nil) // scope ≥ control
+    case skipToolCall(SessionID, toolCallID: String)
+    case revert(SessionID, toSeq: UInt64)
+    case stopBackgroundWatches(SessionID)
+    case releaseLocks(SessionID)
     case ping
     // Control scope:
     /// **Mesh dispatch**: place a chat on this host on another device's behalf, correlated by
@@ -260,6 +264,8 @@ public enum ClientMsg: Sendable, Equatable {
     /// The device abandoned the attempt (sheet dismissed / timeout) — the host discards the
     /// PKCE state and answers with a failed `agentLoginResult`. Carries the `requestID`.
     case agentLoginCancel(String)
+    /// A schema-blind application request. The namespace owns and interprets the complete body.
+    case appRequest(namespace: String, body: JSONValue)
 }
 
 /// Host → Client messages (SYNC_PROTOCOL §5.2). Forward-compatible: unknown tags decode to
@@ -460,6 +466,9 @@ public enum HostMsg: Sendable, Equatable {
     /// for), pushed post-hello and on every change — the wire projection of Settings ▸ Agents.
     case agentAuthStatus([WireProviderAuthStatus])
 
+    /// A schema-blind application event. Correlation, when needed, lives inside the body.
+    case appEvent(namespace: String, body: JSONValue)
+
     case error(WireError)
     case pong
     /// An unrecognized future message tag (forward-compat); the client ignores it.
@@ -470,6 +479,7 @@ public enum HostMsg: Sendable, Equatable {
 
 private enum EnvelopeKey: String, CodingKey {
     case t, sessionID, approvalID, decision, input, tag
+    case toolCallID, toSeq, namespace, body
     case request, todoID, projectID, todoStatus, title, flag, mode
     // Remote resolution of a "host command looks hung" alert (the Kill / Keep-waiting buttons).
     case stallID, kill
@@ -556,7 +566,22 @@ extension ClientMsg: Codable {
             self = .sendInput(
                 try c.decode(SessionID.self, forKey: .sessionID),
                 try c.decode(AgentInput.self, forKey: .input))
-        case "interrupt": self = .interrupt(try c.decode(SessionID.self, forKey: .sessionID))
+        case "interrupt":
+            self = .interrupt(
+                try c.decode(SessionID.self, forKey: .sessionID),
+                reason: try c.decodeIfPresent(String.self, forKey: .reason))
+        case "skipToolCall":
+            self = .skipToolCall(
+                try c.decode(SessionID.self, forKey: .sessionID),
+                toolCallID: try c.decode(String.self, forKey: .toolCallID))
+        case "revert":
+            self = .revert(
+                try c.decode(SessionID.self, forKey: .sessionID),
+                toSeq: try c.decode(UInt64.self, forKey: .toSeq))
+        case "stopBackgroundWatches":
+            self = .stopBackgroundWatches(try c.decode(SessionID.self, forKey: .sessionID))
+        case "releaseLocks":
+            self = .releaseLocks(try c.decode(SessionID.self, forKey: .sessionID))
         case "ping": self = .ping
         case "listDashboard": self = .listDashboard
         case "startChat": self = .startChat(try c.decode(StartChatRequest.self, forKey: .request))
@@ -716,6 +741,10 @@ extension ClientMsg: Codable {
                 try c.decode(WireAgentLoginCallback.self, forKey: .agentLogin))
         case "agentLoginCancel":
             self = .agentLoginCancel(try c.decode(String.self, forKey: .requestID))
+        case "appRequest":
+            self = .appRequest(
+                namespace: try c.decode(String.self, forKey: .namespace),
+                body: try c.decode(JSONValue.self, forKey: .body))
         case let other:
             throw DecodingError.dataCorruptedError(
                 forKey: .t, in: c, debugDescription: "Unknown ClientMsg \(other)")
@@ -742,8 +771,24 @@ extension ClientMsg: Codable {
             try c.encode("sendInput", forKey: .t)
             try c.encode(id, forKey: .sessionID)
             try c.encode(input, forKey: .input)
-        case .interrupt(let id):
-            try c.encode("interrupt", forKey: .t); try c.encode(id, forKey: .sessionID)
+        case .interrupt(let id, let reason):
+            try c.encode("interrupt", forKey: .t)
+            try c.encode(id, forKey: .sessionID)
+            try c.encodeIfPresent(reason, forKey: .reason)
+        case .skipToolCall(let id, let toolCallID):
+            try c.encode("skipToolCall", forKey: .t)
+            try c.encode(id, forKey: .sessionID)
+            try c.encode(toolCallID, forKey: .toolCallID)
+        case .revert(let id, let toSeq):
+            try c.encode("revert", forKey: .t)
+            try c.encode(id, forKey: .sessionID)
+            try c.encode(toSeq, forKey: .toSeq)
+        case .stopBackgroundWatches(let id):
+            try c.encode("stopBackgroundWatches", forKey: .t)
+            try c.encode(id, forKey: .sessionID)
+        case .releaseLocks(let id):
+            try c.encode("releaseLocks", forKey: .t)
+            try c.encode(id, forKey: .sessionID)
         case .ping:
             try c.encode("ping", forKey: .t)
         case .listDashboard:
@@ -930,6 +975,10 @@ extension ClientMsg: Codable {
         case .agentLoginCancel(let requestID):
             try c.encode("agentLoginCancel", forKey: .t)
             try c.encode(requestID, forKey: .requestID)
+        case .appRequest(let namespace, let body):
+            try c.encode("appRequest", forKey: .t)
+            try c.encode(namespace, forKey: .namespace)
+            try c.encode(body, forKey: .body)
         }
     }
 }
@@ -1057,6 +1106,10 @@ extension HostMsg: Codable {
             self = .agentLoginResult(try c.decode(WireAgentLoginResult.self, forKey: .agentLogin))
         case "agentAuthStatus":
             self = .agentAuthStatus(try c.decode([WireProviderAuthStatus].self, forKey: .authStatus))
+        case "appEvent":
+            self = .appEvent(
+                namespace: try c.decode(String.self, forKey: .namespace),
+                body: try c.decode(JSONValue.self, forKey: .body))
         case "error": self = .error(try WireError(from: decoder))
         case "pong": self = .pong
         default: self = .unknown(tag)  // forward-compatible
@@ -1201,6 +1254,10 @@ extension HostMsg: Codable {
         case .agentAuthStatus(let statuses):
             try c.encode("agentAuthStatus", forKey: .t)
             try c.encode(statuses, forKey: .authStatus)
+        case .appEvent(let namespace, let body):
+            try c.encode("appEvent", forKey: .t)
+            try c.encode(namespace, forKey: .namespace)
+            try c.encode(body, forKey: .body)
         case .error(let e):
             try c.encode("error", forKey: .t); try e.encode(to: encoder)
         case .pong:
