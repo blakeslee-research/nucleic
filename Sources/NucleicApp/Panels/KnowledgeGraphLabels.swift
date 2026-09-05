@@ -3,17 +3,18 @@ import Foundation
 
 /// Which entities get their name drawn, when drawing every name would be a wall of text.
 ///
-/// A badge is 34 points across; the caption under it is closer to 100×40. So a graph laid out
-/// densely enough that badges merely *approach* each other already has captions three deep, and past
-/// a couple of hundred entities the names stop being readable at exactly the point the picture gets
-/// interesting. The canvas used to answer that by dropping every caption while the layout moved,
-/// which trades one unreadable state for a blank one.
+/// A node is at most 34 points across and a few points across in a big graph; the caption under it
+/// is closer to 100×40. So a graph laid out densely enough that nodes merely *approach* each other on
+/// screen already has captions three deep, and past a couple of hundred entities the names stop being
+/// readable at exactly the point the picture gets interesting. The canvas used to answer that by
+/// dropping every caption while the layout moved, which trades one unreadable state for a blank one.
 ///
-/// This rations them instead. Labels are handed out greedily in importance order — an entity's
-/// degree first, because on a relation graph the thing everything points at is the landmark you
-/// navigate by — and a label is refused if it would land within a caption's width of one already
-/// placed. What comes out is one name per neighborhood, on the most connected node in it: enough to
-/// say what part of the graph you are looking at, without the text collapsing into mush.
+/// This rations them instead. Labels are handed out greedily in importance order — the selection's
+/// own neighbors, then the half of the picture in front of the pivot, then an entity's degree,
+/// because on a relation graph the thing everything points at is the landmark you navigate by — and
+/// a label is refused if it would land within a caption's width of one already placed. What comes
+/// out is one name per neighborhood, on the most connected node in front: enough to say what part of
+/// the graph you are looking at, without the text collapsing into mush.
 ///
 /// Two properties worth keeping in mind:
 ///
@@ -53,16 +54,28 @@ enum KnowledgeGraphLabels {
         /// other way round. The selected and hovered entities: the reader is asking about that one
         /// specifically, so it is the one label that may not be rationed away.
         var isForced: Bool
+        /// Ranked ahead of everything but a forced label, while still respecting the spacing: the
+        /// selected entity's neighbors, which are the context the selection is read in. Not forced
+        /// outright, because a hub's twenty neighbors captioned regardless of crowding would be
+        /// the wall of text this exists to prevent.
+        var isContext: Bool
+        /// Which depth band the node is in, lower first: 0 for the half of the picture nearer the
+        /// reader than the point the camera turns around, 1 for the half behind it. Ranked ahead of
+        /// importance, because a name floating over a cluster that is actually *in front of* its
+        /// node is worse than no name — it captions the wrong thing.
+        var depthRank: Int
 
         init(
             name: String, center: CGPoint, relationCount: Int = 0, observationCount: Int = 0,
-            isForced: Bool = false
+            isForced: Bool = false, isContext: Bool = false, depthRank: Int = 0
         ) {
             self.name = name
             self.center = center
             self.relationCount = relationCount
             self.observationCount = observationCount
             self.isForced = isForced
+            self.isContext = isContext
+            self.depthRank = depthRank
         }
     }
 
@@ -86,6 +99,8 @@ enum KnowledgeGraphLabels {
             .filter { visibleArea.contains($0.center) }
             .sorted { a, b in
                 if a.isForced != b.isForced { return a.isForced }
+                if a.isContext != b.isContext { return a.isContext }
+                if a.depthRank != b.depthRank { return a.depthRank < b.depthRank }
                 if a.relationCount != b.relationCount { return a.relationCount > b.relationCount }
                 if a.observationCount != b.observationCount {
                     return a.observationCount > b.observationCount

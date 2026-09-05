@@ -500,7 +500,7 @@ extension AppStore {
             changesRows = true
 
         case .macPairRequested, .macPairResolved, .casts, .settings, .intelligenceCatalog,
-             .hydrangeaHeadAdvanced, .hydrangeaLockLedgerAdvanced:
+             .hydrangeaHeadAdvanced, .hydrangeaLockLedgerAdvanced, .hydrangeaStorageChanged:
             // Nothing the product fold reads: pairing and cast traffic are their own surfaces, and
             // the two Hydrangea heads are storage-layer replication signals (a manifest, a lock
             // ledger tip) that reach the projection, when they matter at all, as the *folded*

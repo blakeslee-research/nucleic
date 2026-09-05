@@ -45,6 +45,7 @@ public actor SyncClient {
         // requestID); `hydrangeaHeadAdvanced` is the owner's unsolicited push.
         case hydrangeaHeads(HydrangeaHeadsReply)
         case hydrangeaHeadAdvanced(HydrangeaHead)
+        case hydrangeaStorageChanged(WireHydrangeaStoragePresence)
         case hydrangeaManifestData(HydrangeaBlobData)
         case hydrangeaManifestUnavailable(HydrangeaBlobUnavailable)
         case hydrangeaShardData(HydrangeaBlobData)
@@ -407,6 +408,8 @@ public actor SyncClient {
             case .transcriptUnavailable(let un): emit?.yield(.transcriptUnavailable(un))
             case .hydrangeaHeads(let reply): emit?.yield(.hydrangeaHeads(reply))
             case .hydrangeaHeadAdvanced(let head): emit?.yield(.hydrangeaHeadAdvanced(head))
+            case .hydrangeaStorageChanged(let presence):
+                emit?.yield(.hydrangeaStorageChanged(presence))
             case .hydrangeaManifestData(let data): emit?.yield(.hydrangeaManifestData(data))
             case .hydrangeaManifestUnavailable(let un): emit?.yield(.hydrangeaManifestUnavailable(un))
             case .hydrangeaShardData(let data): emit?.yield(.hydrangeaShardData(data))

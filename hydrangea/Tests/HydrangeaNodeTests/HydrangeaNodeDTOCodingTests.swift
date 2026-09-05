@@ -141,7 +141,7 @@ struct HydrangeaNodeDTOCodingTests {
 
         try expectCoding(
             pairedDevice,
-            pinned: #"{"addresses":{"lanHint":"studio.local:9443","relayRoomID":"room-1","tailnet":"100.64.0.1","updatedAt":"2024-01-02T03:04:05Z"},"capabilities":{"canHost":true,"canRunAgents":true},"deviceID":"device-1","kind":"mac","label":"Travel Mac","lastSeenAt":"2024-01-02T03:05:05Z","pairedAt":"2024-01-02T03:04:05Z","pushToken":"push-token","relayMembershipToken":"relay-token","relayURL":"https://relay.example.test","scope":"control","staticPublicKey":"AQID","wireObservation":{"canOpenSealedV2At":"2024-01-02T03:04:05Z","channel":"canary","lastAdvertisedCanOpenSealedV2":true,"lastAdvertisedCanRestoreHydrangeaRetainedRootsV1":false,"maxDecodableWireDialect":2,"negotiatedWireDialect":1,"observedAt":"2024-01-02T03:05:05Z"}}"#)
+            pinned: #"{"addresses":{"lanHint":"studio.local:9443","relayRoomID":"room-1","tailnet":"100.64.0.1","updatedAt":"2024-01-02T03:04:05Z"},"capabilities":{"canHost":true,"canRunAgents":true},"deviceID":"device-1","kind":"mac","label":"Travel Mac","lastSeenAt":"2024-01-02T03:05:05Z","pairedAt":"2024-01-02T03:04:05Z","pushToken":"push-token","relayMembershipToken":"relay-token","relayURL":"https://relay.example.test","scope":"control","staticPublicKey":"AQID","wireObservation":{"canOpenSealedV2At":"2024-01-02T03:04:05Z","channel":"canary","hydrangeaStorage":{"hydrangeaAcceptsNewPlacements":true,"hydrangeaAlwaysOn":false,"hydrangeaRemainingBudgetBytes":805306368,"hydrangeaStorageMode":"optimize"},"lastAdvertisedCanOpenSealedV2":true,"lastAdvertisedCanRestoreHydrangeaRetainedRootsV1":false,"maxDecodableWireDialect":2,"negotiatedWireDialect":1,"observedAt":"2024-01-02T03:05:05Z"}}"#)
     }
 
     @Test func diagnosticDTOsHavePinnedStableJSON() throws {
@@ -190,7 +190,8 @@ struct HydrangeaNodeDTOCodingTests {
             producerGenerationID: 8,
             replicationGenerationID: 7,
             lastTickAt: instant,
-            lastError: failure)
+            lastError: failure,
+            storage: nil)
         try expectCoding(HydrangeaDurabilityState.running, pinned: #""running""#)
         try expectCoding(
             durability,
@@ -198,6 +199,29 @@ struct HydrangeaNodeDTOCodingTests {
         try expectCoding(
             HydrangeaNode.Event.durabilityDiagnosticsChanged(durability),
             pinned: #"{"durabilityDiagnosticsChanged":{"_0":{"lastError":{"code":"transportFailed","message":"relay unavailable"},"lastTickAt":"2024-01-02T03:04:05Z","producerGenerationID":8,"replicationGenerationID":7,"state":"running"}}}"#)
+        try expectCoding(
+            HydrangeaStorageDiagnostics(
+                role: .optimize,
+                bytesUsed: 11,
+                bytesCountedAgainstCap: 10,
+                capBytes: 9,
+                overCap: true,
+                declinedProjectCount: 3,
+                evictionCandidateCount: 2,
+                unreadableLedgerCount: 1,
+                recoveredEvictions: 2,
+                unresolvedEvictions: 1),
+            pinned: #"{"bytesCountedAgainstCap":10,"bytesUsed":11,"capBytes":9,"declinedProjectCount":3,"diskPressure":false,"evictionCandidateCount":2,"evictionHistoryUnreadable":false,"overCap":true,"recoveredEvictions":2,"role":"optimize","unreadableLedgerCount":1,"unresolvedEvictions":1}"#)
+
+        // A payload written before the recovery counters existed still decodes; the counters
+        // default to zero rather than failing the whole diagnostics snapshot.
+        let legacyStorage = try JSONDecoder().decode(
+            HydrangeaStorageDiagnostics.self,
+            from: Data(
+                #"{"bytesCountedAgainstCap":10,"bytesUsed":11,"capBytes":9,"declinedProjectCount":3,"evictionCandidateCount":2,"overCap":true,"role":"optimize","unreadableLedgerCount":1}"#
+                    .utf8))
+        #expect(legacyStorage.recoveredEvictions == 0)
+        #expect(legacyStorage.unresolvedEvictions == 0)
 
         let head = HydrangeaHead(
             key: HydrangeaStreamKey(
@@ -226,7 +250,7 @@ struct HydrangeaNodeDTOCodingTests {
                     heads: [head])],
                 blocked: [.init(uuid: requestID, reason: "shallow clone")],
                 peers: [.init(deviceID: "peer-1", reported: true, caughtUp: 1, behind: 0)]),
-            pinned: #"{"blocked":[{"reason":"shallow clone","uuid":"11111111-2222-3333-4444-555555555555"}],"peers":[{"behind":0,"caughtUp":1,"deviceID":"peer-1","reported":true}],"projects":[{"heads":[{"key":{"projectUUID":"11111111-2222-3333-4444-555555555555","sessionID":"session-1","stream":"history"},"keyMissing":false,"manifestID":"manifest-1","ownerGeneration":2,"snapshotSeq":3}],"usage":{"bytes":4,"manifestCount":2,"quarantinedCount":3,"shardCount":1},"uuid":"11111111-2222-3333-4444-555555555555"}]}"#)
+            pinned: #"{"blocked":[{"reason":"shallow clone","uuid":"11111111-2222-3333-4444-555555555555"}],"bytesCountedAgainstCap":0,"bytesUsed":0,"declinedForCap":[],"diskPressure":false,"evictionHistoryUnreadable":false,"evictionPreview":[],"lastEvictions":[],"overCap":false,"peers":[{"behind":0,"caughtUp":1,"deviceID":"peer-1","reported":true}],"projects":[{"awaitingDirectLink":false,"declinedNotAssigned":false,"durability":{"notProtected":{"reason":"unknown"}},"heads":[{"key":{"projectUUID":"11111111-2222-3333-4444-555555555555","sessionID":"session-1","stream":"history"},"keyMissing":false,"manifestID":"manifest-1","ownerGeneration":2,"snapshotSeq":3}],"holderCount":1,"holdingReason":"unknown","usage":{"bytes":4,"manifestCount":2,"quarantinedCount":3,"shardCount":1},"uuid":"11111111-2222-3333-4444-555555555555"}],"unreadableLedgerCount":0}"#)
     }
 
     @Test func promotedDiagnosticsDTOsHavePinnedStableJSON() throws {
@@ -268,8 +292,32 @@ struct HydrangeaNodeDTOCodingTests {
                 isStoreEmpty: false,
                 emptyProjectCount: 8,
                 projectCount: 9,
-                shardCount: 10),
-            pinned: #"{"activeTransports":["lan","relay"],"blockedProjectCount":5,"connectedControllerCount":1,"connectedPeerCount":2,"emptyProjectCount":8,"isStoreEmpty":false,"meshState":"running","missingKeyProjectCount":6,"pairedDeviceCount":4,"projectCount":9,"quarantinedItemCount":7,"shardCount":10,"storeAvailable":true,"totalPeerCount":3}"#)
+                shardCount: 10,
+                overCap: true,
+                diskCapDeclinedProjectCount: 11),
+            pinned: #"{"activeTransports":["lan","relay"],"blockedProjectCount":5,"connectedControllerCount":1,"connectedPeerCount":2,"diskCapDeclinedProjectCount":11,"diskPressure":false,"emptyProjectCount":8,"evictionHistoryUnreadable":false,"isStoreEmpty":false,"meshState":"running","missingKeyProjectCount":6,"overCap":true,"pairedDeviceCount":4,"projectCount":9,"quarantinedItemCount":7,"shardCount":10,"storeAvailable":true,"totalPeerCount":3}"#)
+        let legacySummary = #"{"activeTransports":["lan","relay"],"blockedProjectCount":5,"connectedControllerCount":1,"connectedPeerCount":2,"emptyProjectCount":8,"isStoreEmpty":false,"meshState":"running","missingKeyProjectCount":6,"pairedDeviceCount":4,"projectCount":9,"quarantinedItemCount":7,"shardCount":10,"storeAvailable":true,"totalPeerCount":3}"#
+        let decodedLegacySummary = try JSONDecoder().decode(
+            HydrangeaHealthSummary.self, from: Data(legacySummary.utf8))
+        #expect(!decodedLegacySummary.overCap)
+        #expect(decodedLegacySummary.diskCapDeclinedProjectCount == 0)
+        #expect(!decodedLegacySummary.diskPressure)
+        #expect(!decodedLegacySummary.evictionHistoryUnreadable)
+
+        // A peer on the previous build sends neither new key; both must decode to `false` rather
+        // than failing the whole diagnostics payload.
+        let legacyStorage = #"{"bytesCountedAgainstCap":10,"bytesUsed":11,"capBytes":9,"declinedProjectCount":3,"evictionCandidateCount":2,"overCap":true,"role":"optimize","unreadableLedgerCount":1}"#
+        let decodedLegacyStorage = try JSONDecoder().decode(
+            HydrangeaStorageDiagnostics.self, from: Data(legacyStorage.utf8))
+        #expect(!decodedLegacyStorage.diskPressure)
+        #expect(!decodedLegacyStorage.evictionHistoryUnreadable)
+        #expect(decodedLegacyStorage.unreadableLedgerCount == 1)
+
+        let legacySnapshot = #"{"blocked":[],"bytesCountedAgainstCap":0,"bytesUsed":0,"declinedForCap":[],"evictionPreview":[],"lastEvictions":[],"overCap":false,"peers":[],"projects":[],"unreadableLedgerCount":0}"#
+        let decodedLegacySnapshot = try JSONDecoder().decode(
+            HydrangeaStoreSnapshot.self, from: Data(legacySnapshot.utf8))
+        #expect(!decodedLegacySnapshot.diskPressure)
+        #expect(!decodedLegacySnapshot.evictionHistoryUnreadable)
     }
 
     @Test func garbageCollectionDiagnosticsRoundTripInDeterministicProjectOrder() throws {
@@ -471,7 +519,10 @@ struct HydrangeaNodeDTOCodingTests {
 
         try expectCoding(
             clientPeer,
-            pinned: #"{"appFacets":{"com.example.peer":{"badge":"mesh"}},"canAcknowledgeDispatch":false,"canReceiveSessionTransfer":true,"canReleaseLocks":false,"canResolveProcessStall":false,"canRevertSession":false,"canRouteAppMessages":false,"canServeTreeApprovals":false,"canServeUnifiedProjection":false,"canSkipToolCall":false,"canStartChatDirect":false,"canStopBackgroundWatches":false,"canTransferOnRequest":true,"connected":true,"deviceID":"peer-1","grantedScope":"control","kind":"cloud","label":"Studio Peer","lastError":"degraded","remotePeers":[],"sessions":[],"transport":"direct"}"#)
+            pinned: #"{"appFacets":{"com.example.peer":{"badge":"mesh"}},"canAcknowledgeDispatch":false,"canReceiveSessionTransfer":true,"canReleaseLocks":false,"canResolveProcessStall":false,"canRevertSession":false,"canRouteAppMessages":false,"canServeTreeApprovals":false,"canServeUnifiedProjection":false,"canSkipToolCall":false,"canStartChatDirect":false,"canStopBackgroundWatches":false,"canTransferOnRequest":true,"connected":true,"deviceID":"peer-1","grantedScope":"control","hydrangeaStorage":{"hydrangeaAcceptsNewPlacements":true,"hydrangeaAlwaysOn":false,"hydrangeaRemainingBudgetBytes":805306368,"hydrangeaStorageMode":"optimize"},"kind":"cloud","label":"Studio Peer","lastError":"degraded","remotePeers":[],"sessions":[],"transport":"direct"}"#)
+        try expectCoding(
+            minimalPeer,
+            pinned: #"{"canAcknowledgeDispatch":false,"canReceiveSessionTransfer":false,"canReleaseLocks":false,"canResolveProcessStall":false,"canRevertSession":false,"canRouteAppMessages":false,"canServeTreeApprovals":false,"canServeUnifiedProjection":false,"canSkipToolCall":false,"canStartChatDirect":false,"canStopBackgroundWatches":false,"canTransferOnRequest":false,"connected":false,"deviceID":"peer-0","kind":"mac","label":"Archive Peer","remotePeers":[],"sessions":[]}"#)
 
         let peerSnapshot = HydrangeaPeerSnapshot(
             generationID: 7,
@@ -484,7 +535,7 @@ struct HydrangeaNodeDTOCodingTests {
         ).peers.map(\.deviceID) == ["peer-0", "peer-1"])
         try expectCoding(
             peerSnapshot,
-            pinned: #"{"generationID":7,"peers":[{"appFacets":{"com.example.peer":{"badge":"mesh"}},"canAcknowledgeDispatch":false,"canReceiveSessionTransfer":true,"canReleaseLocks":false,"canResolveProcessStall":false,"canRevertSession":false,"canRouteAppMessages":false,"canServeTreeApprovals":false,"canServeUnifiedProjection":false,"canSkipToolCall":false,"canStartChatDirect":false,"canStopBackgroundWatches":false,"canTransferOnRequest":true,"connected":true,"deviceID":"peer-1","grantedScope":"control","kind":"cloud","label":"Studio Peer","lastError":"degraded","remotePeers":[],"sessions":[],"transport":"direct"}],"sequence":3}"#)
+            pinned: #"{"generationID":7,"peers":[{"appFacets":{"com.example.peer":{"badge":"mesh"}},"canAcknowledgeDispatch":false,"canReceiveSessionTransfer":true,"canReleaseLocks":false,"canResolveProcessStall":false,"canRevertSession":false,"canRouteAppMessages":false,"canServeTreeApprovals":false,"canServeUnifiedProjection":false,"canSkipToolCall":false,"canStartChatDirect":false,"canStopBackgroundWatches":false,"canTransferOnRequest":true,"connected":true,"deviceID":"peer-1","grantedScope":"control","hydrangeaStorage":{"hydrangeaAcceptsNewPlacements":true,"hydrangeaAlwaysOn":false,"hydrangeaRemainingBudgetBytes":805306368,"hydrangeaStorageMode":"optimize"},"kind":"cloud","label":"Studio Peer","lastError":"degraded","remotePeers":[],"sessions":[],"transport":"direct"}],"sequence":3}"#)
 
         try expectCoding(HydrangeaClientState.running, pinned: #""running""#)
         let clientDiagnostics = HydrangeaClientDiagnostics(
@@ -506,7 +557,7 @@ struct HydrangeaNodeDTOCodingTests {
             pinned: #"{"clientDiagnosticsChanged":{"_0":{"generationID":7,"lastError":{"code":"transportFailed","message":"relay unavailable"},"peerCount":1,"state":"running"}}}"#)
         try expectCoding(
             HydrangeaNode.Event.peersChanged(peerSnapshot),
-            pinned: #"{"peersChanged":{"_0":{"generationID":7,"peers":[{"appFacets":{"com.example.peer":{"badge":"mesh"}},"canAcknowledgeDispatch":false,"canReceiveSessionTransfer":true,"canReleaseLocks":false,"canResolveProcessStall":false,"canRevertSession":false,"canRouteAppMessages":false,"canServeTreeApprovals":false,"canServeUnifiedProjection":false,"canSkipToolCall":false,"canStartChatDirect":false,"canStopBackgroundWatches":false,"canTransferOnRequest":true,"connected":true,"deviceID":"peer-1","grantedScope":"control","kind":"cloud","label":"Studio Peer","lastError":"degraded","remotePeers":[],"sessions":[],"transport":"direct"}],"sequence":3}}}"#)
+            pinned: #"{"peersChanged":{"_0":{"generationID":7,"peers":[{"appFacets":{"com.example.peer":{"badge":"mesh"}},"canAcknowledgeDispatch":false,"canReceiveSessionTransfer":true,"canReleaseLocks":false,"canResolveProcessStall":false,"canRevertSession":false,"canRouteAppMessages":false,"canServeTreeApprovals":false,"canServeUnifiedProjection":false,"canSkipToolCall":false,"canStartChatDirect":false,"canStopBackgroundWatches":false,"canTransferOnRequest":true,"connected":true,"deviceID":"peer-1","grantedScope":"control","hydrangeaStorage":{"hydrangeaAcceptsNewPlacements":true,"hydrangeaAlwaysOn":false,"hydrangeaRemainingBudgetBytes":805306368,"hydrangeaStorageMode":"optimize"},"kind":"cloud","label":"Studio Peer","lastError":"degraded","remotePeers":[],"sessions":[],"transport":"direct"}],"sequence":3}}}"#)
         try expectCoding(
             HydrangeaNode.Event.appEvent(
                 peerDeviceID: "peer-1",
@@ -604,13 +655,14 @@ struct HydrangeaNodeDTOCodingTests {
             hostKind: .mac,
             capabilities: WireCapabilities(
                 canModifyToolInput: true,
-                allowAlwaysScopes: [.session]),
+                allowAlwaysScopes: [.session],
+                hydrangeaStorage: storagePresence),
             modelCatalog: .empty,
             intelligenceCatalog: .empty,
             releaseChannel: .canary)
         try expectCoding(
             snapshot,
-            pinned: #"{"capabilities":{"allowAlwaysScopes":["session"],"canAcknowledgeDispatch":false,"canBrokerAgentLogin":false,"canCast":false,"canCreateProjects":false,"canDelegateIntelligence":false,"canDirectConnect":false,"canFetchDiff":false,"canListPeers":false,"canMarkSessionDone":false,"canMintPairingCode":false,"canModifyToolInput":true,"canOpenSealedV2":false,"canPushLiveActivity":false,"canPushToStartLiveActivity":false,"canReceiveForegroundState":false,"canReceiveSealedCredentials":false,"canReceiveSessionTransfer":false,"canReleaseLocks":false,"canResolveProcessStall":false,"canRestoreHydrangeaRetainedRootsV1":false,"canRevertSession":false,"canRevokeCredentials":false,"canRouteAppMessages":false,"canRouteIntelligence":false,"canServeCarbon":false,"canServeTreeApprovals":false,"canServeUnifiedProjection":false,"canSkipToolCall":false,"canStartChatDirect":false,"canStopBackgroundWatches":false,"canStreamComposer":false,"canSyncRoster":false,"canSyncSettings":false,"canSyncTranscripts":false,"canTransferOnRequest":false,"canUpdateAddresses":false,"maxDecodableWireDialect":2},"hostInfo":{"hostID":"host-1","hostName":"Studio"},"hostKind":"mac","intelligenceCatalog":{"defaultLevel":3,"levels":[],"orchestraAvailable":false,"orchestraBlurb":"","orchestraDisplayName":"Orchestra","routes":[]},"modelCatalog":{"effortDisplayNames":{},"fallbackEffort":"high","fallbackModel":"","groups":[],"orchestraRequiresControlNote":"Requires Nucleic Control","orchestraSentinel":"orchestra"},"releaseChannel":"canary"}"#)
+            pinned: #"{"capabilities":{"allowAlwaysScopes":["session"],"canAcknowledgeDispatch":false,"canBrokerAgentLogin":false,"canCast":false,"canCreateProjects":false,"canDelegateIntelligence":false,"canDirectConnect":false,"canFetchDiff":false,"canListPeers":false,"canMarkSessionDone":false,"canMintPairingCode":false,"canModifyToolInput":true,"canOpenSealedV2":false,"canPushLiveActivity":false,"canPushToStartLiveActivity":false,"canReceiveForegroundState":false,"canReceiveSealedCredentials":false,"canReceiveSessionTransfer":false,"canReleaseLocks":false,"canResolveProcessStall":false,"canRestoreHydrangeaRetainedRootsV1":false,"canRevertSession":false,"canRevokeCredentials":false,"canRouteAppMessages":false,"canRouteIntelligence":false,"canServeCarbon":false,"canServeTreeApprovals":false,"canServeUnifiedProjection":false,"canSkipToolCall":false,"canStartChatDirect":false,"canStopBackgroundWatches":false,"canStreamComposer":false,"canSyncRoster":false,"canSyncSettings":false,"canSyncTranscripts":false,"canTransferOnRequest":false,"canUpdateAddresses":false,"hydrangeaStorage":{"hydrangeaAcceptsNewPlacements":true,"hydrangeaAlwaysOn":false,"hydrangeaRemainingBudgetBytes":805306368,"hydrangeaStorageMode":"optimize"},"maxDecodableWireDialect":2},"hostInfo":{"hostID":"host-1","hostName":"Studio"},"hostKind":"mac","intelligenceCatalog":{"defaultLevel":3,"levels":[],"orchestraAvailable":false,"orchestraBlurb":"","orchestraDisplayName":"Orchestra","routes":[]},"modelCatalog":{"effortDisplayNames":{},"fallbackEffort":"high","fallbackModel":"","groups":[],"orchestraRequiresControlNote":"Requires Nucleic Control","orchestraSentinel":"orchestra"},"releaseChannel":"canary"}"#)
 
         try expectCoding(
             HydrangeaTranscriptBatch(header: nil, revertEpoch: 4, events: []),
@@ -856,6 +908,7 @@ struct HydrangeaNodeDTOCodingTests {
                 maxDecodableWireDialect: HydrangeaWireDialect.v2.rawValue,
                 negotiatedWireDialect: HydrangeaWireDialect.v1.rawValue,
                 channel: .canary,
+                hydrangeaStorage: storagePresence,
                 observedAt: instant.addingTimeInterval(60)))
     }
 
@@ -871,7 +924,16 @@ struct HydrangeaNodeDTOCodingTests {
             canReceiveSessionTransfer: true,
             canAcknowledgeDispatch: false,
             canTransferOnRequest: true,
+            hydrangeaStorage: storagePresence,
             lastError: "degraded")
+    }
+
+    private var storagePresence: WireHydrangeaStoragePresence {
+        WireHydrangeaStoragePresence(
+            hydrangeaStorageMode: .optimize,
+            hydrangeaRemainingBudgetBytes: 805_306_368,
+            hydrangeaAcceptsNewPlacements: true,
+            hydrangeaAlwaysOn: false)
     }
 
     private var clientFailure: HydrangeaNodeFailure {

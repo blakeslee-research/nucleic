@@ -2615,3 +2615,96 @@ private final class HydrangeaHeadsWriteProbe: @unchecked Sendable {
         try data.write(to: url, options: .atomic)
     }
 }
+
+@Suite("Hydrangea strict store inventory and reservations")
+struct HydrangeaShardStoreInventoryTests {
+    private func tempRoot() throws -> URL {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hydrangea-inventory-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        return root
+    }
+
+    private func store(_ root: URL) -> HydrangeaShardStore {
+        HydrangeaShardStore(root: root, keyProvider: { _ in nil })
+    }
+
+    @Test func strictUsageCountsEveryProjectFile() async throws {
+        let root = try tempRoot()
+        let first = UUID(uuidString: "45103E77-58C7-4C20-8217-EA624AF60F0C")!
+        let second = UUID(uuidString: "EA4C681F-BF13-47CC-A8CB-7B014FA00BAA")!
+        let files: [(UUID, String, Int)] = [
+            (first, "objects/quarantine/q", 3),
+            (first, "manifests/aa/m", 5),
+            (first, "heads.json", 7),
+            (first, "holding-ledger.json", 11),
+            (first, "retention-roots.json", 13),
+            (second, "objects/bb/s", 17),
+        ]
+        for (project, path, count) in files {
+            let url = root.appendingPathComponent(project.uuidString).appendingPathComponent(path)
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(repeating: 0xA5, count: count).write(to: url)
+        }
+
+        let inventory = try await store(root).strictTotalUsage()
+        #expect(inventory.bytesByProject[first] == 39)
+        #expect(inventory.bytesByProject[second] == 17)
+        #expect(inventory.bytesTotal == 56)
+    }
+
+    @Test func strictKnownProjectsThrowsWhenRootCannotBeEnumerated() async throws {
+        let root = try tempRoot()
+        try FileManager.default.removeItem(at: root)
+        try Data("not a directory".utf8).write(to: root)
+        await #expect(throws: (any Error).self) {
+            _ = try await store(root).strictKnownProjects()
+        }
+    }
+
+    @Test func reservationsAreCollectivelyAtomicAndBookkept() async throws {
+        let store = store(try tempRoot())
+        guard case .admitted(let zero) = await store.reserve(
+            bytes: 0, capBytes: 1, countedBytes: 100)
+        else {
+            Issue.record("zero-byte reservation was deferred")
+            return
+        }
+        #expect(await store.outstandingReservedBytes() == 0)
+
+        guard case .admitted(let first) = await store.reserve(
+            bytes: 30, capBytes: 100, countedBytes: 10),
+              case .admitted(let second) = await store.reserve(
+                  bytes: 40, capBytes: 100, countedBytes: 10)
+        else {
+            Issue.record("reservations within the collective cap were deferred")
+            return
+        }
+        let third = await store.reserve(bytes: 25, capBytes: 100, countedBytes: 10)
+        #expect(third == .deferredDiskCap(requiredBytes: 25, availableBytes: 20))
+        #expect(await store.outstandingReservedBytes() == 70)
+
+        await store.release(first)
+        guard case .admitted(let retried) = await store.reserve(
+            bytes: 25, capBytes: 100, countedBytes: 10)
+        else {
+            Issue.record("released capacity was not reusable")
+            return
+        }
+        await store.commit(second)
+        await store.release(retried)
+        await store.release(zero)
+        #expect(await store.outstandingReservedBytes() == 0)
+
+        guard case .admitted(let unlimited) = await store.reserve(
+            bytes: UInt64.max, capBytes: nil, countedBytes: UInt64.max)
+        else {
+            Issue.record("nil cap did not admit")
+            return
+        }
+        #expect(await store.outstandingReservedBytes() == UInt64.max)
+        await store.commit(unlimited)
+        #expect(await store.outstandingReservedBytes() == 0)
+    }
+}

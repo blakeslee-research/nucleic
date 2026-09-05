@@ -1,5 +1,6 @@
 import Foundation
 import HydrangeaProtocol
+import HydrangeaCore
 import HydrangeaMesh
 import HydrangeaTransfer
 
@@ -87,12 +88,20 @@ extension HydrangeaNode {
 
         let runtime: any HydrangeaPeerClientRuntime
         do {
-            runtime = try await serverDependencies.clientDependencies.peerRuntimeFactory.makeRuntime(
+            runtime = try await serverDependencies.clientDependencies.peerRuntimeFactory
+                .makeRuntimeWithStorageAdvertisement(
                 generationID,
                 server.identity,
                 server.store,
                 discovery,
-                config)
+                config,
+                storageAdvertisement: { [durabilityRuntimeBox] in
+                    await durabilityRuntimeBox.withRuntime { runtime in
+                        guard let advertisement = await runtime.currentStorageAdvertisement()
+                        else { return nil }
+                        return toWire(advertisement)
+                    } ?? nil
+                })
         } catch {
             await discovery?.stop()
             guard clientStartIsCurrent(
@@ -430,6 +439,9 @@ extension HydrangeaNode {
         else { return }
         let peers = presences.map(MeshPeer.init)
         publishPeerSnapshot(peers, generationID: generationID)
+        let roster = HydrangeaPlacementRosterSnapshot(
+            members: peers.map(\.hydrangeaPlacementAdvertisement))
+        await durabilityRuntimeBox.replacePlacementRoster(roster)
         await diagnostics.replaceDurabilityPeers(peers.map(\.deviceID))
         if let replication = currentReplicationGeneration {
             await replication.reconcile(peers)
@@ -553,6 +565,33 @@ extension HydrangeaNode {
     }
 }
 
+private func toWire(
+    _ advertisement: HydrangeaStorageAdvertisement
+) -> WireHydrangeaStoragePresence {
+    WireHydrangeaStoragePresence(
+        hydrangeaStorageMode: advertisement.role == .all ? .all : .optimize,
+        hydrangeaRemainingBudgetBytes: advertisement.advertisedRemainingBytes,
+        hydrangeaAcceptsNewPlacements: advertisement.acceptsNewPlacements,
+        hydrangeaAlwaysOn: advertisement.alwaysOn)
+}
+
+extension MeshPeer {
+    /// Storage presence is the conservative placement capability: peers without an advertisement
+    /// are ineligible, and only mirror-capable durability nodes produce one.
+    /// `MeshPeer` carries no `canMirrorHydrangea`/`alwaysOn` of its own, so presence of the storage
+    /// block is the only capability signal available here.
+    var hydrangeaPlacementAdvertisement: HydrangeaPlacementPeerAdvertisement {
+        let storage = hydrangeaStorage
+        return HydrangeaPlacementPeerAdvertisement(
+            deviceID: deviceID,
+            canMirrorHydrangea: storage != nil,
+            allCopies: storage?.hydrangeaStorageMode == .all,
+            alwaysOn: storage?.hydrangeaAlwaysOn ?? false,
+            acceptsNewPlacements: storage?.hydrangeaAcceptsNewPlacements ?? false,
+            advertisedRemainingBytes: storage?.hydrangeaRemainingBudgetBytes)
+    }
+}
+
 extension MeshPeer {
     init(_ presence: PeerClient.PeerPresence) {
         self.init(
@@ -578,6 +617,7 @@ extension MeshPeer {
             canServeTreeApprovals: presence.canServeTreeApprovals,
             canRouteAppMessages: presence.canRouteAppMessages,
             canServeUnifiedProjection: presence.canServeUnifiedProjection,
+            hydrangeaStorage: presence.hydrangeaStorage,
             lastError: presence.lastError)
     }
 }

@@ -1980,4 +1980,92 @@ struct HydrangeaSnapshotRestoreTests {
             at: f.restoredWT)
         #expect(try await f.fingerprint(of: f.restoredWT, branch: cut.ctx.branch) == headPrint)
     }
+
+    // MARK: - Remote back-fill before materialization
+
+    private func backfillCoordinator(
+        receiver: HydrangeaShardStore, holder: HydrangeaShardStore
+    ) -> HydrangeaSyncCoordinator {
+        HydrangeaSyncCoordinator(
+            store: receiver, keyProvider: { [key] _ in key },
+            transport: .init(
+                fetchHeads: { _, project in
+                    Array(await holder.heads(projectUUID: project ?? self.projectUUID).values)
+                },
+                fetchManifests: { _, project, ids in
+                    var result: [String: Data] = [:]
+                    for id in ids {
+                        if let blob = await holder.manifestBlob(id: id, projectUUID: project) {
+                            result[id] = blob
+                        }
+                    }
+                    return result
+                },
+                fetchShards: { _, project, ids in
+                    var result: [String: Data] = [:]
+                    for id in ids {
+                        if let blob = await holder.shard(id: id, projectUUID: project) {
+                            result[id] = blob
+                        }
+                    }
+                    return result
+                }))
+    }
+
+    @Test func remoteBackfillThenMaterializeRestoresTipAndDirtyIndexSplit() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let holder = makeStore(f)
+        let receiver = HydrangeaShardStore(
+            root: f.root.appendingPathComponent("receiver-hydrangea"),
+            keyProvider: { [key] _ in key })
+        let snapshotter = HydrangeaSnapshotter(
+            store: holder, keyProvider: { [key] _ in key })
+        let (baseSHA, ctx) = try await populateSession(f)
+        let before = try await f.fingerprint(of: f.sessionWT, branch: ctx.branch)
+        let manifestID = try await produce(
+            f, ctx, baseSHA: baseSHA, snapshotter: snapshotter)
+        try await cloneReceiver(f)
+
+        let preparation = try await backfillCoordinator(
+            receiver: receiver, holder: holder
+        ).prepareRestore(
+            projectUUID: projectUUID, sessionID: ctx.sessionID, manifestID: nil,
+            candidates: ["holder"], progress: { _ in })
+        #expect(preparation == .ready(manifestID: manifestID))
+        let restored = try await HydrangeaRestore(
+            store: receiver, keyProvider: { [key] _ in key }
+        ).materializeWorktree(
+            projectRepoPath: f.repoB, projectUUID: projectUUID, sessionID: ctx.sessionID,
+            at: f.restoredWT, manifestID: manifestID)
+
+        #expect(restored.branch == ctx.branch)
+        #expect(try await f.fingerprint(of: f.restoredWT, branch: ctx.branch) == before)
+    }
+
+    @Test func retainedOlderPointBackfillsFromHolderThenMaterializes() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let holder = makeStore(f)
+        let cut = try await checkpointedSession(f, holder)
+        let receiver = HydrangeaShardStore(
+            root: f.root.appendingPathComponent("receiver-retained-hydrangea"),
+            keyProvider: { [key] _ in key })
+        try await cloneReceiver(f)
+
+        let preparation = try await backfillCoordinator(
+            receiver: receiver, holder: holder
+        ).prepareRestore(
+            projectUUID: projectUUID, sessionID: cut.ctx.sessionID,
+            manifestID: cut.rootID, candidates: ["holder"], progress: { _ in })
+        #expect(preparation == .ready(manifestID: cut.rootID))
+        _ = try await HydrangeaRestore(
+            store: receiver, keyProvider: { [key] _ in key }
+        ).materializeWorktree(
+            projectRepoPath: f.repoB, projectUUID: projectUUID,
+            sessionID: cut.ctx.sessionID, at: f.restoredWT, manifestID: cut.rootID)
+
+        #expect(
+            try await f.fingerprint(of: f.restoredWT, branch: cut.ctx.branch) == cut.rootPrint)
+    }
 }

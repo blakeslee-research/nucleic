@@ -1821,6 +1821,7 @@ struct SessionDetailView: View {
                         waitingForAccessPill
                         pullRequestChip
                     }
+                    hydrangeaRebuildBanner(sessionID: s.id.rawValue)
                 }
             }
             Spacer()
@@ -1836,6 +1837,28 @@ struct SessionDetailView: View {
         }
         .padding(12)
         .background(DetailSurface(layer: .inner))
+    }
+
+    @ViewBuilder
+    private func hydrangeaRebuildBanner(sessionID: String) -> some View {
+        if case .rebuilding? = store.hydrangeaRebuildState[sessionID] {
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text(store.hydrangeaRebuildProgress[sessionID]
+                    .map(HydrangeaViewerView.rebuildProgressLabel) ?? "Rebuilding from Copies…")
+                    .font(.caption).foregroundStyle(.secondary)
+                Button("Cancel") { store.cancelHydrangeaRebuild(sessionID: sessionID) }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+            }
+        } else if case .needsDirectLink? = store.hydrangeaRebuildState[sessionID] {
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: "link.badge.plus")
+                    .foregroundStyle(.orange)
+                Text("Needs a direct link — this session’s Copies are only reachable over relay. Connect to a holder over LAN or tailnet to rebuild here.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
     }
 
     /// The chat that spawned this one, when the open session is an Orchestra worker

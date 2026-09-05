@@ -32,6 +32,7 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
     public let canServeTreeApprovals: Bool
     public let canRouteAppMessages: Bool
     public let canServeUnifiedProjection: Bool
+    public let hydrangeaStorage: WireHydrangeaStoragePresence?
     public let lastError: String?
 
     public init(
@@ -57,6 +58,7 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
         canServeTreeApprovals: Bool = false,
         canRouteAppMessages: Bool = false,
         canServeUnifiedProjection: Bool = false,
+        hydrangeaStorage: WireHydrangeaStoragePresence? = nil,
         lastError: String? = nil
     ) {
         self.deviceID = deviceID
@@ -81,6 +83,7 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
         self.canServeTreeApprovals = canServeTreeApprovals
         self.canRouteAppMessages = canRouteAppMessages
         self.canServeUnifiedProjection = canServeUnifiedProjection
+        self.hydrangeaStorage = hydrangeaStorage
         self.lastError = lastError
     }
     private enum CodingKeys: String, CodingKey {
@@ -88,7 +91,8 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
         case dashboard, appFacets, canReceiveSessionTransfer, canAcknowledgeDispatch
         case canTransferOnRequest, canStartChatDirect, canResolveProcessStall
         case canSkipToolCall, canRevertSession, canStopBackgroundWatches, canReleaseLocks
-        case canServeTreeApprovals, canRouteAppMessages, canServeUnifiedProjection, lastError
+        case canServeTreeApprovals, canRouteAppMessages, canServeUnifiedProjection, hydrangeaStorage
+        case lastError
     }
 
     public init(from decoder: Decoder) throws {
@@ -127,6 +131,8 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
             try c.decodeIfPresent(Bool.self, forKey: .canRouteAppMessages) ?? false
         self.canServeUnifiedProjection =
             try c.decodeIfPresent(Bool.self, forKey: .canServeUnifiedProjection) ?? false
+        self.hydrangeaStorage =
+            try c.decodeIfPresent(WireHydrangeaStoragePresence.self, forKey: .hydrangeaStorage)
         self.lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
     }
 
@@ -154,6 +160,7 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
         try c.encode(canServeTreeApprovals, forKey: .canServeTreeApprovals)
         try c.encode(canRouteAppMessages, forKey: .canRouteAppMessages)
         try c.encode(canServeUnifiedProjection, forKey: .canServeUnifiedProjection)
+        try c.encodeIfPresent(hydrangeaStorage, forKey: .hydrangeaStorage)
         try c.encodeIfPresent(lastError, forKey: .lastError)
     }
 

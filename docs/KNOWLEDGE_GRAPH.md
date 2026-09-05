@@ -524,42 +524,111 @@ written to it yet: `KnowledgeStoreManager.store(for:)` creates the file on first
 window is a reader, but it is not a passive one.
 
 **Two readings of the graph.** *List* is every entity ordered by recency, name, or degree, with its
-observation / relation / anchor counts. *Graph* is the canvas: a badge per entity sized by how much
-is recorded about it, an arrow per relation, colored by type. The chosen mode and sort persist across
-opens (`@AppStorage`).
+observation / relation / anchor counts. *Graph* is the picture: a sphere per entity sized by how much
+is recorded about it, an arrow per relation, colored by type, laid out in **three dimensions** and
+drawn by Metal. The chosen mode and sort persist across opens (`@AppStorage`).
 
-Positions come from two layouts that share a unit space (origin at the center, drawable disc bounded
+### 12.1 Why a volume
+
+The graph reading used to be a flat canvas, and at a few hundred entities it stopped working: however
+carefully a plane layout spends its area, the room for keeping nodes apart grows only as the square
+of the picture's size, and a project's graph outgrows it — badges piled on badges, arrows crossing for
+no reason, names on top of names. A ball's room grows as the cube, and it offers the one thing a plane
+cannot: the reader can *turn* it. What is in front of what then changes with the angle instead of
+being decided by draw order, and the eye reads depth from how far things slide against each other —
+motion parallax, the strongest depth cue a screen has. So the design goal is to make turning cheap and
+constant, and to spend every other visual channel on the graph:
+
+| Channel | Encodes | How |
+| --- | --- | --- |
+| Position | Structure | Connected components as separate balls, the loose cloud beside them |
+| Color | Entity type | `KnowledgeGraphStyle`, the same palette as the list and legend |
+| Size | How much is recorded | The layout's own sphere radius, √-flattened by observation count |
+| Depth | Distance from the reader | Perspective, fog toward the background, and the turn itself |
+| Emphasis | Focus and context | Selection and its neighbors at full strength, the rest recede |
+| Direction | Which way a relation points | An arrowhead sized in pixels, and a line that brightens tail → head |
+| Text | Names, on request | Rationed captions; relation types only on the selection's own edges |
+
+Three things a 3D graph gets wrong by default are designed against. **Occlusion**: spheres are drawn
+at 55% of the room the layout reserves for them (`KnowledgeGraphScene.sphereFill`), so the ball is
+about 9% solid and a sight line through the middle of a 300-entity graph meets a quarter of a sphere
+on average — the relations are what the eye lands on. Drawn at their full room the ball is opaque from
+outside and only its surface layer shows. **Caging**: the loose entities are gathered into one cloud
+packed *beside* the connected groups rather than on a shell around them, since in a volume the flat
+canvas's outer ring becomes a cage the reader has to look through. **Scale**: a small graph's spheres
+are capped at the natural 34pt badge size at the pivot's depth; the layout gives five entities the
+whole ball, and drawn to fill it they would be discs a quarter of the frame across.
+
+### 12.2 Layout
+
+Positions come from two layouts that share a unit space (origin at the center, drawable ball bounded
 by radius 1) and a hard constraint: both are **RNG-free and clock-free**, because the window re-reads
 the store every 2s and any nondeterminism would make the picture twitch on every poll.
-`KnowledgeGraphLayout` computes the one-shot seed off the main actor; `KnowledgeGraphSimulation` then
-runs it live at 60 Hz, so nodes shove each other apart, relations pull their ends back to a readable
-distance, and the reader can drag a node and park it. It cools to a stop a few seconds after anything
-disturbs it, and the view stops redrawing entirely once it settles.
+`KnowledgeGraphLayout` computes the one-shot seed off the main actor — nodes seeded over a Fibonacci
+sphere in type-grouped order, relaxed in three axes; `KnowledgeGraphSimulation` then runs it live at
+up to 60 Hz, so nodes shove each other apart, relations pull their ends back to a readable distance,
+and the reader can drag a node (in the plane through it parallel to the screen) and park it. It cools
+to a stop a few seconds after anything disturbs it, and the view stops redrawing entirely once it
+settles and the camera is still.
 
 Both are organized around **clusters** — the graph's connected components. The seed relaxes each
-component on its own, scales it so its mean edge length is 1, and packs the resulting discs by a
-deterministic ring scan; the simulation applies gravity to a component's *centroid* rather than to
-each of its nodes, holds each node near its own component's middle (scaled `1/√m`, so a large cluster
-isn't squeezed harder than a small one), and leaves nothing but repulsion between clusters. That is
-what makes a group of related entities read as a group: pull every node toward one center instead and
-unrelated components interleave into a hairball whose edges cross for no reason. Entities nothing
-relates to belong to no cluster and are parked on a shell outside whatever the clusters occupy —
-which is most of a young graph, and the thing that would otherwise fill the middle.
+component on its own, scales it so its mean edge length is 1, and packs the resulting balls by a
+deterministic shell scan; the simulation applies gravity to a component's *centroid* rather than to
+each of its nodes, holds each component inside a ball just large enough for its members (no force at
+all in the interior, so density stays even instead of peaking), and keeps the balls off one another.
+That is what makes a group of related entities read as a group: pull every node toward one center
+instead and unrelated components interleave into a hairball whose edges cross for no reason. Entities
+nothing relates to share one **cloud** cluster (`KnowledgeGraphLayout.clusterAssignment`) that is
+positioned by the same rules — pulled toward the middle as a whole, held in a ball of its own, kept
+off the groups — which is most of a young graph, and the thing that would otherwise fill the middle.
 
-**Captions are rationed on large graphs.** A badge is 34pt across and the name under it is closer to
-100×40, so past a few dozen entities labelling everything is a wall of overlapping text.
-`KnowledgeGraphLabels` (`declutterAbove = 60`) hands captions out greedily in importance order —
-degree first, then observation count, then name for a deterministic tie-break — and refuses one that
-would land within a caption's width of a label already placed, using a uniform grid at exactly that
-spacing so the check stays O(1) per node. What comes out is one name per patch of canvas, on the most
-connected node in it. The rule works in **screen** points, so zooming in spreads nodes past the
-spacing and more names appear: the reader's zoom is the level-of-detail control. The selected and
-hovered entities are always captioned and displace their neighbors, since those are the two the
-reader is actually asking about.
+No two spheres may overlap, and that is a positional **constraint** applied after integration, not a
+force: a force can always be out-summed by gravity and springs on a big graph, and "these two nodes
+do not cover each other" is the one promise the picture cannot break. It is not scaled by the cooling
+schedule, and the layout does not call itself settled while any overlap remains.
+
+### 12.3 Rendering and interaction
+
+`KnowledgeGraphScene` owns the layout, the orbit camera (`KnowledgeGraphCamera`: pivot, distance,
+yaw, pitch; pitch clamped short of the poles), the selection, hover, pins and filter, and turns each
+redraw into a `KnowledgeGraphFrame` — every color already dimmed, every edge already weighted, every
+label already rationed. It is plain Swift with no GPU in it, which is what makes picking, focus and
+framing testable. `KnowledgeGraphRenderer` draws that frame with three instanced Metal draws: sphere
+impostors (one quad per node, shaded as a lit sphere in the fragment shader), screen-space ribbons
+with an arrowhead for the relations (depth interpolated in 1/w so they sit correctly among the
+spheres), and screen-aligned quads for the labels over a text atlas that AppKit rasterizes
+(`KnowledgeGraphLabelAtlas`), so names land in the same GPU frame as their spheres and never lag a
+turning picture. Four-sample MSAA; the view draws continuously only while something moves and on
+demand otherwise.
+
+The shaders are compiled **at launch from source** rather than from a `.metal` file: SwiftPM would
+compile that with the Metal toolchain, an optional Xcode download a build machine may not have, and
+the app must build without it. Compilation costs tens of milliseconds the first time the window
+opens. If there is no Metal device or the shaders fail, the pane says so instead of showing a blank.
+
+Gestures: drag turns the picture; Shift-drag or the secondary button pans; trackpad scroll pans and
+⌘/⌥-scroll zooms, a mouse wheel zooms, a pinch zooms — always toward the pointer, so what is under it
+stays under it; dragging a sphere moves and parks it; click selects, double-click centers the camera
+on an entity; arrow keys turn, `F` fits, Escape clears the selection. Selecting from the list or from
+a relation row in the inspector turns the camera to put the entity in the middle — a click on the
+picture, which already has it in view, does not. The picture turns slowly on its own until first
+touched (the depth cue that needs no explanation), and can be set turning again from the controls.
+
+**Captions are rationed on large graphs.** A sphere is a few points across and the name under it is
+closer to 100×40, so past a few dozen entities labelling everything is a wall of overlapping text.
+`KnowledgeGraphLabels` (`declutterAbove = 60`) hands captions out greedily in importance order — the
+selection's neighbors first, then the half of the picture nearer the reader than the pivot before the
+half behind it, then degree, then observation count, then name for a deterministic tie-break — and
+refuses one that would land within a caption's width of a label already placed, using a uniform grid
+at exactly that spacing so the check stays O(1) per node. What comes out is one name per patch of the
+picture, on the most connected node in front. The rule works in **screen** points, so zooming in
+spreads nodes past the spacing and more names appear: the reader's zoom is the level-of-detail
+control. The selected and hovered entities are always captioned and displace their neighbors, since
+those are the two the reader is actually asking about.
 
 The filter field matches **names and types only**, not observation text — the snapshot carries
-counts, not text. `nucleic_knowledge_search` is still the thing that reads observations. On the
-canvas, filtered-out nodes are dimmed rather than removed, so typing never reshuffles the layout.
+counts, not text. `nucleic_knowledge_search` is still the thing that reads observations. In the
+picture, filtered-out nodes are dimmed rather than removed, so typing never reshuffles the layout.
 
 **Reads.** Two methods on `KnowledgeStore` that the tools don't need and don't have:
 `graphSnapshot(limit:)` (every entity and the relations between them, one read transaction, capped

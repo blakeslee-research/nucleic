@@ -6,8 +6,8 @@ import HydrangeaProtocol
 /// resuscitation fence, the manual restore browser, and device replacement all call this the
 /// same way; the caller decides *whether* restoring is legitimate, this decides only *how*.
 ///
-/// Phase 2 scope: restore from the **local** store (a manifest/shard missing locally throws —
-/// the phase 3 coordinator is what back-fills before calling).
+/// Restore consumes only the **local** store. Callers that may be missing data first use
+/// `HydrangeaSyncCoordinator.prepareRestore`, then pass its ready manifest locator here.
 public struct HydrangeaRestore: Sendable {
     private let git: GitRunner
     private let store: HydrangeaShardStore
@@ -49,7 +49,10 @@ public struct HydrangeaRestore: Sendable {
         }
     }
 
-    private func materializeWorktreeWithActivity(
+    /// Internal entry for a caller that already holds the project's activity lease across
+    /// back-fill and materialization. It has exactly the same restore semantics as the public
+    /// lease-owning entry above.
+    func materializeWorktreeWithActivity(
         projectRepoPath: String, projectUUID: UUID, sessionID: String,
         at worktreePath: String, manifestID: String?
     ) async throws -> RestoredSession {

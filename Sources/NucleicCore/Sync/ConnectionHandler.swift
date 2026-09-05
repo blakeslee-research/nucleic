@@ -314,6 +314,7 @@ actor ConnectionHandler {
                 ?? HydrangeaWireDialect.v1.rawValue,
             negotiatedWireDialect: hello.protocolVersion,
             channel: hello.channel,
+            hydrangeaStorage: hello.clientCaps?.hydrangeaStorage,
             observedAt: now)
         if let existing = await store.device(deviceID) {
             // The deviceID is the client's plaintext preamble claim; only the pinned static key
@@ -1207,6 +1208,9 @@ actor ConnectionHandler {
             // store and would drop it anyway; skipping saves the metered relay bytes.
             guard clientMirrorsHydrangea else { return }
             send(.hydrangeaHeadAdvanced(head))
+        case .hydrangeaStorageChanged(let presence):
+            guard clientMirrorsHydrangea else { return }
+            send(.hydrangeaStorageChanged(presence))
         case .hydrangeaLockLedgerAdvanced(let head):
             // Lock-ledger push (HYDRANGEA_SHARDING §17.5): same mirror gate — members chain-sync
             // the `lock` stream and re-fold; phones hold no store (inert, D13).

@@ -524,6 +524,51 @@ extension AppStore: HydrangeaDurabilityDataSource {
         hydrangeaDurabilityProjectInputs()
     }
 
+    public func storageInventory() async -> HydrangeaStorageInventorySnapshot? {
+        let capturedAt = Date()
+        guard let rows = await hydrangeaStorageInventoryRows() else {
+            return HydrangeaStorageInventorySnapshot(
+                capturedAt: capturedAt,
+                isComplete: false,
+                ownedProjectUUIDs: [],
+                openProjectUUIDs: [],
+                sessions: [])
+        }
+        func projectUUID(_ projectID: ProjectID) -> UUID {
+            UUID(uuidString: projectID.rawValue)
+                ?? HydrangeaService.derivedUUID(fromLegacyID: projectID.rawValue)
+        }
+
+        let owned = Set(rows.projects.map { projectUUID($0.id) })
+        var sessions = rows.sessions.map { session in
+            HydrangeaStorageInventorySnapshot.Session(
+                sessionID: session.id.rawValue,
+                projectUUID: projectUUID(session.projectID),
+                isOpen: session.id == openSessionID,
+                lastActiveAt: session.updatedAt)
+        }
+        var openProjects = Set(sessions.filter(\.isOpen).map(\.projectUUID))
+        // A viewed remote session is absent from the local database inventory. Add its view-state
+        // projection explicitly so the project stays protected on the viewing Mac too.
+        if let openSessionID, let openSession,
+           !sessions.contains(where: { $0.sessionID == openSessionID.rawValue })
+        {
+            let project = projectUUID(openSession.projectID)
+            sessions.append(.init(
+                sessionID: openSessionID.rawValue,
+                projectUUID: project,
+                isOpen: true,
+                lastActiveAt: openSession.updatedAt))
+            openProjects.insert(project)
+        }
+        return HydrangeaStorageInventorySnapshot(
+            capturedAt: capturedAt,
+            isComplete: true,
+            ownedProjectUUIDs: owned,
+            openProjectUUIDs: openProjects,
+            sessions: sessions.sorted { $0.sessionID < $1.sessionID })
+    }
+
     public func retentionInventory() async -> [HydrangeaRetentionProjectInventory] {
         let persistedProjects = (projects + archivedProjects).sorted {
             $0.id.rawValue < $1.id.rawValue
@@ -743,6 +788,7 @@ private extension PeerClient.PeerPresence {
             canServeTreeApprovals: peer.canServeTreeApprovals,
             canRouteAppMessages: peer.canRouteAppMessages,
             canServeUnifiedProjection: peer.canServeUnifiedProjection,
+            hydrangeaStorage: peer.hydrangeaStorage,
             lastError: peer.lastError)
     }
 }

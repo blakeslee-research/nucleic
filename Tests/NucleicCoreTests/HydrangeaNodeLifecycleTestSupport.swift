@@ -362,6 +362,8 @@ final class AppNodeDurabilityRuntime: HydrangeaDurabilityRuntime, @unchecked Sen
 
     var onHeadAdvanced: (@MainActor (HydrangeaHead) -> Void)?
     var onLockLedgerAdvanced: (@MainActor (HydrangeaHead) -> Void)?
+    var advertisementDidChange:
+        (@Sendable (HydrangeaStorageAdvertisement) async -> Void)?
 
     let tickEntered = AppNodeCounterSignal()
     let reconcileEntered = AppNodeCounterSignal()
@@ -437,6 +439,80 @@ final class AppNodeDurabilityRuntime: HydrangeaDurabilityRuntime, @unchecked Sen
         beginProducing()
         defer { endProducing() }
         tickSessions.append([session])
+    }
+
+    // MARK: Optimized-storage seams
+    //
+    // The lifecycle fixtures exercise production, replication and lock folding; none of them
+    // observes storage policy, placement or back-fill. These are recorded rather than acted on so
+    // a lifecycle assertion can never accidentally depend on eviction behaviour, which
+    // `NucleicHydrangeaTests` owns.
+    //
+    // `locallyEvictedProjects` is the exception that must answer rather than default. Snapshot
+    // capture is now admission-gated on it, and the protocol default is `nil` — "the eviction
+    // history is unreadable" — which sends the producer down its fail-closed arm: it asks
+    // `knownStoreProjects()` instead, and this double holds no store, so every session looks
+    // evicted and every tick batch comes back empty. This fixture never evicts anything, so the
+    // truthful answer is the empty set, and capture admits the sessions the lifecycle assertions
+    // are actually about.
+    func locallyEvictedProjects() async -> Set<UUID>? { [] }
+
+    /// The §7.3.1 capture predicate, required rather than defaulted for the same fail-open reason
+    /// `locallyEvictedProjects` must answer here: this fixture evicts nothing, so the truthful
+    /// answer is `.admitted` and the lifecycle assertions keep seeing the sessions they are about.
+    func captureAdmission(projectUUID: UUID) async -> HydrangeaCaptureAdmission {
+        _ = projectUUID
+        return .admitted
+    }
+
+    private var policyUpdates: [HydrangeaDurabilityPolicy] = []
+    private var placementRosters: [HydrangeaPlacementRosterSnapshot] = []
+    private var peerConnectionUpdates: [[String: Bool]] = []
+    private let lifecycleStoragePolicy = HydrangeaStoragePolicy(selfDeviceID: "app-node-test")
+
+    func updatePolicy(_ policy: HydrangeaDurabilityPolicy) async {
+        policyUpdates.append(policy)
+    }
+
+    func replacePlacementRoster(_ roster: HydrangeaPlacementRosterSnapshot) async {
+        placementRosters.append(roster)
+    }
+
+    func currentStorageAdvertisement() async -> HydrangeaStorageAdvertisement? { nil }
+
+    func storagePolicy() async -> HydrangeaStoragePolicy { lifecycleStoragePolicy }
+
+    func updatePeerConnections(_ connections: [String: Bool]) async {
+        peerConnectionUpdates.append(connections)
+    }
+
+    func recordedPolicyUpdates() -> [HydrangeaDurabilityPolicy] { policyUpdates }
+    func recordedPlacementRosters() -> [HydrangeaPlacementRosterSnapshot] { placementRosters }
+    func recordedPeerConnectionUpdates() -> [[String: Bool]] { peerConnectionUpdates }
+
+    func fetchCopies(
+        projectUUID: UUID, candidates: [String],
+        progress: @escaping @Sendable (HydrangeaBackfillProgress) -> Void
+    ) async throws -> HydrangeaFetchOutcome {
+        _ = projectUUID
+        _ = candidates
+        _ = progress
+        return .current
+    }
+
+    func restoreWorktree(
+        projectRepoPath: String, projectUUID: UUID, sessionID: String,
+        at worktreePath: String, manifestID: String?, candidates: [String],
+        progress: @escaping @Sendable (HydrangeaBackfillProgress) -> Void
+    ) async throws -> HydrangeaRestoreOutcome {
+        _ = projectRepoPath
+        _ = projectUUID
+        _ = sessionID
+        _ = worktreePath
+        _ = manifestID
+        _ = candidates
+        _ = progress
+        return .nothingToRestore
     }
 
     func retireSession(_ sessionID: String, repoPath: String) async {

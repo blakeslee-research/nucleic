@@ -1817,6 +1817,23 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         (@MainActor (HydrangeaSettingsSnapshot) -> Void)?
     @ObservationIgnored var hydrangeaDurabilityPort:
         HydrangeaNodeDurabilityPort?
+    public enum HydrangeaSessionRebuildState: Sendable, Equatable {
+        case rebuilding
+        case restored
+        case needsDirectLink(HydrangeaDirectLinkRequirement)
+        case nothingToRestore
+        case cancelled
+        case failed(String)
+    }
+    /// Live per-session back-fill progress for the restore UI.
+    public private(set) var hydrangeaRebuildProgress:
+        [String: HydrangeaBackfillProgress] = [:]
+    /// Terminal or actionable state per session; `.needsDirectLink` keeps the checkout absent.
+    public private(set) var hydrangeaRebuildState:
+        [String: HydrangeaSessionRebuildState] = [:]
+    @ObservationIgnored private var hydrangeaRebuildTasks:
+        [String: Task<HydrangeaRestoreOutcome?, Never>] = [:]
+    @ObservationIgnored private var hydrangeaRebuildGenerations: [String: UUID] = [:]
     @ObservationIgnored var hydrangeaDurabilityDiagnostics =
         HydrangeaDurabilityDiagnostics(state: .off)
     /// The restricted client surface handed to the app by the committed generation. The node
@@ -6774,6 +6791,19 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     public func sessions(for projectID: ProjectID) async -> [Session] {
         let sessions = (try? await database.loadSessions(projectID: projectID)) ?? []
         return sessions.sorted { $0.updatedAt > $1.updatedAt }
+    }
+
+    /// Storage eviction needs to distinguish a genuinely empty inventory from a failed read.
+    /// Keep that distinction at the database boundary rather than reconstructing it from the
+    /// UI-oriented `sessions(for:)`, which intentionally maps failures to an empty list.
+    func hydrangeaStorageInventoryRows() async -> (projects: [Project], sessions: [Session])? {
+        do {
+            async let projects = database.loadProjects()
+            async let sessions = database.loadAllSessions()
+            return try await (projects, sessions)
+        } catch {
+            return nil
+        }
     }
 
     // MARK: - To-do inbox
@@ -13859,9 +13889,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// — nothing else needs updating.
     ///
     /// Under the default policy the branch is still there and the chat comes back exactly. Under
-    /// `archivedWorktreeCleanupDeletesBranch` it isn't, and `restore` can only hand back a fresh
-    /// checkout at the base commit — the chat is workable but empty, which the user is told
-    /// rather than left to discover from a diff that lost its history.
+    /// `archivedWorktreeCleanupDeletesBranch` it isn't, so Hydrangea must rebuild the checkout
+    /// from Copies. Failure or a required direct link leaves the path absent; this flow never
+    /// silently substitutes an empty checkout at the base commit.
     private func restoreReclaimedWorktree(_ id: SessionID) async {
         guard let controller = controllers[id] else { return }
         let session = await controller.snapshot.session
@@ -13872,10 +13902,36 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let worktree = Worktree(
             sessionID: id, path: path, branch: branch, baseSHA: baseSHA, createdAt: session.createdAt)
         do {
-            if try await worktrees.restore(worktree, in: project) == .recreatedFromBase {
-                lastError = "This chat's branch (\(branch)) was deleted when its worktree was "
-                    + "cleaned up, so its changes are gone. The worktree was re-created at the "
-                    + "chat's original base commit."
+            if try await worktrees.branchExists(branch, in: project) {
+                _ = try await worktrees.restore(worktree, in: project)
+                return
+            }
+            switch await rebuildSessionFromCopies(sessionID: id.rawValue) {
+            case .restored:
+                return
+            case .needsDirectLink:
+                // The observable per-session state carries the structured requirement to the UI;
+                // this names the branch as well, since the sweep deleting it is why we're here.
+                lastError = "Branch \(branch) was deleted, and rebuilding this chat from "
+                    + "Hydrangea Copies needs a direct link to a Mac that holds them."
+            case .nothingToRestore:
+                lastError = "Branch \(branch) was deleted, and no Hydrangea Copy can restore "
+                    + "this chat yet."
+            case nil:
+                // `nil` is either "there is no rebuild path here at all" (the guard at the top of
+                // `rebuildSessionFromCopies`) or "a rebuild ran and threw". Both have to speak:
+                // the checkout is deliberately left absent, so a silent return would leave the
+                // unarchive with neither a worktree nor a word about why.
+                if hydrangeaNode == nil {
+                    lastError = "Branch \(branch) was deleted, and no Hydrangea Copies path is "
+                        + "available on this Mac to rebuild this chat."
+                } else if case .failed(let reason)? = hydrangeaRebuildState[id.rawValue] {
+                    lastError = "Branch \(branch) was deleted, and rebuilding this chat from "
+                        + "Hydrangea Copies failed: \(reason)"
+                } else {
+                    lastError = "Branch \(branch) was deleted, and this chat couldn't be "
+                        + "rebuilt from Hydrangea Copies."
+                }
             }
         } catch { lastError = "Couldn't re-create the worktree for this chat: \(error)" }
     }
@@ -15239,13 +15295,19 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let storeRoot = hydrangeaDurabilityStoreRoot
         let hydrangeaBefore = await measureAllocatedBytes(storeRoot)
         if let port = hydrangeaDurabilityPort {
-            // Active *and* archived: archiving a project doesn't discard its history, and the
-            // eviction seam treats anything missing from this set as a deleted project.
             let known = Set(
                 (projects + archivedProjects).compactMap { hydrangeaProjectInput(for: $0)?.uuid })
-            report.orphanedProjectStoresEvicted =
-                await port.evictOrphanProjectStores(keeping: known).count
             let stamp = now()
+            let storageInventory = await storageInventory()
+            let connectedPeers = Set(meshPeers.filter(\.connected).map(\.deviceID))
+            if let eviction = await port.runStorageEvictionPass(
+                inventory: storageInventory,
+                connectedPeers: connectedPeers,
+                now: stamp,
+                inspectAll: true), eviction.evicted != nil
+            {
+                report.orphanedProjectStoresEvicted += 1
+            }
             for projectUUID in known.sorted(by: { $0.uuidString < $1.uuidString }) {
                 guard !Task.isCancelled else { break }
                 guard let pass = await port.collectGarbageNow(
@@ -19012,6 +19074,114 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     }
 
     // MARK: - Hydrangea (docs/HYDRANGEA_SHARDING.md §15 phase 3 — producer drive + replication glue)
+
+    /// Reconstruct an absent session checkout from verified Copies. Progress and terminal state
+    /// are keyed by the raw session id so the session row can observe only its own operation.
+    @discardableResult
+    public func rebuildSessionFromCopies(
+        sessionID: String
+    ) async -> HydrangeaRestoreOutcome? {
+        let id = SessionID(rawValue: sessionID)
+        guard let session = persistedSessionRecords[id],
+              let worktreePath = session.worktreePath, !worktreePath.isEmpty,
+              let project = project(session.projectID),
+              let node = hydrangeaNode
+        else {
+            // Terminal state alone isn't enough: callers that don't render the per-session banner
+            // (the unarchive path) would otherwise complete silently, having neither rebuilt the
+            // checkout nor said why. Name the missing half so the message is actionable.
+            let reason = hydrangeaNode == nil
+                ? "No Hydrangea Copies path is available on this Mac."
+                : "The session, project, or worktree destination is unavailable."
+            hydrangeaRebuildState[sessionID] = .failed(reason)
+            lastError = "Couldn't rebuild this chat from Hydrangea Copies: \(reason)"
+            return nil
+        }
+        let projectUUID = UUID(uuidString: project.id.rawValue)
+            ?? HydrangeaService.derivedUUID(fromLegacyID: project.id.rawValue)
+        hydrangeaRebuildTasks[sessionID]?.cancel()
+        let generation = UUID()
+        hydrangeaRebuildGenerations[sessionID] = generation
+        hydrangeaRebuildProgress[sessionID] = .discoveringHeads
+        hydrangeaRebuildState[sessionID] = .rebuilding
+
+        let operation = Task { @MainActor [weak self] () -> HydrangeaRestoreOutcome? in
+            do {
+                let outcome = try await node.rebuildDurabilitySession(
+                    sessionID: sessionID, projectUUID: projectUUID,
+                    repoPath: project.rootPath, worktreePath: worktreePath,
+                    progress: { [weak self] progress in
+                        Task { @MainActor in
+                            guard self?.hydrangeaRebuildGenerations[sessionID] == generation
+                            else { return }
+                            self?.hydrangeaRebuildProgress[sessionID] = progress
+                        }
+                    })
+                guard self?.hydrangeaRebuildGenerations[sessionID] == generation else {
+                    return outcome
+                }
+                switch outcome {
+                case .restored:
+                    self?.hydrangeaRebuildState[sessionID] = .restored
+                case .needsDirectLink(let requirement):
+                    self?.hydrangeaRebuildState[sessionID] = .needsDirectLink(requirement)
+                case .nothingToRestore:
+                    self?.hydrangeaRebuildState[sessionID] = .nothingToRestore
+                }
+                self?.hydrangeaRebuildProgress[sessionID] = nil
+                return outcome
+            } catch {
+                guard self?.hydrangeaRebuildGenerations[sessionID] == generation else {
+                    return nil
+                }
+                self?.hydrangeaRebuildProgress[sessionID] = nil
+                if Task.isCancelled
+                    || (error as? HydrangeaBackfillError) == .cancelled
+                {
+                    self?.hydrangeaRebuildState[sessionID] = .cancelled
+                } else {
+                    self?.hydrangeaRebuildState[sessionID] = .failed(
+                        error.localizedDescription)
+                    self?.lastError = "Couldn't rebuild this chat from Copies: "
+                        + error.localizedDescription
+                }
+                return nil
+            }
+        }
+        hydrangeaRebuildTasks[sessionID] = operation
+        let outcome = await withTaskCancellationHandler {
+            await operation.value
+        } onCancel: {
+            operation.cancel()
+        }
+        if hydrangeaRebuildGenerations[sessionID] == generation {
+            hydrangeaRebuildTasks[sessionID] = nil
+        }
+        return outcome
+    }
+
+    public func cancelHydrangeaRebuild(sessionID: String) {
+        hydrangeaRebuildTasks[sessionID]?.cancel()
+    }
+
+    /// Prepare every current stream for a project locally without creating a worktree.
+    @discardableResult
+    public func fetchHydrangeaCopies(projectUUID: UUID) async -> HydrangeaFetchOutcome? {
+        guard let port = hydrangeaDurabilityPort else {
+            lastError = "Hydrangea Copies are unavailable while the durability service is offline."
+            return nil
+        }
+        let candidates = meshPeers
+            .filter { $0.connected && $0.transport != nil }
+            .map(\.deviceID)
+        do {
+            return try await port.fetchCopies(
+                projectUUID: projectUUID, candidates: candidates, progress: { _ in })
+        } catch {
+            lastError = "Couldn't fetch Hydrangea Copies: " + error.localizedDescription
+            return nil
+        }
+    }
 
     private func captureHydrangeaSessionAtTurnBoundary(_ sessionID: SessionID) async {
         await hydrangeaNode?.captureDurabilitySession(sessionID.rawValue)

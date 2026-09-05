@@ -1922,9 +1922,12 @@ struct AppStoreTests {
             ["rev-parse", "--verify", "--quiet", "refs/heads/nucleic/make-a-file"])
         #expect(!branch.ok)  // the branch went with the checkout
 
-        // Unarchiving still gives a workable checkout, but an empty one, and says as much.
+        // Unarchiving no longer substitutes an empty checkout at the base commit: with the branch
+        // gone, only Hydrangea Copies can reconstruct the work, and there is no node here. So the
+        // path stays absent — and the failure has to be spoken, naming the branch, rather than
+        // leaving the unarchive with neither a worktree nor a word about why.
         await store.setSessionArchived(sessionID, false)
-        #expect(FileManager.default.fileExists(atPath: wtPath))
+        #expect(!FileManager.default.fileExists(atPath: wtPath))
         #expect(!FileManager.default.fileExists(
             atPath: (wtPath as NSString).appendingPathComponent("made.txt")))
         #expect(store.lastError?.contains("nucleic/make-a-file") == true)
