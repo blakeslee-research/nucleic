@@ -1,4 +1,5 @@
 import AppKit
+import NucleicProjection
 import NucleicCore
 import SwiftUI
 
@@ -127,12 +128,13 @@ struct PaneledChatView: View {
     }
 
     /// The Workers header's status line: a live count of the workers this chat has spawned.
-    /// Anchored the same way the panel body is — for a worker session that's the root of its
-    /// lineage, not the worker itself — so the header never disagrees with what's shown below it.
+    ///
+    /// Read from the very tree the panel body draws (`NucleicWorkerTree`), which is already
+    /// anchored on the lineage root rather than the open worker — so the header can't disagree with
+    /// what's shown below it, and a peer-owned chat counts its fan-out the same way.
     private var workersSubtitle: String {
-        guard let id = session?.id else { return "No chat open" }
-        let anchor = store.workerAnchor(for: id)
-        let count = store.workerSummaries(for: anchor).count
+        guard let tree = store.openProjection?.workerTree else { return "No chat open" }
+        let count = tree.workers.count
         switch count {
         case 0: return "No workers"
         case 1: return "1 worker"

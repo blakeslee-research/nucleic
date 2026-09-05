@@ -725,6 +725,7 @@ private final class NPClientHandle: @unchecked Sendable {
         case .agentLoginChallenge(let value): .agentLoginChallenge(value)
         case .agentLoginResult(let value): .agentLoginResult(value)
         case .agentAuthStatus(let value): .agentAuthStatus(value)
+        case .appEvent: nil // Phase 1 placeholder
         case .directAnswer(let value): .directAnswer(value)
         case .directGo: .directGo
         case .directDecline(let value): .directDecline(value)

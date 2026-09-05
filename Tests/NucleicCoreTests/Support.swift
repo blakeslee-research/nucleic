@@ -1,7 +1,54 @@
 import Foundation
+import NucleicProjection
+import NucleicProtocol
 import Testing
 
 @testable import NucleicCore
+
+/// A peer presence card that passes the two-part unified-projection readiness gate
+/// (HYDRANGEA_SDK_DESIGN §10.7): the generic `WireCapabilities.canServeUnifiedProjection` bit
+/// **and** the product facet at `com.nucleic.projection`, at versions this build understands.
+///
+/// Since Phase 3 a peer contributes session/project rows, transfer destinations and dispatch
+/// candidacy only when it is ready — readiness fails closed, so a fixture that predates the gate
+/// injects a peer the projection deliberately hard-blocks and stops exercising what it was
+/// written to pin. Legacy mesh fixtures therefore mint their peers through here; a test that
+/// wants an *unready* peer keeps building `PeerPresence` by hand, which is exactly the
+/// hard-block case.
+enum MeshReadinessFixture {
+    /// The product half of the gate, at the supported versions.
+    static func projectionFacets(
+        _ facet: NucleicPeerFacet = NucleicPeerFacet()
+    ) -> [String: JSONValue] {
+        NucleicFacetCodec.setting(facet, namespace: NucleicFacetNamespace.projection)
+    }
+
+    /// A connected, projection-ready peer. Every argument beyond the two readiness halves is
+    /// passed straight through, so callers keep shaping the presence the way they always did.
+    static func readyPeer(
+        _ deviceID: String,
+        label: String,
+        kind: PeerKind = .mac,
+        connected: Bool = true,
+        transport: SyncTransportHint? = .lan,
+        remotePeers: [PeerSummary] = [],
+        sessions: [WireSessionSummary] = [],
+        dashboard: DashboardSnapshot? = nil,
+        canReceiveSessionTransfer: Bool = false,
+        canAcknowledgeDispatch: Bool = false,
+        canTransferOnRequest: Bool = false
+    ) -> PeerClient.PeerPresence {
+        PeerClient.PeerPresence(
+            deviceID: deviceID, label: label, kind: kind, connected: connected,
+            transport: connected ? transport : nil,
+            remotePeers: remotePeers, sessions: sessions, dashboard: dashboard,
+            appFacets: projectionFacets(),
+            canReceiveSessionTransfer: canReceiveSessionTransfer,
+            canAcknowledgeDispatch: canAcknowledgeDispatch,
+            canTransferOnRequest: canTransferOnRequest,
+            canServeUnifiedProjection: true)
+    }
+}
 
 /// One-time, process-wide isolation guards for this test bundle. Installed by the
 /// `.isolatedContainerSettings` trait before any covered test body runs.
@@ -143,7 +190,12 @@ struct SerializedHydrangeaNodeOverrideTrait: TestTrait, SuiteTrait, TestScoping 
         // the next test install its override and then have this test's cleanup nil it out —
         // rebuilding the very race this trait exists to close. Clearing unconditionally also means
         // a test that forgets its own `defer` cannot leak an override into whatever runs next.
-        await MainActor.run { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
+        // Clearing the installed-probe pointer with the override keeps the two in step: a probe that
+        // outlived its test can then never adopt a store a later fixture creates.
+        await MainActor.run {
+            AppStore.hydrangeaNodeServerDependenciesOverride = nil
+            AppHydrangeaNodeRuntime.clearInstalledProbe()
+        }
         if held { await Gate.shared.release() }
         if let thrown { throw thrown }
     }

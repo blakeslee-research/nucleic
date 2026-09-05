@@ -702,6 +702,7 @@ enum NodeTestClientHandler: String, CaseIterable, Hashable, Sendable {
     case revert
     case chatStarted
     case projectCreated
+    case appMessage
 }
 
 enum NodeTestPairingRace: Sendable {
@@ -888,6 +889,13 @@ final class NodeTestPeerClientRuntime: HydrangeaPeerClientRuntime, @unchecked Se
     ) async {
         lock.nodeTestWithLock { projectCreatedHandler = handler }
         enterAndCompleteHandler(.projectCreated)
+    }
+
+    func setAppMessageHandler(
+        _ handler: @escaping @Sendable (String, JSONValue, String) async -> Void
+    ) async {
+        _ = handler
+        enterAndCompleteHandler(.appMessage)
     }
 
     func setLocalAddresses(_ addresses: PeerAddresses?) async {
@@ -1302,8 +1310,15 @@ actor NodeTestHostDelegate: HydrangeaHostDelegate {
     func respondToApproval(
         _ id: ApprovalID, _ decision: Decision, by responder: String
     ) async throws {}
+    func resolveOwnedApproval(
+        _ id: ApprovalID, _ decision: Decision, by responder: String
+    ) async throws {}
     func sendInput(_ id: SessionID, _ input: AgentInput) async throws {}
-    func interrupt(_ id: SessionID) async throws {}
+    func interrupt(_ id: SessionID, reason: String? = nil) async throws {}
+    func skipToolCall(_ id: SessionID, toolCallID: String) async throws {}
+    func revert(_ id: SessionID, toSeq: UInt64) async throws {}
+    func stopBackgroundWatches(_ id: SessionID) async throws {}
+    func releaseLocks(_ id: SessionID) async throws {}
     func cancelQueuedMessage(_ id: SessionID, _ messageID: UUID) async throws {}
     func resolveProcessStall(_ id: SessionID, stallID: String, kill: Bool) async throws {}
     func dashboardSnapshot() async -> DashboardSnapshot { .empty }
@@ -2388,6 +2403,23 @@ final class NodeTestDurabilityRuntime: HydrangeaDurabilityRuntime, @unchecked Se
         return report
     }
 
+    /// Project directories this stub pretends the store holds. Set by a test that exercises the
+    /// orphan-eviction path; empty otherwise, which makes eviction a no-op for every other test.
+    var storeProjects: [UUID] = []
+    /// UUIDs `evictStoreProject` was called with, in order.
+    private(set) var evictedStoreProjects: [UUID] = []
+
+    func knownStoreProjects() async -> [UUID] { storeProjects }
+
+    func evictStoreProject(_ projectUUID: UUID) async {
+        beginProducing()
+        defer { endProducing() }
+        storeProjects.removeAll { $0 == projectUUID }
+        evictedStoreProjects.append(projectUUID)
+    }
+
+    func recordedStoreEvictions() -> [UUID] { evictedStoreProjects }
+
     func garbageCollectionCalls() -> [GarbageCollectionCall] { garbageCollections }
     func recordedGarbageCollectionReports() -> [HydrangeaGCProjectReport] {
         garbageCollectionReports
@@ -2479,7 +2511,9 @@ final class NodeTestHostBridge: SyncHostBridge, @unchecked Sendable {
     func sendInput(_ id: SessionID, _ input: AgentInput) async throws {
         try await base.sendInput(id, input)
     }
-    func interrupt(_ id: SessionID) async throws { try await base.interrupt(id) }
+    func interrupt(_ id: SessionID, reason: String? = nil) async throws {
+        try await base.interrupt(id, reason: reason)
+    }
     func cancelQueuedMessage(_ id: SessionID, _ messageID: UUID) async throws {
         try await base.cancelQueuedMessage(id, messageID)
     }

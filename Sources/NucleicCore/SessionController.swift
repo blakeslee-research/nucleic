@@ -2558,10 +2558,48 @@ public actor SessionController {
         await backend.interrupt()
     }
 
+    /// Interrupt, recording *why* in the transcript first. A remote presses Stop from a device that
+    /// isn't showing this chat, so without the note the transcript would carry an unexplained gap;
+    /// the note goes in before the interrupt so it lands ahead of the turn's terminal event.
+    /// `reason == nil` (or blank) is exactly the plain `interrupt()`.
+    public func interrupt(reason: String?) async {
+        let trimmed = reason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmed.isEmpty { await note("Interrupted: \(trimmed)", icon: "stop.circle") }
+        await backend.interrupt()
+    }
+
     /// Abandon a single stuck tool call (the user tapped **Skip** on it) — the agent gets a "skipped"
     /// result and continues the turn. A no-op for calls that aren't abandonable exec calls.
     public func skipToolCall(_ call: ToolCall) async {
         await backend.skipToolCall(call)
+    }
+
+    /// The by-id form a remote uses: a device rendering the transcript has the card's `toolCallID`,
+    /// not the decoded `ToolCall` the local Skip button hands over. Resolves against this session's
+    /// still-unfinished calls and returns false when the id names nothing running — a card the
+    /// pressing device was looking at after the call already returned.
+    @discardableResult
+    public func skipToolCall(toolCallID: String) async -> Bool {
+        guard let call = unfinishedToolCall(toolCallID) else { return false }
+        await backend.skipToolCall(call)
+        return true
+    }
+
+    /// The most recent started-but-unresolved call with this id. Scanned newest-first because the
+    /// tail is where a running call lives; a `toolResult` (or the completed restatement) for the id
+    /// means the call is over and there is nothing left to abandon.
+    private func unfinishedToolCall(_ toolCallID: String) -> ToolCall? {
+        for event in history.reversed() {
+            switch event.kind {
+            case .toolResult(let result):
+                if result.toolCallID == toolCallID { return nil }
+            case .toolCallStarted(let call), .toolCallCompleted(let call):
+                if call.toolCallID == toolCallID { return call }
+            default:
+                continue
+            }
+        }
+        return nil
     }
 
     /// Resolve a "command looks hung" alert the harness raised: `kill` tears down the command's

@@ -99,8 +99,12 @@ public enum NucleicHeadless {
         _ = sandboxEngine  // Linux: the stub manager has no engine seam (see doc above)
         let containerManager = ContainerManager(onSharedContainerRemoved: onSharedContainerRemoved)
         #endif
+        #if canImport(Virtualization)
         let macVMManager = MacVMManager(
             engine: MacVMEngine(storageRoot: locations.virtualMachines))
+        #else
+        let macVMManager = MacVMManager()  // Linux/Windows stub has no engine seam
+        #endif
         let conflictCoordinator = ConflictCoordinator()
         // One broker owns the rotating Claude refresh-token lineage for the whole host. The same
         // instance prepares turns and supplies every backend's per-request token proxy; constructing

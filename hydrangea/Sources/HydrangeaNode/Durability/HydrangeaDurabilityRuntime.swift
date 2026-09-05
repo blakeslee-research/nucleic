@@ -118,6 +118,14 @@ protocol HydrangeaDurabilityRuntime: AnyObject, Sendable {
         projectUUID: UUID, mode: HydrangeaGCMode, now: Date,
         fullModePolicy: HydrangeaGCFullModePolicy?
     ) async -> HydrangeaGCProjectReport
+    /// Every project the store holds a directory for — what is physically on disk, which is not
+    /// the same set as what the app still knows about. The difference is the leak: nothing ever
+    /// evicted a deleted project's shards, so its whole directory outlives it forever.
+    func knownStoreProjects() async -> [UUID]
+    /// Drop a project's entire store directory. Destructive and irreversible, so it goes through
+    /// the same producing-runtime admission gate as a write: it must not race a snapshot mid-flight
+    /// or run against a runtime that is shutting down.
+    func evictStoreProject(_ projectUUID: UUID) async
 }
 
 struct HydrangeaDurabilityRuntimeFactory: Sendable {
@@ -235,6 +243,14 @@ extension HydrangeaService: HydrangeaDurabilityRuntime {
     ) async -> Bool {
         await makeLockFence(repoPath: { projectRoots[$0] }).satisfied(heads)
     }
+
+    func knownStoreProjects() async -> [UUID] {
+        await store.knownProjects()
+    }
+
+    func evictStoreProject(_ projectUUID: UUID) async {
+        try? await store.evict(project: projectUUID)
+    }
 }
 
 /// The node's port for the DURABILITY operations the app still drives: the two on-demand history
@@ -266,5 +282,47 @@ actor HydrangeaNodeDurabilityPort {
         await runtimeBox.withProducingRuntime { runtime in
             await runtime.produceBaseHistoryNow(project, branch: branch)
         } ?? nil
+    }
+
+    /// One on-demand collection pass for a project — the manual "Clean Up" counterpart to the
+    /// replication producer's hourly, one-project-per-pass rotation.
+    ///
+    /// `fullModePolicy` is deliberately not a parameter: constructing one requires a fleet
+    /// attestation read that only the producer holds, and a nil policy is exactly what the store's
+    /// fail-closed refusal expects. So this seam can only ever run a mode that needs no
+    /// authorization — `HydrangeaGarbageCollectionActivation.shippingMode`'s orphan collection —
+    /// and cannot be used to
+    /// smuggle an unauthorized `.full` pass in from the UI.
+    func collectGarbageNow(
+        projectUUID: UUID, now: Date
+    ) async -> HydrangeaGCProjectReport? {
+        await runtimeBox.withProducingRuntime { runtime in
+            await runtime.collectGarbage(
+                projectUUID: projectUUID,
+                mode: HydrangeaGarbageCollectionActivation.shippingMode, now: now,
+                fullModePolicy: nil)
+        }
+    }
+
+    /// Drop every store directory whose project this Mac no longer has — a deleted project's
+    /// shards, which nothing has ever collected. `keeping` must be the app's **complete** project
+    /// set, active and archived both: a project missing from it loses its entire history here.
+    /// Returns the UUIDs actually evicted.
+    ///
+    /// Guarded rather than trusted: a `keeping` set that arrives empty is refused outright, because
+    /// the one way this call can be catastrophically wrong — an inventory read that failed and
+    /// returned nothing — is indistinguishable from "this Mac has no projects" at this seam, and
+    /// the difference is every project's history.
+    func evictOrphanProjectStores(keeping: Set<UUID>) async -> [UUID] {
+        guard !keeping.isEmpty else { return [] }
+        return await runtimeBox.withProducingRuntime { runtime in
+            let onDisk = await runtime.knownStoreProjects()
+            var evicted: [UUID] = []
+            for projectUUID in onDisk where !keeping.contains(projectUUID) {
+                await runtime.evictStoreProject(projectUUID)
+                evicted.append(projectUUID)
+            }
+            return evicted
+        } ?? []
     }
 }

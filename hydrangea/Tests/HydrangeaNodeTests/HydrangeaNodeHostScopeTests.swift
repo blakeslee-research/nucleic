@@ -37,6 +37,22 @@ actor NodeTestObservationOnlyHostDelegate: HydrangeaHostObservationDelegate {
     func hostEventsCallCount() -> Int { eventsCalls }
 }
 
+actor NodeTestAppMessageDelegate: HydrangeaAppMessageDelegate {
+    private(set) var requests: [(HydrangeaAppMessage, HydrangeaAppMessagePeer)] = []
+
+    func handleAppRequest(
+        _ message: HydrangeaAppMessage, from peer: HydrangeaAppMessagePeer
+    ) async throws {
+        requests.append((message, peer))
+    }
+
+    nonisolated func appEvents(
+        for peer: HydrangeaAppMessagePeer
+    ) -> AsyncStream<HydrangeaAppMessage> {
+        AsyncStream { $0.finish() }
+    }
+}
+
 /// Collects what a bridge pushes back at the initiating connection's `send`.
 actor NodeTestHostMessageRecorder {
     private var messages: [HostMsg] = []
@@ -163,6 +179,35 @@ struct HydrangeaNodeHostScopeTests {
             // `localizedDescription` — is what has to carry the reason.
             #expect("\(error)".contains("does not offer remote control"))
         }
+    }
+
+    @Test("App messages fail closed without a delegate and forward unopened with one")
+    func appMessagesUseTheirOptionalDelegate() async throws {
+        let observation = NodeTestObservationOnlyHostDelegate()
+        let peer = SyncAppMessagePeer(
+            deviceID: "peer-1", deviceName: "Peer One", grantedScope: .control)
+        let body = JSONValue.object([
+            "future": .object(["nested": .array([.number(1), .bool(true)])])
+        ])
+        let message = SyncAppMessage(namespace: "com.example.fixture", body: body)
+
+        let absent = HydrangeaHostDelegateBridge(
+            observation: observation, control: nil, appMessages: nil)
+        await #expect(throws: (any Error).self) {
+            try await absent.handleAppRequest(message, from: peer)
+        }
+
+        let delegate = NodeTestAppMessageDelegate()
+        let present = HydrangeaHostDelegateBridge(
+            observation: observation, control: nil, appMessages: delegate)
+        try await present.handleAppRequest(message, from: peer)
+
+        let request = try #require(await delegate.requests.first)
+        #expect(request.0.namespace == "com.example.fixture")
+        #expect(request.0.body == body)
+        #expect(request.1.deviceID == "peer-1")
+        #expect(request.1.deviceName == "Peer One")
+        #expect(request.1.grantedScope == .control)
     }
 
     @Test("A full witness bridged through the split routes control exactly as before")

@@ -335,6 +335,36 @@ extension HydrangeaNode {
                 from: deviceID,
                 generationID: generationID)
         }
+        await runtime.setAppMessageHandler { [weak self] namespace, body, deviceID in
+            await self?.receiveAppMessage(
+                namespace: namespace, body: body, from: deviceID,
+                generationID: generationID)
+        }
+    }
+
+    /// Whether app messages are routable over the link this event arrived on, judged against the
+    /// peer roster this node publishes. The mesh client applies the authoritative per-connection
+    /// gate on the negotiated capability; this is the node's own second check, so an app event
+    /// never reaches the embedder over a peer that advertises the bit as off.
+    ///
+    /// A peer the roster does not know *yet* is not a peer that declined — the roster lands a beat
+    /// after the welcome that negotiated the bit — so an unknown peer is left to the mesh gate
+    /// rather than dropped here, which would lose the first event of every connection.
+    private func routesAppMessages(_ deviceID: String, generationID: UInt64) -> Bool {
+        guard peerSnapshot?.generationID == generationID,
+              let peer = peerSnapshot?.peers.first(where: { $0.deviceID == deviceID })
+        else { return true }
+        return peer.canRouteAppMessages
+    }
+
+    private func receiveAppMessage(
+        namespace: String, body: JSONValue, from deviceID: String, generationID: UInt64
+    ) {
+        guard currentCommittedClient(expectedGenerationID: generationID) != nil else { return }
+        guard routesAppMessages(deviceID, generationID: generationID) else { return }
+        eventsContinuation.yield(.appEvent(
+            peerDeviceID: deviceID,
+            message: HydrangeaAppMessage(namespace: namespace, body: body)))
     }
 
     func stopCommittedClient(_ committed: HydrangeaCommittedClient) async {
@@ -535,11 +565,19 @@ extension MeshPeer {
             remotePeers: presence.remotePeers,
             sessions: presence.sessions,
             dashboard: presence.dashboard,
+            appFacets: presence.appFacets,
             canReceiveSessionTransfer: presence.canReceiveSessionTransfer,
             canAcknowledgeDispatch: presence.canAcknowledgeDispatch,
             canTransferOnRequest: presence.canTransferOnRequest,
             canStartChatDirect: presence.canStartChatDirect,
             canResolveProcessStall: presence.canResolveProcessStall,
+            canSkipToolCall: presence.canSkipToolCall,
+            canRevertSession: presence.canRevertSession,
+            canStopBackgroundWatches: presence.canStopBackgroundWatches,
+            canReleaseLocks: presence.canReleaseLocks,
+            canServeTreeApprovals: presence.canServeTreeApprovals,
+            canRouteAppMessages: presence.canRouteAppMessages,
+            canServeUnifiedProjection: presence.canServeUnifiedProjection,
             lastError: presence.lastError)
     }
 }

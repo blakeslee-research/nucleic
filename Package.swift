@@ -203,7 +203,7 @@ let darwinOnlyTargets: [Target] = [
     .executableTarget(name: "fake-grok", dependencies: ["NucleicCore"]),
     .testTarget(
         name: "NucleicCoreTests",
-        dependencies: ["NucleicCore", "NucleicTailnet"],
+        dependencies: ["NucleicCore", "NucleicTailnet", "NucleicProjection"],
         resources: [.copy("Fixtures")],
         // The TailscaleKit binary framework is staged at the build-products root, which
         // executables reach via their default rpath but .xctest bundles do not (their
@@ -297,6 +297,10 @@ let coreProducts: [Product] = [
         // product because the iPhone client links it directly (NucleicCore is host-only).
         .library(name: "NucleicTailnet", targets: ["NucleicTailnet"]),
         .library(name: "NucleicCore", targets: ["NucleicCore"]),
+        // The unified projection store (docs §10.8): NucleicProtocol-only, so the iPhone client
+        // links the same folding the host uses.
+        .library(name: "HydrangeaProjectionStore", targets: ["HydrangeaProjectionStore"]),
+        .library(name: "NucleicProjection", targets: ["NucleicProjection"]),
         // Headless mesh client for runner smoke tests (docs/HYDRANGEA_RUNNER.md §0.2 item 2):
         // pairs from a pairing code, dials the relay, starts a chat, answers approvals over the
         // wire. NucleicProtocol-only, so it builds everywhere — incl. the static musl target.
@@ -465,6 +469,27 @@ let protocolTestsTarget: Target = .testTarget(
     name: "NucleicProtocolTests",
     dependencies: ["NucleicProtocol"])
 
+// The unified projection store: schema-blind folding of wire DTOs into lineage, project pools,
+// connectivity and approval buckets. Foundation + NucleicProtocol only, so every platform the
+// protocol reaches — including iOS — can link it.
+let projectionStoreTarget: Target = .target(
+    name: "HydrangeaProjectionStore",
+    dependencies: ["NucleicProtocol"])
+
+let projectionStoreTestsTarget: Target = .testTarget(
+    name: "HydrangeaProjectionStoreTests",
+    dependencies: ["HydrangeaProjectionStore", "NucleicProtocol"])
+
+// Nucleic-owned facet schemas, app messages, readiness, and viewer overlays. This stays
+// cross-platform and below NucleicCore; the product fold is added in the following step.
+let nucleicProjectionTarget: Target = .target(
+    name: "NucleicProjection",
+    dependencies: ["NucleicProtocol", "HydrangeaProjectionStore"])
+
+let nucleicProjectionTestsTarget: Target = .testTarget(
+    name: "NucleicProjectionTests",
+    dependencies: ["NucleicProjection", "NucleicProtocol", "HydrangeaProjectionStore"])
+
 let crossPlatformTargets: [Target] = [
         protocolTarget,
         // The Tailnet sync transport (SYNC_PROTOCOL §3): an embedded tsnet node
@@ -498,6 +523,10 @@ let crossPlatformTargets: [Target] = [
                 "NucleicProtocol",
                 "NucleicTailnet",
                 "NucleicMDM",
+                // Unified projection (SDK design §10): the schema-blind row/content stores and the
+                // product fold the app's viewer surfaces read instead of deriving rows themselves.
+                "HydrangeaProjectionStore",
+                "NucleicProjection",
                 .product(name: "GRDB", package: "GRDB.swift"),
                 // In-process container runtime (host-only, macOS-conditioned: on Linux the cloud
                 // container IS the sandbox — `RunSpec.container` stays nil and the Container/*
@@ -548,6 +577,10 @@ let crossPlatformTargets: [Target] = [
         .executableTarget(name: "nucleic-smoke", dependencies: ["NucleicProtocol"]),
         .executableTarget(name: "nucleic-punch-harness", dependencies: ["NucleicProtocol"]),
         protocolTestsTarget,
+        projectionStoreTarget,
+        projectionStoreTestsTarget,
+        nucleicProjectionTarget,
+        nucleicProjectionTestsTarget,
         // Hydrangea's shard/crypto suites (docs/HYDRANGEA_SHARDING.md §16), split out of the
         // Darwin-only NucleicCoreTests because phase acceptance requires them green on macOS
         // AND Linux (the frozen vectors pin CryptoKit and swift-crypto byte-for-byte).

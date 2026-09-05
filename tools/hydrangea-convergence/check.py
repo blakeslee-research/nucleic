@@ -119,6 +119,7 @@ PROTOCOL_TEST_FILES = (
     "PairingPayloadTransportTests.swift",
     "ProtocolABIFixtureTests.swift",
     "ProtocolJSONTests.swift",
+    "ProtocolProjectionVectorTests.swift",
     "PunchEngineTests.swift",
     "RUDPTests.swift",
     "RelayEnrollmentTests.swift",
@@ -249,6 +250,7 @@ NODE_FILES = (
     "HydrangeaDispatchDelegate.swift",
     "HydrangeaDurabilityDataSource.swift",
     "HydrangeaHostDelegate.swift",
+    "HydrangeaAppMessageDelegate.swift",
     "HydrangeaNode.swift",
     "HydrangeaNodeClient.swift",
     "HydrangeaNodeConfiguration.swift",
@@ -274,6 +276,7 @@ NODE_FILES = (
 NODE_TEST_FILES = (
     "HydrangeaDispatchSeamTests.swift",
     "HydrangeaIdentitySecretImportTests.swift",
+    "HydrangeaManualReclamationPortTests.swift",
     "HydrangeaPairedDeviceImportTests.swift",
     "HydrangeaPersistenceDocumentStoreTests.swift",
     "HydrangeaPersistenceDualWriteTests.swift",
@@ -344,6 +347,20 @@ PROJECTION_TEST_FILES = (
     "TranscriptDisplayRowsTests.swift",
 )
 
+PROJECTION_STORE_FILES = (
+    "HydrangeaProjectionDerivation.swift",
+    "HydrangeaProjectionStore.swift",
+    "HydrangeaProjectionTypes.swift",
+    "HydrangeaSessionContentStore.swift",
+)
+
+PROJECTION_STORE_TEST_FILES = (
+    "HydrangeaProjectionStoreFixtures.swift",
+    "HydrangeaProjectionStoreTests.swift",
+    "HydrangeaProjectionTreeTests.swift",
+    "HydrangeaSessionContentStoreTests.swift",
+)
+
 PROTOCOL_RENAMES = (("HydrangeaProtocol", "NucleicProtocol"),)
 CORE_TEST_RENAMES = PROTOCOL_RENAMES + (("HydrangeaCore", "NucleicCore"),)
 MESH_RENAMES = PROTOCOL_RENAMES + (
@@ -367,6 +384,9 @@ MIRROR_RENAMES = PROTOCOL_RENAMES + (
 PROJECTION_RENAMES = PROTOCOL_RENAMES + (
     ("HydrangeaRemoteProjection", "NucleicRemoteProjection"),
 )
+# The projection store keeps its Hydrangea name on both sides — the monorepo links the very same
+# target — so the protocol import is the only rename either tree needs.
+PROJECTION_STORE_RENAMES = PROTOCOL_RENAMES
 
 
 @dataclass(frozen=True)
@@ -597,6 +617,20 @@ TREE_MAPPINGS = (
         "Tests/NucleicRemoteProjectionTests",
         PROJECTION_TEST_FILES,
         module_renames=PROJECTION_RENAMES,
+    ),
+    TreeMapping(
+        "projection store sources",
+        "hydrangea/Sources/HydrangeaProjectionStore",
+        "Sources/HydrangeaProjectionStore",
+        PROJECTION_STORE_FILES,
+        module_renames=PROJECTION_STORE_RENAMES,
+    ),
+    TreeMapping(
+        "projection store tests",
+        "hydrangea/Tests/HydrangeaProjectionStoreTests",
+        "Tests/HydrangeaProjectionStoreTests",
+        PROJECTION_STORE_TEST_FILES,
+        module_renames=PROJECTION_STORE_RENAMES,
     ),
 )
 
@@ -1387,12 +1421,23 @@ PINNED_FILE_DIFFERENCES = {
             "package protocol, mesh, core, and node test imports collapse inside NucleicCore",
         ),
     ),
+    (
+        "hydrangea/Tests/HydrangeaNodeTests/HydrangeaManualReclamationPortTests.swift",
+        "Tests/NucleicHydrangeaTests/Node/HydrangeaManualReclamationPortTests.swift",
+    ): (
+        (
+            "import HydrangeaProtocol\nimport HydrangeaMesh\nimport HydrangeaCore\n"
+            "import HydrangeaTransfer\nimport HydrangeaContinuity\n@testable import HydrangeaNode\n",
+            "import NucleicProtocol\n@testable import NucleicCore\n",
+            "package protocol, mesh, core, and node test imports collapse inside NucleicCore",
+        ),
+    ),
 }
 
 EXPECTED_GROUP_COUNTS = {
     "protocol sources": 71,
     "tailnet sources": 4,
-    "protocol tests": 33,
+    "protocol tests": 34,
     "core sources": 14,
     "core tests": 10,
     "continuity sources": 10,
@@ -1401,12 +1446,14 @@ EXPECTED_GROUP_COUNTS = {
     "mesh tests": 18,
     "mirror sources": 2,
     "mirror tests": 1,
-    "node sources": 36,
-    "node tests": 27,
+    "node sources": 37,
+    "node tests": 28,
     "transfer sources": 12,
     "transfer tests": 4,
     "projection sources": 5,
     "projection tests": 3,
+    "projection store sources": 4,
+    "projection store tests": 4,
 }
 
 

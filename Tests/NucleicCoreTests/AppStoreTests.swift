@@ -3368,6 +3368,21 @@ struct AppStoreTests {
             store.summaries.first { $0.id == blocker }?.status == .awaitingInput
                 && store.summaries.first { $0.id == worker }?.status == .awaitingInput
         }
+        // Both chats' turns have just ended, and every turn end fires a *detached* lock sweep
+        // (`classifyDisposition` → `releaseCompletedSessionLocks`) that reaps held paths the agent
+        // never actually wrote. It is not ordered against the status flip this test waits on, so it
+        // can land in the middle of the assertions below — freeing `blocked.txt`, granting the
+        // parked batch its full delta, and erasing the very waiter row this test is about. Give
+        // both held paths real unmerged content, which is what a lock that outlives a turn always
+        // has in practice: the sweep then classifies nothing as landed and keeps every lock
+        // (`HeldPathDisposition`), whenever it happens to run.
+        for (session, file) in [(blocker, "blocked.txt"), (worker, "free.txt")] {
+            let worktree = try #require(
+                await store.sessions(for: project.id).first { $0.id == session }?.worktreePath)
+            try "work in progress\n".write(
+                to: URL(fileURLWithPath: worktree).appendingPathComponent(file),
+                atomically: true, encoding: .utf8)
+        }
 
         #expect(
             await store.arbitrate(sessionID: blocker, task: "block", files: ["blocked.txt"])
@@ -3381,7 +3396,17 @@ struct AppStoreTests {
         #expect(
             await store.arbitrate(sessionID: worker, task: "free", files: ["free.txt"])
                 .resolution == .proceed)
-        let snapshot = await store.lockQueueSnapshot()
+        // `sessionsWaitingForAccess` is set from the host's *pre-flight* `wouldBlock`, before the
+        // batch task reaches the suspending `acquire` that actually enqueues it — so the waiter row
+        // the snapshot renders appears a beat later. Poll for it rather than assuming that beat has
+        // passed.
+        var snapshot = await store.lockQueueSnapshot()
+        var elapsed = 0
+        while !snapshot.waiters.contains(where: { $0.sessionID == worker }), elapsed < 3000 {
+            try? await Task.sleep(for: .milliseconds(10))
+            elapsed += 10
+            snapshot = await store.lockQueueSnapshot()
+        }
         let free = try #require(snapshot.files.first { $0.path == "free.txt" })
         #expect(free.holders.contains { $0.sessionID == worker })
         #expect(!free.waiters.contains { $0.sessionID == worker })

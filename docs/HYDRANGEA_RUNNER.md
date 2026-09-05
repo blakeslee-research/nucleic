@@ -375,6 +375,14 @@ Pairing and dispatch reuse mesh mechanics verbatim:
   git URL as a controlled repo, gated on `WireCapabilities.canCreateProjects` — any
   AppStore-backed host advertises it, cockpit or runner) or by boot-time seeding (§9); the new
   project reaches devices through the dashboard broadcast.
+- **Unified representation.** A runner publishes the same generic summaries, lineage, paths,
+  liveness, opaque facets and `canServeUnifiedProjection` capability as a Mac owner
+  (HYDRANGEA_SDK_DESIGN §10). Mac and iOS admit those rows to `HydrangeaProjectionStore` under the
+  runner's host id and render them through `NucleicProjection`; they do not grow a runner-only UI
+  model. Runner worker sessions therefore nest under supervisors, and queued/monitoring states and
+  descendant approvals behave like a sibling Mac. Readiness is two-part — the generic capability
+  plus a `com.nucleic.projection` facet — and a runner missing either half is one update-required
+  host row, not a partial project list, and is not offered as a transfer or dispatch destination.
 - **Presence/wake.** A device connecting to the runner's room signals the RunnerPool DO to wake
   the container if asleep (relay presence → pool wake hook), mirroring CLOUD_RUNTIME §3.3.
   *(Runner side built — §0.2 item 3e: host heartbeats register `room:<roomId>` → poolId and the
@@ -796,6 +804,11 @@ touching this subsystem.
   `SyncClient.messageLoop` (protocol), iOS `RemoteStore` (owner-routing + demo switches), and
   iOS `HostConnection` (event switch). The compiler only tells you about the iOS ones under
   xcodebuild.
+- **Projection additions are not inert on iOS.** The iOS switches for `sessionList`,
+  `sessionUpdated`, tree approvals, `appEvent`, `.queued`, and the new capabilities must feed or
+  route through the shared projection modules. Only runner-execution/replication cases remain
+  handle-as-inert. A compiling `default` branch is not acceptance: the Workers screen and
+  update-required state must be exercised under xcodebuild/simulator.
 - **swift-crypto ≠ CryptoKit in one visible way:** `Curve25519.*.PrivateKey` isn't `Sendable`
   on Linux — hence `DeviceIdentity`'s conditional `@unchecked Sendable` (SecureChannel.swift).
   Everything else was drop-in; the interop is *proven* by the vectors, not assumed.
@@ -928,3 +941,16 @@ this ships, either press Stop then Provision, or just Provision (stale-recovery 
    `ConnectionHandler` (host) with a defaulted `SyncHostBridge` hook. 6. Handle-or-inert in
    iOS `RemoteStore` (×2) + `HostConnection`. 7. Round-trip + legacy-tolerance tests in
    `RunnerMessagesTests.swift`. 8. Build macOS AND iOS (xcodebuild) AND Linux.
+
+For unified projection, apply the recipe with three stricter conventions. First, each of
+`skipToolCall`, `revert`, `stopBackgroundWatches`, and `releaseLocks` has its own host capability;
+tree approvals and app messages also negotiate their receive side in `WireClientCapabilities`.
+Second, optional DTO/facet carriers encode only when non-nil so frozen v1 frames remain identical,
+while capability keys intentionally update hello/welcome fixtures. Third, iOS **consumes** the
+projection cases: exhaustive-switch work includes `MessageEnvelope`, `ProtocolJSON`,
+`SyncClient.Event`, `ConnectionHandler`, `PeerClient`, `HostConnection`, the iOS reducer and both
+demo/owner-routing switches. See HYDRANGEA_SDK_DESIGN §10.7/§10.13 for the pinned fixture counts and
+full checklist.
+
+> **Owner decision (2026-09-03).** Cloud runners are ordinary projection hosts. Capability gates,
+> not `.cloud` or iOS platform checks, decide whether their rows and actions are available.

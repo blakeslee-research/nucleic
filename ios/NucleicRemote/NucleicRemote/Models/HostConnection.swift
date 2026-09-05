@@ -921,6 +921,8 @@ final class HostConnection {
                 let refreshed = statuses.filter(\.authenticated).map(\.provider)
                 if !refreshed.isEmpty { callbacks.agentAuthRefreshed(refreshed) }
             }
+        case .appEvent:
+            break // Phase 1 placeholder
         case .directAnswer(let offer):
             directBox?.deliver(.answer(offer))
         case .directGo:

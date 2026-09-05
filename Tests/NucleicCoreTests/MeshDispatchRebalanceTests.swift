@@ -5,7 +5,9 @@ import NucleicProtocol
 @testable import NucleicCore
 
 @MainActor
-@Suite("Mesh dispatch rebalance", .serialized, .isolatedContainerSettings)
+@Suite(
+    "Mesh dispatch rebalance", .serialized, .isolatedContainerSettings,
+    .serializedHydrangeaNodeOverride)
 struct MeshDispatchRebalanceTests {
     private let tick = Date(timeIntervalSince1970: 1_700_000_000)
 

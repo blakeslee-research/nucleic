@@ -385,7 +385,7 @@ final class LiveActivityManager {
     private static func kind(for s: WireSessionSummary) -> NucleicSessionAttributes.Kind {
         switch s.status {
         case .awaitingApproval: .approval
-        case .running: .running
+        case .queued, .running: .running
         case .provisioning: .provisioning
         case .awaitingInput: s.disposition == .completed ? .done : .needsInput
         case .idle: .idle
@@ -419,7 +419,7 @@ final class LiveActivityManager {
         }
         switch s.status {
         case .provisioning: return "Starting…"
-        case .running: return "Working…"
+        case .queued, .running: return "Working…"
         case .awaitingInput: return "Done"
         default: return StatusStyle.label(s.status, disposition: s.disposition)
         }

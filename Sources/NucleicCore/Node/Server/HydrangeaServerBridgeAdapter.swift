@@ -68,16 +68,47 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
     func snapshot(_ id: SessionID, sinceSeq: UInt64?) async -> SessionSnapshot? {
         await hostBridge.snapshot(id, sinceSeq: sinceSeq)
     }
+    func snapshot(
+        _ id: SessionID, sinceSeq: UInt64?, includeDescendantApprovals: Bool
+    ) async -> SessionSnapshot? {
+        await hostBridge.snapshot(
+            id, sinceSeq: sinceSeq, includeDescendantApprovals: includeDescendantApprovals)
+    }
+    func descendantSessions(of id: SessionID) async -> [SessionID] {
+        await hostBridge.descendantSessions(of: id)
+    }
+    func pendingApprovals(for id: SessionID) async -> [ApprovalRequest] {
+        await hostBridge.pendingApprovals(for: id)
+    }
     func respondToApproval(
         _ id: ApprovalID, _ decision: Decision, by responder: String
     ) async throws {
         try await hostBridge.respondToApproval(id, decision, by: responder)
     }
+    func resolveOwnedApproval(
+        _ id: ApprovalID, _ decision: Decision, by responder: String
+    ) async throws { try await hostBridge.resolveOwnedApproval(id, decision, by: responder) }
     func sendInput(_ id: SessionID, _ input: AgentInput) async throws {
         try await hostBridge.sendInput(id, input)
     }
-    func interrupt(_ id: SessionID) async throws {
-        try await hostBridge.interrupt(id)
+    func interrupt(_ id: SessionID, reason: String? = nil) async throws {
+        try await hostBridge.interrupt(id, reason: reason)
+    }
+    func skipToolCall(_ id: SessionID, toolCallID: String) async throws {
+        try await hostBridge.skipToolCall(id, toolCallID: toolCallID)
+    }
+    func revert(_ id: SessionID, toSeq: UInt64) async throws {
+        try await hostBridge.revert(id, toSeq: toSeq)
+    }
+    func stopBackgroundWatches(_ id: SessionID) async throws {
+        try await hostBridge.stopBackgroundWatches(id)
+    }
+    func releaseLocks(_ id: SessionID) async throws { try await hostBridge.releaseLocks(id) }
+    func handleAppRequest(_ message: SyncAppMessage, from peer: SyncAppMessagePeer) async throws {
+        try await hostBridge.handleAppRequest(message, from: peer)
+    }
+    func appEvents(for peer: SyncAppMessagePeer) -> AsyncStream<SyncAppMessage> {
+        hostBridge.appEvents(for: peer)
     }
     func cancelQueuedMessage(_ id: SessionID, _ messageID: UUID) async throws {
         try await hostBridge.cancelQueuedMessage(id, messageID)
@@ -555,7 +586,14 @@ extension WireCapabilities {
             // has a worse failure mode than the sealed-v2 one — a forgotten literal here
             // advertises "retains nothing" from a host that does retain, and the peer that
             // believes it collects manifests an older-generation restore needs, with no undo.
-            canRestoreHydrangeaRetainedRootsV1: true)
+            canRestoreHydrangeaRetainedRootsV1: true,
+            canSkipToolCall: canSkipToolCall,
+            canRevertSession: canRevertSession,
+            canStopBackgroundWatches: canStopBackgroundWatches,
+            canReleaseLocks: canReleaseLocks,
+            canServeTreeApprovals: canServeTreeApprovals,
+            canRouteAppMessages: canRouteAppMessages,
+            canServeUnifiedProjection: canServeUnifiedProjection)
     }
 }
 
@@ -580,18 +618,25 @@ private struct HydrangeaHostControlUnavailable: LocalizedError, CustomStringConv
 final class HydrangeaHostDelegateBridge: SyncHostBridge, @unchecked Sendable {
     private let observation: any HydrangeaHostObservationDelegate
     private let controlDelegate: (any HydrangeaHostControlDelegate)?
+    private let appMessageDelegate: (any HydrangeaAppMessageDelegate)?
 
     init(
         observation: any HydrangeaHostObservationDelegate,
-        control: (any HydrangeaHostControlDelegate)?
+        control: (any HydrangeaHostControlDelegate)?,
+        appMessages: (any HydrangeaAppMessageDelegate)? = nil
     ) {
         self.observation = observation
         self.controlDelegate = control
+        self.appMessageDelegate = appMessages
     }
 
-    /// A full-scope witness populates both halves — identical behavior to the pre-split bridge.
+    /// A full-scope witness populates both halves — identical behavior to the pre-split bridge —
+    /// and its app-message half too when it happens to carry one. Hard-coding `nil` here made an
+    /// adopter that conformed to both protocols silently lose app routing on this path only.
     convenience init(delegate: any HydrangeaHostDelegate) {
-        self.init(observation: delegate, control: delegate)
+        self.init(
+            observation: delegate, control: delegate,
+            appMessages: delegate as? any HydrangeaAppMessageDelegate)
     }
 
     private func control() throws -> any HydrangeaHostControlDelegate {
@@ -620,10 +665,49 @@ final class HydrangeaHostDelegateBridge: SyncHostBridge, @unchecked Sendable {
     func respondToApproval(
         _ id: ApprovalID, _ decision: Decision, by responder: String
     ) async throws { try await control().respondToApproval(id, decision, by: responder) }
+    func resolveOwnedApproval(
+        _ id: ApprovalID, _ decision: Decision, by responder: String
+    ) async throws { try await control().resolveOwnedApproval(id, decision, by: responder) }
     func sendInput(_ id: SessionID, _ input: AgentInput) async throws {
         try await control().sendInput(id, input)
     }
-    func interrupt(_ id: SessionID) async throws { try await control().interrupt(id) }
+    func interrupt(_ id: SessionID, reason: String? = nil) async throws {
+        try await control().interrupt(id, reason: reason)
+    }
+    func skipToolCall(_ id: SessionID, toolCallID: String) async throws {
+        try await control().skipToolCall(id, toolCallID: toolCallID)
+    }
+    func revert(_ id: SessionID, toSeq: UInt64) async throws {
+        try await control().revert(id, toSeq: toSeq)
+    }
+    func stopBackgroundWatches(_ id: SessionID) async throws {
+        try await control().stopBackgroundWatches(id)
+    }
+    func releaseLocks(_ id: SessionID) async throws { try await control().releaseLocks(id) }
+    func handleAppRequest(_ message: SyncAppMessage, from peer: SyncAppMessagePeer) async throws {
+        guard let appMessageDelegate else { throw HydrangeaHostControlUnavailable() }
+        try await appMessageDelegate.handleAppRequest(
+            HydrangeaAppMessage(namespace: message.namespace, body: message.body),
+            from: HydrangeaAppMessagePeer(
+                deviceID: peer.deviceID, deviceName: peer.deviceName,
+                grantedScope: peer.grantedScope))
+    }
+    func appEvents(for peer: SyncAppMessagePeer) -> AsyncStream<SyncAppMessage> {
+        guard let appMessageDelegate else { return AsyncStream { $0.finish() } }
+        let source = appMessageDelegate.appEvents(for: HydrangeaAppMessagePeer(
+            deviceID: peer.deviceID, deviceName: peer.deviceName,
+            grantedScope: peer.grantedScope))
+        return AsyncStream { continuation in
+            let task = Task {
+                for await message in source {
+                    continuation.yield(SyncAppMessage(
+                        namespace: message.namespace, body: message.body))
+                }
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
     func cancelQueuedMessage(_ id: SessionID, _ messageID: UUID) async throws {
         try await control().cancelQueuedMessage(id, messageID)
     }

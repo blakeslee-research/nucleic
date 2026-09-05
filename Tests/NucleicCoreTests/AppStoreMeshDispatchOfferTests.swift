@@ -37,6 +37,16 @@ struct AppStoreMeshDispatchOfferTests {
             pairedAt: tick, lastSeenAt: tick, kind: .iphone)
     }
 
+    /// A live peer that advertises unified-projection readiness (§10.7). `meshDispatchCandidates`
+    /// is gated on it since Phase 3 — a Mac whose rows we're hard-blocking would swallow the
+    /// dispatched chat — so a fixture that predates the gate scores an empty mesh and stops
+    /// exercising the ranking these tests are about.
+    private func livePeer(_ id: String, _ label: String) -> PeerClient.PeerPresence {
+        MeshReadinessFixture.readyPeer(
+            id, label: label,
+            canReceiveSessionTransfer: true, canAcknowledgeDispatch: true)
+    }
+
     @Test func offerFollowsThePairedRosterWhileLandingFollowsLivePresence() async throws {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
@@ -87,13 +97,7 @@ struct AppStoreMeshDispatchOfferTests {
                 normalizedRemote: nil, defaultBranch: project.defaultBranch.value)],
             canCreateProjects: true,
             updatedAt: tick)
-        store.setMeshPeersForTesting([PeerClient.PeerPresence(
-            deviceID: "peer-sentinel",
-            label: "Peer sentinel",
-            connected: true,
-            transport: .lan,
-            canReceiveSessionTransfer: true,
-            canAcknowledgeDispatch: true)])
+        await store.applyMeshPeersForTesting([livePeer("peer-sentinel", "Peer sentinel")])
 
         #expect(store.meshDispatchPossible(for: project))
         #expect(store.meshDispatchOfferable(for: project))
@@ -134,13 +138,7 @@ struct AppStoreMeshDispatchOfferTests {
 
         // Owner connected and acknowledging: now the pick can be delivered, and the owner takes it
         // from there (parking it on itself if its own mesh turns out to be empty).
-        store.setMeshPeersForTesting([PeerClient.PeerPresence(
-            deviceID: "peer-sentinel",
-            label: "Peer sentinel",
-            connected: true,
-            transport: .lan,
-            canReceiveSessionTransfer: true,
-            canAcknowledgeDispatch: true)])
+        await store.applyMeshPeersForTesting([livePeer("peer-sentinel", "Peer sentinel")])
         #expect(store.meshDispatchPossible(for: remote))
         #expect(store.meshDispatchOutlook(for: remote) == .unattributed)
     }
@@ -175,13 +173,7 @@ struct AppStoreMeshDispatchOfferTests {
                 backends: [], projects: [], canCreateProjects: canCreateProjects, updatedAt: tick)
         }
         store.runnerPresenceByHost["peer-sentinel"] = bareHost(canCreateProjects: true)
-        store.setMeshPeersForTesting([PeerClient.PeerPresence(
-            deviceID: "peer-sentinel",
-            label: "Peer sentinel",
-            connected: true,
-            transport: .lan,
-            canReceiveSessionTransfer: true,
-            canAcknowledgeDispatch: true)])
+        await store.applyMeshPeersForTesting([livePeer("peer-sentinel", "Peer sentinel")])
 
         #expect(store.meshDispatchAvailable(for: project))
         #expect(store.meshDispatchPossible(for: project))
@@ -231,15 +223,33 @@ struct AppStoreMeshDispatchOfferTests {
         // "host-a-bare" sorts first by hostID, so a gate that ignored `mustClone` would name it.
         store.runnerPresenceByHost["host-a-bare"] = card("Bare host", projects: [])
         store.runnerPresenceByHost["host-b-holder"] = card("Holding host", projects: [descriptor])
-        store.setMeshPeersForTesting([
-            PeerClient.PeerPresence(
-                deviceID: "host-a-bare", label: "Bare host", connected: true, transport: .lan,
-                canReceiveSessionTransfer: true, canAcknowledgeDispatch: true),
-            PeerClient.PeerPresence(
-                deviceID: "host-b-holder", label: "Holding host", connected: true, transport: .lan,
-                canReceiveSessionTransfer: true, canAcknowledgeDispatch: true),
+        await store.applyMeshPeersForTesting([
+            livePeer("host-a-bare", "Bare host"),
+            livePeer("host-b-holder", "Holding host"),
         ])
 
         #expect(store.meshDispatchOutlook(for: project) == .holder(hostName: "Holding host"))
+    }
+}
+
+/// Apply the fake roster through both steps of the live peer feed. Kept in this fixture file so
+/// `Support.swift` contains only the shared READY-presence builder requested by the Phase-3 audit.
+@MainActor
+private extension AppStore {
+    func applyMeshPeersForTesting(
+        _ peers: [PeerClient.PeerPresence], timeoutMs: Int = 8000
+    ) async {
+        setMeshPeersForTesting(peers)
+        await projectionFoldPeers(peers)
+        let expected = Set(
+            peers.filter { $0.connected && $0.deviceID != projectionLocalHostID }.map(\.deviceID))
+        let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000)
+        while Date() < deadline {
+            await projectionPublish()
+            let actual = Set(projection.hosts
+                .filter { $0.id != projectionLocalHostID }.map(\.id))
+            if actual == expected { return }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
     }
 }

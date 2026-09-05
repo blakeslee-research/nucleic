@@ -49,7 +49,7 @@
 | D10 | Index fidelity | **Two trees per snapshot**: worktree tree *and* index tree, so restore reproduces staged-vs-unstaged exactly | §6.2–6.3, §9.1 |
 | D11 | GC authority | **Mirror-autonomous** (pure local rules, no delete verbs on the wire), retention **K = 8** snapshot manifests per session | §7.3 |
 | D12 | Sequencing | **Parallel tracks** with the resuscitation plan: Hydrangea phases 1–3 have no fence dependency; integration happens at Hydrangea phase 4 | §15 |
-| D13 | Platforms | **Mac + Linux runner from day one**; iOS is a viewer, every new wire case inert on phones | §8.6, §16 |
+| D13 | Platforms | **Mac + Linux runner from day one**; iOS is a viewer. Shard replication/key/restore cases are inert on phones; unified-projection list/update/facet/tree-approval/app-event cases are active viewer input. | §8.1, §8.6, HYDRANGEA_SDK_DESIGN §10 |
 | D14 | R2 / off-mesh sink | **Design the `ShardSink` interface, do not build the R2 implementation** in this effort | §11 |
 | D15 | Wave-1 UI | **Full surface**: durability chip, Settings pane, **and the per-session snapshot/restore browser** | §12 |
 | D16 | Origin-trust mode | Default: negatives may assume origin holds previously-fetched SHAs; per-project **paranoid mode** shards everything and trusts origin for nothing | §6.6, §13 |
@@ -602,7 +602,10 @@ ClientMsg.hydrangeaShardAck(ids: [String])                        // window ack,
 Checklist per new case (copy of the HYDRANGEA_RUNNER §11.4 recipe): envelope tag +
 `SyncClient.Event` case + branches in `ConnectionHandler.messageLoop`,
 `SyncClient.messageLoop`, iOS `RemoteStore` (×2), iOS `HostConnection` — the iOS ones compile
-only under `xcodebuild` and every case there is **inert**.
+only under `xcodebuild`. “Inert on iOS” applies to the shard replication cases listed above, not
+to the unified-projection additions in HYDRANGEA_SDK_DESIGN §10: `sessionList`,
+`sessionUpdated`, tree approvals, `appEvent`, facets, `.queued` and projection capabilities are
+active inputs to the iOS store/router and require behavior tests, not empty switch arms.
 
 ### 8.2 Steady-state flow (push-notify, pull-fetch)
 
@@ -652,8 +655,11 @@ restored when its heads match; the chip returns to `protected`.
 
 Producer + mirror + restore all compile and run on macOS and Linux (`nucleicd`) from day one.
 Runners ship `alwaysOn = true` by default (⇒ pinned into every replica set they're eligible
-for, §5.2). iOS: no Hydrangea store, no key custody, every wire case inert; phones may *display*
-durability state carried on existing session gossip.
+for, §5.2). iOS: no **shard** store, no key custody, no producer/replica/restore/lock authority;
+those cases remain inert. It does link the separate schema-blind `HydrangeaProjectionStore` and
+`NucleicProjection`, so projection cases are not inert: phones consume owner-authored
+projects/sessions/facets, worker trees and approvals and may route capability-gated intents.
+Durability state remains display-only projection data.
 
 ---
 

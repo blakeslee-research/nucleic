@@ -258,6 +258,8 @@ public enum SessionStatus: String, Sendable, Codable {
     case idle
     /// Worktree being created / setup script running.
     case provisioning
+    /// Prepared but waiting for a host-side concurrency slot before its turn starts.
+    case queued
     /// Agent actively working a turn.
     case running
     /// Blocked on a human approval decision.
@@ -283,7 +285,7 @@ public enum SessionStatus: String, Sendable, Codable {
     /// or terminal). Distinguishes "the agent is busy" from "the agent has returned".
     public var hasTurnInFlight: Bool {
         switch self {
-        case .provisioning, .running, .awaitingApproval: return true
+        case .provisioning, .queued, .running, .awaitingApproval: return true
         case .idle, .awaitingInput, .finished, .interrupted, .error: return false
         }
     }
@@ -292,6 +294,7 @@ public enum SessionStatus: String, Sendable, Codable {
         switch self {
         case .idle: "Idle"
         case .provisioning: "Provisioning"
+        case .queued: "Queued"
         case .running: "Running"
         case .awaitingApproval: "Awaiting approval"
         case .awaitingInput: "Awaiting input"

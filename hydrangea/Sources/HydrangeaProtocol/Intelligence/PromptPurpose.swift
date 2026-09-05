@@ -181,6 +181,8 @@ public struct PurposeVerdict: Sendable, Equatable {
         case heuristic
         /// The bundled, task-specific Core ML purpose classifier.
         case custom
+        /// A trusted product entry point whose intent is explicit, bypassing classification.
+        case explicit
         /// Apple Foundation Models guided generation.
         case afm
         /// One-shot agent CLI escalation (`claude -p` on a small SKU).
