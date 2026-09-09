@@ -240,6 +240,10 @@ extension AppStore {
                 break
             case .settingsChanged(let settings):
                 foldHydrangeaSettings(settings)
+            case .identityResolved(let hostID):
+                verifiedHydrangeaIdentityMemo.hostID = hostID
+                verifiedHydrangeaIdentityMemo.checked = true
+                verifiedHydrangeaIdentityMemo.fingerprintChecked = false
             }
         }
 
