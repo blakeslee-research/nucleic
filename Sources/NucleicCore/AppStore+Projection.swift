@@ -243,6 +243,7 @@ extension AppStore {
         guard projectionLocalRebindToken == token else {
             if projectionRebindPublicationToken == token {
                 projectionRebindPublicationToken = nil
+                projectionResumeDeferredFold()
             }
             return
         }
@@ -308,7 +309,7 @@ extension AppStore {
             projectionLastFoldInputs = stagedInputs
             projectionFoldCount += 1
             projectionRebindPublicationToken = nil
-            projectionFoldDeferred = false
+            projectionResumeDeferredFold()
         }
 
         if let previousOpenKey, previousOpenKey != projectionOpenContentKey {
@@ -336,6 +337,15 @@ extension AppStore {
     /// Coalesce a burst into one fold. The store publishes `.replaced(snapshot)` per mutation, and
     /// a streaming turn mutates it many times per second; one scheduled fold per main-actor turn
     /// re-reads the newest snapshot, so a burst costs one fold and never folds a stale state.
+    /// A publish that arrived while a rebind held publication set `projectionFoldDeferred` and
+    /// returned. Once the hold lifts, that fold is owed: schedule it, and let the input
+    /// fingerprint decide whether the rebind's own staged fold already covered it.
+    private func projectionResumeDeferredFold() {
+        guard projectionFoldDeferred else { return }
+        projectionFoldDeferred = false
+        projectionScheduleFold()
+    }
+
     func projectionScheduleFold() {
         if projectionRebindPublicationToken != nil {
             projectionFoldDeferred = true

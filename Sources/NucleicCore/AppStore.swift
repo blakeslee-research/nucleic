@@ -19729,6 +19729,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     public func resetHydrangeaMeshConfig() async {
         let node = hydrangeaNodeForStart(additionalListeners: [])
         let devicesToClear = pairedDevices
+        // The node deletes the identity before anything else it does, and can still fail after
+        // that; the memo is stale from this point whatever the outcome.
+        verifiedHydrangeaIdentityMemo = VerifiedHydrangeaIdentityMemo()
         do {
             try await node.resetIdentityAndPairings()
         } catch {
@@ -22317,7 +22320,13 @@ extension AppStore: SyncHostBridge {
 
     /// Fold freshly stored casts into the in-memory feed (identity-deduped, capped).
     private func appendToActivityFeed(_ casts: [WireCast]) {
-        activityFeed = ActivityFeedItem.merged(activityFeed, adding: casts)
+        let merged = ActivityFeedItem.merged(activityFeed, adding: casts)
+        // `merged` hands the feed back unchanged for every cast that carries no activity item —
+        // each typing flush, presence and message cast included. The feed's accessors no longer
+        // compare on set (see `activityFeed`), so the no-op is caught here, or the bell and the
+        // feed sheet would re-render once per cast on the mesh.
+        if merged.count == activityFeed.count, merged == activityFeed { return }
+        activityFeed = merged
     }
 
     // MARK: Mesh dispatch — presence + routing (the "runner.presence" channel)

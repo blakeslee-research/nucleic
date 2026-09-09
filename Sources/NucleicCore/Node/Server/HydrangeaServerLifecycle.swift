@@ -263,7 +263,8 @@ extension HydrangeaNode {
         // recovers evictions and warms the verified-owner index, and every decision in there is
         // relative to this device; 0.8.1 (996) trapped on every launch that found an existing
         // store because the provider was installed only inside the generation loop below. The
-        // loop still loads the identity for its own lease, from the prefetched copy this leaves.
+        // loop loads the identity again for its own lease: one extra keychain read per
+        // generation is the price of never holding a copy that an identity reset cannot reach.
         guard await resolveOwnerIdentityForDurability() else { return }
         await startDurabilityProducerIfNeeded()
         guard !serverReconcileInFlight,
@@ -550,24 +551,24 @@ extension HydrangeaNode {
         }
     }
 
-    /// Loads the identity (or reuses the prefetched one) and installs it as the owner-device id
-    /// ahead of durability start-up, announcing it so the app can memoise the host id instead of
-    /// re-reading the keychain. False means the identity could not be loaded: the failure is
-    /// published exactly as the generation loop publishes it, and the caller returns.
+    /// Loads the identity and installs it as the owner-device id ahead of durability start-up,
+    /// announcing it so the app can memoise the host id instead of re-reading the keychain.
+    /// False means the caller must return: the identity could not be loaded (published exactly as
+    /// the generation loop publishes it), or the world moved while the load was suspended.
+    ///
+    /// The load suspends the actor. A stop, a transports restart or an identity reset that lands
+    /// meanwhile bumps `desiredRevision` and owns whatever identity comes next; installing the
+    /// one this call loaded would put a stale — after a reset, a deleted — identity on the
+    /// provider and announce it to the app. Nothing here is cached for the generation loop
+    /// either: a cached copy is exactly the stale identity a reset could never reach.
     func resolveOwnerIdentityForDurability() async -> Bool {
         if serverDependencies.ownerDeviceIDProvider.isResolved() { return true }
+        let revision = desiredRevision
+        let identity: DeviceIdentity
         do {
-            let identity: DeviceIdentity
-            if let prefetchedIdentity {
-                identity = prefetchedIdentity
-            } else {
-                identity = try await serverDependencies.identityLoader.load()
-                prefetchedIdentity = identity
-            }
-            serverDependencies.ownerDeviceIDProvider.install(identity.hostID)
-            eventsContinuation.yield(.identityResolved(hostID: identity.hostID))
-            return true
+            identity = try await serverDependencies.identityLoader.load()
         } catch {
+            guard revision == desiredRevision else { return false }
             await publishServerDiagnostics(
                 state: .off,
                 activeTransports: [],
@@ -577,6 +578,11 @@ extension HydrangeaNode {
                     message: "Couldn't load the Hydrangea node identity: \(error.localizedDescription)"))
             return false
         }
+        guard revision == desiredRevision, desiredRunning, !serverResetInFlight else { return false }
+        if serverDependencies.ownerDeviceIDProvider.isResolved() { return true }
+        serverDependencies.ownerDeviceIDProvider.install(identity.hostID)
+        eventsContinuation.yield(.identityResolved(hostID: identity.hostID))
+        return true
     }
 
     func attemptIsCurrent(revision: UInt64, generationID: UInt64) -> Bool {
