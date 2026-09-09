@@ -181,7 +181,13 @@ public struct RunnerCredentialVault: Sendable {
         // so `GitHubCredentialConfig.current()` resolves it and every git op behaves like the Mac's.
         if record.kind == .gitCredentialBundle {
             let bundle = try GitCredentialBundle.decode(plaintext)
-            bundle.apply()
+            // Newest-revision-wins rather than an unconditional apply: two Macs with different
+            // Managed Git configurations both provision this runner on every connect, and whoever
+            // spoke last used to win. The bundle carries the producing device's own clock, so the
+            // runner now settles on the same revision the user's Macs converge on.
+            guard bundle.applyIfNewer() else {
+                return "git credential bundle (no newer revision to adopt)"
+            }
             return "git credential bundle (mode \(bundle.authMode))"
         }
 

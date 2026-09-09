@@ -18868,9 +18868,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             guard !key.isEmpty else { return nil }
             return WireCredentialNeed(kinds: vault.missingKinds(), sealingPublicKey: key)
         }
-        // A cockpit Mac never *asks* (it's the holder — kinds stays empty so no peer answers),
-        // but it advertises its device sealing key so a phone can push an API key at it; the
-        // sealed box lands through `CredentialProvider.landUpdate` into the Keychain stores.
+        // A cockpit Mac asks for exactly one kind: the user's Managed Git identity, which converges
+        // across their own Macs rather than only flowing device → runner (Settings ▸ Git, carrying
+        // the Nucleic-managed key when there is one). A peer Mac answers with its bundle and
+        // `CredentialProvider.landUpdate` merges it newest-revision-wins, so asking is safe even
+        // when this Mac is already configured. A phone answers nothing — `PhoneCredentialVault`
+        // seals only kinds it actually holds, and it never holds a Git identity.
+        //
+        // The push exists regardless of the ask: it advertises this device's sealing key so a phone
+        // can push an API key at it, landing through the same `landUpdate` into the Keychain stores.
         let deviceID = syncHostID ?? syncHostName
         let key = await Task.detached(priority: .userInitiated) {
             // Keychain read (`SecItemCopyMatching`) — off the main actor, like every other
@@ -18878,7 +18884,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             CredentialProvider(deviceID: deviceID).sealingPublicKey
         }.value
         guard !key.isEmpty else { return nil }
-        return WireCredentialNeed(kinds: [], sealingPublicKey: key)
+        return WireCredentialNeed(kinds: [.gitCredentialBundle], sealingPublicKey: key)
     }
 
     /// A connected device offered AFM execution (HYDRANGEA_RUNNER §5) — enroll it in the mesh
@@ -18946,8 +18952,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         await rebroadcastAgentAuthStatus()
     }
 
-    /// Devices that shared a `CredentialManifest` (HYDRANGEA_RUNNER §6): their sealing key (so
-    /// the runner can mirror a rotation back) and the refresh leases they gossiped. Runner side.
+    /// Devices that shared a `CredentialManifest` (HYDRANGEA_RUNNER §6): their sealing key (so a
+    /// rotation — or this Mac's Managed Git identity — can be sealed back to them) and the refresh
+    /// leases they gossiped. Recorded on every host, runner or cockpit Mac.
     private struct DeviceCredentialRecord {
         var sealingKey: Data?
         var leases: [CredentialRefreshLease]
@@ -18965,13 +18972,19 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     public func receiveCredentialManifest(
         _ manifest: CredentialManifest, from deviceID: String
     ) async {
-        if runnerCredentialVault != nil {
-            deviceCredentialManifests[deviceID] = DeviceCredentialRecord(
-                sealingKey: manifest.sealingPublicKey, leases: manifest.leases)
-        }
+        // Recorded on EVERY host, not just a runner: a cockpit Mac needs the peer's sealing key too,
+        // to push its Managed Git identity back the other way (`syncManagedGitToPeers`). The runner
+        // paths that read this still guard on `runnerCredentialVault`, so a Mac holding the entry
+        // costs a dictionary slot and changes nothing else.
+        deviceCredentialManifests[deviceID] = DeviceCredentialRecord(
+            sealingKey: manifest.sealingPublicKey, leases: manifest.leases)
         if !manifest.tombstones.isEmpty {
             await applyCredentialRevocation(manifest.tombstones, excludingDevice: deviceID)
         }
+        // The host→client leg of Managed Git convergence. (The client→host leg is the peer
+        // answering our `credentialNeeded` post-hello; this is the same exchange in reverse, run
+        // as soon as we learn where to seal to.)
+        await syncManagedGitToPeers(only: deviceID)
     }
 
     /// Land mesh-wide credential deletions (`ClientMsg.credentialRevoke`, manifest gossip, or
@@ -19092,6 +19105,76 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             CredentialProvider(deviceID: hostID, tombstones: tombstones)
                 .manifest().records.map(\.kind)
         }.value
+    }
+
+    // MARK: - Managed Git convergence (Settings ▸ Git across the user's own devices)
+
+    /// Debounce for ``managedGitDidChange`` — the Managed Git text fields fire a change per
+    /// keystroke, and each fan-out reads the secret store and seals a box per peer.
+    @ObservationIgnored private var managedGitSyncTask: Task<Void, Never>?
+
+    /// Settings ▸ Git changed on this Mac — mint a new Managed Git revision (if the *content*
+    /// really changed) and push it to the user's other Macs, sealed per device.
+    ///
+    /// Idempotent and content-gated, so it is safe to call from any `onChange` hook: when the
+    /// change came from a peer's bundle landing here rather than from the user, the fingerprint is
+    /// already current and this does nothing — which is what stops two Macs ping-ponging.
+    public func managedGitDidChange() {
+        managedGitSyncTask?.cancel()
+        managedGitSyncTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(1500))
+            guard !Task.isCancelled else { return }
+            await self?.commitManagedGitChange()
+        }
+    }
+
+    private func commitManagedGitChange() async {
+        // Fingerprinting reads the secret store — off the main actor, like every credential touch.
+        let changed = await Task.detached(priority: .userInitiated) {
+            GitHubCredentialSettings.markManagedGitChangedIfContentDiffers()
+        }.value
+        guard changed else { return }
+        githubCredentialsDidChange()
+        await syncManagedGitToPeers()
+    }
+
+    /// Seal this Mac's Managed Git identity to each connected peer that can use it and push it as a
+    /// `credentialUpdate`. `only` restricts the push to one device (the post-manifest connect leg).
+    ///
+    /// Recipients are filtered to devices that own sessions — Macs and cloud runners. A phone holds
+    /// no Git identity and must never be sealed the Nucleic-managed private key, even though its
+    /// vault would discard it. No-op when this device has nothing to forward (`capture()` is nil in
+    /// mode `.none` or with an empty secret slot), so turning Managed Git *off* here stops offering
+    /// it rather than switching it off elsewhere — mesh-wide removal is the tombstone path.
+    ///
+    /// This is the host leg only. It is sufficient because `PeerClient.reconcile` dials every
+    /// paired Mac unconditionally, so a Mac↔Mac pair holds a connection in both directions; if a
+    /// peer's inbound link happens to be down, it converges instead on its next connect, when our
+    /// `credentialNeeded` asks it for the same kind.
+    private func syncManagedGitToPeers(only deviceID: String? = nil) async {
+        guard let host = syncHost else { return }
+        let sessionOwning = Set(pairedDevices.filter { $0.kind.canOwnSessions }.map(\.deviceID))
+        var targets = await host.connectedDeviceIDs().intersection(sessionOwning)
+        if let deviceID { targets.formIntersection([deviceID]) }
+        var recipients: [(deviceID: String, sealingKey: Data)] = []
+        for id in targets {
+            guard let key = deviceCredentialManifests[id]?.sealingKey, !key.isEmpty else { continue }
+            recipients.append((id, key))
+        }
+        guard !recipients.isEmpty, let tombstones = await credentialTombstones() else { return }
+        let hostDeviceID = syncHostID ?? syncHostName
+        let sealed = await Task.detached(priority: .userInitiated) {
+            let provider = CredentialProvider(deviceID: hostDeviceID, tombstones: tombstones)
+            return recipients.compactMap { recipient -> (String, SealedCredentialEnvelope)? in
+                let need = WireCredentialNeed(
+                    kinds: [.gitCredentialBundle], sealingPublicKey: recipient.sealingKey)
+                guard let envelope = provider.sealedEnvelope(for: need) else { return nil }
+                return (recipient.deviceID, envelope)
+            }
+        }.value
+        for (id, envelope) in sealed {
+            await host.pushCredentialUpdate(to: id, envelope)
+        }
     }
 
     /// A runner mirrored a rotated credential back and it was written into this Mac's source of

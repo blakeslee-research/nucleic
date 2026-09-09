@@ -154,6 +154,14 @@ public struct CredentialProvider: Sendable {
                 if let key = nonBlankString(plaintext), XAIControlAPIKeyStore.save(key) {
                     landed.append(.xaiAPIKey)
                 }
+            case .gitCredentialBundle:
+                // The user's Managed Git identity converging across their own Macs (Settings ▸
+                // Git, carrying the Nucleic-managed key when there is one). Strictly-newest-wins
+                // on the bundle's own revision, and landing records the SENDER's stamp — so the
+                // two devices end up on the same revision instead of each insisting it's newer.
+                if let bundle = try? GitCredentialBundle.decode(plaintext), bundle.applyIfNewer() {
+                    landed.append(.gitCredentialBundle)
+                }
             default:
                 // Everything else (github-token, grok config) doesn't land here: rotating
                 // runner credentials mirror back through the OAuth cases above, and the device
@@ -219,9 +227,8 @@ public struct CredentialProvider: Sendable {
     }
 
     /// Clear this device's own copy of a deleted kind. Only the kinds with a deletable local
-    /// hub; the store-owned Git identity has no hub here. A key held only in the process
-    /// environment can't be deleted either — the tombstone still records the deletion, so the
-    /// kind stops being offered to the mesh.
+    /// hub. A key held only in the process environment can't be deleted — the tombstone still
+    /// records the deletion, so the kind stops being offered to the mesh.
     private func clearLocalStore(for kind: CredentialKind) {
         switch kind {
         case .claudeOAuth:
@@ -238,6 +245,12 @@ public struct CredentialProvider: Sendable {
             _ = CodexControlAPIKeyStore.clear()
         case .xaiAPIKey:
             _ = XAIControlAPIKeyStore.clear()
+        case .gitCredentialBundle:
+            // The whole Managed Git identity — every default and every secret slot, including the
+            // Nucleic-managed key. Nothing mints a tombstone for this kind today (Settings has no
+            // "delete Git credentials everywhere" button); the case exists so the kind behaves
+            // coherently if one ever arrives from the mesh.
+            GitCredentialBundle.clearLocal()
         default:
             break
         }
@@ -258,6 +271,10 @@ public struct CredentialProvider: Sendable {
         case .grokAuth:
             return GrokCredentialFormat.expiresAt(json)
                 .map(Date.init(timeIntervalSince1970:))
+        case .gitCredentialBundle:
+            // The Managed Git revision the producing device stamped. Nil on a bundle from before
+            // the field existed, which then falls back to the wire stamp like any stampless kind.
+            return (try? GitCredentialBundle.decode(plaintext))?.updatedAt
         default:
             return nil
         }
@@ -390,6 +407,11 @@ public struct CredentialProvider: Sendable {
             if let json = GrokAuthFile.hostLoginJSON(), let expires = GrokAuthFile.expiresAt(json) {
                 return Date(timeIntervalSince1970: expires)
             }
+        case .gitCredentialBundle:
+            // The Managed Git config has a real revision clock of its own, so report it rather
+            // than "now" — otherwise every manifest and every seal would claim to be the freshest
+            // and cross-device merge would degenerate into last-to-speak-wins.
+            return GitHubCredentialSettings.ensureManagedGitStamp()
         default:
             break
         }

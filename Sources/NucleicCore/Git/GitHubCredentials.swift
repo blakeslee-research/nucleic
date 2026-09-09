@@ -1,5 +1,11 @@
 import Foundation
 
+#if canImport(CryptoKit)
+import CryptoKit
+#else
+import Crypto
+#endif
+
 // os.Logger on Darwin; the stderr shim in LinuxSupport.swift elsewhere.
 #if canImport(os)
 import os
@@ -87,6 +93,14 @@ public enum GitHubCredentialSettings {
     /// user's own GitHub account (whose signing key the managed key is). Set this only to force a
     /// specific committer email. Only meaningful in `.managed` mode. Plain text, not a secret.
     public static let managedCommitEmailKey = "nucleic.github.managedCommitEmail"
+    /// When this device's Managed Git configuration last *changed* — the revision clock the mesh
+    /// merges on (`GitCredentialBundle.updatedAt`, newest wins). Absent on a device that has never
+    /// touched Settings ▸ Git since this shipped; ``ensureManagedGitStamp`` fills it in lazily.
+    public static let managedGitUpdatedAtKey = "nucleic.github.updatedAt"
+    /// SHA-256 of the *content* of the revision ``managedGitUpdatedAtKey`` stamps — see
+    /// ``markManagedGitChangedIfContentDiffers``. Not a secret: it's a digest, and it exists purely
+    /// to tell "the user edited this" apart from "a peer's bundle just landed here".
+    public static let managedGitFingerprintKey = "nucleic.github.revision"
 
     public static var authMode: GitHubAuthMode {
         GitHubAuthMode(rawValue: UserDefaults.standard.string(forKey: authModeKey) ?? "") ?? .none
@@ -132,6 +146,70 @@ public enum GitHubCredentialSettings {
     public static var managedPublicKey: String? {
         let v = UserDefaults.standard.string(forKey: managedPublicKeyKey) ?? ""
         return v.isEmpty ? nil : v
+    }
+
+    // MARK: - Revision clock (cross-device convergence)
+
+    /// This device's Managed Git revision, or `nil` when it has never been stamped.
+    public static var managedGitUpdatedAt: Date? {
+        UserDefaults.standard.object(forKey: managedGitUpdatedAtKey) as? Date
+    }
+
+    /// Record a revision and the content fingerprint it belongs to. Used both when the *user*
+    /// changes something here and when a *peer's* newer bundle lands — in the latter case with the
+    /// peer's stamp, so the landing device doesn't then look locally-newer and bounce it back.
+    public static func setManagedGitRevision(_ date: Date, fingerprint: String) {
+        let defaults = UserDefaults.standard
+        defaults.set(date, forKey: managedGitUpdatedAtKey)
+        defaults.set(fingerprint, forKey: managedGitFingerprintKey)
+    }
+
+    /// The revision to stamp into an outgoing ``GitCredentialBundle``, minting one if this device
+    /// has none. A Mac that configured Managed Git before this shipped has no stamp; without the
+    /// lazy mint it would stay at `.distantPast` forever and lose every merge to a peer that had
+    /// merely opened Settings. Stamped once, then stable until something actually changes.
+    @discardableResult
+    public static func ensureManagedGitStamp() -> Date {
+        if let existing = managedGitUpdatedAt { return existing }
+        let now = Date()
+        setManagedGitRevision(now, fingerprint: managedGitContentFingerprint())
+        return now
+    }
+
+    /// Mint a new revision **iff** the configuration's content actually differs from the one the
+    /// current stamp describes; returns whether it did.
+    ///
+    /// This is what keeps two Macs from ping-ponging "mine is newer" forever. Landing a peer's
+    /// bundle writes the content *and* its stamp *and* this fingerprint, and the `@AppStorage`
+    /// bindings in Settings ▸ Git fire their `onChange` for those remote writes just as they do for
+    /// the user's own edits. Gating on content means the remote-landing case finds the fingerprint
+    /// already current and mints nothing, while a real edit always advances the clock. Safe to call
+    /// from any change hook, however often.
+    @discardableResult
+    public static func markManagedGitChangedIfContentDiffers() -> Bool {
+        let fingerprint = managedGitContentFingerprint()
+        let stored = UserDefaults.standard.string(forKey: managedGitFingerprintKey)
+        guard fingerprint != stored else { return false }
+        setManagedGitRevision(Date(), fingerprint: fingerprint)
+        return true
+    }
+
+    /// A digest of everything a ``GitCredentialBundle`` would carry, minus the stamp itself —
+    /// derived from `capture()` rather than a hand-listed field set, so a field added to the bundle
+    /// is covered automatically and the two can't drift. `"inactive"` when there is nothing to
+    /// forward (mode `.none`, or the selected mode's secret slot is empty), which is a distinct
+    /// value from every configured state and so still registers as a change.
+    ///
+    /// Reads the secret store. Callers on the main actor must hop off it first (the Settings
+    /// beach-ball rule), exactly like every other credential read.
+    public static func managedGitContentFingerprint() -> String {
+        guard var bundle = GitCredentialBundle.capture(stamped: false) else { return "inactive" }
+        bundle.updatedAt = nil
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        guard let data = try? encoder.encode(bundle) else { return "unencodable" }
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 }
 
@@ -468,9 +546,14 @@ public struct GitHubCredentialConfig: Sendable, Equatable {
 ///
 /// `capture`/`apply` are deliberately symmetric across the SAME stores — Keychain on a Mac, the
 /// 0600-file store + `UserDefaults` on a Linux runner — so nothing here is platform-specific: capture
-/// reads the device's slots, apply writes the runner's. `apply()` runs ONLY on a runner (invoked from
-/// `RunnerCredentialVault.land`, whose vault is nil on a cockpit Mac), so it never clobbers a device's
-/// own Settings ▸ Git.
+/// reads the device's slots, apply writes the runner's.
+///
+/// The bundle also converges **device ↔ device**: a user's paired Macs keep one Managed Git
+/// configuration between them, carrying the Nucleic-managed key when there is one. That makes a
+/// cockpit Mac a landing site too, so `apply()` is no longer runner-only — every landing therefore
+/// goes through ``applyIfNewer()``, which is strictly-newest-wins on ``updatedAt`` and refuses a
+/// revision that doesn't post-date the local one. Only devices that own sessions (Macs, cloud
+/// runners) are ever sealed a bundle; a phone holds no Git identity and is never a recipient.
 public struct GitCredentialBundle: Sendable, Codable, Equatable {
     /// `GitHubAuthMode.rawValue` — the runner adopts this exact mode.
     public var authMode: String
@@ -490,13 +573,19 @@ public struct GitCredentialBundle: Sendable, Codable, Equatable {
     public var sshConfig: String?
     public var commitName: String?
     public var commitEmail: String?
+    /// When the *producing* device's Managed Git configuration last changed — the clock every
+    /// landing merges on (``applyIfNewer``). Optional so it is fully forward/backward compatible:
+    /// Swift synthesizes `encodeIfPresent`/`decodeIfPresent` for it, so a peer or runner that
+    /// predates the field round-trips a bundle untouched, and an unstamped bundle (read as
+    /// `.distantPast`) can never out-rank a stamped one.
+    public var updatedAt: Date?
 
     public init(
         authMode: String, token: String? = nil, sshPrivateKey: String? = nil,
         sshPassphrase: String? = nil, managedPrivateKey: String? = nil, managedPublicKey: String? = nil,
         signCommits: Bool = false, ghForceSSH: Bool = false, gitForceSSH: Bool = false,
         availableInSandbox: Bool = true, sshConfig: String? = nil,
-        commitName: String? = nil, commitEmail: String? = nil
+        commitName: String? = nil, commitEmail: String? = nil, updatedAt: Date? = nil
     ) {
         self.authMode = authMode
         self.token = token
@@ -511,6 +600,7 @@ public struct GitCredentialBundle: Sendable, Codable, Equatable {
         self.sshConfig = sshConfig
         self.commitName = commitName
         self.commitEmail = commitEmail
+        self.updatedAt = updatedAt
     }
 
     /// Snapshot this device's live Managed Git config, or `nil` when there's nothing usable to
@@ -519,7 +609,11 @@ public struct GitCredentialBundle: Sendable, Codable, Equatable {
     /// the same stores `GitHubCredentialConfig.current()` reads, so what the runner adopts is exactly
     /// what the Mac uses. The private key is pulled from whichever slot the active mode owns (the
     /// user's `.ssh` key vs. the Nucleic-managed key); a token rides along regardless of mode for `gh`.
-    public static func capture() -> GitCredentialBundle? {
+    ///
+    /// `stamped` is `false` only for ``GitHubCredentialSettings/managedGitContentFingerprint()``,
+    /// which digests the bundle to decide whether a *new* stamp is warranted — minting one there
+    /// would be circular.
+    public static func capture(stamped: Bool = true) -> GitCredentialBundle? {
         let mode = GitHubCredentialSettings.authMode
         guard GitHubCredentialConfig.current().isActive else { return nil }
         return GitCredentialBundle(
@@ -536,7 +630,8 @@ public struct GitCredentialBundle: Sendable, Codable, Equatable {
             availableInSandbox: GitHubCredentialSettings.availableInSandbox,
             sshConfig: GitHubCredentialSettings.sshConfig,
             commitName: GitHubCredentialSettings.managedCommitName,
-            commitEmail: GitHubCredentialSettings.managedCommitEmail)
+            commitEmail: GitHubCredentialSettings.managedCommitEmail,
+            updatedAt: stamped ? GitHubCredentialSettings.ensureManagedGitStamp() : nil)
     }
 
     /// JSON payload for the sealed credential record — the plaintext a runner opens and `apply`s.
@@ -550,6 +645,9 @@ public struct GitCredentialBundle: Sendable, Codable, Equatable {
     /// it up unchanged. Idempotent and total: each secret slot is written when present and cleared
     /// when absent, so re-applying after the user switches modes device-side leaves no stale key
     /// behind (a `.token` re-apply wipes the old ssh slots, etc.).
+    ///
+    /// Prefer ``applyIfNewer()`` on any device that has a Managed Git configuration of its own —
+    /// this one is unconditional and would happily overwrite a newer local revision.
     public func apply() {
         let defaults = UserDefaults.standard
         defaults.set(authMode, forKey: GitHubCredentialSettings.authModeKey)
@@ -570,6 +668,54 @@ public struct GitCredentialBundle: Sendable, Codable, Equatable {
         Self.saveOrDelete(
             managedPrivateKey, GitHubCredentialStore.saveManagedPrivateKey,
             GitHubCredentialStore.deleteManagedPrivateKey)
+    }
+
+    /// Adopt this identity **only if** it post-dates the local one, then record the incoming stamp
+    /// as this device's revision; returns whether it applied. This is the reconciliation rule for
+    /// every landing — a runner's (two Macs provisioning the same runner used to overwrite each
+    /// other on every connect) and a peer Mac's alike.
+    ///
+    /// Strictly newer, not newer-or-equal, so a re-delivery of the revision we already hold is a
+    /// no-op. An unstamped bundle (a peer or runner from before the field existed) reads as
+    /// `.distantPast` and loses to anything stamped, but still lands on a device that has never
+    /// configured Managed Git at all — which is the upgrade path that matters.
+    ///
+    /// Recording the **incoming** stamp rather than "now" is what stops two devices ping-ponging:
+    /// after landing, this device's revision is identical to the sender's, so neither out-ranks the
+    /// other. The fingerprint is recomputed from the newly-applied content for the same reason —
+    /// see ``GitHubCredentialSettings/markManagedGitChangedIfContentDiffers()``.
+    @discardableResult
+    public func applyIfNewer() -> Bool {
+        let incoming = updatedAt ?? .distantPast
+        let local = GitHubCredentialSettings.managedGitUpdatedAt ?? .distantPast
+        guard incoming > local else { return false }
+        apply()
+        GitHubCredentialSettings.setManagedGitRevision(
+            incoming, fingerprint: GitHubCredentialSettings.managedGitContentFingerprint())
+        return true
+    }
+
+    /// Clear this device's whole Managed Git identity — every default and every secret slot the
+    /// bundle owns. The one place that list lives, so a field added above can't be forgotten here.
+    /// Used when the kind is deleted mesh-wide (`CredentialProvider.clearLocalStore`).
+    public static func clearLocal() {
+        let defaults = UserDefaults.standard
+        for key in [
+            GitHubCredentialSettings.authModeKey, GitHubCredentialSettings.signCommitsKey,
+            GitHubCredentialSettings.ghForceSSHKey, GitHubCredentialSettings.gitForceSSHKey,
+            GitHubCredentialSettings.availableInSandboxKey, GitHubCredentialSettings.sshConfigKey,
+            GitHubCredentialSettings.managedCommitNameKey,
+            GitHubCredentialSettings.managedCommitEmailKey,
+            GitHubCredentialSettings.managedPublicKeyKey,
+            GitHubCredentialSettings.managedGitUpdatedAtKey,
+            GitHubCredentialSettings.managedGitFingerprintKey,
+        ] {
+            defaults.removeObject(forKey: key)
+        }
+        GitHubCredentialStore.deleteToken()
+        GitHubCredentialStore.deleteSSHPrivateKey()
+        GitHubCredentialStore.deleteSSHPassphrase()
+        GitHubCredentialStore.deleteManagedPrivateKey()
     }
 
     private static func nonBlank(_ v: String?) -> String? {
