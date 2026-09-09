@@ -133,8 +133,12 @@ public final class HydrangeaService {
     public let custody: HydrangeaKeyCustody
     private let snapshotter: HydrangeaSnapshotter
     private let git: GitRunner
-    private let ownerDeviceID: @MainActor () -> String
-    private lazy var storagePolicyState = HydrangeaStoragePolicy(selfDeviceID: ownerDeviceID())
+    /// This device's id, or nil while the node has not yet loaded the host identity — or has
+    /// invalidated it for a transports restart. Read once at every producing entry point, so a
+    /// pass runs with one owner or not at all (`productionSkippedWithoutOwner`); every other path
+    /// treats nil as unknown and fails closed. Never a trap: 0.8.1 (996) trapped here on launch.
+    private let ownerDeviceID: @Sendable () -> String?
+    private let storagePolicyState: HydrangeaStoragePolicy
     private var policy: HydrangeaServiceStoragePolicy?
     private var lastBudget: HydrangeaStorageBudgetSnapshot?
     private var selfAlwaysOn: Bool
@@ -180,7 +184,7 @@ public final class HydrangeaService {
         root: URL, git: GitRunner = GitRunner(),
         escrow: (@Sendable (HydrangeaCrypto.ProjectKey, UUID) throws -> Void)? = nil,
         recover: (@Sendable (UUID) throws -> HydrangeaCrypto.ProjectKey?)? = nil,
-        ownerDeviceID: @escaping @MainActor () -> String,
+        ownerDeviceID: @escaping @Sendable () -> String?,
         selfAlwaysOn: Bool = false,
         usageProvider: (@Sendable () async -> (total: UInt64, counted: UInt64)?)? = nil,
         volumeFreeProvider: (@Sendable () -> UInt64?)? = nil
@@ -189,6 +193,7 @@ public final class HydrangeaService {
         self.custody = custody
         self.git = git
         self.ownerDeviceID = ownerDeviceID
+        self.storagePolicyState = HydrangeaStoragePolicy(resolvingSelfDeviceID: ownerDeviceID)
         self.selfAlwaysOn = selfAlwaysOn
         self.usageProvider = usageProvider
         self.volumeFreeProvider = volumeFreeProvider ?? {
@@ -197,6 +202,19 @@ public final class HydrangeaService {
         self.store = HydrangeaShardStore(root: root, keyProvider: { custody.key(for: $0) })
         self.snapshotter = HydrangeaSnapshotter(
             git: git, store: store, keyProvider: { custody.key(for: $0) })
+    }
+
+    /// Producing calls that arrived while the owner identity was unresolved, and were skipped
+    /// rather than stamped. The node guards its passes on the provider, but a transports restart
+    /// invalidates it between that guard and the stamp; skipping is the fail-closed answer, and
+    /// trapping — the 0.8.1 (996) behaviour — was the crash. Diagnostic only; nothing branches on
+    /// these, and a skipped pass simply runs again on the next tick.
+    public private(set) var productionSkippedWithoutOwner = 0
+    public private(set) var lastProductionSkip: (entry: String, at: Date)?
+
+    private func skipProduction(_ entry: String) {
+        productionSkippedWithoutOwner += 1
+        lastProductionSkip = (entry, Date())
     }
 
     private nonisolated static func defaultVolumeFreeBytes(at root: URL) -> UInt64? {
@@ -324,10 +342,12 @@ public final class HydrangeaService {
     public func storagePolicy() async -> HydrangeaStoragePolicy { storagePolicyState }
 
     private func applyPlacementRoster() async {
-        guard let placementRoster else { return }
+        // No identity yet means no self-advertisement to fold in. The roster stays staged and the
+        // next policy or roster update re-applies it once the node has resolved the identity.
+        guard let placementRoster, let selfDeviceID = ownerDeviceID() else { return }
         let role = policy?.role ?? .optimize
         let selfAdvertisement = HydrangeaPlacementPeerAdvertisement(
-            deviceID: ownerDeviceID(),
+            deviceID: selfDeviceID,
             canMirrorHydrangea: true,
             allCopies: role == .all,
             alwaysOn: selfAlwaysOn,
@@ -374,6 +394,10 @@ public final class HydrangeaService {
         now: Date = Date()
     ) async {
         await reevaluateBudget()
+        guard let owner = ownerDeviceID() else {
+            skipProduction("tick")
+            return
+        }
         let canonicalProjects = Dictionary(
             projects.map { ($0.uuid, $0) },
             uniquingKeysWith: { _, newest in newest })
@@ -405,10 +429,10 @@ public final class HydrangeaService {
                 continue
             }
             lastTicked[session.sessionID] = now
-            await produce(for: session)
+            await produce(for: session, owner: owner)
         }
         for project in touchedProjects.values {
-            await produceProjectBaseHistory(project)
+            await produceProjectBaseHistory(project, owner: owner)
         }
     }
 
@@ -422,13 +446,17 @@ public final class HydrangeaService {
         guard await enrollmentState(for: session.project) == .enrolled,
             custodyKeyEnsured(for: session.project)
         else { return }
+        guard let owner = ownerDeviceID() else {
+            skipProduction("tickSession")
+            return
+        }
         noteActivity(sessionID: session.sessionID)
         lastTicked[session.sessionID] = Date()
-        await produce(for: session)
-        await produceProjectBaseHistory(session.project)
+        await produce(for: session, owner: owner)
+        await produceProjectBaseHistory(session.project, owner: owner)
     }
 
-    private func produce(for session: SessionInput) async {
+    private func produce(for session: SessionInput, owner: String) async {
         // Retire baseline for the whole pass, taken here rather than inside `snapshotWorktree`.
         // Everything between this line and that call suspends — project-ref resolution, the
         // origin-safe walk, and the session-branch history capture, which packs and shards and so
@@ -448,7 +476,7 @@ public final class HydrangeaService {
         let context = HydrangeaSnapshotter.SessionContext(
             sessionID: session.sessionID, worktreePath: session.worktreePath,
             branch: session.branch, baseSHA: session.baseSHA, project: ref,
-            ownerDeviceID: ownerDeviceID(), ownerGeneration: ownerGeneration)
+            ownerDeviceID: owner, ownerGeneration: ownerGeneration)
 
         // Session-branch history first (the D1 coupling: snapshot packs assume the tip's
         // objects are independently sharded).
@@ -459,10 +487,10 @@ public final class HydrangeaService {
             project: ref, sessionID: session.sessionID,
             repoPath: session.worktreePath, ref: "refs/heads/\(session.branch)",
             baseSHA: session.baseSHA, originSafeSHA: originSafe,
-            ownerDeviceID: ownerDeviceID(), ownerGeneration: ownerGeneration), id != nil
+            ownerDeviceID: owner, ownerGeneration: ownerGeneration), id != nil
         {
             await announceHead(
-                stream: .history, sessionID: session.sessionID, project: session.project.uuid)
+                stream: .history, sessionID: session.sessionID, project: session.project.uuid, owner: owner)
         }
 
         var cadence = cadence(for: session.sessionID)
@@ -485,7 +513,7 @@ public final class HydrangeaService {
             // gossips, with no second source of truth to drift from.
             await announceHead(
                 stream: .worktreeSnapshot, sessionID: session.sessionID,
-                project: session.project.uuid)
+                project: session.project.uuid, owner: owner)
         case .clean, .identical:
             cadence.recordNoOp()
         case .abortedTipMoved:
@@ -508,15 +536,15 @@ public final class HydrangeaService {
             {
                 await announceHead(
                     stream: .nativeTranscript, sessionID: session.sessionID,
-                    project: session.project.uuid)
+                    project: session.project.uuid, owner: owner)
             }
         }
     }
 
     /// The per-project base chain (§3.2 as amended): the local default branch's delta over
     /// origin — what the §17.4 release fence rides. localOnly projects shard everything.
-    private func produceProjectBaseHistory(_ project: ProjectInput) async {
-        _ = await produceBaseHistoryNow(project)
+    private func produceProjectBaseHistory(_ project: ProjectInput, owner: String) async {
+        _ = await produceBaseHistory(project, branch: nil, owner: owner)
     }
 
     /// Landing-site production (§6.6 as amended): extend the per-project base chain for
@@ -528,6 +556,16 @@ public final class HydrangeaService {
     public func produceBaseHistoryNow(
         _ project: ProjectInput, branch: String? = nil
     ) async -> HydrangeaHead? {
+        guard let owner = ownerDeviceID() else {
+            skipProduction("produceBaseHistoryNow")
+            return nil
+        }
+        return await produceBaseHistory(project, branch: branch, owner: owner)
+    }
+
+    private func produceBaseHistory(
+        _ project: ProjectInput, branch: String?, owner: String
+    ) async -> HydrangeaHead? {
         guard await enrollmentState(for: project) == .enrolled,
             custodyKeyEnsured(for: project)
         else { return nil }
@@ -536,9 +574,9 @@ public final class HydrangeaService {
         let produced = try? await snapshotter.snapshotHistory(
             project: ref, sessionID: nil, repoPath: project.rootPath,
             ref: "refs/heads/\(branch ?? project.defaultBranch)", originSafeSHA: originSafe,
-            ownerDeviceID: ownerDeviceID(), ownerGeneration: ownerGeneration)
+            ownerDeviceID: owner, ownerGeneration: ownerGeneration)
         if produced != nil {
-            await announceHead(stream: .history, sessionID: nil, project: project.uuid)
+            await announceHead(stream: .history, sessionID: nil, project: project.uuid, owner: owner)
         }
         let key = HydrangeaStreamKey(projectUUID: project.uuid, stream: .history, sessionID: nil)
         return await store.heads(projectUUID: project.uuid)[key]
@@ -548,6 +586,10 @@ public final class HydrangeaService {
     /// release also fences on its parent session's branch content). Same synchronous
     /// discipline as `produceBaseHistoryNow`.
     public func produceSessionHistoryNow(_ session: SessionInput) async -> HydrangeaHead? {
+        guard let owner = ownerDeviceID() else {
+            skipProduction("produceSessionHistoryNow")
+            return nil
+        }
         guard await enrollmentState(for: session.project) == .enrolled,
             custodyKeyEnsured(for: session.project)
         else { return nil }
@@ -558,11 +600,11 @@ public final class HydrangeaService {
         let produced = try? await snapshotter.snapshotHistory(
             project: ref, sessionID: session.sessionID, repoPath: session.worktreePath,
             ref: "refs/heads/\(session.branch)", baseSHA: session.baseSHA,
-            originSafeSHA: originSafe, ownerDeviceID: ownerDeviceID(),
+            originSafeSHA: originSafe, ownerDeviceID: owner,
             ownerGeneration: ownerGeneration)
         if produced != nil {
             await announceHead(
-                stream: .history, sessionID: session.sessionID, project: session.project.uuid)
+                stream: .history, sessionID: session.sessionID, project: session.project.uuid, owner: owner)
         }
         let key = HydrangeaStreamKey(
             projectUUID: session.project.uuid, stream: .history, sessionID: session.sessionID)
@@ -607,7 +649,10 @@ public final class HydrangeaService {
             custodyKeyEnsured(for: project)
         else { return }
         let ref = await projectRef(for: project)
-        let device = ownerDeviceID()
+        guard let device = ownerDeviceID() else {
+            skipProduction("appendLockEvent")
+            return
+        }
         var generation = await claimLockAuthority(for: project.uuid, ref: ref, device: device)
         let event = HydrangeaLockEvent(
             kind: record.kind, domainRef: record.domain.ref,
@@ -753,11 +798,12 @@ public final class HydrangeaService {
         return custody.key(for: project.uuid) != nil
     }
 
-    private func announceHead(stream: HydrangeaStreamKind, sessionID: String?, project: UUID) async {
+    private func announceHead(
+        stream: HydrangeaStreamKind, sessionID: String?, project: UUID, owner: String
+    ) async {
         let key = HydrangeaStreamKey(projectUUID: project, stream: stream, sessionID: sessionID)
         guard let head = await store.heads(projectUUID: project)[key] else { return }
-        await storagePolicyState.noteVerifiedOwner(
-            projectUUID: project, ownerDeviceID: ownerDeviceID())
+        await storagePolicyState.noteVerifiedOwner(projectUUID: project, ownerDeviceID: owner)
         onHeadAdvanced?(head)
     }
 
@@ -780,7 +826,8 @@ public final class HydrangeaService {
         guard let heads = try? await store.strictHeads(projectUUID: projectUUID), !heads.isEmpty
         else { return .blockedHistoryUnreadable }
         guard custody.key(for: projectUUID) != nil else { return .blockedUnverifiableHead }
-        let selfDeviceID = ownerDeviceID()
+        // Unresolved identity: nothing can prove this device is the producer, so no admission.
+        guard let selfDeviceID = ownerDeviceID() else { return .blockedUnverifiableHead }
         for head in heads.values {
             guard let manifest = try? await store.manifest(
                 id: head.manifestID, projectUUID: projectUUID),
@@ -910,6 +957,9 @@ public final class HydrangeaService {
         confirmationDeadline: TimeInterval = HydrangeaSyncCoordinator.defaultConfirmationDeadline
     ) async -> HydrangeaEvictionPassReport {
         guard let policy, policy.role != .all else { return HydrangeaEvictionPassReport() }
+        // Eviction is destructive and every hold decision below is relative to this device, so an
+        // unresolved identity makes this a keep-everything pass rather than a guess.
+        guard let selfDeviceID = ownerDeviceID() else { return HydrangeaEvictionPassReport() }
         let projects: [UUID]
         do {
             projects = try await store.strictKnownProjects()
@@ -950,7 +1000,7 @@ public final class HydrangeaService {
                 projectUUID: projectUUID,
                 inventory: inventory,
                 knownOwners: knownOwners,
-                selfDeviceID: ownerDeviceID())
+                selfDeviceID: selfDeviceID)
             let ledgerState = await store.holdingLedger(project: projectUUID)
             do {
                 if case .absent = ledgerState {
@@ -1015,7 +1065,7 @@ public final class HydrangeaService {
                 inventory: inventory,
                 overCap: budget?.overCap == true,
                 diskPressure: Self.diskPressure(role: policy.role, budget: budget),
-                selfDeviceID: ownerDeviceID(),
+                selfDeviceID: selfDeviceID,
                 now: now))
             guard case .candidate(let required, let candidates, _) = verdict,
                   let expectedDigest = digest

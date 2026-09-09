@@ -56,9 +56,11 @@ struct HydrangeaNodeReplicationProducerRaceTests {
 
         let start = Task { await node.start() }
         await runtime.gate.waitUntilReached()
-        await clock.waitUntilSleeping()
-        await clock.releaseOne(duration: .seconds(10))
-        await clock.waitUntilSleeping(2)
+        // The identity is the first thing a generation resolves (the 0.8.1 (996) fix): while it
+        // is parked, no durability runtime has been made, nothing sleeps on the clock, and
+        // nothing ticks. Before the fix the producer was already running here, gating each pass
+        // on the unresolved provider instead.
+        #expect(factory.makeCount() == 0)
         #expect(await durability.snapshot().ticks == 0)
         #expect(provider.value() == nil)
 
@@ -66,6 +68,7 @@ struct HydrangeaNodeReplicationProducerRaceTests {
         await start.value
         await runtime.clientCommitSignal.waitUntilCount()
         let installedOwner = try #require(provider.value())
+        await clock.waitUntilSleeping(duration: .seconds(10))
         await clock.releaseOne(duration: .seconds(10))
         await durability.tickEntered.waitUntilCount()
 

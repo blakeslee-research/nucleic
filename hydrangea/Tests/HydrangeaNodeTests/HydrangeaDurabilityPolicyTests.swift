@@ -42,12 +42,12 @@ struct HydrangeaDurabilityPolicyTests {
         #expect(optimize.snapshotSeconds == 20)
         #expect(optimize.revision == 7)
         #expect(optimize.role == .optimize)
-        #expect(optimize.capBytes == 3 * 1_073_741_824)
+        expectEqual(optimize.capBytes, 3 * 1_073_741_824)
 
         let all = HydrangeaDurabilityPolicy(try settings(mode: .all, diskCapGiB: 64))
         #expect(all.role == .all)
         #expect(all.diskCapBytes == 64 * 1_073_741_824)
-        #expect(all.capBytes == nil)
+        expectEqual(all.capBytes, nil)
     }
 
     @Test("Runtime box ignores policy revisions older than its cache")
@@ -149,7 +149,7 @@ struct HydrangeaDurabilityPolicyTests {
 
         let advertisement = try #require(await service.currentStorageAdvertisement())
         #expect(advertisement.role == .optimize)
-        #expect(advertisement.advertisedRemainingBytes == 1_879_048_192)
+        expectEqual(advertisement.advertisedRemainingBytes, 1_879_048_192)
         #expect(advertisement.acceptsNewPlacements)
         #expect(advertisement.alwaysOn)
     }
@@ -168,7 +168,7 @@ struct HydrangeaDurabilityPolicyTests {
             try settings(mode: .optimize, diskCapGiB: 2, revision: 9)))
 
         let advertisement = try #require(await service.currentStorageAdvertisement())
-        #expect(advertisement.advertisedRemainingBytes == 0)
+        expectEqual(advertisement.advertisedRemainingBytes, 0)
         #expect(!advertisement.acceptsNewPlacements)
     }
 
@@ -203,7 +203,7 @@ struct HydrangeaDurabilityPolicyTests {
         let mirroring = try #require(await service.currentStorageAdvertisement())
         #expect(mirroring.acceptsNewPlacements)
         // 2 GiB minus the mirrored bytes, floored to the bucket: seven buckets, not eight.
-        #expect(mirroring.advertisedRemainingBytes == 7 * HydrangeaStorageBudget.bucketBytes)
+        expectEqual(mirroring.advertisedRemainingBytes, 7 * HydrangeaStorageBudget.bucketBytes)
 
         // The same bytes, now held as owner: measured all the same, but outside the cap's
         // allow-list, so the eighth bucket comes back.
@@ -214,7 +214,7 @@ struct HydrangeaDurabilityPolicyTests {
 
         let owning = try #require(await service.currentStorageAdvertisement())
         #expect(owning.acceptsNewPlacements)
-        #expect(owning.advertisedRemainingBytes == 8 * HydrangeaStorageBudget.bucketBytes)
+        expectEqual(owning.advertisedRemainingBytes, 8 * HydrangeaStorageBudget.bucketBytes)
     }
 
     /// §7.3.1 reporting. A prepared eviction crash recovery could neither restore nor finalize
@@ -233,4 +233,88 @@ struct HydrangeaDurabilityPolicyTests {
         #expect(counts.recovered == 2)
         #expect(counts.unresolved == 1)
     }
+
+    /// Regression for the 0.8.1 (996) launch crash: `reconcileServerIfNeeded` installs the
+    /// durability runtime — which recovers evictions and warms the verified-owner index — before
+    /// it has loaded the identity and installed the owner-device provider. On any Mac whose store
+    /// already held a project with a verifiable head, that warm-up touched the storage policy,
+    /// whose owner-device seam trapped on the unresolved provider.
+    @MainActor
+    @Test("Live runtime installs and warms before the owner identity resolves")
+    func liveRuntimeInstallsBeforeIdentityResolves() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hydrangea-unresolved-install-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // Seed one project with a verifiable head, the shape every upgraded Mac launches with.
+        let project = UUID()
+        let builder = HydrangeaService(root: root, ownerDeviceID: { "self" })
+        let crypto = HydrangeaCrypto(projectKey: builder.custody.ensureKey(for: project))
+        let manifest = HydrangeaManifest(
+            project: .init(uuid: project),
+            stream: .history,
+            ownerDeviceID: "self",
+            ownerGeneration: 1,
+            snapshotSeq: 1,
+            payloadKind: .gitPack,
+            shards: [],
+            createdAtMs: 1)
+        let sealed = try manifest.sealed(with: crypto)
+        try await builder.store.putManifest(
+            ciphertext: sealed.ciphertext, expectedID: sealed.id, projectUUID: project)
+        try await builder.store.advanceHead(manifest.head(manifestID: sealed.id))
+
+        // The production path: the live factory against a provider nothing has installed yet.
+        let provider = HydrangeaOwnerDeviceIDProvider()
+        let box = HydrangeaDurabilityRuntimeBox()
+        try await box.installIfNeeded(
+            factory: .live, root: root, escrow: .none, ownerDeviceID: provider)
+        let installed = try #require(await box.withRuntime { runtime in
+            await runtime.recoverPendingEvictions()
+        })
+        #expect(installed.isEmpty)
+
+        // The same runtime, asked directly: unresolved identity fails closed, and resolving the
+        // provider later flips the answer without rebuilding anything.
+        let runtime = try await HydrangeaDurabilityRuntimeFactory.live.makeRuntime(
+            root, .none, provider)
+        let service = try #require(runtime as? HydrangeaService)
+        _ = await service.recoverPendingEvictions()
+        await service.replacePlacementRoster(.init(members: []))
+        #expect(await service.storagePolicy().holdDecision(projectUUID: project) == .unknown)
+
+        provider.install("self")
+        await service.replacePlacementRoster(.init(members: []))
+        #expect(await service.storagePolicy().holdDecision(projectUUID: project) == .owner)
+    }
+
+    /// `reconcileServerIfNeeded` resolves the identity and installs the owner-device provider
+    /// *before* it installs the durability runtime, so the runtime's install-time warm-up can
+    /// never run against an unresolved provider (the 0.8.1 (996) launch crash).
+    @Test("The owner identity is installed before the durability runtime is made")
+    func identityResolvesBeforeDurabilityInstalls() async throws {
+        let provider = HydrangeaOwnerDeviceIDProvider()
+        let recorder = ResolvedAtMakeRecorder()
+        let durability = await MainActor.run { NodeTestDurabilityRuntime(ownerDeviceID: provider) }
+        let runtime = NodeTestRuntime(
+            durabilityRuntimeFactory: HydrangeaDurabilityRuntimeFactory { _, _, provider in
+                recorder.record(provider.isResolved())
+                return durability
+            },
+            ownerDeviceIDProvider: provider)
+        let node = runtime.makeNode(enabled: [.lan])
+
+        await node.start()
+        #expect(recorder.values == [true])
+        await node.stop()
+    }
+}
+
+/// Records whether the owner-device provider was resolved at the moment the factory was invoked.
+private final class ResolvedAtMakeRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [Bool] = []
+    var values: [Bool] { lock.withLock { recorded } }
+    func record(_ resolved: Bool) { lock.withLock { recorded.append(resolved) } }
 }

@@ -263,4 +263,32 @@ struct HydrangeaStoragePolicyTests {
         #expect(experiencedSet == freshSet)
         #expect(await experienced.currentRosterDigest() == fresh.currentRosterDigest())
     }
+
+    @Test("Unresolved self fails closed and resolves later without rebuilding the policy")
+    func unresolvedSelfFailsClosedUntilResolved() async throws {
+        final class Resolver: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: String?
+            func resolve() -> String? { lock.withLock { value } }
+            func install(_ id: String) { lock.withLock { value = id } }
+        }
+        let resolver = Resolver()
+        let policy = HydrangeaStoragePolicy(resolvingSelfDeviceID: { resolver.resolve() })
+        await policy.replaceRoster(
+            .init(members: [advertisement("owner"), advertisement("mac-a")]),
+            selfAdvertisement: advertisement("runner"))
+        await policy.noteVerifiedOwner(projectUUID: projectUUID, ownerDeviceID: "owner")
+
+        // Identity unknown: every self-relative answer is the fail-closed one, and none traps.
+        #expect(await policy.holdDecision(projectUUID: projectUUID) == .unknown)
+        #expect(await policy.holdDecision(
+            projectUUID: projectUUID, ownerDeviceID: "owner") == .unknown)
+        // Replica sets are owner-relative, not self-relative, so they still answer.
+        #expect(await policy.replicaSet(projectUUID: projectUUID) != nil)
+
+        resolver.install("owner")
+        #expect(await policy.holdDecision(projectUUID: projectUUID) == .owner)
+        #expect(await policy.holdDecision(
+            projectUUID: projectUUID, ownerDeviceID: "owner") == .owner)
+    }
 }
