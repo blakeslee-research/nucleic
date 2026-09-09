@@ -381,6 +381,33 @@ import Testing
                 == ["low", "medium", "high", "xhigh", "max", "ultra"])
     }
 
+    /// GPT-6 Astra is deliberately *unrouted*: it is reachable only by typing `/override:`, so it
+    /// must appear in no matrix cell and never come back from a resolution, on any lane, at any
+    /// level — while still carrying a correct ladder for the chat a directive starts on it.
+    @Test func gpt6AstraCarriesMaxYetIsUnroutable() {
+        #expect(EffortLadder.supportsMaxEffort("gpt-6-astra"))
+        #expect(EffortLadder.efforts(for: "gpt-6-astra", codexPro: false).last == "max")
+        // `ultra` stays Sol's alone, Pro plan or not.
+        #expect(!EffortLadder.efforts(for: "gpt-6-astra", codexPro: true).contains("ultra"))
+
+        for purpose in allPurposes {
+            for level in allLevels {
+                let cell = IntelligenceRouter.matrix[purpose]?[level] ?? []
+                #expect(
+                    !cell.contains { $0.sku == "gpt-6-astra" },
+                    "\(purpose)/\(level) must not offer the override-only SKU")
+                for connected in connectedCombos {
+                    for pinned in [nil] + routedLanes.map(Optional.init) {
+                        let route = IntelligenceRouter.route(
+                            purpose: purpose, level: level, connected: connected,
+                            pinned: pinned, fallback: fallback)
+                        #expect(route.model != "gpt-6-astra")
+                    }
+                }
+            }
+        }
+    }
+
     @Test func pinRestrictsToThePinnedProvider() {
         for purpose in allPurposes {
             for level in allLevels {

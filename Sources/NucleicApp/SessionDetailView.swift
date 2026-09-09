@@ -1092,7 +1092,8 @@ struct SessionDetailView: View {
     }
 
     /// Existing chats cannot switch provider/backend, so only directives naming a model from the
-    /// chat's current backend are recognized. Invalid syntax remains ordinary prompt text.
+    /// chat's current backend are recognized — including the unlisted SKUs that run on it, which
+    /// the picker above deliberately omits. Invalid syntax remains ordinary prompt text.
     ///
     /// An Orchestra chat recognizes none of them: its supervisor model is fixed to the Settings
     /// choice for the chat's life, so a directive here has nothing it could do — it stays ordinary
@@ -1102,7 +1103,7 @@ struct SessionDetailView: View {
         return modelOverrideCache.value(
             in: draft,
             codexPro: store.isCodexPro,
-            allowedModels: ModelCatalog.models(for: backend))
+            allowedModels: ModelCatalog.overrideModels(for: backend))
     }
 
     private var composerOverrideLockReason: String? {

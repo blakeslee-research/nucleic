@@ -643,7 +643,7 @@ public actor CodexAppServerBackend: AgentBackend {
             return model == "gpt-5.6-sol" && codexPro ? effort : nil
         }
         if effort == "max" {
-            return model?.hasPrefix("gpt-5.6-") == true ? effort : nil
+            return EffortLadder.supportsMaxEffort(model) ? effort : nil
         }
         guard ["minimal", "low", "medium", "high", "xhigh"].contains(effort) else { return nil }
         return effort

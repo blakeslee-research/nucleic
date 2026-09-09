@@ -79,11 +79,17 @@ struct IncrementalSSEParser: Sendable {
 }
 
 enum OpenAIResponsesCapabilities {
-    static func supportsSampling(model: String) -> Bool {
-        !model.lowercased().hasPrefix("gpt-5") && !model.lowercased().contains("codex")
+    /// OpenAI's reasoning models reject `temperature`/`top_p` and `stop`, so the translator has to
+    /// drop both rather than forward Claude's values. Keyed on the model string because that is all
+    /// the proxy has: every GPT-5-and-later SKU and anything Codex-branded is a reasoning model.
+    /// A SKU missed here fails loudly upstream (a 400 on the first turn), so the test must err
+    /// toward treating a new `gpt-N` as reasoning.
+    private static func isReasoningModel(_ model: String) -> Bool {
+        let model = model.lowercased()
+        return model.hasPrefix("gpt-5") || model.hasPrefix("gpt-6") || model.contains("codex")
     }
 
-    static func supportsStop(model: String) -> Bool {
-        !model.lowercased().hasPrefix("gpt-5") && !model.lowercased().contains("codex")
-    }
+    static func supportsSampling(model: String) -> Bool { !isReasoningModel(model) }
+
+    static func supportsStop(model: String) -> Bool { !isReasoningModel(model) }
 }

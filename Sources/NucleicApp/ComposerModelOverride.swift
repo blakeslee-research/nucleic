@@ -50,7 +50,11 @@ struct ComposerModelOverride: Equatable {
 
             // Longest first makes this robust if a future catalog adds one model whose name is
             // a prefix of another. The effort suffix is then validated against that exact SKU.
-            let models = allowedModels ?? ModelCatalog.models
+            //
+            // `overrideModels` — not `models` — is the default set: this directive is the only
+            // way to reach an unlisted SKU (`ModelCatalog.overrideOnlyModels`), which by design
+            // appears in no picker and no routing cell.
+            let models = allowedModels ?? ModelCatalog.overrideModels
             for model in models.sorted(by: { $0.count > $1.count }) {
                 let prefix = model.lowercased() + "-"
                 guard lowerBody.hasPrefix(prefix) else { continue }
