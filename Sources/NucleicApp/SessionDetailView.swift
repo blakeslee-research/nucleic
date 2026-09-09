@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import NucleicCore
+import NucleicProjection
 import OSLog
 
 /// Transcript + approval bar + integrate/discard controls for the open session
@@ -511,8 +512,11 @@ struct SessionDetailView: View {
         // The workers of a run that finished before this launch never get a controller, so their
         // spend never streams through the store. Fold their transcripts once when the chat opens
         // so the header's token count covers the whole run, not just the turns taken since.
+        // Asked of every chat the same way: the worker set comes from the projection, so a peer's
+        // supervisor is folded by the same call. Nothing of a peer's is read off this disk — those
+        // transcripts aren't here — so the fold simply finds nothing and the readout stays own-only.
         .task(id: store.openSessionID) {
-            guard store.openHostID == nil, let id = store.openSessionID else { return }
+            guard let id = store.openSessionID else { return }
             await store.refreshWorkerTokenTallies(for: id)
         }
         // A worker's lock notes are persisted on its own hidden transcript. Poll only while this
@@ -1688,11 +1692,18 @@ struct SessionDetailView: View {
         projectionCache.value.metadata.lastRunDurationMs
     }
 
-    /// What this chat's Orchestra workers have spent, or `nil` when it has spawned none. A
-    /// peer-owned chat is excluded for the same reason its Workers panel is: worker lineage isn't
-    /// carried on the wire, so a remote chat's workers aren't ours to count.
+    /// What this chat's Orchestra workers have spent, or `nil` when it has spawned none.
+    ///
+    /// *How many* workers there are comes from the open chat's projected tree, so a peer-owned
+    /// supervisor rolls up its fan-out exactly as a local one does. What they *spent* is still this
+    /// Mac's read: the wire carries no usage, so a peer's workers contribute 0 tokens until the
+    /// owner publishes spend (§10, "keep the existing local source where the projection can't
+    /// supply an input").
     private var workerTokens: WorkerTokenRollup? {
-        guard store.openHostID == nil, let id = session?.id else { return nil }
+        if let rollup = store.openProjection?.workerTree.tokenRollup {
+            return WorkerTokenRollup(workers: rollup.workers, tokens: rollup.tokens)
+        }
+        guard let id = session?.id else { return nil }
         return store.workerTokenRollup(for: id)
     }
 
@@ -1810,6 +1821,7 @@ struct SessionDetailView: View {
                         waitingForAccessPill
                         pullRequestChip
                     }
+                    hydrangeaRebuildBanner(sessionID: s.id.rawValue)
                 }
             }
             Spacer()
@@ -1825,6 +1837,28 @@ struct SessionDetailView: View {
         }
         .padding(12)
         .background(DetailSurface(layer: .inner))
+    }
+
+    @ViewBuilder
+    private func hydrangeaRebuildBanner(sessionID: String) -> some View {
+        if case .rebuilding? = store.hydrangeaRebuildState[sessionID] {
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text(store.hydrangeaRebuildProgress[sessionID]
+                    .map(HydrangeaViewerView.rebuildProgressLabel) ?? "Rebuilding from Copies…")
+                    .font(.caption).foregroundStyle(.secondary)
+                Button("Cancel") { store.cancelHydrangeaRebuild(sessionID: sessionID) }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+            }
+        } else if case .needsDirectLink? = store.hydrangeaRebuildState[sessionID] {
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: "link.badge.plus")
+                    .foregroundStyle(.orange)
+                Text("Needs a direct link — this session’s Copies are only reachable over relay. Connect to a holder over LAN or tailnet to rebuild here.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
     }
 
     /// The chat that spawned this one, when the open session is an Orchestra worker
@@ -3084,20 +3118,26 @@ struct SessionDetailView: View {
     /// composer is a read-only shell.
     private var isMonitoring: Bool {
         guard !isArchived else { return false }
-        return session?.status == .awaitingInput
-            && session?.lastTurnDisposition == .waitingBackground
+        // The projected row carries the same status/disposition pair the sidebar label reads, for
+        // either origin — so a peer's chat announces its watch here too. Before the first fold the
+        // local session object answers the identical question.
+        guard let row = store.openProjection?.row else {
+            return session?.status == .awaitingInput
+                && session?.lastTurnDisposition == .waitingBackground
+        }
+        return row.status == .awaitingInput && row.disposition == .waitingBackground
     }
 
     /// This chat's in-flight Orchestra workers, or nil when none are running.
     ///
-    /// Scoped to the *current wave* (see `WorkerProgress.currentWave`) so a long-lived chat
-    /// that has spawned workers all afternoon reports on the fan-out happening now. A peer-owned
-    /// chat is excluded: worker lineage isn't carried on the wire, so a remote chat's workers
-    /// aren't ours to count or to open.
+    /// Scoped to the *current wave* (see `NucleicWorkerProgress.currentWave`) so a long-lived chat
+    /// that has spawned workers all afternoon reports on the fan-out happening now. The wave is
+    /// chained in the projection from the open chat's worker tree, so a peer-owned supervisor
+    /// reports its fan-out exactly as a local one does — and "hasn't begun yet" needs no queue map
+    /// from this side, since the owner stamps `.queued` into the workers it publishes (§10.3).
     private var workingWorkers: WorkerProgress? {
-        guard !isArchived, store.openHostID == nil, let id = session?.id else { return nil }
-        let progress = WorkerProgress.currentWave(
-            store.workerSummaries(for: id), queued: store.orchestraQueuedWorkers)
+        guard !isArchived, let progress = store.openProjection?.workerTree.currentWaveProgress
+        else { return nil }
         return progress.isActive ? progress : nil
     }
 
@@ -3111,23 +3151,23 @@ struct SessionDetailView: View {
         workerLockWaits.first
     }
 
+    /// The workers come from the projection, so this asks the same question of a peer's supervisor.
+    /// The lock *events* stay a local read: lock lifecycle isn't published on the mesh, so a peer's
+    /// worker has none and the banner stays empty rather than needing an origin test here.
     private func refreshWorkerLockWaits() async {
-        guard !isArchived, store.openHostID == nil, isOrchestra,
-              let sessionID = session?.id
+        guard !isArchived, isOrchestra, let sessionID = store.openSessionID,
+            let tree = store.openProjection?.workerTree
         else {
             if !workerLockWaits.isEmpty { workerLockWaits = [] }
             return
         }
         // Only workers mid-turn can be holding a lock wait open; a queued one hasn't started (and
         // a re-bound one may still carry its previous turn's lock trail).
-        let queued = store.orchestraQueuedWorkers
-        let workers = store.workerSummaries(for: sessionID).filter {
-            WorkerRunState(summary: $0, isQueued: queued.contains($0.id)).isRunning
-        }
+        let workers = tree.workers.filter { WorkerRunState($0.runState).isRunning }
         var waits: [WorkerLockWaitPresentation] = []
         for worker in workers {
-            let events = await store.workerLockEvents(for: worker.id)
-            if let wait = WorkerLockWaitPresentation(summary: worker, lockEvents: events) {
+            let events = await store.workerLockEvents(for: worker.row.sessionID)
+            if let wait = WorkerLockWaitPresentation(row: worker.row, lockEvents: events) {
                 waits.append(wait)
             }
         }
@@ -5749,7 +5789,7 @@ struct ApprovalBar: View {
             HStack(alignment: .top, spacing: 12) {
                 Image(systemName: "pause.circle.fill").foregroundStyle(palette.attention).font(.title)
                 VStack(alignment: .leading, spacing: 2) {
-                    if let worker = store.workerTitle(for: request) {
+                    if let worker = store.presentedWorkerTitle(for: request) {
                         Label("From worker: \(worker)", systemImage: "person.2.fill")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(AppTheme.orchestra)
@@ -6356,6 +6396,21 @@ private extension VerticalAlignment {
     static let composerControlRow = VerticalAlignment(ComposerControlRowAlignment.self)
 }
 
+extension AppStore {
+    /// The worker that raised `request`, when the chat presenting it is that worker's supervisor —
+    /// the "From worker: …" attribution above a fanned-out permission gate or question.
+    ///
+    /// Read from the open chat's projection, where the fold already resolved per presented request
+    /// which worker in the lineage raised it (`NucleicPresentedApproval.worker`). A peer's fan-out
+    /// therefore attributes its cards exactly as this Mac's does; the previous read scanned local
+    /// summaries and could only ever name a worker running here.
+    fileprivate func presentedWorkerTitle(for request: ApprovalRequest) -> String? {
+        openProjection?.presentedApprovals
+            .first { $0.approval.id == request.id && $0.fromWorker }?
+            .worker?.title
+    }
+}
+
 /// Answer UI for the built-in `AskUserQuestion` tool. Unlike a permission gate,
 /// this collects the user's choice per question and folds the selections into the
 /// approval reply's `updatedInput` (see `AskUserQuestion`); replying with a plain
@@ -6384,7 +6439,7 @@ struct AskUserQuestionBar: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            if let worker = store.workerTitle(for: request) {
+            if let worker = store.presentedWorkerTitle(for: request) {
                 Label("From worker: \(worker)", systemImage: "person.2.fill")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(AppTheme.orchestra)

@@ -25,6 +25,7 @@ extension HydrangeaStorageMode {
         case .optimize:
             "Best for a laptop or phone with limited storage: this Mac keeps only the Copies it's "
             + "assigned, staying within the disk budget below. Your other devices hold the rest."
+            + " Archived chats past your retention setting are deleted on this Mac."
         }
     }
 }
@@ -114,6 +115,9 @@ struct HydrangeaViewerView: View {
     /// state — the `HydrangeaMeshViewerView` pattern. nil until the first load completes, which
     /// is distinct from "loaded and empty" and rendered differently.
     @State private var snapshot: HydrangeaStoreSnapshot?
+    /// Full session records are loaded only when a project's restore disclosure is expanded. The
+    /// actor-backed session database is deliberately kept out of the render path.
+    @State private var sessionsByProject: [UUID: [Session]] = [:]
 
     private var storageMode: HydrangeaStorageMode {
         store.hydrangeaSettings.storageMode
@@ -139,6 +143,8 @@ struct HydrangeaViewerView: View {
                     blockedSection(blocked)
                 }
                 thisDeviceSection
+                evictionPreviewSection
+                lastEvictedSection
                 elsewhereSection
             }
             .padding(16)
@@ -164,16 +170,25 @@ struct HydrangeaViewerView: View {
                 "This Mac: \(storageMode.label)",
                 systemImage: storageMode == .all ? "internaldrive" : "slider.horizontal.3",
                 tint: .blue)
-            if storageMode == .optimize {
-                chip("Budget \(diskCapGiB) GB", systemImage: "gauge.with.dots.needle.33percent", tint: .secondary)
+            if let snapshot {
+                chip(
+                    Self.storageUsageLabel(
+                        used: snapshot.bytesUsed, cap: snapshot.capBytes, role: snapshot.role),
+                    systemImage: "internaldrive", tint: .secondary)
+                if snapshot.overCap || !snapshot.declinedForCap.isEmpty {
+                    chip("Not protected: disk cap", systemImage: "exclamationmark.triangle", tint: .red)
+                }
+                if let acceptsNewPlacements = snapshot.acceptsNewPlacements {
+                    chip(
+                        acceptsNewPlacements ? "accepting new Copies" : "not accepting new Copies",
+                        systemImage: acceptsNewPlacements ? "checkmark.circle" : "nosign",
+                        tint: acceptsNewPlacements ? .green : .orange)
+                }
             }
             if let snapshot, !snapshot.projects.isEmpty {
                 chip(
                     "\(snapshot.totalShards) shard(s)", systemImage: "square.stack.3d.up",
                     tint: .green)
-                chip(
-                    Self.byteLabel(snapshot.totalBytes), systemImage: "internaldrive",
-                    tint: .secondary)
             }
             chip(
                 "\(copyHolders.count) other holder(s)",
@@ -297,8 +312,8 @@ struct HydrangeaViewerView: View {
                     emptyStateRow(
                         "No Copies stored on this Mac yet.",
                         detail: storageMode == .all
-                            ? "In All Copies mode this Mac will hold a full set for the mesh."
-                            : "In Optimized mode this Mac will hold its assigned share, up to "
+                            ? "In All Copies mode this Mac holds a full set for the mesh."
+                            : "In Optimized mode this Mac holds its assigned share, up to "
                                 + "\(diskCapGiB) GB.")
                 } else {
                     ForEach(snapshot.projects) { project in
@@ -312,9 +327,11 @@ struct HydrangeaViewerView: View {
         }
     }
 
+    @ViewBuilder
     private func projectRow(
         _ project: HydrangeaStoreSnapshot.ProjectHoldings
     ) -> some View {
+        let preview = snapshot?.evictionPreview.first { $0.projectUUID == project.uuid }
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 8) {
                 Image(systemName: "folder")
@@ -334,6 +351,36 @@ struct HydrangeaViewerView: View {
             Text(usageLine(project.usage))
                 .font(.caption2).foregroundStyle(.secondary)
                 .padding(.leading, 22)
+            FlowLayout(spacing: 5) {
+                chip(Self.holdingReasonLabel(project.holdingReason), systemImage: "tray.full", tint: .secondary)
+                chip("\(project.holderCount) holders", systemImage: "person.2", tint: .secondary)
+                let durability = Self.durabilityPresentation(project.durability)
+                chip(durability.text, systemImage: durability.symbol, tint: durability.tint)
+            }
+            .padding(.leading, 22)
+            if let grace = Self.graceLabel(
+                deadline: project.graceDeadline, underPressure: preview?.underPressure ?? false
+            ) {
+                Text(grace)
+                    .font(.caption2).foregroundStyle(.secondary)
+                    .padding(.leading, 22)
+            }
+            if project.declinedNotAssigned {
+                Text("Not assigned to this Mac")
+                    .font(.caption2).foregroundStyle(.secondary)
+                    .padding(.leading, 22)
+            }
+            if project.awaitingDirectLink {
+                Text("Needs a direct link")
+                    .font(.caption2).foregroundStyle(.orange)
+                    .padding(.leading, 22)
+            }
+            Button("Fetch Copies", systemImage: "arrow.down.to.line.compact") {
+                Task { await store.fetchHydrangeaCopies(projectUUID: project.uuid) }
+            }
+            .buttonStyle(.borderless)
+            .font(.caption)
+            .padding(.leading, 22)
             ForEach(Self.streamSummaries(project.heads)) { stream in
                 Text(
                     "\(stream.label) — \(stream.chains) chain(s), newest snapshot "
@@ -341,8 +388,83 @@ struct HydrangeaViewerView: View {
                     .font(.caption2).foregroundStyle(.tertiary)
                     .padding(.leading, 22)
             }
+            rebuildDisclosure(project)
         }
         .padding(.vertical, 2)
+    }
+
+    @ViewBuilder
+    private func rebuildDisclosure(
+        _ project: HydrangeaStoreSnapshot.ProjectHoldings
+    ) -> some View {
+        let heads = project.heads.filter {
+            $0.key.stream == .worktreeSnapshot && $0.key.sessionID != nil
+        }
+        if !heads.isEmpty {
+            DisclosureGroup("Session snapshots (\(heads.count))") {
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(heads, id: \.key) { head in
+                        if let sessionID = head.key.sessionID {
+                            rebuildRow(sessionID: sessionID, projectUUID: project.uuid)
+                        }
+                    }
+                }
+                .padding(.top, 3)
+            }
+            .font(.caption)
+            .padding(.leading, 22)
+            .task(id: project.uuid) { await loadSessions(for: project.uuid) }
+        }
+    }
+
+    @ViewBuilder
+    private func rebuildRow(sessionID: String, projectUUID: UUID) -> some View {
+        let session = sessionsByProject[projectUUID]?.first { $0.id.rawValue == sessionID }
+        let project = store.projects.first { project in
+            let uuid = UUID(uuidString: project.id.rawValue)
+                ?? HydrangeaService.derivedUUID(fromLegacyID: project.id.rawValue)
+            return uuid == projectUUID
+        }
+        let worktreeMissing = session?.worktreePath.map {
+            !FileManager.default.fileExists(atPath: $0)
+        } ?? false
+        let projectRootIsAvailable = project?.rootPath.isEmpty == false
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                Text(session?.title ?? "Session \(sessionID)")
+                Spacer()
+                if let session, projectRootIsAvailable, worktreeMissing {
+                    Button("Rebuild here") {
+                        Task { await store.rebuildSessionFromCopies(sessionID: session.id.rawValue) }
+                    }
+                    .buttonStyle(.borderless)
+                }
+            }
+            if let progress = store.hydrangeaRebuildProgress[sessionID] {
+                HStack(spacing: 6) {
+                    Text(Self.rebuildProgressLabel(progress)).foregroundStyle(.secondary)
+                }
+            }
+            if case .rebuilding? = store.hydrangeaRebuildState[sessionID] {
+                Button("Cancel") { store.cancelHydrangeaRebuild(sessionID: sessionID) }
+                    .buttonStyle(.borderless)
+            }
+            if let state = store.hydrangeaRebuildState[sessionID] {
+                Text(Self.rebuildStateLabel(state))
+                    .foregroundStyle(Self.rebuildStateTint(state))
+            }
+        }
+        .font(.caption2)
+    }
+
+    private func loadSessions(for projectUUID: UUID) async {
+        guard sessionsByProject[projectUUID] == nil,
+              let project = store.projects.first(where: {
+                  (UUID(uuidString: $0.id.rawValue)
+                      ?? HydrangeaService.derivedUUID(fromLegacyID: $0.id.rawValue)) == projectUUID
+              })
+        else { return }
+        sessionsByProject[projectUUID] = await store.sessions(for: project.id)
     }
 
     private func usageLine(_ usage: HydrangeaStoreUsage) -> String {
@@ -351,6 +473,62 @@ struct HydrangeaViewerView: View {
             parts.append("\(usage.quarantinedCount) quarantined")
         }
         return parts.joined(separator: " · ")
+    }
+
+    // MARK: Eviction
+
+    private var evictionPreviewSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Eviction preview").font(.headline)
+            if let preview = snapshot?.evictionPreview, !preview.isEmpty {
+                ForEach(preview.sorted {
+                    ($0.graceDeadline ?? .distantFuture) < ($1.graceDeadline ?? .distantFuture)
+                }, id: \.projectUUID) { entry in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(projectLabel(entry.projectUUID)).font(.callout.weight(.semibold))
+                        if let grace = Self.graceLabel(
+                            deadline: entry.graceDeadline, underPressure: entry.underPressure
+                        ) {
+                            Text(grace).font(.caption2).foregroundStyle(.secondary)
+                        }
+                        if let reason = entry.lastKeepReason {
+                            Text(reason).font(.caption2).foregroundStyle(.tertiary)
+                        }
+                    }
+                    Divider()
+                }
+            } else {
+                emptyStateRow("Nothing is eligible for eviction.", detail: "Hydrangea keeps assigned and protected project Copies.")
+            }
+        }
+    }
+
+    private var lastEvictedSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Last evicted").font(.headline)
+            if let evictions = snapshot?.lastEvictions, !evictions.isEmpty {
+                ForEach(evictions.sorted {
+                    ($0.completedAt ?? $0.preparedAt) > ($1.completedAt ?? $1.preparedAt)
+                }) { eviction in
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(projectLabel(eviction.projectUUID)).font(.callout.weight(.semibold))
+                            Text((eviction.completedAt ?? eviction.preparedAt), format: .relative(presentation: .named))
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Text(eviction.bytesFreed.map(Self.byteLabel) ?? "Pending")
+                            .font(.caption2).foregroundStyle(.secondary)
+                        if eviction.backfilledAt != nil {
+                            Text("restored").font(.caption2).foregroundStyle(.green)
+                        }
+                    }
+                    Divider()
+                }
+            } else {
+                emptyStateRow("No project Copies have been evicted.", detail: "Hydrangea records an eviction here after it safely frees storage.")
+            }
+        }
     }
 
     // MARK: Elsewhere
@@ -421,10 +599,6 @@ struct HydrangeaViewerView: View {
         store.hydrangeaProjectName(for: uuid) ?? "Project \(uuid.uuidString.prefix(8))"
     }
 
-    private static func byteLabel(_ bytes: UInt64) -> String {
-        ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
-    }
-
     /// Heads collapsed to one row per stream kind: a busy project has a head per session per
     /// stream, which is a wall of rows at the wrong altitude for a "what am I protecting?" view.
     private static func streamSummaries(_ heads: [HydrangeaHead]) -> [StreamSummary] {
@@ -462,5 +636,102 @@ struct HydrangeaViewerView: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.vertical, 4)
+    }
+}
+
+// MARK: - Viewer presentation helpers
+
+/// Pure text and visual-state mappings shared by the viewer's rows. Kept outside the rendered
+/// view body so their user-facing contracts can be tested without hosting SwiftUI.
+extension HydrangeaViewerView {
+    static func byteLabel(_ bytes: UInt64) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+    }
+
+    static func storageUsageLabel(
+        used: UInt64, cap: UInt64?, role: HydrangeaStorageRole?
+    ) -> String {
+        switch role {
+        case .all:
+            "\(byteLabel(used)) · no Hydrangea cap"
+        case .optimize:
+            "\(byteLabel(used)) / \(cap.map(byteLabel) ?? "no cap")"
+        case nil:
+            cap.map { "\(byteLabel(used)) / \(byteLabel($0))" }
+                ?? "\(byteLabel(used)) · no Hydrangea cap"
+        }
+    }
+
+    static func holdingReasonLabel(_ reason: HydrangeaHoldingReason) -> String {
+        switch reason {
+        case .owner: "Owner"
+        case .pinned: "Pinned"
+        case .replica: "Replica"
+        case .unassigned: "Unassigned"
+        case .unknown: "Unknown"
+        }
+    }
+
+    static func durabilityChipText(_ durability: HydrangeaDurabilityStatus) -> String {
+        switch durability {
+        case .protected: "Protected"
+        case .reducedRedundancy(let reason): "Reduced redundancy: \(reason)"
+        case .notProtected(let reason): "Not protected: \(reason)"
+        }
+    }
+
+    static func durabilityPresentation(
+        _ durability: HydrangeaDurabilityStatus
+    ) -> (text: String, symbol: String, tint: Color) {
+        switch durability {
+        case .protected:
+            (durabilityChipText(durability), "checkmark.shield", .green)
+        case .reducedRedundancy:
+            (durabilityChipText(durability), "exclamationmark.shield", .orange)
+        case .notProtected:
+            (durabilityChipText(durability), "xmark.shield", .red)
+        }
+    }
+
+    static func graceLabel(deadline: Date?, underPressure: Bool) -> String? {
+        if let deadline {
+            return "Eligible for eviction \(deadline.formatted(.relative(presentation: .named)))"
+        }
+        if underPressure {
+            return "May be evicted under storage pressure after holder confirmation"
+        }
+        return nil
+    }
+
+    static func rebuildProgressLabel(_ progress: HydrangeaBackfillProgress) -> String {
+        switch progress {
+        case .discoveringHeads: "Discovering heads…"
+        case .discoveringManifests(let stream, let discovered):
+            "Discovering \(stream.stream.rawValue) manifests (\(discovered))…"
+        case .fetching(let completed, let total): "Fetching Copies (\(completed)/\(total))…"
+        case .verifying: "Verifying Copies…"
+        case .materializing: "Materializing worktree…"
+        }
+    }
+
+    static func rebuildStateLabel(_ state: AppStore.HydrangeaSessionRebuildState) -> String {
+        switch state {
+        case .rebuilding: "Rebuilding…"
+        case .restored: "Rebuilt here"
+        case .needsDirectLink: "Needs a direct link"
+        case .nothingToRestore: "Nothing to restore"
+        case .cancelled: "Rebuild cancelled"
+        case .failed(let message): message
+        }
+    }
+
+    static func rebuildStateTint(_ state: AppStore.HydrangeaSessionRebuildState) -> Color {
+        switch state {
+        case .rebuilding: .secondary
+        case .restored: .green
+        case .needsDirectLink: .orange
+        case .nothingToRestore, .cancelled: .secondary
+        case .failed: .red
+        }
     }
 }

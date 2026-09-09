@@ -11,9 +11,7 @@ import NucleicProtocol
 struct AppStoreHydrangeaNodeLifecycleTests {
     @Test func uiPairingActionApprovesCancelsAndRejectsStaleRequestIDs() async throws {
         let runtime = AppHydrangeaNodeRuntime(lanSucceeds: true)
-        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
-            runtime.replaceDependencies(appStore: store, live: live)
-        }
+        runtime.installOverride()
         defer {
             AppStore.hydrangeaNodeServerDependenciesOverride = nil
         }
@@ -91,9 +89,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
 
     @Test func nodeFirstWriterWinsAgainstLocalRemoteTimeoutAndWindowClose() async throws {
         let runtime = AppHydrangeaNodeRuntime(lanSucceeds: true)
-        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
-            runtime.replaceDependencies(appStore: store, live: live)
-        }
+        runtime.installOverride()
         defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
 
         let fixture = try await AppStoreHydrangeaFixture()
@@ -236,9 +232,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
 
     @Test func leaveMeshTombstonesAndPurgesWhileMeshIsRunning() async throws {
         let runtime = AppHydrangeaNodeRuntime()
-        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
-            runtime.replaceDependencies(appStore: store, live: live)
-        }
+        runtime.installOverride()
         defer {
             AppStore.hydrangeaNodeServerDependenciesOverride = nil
         }
@@ -267,9 +261,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
     /// emission from a *retired* generation can never repopulate it.
     @Test func foldsNodePeerSnapshotsAndIgnoresRetiredGenerations() async throws {
         let runtime = AppHydrangeaNodeRuntime()
-        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
-            runtime.replaceDependencies(appStore: store, live: live)
-        }
+        runtime.installOverride()
         defer {
             AppStore.hydrangeaNodeServerDependenciesOverride = nil
         }
@@ -319,9 +311,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
     /// `leaveMesh`, which checkpoint 2b switched off the app's direct `syncHost` path.
     @Test func routesMembershipWrappersThroughTheNode() async throws {
         let runtime = AppHydrangeaNodeRuntime(lanSucceeds: true)
-        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
-            runtime.replaceDependencies(appStore: store, live: live)
-        }
+        runtime.installOverride()
         defer {
             AppStore.hydrangeaNodeServerDependenciesOverride = nil
         }
@@ -390,9 +380,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
     /// the way carries an id minted there — the app contributes no request of its own.
     @Test func routesDispatchAndCorrelationThroughTheNode() async throws {
         let runtime = AppHydrangeaNodeRuntime()
-        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
-            runtime.replaceDependencies(appStore: store, live: live)
-        }
+        runtime.installOverride()
         defer {
             AppStore.hydrangeaNodeServerDependenciesOverride = nil
         }
@@ -472,9 +460,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         let head = appNodeHead(projectUUID: projectUUID, snapshotSeq: 1)
         let runtime = AppHydrangeaNodeRuntime(
             durabilityEmittedHead: head, lanSucceeds: true)
-        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
-            runtime.replaceDependencies(appStore: store, live: live)
-        }
+        runtime.installOverride()
         defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
 
         let fixture = try await AppStoreHydrangeaFixture()
@@ -575,9 +561,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
             durabilityTickGate: tickGate,
             durabilityEmittedHead: head,
             lanSucceeds: true)
-        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
-            runtime.replaceDependencies(appStore: store, live: live)
-        }
+        runtime.installOverride()
         defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
 
         let fixture = try await AppStoreHydrangeaFixture()
@@ -620,9 +604,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
             durabilityObserveGate: observeGate,
             durabilityEmittedHead: head,
             lanSucceeds: true)
-        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
-            runtime.replaceDependencies(appStore: store, live: live)
-        }
+        runtime.installOverride()
         defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
 
         let fixture = try await AppStoreHydrangeaFixture()
@@ -727,9 +709,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         let projectUUID = UUID()
         let head = appNodeHead(projectUUID: projectUUID, snapshotSeq: 7)
         let runtime = AppHydrangeaNodeRuntime(durabilityEmittedHead: head, lanSucceeds: true)
-        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
-            runtime.replaceDependencies(appStore: store, live: live)
-        }
+        runtime.installOverride()
         defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
 
         let fixture = try await AppStoreHydrangeaFixture()
@@ -798,9 +778,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         #expect(await liveNode.serverDependencies.lockEngine === live.store.lockManager)
 
         let runtime = AppHydrangeaNodeRuntime(lanSucceeds: true)
-        AppStore.hydrangeaNodeServerDependenciesOverride = { store, dependencies in
-            runtime.replaceDependencies(appStore: store, live: dependencies)
-        }
+        runtime.installOverride()
         defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
         let overridden = try await AppStoreHydrangeaFixture()
         defer { overridden.cleanup() }
@@ -851,9 +829,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
     @Test func siblingWorkersShareTheNodesEngine() async throws {
         let runtime = AppHydrangeaNodeRuntime(
             durabilityRemoteLockAuthority: nil, lanSucceeds: true)
-        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
-            runtime.replaceDependencies(appStore: store, live: live)
-        }
+        runtime.installOverride()
         defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
 
         let fixture = try await AppStoreHydrangeaFixture(
@@ -916,9 +892,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         let projectUUID = UUID()
         let head = appNodeHead(projectUUID: projectUUID, snapshotSeq: 8)
         let runtime = AppHydrangeaNodeRuntime(durabilityEmittedHead: head, lanSucceeds: true)
-        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
-            runtime.replaceDependencies(appStore: store, live: live)
-        }
+        runtime.installOverride()
         defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
 
         let fixture = try await AppStoreHydrangeaFixture()
@@ -963,9 +937,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
     /// on local `heldPaths == []` — the Canary regression this suite previously could not express.
     @Test func completedProxiedGrantPublishesAnAcknowledgedRelease() async throws {
         let runtime = AppHydrangeaNodeRuntime(lanSucceeds: true)
-        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
-            runtime.replaceDependencies(appStore: store, live: live)
-        }
+        runtime.installOverride()
         defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
 
         let fixture = try await AppStoreHydrangeaFixture(controlled: true)
@@ -1006,9 +978,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
     /// different device must appear even though this app's `LockManager` has no corresponding row.
     @Test func controlLockSnapshotIncludesReplicatedRemoteHolder() async throws {
         let runtime = AppHydrangeaNodeRuntime(lanSucceeds: true)
-        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
-            runtime.replaceDependencies(appStore: store, live: live)
-        }
+        runtime.installOverride()
         defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
 
         let fixture = try await AppStoreHydrangeaFixture(controlled: true)
@@ -1070,9 +1040,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
     /// no coordinator, while the node's policy is the one thing ticking over the borrowed store.
     @Test func noAppTickerOrCoordinator() async throws {
         let runtime = AppHydrangeaNodeRuntime(lanSucceeds: true)
-        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
-            runtime.replaceDependencies(appStore: store, live: live)
-        }
+        runtime.installOverride()
         defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
 
         let fixture = try await AppStoreHydrangeaFixture()
@@ -1101,9 +1069,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
     /// than merely unused.
     @Test func mirrorPolicyStopsOnEveryGenerationStop() async throws {
         let runtime = AppHydrangeaNodeRuntime(lanSucceeds: true)
-        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
-            runtime.replaceDependencies(appStore: store, live: live)
-        }
+        runtime.installOverride()
         defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
 
         let fixture = try await AppStoreHydrangeaFixture()
@@ -1174,9 +1140,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         let events = phase5MirrorEvents(sessionID, count: 3)
 
         let runtime = AppHydrangeaNodeRuntime(lanSucceeds: true)
-        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
-            runtime.replaceDependencies(appStore: store, live: live)
-        }
+        runtime.installOverride()
         defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
 
         let fixture = try await AppStoreHydrangeaFixture()
@@ -1234,9 +1198,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
 
     @Test func archivingRetiresTheSessionAtItsLiveWorktree() async throws {
         let runtime = AppHydrangeaNodeRuntime()
-        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
-            runtime.replaceDependencies(appStore: store, live: live)
-        }
+        runtime.installOverride()
         defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
 
         let fixture = try await AppStoreHydrangeaFixture()
@@ -1257,9 +1219,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
     /// retire — the refs are local to the owner, so there is nothing to fan out.
     @Test func remoteArchiveRetiresIdenticallyAndUnarchiveDoesNot() async throws {
         let runtime = AppHydrangeaNodeRuntime()
-        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
-            runtime.replaceDependencies(appStore: store, live: live)
-        }
+        runtime.installOverride()
         defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
 
         let fixture = try await AppStoreHydrangeaFixture()
@@ -1297,9 +1257,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
     /// capture finds its anchor objects gone and the chain-restart probe re-anchors.
     @Test func immediateUnarchiveCountermandsTheQueuedRetire() async throws {
         let runtime = AppHydrangeaNodeRuntime()
-        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
-            runtime.replaceDependencies(appStore: store, live: live)
-        }
+        runtime.installOverride()
         defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
 
         let fixture = try await AppStoreHydrangeaFixture()
@@ -1323,9 +1281,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
     /// own, or every Orchestra worker's anchor refs would outlive the run that made them.
     @Test func supervisorCascadeRetiresEachWorker() async throws {
         let runtime = AppHydrangeaNodeRuntime()
-        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
-            runtime.replaceDependencies(appStore: store, live: live)
-        }
+        runtime.installOverride()
         defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
 
         let fixture = try await AppStoreHydrangeaFixture()
@@ -1355,9 +1311,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
     /// survive `git worktree remove`, which is exactly the leak.
     @Test func deleteRetiresAgainstTheProjectRootOnceTheWorktreeIsGone() async throws {
         let runtime = AppHydrangeaNodeRuntime()
-        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
-            runtime.replaceDependencies(appStore: store, live: live)
-        }
+        runtime.installOverride()
         defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
 
         let fixture = try await AppStoreHydrangeaFixture()
@@ -1383,9 +1337,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
     /// one whose checkout is already gone.
     @Test func deletingAProjectRetiresEveryChatAgainstTheProjectRoot() async throws {
         let runtime = AppHydrangeaNodeRuntime()
-        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
-            runtime.replaceDependencies(appStore: store, live: live)
-        }
+        runtime.installOverride()
         defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
 
         let fixture = try await AppStoreHydrangeaFixture()
@@ -1427,9 +1379,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
     /// an earlier skipped retire would otherwise have leaked forever.
     @Test func archivedWorktreeSweepRetriesTheRetire() async throws {
         let runtime = AppHydrangeaNodeRuntime()
-        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
-            runtime.replaceDependencies(appStore: store, live: live)
-        }
+        runtime.installOverride()
         defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
 
         let fixture = try await AppStoreHydrangeaFixture()
@@ -1460,9 +1410,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
     /// which the reclaim below it skips, must still be retired.
     @Test func sweepRetiresAnUnfinishedArchivedChatThenNeverRepeatsIt() async throws {
         let runtime = AppHydrangeaNodeRuntime()
-        AppStore.hydrangeaNodeServerDependenciesOverride = { store, live in
-            runtime.replaceDependencies(appStore: store, live: live)
-        }
+        runtime.installOverride()
         defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
 
         let fixture = try await AppStoreHydrangeaFixture()

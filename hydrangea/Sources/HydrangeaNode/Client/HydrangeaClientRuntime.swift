@@ -90,6 +90,9 @@ protocol HydrangeaPeerClientRuntime: Sendable {
     func setProjectCreatedHandler(
         _ handler: @escaping @Sendable (WireProjectCreated, String) async -> Void
     ) async
+    func setAppMessageHandler(
+        _ handler: @escaping @Sendable (String, JSONValue, String) async -> Void
+    ) async
 
     func setLocalAddresses(_ addresses: PeerAddresses?) async
     func start() async throws -> AsyncStream<[PeerClient.PeerPresence]>
@@ -208,6 +211,10 @@ private struct HydrangeaLivePeerClientRuntime: HydrangeaPeerClientRuntime {
     func setProjectCreatedHandler(
         _ handler: @escaping @Sendable (WireProjectCreated, String) async -> Void
     ) async { await client.setProjectCreatedHandler(handler) }
+
+    func setAppMessageHandler(
+        _ handler: @escaping @Sendable (String, JSONValue, String) async -> Void
+    ) async { await client.setAppMessageHandler(handler) }
 
     func setLocalAddresses(_ addresses: PeerAddresses?) async {
         await client.setLocalAddresses(addresses)
@@ -335,9 +342,49 @@ struct HydrangeaPeerRuntimeFactory: Sendable {
         _ discovery: (any PeerDiscovery)?,
         _ config: PeerClient.Config
     ) async throws -> any HydrangeaPeerClientRuntime
+    private var makeLiveRuntime: (@Sendable (
+        _ generationID: UInt64,
+        _ identity: DeviceIdentity,
+        _ store: any PairedDeviceStore,
+        _ discovery: (any PeerDiscovery)?,
+        _ config: PeerClient.Config,
+        _ storageAdvertisement: @escaping @Sendable () async -> WireHydrangeaStoragePresence?
+    ) async throws -> any HydrangeaPeerClientRuntime)?
 
-    static let live = HydrangeaPeerRuntimeFactory {
-        _, identity, store, discovery, config in
+    init(_ makeRuntime: @escaping @Sendable (
+        UInt64, DeviceIdentity, any PairedDeviceStore, (any PeerDiscovery)?, PeerClient.Config
+    ) async throws -> any HydrangeaPeerClientRuntime) {
+        self.makeRuntime = makeRuntime
+        self.makeLiveRuntime = nil
+    }
+
+    private init(live makeLiveRuntime: @escaping @Sendable (
+        UInt64, DeviceIdentity, any PairedDeviceStore, (any PeerDiscovery)?, PeerClient.Config,
+        @escaping @Sendable () async -> WireHydrangeaStoragePresence?
+    ) async throws -> any HydrangeaPeerClientRuntime) {
+        self.makeRuntime = { generationID, identity, store, discovery, config in
+            try await makeLiveRuntime(generationID, identity, store, discovery, config, { nil })
+        }
+        self.makeLiveRuntime = makeLiveRuntime
+    }
+
+    func makeRuntimeWithStorageAdvertisement(
+        _ generationID: UInt64,
+        _ identity: DeviceIdentity,
+        _ store: any PairedDeviceStore,
+        _ discovery: (any PeerDiscovery)?,
+        _ config: PeerClient.Config,
+        storageAdvertisement: @escaping @Sendable () async -> WireHydrangeaStoragePresence?
+    ) async throws -> any HydrangeaPeerClientRuntime {
+        guard let makeLiveRuntime else {
+            return try await makeRuntime(generationID, identity, store, discovery, config)
+        }
+        return try await makeLiveRuntime(
+            generationID, identity, store, discovery, config, storageAdvertisement)
+    }
+
+    static let live = HydrangeaPeerRuntimeFactory(live: {
+        _, identity, store, discovery, config, storageAdvertisement in
         HydrangeaLivePeerClientRuntime(client: PeerClient(
             identity: identity,
             store: store,
@@ -345,8 +392,9 @@ struct HydrangeaPeerRuntimeFactory: Sendable {
             config: config,
             discovery: discovery,
             rendezvousDiscovery:
-                (discovery as? any HydrangeaLANDiscoveryRuntime)?.rendezvousDiscovery))
-    }
+                (discovery as? any HydrangeaLANDiscoveryRuntime)?.rendezvousDiscovery,
+            storageAdvertisement: storageAdvertisement))
+    })
 }
 
 protocol HydrangeaLANDiscoveryRuntime: PeerLANBrowsing, PeerDiscovery {

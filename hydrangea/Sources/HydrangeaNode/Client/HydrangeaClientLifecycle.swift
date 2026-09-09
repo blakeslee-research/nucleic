@@ -1,5 +1,6 @@
 import Foundation
 import HydrangeaProtocol
+import HydrangeaCore
 import HydrangeaMesh
 import HydrangeaTransfer
 
@@ -87,12 +88,20 @@ extension HydrangeaNode {
 
         let runtime: any HydrangeaPeerClientRuntime
         do {
-            runtime = try await serverDependencies.clientDependencies.peerRuntimeFactory.makeRuntime(
+            runtime = try await serverDependencies.clientDependencies.peerRuntimeFactory
+                .makeRuntimeWithStorageAdvertisement(
                 generationID,
                 server.identity,
                 server.store,
                 discovery,
-                config)
+                config,
+                storageAdvertisement: { [durabilityRuntimeBox] in
+                    await durabilityRuntimeBox.withRuntime { runtime in
+                        guard let advertisement = await runtime.currentStorageAdvertisement()
+                        else { return nil }
+                        return toWire(advertisement)
+                    } ?? nil
+                })
         } catch {
             await discovery?.stop()
             guard clientStartIsCurrent(
@@ -335,6 +344,36 @@ extension HydrangeaNode {
                 from: deviceID,
                 generationID: generationID)
         }
+        await runtime.setAppMessageHandler { [weak self] namespace, body, deviceID in
+            await self?.receiveAppMessage(
+                namespace: namespace, body: body, from: deviceID,
+                generationID: generationID)
+        }
+    }
+
+    /// Whether app messages are routable over the link this event arrived on, judged against the
+    /// peer roster this node publishes. The mesh client applies the authoritative per-connection
+    /// gate on the negotiated capability; this is the node's own second check, so an app event
+    /// never reaches the embedder over a peer that advertises the bit as off.
+    ///
+    /// A peer the roster does not know *yet* is not a peer that declined — the roster lands a beat
+    /// after the welcome that negotiated the bit — so an unknown peer is left to the mesh gate
+    /// rather than dropped here, which would lose the first event of every connection.
+    private func routesAppMessages(_ deviceID: String, generationID: UInt64) -> Bool {
+        guard peerSnapshot?.generationID == generationID,
+              let peer = peerSnapshot?.peers.first(where: { $0.deviceID == deviceID })
+        else { return true }
+        return peer.canRouteAppMessages
+    }
+
+    private func receiveAppMessage(
+        namespace: String, body: JSONValue, from deviceID: String, generationID: UInt64
+    ) {
+        guard currentCommittedClient(expectedGenerationID: generationID) != nil else { return }
+        guard routesAppMessages(deviceID, generationID: generationID) else { return }
+        eventsContinuation.yield(.appEvent(
+            peerDeviceID: deviceID,
+            message: HydrangeaAppMessage(namespace: namespace, body: body)))
     }
 
     func stopCommittedClient(_ committed: HydrangeaCommittedClient) async {
@@ -400,6 +439,9 @@ extension HydrangeaNode {
         else { return }
         let peers = presences.map(MeshPeer.init)
         publishPeerSnapshot(peers, generationID: generationID)
+        let roster = HydrangeaPlacementRosterSnapshot(
+            members: peers.map(\.hydrangeaPlacementAdvertisement))
+        await durabilityRuntimeBox.replacePlacementRoster(roster)
         await diagnostics.replaceDurabilityPeers(peers.map(\.deviceID))
         if let replication = currentReplicationGeneration {
             await replication.reconcile(peers)
@@ -523,6 +565,33 @@ extension HydrangeaNode {
     }
 }
 
+private func toWire(
+    _ advertisement: HydrangeaStorageAdvertisement
+) -> WireHydrangeaStoragePresence {
+    WireHydrangeaStoragePresence(
+        hydrangeaStorageMode: advertisement.role == .all ? .all : .optimize,
+        hydrangeaRemainingBudgetBytes: advertisement.advertisedRemainingBytes,
+        hydrangeaAcceptsNewPlacements: advertisement.acceptsNewPlacements,
+        hydrangeaAlwaysOn: advertisement.alwaysOn)
+}
+
+extension MeshPeer {
+    /// Storage presence is the conservative placement capability: peers without an advertisement
+    /// are ineligible, and only mirror-capable durability nodes produce one.
+    /// `MeshPeer` carries no `canMirrorHydrangea`/`alwaysOn` of its own, so presence of the storage
+    /// block is the only capability signal available here.
+    var hydrangeaPlacementAdvertisement: HydrangeaPlacementPeerAdvertisement {
+        let storage = hydrangeaStorage
+        return HydrangeaPlacementPeerAdvertisement(
+            deviceID: deviceID,
+            canMirrorHydrangea: storage != nil,
+            allCopies: storage?.hydrangeaStorageMode == .all,
+            alwaysOn: storage?.hydrangeaAlwaysOn ?? false,
+            acceptsNewPlacements: storage?.hydrangeaAcceptsNewPlacements ?? false,
+            advertisedRemainingBytes: storage?.hydrangeaRemainingBudgetBytes)
+    }
+}
+
 extension MeshPeer {
     init(_ presence: PeerClient.PeerPresence) {
         self.init(
@@ -535,11 +604,20 @@ extension MeshPeer {
             remotePeers: presence.remotePeers,
             sessions: presence.sessions,
             dashboard: presence.dashboard,
+            appFacets: presence.appFacets,
             canReceiveSessionTransfer: presence.canReceiveSessionTransfer,
             canAcknowledgeDispatch: presence.canAcknowledgeDispatch,
             canTransferOnRequest: presence.canTransferOnRequest,
             canStartChatDirect: presence.canStartChatDirect,
             canResolveProcessStall: presence.canResolveProcessStall,
+            canSkipToolCall: presence.canSkipToolCall,
+            canRevertSession: presence.canRevertSession,
+            canStopBackgroundWatches: presence.canStopBackgroundWatches,
+            canReleaseLocks: presence.canReleaseLocks,
+            canServeTreeApprovals: presence.canServeTreeApprovals,
+            canRouteAppMessages: presence.canRouteAppMessages,
+            canServeUnifiedProjection: presence.canServeUnifiedProjection,
+            hydrangeaStorage: presence.hydrangeaStorage,
             lastError: presence.lastError)
     }
 }

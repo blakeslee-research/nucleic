@@ -1325,6 +1325,42 @@ label with a prompt about different work. The prompt wording carries that last m
 and both say the check exists — a model that knows a mismatched label is refused spawns a new
 worker rather than relabeling to slip past it.
 
+### 11.7 Orchestra tree and unified-projection contract (2026-09-03)
+
+The lock holder remains the supervisor (§11.1), while the projection row remains the actual
+worker. The owner publishes each worker's generic `workerParentSessionID`, `workerRootSessionID`,
+`dependencyParentSessionID`, `worktreePath`, `createdAt`, `parentRef` and liveness plus
+Nucleic-owned Orchestra facets (HYDRANGEA_SDK_DESIGN §10). A viewer derives the supervisor tree
+from the **worker** parent/root and groups it from facets; it never infers lineage from lock
+ownership, a transcript tool name, or an effort sentinel.
+
+The two ancestries are separate wire fields because they are separate graphs in the model:
+`Session.parentSessionID` is the worktree/lock parent this document's §3.2 and §5 cascade operate
+on, while `spawnedBySessionID`/`rootSpawnedBySessionID` are Orchestra spawn ancestry
+(`Sources/NucleicCore/Session.swift:70–87`). A worker created directly under a supervisor commonly
+has no worktree parent while naming that supervisor as its spawn parent
+(`Sources/NucleicCore/AppStore.swift:11379–11395`). `dependencyParentSessionID` therefore carries
+the §5 lineage and feeds only the dependency-tree and lock views; it is never merged into the
+Workers tree, and the existing `parentSessionID` name is not reused for spawn ancestry at any
+layer.
+
+Lock state projected for a worker is resolved through the supervisor-held ledger entry but keyed
+back to the worker row that is waiting/running. `sessionsWaitingForAccess` and
+`deadlockedSessions` are mesh-wide derivations of the existing lock-ledger fold, not the viewer's
+local `LockManager` sets (`Sources/NucleicCore/AppStore.swift:10451–10487`). Thus a remote
+supervisor's Workers panel and composer surface see the same contention/deadlock state as a local
+one without changing who owns or may release a lock.
+
+`ClientMsg.releaseLocks(sessionID)` is the generic control-scope intent for the session's effective
+holder scope and is gated by `canReleaseLocks`. The owner resolves worker → supervisor holder and
+performs the existing mediated release/fence; the viewer never supplies paths or releases a local
+look-alike. Descendant approval carriage similarly keeps `ApprovalRequest.sessionID` equal to the
+worker, so answering from a supervisor projection reaches the correct blocked worker.
+
+Older hosts without `canServeUnifiedProjection` contribute no tree or lock rows. This is a render
+compatibility gate only: it does not change the lock authority, supervisor-held scope, release
+fence, or worker write enforcement specified above.
+
 ---
 
 ## 12. Rollout / phasing

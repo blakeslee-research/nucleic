@@ -257,6 +257,13 @@ public struct HydrangeaHealthSummary: Codable, Sendable, Equatable {
     public let emptyProjectCount: Int
     public let projectCount: Int
     public let shardCount: Int
+    public let overCap: Bool
+    public let diskCapDeclinedProjectCount: Int
+    /// Measured free space is under the low-water mark in the Optimized role.
+    public let diskPressure: Bool
+    /// The eviction history could not be read, so this device cannot answer "was this project
+    /// evicted here?" and snapshot capture is running on the degraded presence probe.
+    public let evictionHistoryUnreadable: Bool
 
     public init(
         meshState: HydrangeaServerState,
@@ -272,7 +279,11 @@ public struct HydrangeaHealthSummary: Codable, Sendable, Equatable {
         isStoreEmpty: Bool,
         emptyProjectCount: Int,
         projectCount: Int,
-        shardCount: Int
+        shardCount: Int,
+        overCap: Bool = false,
+        diskCapDeclinedProjectCount: Int = 0,
+        diskPressure: Bool = false,
+        evictionHistoryUnreadable: Bool = false
     ) {
         self.meshState = meshState
         self.activeTransports = activeTransports
@@ -288,13 +299,18 @@ public struct HydrangeaHealthSummary: Codable, Sendable, Equatable {
         self.emptyProjectCount = emptyProjectCount
         self.projectCount = projectCount
         self.shardCount = shardCount
+        self.overCap = overCap
+        self.diskCapDeclinedProjectCount = diskCapDeclinedProjectCount
+        self.diskPressure = diskPressure
+        self.evictionHistoryUnreadable = evictionHistoryUnreadable
     }
 
     private enum CodingKeys: String, CodingKey {
         case meshState, activeTransports, connectedPeerCount, totalPeerCount
         case connectedControllerCount, pairedDeviceCount, blockedProjectCount
         case missingKeyProjectCount, quarantinedItemCount, storeAvailable, isStoreEmpty
-        case emptyProjectCount, projectCount, shardCount
+        case emptyProjectCount, projectCount, shardCount, overCap, diskCapDeclinedProjectCount
+        case diskPressure, evictionHistoryUnreadable
     }
 
     public init(from decoder: Decoder) throws {
@@ -317,7 +333,13 @@ public struct HydrangeaHealthSummary: Codable, Sendable, Equatable {
             isStoreEmpty: try container.decode(Bool.self, forKey: .isStoreEmpty),
             emptyProjectCount: try container.decode(Int.self, forKey: .emptyProjectCount),
             projectCount: try container.decode(Int.self, forKey: .projectCount),
-            shardCount: try container.decode(Int.self, forKey: .shardCount))
+            shardCount: try container.decode(Int.self, forKey: .shardCount),
+            overCap: try container.decodeIfPresent(Bool.self, forKey: .overCap) ?? false,
+            diskCapDeclinedProjectCount: try container.decodeIfPresent(
+                Int.self, forKey: .diskCapDeclinedProjectCount) ?? 0,
+            diskPressure: try container.decodeIfPresent(Bool.self, forKey: .diskPressure) ?? false,
+            evictionHistoryUnreadable: try container.decodeIfPresent(
+                Bool.self, forKey: .evictionHistoryUnreadable) ?? false)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -338,6 +360,10 @@ public struct HydrangeaHealthSummary: Codable, Sendable, Equatable {
         try container.encode(emptyProjectCount, forKey: .emptyProjectCount)
         try container.encode(projectCount, forKey: .projectCount)
         try container.encode(shardCount, forKey: .shardCount)
+        try container.encode(overCap, forKey: .overCap)
+        try container.encode(diskCapDeclinedProjectCount, forKey: .diskCapDeclinedProjectCount)
+        try container.encode(diskPressure, forKey: .diskPressure)
+        try container.encode(evictionHistoryUnreadable, forKey: .evictionHistoryUnreadable)
     }
 }
 
@@ -385,25 +411,130 @@ public enum HydrangeaDurabilityState: String, Codable, Sendable, Equatable {
     case running
 }
 
+public struct HydrangeaStorageDiagnostics: Codable, Sendable, Equatable {
+    public let role: HydrangeaStorageRole?
+    public let bytesUsed: UInt64
+    public let bytesCountedAgainstCap: UInt64
+    public let capBytes: UInt64?
+    public let overCap: Bool
+    public let declinedProjectCount: Int
+    public let evictionCandidateCount: Int
+    public let unreadableLedgerCount: Int
+    /// Measured free space is under the low-water mark in the Optimized role. Reported separately
+    /// from `overCap` because the two have different causes and different remedies.
+    public let diskPressure: Bool
+    /// The eviction history could not be read. Snapshot capture falls back to a per-project
+    /// presence probe while this is true, so it is an operator-visible degraded state rather than
+    /// an internal detail.
+    public let evictionHistoryUnreadable: Bool
+    /// Prepared evictions crash recovery put back at install time.
+    public let recoveredEvictions: Int
+    /// Prepared evictions recovery could neither restore nor finalize. Those projects still have
+    /// their serving gate on, so a non-zero count is a state an operator has to see.
+    public let unresolvedEvictions: Int
+
+    public init(
+        role: HydrangeaStorageRole?, bytesUsed: UInt64, bytesCountedAgainstCap: UInt64,
+        capBytes: UInt64?, overCap: Bool, declinedProjectCount: Int,
+        evictionCandidateCount: Int, unreadableLedgerCount: Int,
+        diskPressure: Bool = false,
+        evictionHistoryUnreadable: Bool = false,
+        recoveredEvictions: Int = 0,
+        unresolvedEvictions: Int = 0
+    ) {
+        self.role = role
+        self.bytesUsed = bytesUsed
+        self.bytesCountedAgainstCap = bytesCountedAgainstCap
+        self.capBytes = capBytes
+        self.overCap = overCap
+        self.declinedProjectCount = declinedProjectCount
+        self.evictionCandidateCount = evictionCandidateCount
+        self.unreadableLedgerCount = unreadableLedgerCount
+        self.diskPressure = diskPressure
+        self.evictionHistoryUnreadable = evictionHistoryUnreadable
+        self.recoveredEvictions = recoveredEvictions
+        self.unresolvedEvictions = unresolvedEvictions
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case role, bytesUsed, bytesCountedAgainstCap, capBytes, overCap, declinedProjectCount
+        case evictionCandidateCount, unreadableLedgerCount, diskPressure, evictionHistoryUnreadable
+        case recoveredEvictions, unresolvedEvictions
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            role: try container.decodeIfPresent(HydrangeaStorageRole.self, forKey: .role),
+            bytesUsed: try container.decode(UInt64.self, forKey: .bytesUsed),
+            bytesCountedAgainstCap: try container.decode(
+                UInt64.self, forKey: .bytesCountedAgainstCap),
+            capBytes: try container.decodeIfPresent(UInt64.self, forKey: .capBytes),
+            overCap: try container.decode(Bool.self, forKey: .overCap),
+            declinedProjectCount: try container.decode(Int.self, forKey: .declinedProjectCount),
+            evictionCandidateCount: try container.decode(
+                Int.self, forKey: .evictionCandidateCount),
+            unreadableLedgerCount: try container.decode(Int.self, forKey: .unreadableLedgerCount),
+            diskPressure: try container.decodeIfPresent(Bool.self, forKey: .diskPressure) ?? false,
+            evictionHistoryUnreadable: try container.decodeIfPresent(
+                Bool.self, forKey: .evictionHistoryUnreadable) ?? false,
+            recoveredEvictions: try container.decodeIfPresent(
+                Int.self, forKey: .recoveredEvictions) ?? 0,
+            unresolvedEvictions: try container.decodeIfPresent(
+                Int.self, forKey: .unresolvedEvictions) ?? 0)
+    }
+}
+
 public struct HydrangeaDurabilityDiagnostics: Codable, Sendable, Equatable {
     public let state: HydrangeaDurabilityState
     public let producerGenerationID: UInt64?
     public let replicationGenerationID: UInt64?
     public let lastTickAt: Date?
     public let lastError: HydrangeaNodeFailure?
+    public let storage: HydrangeaStorageDiagnostics?
 
     public init(
         state: HydrangeaDurabilityState,
         producerGenerationID: UInt64? = nil,
         replicationGenerationID: UInt64? = nil,
         lastTickAt: Date? = nil,
-        lastError: HydrangeaNodeFailure? = nil
+        lastError: HydrangeaNodeFailure? = nil,
+        storage: HydrangeaStorageDiagnostics? = nil
     ) {
         self.state = state
         self.producerGenerationID = producerGenerationID
         self.replicationGenerationID = replicationGenerationID
         self.lastTickAt = lastTickAt
         self.lastError = lastError
+        self.storage = storage
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case state, producerGenerationID, replicationGenerationID, lastTickAt, lastError, storage
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            state: try container.decode(HydrangeaDurabilityState.self, forKey: .state),
+            producerGenerationID: try container.decodeIfPresent(
+                UInt64.self, forKey: .producerGenerationID),
+            replicationGenerationID: try container.decodeIfPresent(
+                UInt64.self, forKey: .replicationGenerationID),
+            lastTickAt: try container.decodeIfPresent(Date.self, forKey: .lastTickAt),
+            lastError: try container.decodeIfPresent(HydrangeaNodeFailure.self, forKey: .lastError),
+            storage: try container.decodeIfPresent(
+                HydrangeaStorageDiagnostics.self, forKey: .storage))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(state, forKey: .state)
+        try container.encodeIfPresent(producerGenerationID, forKey: .producerGenerationID)
+        try container.encodeIfPresent(replicationGenerationID, forKey: .replicationGenerationID)
+        try container.encodeIfPresent(lastTickAt, forKey: .lastTickAt)
+        try container.encodeIfPresent(lastError, forKey: .lastError)
+        try container.encodeIfPresent(storage, forKey: .storage)
     }
 }
 
@@ -1308,7 +1439,11 @@ public actor HydrangeaDiagnostics {
             isStoreEmpty: store?.projects.isEmpty ?? false,
             emptyProjectCount: store?.projects.filter { $0.usage.shardCount == 0 }.count ?? 0,
             projectCount: store?.projects.count ?? 0,
-            shardCount: store?.totalShards ?? 0)
+            shardCount: store?.totalShards ?? 0,
+            overCap: store?.overCap ?? false,
+            diskCapDeclinedProjectCount: store?.declinedForCap.count ?? 0,
+            diskPressure: store?.diskPressure ?? false,
+            evictionHistoryUnreadable: store?.evictionHistoryUnreadable ?? false)
     }
 
     func replaceServerSnapshot(_ snapshot: HydrangeaServerDiagnostics) {

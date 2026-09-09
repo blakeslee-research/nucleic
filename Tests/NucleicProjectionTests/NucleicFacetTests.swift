@@ -1,0 +1,225 @@
+import Foundation
+import NucleicProjection
+import NucleicProtocol
+import Testing
+
+@Suite("Nucleic facets")
+struct NucleicFacetTests {
+    @Test("session facet round-trips all v1 fields")
+    func sessionRoundTrip() {
+        let facet = NucleicSessionFacet(
+            orchestra: true,
+            orchestraBatch: NucleicOrchestraBatchFacet(
+                id: "batch-1", name: "Implement", purpose: "parallel work"),
+            orchestraSequence: NucleicOrchestraSequenceFacet(
+                id: "sequence-1", name: "Ship", purpose: "ordered work", step: 2, count: 3,
+                dependsOnWorkerID: SessionID(rawValue: "worker-1")),
+            autoShip: true,
+            routedLevel: 4,
+            routedPurpose: "coding",
+            autoShipFailed: false,
+            autoShipConflict: true,
+            lastEventWasAutoship: true,
+            contextSwitchOffer: NucleicContextSwitchOfferFacet(
+                offerID: "offer-1", suggestedProjectID: ProjectID(rawValue: "project-2"),
+                suggestedProjectName: "Other", rationale: "better context"),
+            projectMisroute: NucleicProjectMisrouteFacet(
+                alertID: "alert-1", suggestedProjectID: ProjectID(rawValue: "project-3"),
+                suggestedProjectName: "Correct", rationale: "path match"),
+            autoshipPRSuggestion: NucleicAutoshipPRSuggestionFacet(
+                suggestionID: "suggestion-1", branch: "feature", title: "Ship feature"))
+
+        let map = NucleicFacetCodec.setting(facet, namespace: NucleicFacetNamespace.session)
+        let decoded: NucleicSessionFacet? = NucleicFacetCodec.decode(
+            from: map, namespace: NucleicFacetNamespace.session)
+            .value
+        #expect(decoded == facet)
+    }
+
+    @Test("project facet round-trips all v1 fields")
+    func projectRoundTrip() {
+        let facet = NucleicProjectFacet(
+            isNucleicControlled: true,
+            nvrsionActive: true,
+            nvrsionTrunk: NucleicNvrsionTrunkFacet(
+                branch: "nucleic/trunk", baseBranch: "main", hasPendingChanges: true,
+                integrationFailure: "conflict"),
+            knowledgeGraphAvailable: true,
+            buildRun: NucleicBuildRunFacet(buildAvailable: true, runAvailable: false),
+            autoShipBranch: "staging")
+
+        let map = NucleicFacetCodec.setting(facet, namespace: NucleicFacetNamespace.project)
+        let decoded: NucleicProjectFacet? = NucleicFacetCodec.decode(
+            from: map, namespace: NucleicFacetNamespace.project)
+            .value
+        #expect(decoded == facet)
+    }
+
+    @Test("nil optionals are omitted deterministically")
+    func nilOmission() {
+        let value = NucleicFacetCodec.encode(NucleicSessionFacet())
+        #expect(value?.canonicalString() == #"{"version":1}"#)
+    }
+
+    @Test("unknown keys and newer versions preserve known fields")
+    func forwardDecode() {
+        let map: [String: JSONValue] = [
+            NucleicFacetNamespace.session: [
+                "version": 9,
+                "orchestra": true,
+                "future": ["nested": "value"],
+            ]
+        ]
+        let decoded: NucleicSessionFacet? = NucleicFacetCodec.decode(
+            from: map, namespace: NucleicFacetNamespace.session)
+            .value
+        #expect(decoded?.version == 9)
+        #expect(decoded?.orchestra == true)
+        #expect(decoded?.autoShip == nil)
+    }
+
+    @Test("wrong optional types become unknown without rejecting the facet")
+    func malformedOptional() {
+        let map: [String: JSONValue] = [
+            NucleicFacetNamespace.session: [
+                "version": 1,
+                "autoShip": "not-a-bool",
+                "orchestraBatch": ["id": 7, "name": "bad"],
+            ]
+        ]
+        let decoded: NucleicSessionFacet? = NucleicFacetCodec.decode(
+            from: map, namespace: NucleicFacetNamespace.session)
+            .value
+        #expect(decoded != nil)
+        #expect(decoded?.autoShip == nil)
+        #expect(decoded?.orchestraBatch == nil)
+    }
+
+    @Test("missing or malformed required fields reject the facet without throwing")
+    func malformedRequired() {
+        let wrong: [String: JSONValue] = [
+            NucleicFacetNamespace.project: ["version": "one", "isNucleicControlled": true]
+        ]
+        let missing: [String: JSONValue] = [
+            NucleicFacetNamespace.project: ["isNucleicControlled": true]
+        ]
+        let wrongDecoded: (value: NucleicProjectFacet?, diagnostic: NucleicFacetDiagnostic?) =
+            NucleicFacetCodec.decode(
+                from: wrong, namespace: NucleicFacetNamespace.project,
+                hostID: "host", key: "project")
+        let missingDecoded: (value: NucleicProjectFacet?, diagnostic: NucleicFacetDiagnostic?) =
+            NucleicFacetCodec.decode(
+                from: missing, namespace: NucleicFacetNamespace.project,
+                hostID: "host", key: "project")
+        #expect(wrongDecoded.value == nil)
+        #expect(wrongDecoded.diagnostic == NucleicFacetDiagnostic(
+            hostID: "host", key: "project", namespace: NucleicFacetNamespace.project,
+            reason: .malformedPayload))
+        #expect(missingDecoded.value == nil)
+        #expect(missingDecoded.diagnostic?.reason == .malformedPayload)
+    }
+
+    @Test("codec preserves unrelated namespaces")
+    func mapSetting() {
+        let original: [String: JSONValue] = ["org.example.other": ["value": 3]]
+        let result = NucleicFacetCodec.setting(
+            NucleicSessionFacet(orchestra: false),
+            namespace: NucleicFacetNamespace.session,
+            in: original)
+        #expect(result["org.example.other"] == ["value": 3])
+        #expect(result[NucleicFacetNamespace.session] != nil)
+    }
+
+    @Test("strict access is facet-first and legacy fallback is explicit")
+    func legacySessionFallback() {
+        let legacy = makeSession(
+            effort: " Orchestra:Max ", routedLevel: 2, routedPurpose: "review", autoShip: true)
+        #expect(legacy.nucleicFacet == nil)
+        #expect(legacy.nucleicFacet(legacyFallback: true)?.orchestra == true)
+        #expect(legacy.nucleicFacet(legacyFallback: true)?.autoShip == true)
+        #expect(legacy.nucleicFacet(legacyFallback: true)?.routedLevel == 2)
+
+        let facets = NucleicFacetCodec.setting(
+            NucleicSessionFacet(orchestra: false, autoShip: false, routedLevel: 7),
+            namespace: NucleicFacetNamespace.session)
+        let modern = makeSession(
+            effort: "orchestra", routedLevel: 2, routedPurpose: "review", autoShip: true,
+            appFacets: facets)
+        #expect(modern.nucleicFacet(legacyFallback: true)?.orchestra == false)
+        #expect(modern.nucleicFacet(legacyFallback: true)?.autoShip == false)
+        #expect(modern.nucleicFacet(legacyFallback: true)?.routedLevel == 7)
+        #expect(modern.nucleicFacet(legacyFallback: true)?.routedPurpose == nil)
+
+        let malformed = makeSession(
+            effort: "orchestra", routedLevel: 2, routedPurpose: "review", autoShip: true,
+            appFacets: [NucleicFacetNamespace.session: ["version": "one"]])
+        #expect(malformed.nucleicFacet(legacyFallback: true) == nil)
+    }
+
+    @Test("project fallback reads legacy fields and prefers facet members")
+    func legacyProjectFallback() {
+        let legacy = WireProject(
+            id: ProjectID(rawValue: "project"), name: "Project", defaultBranch: "main",
+            sessionCount: 1, activeCount: 0, isNucleicControlled: true, nvrsionActive: true)
+        #expect(legacy.nucleicFacet == nil)
+        #expect(legacy.nucleicFacet(legacyFallback: true)?.isNucleicControlled == true)
+        #expect(legacy.nucleicFacet(legacyFallback: true)?.nvrsionActive == true)
+
+        let facets = NucleicFacetCodec.setting(
+            NucleicProjectFacet(isNucleicControlled: false, nvrsionActive: false),
+            namespace: NucleicFacetNamespace.project)
+        let modern = WireProject(
+            id: ProjectID(rawValue: "project"), name: "Project", defaultBranch: "main",
+            sessionCount: 1, activeCount: 0, isNucleicControlled: true, nvrsionActive: true,
+            appFacets: facets)
+        #expect(modern.nucleicFacet(legacyFallback: true)?.isNucleicControlled == false)
+        #expect(modern.nucleicFacet(legacyFallback: true)?.nvrsionActive == false)
+    }
+
+    @Test("partial build/run payload preserves each valid member independently")
+    func partialBuildRunPayload() {
+        let map: [String: JSONValue] = [
+            NucleicFacetNamespace.project: [
+                "version": 1,
+                "buildRun": ["buildAvailable": true],
+            ]
+        ]
+        let decoded: NucleicProjectFacet? = NucleicFacetCodec.decode(
+            from: map, namespace: NucleicFacetNamespace.project).value
+        #expect(decoded?.buildRun?.buildAvailable == true)
+        #expect(decoded?.buildRun?.runAvailable == nil)
+    }
+
+    @Test("host accessor decodes projection readiness facet")
+    func hostAccessor() {
+        let facets = NucleicFacetCodec.setting(
+            NucleicPeerFacet(), namespace: NucleicFacetNamespace.projection)
+        let host = HostInfo(hostID: "host", hostName: "Mac", appFacets: facets)
+        #expect(host.nucleicFacet == NucleicPeerFacet())
+    }
+
+    private func makeSession(
+        effort: String?,
+        routedLevel: Int?,
+        routedPurpose: String?,
+        autoShip: Bool,
+        appFacets: [String: JSONValue]? = nil
+    ) -> SessionSummary {
+        SessionSummary(
+            sessionID: SessionID(rawValue: "session"),
+            projectID: "project",
+            projectName: "Project",
+            backend: .codex,
+            status: .running,
+            title: "Chat",
+            branch: "feature",
+            lastSeq: 1,
+            diffStat: nil,
+            effort: effort,
+            routedLevel: routedLevel,
+            routedPurpose: routedPurpose,
+            autoShip: autoShip,
+            updatedAt: Date(timeIntervalSince1970: 0),
+            appFacets: appFacets)
+    }
+}

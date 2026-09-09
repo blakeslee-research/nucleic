@@ -2,6 +2,7 @@ import SwiftUI
 import AppKit
 import Combine
 import NucleicCore
+import NucleicProjection
 
 /// Sidebar (projects → sessions) + detail, the macOS information architecture
 /// from UX_MACOS.
@@ -690,6 +691,17 @@ struct RootView: View {
         // matching chats, and a project with no match at all drops out entirely.
         let query = SearchQuery(searchText)
         let searching = !query.isEmpty
+        // A paired Mac too old to serve the unified projection (§10.7): its chats are *not*
+        // silently missing from the tree — one row per blocked peer says why, and what to do
+        // about it. Hidden under a search, where the tree is a result list rather than the mesh.
+        if !searching {
+            ForEach(store.projectionUpdateRequired) { entry in
+                updateRequiredRow(entry)
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+            }
+        }
         ForEach(store.sessionsSidebarProjects, id: \.rowID) { project in
             // While the project's repo is relocating, lock the whole block: its
             // sessions gray out and stop responding to taps/swipes.
@@ -1351,6 +1363,26 @@ struct RootView: View {
             .environment(\.appPalette, project.map(palette(for:)) ?? palette)
     }
 
+    /// The projected row behind a sidebar summary, resolved by its origin-qualified key (design
+    /// §10): every sidebar summary is already folded from one of these, so this is a lookup back
+    /// to the single derivation rather than a second source. Nil only for a row the projection
+    /// hasn't folded yet (a chat inserted locally between two folds), where the summary's own
+    /// bridged copies stand in.
+    private func projectedRow(_ summary: SessionSummary) -> NucleicSessionRow? {
+        let key = NucleicProjectionSessionKey(
+            hostID: summary.hostID ?? store.projectionLocalHostID, sessionID: summary.id)
+        return store.projection.sessionRows.first { $0.id == key }
+    }
+
+    /// Whether the gold orchestra marker applies to this row. The *mode* comes from the
+    /// projection's explicit `orchestra` facet — a viewer never infers it from the effort
+    /// sentinel — and is still gated on the project being under Nucleic Control, the same gate
+    /// `AppStore.orchestraActive` applies to the legacy read this falls back to.
+    private func isOrchestraActive(_ summary: SessionSummary) -> Bool {
+        guard let row = projectedRow(summary) else { return store.orchestraActive(summary) }
+        return row.isOrchestra && store.projectSummary(summary.projectID)?.isNucleicControlled == true
+    }
+
     @ViewBuilder
     private func sessionRow(_ summary: SessionSummary, projectName: String? = nil) -> some View {
         // A moved-away tombstone (mesh P5) resolves its destination name live from the paired
@@ -1371,6 +1403,11 @@ struct RootView: View {
         let remoteHostName: String? = summary.hostID.map { hostID in
             store.pairedDevices.first { $0.deviceID == hostID }?.label ?? "another Mac"
         }
+        // The projected row behind this summary — one derivation for the marks below and for the
+        // "autoship needs attention" state the context menu offers to clear.
+        let projected = projectedRow(summary)
+        let alarmed = projected.map { $0.autoShipFailed == true || $0.autoShipConflict == true }
+            ?? (summary.autoShipFailed || summary.autoShipConflict)
         // The selection background lives inside SessionRow (not in
         // `.listRowBackground`) so it travels with the content when swiped —
         // a `.listRowBackground` is anchored to the cell and would stay fixed
@@ -1378,10 +1415,11 @@ struct RootView: View {
         // Selection is origin-qualified: after a move, the local tombstone and the live twin
         // mirrored from the new owner share a raw id — matching on id alone would paint both.
         return SessionRow(summary: summary,
+                   projected: projected,
                    isSelected: store.openSessionID == summary.id && store.openHostID == summary.hostID,
                    isWaitingForLock: store.sessionsWaitingForAccess.contains(summary.id),
                    projectName: projectName,
-                   isOrchestraActive: store.orchestraActive(summary),
+                   isOrchestraActive: isOrchestraActive(summary),
                    movedToName: movedToName, arrivedFromName: arrivedFromName,
                    remoteHostName: projectName == nil ? nil : remoteHostName)
             .contentShape(Rectangle())
@@ -1397,11 +1435,17 @@ struct RootView: View {
                     // alarm — the breathing amber pulse plus the warning triangle. Offer an explicit
                     // "Acknowledge" to quiet it without opening the chat. Opening already retires a
                     // *failure* marker, but a conflict marker persists until the work lands, so this
-                    // is the only by-hand way to dismiss that one. Local-only: the mesh wire has no
-                    // acknowledge verb (unlike "Mark Done", which now has one for phones).
-                    if summary.hostID == nil, summary.autoShipFailed || summary.autoShipConflict {
+                    // is the only by-hand way to dismiss that one. Offered whoever owns the chat:
+                    // the acknowledge is a product command routed to its owner (§10.11), so a
+                    // peer's alarm is quieted where the autoship state actually lives.
+                    if alarmed {
                         Button("Acknowledge", systemImage: "checkmark.shield") {
-                            Task { await store.acknowledgeAutoShipAlarm(summary) }
+                            let key = NucleicProjectionSessionKey(
+                                hostID: summary.hostID ?? store.projectionLocalHostID,
+                                sessionID: summary.id)
+                            Task {
+                                await store.ownerRouter.route(.acknowledgeAutoShipAlarm(session: key))
+                            }
                         }
                         Divider()
                     }
@@ -1513,6 +1557,24 @@ struct RootView: View {
             }
         }
     }
+
+    /// A paired Mac whose Nucleic is too old to serve the unified projection (§10.7). Its chats
+    /// can't be folded into this tree at all — so rather than leave a silent hole, the sidebar
+    /// names the Mac and says what unblocks it. Inert: nothing here can be fixed from this side.
+    @ViewBuilder
+    private func updateRequiredRow(_ entry: NucleicUpdateRequiredEntry) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "arrow.up.circle")
+                .font(.system(size: 9)).foregroundStyle(AppTheme.softText)
+                .frame(width: 8, height: 8)
+            Text("Update Nucleic on \(entry.hostLabel) to view its chats")
+                .font(.caption2).foregroundStyle(AppTheme.softText).lineLimit(2)
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 4).padding(.horizontal, 6)
+        .contentShape(Rectangle())
+        .accessibilityLabel("Update Nucleic on \(entry.hostLabel) to view its chats")
+    }
 }
 
 /// The sidebar's swipe surface: Favorite leading, Archive and Delete trailing.
@@ -1621,6 +1683,11 @@ struct SessionRow: View {
     @Environment(\.appPalette) private var palette
     @Environment(\.colorScheme) private var colorScheme
     let summary: SessionSummary
+    /// The projected row this summary was folded from (design §10), when the call site could
+    /// resolve one. The "needs you" wash, the unread mark and the autoship alarm read it, so a
+    /// peer's chat marks itself from exactly the state its owner published — the summary's own
+    /// bridged copies are only the fallback for a row the projection hasn't folded yet.
+    var projected: NucleicSessionRow? = nil
     var isSelected: Bool = false
     /// Whether a user-blocked session receives the sidebar's animated attention wash. Some
     /// embedded surfaces have their own lifecycle and status treatment.
@@ -1668,6 +1735,31 @@ struct SessionRow: View {
         isSelected && colorScheme == .dark ? .white : palette.accent
     }
 
+    /// Finished and not yet opened — the bolded title and the trailing dot.
+    private var isUnseenCompletion: Bool { projected?.unseenCompletion ?? summary.unseenCompletion }
+
+    /// Blocked on the user, its own request or one its workers raised — the breathing wash.
+    private var needsAttention: Bool { projected?.needsAttention ?? summary.needsAttention }
+
+    /// Autoship turned itself off after a hard error. An absent facet is *unknown*, which reads
+    /// here as "no alarm" — never as the legacy value from a summary the projection already folded.
+    private var autoShipFailed: Bool {
+        guard let projected else { return summary.autoShipFailed }
+        return projected.autoShipFailed == true
+    }
+
+    /// Autoship hit a merge conflict and stayed armed.
+    private var autoShipConflict: Bool {
+        guard let projected else { return summary.autoShipConflict }
+        return projected.autoShipConflict == true
+    }
+
+    /// The most recent autoship *succeeded* and nothing has happened since.
+    private var lastEventWasAutoship: Bool {
+        guard let projected else { return summary.lastEventWasAutoship }
+        return projected.lastEventWasAutoship == true
+    }
+
     var body: some View {
         HStack(spacing: 6) {
             if isWaitingForLock {
@@ -1689,7 +1781,7 @@ struct SessionRow: View {
                         // A completed chat the user hasn't opened reads as "unread" —
                         // emphasize its title alongside the trailing dot below.
                         .fontWeight(
-                            showsUnseenCompletion && summary.unseenCompletion ? .semibold : .regular)
+                            showsUnseenCompletion && isUnseenCompletion ? .semibold : .regular)
                     // A session that arrived from another Mac (mesh P5) carries a subtle inbound
                     // marker; the source name rides its tooltip so it doesn't crowd the row.
                     if let arrivedFromName {
@@ -1718,7 +1810,7 @@ struct SessionRow: View {
                         Text("Moved to \(movedToName)")
                             .font(.caption2).foregroundStyle(AppTheme.softText).lineLimit(1)
                     } else {
-                        Text(statusLabel ?? summary.statusLabel)
+                        Text(statusLabel ?? projected?.statusLabel ?? summary.statusLabel)
                             .font(.caption2).foregroundStyle(AppTheme.softText)
                     }
                     if movedToName == nil, let foldedHost = summary.foldedHostLabel {
@@ -1745,8 +1837,8 @@ struct SessionRow: View {
                             .foregroundStyle(AppTheme.orchestra)
                             .accessibilityLabel("Orchestra")
                     }
-                    if movedToName == nil, !summary.autoShipFailed && !summary.autoShipConflict
-                        && summary.lastEventWasAutoship {
+                    if movedToName == nil, !autoShipFailed && !autoShipConflict
+                        && lastEventWasAutoship {
                         // The most recent autoship here *succeeded* (the branch shipped)
                         // and nothing's happened since — a glanceable marker, sat directly
                         // beside the Auto bolt. Cleared once a new turn lands, or by a
@@ -1761,7 +1853,7 @@ struct SessionRow: View {
                 }
             }
             Spacer()
-            if movedToName == nil, summary.autoShipFailed || summary.autoShipConflict {
+            if movedToName == nil, autoShipFailed || autoShipConflict {
                 // Autoship needs attention — either it hit a hard error and turned itself off
                 // (`autoShipFailed`), or it hit a merge conflict but stayed ARMED
                 // (`autoShipConflict`). Same glanceable icon; the label distinguishes them. A
@@ -1771,11 +1863,11 @@ struct SessionRow: View {
                 // Takes precedence over the shipped marker, which is suppressed while it's up.
                 Image(systemName: "exclamationmark.triangle.fill").font(.caption2)
                     .foregroundStyle(palette.attention)
-                    .accessibilityLabel(summary.autoShipFailed
+                    .accessibilityLabel(autoShipFailed
                         ? "Autoship failed — turned off"
                         : "Autoship conflict — needs attention, still armed")
             }
-            if summary.blockingApprovalCount > 0 {
+            if (projected?.blockingApprovalCount ?? summary.blockingApprovalCount) > 0 {
                 // Its own pending requests *and* any its Orchestra workers raised — those are
                 // answered in this chat's composer, and the worker has no row of its own.
                 Image(systemName: "pause.circle.fill").foregroundStyle(palette.attention)
@@ -1784,7 +1876,7 @@ struct SessionRow: View {
                 Text("+\(diff.added) −\(diff.removed)")
                     .font(.caption2.monospaced()).foregroundStyle(AppTheme.softText)
             }
-            if movedToName == nil, showsUnseenCompletion, summary.unseenCompletion {
+            if movedToName == nil, showsUnseenCompletion, isUnseenCompletion {
                 // Unread dot: the chat finished its work and the user hasn't opened it
                 // yet. Cleared the moment they do. It keeps the semantic accent on the soft
                 // light selection and switches to white on the deeper dark selection (the row
@@ -1817,9 +1909,9 @@ struct SessionRow: View {
                                          style: .continuous)
                             .fill(AppTheme.selection)
                     }
-                    if showsAttention && summary.needsAttention {
+                    if showsAttention && needsAttention {
                         AttentionPulseFill()
-                    } else if showsUnseenCompletion, summary.unseenCompletion {
+                    } else if showsUnseenCompletion, isUnseenCompletion {
                         UnseenCompletionFill()
                     }
                 }

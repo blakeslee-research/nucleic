@@ -163,6 +163,11 @@ import Testing
     private static let approvalID = ApprovalID(rawValue: "approval-1")
     private static let uuid = UUID(uuidString: "01234567-89AB-CDEF-0123-456789ABCDEF")!
     private static let bytes = Data([0x00, 0x7f, 0x80, 0xff])
+    private static let hydrangeaStorage = WireHydrangeaStoragePresence(
+        hydrangeaStorageMode: .optimize,
+        hydrangeaRemainingBudgetBytes: 805_306_368,
+        hydrangeaAcceptsNewPlacements: true,
+        hydrangeaAlwaysOn: false)
 
     private static let summary = SessionSummary(
         sessionID: sid, projectID: pid.rawValue, projectName: "Project", backend: .claudeCode,
@@ -250,9 +255,9 @@ import Testing
             protocolVersion: protocolVersion,
             deviceID: "device-1", deviceLabel: "Windows PC", scopeClaim: .control,
             channel: .canary, deviceKind: "windows",
-            clientCaps: protocolVersion >= HydrangeaWireDialect.v2.rawValue
-                ? WireClientCapabilities(canMirrorHydrangea: true, alwaysOn: true)
-                : nil,
+            clientCaps: WireClientCapabilities(
+                canMirrorHydrangea: true, alwaysOn: true,
+                hydrangeaStorage: hydrangeaStorage),
             addresses: PeerAddresses(lanHint: "127.0.0.1:51900", updatedAt: date))),
         .listSessions,
         .listDashboard,
@@ -263,6 +268,10 @@ import Testing
             .text("continue"), .attachment(WireAttachment(filename: "bytes.bin", data: bytes)),
         ])),
         .interrupt(sid),
+        .skipToolCall(sid, toolCallID: "tool-1"),
+        .revert(sid, toSeq: 4),
+        .stopBackgroundWatches(sid),
+        .releaseLocks(sid),
         .ping,
         .startChat(StartChatRequest(
             projectID: pid, message: "start", model: "claude-sonnet", effort: "high",
@@ -342,13 +351,18 @@ import Testing
         .agentLoginCallback(WireAgentLoginCallback(
             requestID: "request-1", code: "code", state: "state")),
         .agentLoginCancel("request-1"),
+        .appRequest(namespace: "com.example.command", body: [
+            "requestID": "request-1", "unknown": ["nested": true],
+        ]),
     ] }
 
     private static func hostMessages(protocolVersion: Int) -> [HostMsg] { [
         .welcome(Welcome(
             protocolVersion: protocolVersion,
             grantedScope: .control, host: HostInfo(hostID: "host-1", hostName: "Windows PC"),
-            capabilities: WireCapabilities(canModifyToolInput: true, allowAlwaysScopes: [.session]),
+            capabilities: WireCapabilities(
+                canModifyToolInput: true, allowAlwaysScopes: [.session],
+                hydrangeaStorage: hydrangeaStorage),
             channel: .canary, addresses: PeerAddresses(lanHint: "127.0.0.1:51900"),
             hostKind: "windows", settings: SyncedSettings(resolveApprovalsViaCloud: true))),
         .sessionList([summary]),
@@ -392,6 +406,7 @@ import Testing
             requestID: "request-1", sessionID: sid, reason: .notHeld)),
         .hydrangeaHeads(HydrangeaHeadsReply(requestID: "request-1", heads: [hydrangeaHead])),
         .hydrangeaHeadAdvanced(hydrangeaHead),
+        .hydrangeaStorageChanged(hydrangeaStorage),
         .hydrangeaManifestData(hydrangeaBlob),
         .hydrangeaManifestUnavailable(hydrangeaUnavailable),
         .hydrangeaShardData(hydrangeaBlob),
@@ -435,6 +450,9 @@ import Testing
         .agentAuthStatus([WireProviderAuthStatus(
             provider: .codex, name: "Codex", installed: true, authenticated: true,
             method: "oauth", accountLabel: "user@example.com", canBrokerLogin: true)]),
+        .appEvent(namespace: "com.example.command", body: [
+            "requestID": "request-1", "type": "completed",
+        ]),
         .error(WireError(code: .backpressure, message: "busy", sessionID: sid)),
         .pong,
     ] }

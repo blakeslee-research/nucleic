@@ -1,4 +1,6 @@
 import Foundation
+import HydrangeaProjectionStore
+import NucleicProjection
 import NucleicTailnet
 import Observation
 
@@ -764,10 +766,17 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // Tear down any open *remote* session subscription (mesh session sync): stop consuming
             // the peer's stream and unsubscribe on it. `openHostID` resets to local; a remote open
             // re-sets it right after assigning `openSessionID` (see `openRemoteSession`).
-            if openHostID != nil {
+            if let closingHost = openHostID {
                 remoteSessionTask?.cancel()
                 remoteSessionTask = nil
                 Task { [weak self] in await self?.hydrangeaNodeClientLease?.closeRemoteSession() }
+                // The subscription's approval bucket is scoped to that subscription: dropping it
+                // keeps a stale card from outliving the stream that fed it (design §10.5).
+                if let closing = oldValue {
+                    Task { @MainActor [weak self] in
+                        await self?.projectionCloseRemoteSubscription(closing, on: closingHost)
+                    }
+                }
             }
             openHostID = nil
             // The display throttle belongs to the chat that was open when it was armed. A
@@ -826,6 +835,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                     await self?.streamRemoteSession(id, on: remote.deviceID)
                 }
             }
+            // Point the projection's content store at whatever is open now (design §10.8.1): exactly
+            // one key is open at a time, and the one left behind is closed so nobody keeps paying
+            // to fold a transcript that isn't on screen. Local and remote differ only in which
+            // host id the key carries — the fold below reads both the same way.
+            projectionRetargetOpenContent()
             openContextSwitchOffer = openHostID == nil
                 ? openSessionID.flatMap { contextSwitchOffers[$0] } : nil
             openProjectMisroute = openHostID == nil
@@ -1381,6 +1395,14 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     private let worktrees: any WorktreeManaging
     private let backendFactory: BackendFactory
     private let transcriptsDir: URL
+    /// Where each relocatable root resolved to at launch, and — via ``ResolvedStorageLocations``'s
+    /// `dataRoot` — where the roots that never move still live.
+    ///
+    /// Held rather than re-derived because the two used to be the same question: every path below
+    /// was spelled `transcriptsDir.deletingLastPathComponent()`, which silently assumed chat
+    /// storage is a child of the data root. It no longer is once the user moves chats to another
+    /// drive, so the assumption had to become an explicit value.
+    public nonisolated let storageLocations: ResolvedStorageLocations
     private let now: @Sendable () -> Date
     /// Shared sandbox orchestrator (nil in tests / non-sandbox builds). Same instance the
     /// backend factory hands to each `ClaudeCodeBackend`, so lifecycle stays consistent.
@@ -1448,11 +1470,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// per-session scratch dir instead of a project worktree; there's no branch, worktree, or ship.
     public static let ephemeralProjectID = ProjectID(rawValue: "nucleic.ephemeral")
 
-    /// Base directory for per-session ephemeral scratch workspaces: `<support>/scratch` (a sibling
-    /// of the owned `sessions/` transcript tree). Each ephemeral chat gets its own git-init'd
-    /// subdirectory `<base>/<sessionID>` so concurrent scratch chats never collide.
+    /// Base directory for per-session ephemeral scratch workspaces: `<support>/scratch`. Each
+    /// ephemeral chat gets its own git-init'd subdirectory `<base>/<sessionID>` so concurrent
+    /// scratch chats never collide.
+    ///
+    /// Anchored to the canonical data root rather than to `transcriptsDir`'s parent: a user who
+    /// moves chat storage to an external drive is moving their transcripts, not the working
+    /// directories of live scratch chats, which stay on the fast local disk.
     var ephemeralScratchBase: URL {
-        transcriptsDir.deletingLastPathComponent().appendingPathComponent("scratch", isDirectory: true)
+        storageLocations.dataRoot.appendingPathComponent("scratch", isDirectory: true)
     }
 
     /// The in-memory record backing ephemeral chats. Never persisted and never added to
@@ -1471,14 +1497,16 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// discard-on-close decision — a truly-ephemeral chat is absent from it.
     private var ephemeralPersistedSessions: Set<SessionID> = []
 
-    /// On-disk cache of transcripts synced from other devices (full-transcript mesh sync), a
-    /// sibling of the owned `sessions/` tree. Lets this Mac serve and instantly open a peer's
-    /// *full* history rather than a 200-event tail. Lazily created from `transcriptsDir`;
-    /// `@ObservationIgnored` because it's an actor handle, not observable UI state (and `@Observable`
-    /// forbids a plain `lazy var`).
+    /// On-disk cache of transcripts synced from other devices (full-transcript mesh sync). Lets
+    /// this Mac serve and instantly open a peer's *full* history rather than a 200-event tail.
+    /// Lazily created; `@ObservationIgnored` because it's an actor handle, not observable UI state
+    /// (and `@Observable` forbids a plain `lazy var`).
+    ///
+    /// Kept at the canonical data root: this is a regenerable cache of *other* devices' chats, and
+    /// moving chat storage to an external drive shouldn't take the mesh's read cache offline with
+    /// the drive.
     @ObservationIgnored lazy var mirrorStore = TranscriptMirrorStore(
-        root: transcriptsDir.deletingLastPathComponent()
-            .appendingPathComponent("mirrors", isDirectory: true))
+        root: storageLocations.dataRoot.appendingPathComponent("mirrors", isDirectory: true))
 
     /// Keeps transcript mirrors caught up with the mesh (full-transcript mesh sync). Created when
     /// the peer client starts; nil while the sync server is down. Driven by peer presence updates
@@ -1776,6 +1804,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     let hydrangeaOwnerDeviceIDProvider = HydrangeaOwnerDeviceIDProvider()
     @ObservationIgnored var hydrangeaNode: HydrangeaNode?
     @ObservationIgnored var hydrangeaNodeEventsTask: Task<Void, Never>?
+    // Phase 3 consumes this; Layer 1 retains opaque bodies by authenticated source + namespace,
+    // bounded per (device, namespace) and per device so a talkative peer can't grow this store.
+    public internal(set) var hydrangeaAppMessageInbox = HydrangeaAppMessageInbox()
     @ObservationIgnored var hydrangeaSettingsNodeStore: HydrangeaSettingsNodeStore?
     /// The app projection of the verified node document. SwiftUI consumers observe this value;
     /// legacy defaults are rollback media only and never update UI directly.
@@ -1786,6 +1817,23 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         (@MainActor (HydrangeaSettingsSnapshot) -> Void)?
     @ObservationIgnored var hydrangeaDurabilityPort:
         HydrangeaNodeDurabilityPort?
+    public enum HydrangeaSessionRebuildState: Sendable, Equatable {
+        case rebuilding
+        case restored
+        case needsDirectLink(HydrangeaDirectLinkRequirement)
+        case nothingToRestore
+        case cancelled
+        case failed(String)
+    }
+    /// Live per-session back-fill progress for the restore UI.
+    public private(set) var hydrangeaRebuildProgress:
+        [String: HydrangeaBackfillProgress] = [:]
+    /// Terminal or actionable state per session; `.needsDirectLink` keeps the checkout absent.
+    public private(set) var hydrangeaRebuildState:
+        [String: HydrangeaSessionRebuildState] = [:]
+    @ObservationIgnored private var hydrangeaRebuildTasks:
+        [String: Task<HydrangeaRestoreOutcome?, Never>] = [:]
+    @ObservationIgnored private var hydrangeaRebuildGenerations: [String: UUID] = [:]
     @ObservationIgnored var hydrangeaDurabilityDiagnostics =
         HydrangeaDurabilityDiagnostics(state: .off)
     /// The restricted client surface handed to the app by the committed generation. The node
@@ -1973,6 +2021,80 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             refreshSidebarProjectOrder()
         }
     }
+    // MARK: - Unified projection (SDK design §10) — viewer-side stores
+    //
+    // Every host the app renders — this Mac included — is *connected* to one schema-blind row
+    // store under its real host id and folded by one product fold. Local is a loopback transport
+    // choice, not a nullable ownership state, so the local rows travel the same DTO pipeline a
+    // peer's do (see `AppStore+Projection.swift`).
+
+    /// L1: the schema-blind row store every host (local loopback and peers alike) writes into.
+    @ObservationIgnored public let projectionStore = HydrangeaProjectionStore()
+    /// L1: the schema-blind transcript store the open chat's content is folded from.
+    @ObservationIgnored public let projectionContentStore = HydrangeaSessionContentStore()
+    /// L2: the product fold, with its incremental content cache.
+    @ObservationIgnored let projectionEngine = NucleicProjectionEngine()
+    /// Viewer-only state the wire never carries (unseen dot, keywords, answered approvals).
+    @ObservationIgnored var projectionOverlays = NucleicViewerOverlayStore()
+    /// The live connection generation per host; every store mutation must carry the current one.
+    @ObservationIgnored var projectionConnections: [String: HydrangeaProjectionConnectionID] = [:]
+    /// The id the loopback is currently connected under. This Mac's own id is not knowable at
+    /// launch — `syncHostID` is stamped by `startSyncServer` and the Hydrangea identity is
+    /// verified off disk — so the first connection can be made under the display-name fallback
+    /// and the real key hash arrive moments later. When it does the loopback rebinds rather than
+    /// stranding every row on an id nothing addresses again.
+    @ObservationIgnored var projectionConnectedLocalHostID: String?
+    /// The in-flight rebind, so a burst of applies during one waits rather than each starting its
+    /// own connection (a second generation would clear the payload the first just seeded).
+    @ObservationIgnored var projectionLocalRebindTask: Task<Void, Never>?
+    /// Only the matching rebind may clear the task/publication hold after an await.
+    @ObservationIgnored var projectionLocalRebindToken: UUID?
+    @ObservationIgnored var projectionRebindPublicationToken: UUID?
+    @ObservationIgnored var projectionObserverTask: Task<Void, Never>?
+    @ObservationIgnored var projectionContentObserverTask: Task<Void, Never>?
+    @ObservationIgnored var projectionFoldScheduled = false
+    @ObservationIgnored var projectionFoldDeferred = false
+    /// FIFO tail and monotonically increasing sequence for local loopback application.
+    @ObservationIgnored var projectionLocalApplicationTask: Task<Void, Never>?
+    @ObservationIgnored var projectionLocalApplicationSequence: UInt64 = 0
+    @ObservationIgnored var projectionLocalAppliedSequence: UInt64 = 0
+    /// The last content-store sequence seen. A jump of more than one means the buffer dropped
+    /// events and the open key must be reconciled from `snapshot()`.
+    @ObservationIgnored var projectionContentSequence: UInt64 = 0
+    /// Test seam: when set, the owner router sends peer traffic here instead of the node lease.
+    @ObservationIgnored var projectionPeerCommandSender: ((ClientMsg, String) async -> Bool)?
+    /// Test seam: the same, for destination-addressed app requests (§10.11).
+    @ObservationIgnored var projectionAppRequestSender: ((NucleicAppRequest, String) async -> Bool)?
+    @ObservationIgnored let projectionAppRequestCorrelator = NucleicAppRequestCorrelator()
+    @ObservationIgnored var projectionAppRequestTimeout: Duration = .seconds(30)
+    /// Client generation last bound into each peer's projection connection.
+    @ObservationIgnored var projectionPeerTransportGenerations: [String: UInt64] = [:]
+    /// Coalesced refreshes requested by uncorrelated `projectionInvalidated` events.
+    @ObservationIgnored var projectionInvalidationRefreshTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored var projectionInvalidationRefreshTokens: [String: UUID] = [:]
+    /// Whether the loopback has folded at least once. Until it has, the projection-backed
+    /// accessors answer from the local records they always did, so the first frame after launch
+    /// is not an empty sidebar (see `AppStore+Projection.swift`).
+    @ObservationIgnored var projectionLocalReady = false
+    /// The last wire summary this Mac published per session — the DTO the content store needs to
+    /// *open* a local transcript key, captured off the same broadcast the peers receive.
+    @ObservationIgnored var projectionLocalWireSummaries: [SessionID: WireSessionSummary] = [:]
+    /// The transcript key currently open in the content store, so switching chats closes the old.
+    @ObservationIgnored var projectionOpenContentKey: HydrangeaSessionContentKey?
+    /// Peer-owned sessions parked in, or deadlocked by, a mesh lock queue. Folded from the same
+    /// ledger `lockQueueSnapshot` reads and unioned into the two published sets, so a peer's
+    /// blocked chat shows its waiting indicator here too.
+    @ObservationIgnored var projectionMeshLockWaiters: Set<SessionID> = []
+    @ObservationIgnored var projectionMeshDeadlocks: Set<SessionID> = []
+
+    /// L2: the whole viewer surface — every host's projects, session rows, worker trees,
+    /// approvals and update-required entries. Written only by `projectionPublish()`.
+    public internal(set) var projection: NucleicProjection = .empty(localHostID: "")
+
+    /// The open chat's folded transcript, or `nil` when nothing is open. Fed incrementally from
+    /// the content store for local and remote chats alike.
+    public internal(set) var openContent: NucleicSessionContentProjection?
+
     /// The Hydrangea mesh diagnostics event log (MeshDiagnostics.swift): a capped in-memory ring
     /// of structural mesh events (peer churn, presence folds, dispatch/rebalance decisions,
     /// transfer phases) the Hydrangea Mesh Viewer window renders live. Fed by `meshDiag` at the
@@ -2181,6 +2303,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// that must resolve remote projects identically to local ones.
     public func projectSummary(_ id: ProjectID) -> ProjectSummary? {
         if let local = projectsByID[id] { return ProjectSummary(local) }
+        // Unified projection (design §10): the mesh half comes from the one project fold, which
+        // already hard-blocks a peer too old to serve it. The walk below is the fallback.
+        if let projected = projectionProjectSummary(id) { return projected }
         for peer in meshPeers where peer.connected {
             let label = peer.label.isEmpty ? "another Mac" : peer.label
             if let wire = peer.dashboard?.projects.first(where: { $0.id == id }) {
@@ -2272,11 +2397,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     public private(set) var pendingArrivedTransfers: [ArrivedTransferPrompt] = []
     /// Sessions currently blocked in the `LockManager` queue, so the UI can show a "waiting"
     /// indicator on the blocked chat (LOCKING §4). Driven by `arbitrate` + `reconcileLocks`.
-    public private(set) var sessionsWaitingForAccess: Set<SessionID> = []
+    /// Folded mesh-wide in `AppStore+Projection.swift`, so a peer's blocked chat shows its
+    /// waiting indicator here too — hence `internal(set)` rather than `private(set)`.
+    public internal(set) var sessionsWaitingForAccess: Set<SessionID> = []
     /// Sessions caught in a wait-for cycle the queue can't clear on its own — a genuine deadlock
     /// (LOCKING §8). Non-empty drives the toolbar's File Locks button to its orange alarm state.
     /// Recomputed alongside `sessionsWaitingForAccess`.
-    public private(set) var deadlockedSessions: Set<SessionID> = []
+    public internal(set) var deadlockedSessions: Set<SessionID> = []
     /// What a session parked in the lock queue is waiting for — the contended files plus who holds
     /// them — captured when `arbitrate` parks and cleared when the wait resolves. Drives the open
     /// chat's in-transcript contention banner (files, holder, a release affordance), so a blocked
@@ -3397,6 +3524,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         database: any SessionMetadataStore & MeshDispatchPersisting,
         worktrees: any WorktreeManaging,
         transcriptsDir: URL,
+        storageLocations: ResolvedStorageLocations? = nil,
         containerManager: ContainerManager? = nil,
         claudeCredentialBroker: ClaudeCredentialBroker? = nil,
         codexCredentialBroker: CodexCredentialBroker? = nil,
@@ -3422,12 +3550,19 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             preconditionFailure("The production defaults domain requires an app bundle identifier")
         }
         #endif
-        let applicationSupportRoot = transcriptsDir.deletingLastPathComponent()
-        // Resolved once here and reused for every path below it: the store root must be the same
-        // answer for the dispatch store, the import markers and the persistence paths, and a
+        // The roots resolved by the launch preflight. Absent (tests, and callers predating
+        // relocatable storage) it's derived from `transcriptsDir` exactly as this code used to
+        // derive it inline, so nothing moves for a caller that doesn't pass one.
+        let resolvedLocations =
+            storageLocations
+            ?? ResolvedStorageLocations.defaults(
+                dataRoot: transcriptsDir.deletingLastPathComponent())
+        self.storageLocations = resolvedLocations
+        let applicationSupportRoot = resolvedLocations.dataRoot
+        // Resolved once at launch and reused for every path below it: the store root must be the
+        // same answer for the dispatch store, the import markers and the persistence paths, and a
         // second probe could disagree if the disk changed underneath us mid-launch.
-        let durabilityStoreRoot = HydrangeaStoreLocation
-            .resolve(applicationSupport: applicationSupportRoot).root
+        let durabilityStoreRoot = resolvedLocations.hydrangeaStore
         let hydrangeaRoot = durabilityStoreRoot
             .appendingPathComponent("hydrangea", isDirectory: true)
         let primaryDispatchStore = FileMeshDispatchStore(
@@ -6097,7 +6232,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
 
     /// The project to act on by default: the open chat's project, else the first.
     public var currentProject: Project? {
-        if let projectID = openSession?.projectID, let project = projectsByID[projectID] {
+        // Via the projection so a *peer-owned* open chat names its project too — `openSession` only
+        // ever resolves rows this Mac holds (design §10).
+        if let projectID = projectionOpenProjectID, let project = projectsByID[projectID] {
             return project
         }
         return projects.first
@@ -6453,6 +6590,59 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         }
     }
 
+    /// Whether each project offers a build and/or a run command, as published in the project facet
+    /// (`com.nucleic.project`) so a remote surface can show the same Build/Run controls the owner
+    /// does — and so a `buildRun` command from one is refused up front rather than after a spawn.
+    ///
+    /// Cached for exactly the reason the branch names above are: `BuildRunDetector.detect` stats
+    /// and *reads* a project's manifests, and `dashboardSnapshot()` runs on every mutation that
+    /// touches Home. The snapshot publishes whatever this holds — a minute stale at worst, which
+    /// for "does this repo have a build command" is indistinguishable from fresh.
+    private var dashboardBuildRun: [ProjectID: NucleicBuildRunFacet] = [:]
+    private var dashboardBuildRunReadAt: [ProjectID: Date] = [:]
+    private static let dashboardBuildRunTTL: TimeInterval = 60
+
+    /// The publication-time read. Absent (not `false`) until the first detection lands, so a viewer
+    /// can tell "no build command" from "not looked yet" instead of hiding a control that exists.
+    func dashboardBuildRunFacet(for projectID: ProjectID) -> NucleicBuildRunFacet? {
+        dashboardBuildRun[projectID]
+    }
+
+    /// Re-detect the manifests that have aged out, off the push path — same claim-the-stamp-first,
+    /// re-push-only-on-change shape as `refreshDashboardBranchNamesIfStale`, so a burst of dashboard
+    /// pushes schedules one detection pass rather than one per push.
+    private func refreshDashboardBuildRunIfStale() {
+        let cutoff = now().addingTimeInterval(-Self.dashboardBuildRunTTL)
+        var roots: [ProjectID: String] = [:]
+        for project in projects where !project.rootPath.isEmpty
+        && (dashboardBuildRunReadAt[project.id] ?? .distantPast) < cutoff {
+            roots[project.id] = project.rootPath
+        }
+        guard !roots.isEmpty else { return }
+        for id in roots.keys { dashboardBuildRunReadAt[id] = now() }
+        Task { [weak self] in
+            guard let self else { return }
+            // Captured explicitly: `roots` is main-actor-isolated state, and handing the detached
+            // closure an implicit reference to it is a sending-parameter data race. The dictionary
+            // is Sendable, so one immutable copy crosses the boundary instead.
+            let pending = roots
+            let detected = await Task.detached { [pending] () -> [ProjectID: NucleicBuildRunFacet] in
+                pending.mapValues { root in
+                    let commands = BuildRunDetector.detect(in: root)
+                    return NucleicBuildRunFacet(
+                        buildAvailable: commands.contains { $0.kind == .build },
+                        runAvailable: commands.contains { $0.kind == .run })
+                }
+            }.value
+            var changed = false
+            for (id, facet) in detected where self.dashboardBuildRun[id] != facet {
+                self.dashboardBuildRun[id] = facet
+                changed = true
+            }
+            if changed { await self.pushDashboard() }
+        }
+    }
+
     /// Local branches, most recently committed-to first — the order the Version tab lists a
     /// project's branches in. A separate entry point from the unsorted `branches(in:)`, which feeds
     /// the new-chat base-branch picker and `SessionDetailView` and must not be reordered.
@@ -6601,6 +6791,19 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     public func sessions(for projectID: ProjectID) async -> [Session] {
         let sessions = (try? await database.loadSessions(projectID: projectID)) ?? []
         return sessions.sorted { $0.updatedAt > $1.updatedAt }
+    }
+
+    /// Storage eviction needs to distinguish a genuinely empty inventory from a failed read.
+    /// Keep that distinction at the database boundary rather than reconstructing it from the
+    /// UI-oriented `sessions(for:)`, which intentionally maps failures to an empty list.
+    func hydrangeaStorageInventoryRows() async -> (projects: [Project], sessions: [Session])? {
+        do {
+            async let projects = database.loadProjects()
+            async let sessions = database.loadAllSessions()
+            return try await (projects, sessions)
+        } catch {
+            return nil
+        }
     }
 
     // MARK: - To-do inbox
@@ -6869,7 +7072,14 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                     toPersist.append(self.todos[index])
                 }
                 self.finishTriagePass()
-                for todo in toPersist { try? await self.database.saveTodo(todo) }
+                // Re-read each row at its save, never the copy stamped above: the loop suspends
+                // per write, and an edit landing between two writes must not be undone by the
+                // stale copy this pass is still carrying (same rule as `summarizeTodoItem`).
+                for todo in toPersist {
+                    guard let index = self.todos.firstIndex(where: { $0.id == todo.id })
+                    else { continue }
+                    try? await self.database.saveTodo(self.todos[index])
+                }
             }
         }
     }
@@ -6917,11 +7127,27 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         return sessionID
     }
 
+    /// Publish the edited row in memory *before* the write, rolling back if the write fails (so a
+    /// failed save still leaves the list as it was).
+    ///
+    /// The order matters. The triage and summary writebacks resume on the main actor while this
+    /// save is in flight, read the *current* row out of `todos`, and save it back whole. Writing
+    /// the database first left them reading the pre-edit row for the whole length of the write, so
+    /// a writeback that resumed inside that window stamped its fields onto the stale copy and
+    /// landed it after this row — a move that stuck in the UI and was silently undone by the next
+    /// `loadTodos`.
     private func persistTodo(_ todo: Todo) async {
+        let previous = todos.first { $0.id == todo.id }
+        upsertTodo(todo)
         do {
             try await database.saveTodo(todo)
-            upsertTodo(todo)
         } catch {
+            if let previous {
+                upsertTodo(previous)
+            } else {
+                todos.removeAll { $0.id == todo.id }
+                regenerateTodoSummaries()
+            }
             lastError = "Save to-do failed: \(error)"
         }
     }
@@ -7431,12 +7657,20 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
 
     /// Internal publication seam shared by the queue hook and controller-free registry tests.
     func publishAutoshipPRSuggestion(_ suggestion: AutoshipPRSuggestion) {
+        let before = autoshipPRSuggestions.suggestion(for: suggestion.sessionID)?.identity
         autoshipPRSuggestions.publish(suggestion)
+        // The card rides the session facet, so a remote viewer only learns about it from a row.
+        // `publish` is idempotent on identity; this mirrors that so a re-push is silent.
+        if before != suggestion.identity { broadcastSessionFacetChange(suggestion.sessionID) }
     }
 
     /// Dismiss only the card identity the caller actually rendered. A newer push is preserved.
     public func dismissAutoshipPRSuggestion(_ suggestion: AutoshipPRSuggestion) {
+        let held = autoshipPRSuggestions.suggestion(for: suggestion.sessionID)?.identity
         autoshipPRSuggestions.dismiss(suggestion)
+        // Only when this dismissal actually retired the held card — an identity-mismatched tap is
+        // already a no-op in the registry, and must be one on the wire too.
+        if held == suggestion.identity { broadcastSessionFacetChange(suggestion.sessionID) }
     }
 
     /// Persist the project-wide opt-out through the ordinary project update path, then clear every
@@ -8143,6 +8377,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // even though the lock it's waiting for will be recorded under its supervisor.
             sessionsWaitingForAccess.insert(sessionID)
             deadlockedSessions = await lockManager.deadlockedSessions()
+                .union(projectionMeshDeadlocks)
             // Record what this chat is now blocked on (files + holders) for the in-chat
             // contention banner, and say so in the transcript as a VISIBLE line — deliberately
             // not a `lockEvent` note, which the transcript filters out by default. A silent park
@@ -8187,6 +8422,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         sessionsWaitingForAccess.remove(sessionID)
         lockWaits[sessionID] = nil
         deadlockedSessions = await lockManager.deadlockedSessions()
+            .union(projectionMeshDeadlocks)
         // Seed the materialized-work set (LOCKING §4.4) for any just-acquired path that ALREADY
         // differs from the parent at grant time. The reconcile poll only releases a held path it has
         // *observed* diverge (so a pre-write edit-gate lock — taken before the CLI writes — isn't
@@ -9256,8 +9492,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             let holders = Set(raw.holds.map(\.session))
             reconcileStillHeld = reconcileStillHeld.filter { holders.contains($0.key) }
         }
-        sessionsWaitingForAccess = Set(raw.waits.map(\.session))
+        // Mesh-wide (design §10): this Mac's own queue plus every peer waiter the shared ledger
+        // fold reports, so a chat blocked on another Mac shows its waiting indicator here too.
+        await refreshMeshLockFold()
+        sessionsWaitingForAccess = Set(raw.waits.map(\.session)).union(projectionMeshLockWaiters)
         deadlockedSessions = await lockManager.deadlockedSessions()
+            .union(projectionMeshDeadlocks)
         // Keep the banner truthful: drop wait-info for anything no longer actually queued (its
         // arbitrate resolved on another path), and re-derive the rest from the live table.
         refreshLockWaits(raw)
@@ -10162,7 +10402,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
 
     private static func sessionAgentIsRunning(_ status: SessionStatus) -> Bool {
         switch status {
-        case .running, .provisioning, .awaitingApproval: return true
+        case .queued, .running, .provisioning, .awaitingApproval: return true
         case .idle, .awaitingInput, .finished, .interrupted, .error: return false
         }
     }
@@ -10672,7 +10912,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// message (newest first) so the chats you're actively talking to rise to the top.
     /// Chats that have never received a user message fall back to their creation time.
     public func summaries(for projectID: ProjectID) -> [SessionSummary] {
-        Self.sidebarOrder(
+        if let rows = projectionSummaries(forProjectID: projectID) {
+            return rows.filter { !$0.archived && !$0.isWorker }
+        }
+        return Self.sidebarOrder(
             summaries.filter { $0.projectID == projectID && !$0.archived && !$0.isWorker })
     }
 
@@ -10728,6 +10971,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// for a local project, the owning peer's mirrored session list for a remote one (empty
     /// when that peer is gone — its rows leave with it).
     private func sessionPool(of project: ProjectSummary) -> [SessionSummary] {
+        // Unified projection (design §10): one fold answers for every origin. The derivation
+        // below stays as the pre-first-fold fallback — see `projectionAnswers`.
+        if let pooled = projectionSessionPool(
+            of: project, cloud: foldedCloudSessions(originProjectID: project.id)) {
+            return pooled
+        }
         guard let hostID = project.hostID else {
             // A local project's own records, plus every mesh chat that belongs to this same project
             // on another device — a peer Mac's or a Hydrangea Cloud runner's. One project, one
@@ -10899,8 +11148,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     }
 
     public func archivedSummaries(for projectID: ProjectID) -> [SessionSummary] {
-        summaries
-            .filter { $0.projectID == projectID && $0.archived && !$0.isWorker }
+        let pool = projectionSummaries(forProjectID: projectID, includingArchived: true)
+            ?? summaries.filter { $0.projectID == projectID }
+        return pool
+            .filter { $0.archived && !$0.isWorker }
             .sorted { $0.updatedAt > $1.updatedAt }
     }
 
@@ -10916,11 +11167,17 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// over the whole mesh — newest first, capped at `limit`. Powers the sidebar's "Recents"
     /// section, which shows the session title with its project name as subtext.
     public func recentSummaries(limit: Int = 8) -> [SessionSummary] {
-        (summaries + remoteSummaries())
+        recentPool()
             .filter { !$0.archived && !$0.isWorker }
             .sorted { $0.updatedAt > $1.updatedAt }
             .prefix(limit)
             .map { $0 }
+    }
+
+    /// The mesh-wide non-archived feed Recents and its rollup share. One fold over the unified
+    /// projection when it can answer, the old local+mirror concatenation before that.
+    private func recentPool() -> [SessionSummary] {
+        projectionRecentSummaries() ?? (summaries + remoteSummaries())
     }
 
     /// Every connected peer Mac's *live* mirrored sessions, mapped into the local summary
@@ -10931,6 +11188,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// only an archived tombstone, which the archived filter already drops — so an archived
     /// local tombstone must NOT shadow the live twin its new owner mirrors back).
     private func remoteSummaries() -> [SessionSummary] {
+        if let rows = projectionRemoteSummaries() { return rows }
         var seen = Set(summaries.lazy.filter { !$0.archived }.map(\.id))
         var result: [SessionSummary] = []
         for peer in meshPeers where peer.connected {
@@ -10947,7 +11205,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// header's "N recent" rollup — unlike `recentSummaries` it isn't capped at eight, so it
     /// reflects the true count of the day's chats rather than just the rows on screen.
     public func recentCount(within window: TimeInterval = 24 * 3600, now: Date = Date()) -> Int {
-        (summaries + remoteSummaries())
+        recentPool()
             .filter { !$0.archived && !$0.isWorker && now.timeIntervalSince($0.updatedAt) < window }
             .count
     }
@@ -11041,7 +11299,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// its own direct children (via `spawnedBySessionID`), so each node's panel stays meaningful.
     /// The two clauses coincide for a root's direct workers; `filter` yields each match once.
     public func workerSummaries(for sessionID: SessionID) -> [SessionSummary] {
-        summaries
+        if let workers = projectionWorkerSummaries(for: sessionID) { return workers }
+        return summaries
             .filter { $0.rootSpawnedBySessionID == sessionID || $0.spawnedBySessionID == sessionID }
             .sorted { $0.createdAt < $1.createdAt }
     }
@@ -11060,6 +11319,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// A worker with no tally yet contributes 0 rather than suppressing the readout: the number
     /// fills in a moment later when `refreshWorkerTokenTallies(for:)` lands its transcript fold.
     public func workerTokenRollup(for sessionID: SessionID) -> WorkerTokenRollup? {
+        // The fold already carries the tallies this Mac passed into it (`workerTokenTallies`).
+        if let rollup = projectionWorkerTokenRollup(for: sessionID) { return rollup }
         let workers = workerSummaries(for: sessionID)
         guard !workers.isEmpty else { return nil }
         let tokens = workers.reduce(into: 0) { $0 += workerTokenTallies[$1.id]?.tokens ?? 0 }
@@ -11156,6 +11417,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// chat, and the *root* of the lineage for a worker — so drilling into a worker keeps showing
     /// the whole fan-out (its siblings included) rather than emptying the panel out.
     public func workerAnchor(for sessionID: SessionID) -> SessionID {
+        if let anchor = projectionWorkerAnchor(for: sessionID) { return anchor }
         guard let summary = summaries.first(where: { $0.id == sessionID }) else { return sessionID }
         return summary.rootSpawnedBySessionID ?? summary.spawnedBySessionID ?? sessionID
     }
@@ -11166,6 +11428,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     public var openSessionHasWorkers: Bool {
         guard let openSessionID else { return false }
         let anchor = workerAnchor(for: openSessionID)
+        if let workers = projectionWorkerSummaries(for: anchor) { return !workers.isEmpty }
         return summaries.contains {
             $0.rootSpawnedBySessionID == anchor || $0.spawnedBySessionID == anchor
         }
@@ -11510,7 +11773,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // An *idle* creation (empty prompt — Cmd-N, or a peer's remote "New chat") emits no
             // transcript event, so without this it stays invisible to them until the next
             // reconnect or unrelated broadcast. Ephemeral chats are local-only and never broadcast.
-            broadcast(.sessionUpdated(wireSummary(for: session)))
+            let projectionSequence = broadcast(.sessionUpdated(wireSummary(for: session)))
+            await projectionAwaitLocalApplication(projectionSequence)
         }
 
         // The session now exists as far as the rest of the app is concerned — record, summary and
@@ -11550,6 +11814,43 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// A worker joins at preparation and leaves the instant its turn starts — or when its run task
     /// unwinds without ever starting it — so membership never outlives the wait it describes.
     public private(set) var orchestraQueuedWorkers: Set<SessionID> = []
+
+    /// The two funnels every membership change goes through. Queued-ness is published — it is what
+    /// turns a worker's row `.queued` in `wireSummary` — but it lives nowhere in the `Session`
+    /// record, so nothing in the ordinary mutation path would ever republish the row. Broadcasting
+    /// only on a real change keeps a re-entrant insert (a retry, an unwind that already removed the
+    /// worker) from fanning a redundant summary to every viewer. Internal (not private) only so
+    /// tests can drive the gate without standing a whole delegation plan up.
+    @discardableResult
+    func markOrchestraWorkerQueued(_ workerID: SessionID) -> UInt64? {
+        setOrchestraWorkerQueued(workerID, queued: true)
+    }
+
+    func markOrchestraWorkerQueuedAndWait(_ workerID: SessionID) async {
+        guard let sequence = setOrchestraWorkerQueued(workerID, queued: true) else { return }
+        await projectionAwaitLocalApplication(sequence)
+    }
+
+    @discardableResult
+    func clearOrchestraWorkerQueued(_ workerID: SessionID) -> UInt64? {
+        setOrchestraWorkerQueued(workerID, queued: false)
+    }
+
+    func clearOrchestraWorkerQueuedAndWait(_ workerID: SessionID) async {
+        guard let sequence = setOrchestraWorkerQueued(workerID, queued: false) else { return }
+        await projectionAwaitLocalApplication(sequence)
+    }
+
+    private func setOrchestraWorkerQueued(
+        _ workerID: SessionID, queued: Bool
+    ) -> UInt64? {
+        let changed = queued
+            ? orchestraQueuedWorkers.insert(workerID).inserted
+            : orchestraQueuedWorkers.remove(workerID) != nil
+        guard changed else { return nil }
+        return broadcastSessionFacetChange(workerID)
+    }
+
     /// Per-supervisor live worker channel: the actor that bridges `nucleic_worker` /
     /// `nucleic_supervise` / `nucleic_reply_to_worker` (supervisor side) and `nucleic_ask_supervisor`
     /// (worker side). Keyed by SUPERVISOR session id, created lazily on the supervisor's first spawn,
@@ -11926,7 +12227,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // queued mark is what keeps the UI from reporting an unstarted worker as working.
         orchestraWorkerScopes[workerID] = request.files
         orchestraWorkerChannels[workerID] = coordinator
-        orchestraQueuedWorkers.insert(workerID)
+        await markOrchestraWorkerQueuedAndWait(workerID)
         await coordinator.register(
             workerID: workerID, task: request.task, batch: request.batch)
         return (
@@ -12050,7 +12351,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // A re-bound worker parks on the same cap as a fresh one, and its session still carries the
         // *previous* turn's settled status until `sendInput` lands — so until it holds a slot it is
         // queued, not working (and not done either).
-        orchestraQueuedWorkers.insert(workerID)
+        await markOrchestraWorkerQueuedAndWait(workerID)
         await coordinator.register(workerID: workerID, task: task, batch: request.batch)
         // An explicitly archived worker can still be reactivated by its supervisor. Bring the same
         // chat back before its resumed turn so snapshots, activity, and resources all read as live.
@@ -12204,7 +12505,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // chain is the only place that knows the whole set, so it sweeps on the way out too. A step
         // this loop never reaches (a future early exit on cancellation) would otherwise be described
         // as queued for the rest of the app's life.
-        defer { for worker in workers { orchestraQueuedWorkers.remove(worker.workerID) } }
+        defer { for worker in workers { clearOrchestraWorkerQueued(worker.workerID) } }
         var predecessor: (task: String, report: OrchestraWorkerTerminalReport)?
         for worker in workers {
             let prompt: String
@@ -12247,7 +12548,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             orchestraWorkerChannels[workerID] = nil
             // Belt and braces for the paths that never reach `start` below (a cancelled park, an
             // early return): a worker that will never run must not be left described as queued.
-            orchestraQueuedWorkers.remove(workerID)
+            clearOrchestraWorkerQueued(workerID)
         }
         // Park for a slot. Cancelled while queued (supervisor's run ended) → never start the worker.
         guard await acquireOrchestraWorkerSlot() else {
@@ -12261,7 +12562,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // Now that we hold a slot, begin the worker's turn (createSession left it unstarted). The
         // queued mark drops here, in the same main-actor step that starts the turn, so the UI never
         // shows a worker as both queued and working.
-        orchestraQueuedWorkers.remove(workerID)
+        await clearOrchestraWorkerQueuedAndWait(workerID)
         await controller.start(prompt: AgentInput(text: prompt))
         // If the supervisor's run ends mid-turn, interrupt the worker: its result has nowhere to go,
         // so running on only burns tokens and the slot. The worker session survives (interrupted,
@@ -12333,7 +12634,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             orchestraWorkerRunTasks[workerID] = nil
             orchestraWorkerScopes[workerID] = nil
             orchestraWorkerChannels[workerID] = nil
-            orchestraQueuedWorkers.remove(workerID)
+            clearOrchestraWorkerQueued(workerID)
         }
         guard await acquireOrchestraWorkerSlot() else {
             await coordinator.fail(
@@ -12342,7 +12643,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             return
         }
         defer { releaseOrchestraWorkerSlot() }
-        orchestraQueuedWorkers.remove(workerID)
+        await clearOrchestraWorkerQueuedAndWait(workerID)
         do {
             try await controller.sendInput(AgentInput(text: prompt))
         } catch {
@@ -12846,6 +13147,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let owner = openApprovals.first { $0.id == id }?.sessionID
         answeredApprovalIDs.insert(id)
         openApprovals.removeAll { $0.id == id }
+        // The same "answered" fact the projection fold needs to retire the card it derives.
+        projectionMirrorAnsweredApprovals(answeredApprovalIDs)
         if let owner { refreshWorkerAttention(from: owner) }
     }
 
@@ -12853,6 +13156,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// comes back rather than leaving the user believing they answered a still-blocked agent.
     private func unmarkApprovalAnswered(_ id: ApprovalID, _ controller: SessionController) async {
         answeredApprovalIDs.remove(id)
+        projectionMirrorAnsweredApprovals(answeredApprovalIDs)
         guard let sessionID = openSessionID else { return }
         let snapshot = await controller.snapshot
         // `controller` may be a projected worker rather than the selected chat's controller.
@@ -12873,7 +13177,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // without this the approval bar silently no-ops for a remote session.
         if let hostID = openHostID {
             markApprovalAnswered(id)
-            await hydrangeaNodeClientLease?.respondRemoteApproval(id, decision, on: hostID)
+            // Through the owner router (design §10.11): the same `approvalRespond` verb, except an
+            // unreachable owner now says so rather than swallowing the answer.
+            await ownerRouter.send(
+                .approvalRespond(id, decision), to: hostID,
+                about: openSession?.title, converge: false)
             return
         }
         guard let sessionID = openSessionID else { return }
@@ -13065,9 +13373,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     }
 
     public func interruptOpenSession() async {
-        // A remote (peer Mac) session runs on its owner — interrupt it there (mesh session sync).
+        // A remote (peer Mac) session runs on its owner — interrupt it there (mesh session sync),
+        // through the one router that decides where a verb runs (design §10.11).
         if let hostID = openHostID, let sessionID = openSessionID {
-            _ = await hydrangeaNodeClientLease?.sendCommand(.interrupt(sessionID), to: hostID)
+            await ownerRouter.send(
+                .interrupt(sessionID), to: hostID, about: openSession?.title, converge: false)
             return
         }
         guard let sessionID = openSessionID, let controller = controllers[sessionID] else { return }
@@ -13113,14 +13423,14 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             return
         }
         // Send only to an owner that advertised the verb; an older one throws on the unknown tag.
-        // `canResolveProcessStall` also gates the buttons in the view, so this is the backstop for
-        // a peer that dropped off between render and press.
+        // `canResolveProcessStall` also gates the buttons in the view, so the router's capability
+        // check is the backstop for a peer that dropped off between render and press.
         guard meshPeers.first(where: { $0.deviceID == hostID })?.canResolveProcessStall == true
         else { return }
         resolvedStalls.insert(stallID)
         openStalls.removeAll { $0.id == stallID }
-        _ = await hydrangeaNodeClientLease?
-            .sendCommand(.resolveProcessStall(sessionID, stallID: stallID, kill: kill), to: hostID)
+        await ownerRouter.resolveProcessStall(
+            sessionID, stallID: stallID, kill: kill, on: hostID, about: openSession?.title)
     }
 
     /// Stop the open chat's armed background watches — the composer's Stop button while the chat
@@ -13256,12 +13566,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         _ make: (SessionID) -> ClientMsg, onSent: () -> Void
     ) async -> Bool {
         guard let hostID = openHostID, let sessionID = openSessionID else { return false }
-        if await hydrangeaNodeClientLease?.sendCommand(make(sessionID), to: hostID) == true {
-            onSent()
-            _ = await hydrangeaNodeClientLease?.sendCommand(.listSessions, to: hostID)
-        } else {
-            lastError = "\(openSession?.title ?? "That chat")’s Mac isn’t reachable right now — nothing was changed."
-        }
+        // One router decides where a verb runs and reports what happened (design §10.11); the
+        // optimistic touch-up and the failure message stay exactly as they were.
+        let outcome = await ownerRouter.send(
+            make(sessionID), to: hostID, about: openSession?.title)
+        if outcome.delivered { onSent() }
         return true
     }
 
@@ -13330,11 +13639,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// (`listSessions` is a v1 verb whose reply replaces the mirrored list). Surfaces the
     /// failure when the peer isn't reachable instead of pretending the verb landed.
     private func sendToPeer(_ msg: ClientMsg, host hostID: String, about title: String) async {
-        guard await hydrangeaNodeClientLease?.sendCommand(msg, to: hostID) == true else {
-            lastError = "“\(title)”’s Mac isn’t reachable right now — nothing was changed."
-            return
-        }
-        _ = await hydrangeaNodeClientLease?.sendCommand(.listSessions, to: hostID)
+        // Through the owner router (design §10.11) so every origin-aware verb shares one transport,
+        // one convergence pull and one failure message.
+        await ownerRouter.send(msg, to: hostID, about: title)
     }
 
     /// How much attachment payload one remote start may carry. The whole request is a single
@@ -13582,9 +13889,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// — nothing else needs updating.
     ///
     /// Under the default policy the branch is still there and the chat comes back exactly. Under
-    /// `archivedWorktreeCleanupDeletesBranch` it isn't, and `restore` can only hand back a fresh
-    /// checkout at the base commit — the chat is workable but empty, which the user is told
-    /// rather than left to discover from a diff that lost its history.
+    /// `archivedWorktreeCleanupDeletesBranch` it isn't, so Hydrangea must rebuild the checkout
+    /// from Copies. Failure or a required direct link leaves the path absent; this flow never
+    /// silently substitutes an empty checkout at the base commit.
     private func restoreReclaimedWorktree(_ id: SessionID) async {
         guard let controller = controllers[id] else { return }
         let session = await controller.snapshot.session
@@ -13595,10 +13902,36 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let worktree = Worktree(
             sessionID: id, path: path, branch: branch, baseSHA: baseSHA, createdAt: session.createdAt)
         do {
-            if try await worktrees.restore(worktree, in: project) == .recreatedFromBase {
-                lastError = "This chat's branch (\(branch)) was deleted when its worktree was "
-                    + "cleaned up, so its changes are gone. The worktree was re-created at the "
-                    + "chat's original base commit."
+            if try await worktrees.branchExists(branch, in: project) {
+                _ = try await worktrees.restore(worktree, in: project)
+                return
+            }
+            switch await rebuildSessionFromCopies(sessionID: id.rawValue) {
+            case .restored:
+                return
+            case .needsDirectLink:
+                // The observable per-session state carries the structured requirement to the UI;
+                // this names the branch as well, since the sweep deleting it is why we're here.
+                lastError = "Branch \(branch) was deleted, and rebuilding this chat from "
+                    + "Hydrangea Copies needs a direct link to a Mac that holds them."
+            case .nothingToRestore:
+                lastError = "Branch \(branch) was deleted, and no Hydrangea Copy can restore "
+                    + "this chat yet."
+            case nil:
+                // `nil` is either "there is no rebuild path here at all" (the guard at the top of
+                // `rebuildSessionFromCopies`) or "a rebuild ran and threw". Both have to speak:
+                // the checkout is deliberately left absent, so a silent return would leave the
+                // unarchive with neither a worktree nor a word about why.
+                if hydrangeaNode == nil {
+                    lastError = "Branch \(branch) was deleted, and no Hydrangea Copies path is "
+                        + "available on this Mac to rebuild this chat."
+                } else if case .failed(let reason)? = hydrangeaRebuildState[id.rawValue] {
+                    lastError = "Branch \(branch) was deleted, and rebuilding this chat from "
+                        + "Hydrangea Copies failed: \(reason)"
+                } else {
+                    lastError = "Branch \(branch) was deleted, and this chat couldn't be "
+                        + "rebuilt from Hydrangea Copies."
+                }
             }
         } catch { lastError = "Couldn't re-create the worktree for this chat: \(error)" }
     }
@@ -13807,7 +14140,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         refreshWorkerAttention(of: presenters)
         updateAlarm(clearing: id)  // a deleted chat can't be returned to — don't keep ringing for it
         if openSessionID == id { openSessionID = nil }
-        broadcastSessionListChanged()
+        await broadcastSessionListChangedAndWait()
         await reapSharedControlContainerIfUnused()
     }
 
@@ -13815,10 +14148,20 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// mirroring this sidebar). Removals have no per-session "updated" shape — a deletion, a
     /// project archive/delete, a transfer hiding or restoring a session — so the list itself
     /// is the broadcast; clients replace their mirror wholesale (the same handling they do on
-    /// connect). Skipped (cheaply) when no sync server is up.
+    /// connect). Runs whether or not a sync server is up: this is also the only signal for the
+    /// changes that emit no transcript event — a delete, an archive, a project archive/delete, a
+    /// transfer hiding or restoring a session — and the projection's local host has to see them
+    /// (design §10.12), so the list is folded locally and fanned out to peers only if anyone is
+    /// listening.
     private func broadcastSessionListChanged() {
-        guard syncBroadcastContinuation != nil else { return }
         Task { broadcast(.sessionList(await sessionSummaries())) }
+    }
+
+    /// Awaitable deletion/archival form: the method does not return until the authoritative list
+    /// has replaced this Mac's projected rows and the product fold has published that revision.
+    private func broadcastSessionListChangedAndWait() async {
+        let projectionSequence = broadcast(.sessionList(await sessionSummaries()))
+        await projectionAwaitLocalApplication(projectionSequence)
     }
 
     private func mutateOpenSession(_ body: (SessionController) async -> Void) async {
@@ -14865,6 +15208,49 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         storageReclamationTask?.cancel()
     }
 
+    // MARK: - Storage relocation
+
+    /// Shut down everything that holds `domain`'s root open, so it can be copied and deleted.
+    ///
+    /// Called by ``StorageRelocator`` between writing the move journal and copying the first byte.
+    /// It is a one-way door within the process — nothing here restarts, because the app relaunches
+    /// onto the new location as soon as the move lands. What it must guarantee is that no writer
+    /// is still appending to the source while a "verified" copy is being taken of it.
+    ///
+    /// Deliberately over-broad rather than surgical: the sync server, the sandbox engine and the VM
+    /// engine all touch more than one root (a session's container writes into the session tree; the
+    /// node writes dispatch state beside the shards), and the cost of stopping one too many is a
+    /// relaunch the user is getting anyway.
+    public func quiesceForStorageRelocation(domain: StorageDomain) async {
+        // The node writes shards, dispatch records and import markers, and serves them to peers.
+        // Stopped for every domain: even a chats-only move takes the transcripts it's mirroring.
+        await stopSyncServer()
+
+        // Live agents append to transcripts and to their session's home directory, and hold their
+        // sandboxes open. Shut the controllers down before the engines so nothing tries to restart
+        // a container on the way past.
+        for id in Array(controllers.keys) {
+            await controllers[id]?.shutdown()
+            observers[id]?.cancel()
+            observers[id] = nil
+            projectors[id] = nil
+            controllers[id] = nil
+        }
+
+        switch domain {
+        case .containers:
+            await containerManager?.stopAllForRelocation()
+        case .virtualMachines:
+            await macVMManager?.stopAllForRelocation()
+        case .hydrangeaStore, .sessions, .projects:
+            // A running sandbox bind-mounts the session tree and is the one thing that can still
+            // write into it after the controllers are down, so chats and Copies stop containers
+            // too. VMs are left alone: they mount worktrees, not these roots, and cutting power to
+            // a guest costs the user in-guest state for no gain here.
+            await containerManager?.stopAllForRelocation()
+        }
+    }
+
     private func runStorageReclamation(compressionInterval: TimeInterval?) async {
         var report = storageReclamation
         func publish(_ stage: String) {
@@ -14909,13 +15295,19 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let storeRoot = hydrangeaDurabilityStoreRoot
         let hydrangeaBefore = await measureAllocatedBytes(storeRoot)
         if let port = hydrangeaDurabilityPort {
-            // Active *and* archived: archiving a project doesn't discard its history, and the
-            // eviction seam treats anything missing from this set as a deleted project.
             let known = Set(
                 (projects + archivedProjects).compactMap { hydrangeaProjectInput(for: $0)?.uuid })
-            report.orphanedProjectStoresEvicted =
-                await port.evictOrphanProjectStores(keeping: known).count
             let stamp = now()
+            let storageInventory = await storageInventory()
+            let connectedPeers = Set(meshPeers.filter(\.connected).map(\.deviceID))
+            if let eviction = await port.runStorageEvictionPass(
+                inventory: storageInventory,
+                connectedPeers: connectedPeers,
+                now: stamp,
+                inspectAll: true), eviction.evicted != nil
+            {
+                report.orphanedProjectStoresEvicted += 1
+            }
             for projectUUID in known.sorted(by: { $0.uuidString < $1.uuidString }) {
                 guard !Task.isCancelled else { break }
                 guard let pass = await port.collectGarbageNow(
@@ -15435,23 +15827,24 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
 
         // Project to any connected iPhone (SYNC §5): the whole batch in one events frame,
         // the dedicated approval push for approval kinds, and the updated session summary.
-        // Skipped entirely (including the wire-summary construction) when no sync server is
-        // up — the common case — so a streaming burst doesn't build wire records nobody reads.
-        if syncBroadcastContinuation != nil {
-            broadcast(.events(sessionID, batch))
-            for event in batch {
-                switch event.kind {
-                case .approvalRequested(let req):
-                    broadcast(.approvalRequested(req))
-                case .approvalResolved(let res): broadcast(.approvalResolved(res))
-                default: break
-                }
+        // Unconditional, because `broadcast` is also this Mac's own loopback into the projection
+        // (design §10.12): the peer fan-out inside it is what depends on a sync server being up,
+        // not the DTOs themselves — the local store is a permanent listener, and the fold
+        // coalesces a streaming burst into one pass.
+        broadcast(.events(sessionID, batch))
+        for event in batch {
+            switch event.kind {
+            case .approvalRequested(let req):
+                broadcast(.approvalRequested(req))
+            case .approvalResolved(let res): broadcast(.approvalResolved(res))
+            default: break
             }
-            broadcast(.sessionUpdated(wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals)))
         }
+        broadcast(.sessionUpdated(wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals)))
         // A finished turn shifts the aggregate counts (active chats, messages); refresh the
-        // dashboard caches and push so the phone's Home/Projects stay live without polling.
-        if sawRunFinished, syncBroadcastContinuation != nil {
+        // dashboard caches and push so the phone's Home/Projects — and this Mac's own folded
+        // project rows — stay live without polling.
+        if sawRunFinished {
             await loadDashboard()
             broadcast(.dashboard(await dashboardSnapshot()))
         }
@@ -15898,6 +16291,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         if !sameSelection, openHostID == deviceID { return }
         openHostID = deviceID
         openSession = session
+        // The didSet above ran before this host was known, so it aimed the content key at this Mac;
+        // re-aim it at the owner now that the origin is settled.
+        projectionRetargetOpenContent()
         let sessionID = session.id
         remoteSessionTask?.cancel()
         remoteSessionTask = Task { [weak self] in await self?.streamRemoteSession(sessionID, on: deviceID) }
@@ -15951,6 +16347,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
            let mirrored = try? TranscriptReader(url: url).read().events, !mirrored.isEmpty {
             guard !Task.isCancelled else { return }
             applyOpenTranscript(mirrored, for: sessionID)
+            // The same history into the content store (design §10.8.1): the owner replays only the
+            // gap after `seededSeq`, so without this seed the projection's copy starts at the tail.
+            if let wire = ownerSummary ?? hydrangeaMirrors[sessionID]?.summary {
+                await projectionSeedRemoteContent(mirrored, summary: wire, on: deviceID)
+            }
             seededSeq = mirrored.last?.seq ?? 0
             markOpenTranscriptReadyIfCaughtUp(sessionID)
         }
@@ -15970,6 +16371,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 let known = Set(openTranscript.map(\.seq))
                 let merged = openTranscript + snap.recentEvents.filter { !known.contains($0.seq) }
                 applyOpenTranscript(merged, for: sessionID)
+                // The same DTO into the projection stores (design §10.5): content and the
+                // subscription's approval bucket, which is what *opens* this content key.
+                await projectionApplyRemoteSnapshot(snap, sessionID, on: deviceID)
                 openApprovals = visibleApprovals(snap.pendingApprovals)
                 // Seed the owner's already-computed Bash summary lines (mesh session sync) so a
                 // card collapsed on the owner reads the same here, not a spinning placeholder.
@@ -15983,24 +16387,31 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 let known = Set(openTranscript.map(\.seq))
                 let merged = openTranscript + batch.filter { !known.contains($0.seq) }
                 applyOpenTranscript(merged, for: sessionID)
+                await projectionApplyRemoteEvents(batch, sessionID, on: deviceID)
                 markOpenTranscriptReadyIfCaughtUp(sessionID)
             case .approvalRequested(let req):
+                await projectionApplyRemoteApproval(req, sessionID, on: deviceID)
                 if !answeredApprovalIDs.contains(req.id),
                    !openApprovals.contains(where: { $0.id == req.id }) {
                     openApprovals.append(req)
                 }
             case .approvalResolved(let res):
+                await projectionApplyRemoteApprovalResolved(res, on: deviceID)
                 answeredApprovalIDs.remove(res.id)
+                projectionMirrorAnsweredApprovals(answeredApprovalIDs)
                 openApprovals.removeAll { $0.id == res.id }
             case .toolSummaries(let lines):
                 // Live update as the owner (re)computes a line for this session.
                 applyRemoteToolSummaries(lines, for: sessionID)
+                await projectionApplyRemoteToolSummaries(lines, sessionID, on: deviceID)
             case .reverted(let throughSeq):
                 // The owner reverted/undid the chat — the transcript shrank. `applyOpenTranscript`
                 // only ever grows, so set the shrunk history directly (a deliberate, owner-initiated
                 // rewrite, mirroring the local `revertOpenSession` path).
                 openTranscript = openTranscript.filter { $0.seq <= throughSeq }
                 openTranscriptVersion &+= 1
+                await projectionApplyRemoteRevert(
+                    throughSeq: throughSeq, sessionID, on: deviceID)
                 // The alerts are derived from that history, so a rewrite that drops the note an
                 // alert was raised by has to drop the card with it.
                 openStalls = visibleStalls(Self.liveStalls(in: openTranscript))
@@ -16205,10 +16616,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     }
 
     /// Push the open session's current Bash summary lines to any peer viewing it (mesh session
-    /// sync). Cheap and idempotent: a no-op when the sync server is off or nothing is open, and a
-    /// subscriber only re-applies lines it may already hold. Called whenever a line changes.
+    /// sync) and into this Mac's own projection content store (design §10.12). Cheap and
+    /// idempotent: a no-op when nothing is open, and a subscriber only re-applies lines it may
+    /// already hold. Called whenever a line changes.
     private func broadcastOpenToolSummaries() {
-        guard syncBroadcastContinuation != nil, let id = openSessionID else { return }
+        guard let id = openSessionID else { return }
         broadcast(.toolSummaries(id, openToolSummaryLines()))
     }
 
@@ -16768,6 +17180,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         contextSwitchOffers[sessionID]
     }
 
+    /// The retained wrong-project alert for any local session, including one raised while it was in
+    /// the background. The selected-session mirror is `openProjectMisroute`. Publication and remote
+    /// card actions read this rather than the mirror, which is scoped to what this Mac is looking at.
+    public func projectMisrouteAlert(for sessionID: SessionID) -> ProjectMisrouteAlert? {
+        projectMisrouteAlerts[sessionID]
+    }
+
     /// User text held outside the controller while a handover turn is running. The offer card uses
     /// this as its queued pill; cancel returns the same text to the composer.
     public func contextSwitchStashedDraft(for sessionID: SessionID) -> String? {
@@ -17158,19 +17577,28 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     private func setContextSwitchOffer(
         _ offer: ContextSwitchOffer?, for sessionID: SessionID
     ) {
+        let changed = contextSwitchOffers[sessionID]?.id != offer?.id
         contextSwitchOffers[sessionID] = offer
         if openSessionID == sessionID, openHostID == nil {
             openContextSwitchOffer = offer
         }
+        // The card rides the session facet, and this registry is the only place it lives — so a
+        // card offered or retired changes a published row without touching the `Session` record.
+        // Compared by identity so a phase update on the same offer doesn't refan the row.
+        if changed { broadcastSessionFacetChange(sessionID) }
     }
 
     // MARK: - Misrouted prompts (docs/PROJECT_MISROUTE.md)
 
     private func setProjectMisroute(_ alert: ProjectMisrouteAlert?, for sessionID: SessionID) {
+        let changed = projectMisrouteAlerts[sessionID]?.id != alert?.id
         projectMisrouteAlerts[sessionID] = alert
         if openSessionID == sessionID, openHostID == nil {
             openProjectMisroute = alert
         }
+        // As with the handover card above: identity in, identity out, so the row is refanned when
+        // the card appears or goes away and not on every phase step of the same alert.
+        if changed { broadcastSessionFacetChange(sessionID) }
     }
 
     /// `ConflictArbiter`: does this tool call reach into another project?
@@ -17930,8 +18358,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     // MARK: - Sync server lifecycle (iPhone remote access)
 
     var hydrangeaNodePairedStoreURL: URL {
-        transcriptsDir.deletingLastPathComponent()
-            .appendingPathComponent("paired-devices.json")
+        storageLocations.dataRoot.appendingPathComponent("paired-devices.json")
     }
 
     /// Frozen beside the paired-device path: existing shards already live under
@@ -17940,9 +18367,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// `HydrangeaStoreLocation` is what makes "existing" load-bearing — an install that already
     /// has a store keeps it wherever it is, and only a brand-new one can land at the post-rename
     /// path (SDK design §7.1). Until that flip is activated this is the `carbon/` path verbatim.
+    ///
+    /// Reads the launch-resolved value rather than re-probing: the probe still decides the
+    /// *default*, but a user who moved their Copies to another drive has an answer that no amount
+    /// of probing `<support>` would find.
     var hydrangeaDurabilityStoreRoot: URL {
-        HydrangeaStoreLocation
-            .resolve(applicationSupport: transcriptsDir.deletingLastPathComponent()).root
+        storageLocations.hydrangeaStore
     }
 
     private func verifiedHydrangeaIdentity() -> DeviceIdentity? {
@@ -18645,6 +19075,114 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
 
     // MARK: - Hydrangea (docs/HYDRANGEA_SHARDING.md §15 phase 3 — producer drive + replication glue)
 
+    /// Reconstruct an absent session checkout from verified Copies. Progress and terminal state
+    /// are keyed by the raw session id so the session row can observe only its own operation.
+    @discardableResult
+    public func rebuildSessionFromCopies(
+        sessionID: String
+    ) async -> HydrangeaRestoreOutcome? {
+        let id = SessionID(rawValue: sessionID)
+        guard let session = persistedSessionRecords[id],
+              let worktreePath = session.worktreePath, !worktreePath.isEmpty,
+              let project = project(session.projectID),
+              let node = hydrangeaNode
+        else {
+            // Terminal state alone isn't enough: callers that don't render the per-session banner
+            // (the unarchive path) would otherwise complete silently, having neither rebuilt the
+            // checkout nor said why. Name the missing half so the message is actionable.
+            let reason = hydrangeaNode == nil
+                ? "No Hydrangea Copies path is available on this Mac."
+                : "The session, project, or worktree destination is unavailable."
+            hydrangeaRebuildState[sessionID] = .failed(reason)
+            lastError = "Couldn't rebuild this chat from Hydrangea Copies: \(reason)"
+            return nil
+        }
+        let projectUUID = UUID(uuidString: project.id.rawValue)
+            ?? HydrangeaService.derivedUUID(fromLegacyID: project.id.rawValue)
+        hydrangeaRebuildTasks[sessionID]?.cancel()
+        let generation = UUID()
+        hydrangeaRebuildGenerations[sessionID] = generation
+        hydrangeaRebuildProgress[sessionID] = .discoveringHeads
+        hydrangeaRebuildState[sessionID] = .rebuilding
+
+        let operation = Task { @MainActor [weak self] () -> HydrangeaRestoreOutcome? in
+            do {
+                let outcome = try await node.rebuildDurabilitySession(
+                    sessionID: sessionID, projectUUID: projectUUID,
+                    repoPath: project.rootPath, worktreePath: worktreePath,
+                    progress: { [weak self] progress in
+                        Task { @MainActor in
+                            guard self?.hydrangeaRebuildGenerations[sessionID] == generation
+                            else { return }
+                            self?.hydrangeaRebuildProgress[sessionID] = progress
+                        }
+                    })
+                guard self?.hydrangeaRebuildGenerations[sessionID] == generation else {
+                    return outcome
+                }
+                switch outcome {
+                case .restored:
+                    self?.hydrangeaRebuildState[sessionID] = .restored
+                case .needsDirectLink(let requirement):
+                    self?.hydrangeaRebuildState[sessionID] = .needsDirectLink(requirement)
+                case .nothingToRestore:
+                    self?.hydrangeaRebuildState[sessionID] = .nothingToRestore
+                }
+                self?.hydrangeaRebuildProgress[sessionID] = nil
+                return outcome
+            } catch {
+                guard self?.hydrangeaRebuildGenerations[sessionID] == generation else {
+                    return nil
+                }
+                self?.hydrangeaRebuildProgress[sessionID] = nil
+                if Task.isCancelled
+                    || (error as? HydrangeaBackfillError) == .cancelled
+                {
+                    self?.hydrangeaRebuildState[sessionID] = .cancelled
+                } else {
+                    self?.hydrangeaRebuildState[sessionID] = .failed(
+                        error.localizedDescription)
+                    self?.lastError = "Couldn't rebuild this chat from Copies: "
+                        + error.localizedDescription
+                }
+                return nil
+            }
+        }
+        hydrangeaRebuildTasks[sessionID] = operation
+        let outcome = await withTaskCancellationHandler {
+            await operation.value
+        } onCancel: {
+            operation.cancel()
+        }
+        if hydrangeaRebuildGenerations[sessionID] == generation {
+            hydrangeaRebuildTasks[sessionID] = nil
+        }
+        return outcome
+    }
+
+    public func cancelHydrangeaRebuild(sessionID: String) {
+        hydrangeaRebuildTasks[sessionID]?.cancel()
+    }
+
+    /// Prepare every current stream for a project locally without creating a worktree.
+    @discardableResult
+    public func fetchHydrangeaCopies(projectUUID: UUID) async -> HydrangeaFetchOutcome? {
+        guard let port = hydrangeaDurabilityPort else {
+            lastError = "Hydrangea Copies are unavailable while the durability service is offline."
+            return nil
+        }
+        let candidates = meshPeers
+            .filter { $0.connected && $0.transport != nil }
+            .map(\.deviceID)
+        do {
+            return try await port.fetchCopies(
+                projectUUID: projectUUID, candidates: candidates, progress: { _ in })
+        } catch {
+            lastError = "Couldn't fetch Hydrangea Copies: " + error.localizedDescription
+            return nil
+        }
+    }
+
     private func captureHydrangeaSessionAtTurnBoundary(_ sessionID: SessionID) async {
         await hydrangeaNode?.captureDurabilitySession(sessionID.rawValue)
     }
@@ -19104,8 +19642,51 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
 
     // MARK: - Sync host bridge support
 
-    func broadcast(_ event: HostBroadcast) {
+    /// Publish one host event. Two consumers, and only one of them is optional: the peer fan-out
+    /// runs when a sync server is up, and the loopback into this Mac's own projection always runs.
+    /// That asymmetry is the reason the sync-server check lives *here* and not at the call sites —
+    /// callers must emit unconditionally, because skipping the DTO would blind the local fold as
+    /// well as the phone (design §10.1, §10.12).
+    @discardableResult
+    func broadcast(_ event: HostBroadcast) -> UInt64 {
+        // To peers, if any are listening.
         syncBroadcastContinuation?.yield(event)
+        // Loopback (design §10.12): whatever this Mac publishes to peers is applied to the
+        // projection store for this Mac too, through the same DTOs — so the local rows are
+        // folded by the same code path a peer's are. Hooked here rather than at each call site
+        // so a new broadcast can never miss the local store.
+        return projectionApplyLocalBroadcast(event)
+    }
+
+    /// Republish one session's row because something *only the app facet carries* changed — a
+    /// queue slot taken or released, a card offered or retired. None of those touch the `Session`
+    /// record, so none of them ride `mutateSession` → `pushSessionSummary`, and without this the
+    /// facet a viewer folded would stay stale until the next unrelated mutation happened to
+    /// refresh the row. Goes through `broadcast`, so this Mac's own projection store is folded by
+    /// the same DTO the peers get.
+    @discardableResult
+    func broadcastSessionFacetChange(_ id: SessionID) -> UInt64? {
+        guard let session = persistedSessionRecords[id] else { return nil }
+        return broadcast(.sessionUpdated(
+            wireSummary(for: session, pendingApprovals: persistedPendingApprovals[id] ?? [])))
+    }
+
+    /// Outbound `com.nucleic.command` events (SDK §10.11), one stream per control-scope connection.
+    /// A stored property rather than a lazily-built one because `appEvents(for:)` is `nonisolated`:
+    /// the connection asks for its stream synchronously, before there is anywhere to await.
+    nonisolated let appEventHub = NucleicAppEventHub()
+
+    /// Append a transcript note on behalf of a remote (`NucleicAppCommand.note`). Lives here rather
+    /// than in the dispatcher because loading a backgrounded chat's controller is private to the
+    /// store. Returns whether the note landed — a chat whose controller can't be brought up is a
+    /// failure the asking device should see, not a silent drop.
+    @discardableResult
+    func appendRemoteNote(_ id: SessionID, text: String, icon: String?) async -> Bool {
+        guard let controller = await ensureController(for: id, prioritizing: true) else {
+            return false
+        }
+        await controller.note(text, icon: icon)
+        return true
     }
 
     /// Fan a freshly-resolved Intelligence rail out to paired devices. Separate from `broadcast`
@@ -19195,7 +19776,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             projectID: session.projectID.rawValue,
             projectName: projectsByID[session.projectID]?.name ?? "",
             backend: session.backend,
-            status: session.status,
+            status: publishedStatus(for: session),
             disposition: session.lastTurnDisposition,
             title: session.title,
             branch: session.branch ?? "",
@@ -19226,7 +19807,87 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             updatedAt: session.updatedAt,
             lastUserMessageAt: session.lastUserMessageAt,
             movedTo: movedDestination(for: session),
-            arrivedFrom: arrivedSource(for: session))
+            arrivedFrom: arrivedSource(for: session),
+            // Spawn ancestry (SDK §10.2), kept strictly apart from the worktree/lock edge below:
+            // these two drive every worker/supervisor/descendant surface, and a root names itself
+            // so a partially mirrored tree can still say which tree a stranded child belongs to.
+            // A row that was spawned but predates root tracking advertises no root rather than
+            // claiming to be one, which would read as a `rootMismatch` to the generic derivation.
+            workerParentSessionID: session.spawnedBySessionID,
+            workerRootSessionID: session.rootSpawnedBySessionID
+                ?? (session.spawnedBySessionID == nil ? session.id : nil),
+            // LOCKING §5's dependency edge — a nested worktree waiting on its parent's branch.
+            dependencyParentSessionID: session.parentSessionID,
+            worktreePath: session.worktreePath,
+            createdAt: session.createdAt,
+            parentRef: session.parentRef,
+            appFacets: NucleicFacetCodec.setting(
+                nucleicSessionFacet(for: session), namespace: NucleicFacetNamespace.session))
+    }
+
+    /// The status a *published* summary carries. A worker parked on Orchestra's concurrency slot
+    /// reads `.queued` on the wire however its stored row settled: the slot is host-side state that
+    /// never reaches the row, so the row still holds the previous turn's outcome. Viewers that
+    /// predate `.queued` see it down-converted per connection by `ConnectionHandler`.
+    func publishedStatus(for session: Session) -> SessionStatus {
+        orchestraQueuedWorkers.contains(session.id) ? .queued : session.status
+    }
+
+    /// `com.nucleic.session` — the product half of the session projection (SDK §10.2). Authored for
+    /// every published summary beside the legacy fields it will eventually replace (§10.12's dual
+    /// emit), including `orchestra: false`, so a viewer never has to guess from the effort sentinel.
+    /// The three card facets carry the owner-minted id a remote must echo back to act on the card.
+    func nucleicSessionFacet(for session: Session) -> NucleicSessionFacet {
+        NucleicSessionFacet(
+            version: 1,
+            orchestra: OrchestrationMode.isOrchestra(session.effort),
+            orchestraBatch: session.orchestraBatch.map {
+                NucleicOrchestraBatchFacet(id: $0.id, name: $0.name, purpose: $0.purpose)
+            },
+            orchestraSequence: session.orchestraSequence.map {
+                NucleicOrchestraSequenceFacet(
+                    id: $0.id, name: $0.name, purpose: $0.purpose, step: $0.step, count: $0.count,
+                    dependsOnWorkerID: $0.dependsOnWorkerID)
+            },
+            autoShip: session.autoShip,
+            routedLevel: session.routedLevel,
+            routedPurpose: session.routedPurpose,
+            autoShipFailed: session.autoShipFailed,
+            autoShipConflict: session.autoShipConflict,
+            lastEventWasAutoship: session.lastEventWasAutoship,
+            contextSwitchOffer: contextSwitchOffer(for: session.id).map { offer in
+                // An engine/model handover, not a project move: the suggested-project fields stay
+                // empty and the rationale is the classifier's own one-line reason.
+                NucleicContextSwitchOfferFacet(
+                    offerID: offer.id.uuidString, rationale: offer.verdict.reason)
+            },
+            projectMisroute: projectMisrouteAlert(for: session.id).map { alert in
+                NucleicProjectMisrouteFacet(
+                    alertID: alert.id.uuidString,
+                    suggestedProjectID: alert.match.targetProjectID,
+                    suggestedProjectName: alert.match.targetProjectName,
+                    rationale: Self.misrouteRationale(alert.match))
+            },
+            autoshipPRSuggestion: autoshipPRSuggestion(for: session.id).map { suggestion in
+                NucleicAutoshipPRSuggestionFacet(
+                    suggestionID: Self.autoshipSuggestionID(suggestion.id),
+                    branch: suggestion.branch)
+            })
+    }
+
+    /// The card id a remote echoes back on `autoshipPRSuggestion` — the card's own identity
+    /// (session + pushed commit) flattened, so a tap on a superseded card is detectably stale.
+    static func autoshipSuggestionID(_ id: AutoshipPRSuggestion.ID) -> String {
+        "\(id.sessionID.rawValue):\(id.commit)"
+    }
+
+    private static func misrouteRationale(_ match: ProjectMisrouteMatch) -> String {
+        switch match.evidence {
+        case .toolAccess:
+            "The agent reached into \(match.targetProjectName) at \(match.evidencePath)."
+        case .promptKnowledge:
+            "The prompt names \(match.evidencePath), known only to \(match.targetProjectName)."
+        }
     }
 }
 
@@ -19305,6 +19966,30 @@ extension AppStore: HydrangeaTransferClaimProjection {
     }
 }
 
+/// What a Hydrangea dispatch for a given project would do with the mesh as it stands right now —
+/// both the composer's selectable/greyed gate and the reason it can show for either.
+///
+/// The distinction that matters is holder vs cloner: `MeshDispatchScorer.rank` ranks every host
+/// already holding the repository ahead of every host that must clone it first, and a dispatch to
+/// a cloner spends a `createProject` round-trip (a real `git clone`) before the chat starts. That
+/// is worth saying out loud in the composer rather than surprising the user with a slow first send.
+public enum MeshDispatchOutlook: Sendable, Equatable {
+    /// No host on the mesh can take the chat right now; a pick made anyway parks in the durable
+    /// queue until one returns.
+    case unavailable
+    /// A dispatch lands, but this Mac can't name where: a peer Mac's project (its owner does the
+    /// ranking, against a repository identity only it holds), or a managed runner booted on demand.
+    case unattributed
+    /// `hostName` already holds this repository — the chat starts there directly.
+    case holder(hostName: String)
+    /// No host holds it, but `hostName` advertised `canCreateProjects` and the project has an
+    /// origin remote, so the dispatcher clones it there first and then starts the chat.
+    case cloner(hostName: String)
+
+    /// Whether a dispatch sent this instant would start on a host rather than park in the queue.
+    public var lands: Bool { self != .unavailable }
+}
+
 /// `AppStore` is the host authority the iPhone projects (SYNC_PROTOCOL §1). Conformance lives
 /// in this file so it can reach `controllers` and the broadcast continuation; everything is
 /// `@MainActor`, satisfying the protocol's `async` requirements via cross-actor hops.
@@ -19313,7 +19998,14 @@ extension AppStore: SyncHostBridge {
         // hostID is the key hash (rename-proof, collision-free) — never the display name.
         // `startSyncServer` sets it before any connection can ask; the name fallback covers
         // only tests that drive the bridge without the server.
-        HostInfo(hostID: syncHostID ?? syncHostName, hostName: syncHostName)
+        // The product half of unified-projection readiness (SDK §10.7). A viewer treats this host
+        // as projection-capable only when `canServeUnifiedProjection` *and* this facet agree, so
+        // the two are minted from the same place and move together.
+        HostInfo(
+            hostID: syncHostID ?? syncHostName, hostName: syncHostName,
+            appFacets: NucleicFacetCodec.setting(
+                NucleicPeerFacet(version: 1, sessionFacet: 1, projectFacet: 1),
+                namespace: NucleicFacetNamespace.projection))
     }
 
     /// This host's mesh kind, stamped into `Welcome.hostKind` so a device pairing directly with
@@ -19411,7 +20103,29 @@ extension AppStore: SyncHostBridge {
             // point a host that genuinely opens v2 advertises `false` and flaps itself into the
             // gate's `regressed` list. The memberwise default stays `false` for the mirror-image
             // reason: on a build that truly cannot open v2 (iOS, `nucleic-smoke`) silence is true.
-            canStartChatDirect: true)
+            canStartChatDirect: true,
+            // The generic session verbs a remote transcript needs to be more than a reader
+            // (SDK §10.5). Every AppStore-backed host runs them against its own controller:
+            // `skipToolCall` abandons a stuck exec call, `revert` rewinds to a seq, and
+            // `stopBackgroundWatches` ends a `nucleic_monitor` wait — the same primitives the
+            // Mac's own transcript calls, minus the "am I viewing a peer?" guard the UI needs.
+            canSkipToolCall: true,
+            canRevertSession: true,
+            canStopBackgroundWatches: true,
+            // Lock release is the host's own force-release path (LOCKING §7), so any host that
+            // owns the session owns the locks it is being asked to drop.
+            canReleaseLocks: true,
+            // Descendant approvals in one snapshot (§10.4): the host already unions a worker's
+            // pending approvals into its supervisor's queue for its own sidebar, so it can answer
+            // the tree-scoped form without the viewer walking the tree itself.
+            canServeTreeApprovals: true,
+            // App-message routing (§10.11): `com.nucleic.command` requests are decoded by
+            // `NucleicAppCommandDispatcher` and answered with correlated events on this peer's
+            // stream. The generic layer only carries the envelope.
+            canRouteAppMessages: true,
+            // The generic half of unified-projection readiness (§10.7). Its product half is the
+            // `com.nucleic.projection` facet in `hostInfo`; a viewer requires both.
+            canServeUnifiedProjection: true)
     }
 
     /// Mint a join code for a phone relaying "add a device to this mesh" (`ClientMsg
@@ -19750,7 +20464,7 @@ extension AppStore: SyncHostBridge {
             },
             repository: WorktreeTransferRepository(worktrees),
             mirrorSource: mirror,
-            stagingRoot: transcriptsDir.deletingLastPathComponent()
+            stagingRoot: storageLocations.dataRoot
                 .appendingPathComponent("transfers", isDirectory: true))
     }
 
@@ -19965,8 +20679,14 @@ extension AppStore: SyncHostBridge {
     /// Mac or a cloud runner) that advertised the transfer capability. Feeds the "Move to …"
     /// picker. `canOwnSessions` (not `== .mac`) so a runner is a valid destination
     /// (docs/HYDRANGEA_RUNNER.md §3).
+    /// Also gated on unified-projection readiness (design §10.7): a Mac whose rows we're already
+    /// hard-blocking behind an "Update Nucleic" prompt is not somewhere to move a chat *to* —
+    /// it would vanish from the sidebar the moment it arrived.
     public func transferDestinations() -> [PeerClient.PeerPresence] {
-        meshPeers.filter { $0.connected && $0.canReceiveSessionTransfer && $0.kind.canOwnSessions }
+        meshPeers.filter {
+            $0.connected && $0.canReceiveSessionTransfer && $0.kind.canOwnSessions
+                && projectionTransferReady($0)
+        }
     }
 
     /// One entry in a chat's "Transfer…" menu: where it can go, and how to say so. `isThisMac`
@@ -20002,7 +20722,8 @@ extension AppStore: SyncHostBridge {
             deviceID: me, label: syncHostName.isEmpty ? "This Mac" : "\(syncHostName) (this Mac)",
             isThisMac: true)]
         for peer in owner.remotePeers
-        where peer.online && peer.kind.canOwnSessions && peer.deviceID != me && peer.deviceID != hostID {
+        where peer.online && peer.kind.canOwnSessions && peer.deviceID != me && peer.deviceID != hostID
+            && projectionHostIsReady(peer.deviceID) {
             items.append(TransferDestination(
                 deviceID: peer.deviceID, label: peer.label, isThisMac: false))
         }
@@ -20139,7 +20860,7 @@ extension AppStore: SyncHostBridge {
                 worktree: URL(fileURLWithPath: path), branch: branch, baseSHA: baseSHA,
                 branchTipSHA: tip, availableBaseSHAs: [baseSHA, tip]),
             payloads: inventory,
-            stagingRoot: transcriptsDir.deletingLastPathComponent()
+            stagingRoot: storageLocations.dataRoot
                 .appendingPathComponent("transfers", isDirectory: true),
             quiesce: quiesce)
         transferSourceLeaseContexts[leaseID] = TransferSourceLeaseContext(
@@ -20414,6 +21135,67 @@ extension AppStore: SyncHostBridge {
             toolSummaries: toolSummaryLinesForSnapshot(id))
     }
 
+    /// A session's pending approvals *without* building a snapshot — the point of the requirement
+    /// (§10.4): tree fan-out asks this once per descendant, and going through `snapshot` would
+    /// materialize a controller and decode a 200-event tail for each one. A live controller answers
+    /// from its own queue; anything else is read from the pending-approval table.
+    ///
+    /// Same visibility rules as `snapshot`: a session claimed by an in-flight transfer, and an
+    /// ephemeral (Scratch) chat, are invisible to peers and answer empty rather than leaking a queue.
+    public func pendingApprovals(for id: SessionID) async -> [ApprovalRequest] {
+        guard !sessionIsTransferClaimed(id) else { return [] }
+        if let controller = controllers[id] {
+            let snap = await controller.snapshot
+            return isEphemeral(snap.session) ? [] : snap.pendingApprovals
+        }
+        if let row = persistedSessionRecords[id], isEphemeral(row) { return [] }
+        if let cached = persistedPendingApprovals[id] { return cached }
+        return ((try? await database.loadPendingApprovals()) ?? [:])[id] ?? []
+    }
+
+    /// A subscribing device that renders its own supervisor composer asks for the whole tree's
+    /// blocked requests alongside the session's own (§10.4). `treePendingApprovals` is the *same*
+    /// set the Mac's composer shows for that chat — `presentedApprovals`: its own queue plus every
+    /// still-visible request raised by its spawn tree, answered-but-in-flight cards filtered out,
+    /// in one stable oldest-first order — so both renderers of this authority agree card for card.
+    ///
+    /// Only the extra field is added; a client that didn't ask (or an older one) gets the identical
+    /// snapshot it always did, with `treePendingApprovals` absent rather than empty.
+    public func snapshot(
+        _ id: SessionID, sinceSeq: UInt64?, includeDescendantApprovals: Bool
+    ) async -> SessionSnapshot? {
+        guard let own = await snapshot(id, sinceSeq: sinceSeq) else { return nil }
+        guard includeDescendantApprovals else { return own }
+        return SessionSnapshot(
+            summary: own.summary, recentEvents: own.recentEvents,
+            pendingApprovals: own.pendingApprovals, cursor: own.cursor,
+            toolSummaries: own.toolSummaries,
+            treePendingApprovals: presentedApprovals(for: id, ownPending: own.pendingApprovals))
+    }
+
+    /// `id`'s spawn-tree descendants, read from the in-memory `summaries` index instead of the
+    /// protocol default's `sessionSummaries()` — which reloads every row from the database and
+    /// re-derives a wire summary for each, on a call the tree fan-out makes per snapshot. The walk
+    /// is `WorkerSessionTree`'s: a node belongs to the subtree when its lineage root or any ancestor
+    /// in its spawn chain is `id`, with a visited set so a cycle in mirrored data can't hang the host.
+    public func descendantSessions(of id: SessionID) async -> [SessionID] {
+        let index = Dictionary(
+            summaries.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        func isDescendant(_ candidate: SessionID) -> Bool {
+            var cursor: SessionID? = candidate
+            var visited: Set<SessionID> = []
+            while let current = cursor, visited.insert(current).inserted,
+                  let row = index[current] {
+                if row.rootSpawnedBySessionID == id || row.spawnedBySessionID == id { return true }
+                cursor = row.spawnedBySessionID
+            }
+            return false
+        }
+        return summaries.map(\.id)
+            .filter { $0 != id && isDescendant($0) }
+            .sorted { $0.rawValue < $1.rawValue }
+    }
+
     /// Serve a session's transcript events after `afterSeq` for full-transcript mesh sync
     /// (`ClientMsg.fetchTranscript`). Unlike `snapshot` (which is capped at a 200-event tail and
     /// requires a live controller), this returns the *whole* history and falls back through three
@@ -20496,9 +21278,14 @@ extension AppStore: SyncHostBridge {
                 isNucleicControlled: project.isNucleicControlled,
                 nvrsionActive: project.nvrsionActive,
                 sandboxed: project.sandbox?.enabled == true,
-                branches: dashboardBranchNames[project.id] ?? [])
+                branches: dashboardBranchNames[project.id] ?? [],
+                rootPath: project.rootPath.isEmpty ? nil : project.rootPath,
+                appFacets: NucleicFacetCodec.setting(
+                    nucleicProjectFacet(for: project),
+                    namespace: NucleicFacetNamespace.project))
         }
         refreshDashboardBranchNamesIfStale()
+        refreshDashboardBuildRunIfStale()
         let todos = self.todos.map { todo in
             WireTodo(
                 id: todo.id, text: todo.text, summary: todo.summary,
@@ -20512,6 +21299,32 @@ extension AppStore: SyncHostBridge {
             counts: counts, activity: activity, projects: projects, todos: todos,
             usage: wireUsage(), codexUsage: codexUsage, grokUsage: grokUsage,
             statusFeeds: wireStatusFeeds())
+    }
+
+    /// `com.nucleic.project` — the product half of the project projection (SDK §10.3), authored
+    /// beside the legacy `isNucleicControlled`/`nvrsionActive` fields it will eventually replace.
+    ///
+    /// Every input is a cached, synchronous read: this runs inside `dashboardSnapshot()`, which
+    /// fires on every mutation that touches Home. In particular the trunk's pending-work bit is
+    /// the published `nvrsionHasPendingIntegration` mirror rather than `NvrsionTrunk.hasPendingWork`,
+    /// which shells out to git.
+    func nucleicProjectFacet(for project: Project) -> NucleicProjectFacet {
+        NucleicProjectFacet(
+            version: 1,
+            isNucleicControlled: project.isNucleicControlled,
+            nvrsionActive: project.nvrsionActive,
+            nvrsionTrunk: project.nvrsionActive
+                ? project.nvrsion.map { nvrsion in
+                    NucleicNvrsionTrunkFacet(
+                        branch: nvrsion.trunkBranch,
+                        baseBranch: project.defaultBranch.value,
+                        hasPendingChanges: nvrsionHasPendingIntegration(project.id),
+                        integrationFailure: nvrsionIntegrationFailure(project.id))
+                }
+                : nil,
+            knowledgeGraphAvailable: hasKnowledgeGraph(project.id),
+            buildRun: dashboardBuildRunFacet(for: project.id),
+            autoShipBranch: project.autoShipBranch?.value)
     }
 
     /// The account quota windows for the phone's gauges — the same `subscriptionUsage`
@@ -20909,6 +21722,36 @@ extension AppStore: SyncHostBridge {
         throw WireError(code: .alreadyResolved, message: "approval already resolved")
     }
 
+    /// Resolve an approval **this Mac owns**, for a remote device that answered its card
+    /// (SDK §10.5). The whole point is the branch that isn't here: `respondToApproval` above
+    /// forwards to `openHostID` because it serves this Mac's own UI, where an open peer chat means
+    /// the card on screen belongs to that peer. `openHostID` says what this operator is *looking
+    /// at* and has nothing to do with who owns the request a phone just answered — routing on it
+    /// would bounce an owned approval onto the mesh (and, for a peer that is itself viewing us,
+    /// straight back). So this searches local controllers only, and every incoming
+    /// `respondApproval` from `ConnectionHandler` lands here.
+    ///
+    /// Otherwise identical semantics: first responder wins, `responder` is recorded as
+    /// `ApprovalResolved.decidedBy`, the card is optimistically retired for the length of the
+    /// round-trip, and an id no local controller holds is `alreadyResolved` rather than an error
+    /// about a session — the race was simply lost (usually to this Mac's own click).
+    public func resolveOwnedApproval(
+        _ id: ApprovalID, _ decision: Decision, by responder: String
+    ) async throws {
+        for (_, controller) in controllers {
+            let pending = await controller.snapshot.pendingApprovals
+            guard pending.contains(where: { $0.id == id }) else { continue }
+            markApprovalAnswered(id)
+            do { try await controller.respondToApproval(id, decision, by: responder) }
+            catch {
+                await unmarkApprovalAnswered(id, controller)
+                throw error
+            }
+            return
+        }
+        throw WireError(code: .alreadyResolved, message: "approval already resolved")
+    }
+
     public func sendInput(_ id: SessionID, _ input: AgentInput) async throws {
         // A session mid-transfer (or already moved) is inert here — it must not accept a turn
         // while the destination owns it (mesh P5 "never runs in two places").
@@ -20947,6 +21790,149 @@ extension AppStore: SyncHostBridge {
         meshMessageWaiters.removeValue(forKey: id)?
             .continuation.resume(returning: "{\"unavailable\": true, \"reason\": \"interrupted\"}")
         await controller.interrupt()
+    }
+
+    /// A remote Stop that says *why*. The reason is written into the transcript as a note before
+    /// the interrupt (`SessionController.interrupt(reason:)`), so a chat stopped from a device that
+    /// isn't showing it doesn't just end mid-sentence. A nil/blank reason is exactly the plain
+    /// interrupt above, so nothing changes for a client that doesn't send one.
+    public func interrupt(_ id: SessionID, reason: String?) async throws {
+        guard let reason, !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return try await interrupt(id)
+        }
+        guard let controller = await ensureController(for: id, prioritizing: true) else {
+            throw WireError(code: .unknownSession, message: "no such session", sessionID: id)
+        }
+        meshMessageWaiters.removeValue(forKey: id)?
+            .continuation.resume(returning: "{\"unavailable\": true, \"reason\": \"interrupted\"}")
+        await controller.interrupt(reason: reason)
+    }
+
+    /// The Skip button, pressed from a device that renders the transcript but has no `ToolCall` to
+    /// hand over — only the card's id. The controller resolves it against the calls still in
+    /// flight; an id that already returned is `alreadyResolved`, because the pressing device was
+    /// looking at a card the host has since finished, not at an unknown session.
+    public func skipToolCall(_ id: SessionID, toolCallID: String) async throws {
+        guard let controller = await ensureController(for: id, prioritizing: true) else {
+            throw WireError(code: .unknownSession, message: "no such session", sessionID: id)
+        }
+        guard await controller.skipToolCall(toolCallID: toolCallID) else {
+            throw WireError(
+                code: .alreadyResolved, message: "that tool call already finished", sessionID: id)
+        }
+    }
+
+    /// Rewind a chat to just before the user message at `toSeq` (undo), driven from a remote.
+    ///
+    /// When this Mac has the chat open, it goes through `revertOpenSession` so the open transcript
+    /// is rewritten by the code that owns that state; the mesh fan-out is identical either way.
+    /// Otherwise the same three pushes happen here: the truncate (`.transcriptReverted`, which
+    /// *shrinks* mirrors — `.events` can only grow one), the refreshed row, and the local summary.
+    public func revert(_ id: SessionID, toSeq: UInt64) async throws {
+        guard let controller = await ensureController(for: id, prioritizing: true) else {
+            throw WireError(code: .unknownSession, message: "no such session", sessionID: id)
+        }
+        if id == openSessionID, openHostID == nil {
+            guard await revertOpenSession(toSeq: toSeq) != nil else {
+                throw WireError(
+                    code: .unsupported, message: "that message can't be reverted", sessionID: id)
+            }
+            return
+        }
+        guard await controller.revert(toSeq: toSeq) != nil else {
+            throw WireError(
+                code: .unsupported, message: "that message can't be reverted", sessionID: id)
+        }
+        let snapshot = await controller.snapshot
+        persistedSessionRecords[id] = snapshot.session
+        upsertSummary(SessionSummary(snapshot.session, pendingApprovals: snapshot.pendingApprovals))
+        broadcast(.transcriptReverted(
+            id, throughSeq: snapshot.session.lastSeq,
+            revertEpoch: snapshot.session.revertEpoch))
+        let projectionSequence = broadcast(.sessionUpdated(
+            wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals)))
+        await projectionAwaitLocalApplication(projectionSequence)
+    }
+
+    /// End a background wait from a remote — the same teardown as the composer's Stop button
+    /// (`stopOpenSessionMonitors`) minus its `openHostID` guard, which is there because the *button*
+    /// is meaningless on a mirrored chat. This entry point is only ever reached for a session this
+    /// Mac owns and runs, so the watches are genuinely here to stop.
+    ///
+    /// The parked turn settles inside `SessionController.stopBackgroundWatches`; the disposition
+    /// move it makes emits no event of its own, so the refreshed row is pushed explicitly or a
+    /// remote would keep reading "Monitoring…".
+    public func stopBackgroundWatches(_ id: SessionID) async throws {
+        guard let controller = await ensureController(for: id, prioritizing: true) else {
+            throw WireError(code: .unknownSession, message: "no such session", sessionID: id)
+        }
+        let stopped = await controller.stopBackgroundWatches()
+        guard !stopped.isEmpty else { return }
+        await containerManager?.releaseBackgroundWait(id)
+        await macVMManager?.releaseBackgroundWait(id)
+        let what = stopped.count == 1
+            ? "“\(stopped[0])”"
+            : "\(stopped.count) watches (\(stopped.map { "“\($0)”" }.joined(separator: ", ")))"
+        await controller.note("Stopped watching \(what).", icon: "binoculars")
+        let snapshot = await controller.snapshot
+        persistedSessionRecords[id] = snapshot.session
+        upsertSummary(SessionSummary(snapshot.session, pendingApprovals: snapshot.pendingApprovals))
+        broadcast(.sessionUpdated(
+            wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals)))
+    }
+
+    /// Clear a session's lock footprint so it stops blocking other agents — the remote form of the
+    /// manual escape hatch, and the same unfenced release the Mac's own button takes. Deliberately
+    /// controller-free: a session whose run has died is exactly the one whose locks are stuck, and
+    /// requiring a live controller here would refuse the case the verb exists for.
+    public func releaseLocks(_ id: SessionID) async throws {
+        await forceReleaseLocks(id)
+    }
+
+    /// Serve one `com.nucleic.command` request (SDK §10.11). The whole verb table lives in
+    /// ``NucleicAppCommandDispatcher``; this is only the transport adapter, so the sync path and
+    /// the Hydrangea path below reach exactly the same code.
+    public func handleAppRequest(
+        _ message: SyncAppMessage, from peer: SyncAppMessagePeer
+    ) async throws {
+        try nucleicAppCommandDispatcher(
+            deviceID: peer.deviceID, deviceName: peer.deviceName, grantedScope: peer.grantedScope
+        ).handle(namespace: message.namespace, body: message.body)
+    }
+
+    public nonisolated func appEvents(
+        for peer: SyncAppMessagePeer
+    ) -> AsyncStream<SyncAppMessage> {
+        Self.appEventStream(appEventHub.stream(for: peer.deviceID)) {
+            SyncAppMessage(namespace: NucleicFacetNamespace.command, body: $0)
+        }
+    }
+
+    /// One dispatcher per request: it holds no state, so building it fresh keeps the peer identity
+    /// it decides with impossible to confuse between concurrent requests.
+    private func nucleicAppCommandDispatcher(
+        deviceID: String, deviceName: String, grantedScope: DeviceScope
+    ) -> NucleicAppCommandDispatcher {
+        NucleicAppCommandDispatcher(
+            store: self, hub: appEventHub,
+            peer: NucleicAppCommandPeer(
+                deviceID: deviceID, deviceName: deviceName, grantedScope: grantedScope))
+    }
+
+    /// Wrap the hub's opaque bodies in whichever transport's envelope asked for them. The pump task
+    /// is cancelled when the consumer drops the stream, which finishes the hub's side and
+    /// unregisters the subscriber — so a dropped connection leaves nothing behind.
+    private nonisolated static func appEventStream<Message: Sendable>(
+        _ bodies: AsyncStream<JSONValue>,
+        wrap: @escaping @Sendable (JSONValue) -> Message
+    ) -> AsyncStream<Message> {
+        AsyncStream { continuation in
+            let pump = Task {
+                for await body in bodies { continuation.yield(wrap(body)) }
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in pump.cancel() }
+        }
     }
 
     public func resolveProcessStall(_ id: SessionID, stallID: String, kill: Bool) async throws {
@@ -21041,8 +22027,9 @@ extension AppStore: SyncHostBridge {
         // Refresh this Mac's own sidebar too — a favorite/archive/rename arriving over the
         // wire is the same mutation the local UI makes, and must render the same way.
         upsertSummary(SessionSummary(snapshot.session, pendingApprovals: snapshot.pendingApprovals))
-        broadcast(.sessionUpdated(
+        let projectionSequence = broadcast(.sessionUpdated(
             wireSummary(for: snapshot.session, pendingApprovals: snapshot.pendingApprovals)))
+        await projectionAwaitLocalApplication(projectionSequence)
     }
 
     public func broadcasts() async -> AsyncStream<HostBroadcast> {
@@ -21244,21 +22231,56 @@ extension AppStore: SyncHostBridge {
         return descriptors
     }
 
-    /// Whether the composer should offer the "Mesh" destination for `project`: some connected,
-    /// acknowledging peer's presence card holds a matching repo. Synchronous (drives a menu's
-    /// visibility every render) — identity matching uses the cached descriptor, falling back to
-    /// UUID-only until the first presence publish warms the cache.
-    public func meshDispatchAvailable(for project: Project) -> Bool {
-        let descriptor = projectDescriptorCache[project.id] ?? ProjectDescriptor(
-            projectID: project.id, name: project.name, rootCommitSHA: nil,
-            normalizedRemote: nil, defaultBranch: project.defaultBranch.value)
-        return runnerPresenceByHost.contains { hostID, presence in
-            guard hostID != castOriginID, presence.acceptsMeshDispatch,
-                  presence.canRunAgents, presence.kind.canOwnSessions else { return false }
-            guard let peer = meshPeers.first(where: { $0.deviceID == hostID }),
-                  peer.connected, peer.canAcknowledgeDispatch else { return false }
-            return presence.projects.contains { $0.matches(descriptor) }
+    /// Rankable dispatch candidates from this Mac's own view of the mesh: every peer's presence
+    /// card paired with the liveness and dispatch-ack facts only the local connection knows. The
+    /// cockpit twin of `HydrangeaNode.dispatchCandidates()`, so the composer previews a dispatch
+    /// with the same inputs the node routes it with. Excludes this Mac — "Hydrangea" means
+    /// anywhere but here.
+    private func meshDispatchCandidates() -> [MeshDispatchScorer.Candidate] {
+        runnerPresenceByHost.compactMap { hostID, presence in
+            // Readiness gates dispatch as well as the sidebar (design §10.7): a Mac whose rows we're
+            // hard-blocking would swallow the dispatched chat into the same blank.
+            guard hostID != castOriginID, projectionHostIsReady(hostID),
+                  let peer = meshPeers.first(where: { $0.deviceID == hostID })
+            else { return nil }
+            return MeshDispatchScorer.Candidate(
+                hostID: hostID, presence: presence, live: peer.connected,
+                canAcknowledgeDispatch: peer.canAcknowledgeDispatch,
+                canReceiveSessionTransfer: peer.canReceiveSessionTransfer)
         }
+    }
+
+    /// What a Hydrangea dispatch for `project` would do with the hosts visible right now, decided
+    /// by the very scorer that routes it (``MeshDispatchScorer/rank``) so the composer's offer can
+    /// never be narrower than the engine behind it. Synchronous (drives a menu every render) —
+    /// identity matching uses the cached descriptor, falling back to UUID-only until the first
+    /// presence publish warms the cache.
+    ///
+    /// Until 2026-09-03 this asked only whether some peer's card *held* a matching repo, which is
+    /// strictly narrower than `rank`: that accepts a non-holder advertising `canCreateProjects` as
+    /// a **cloner** (ranked after every holder) whenever a clone URL exists, and
+    /// `HydrangeaNodeDispatch.attemptDispatch` acts on it by sending `createProject` first. So a
+    /// mesh of hosts that simply hadn't cloned the repo yet — the ordinary state of a fresh runner,
+    /// whose store `createProject` exists to seed (HYDRANGEA_RUNNER §7) — greyed the row out and
+    /// blamed it on nobody being free, when the host was free and merely didn't hold the project.
+    public func meshDispatchOutlook(for project: Project) -> MeshDispatchOutlook {
+        let descriptor = descriptor(for: project)
+        // `rank` consults the clone URL only for nil-ness, and `normalizedRemote` is non-nil
+        // exactly when `git remote get-url origin` succeeds — the same command `projectCloneURL`
+        // runs to produce the real URL at dispatch time. So the cached descriptor answers
+        // "is there something to clone from" without a git round-trip on the main actor.
+        guard let pick = MeshDispatchScorer.rank(
+            candidates: meshDispatchCandidates(), project: descriptor,
+            backend: nil, cloneURL: descriptor.normalizedRemote).first
+        else { return .unavailable }
+        let host = meshHostLabel(pick.hostID)
+        return pick.mustClone ? .cloner(hostName: host) : .holder(hostName: host)
+    }
+
+    /// Whether the composer should offer the "Mesh" destination for `project`: the scorer finds a
+    /// connected, acknowledging peer that either holds the repo or can clone it.
+    public func meshDispatchAvailable(for project: Project) -> Bool {
+        meshDispatchOutlook(for: project).lands
     }
 
     /// Whether the composer should even *offer* the Hydrangea destination for `project`: a live
@@ -21317,12 +22339,32 @@ extension AppStore: SyncHostBridge {
 
     public func meshDispatchPossible(for summary: ProjectSummary) -> Bool {
         guard let project = projectsByID[summary.id], !summary.isRemote else {
-            // No presence card to consult, so no way to grey the row out honestly. Offer it: the
-            // owner parks the chat on itself if the mesh turns out to be empty, which never loses
-            // the chat — the same graceful outcome the local path's durable queue gives.
-            return hasMeshDispatchHosts
+            // The owner does the ranking — it holds the repo and this Mac has no descriptor to
+            // score against — so the only fact worth checking from here is whether the chat can
+            // be handed to it at all: connected, and acknowledging dispatch. Beyond that the
+            // owner parks the chat on itself if its mesh turns out to be empty, which never loses
+            // it. (Until 2026-09-03 this read the *offline* paired roster, so the row stayed
+            // selectable while pointing at a Mac that was asleep.)
+            guard let hostID = summary.hostID else { return hasMeshDispatchHosts }
+            return meshPeers.contains {
+                $0.deviceID == hostID && $0.connected && $0.canAcknowledgeDispatch
+            }
         }
         return meshDispatchPossible(for: project)
+    }
+
+    /// ``meshDispatchOutlook(for:)`` for a project selected anywhere in the mesh. A peer's project
+    /// resolves only as far as "a dispatch lands" — naming the host that would take it needs the
+    /// repository identity, which belongs to the owner.
+    public func meshDispatchOutlook(for summary: ProjectSummary) -> MeshDispatchOutlook {
+        guard let project = projectsByID[summary.id], !summary.isRemote else {
+            return meshDispatchPossible(for: summary) ? .unattributed : .unavailable
+        }
+        let outlook = meshDispatchOutlook(for: project)
+        // No host of the user's own, but a managed runner can be booted on demand: the dispatch
+        // lands, on a machine that doesn't exist yet and so can't be named.
+        if outlook == .unavailable, RunnerSettings.serviceEnabled { return .unattributed }
+        return outlook
     }
 
     /// Fold fresh presence casts into the dispatcher's candidate pool (latest per host).
@@ -22673,6 +23715,28 @@ extension AppStore: SyncHostBridge {
             start = end
         } while start < casts.endIndex
         return batches
+    }
+}
+
+extension AppStore: HydrangeaAppMessageDelegate {
+    /// The node's path to the same verb table the sync server reaches — see the `SyncAppMessage`
+    /// pair above. Both transports carry an opaque body they never open, so the only difference
+    /// between them here is the envelope type.
+    public func handleAppRequest(
+        _ message: HydrangeaAppMessage,
+        from peer: HydrangeaAppMessagePeer
+    ) async throws {
+        try nucleicAppCommandDispatcher(
+            deviceID: peer.deviceID, deviceName: peer.deviceName, grantedScope: peer.grantedScope
+        ).handle(namespace: message.namespace, body: message.body)
+    }
+
+    public nonisolated func appEvents(
+        for peer: HydrangeaAppMessagePeer
+    ) -> AsyncStream<HydrangeaAppMessage> {
+        Self.appEventStream(appEventHub.stream(for: peer.deviceID)) {
+            HydrangeaAppMessage(namespace: NucleicFacetNamespace.command, body: $0)
+        }
     }
 }
 

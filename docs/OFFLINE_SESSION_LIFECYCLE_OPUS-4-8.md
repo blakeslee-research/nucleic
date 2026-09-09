@@ -253,6 +253,14 @@ Three carriers, in order of latency:
 
 Relay is permitted for all three (P7).
 
+The owner-authored unified projection is the read model for all three carriers
+(HYDRANGEA_SDK_DESIGN §10). A remote Mac or iPhone applies `sessionList` as a wholesale host
+replacement and `sessionUpdated` as an upsert, then folds lifecycle fields together with the
+owner's generic lineage and Nucleic facets. It does not synthesize a second session row from the
+intent ledger. Local sessions enter the same store through loopback. A host lacking
+`canServeUnifiedProjection` is hard-blocked, so a legacy lifecycle value is never presented as a
+complete modern row.
+
 ---
 
 ## 4. Who may carry an intent
@@ -364,10 +372,20 @@ so the next reconcile retries, rather than being lost with the error message.
 ### 5.3 Cascades
 
 `deleteSession` and `setSessionArchived` both cascade to orchestra workers
-(`AppStore.swift:7429-7433`, `:7351+`) and `cascadeChildren`. Cascades are computed **on the
+(`Sources/NucleicCore/AppStore.swift:13751–13759`, `:13583–13592`) and `cascadeChildren`.
+Cascades are computed **on the
 owner at fold time**, from the owner's own `summaries` — never shipped in the ledger. A remote
-device does not know the worker set, and a stale worker list in a replayed record would delete
+device does not author the worker set, and a stale worker list in a replayed record would delete
 the wrong rows.
+
+Remote devices may now **display** the owner-authored worker tree from projected
+`workerParentSessionID`/`workerRootSessionID` — the spawn ancestry, distinct from the
+`dependencyParentSessionID` that carries worktree/lock lineage — but that does not move cascade
+authority. They never expand a
+delete/archive intent into descendant ids and never infer a cascade from their possibly stale
+store. The owner computes and commits the cascade from its authoritative session graph, then
+publishes the resulting wholesale list/updates; remote projections consume that outcome. Tree
+approval carriage is likewise observational and does not authorize a viewer to mutate lineage.
 
 ---
 

@@ -7,7 +7,9 @@ import NucleicProtocol
 /// Non-visual contract for the Mesh Viewer: every source/action the window reads is populated in
 /// one fixture. The true SwiftUI rendering check remains an explicit manual follow-up.
 @MainActor
-@Suite("Hydrangea Mesh Viewer data sources", .serialized, .isolatedContainerSettings)
+@Suite(
+    "Hydrangea Mesh Viewer data sources", .serialized, .isolatedContainerSettings,
+    .serializedHydrangeaNodeOverride)
 struct HydrangeaMeshViewerDataSourceTests {
     @Test func allSixViewerSourcesAreNonVacuousAndMutationsHitTheSameSources() async throws {
         let repo = try await GitTestRepo()

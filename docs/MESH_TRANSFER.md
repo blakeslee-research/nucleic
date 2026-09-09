@@ -292,16 +292,18 @@ Activity (`userInfo` carries `hostID` so `respondFromNotification` targets the o
 broadcasting). Optional next: an *aggregate* session list (all hosts' sessions grouped by Mac) rather
 than the switch-active model.
 
-### ✓ Mac sidebar — unified local/remote representation (mesh session sync)
+### ◐ Mac sidebar — unified local/remote representation (mesh session sync)
 
-The **Mac app** now represents peer Macs' projects and sessions *identically* to local ones,
-through one abstraction layer rather than a separate mesh section:
+The **Mac app** has one row vocabulary and a folded project list, but it does not yet represent
+peer-owned sessions identically end to end. `SessionSummary.init(wire:hostID:)` currently discards
+worker lineage (`Sources/NucleicCore/AppStore.swift:411–430`), and many views still reach local
+`Project`/controller state. HYDRANGEA_SDK_DESIGN §10 replaces this partial unification with one
+host-qualified projection store and product fold:
 
-- **Model**: `ProjectSummary` (`Project.swift`) is the project analogue of `SessionSummary` — one
-  compact shape both origins map into, with `hostID`/`hostLabel` as the origin marker. The local
-  `SessionSummary` gained `hostID` + `init(wire:hostID:)`, so one row model (and one `SessionRow`)
-  serves both. Row identity is origin-qualified (`sidebarRowID`) because a moved session's local
-  tombstone and its live twin mirrored back from the new owner share a raw `SessionID`.
+- **Model**: `ProjectSummary` and `SessionSummary` remain source DTOs, but both local and peer rows
+  enter `HydrangeaProjectionStore` under a real host id and fold through `NucleicProjection`.
+  There is no `nil == local` identity. Row identity stays `(hostID, projectID/sessionID)` because a
+  moved tombstone and live twin may share a raw id.
 - **Lists**: `AppStore.sidebarProjects` interleaves every connected peer's projects with local ones
   (name-sorted, like the local list); `summaries(for:)`/`archivedSummaries(for:)` serve remote
   projects from the peer's mirrored session list through the same comparators; Recents and the
@@ -328,12 +330,32 @@ through one abstraction layer rather than a separate mesh section:
   (new-chat composer picks across the mesh; `RemoteProjectView` is the overview page). Owner-side
   fixes make mirrors converge: `mutateSession`(+`ForRemote`) broadcast `sessionUpdated`, and
   `deleteSession` pushes a fresh `sessionList` (deletions had no broadcast at all).
-- **Still local-only** (hidden, not inert, for remote): Mark Done (the wire verb
-  `markSessionDone` exists — the phone's Sessions list and chat ⋯ menu use it, gated on
-  `WireCapabilities.canMarkSessionDone` — but this sidebar doesn't track that capability
-  per peer yet, so peer rows stay hidden), project-level rename/archive/delete/convert,
-  branch/worktree/attachments/ship in the composer, and the worktree-rooted chrome
-  (panels, Build/Run, git ops).
+- **Workers and supervisors**: generic `workerParentSessionID`/`workerRootSessionID` keep every
+  worker under its supervisor instead of leaking it as a top-level row. They are separate from
+  `dependencyParentSessionID`, which carries worktree/lock ancestry (LOCKING §5) and never feeds
+  the Workers tree — a directly spawned worker commonly has no worktree parent at all
+  (`Sources/NucleicCore/Session.swift:70–87`, `Sources/NucleicCore/AppStore.swift:11379–11395`). Nucleic facets restore Orchestra
+  batch/sequence grouping, while generic status/disposition restores queued and monitoring. The
+  Workers panel, supervisor rollup and composer `WorkersWorkingBar` consume the same fold for both
+  origins.
+- **Transfer and dispatch readiness**: a destination must advertise *both* halves of projection
+  readiness — the generic `canServeUnifiedProjection` bit and the `com.nucleic.projection` peer
+  facet — before it is offered. Today `transferDestinations()` requires only connection, ownership
+  kind and transfer capability (`Sources/NucleicCore/AppStore.swift:20055–20061`), and
+  `meshDispatchPossible(for:)` checks only dispatch acknowledgement (`:21442–21455`), so a session
+  could be moved to a host and then vanish behind the render hard block. A reachable but
+  unready peer is shown in the update-required state instead of as a destination.
+- **Capability and update gates**: Mark Done, Skip, Revert, Stop watching, Release locks and other
+  verbs render from advertised capabilities, never origin. A connected Mac without
+  `canServeUnifiedProjection` contributes no projects/sessions and appears as one “Update Nucleic
+  on <Mac>” row.
+- **Only physical-owner exception**: Terminal, Finder, Copy Path and Obsidian-vault configuration
+  are visible but disabled for a peer-owned worktree, with text naming the owning Mac. Paths may
+  be rendered as owner paths; they are not opened on the viewer.
+
+> **Owner decision (2026-09-03).** “Unified” means the local Mac publishes through the same DTO,
+> store and fold as peers. The existing folded-sidebar seam is retained as behavior, not as the
+> final data architecture. Older peers are hard-blocked rather than rendered partially.
 
 ### ◐ Phase 5 — Session transfer Mac→Mac — ENGINE + DESTINATION + SOURCE-DRIVER + UI DONE; live two-Mac validation pending
 

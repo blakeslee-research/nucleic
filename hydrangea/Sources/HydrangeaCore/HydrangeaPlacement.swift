@@ -13,13 +13,16 @@ import Crypto
 ///     base       = top-R of (eligible \ pinned) by descending score, R = 2
 ///     replicaSet = pinned ∪ base
 ///
-/// Pure functions only — roster in, replica set out — so the whole policy is table-testable.
+/// Pure functions only — roster in, replica set out — so the rendezvous formula is table-testable.
+/// `HydrangeaStoragePolicy` is the production caller: it folds storage advertisements into these
+/// inputs while keeping capacity buckets out of scoring.
 public enum HydrangeaPlacement {
     /// D3: replicas beyond the owner. Fewer eligible members ⇒ replicate to what exists and
     /// *warn* (`reduced redundancy` / `not protected`); never block the session.
     public static let defaultReplicaCount = 2
 
-    /// A roster member as placement sees it (from mesh-roster gossip + key custody).
+    /// A roster member as placement sees it. Production inputs are folded by
+    /// `HydrangeaStoragePolicy` from mesh-roster advertisements and key eligibility.
     public struct Member: Sendable, Equatable {
         public let hostID: String
         /// Macs + runners only; never phones (capability `canMirrorHydrangea`).

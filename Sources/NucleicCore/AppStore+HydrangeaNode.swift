@@ -89,6 +89,7 @@ extension AppStore {
             host: self,
             durability: self,
             dispatch: self,
+            appMessages: self,
             credentials: self,
             intelligence: HydrangeaAppStoreIntelligenceExecutor(store: self),
             transferPayloads: self)
@@ -223,6 +224,10 @@ extension AppStore {
                 // waiter that `startDispatchedChat`/`createRemoteProject` is suspended on, so
                 // the app must not re-deliver it (that would double-settle the request).
                 foldHydrangeaDispatchOutcome(outcome)
+            case .appEvent(let peerDeviceID, let message):
+                // Layer 1 still retains the opaque body, while the product router gets the same
+                // event for accepted/terminal correlation and projection invalidation handling.
+                await projectionReceiveAppEvent(message, from: peerDeviceID)
             case .durabilityDiagnosticsChanged(let diagnostics):
                 foldHydrangeaDurabilityDiagnostics(diagnostics)
             case .headAdvanced, .lockLedgerAdvanced:
@@ -420,6 +425,11 @@ extension AppStore {
         let peers = snapshot.peers.map(PeerClient.PeerPresence.init)
         recordMeshPeerChanges(from: meshPeers, to: peers)
         meshPeers = peers
+        // Unified projection (design §10.12): every peer's rows, dashboard, capabilities and
+        // opaque facets are applied to the one schema-blind store the viewer folds from.
+        // `meshPeers` stays populated for its remaining readers, but no surface derives a
+        // session row from it any more.
+        await projectionFoldPeers(peers, transportGeneration: snapshot.generationID)
         await refreshHydrangeaMirrors()
         trackCloudRunnerDisconnects(peers)
         // No transcript-sync reconcile here: the node's mirror policy is reconciled from this very
@@ -512,6 +522,51 @@ extension AppStore: HydrangeaDurabilityDataSource {
 
     public func projectInputs() async -> [HydrangeaService.ProjectInput] {
         hydrangeaDurabilityProjectInputs()
+    }
+
+    public func storageInventory() async -> HydrangeaStorageInventorySnapshot? {
+        let capturedAt = Date()
+        guard let rows = await hydrangeaStorageInventoryRows() else {
+            return HydrangeaStorageInventorySnapshot(
+                capturedAt: capturedAt,
+                isComplete: false,
+                ownedProjectUUIDs: [],
+                openProjectUUIDs: [],
+                sessions: [])
+        }
+        func projectUUID(_ projectID: ProjectID) -> UUID {
+            UUID(uuidString: projectID.rawValue)
+                ?? HydrangeaService.derivedUUID(fromLegacyID: projectID.rawValue)
+        }
+
+        let owned = Set(rows.projects.map { projectUUID($0.id) })
+        var sessions = rows.sessions.map { session in
+            HydrangeaStorageInventorySnapshot.Session(
+                sessionID: session.id.rawValue,
+                projectUUID: projectUUID(session.projectID),
+                isOpen: session.id == openSessionID,
+                lastActiveAt: session.updatedAt)
+        }
+        var openProjects = Set(sessions.filter(\.isOpen).map(\.projectUUID))
+        // A viewed remote session is absent from the local database inventory. Add its view-state
+        // projection explicitly so the project stays protected on the viewing Mac too.
+        if let openSessionID, let openSession,
+           !sessions.contains(where: { $0.sessionID == openSessionID.rawValue })
+        {
+            let project = projectUUID(openSession.projectID)
+            sessions.append(.init(
+                sessionID: openSessionID.rawValue,
+                projectUUID: project,
+                isOpen: true,
+                lastActiveAt: openSession.updatedAt))
+            openProjects.insert(project)
+        }
+        return HydrangeaStorageInventorySnapshot(
+            capturedAt: capturedAt,
+            isComplete: true,
+            ownedProjectUUIDs: owned,
+            openProjectUUIDs: openProjects,
+            sessions: sessions.sorted { $0.sessionID < $1.sessionID })
     }
 
     public func retentionInventory() async -> [HydrangeaRetentionProjectInventory] {
@@ -709,6 +764,10 @@ private extension PeerClient.PeerPresence {
             remotePeers: peer.remotePeers,
             sessions: peer.sessions,
             dashboard: peer.dashboard,
+            // The opaque application facets (`com.nucleic.projection` among them) are the product
+            // half of unified-projection readiness (§10.7). Dropping them here read as "no peer
+            // has ever advertised the facet", which hard-blocks every peer's rows.
+            appFacets: peer.appFacets,
             canReceiveSessionTransfer: peer.canReceiveSessionTransfer,
             canAcknowledgeDispatch: peer.canAcknowledgeDispatch,
             canTransferOnRequest: peer.canTransferOnRequest,
@@ -718,6 +777,18 @@ private extension PeerClient.PeerPresence {
             // start onto the legacy `startChat` arm even against a peer that answers directly.
             canStartChatDirect: peer.canStartChatDirect,
             canResolveProcessStall: peer.canResolveProcessStall,
+            // Same argument, one capability at a time: each of these gates a verb the viewer
+            // offers on a peer-owned chat, and `canServeUnifiedProjection` is the generic half of
+            // the projection readiness gate — an unforwarded `false` there hides the peer's whole
+            // sidebar behind an "Update Nucleic" row.
+            canSkipToolCall: peer.canSkipToolCall,
+            canRevertSession: peer.canRevertSession,
+            canStopBackgroundWatches: peer.canStopBackgroundWatches,
+            canReleaseLocks: peer.canReleaseLocks,
+            canServeTreeApprovals: peer.canServeTreeApprovals,
+            canRouteAppMessages: peer.canRouteAppMessages,
+            canServeUnifiedProjection: peer.canServeUnifiedProjection,
+            hydrangeaStorage: peer.hydrangeaStorage,
             lastError: peer.lastError)
     }
 }

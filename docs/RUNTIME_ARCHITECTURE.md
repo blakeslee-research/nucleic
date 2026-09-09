@@ -225,6 +225,35 @@ A *bounded* watch cannot strand a worker: when it exits, stalls, or is shut down
 closing notice through the sink, which is a turn that ends with nothing armed. Only
 `persistent: true` parks indefinitely, which is what it is for.
 
+### 5.2 Worker lifecycle publication into the unified projection
+
+The monitoring semantics above are unchanged. What changes is their publication boundary. After
+the owner commits any worker transition, it emits one `SessionSummary` update with the worker
+lineage fields `workerParentSessionID`/`workerRootSessionID` — spawn ancestry, distinct from the
+worktree/lock `dependencyParentSessionID` (`Sources/NucleicCore/Session.swift:70–87`) — plus true
+creation time, current status/disposition and the Nucleic session facet;
+local loopback and peer delivery reduce that DTO through the same `HydrangeaProjectionStore` and
+`NucleicProjection` fold (HYDRANGEA_SDK_DESIGN §10).
+
+The ordered transitions are: spawn creates a child with `.queued`; admission changes it to
+`.provisioning`/`.running`; an approval changes it to `.awaitingApproval`; turn end with an armed
+watch remains `.awaitingInput` plus `.waitingBackground`; a fired watch clears the disposition and
+returns to `.running`; a clean settled turn publishes `.awaitingInput` plus `.completed` (or
+`.finished`) and folds to `.done`, while failure/cancellation publishes `.error`/`.interrupted`.
+`.queued` replaces the owner-only
+`AppStore.orchestraQueuedWorkers` set (`Sources/NucleicCore/AppStore.swift:11574`), while
+`.waitingBackground` continues to be authored at the same single-writer boundary in
+`SessionController` (`Sources/NucleicCore/SessionController.swift:3228–3234`). The projection fold
+maps those facts to `NucleicWorkerRunState`; it does not alter coordinator completion or sequence
+advancement.
+
+Every transition publishes the worker row before the derived supervisor rollup. The store's
+revision makes both appear atomically in one folded snapshot; the owner does not publish a second
+supervisor status. Descendant approval bodies use the tree-approval carrier, while attention
+counts, queued/running/monitoring totals and WorkersWorkingBar content are derived from the rows.
+This keeps lifecycle authority in `SessionController`/`OrchestraWorkerCoordinator` and rendering
+authority in the projection without a second state machine.
+
 ---
 
 ## 6. Resume wiring (start-up & on-demand)

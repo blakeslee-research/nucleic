@@ -5,7 +5,9 @@ import NucleicProtocol
 @testable import NucleicCore
 
 @MainActor
-@Suite("Hydrangea inbound dispatch policy", .serialized, .isolatedContainerSettings)
+@Suite(
+    "Hydrangea inbound dispatch policy", .serialized, .isolatedContainerSettings,
+    .serializedHydrangeaNodeOverride)
 struct HydrangeaDispatchInboundPolicyTests {
     @Test("Phone start bypasses dispatch acceptance, ledger, and feed")
     func phoneStartNeverBecomesDispatch() async throws {

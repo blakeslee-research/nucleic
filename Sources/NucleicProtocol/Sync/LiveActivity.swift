@@ -92,12 +92,17 @@ extension LiveActivitySnapshot {
     /// update while locked reads identically to the local update the phone would have made.
     public static func build(from sessions: [SessionSummary]) -> LiveActivitySnapshot? {
         let live = sessions.filter { !$0.archived }
-        let running = live.filter { $0.status == .running || $0.status == .provisioning }
+        let running = live.filter {
+            $0.status == .running || $0.status == .provisioning || $0.status == .queued
+        }
         let needsYou = live.filter(sessionNeedsYou)
         guard !running.isEmpty || !needsYou.isEmpty else { return nil }
 
         let active = live
-            .filter { $0.status == .running || $0.status == .provisioning || sessionNeedsYou($0) }
+            .filter {
+                $0.status == .running || $0.status == .provisioning || $0.status == .queued
+                    || sessionNeedsYou($0)
+            }
             .sorted { lhs, rhs in
                 let l = rank(lhs), r = rank(rhs)
                 return l == r ? lhs.updatedAt > rhs.updatedAt : l < r
@@ -153,7 +158,7 @@ extension LiveActivitySnapshot {
         switch s.status {
         case .awaitingApproval: return 0
         case .awaitingInput: return s.disposition == .completed ? 4 : 1
-        case .running, .provisioning: return 2
+        case .queued, .running, .provisioning: return 2
         case .idle: return 3
         case .finished, .interrupted, .error: return 5
         }
@@ -180,6 +185,7 @@ extension LiveActivitySnapshot {
     private static func kind(for s: SessionSummary) -> String {
         switch s.status {
         case .awaitingApproval: return "approval"
+        case .queued: return "queued"
         case .running: return "running"
         case .provisioning: return "provisioning"
         case .awaitingInput: return s.disposition == .completed ? "done" : "needsInput"
@@ -215,6 +221,7 @@ extension LiveActivitySnapshot {
         }
         switch s.status {
         case .provisioning: return "Starting…"
+        case .queued: return "Queued"
         case .running: return "Working…"
         case .awaitingInput: return "Done"
         default: return s.status.displayName

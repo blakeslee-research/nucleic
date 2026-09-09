@@ -894,6 +894,38 @@ public actor ContainerManager {
         await engine.stop(name: physical(name))
     }
 
+    /// Stop every container this manager knows about, so the sandbox storage root can be moved out
+    /// from under the engine.
+    ///
+    /// Unlike the idle path this stops pinned and in-flight boxes too: the point is that nothing
+    /// holds a file open under the old root while it's copied and deleted. Nothing is *removed* —
+    /// each clone is copied to the new location and restarts from there — and every idle timer is
+    /// cancelled first so a timer can't fire mid-move against a container that's already gone.
+    ///
+    /// Sessions aren't harmed by this: a stopped sandbox is re-created on the session's next turn,
+    /// which is the same contract the idle stop already relies on. The app relaunches after a move
+    /// regardless.
+    public func stopAllForRelocation() async {
+        let names = Set(active.keys)
+            .union(idleTimeouts.keys)
+            .union(idleTimers.keys)
+            .union(pinned)
+            .union(lastActivity.keys)
+        for name in names { cancelIdleTimer(name) }
+        active.removeAll()
+        idleTimeouts.removeAll()
+        pinned.removeAll()
+        // Ask the engine for its own view as well: a container that outlived this process's
+        // bookkeeping (a previous run's clone the engine still has running) holds the root open
+        // just as effectively as one we're tracking.
+        var physicalNames = Set(names.map { physical($0) })
+        physicalNames.formUnion(await engine.list())
+        for physicalName in physicalNames.sorted() {
+            await engine.stop(name: physicalName)
+        }
+        lastActivity.removeAll()
+    }
+
     /// Stop and delete a throwaway container the agent created via `linux_container`. Returns true if
     /// it's gone (or never existed). Clears its bookkeeping and physical-name mapping.
     @discardableResult

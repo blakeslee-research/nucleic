@@ -5,12 +5,20 @@ import HydrangeaProtocol
 @testable import HydrangeaMesh
 
 @Suite struct SyncHostTests {
-    private func summary(_ id: String, status: SessionStatus = .running) -> WireSessionSummary {
+    private func summary(
+        _ id: String, status: SessionStatus = .running,
+        workerParentSessionID: SessionID? = nil,
+        workerRootSessionID: SessionID? = nil,
+        appFacets: [String: JSONValue]? = nil
+    ) -> WireSessionSummary {
         WireSessionSummary(
             sessionID: SessionID(rawValue: id), projectID: "p1", projectName: "ProjA",
             backend: .claudeCode, status: status, title: "auth-refactor", branch: "nucleic/auth",
             lastSeq: 10, diffStat: DiffStat(filesChanged: 2, added: 30, removed: 4),
-            updatedAt: Date(timeIntervalSince1970: 1_700_000_000))
+            updatedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            workerParentSessionID: workerParentSessionID,
+            workerRootSessionID: workerRootSessionID,
+            appFacets: appFacets)
     }
 
     private func snapshot(for id: String) -> SessionSnapshot {
@@ -27,7 +35,9 @@ import HydrangeaProtocol
     /// test needs to drive the conversation.
     private func makePaired(
         bridge: FakeSyncBridge, deviceID: String = "iphone-1", clientChannel: ReleaseChannel? = nil,
-        protocolVersion: Int = SyncProtocol.defaultOutboundVersion
+        protocolVersion: Int = SyncProtocol.defaultOutboundVersion,
+        scopeClaim: DeviceScope = .control,
+        clientCaps: WireClientCapabilities? = nil
     ) async throws -> (host: SyncHost, hostIdentity: DeviceIdentity, client: SyncClient, recorder: EventRecorder, phone: DeviceIdentity) {
         let hostIdentity = DeviceIdentity()
         let phoneIdentity = DeviceIdentity()
@@ -41,7 +51,8 @@ import HydrangeaProtocol
         let client = SyncClient(
             channel: clientCh, identity: phoneIdentity, hostStaticKey: payload.hostStaticKey,
             mode: .pair(secret: payload.pairingSecret), deviceID: deviceID,
-            deviceLabel: "Andrew's iPhone", releaseChannel: clientChannel,
+            deviceLabel: "Andrew's iPhone", scopeClaim: scopeClaim,
+            releaseChannel: clientChannel, clientCaps: clientCaps,
             protocolVersion: protocolVersion)
         let recorder = EventRecorder()
         await recorder.consume(client.start())
@@ -688,6 +699,391 @@ import HydrangeaProtocol
         #expect(await poll { await bridge.integrations }.first?.1 == .squash)
         #expect(await poll { await bridge.archives }.first?.1 == true)
         #expect(await poll { await bridge.markedDone }.first == SessionID(rawValue: "s1"))
+        await host.stop()
+    }
+
+    @Test func genericSessionVerbsRouteToTheirDedicatedBridgeMethods() async throws {
+        let sid = SessionID(rawValue: "s1")
+        let bridge = FakeSyncBridge(
+            capabilities: WireCapabilities(
+                canModifyToolInput: true, allowAlwaysScopes: [],
+                canSkipToolCall: true, canRevertSession: true,
+                canStopBackgroundWatches: true, canReleaseLocks: true),
+            sessions: [summary("s1")])
+        let (host, _, client, recorder, _) = try await makePaired(bridge: bridge)
+        _ = await recorder.waitFor { if case .ready = $0 { return true } else { return false } }
+
+        await client.send(.interrupt(sid, reason: "operator requested"))
+        await client.send(.skipToolCall(sid, toolCallID: "tool-7"))
+        await client.send(.revert(sid, toSeq: 42))
+        await client.send(.stopBackgroundWatches(sid))
+        await client.send(.releaseLocks(sid))
+
+        #expect((await poll { await bridge.interrupts }).first?.0 == sid)
+        #expect((await bridge.interrupts).first?.1 == "operator requested")
+        #expect((await poll { await bridge.skippedToolCalls }).first?.1 == "tool-7")
+        #expect((await poll { await bridge.revertedSessions }).first?.1 == 42)
+        #expect((await poll { await bridge.stoppedBackgroundWatches }).first == sid)
+        #expect((await poll { await bridge.releasedLocks }).first == sid)
+        await host.stop()
+    }
+
+    @Test func appRequestRequiresControlAndForwardsOpaqueJSON() async throws {
+        #expect(SyncAppMessage.isValidNamespace("com.example.fixture"))
+        #expect(!SyncAppMessage.isValidNamespace("Com.example"))
+        #expect(!SyncAppMessage.isValidNamespace("com.exámple"))
+        let capabilities = WireCapabilities(
+            canModifyToolInput: true, allowAlwaysScopes: [], canRouteAppMessages: true)
+        let clientCaps = WireClientCapabilities(canRouteAppMessages: true)
+        let body = JSONValue.object([
+            "future-field": .array([.number(7), .object(["nested": .bool(true)])])
+        ])
+
+        let allowed = FakeSyncBridge(capabilities: capabilities)
+        let (allowedHost, _, allowedClient, allowedRecorder, _) = try await makePaired(
+            bridge: allowed, deviceID: "controller", clientCaps: clientCaps)
+        _ = await allowedRecorder.waitFor {
+            if case .ready = $0 { return true } else { return false }
+        }
+        await allowedClient.send(.appRequest(namespace: "com.example.fixture", body: body))
+        let forwarded = await poll { await allowed.appRequests }
+        #expect(forwarded.first?.0 == SyncAppMessage(
+            namespace: "com.example.fixture", body: body))
+        #expect(forwarded.first?.1.deviceID == "controller")
+        #expect(forwarded.first?.1.deviceName == "Andrew's iPhone")
+        #expect(forwarded.first?.1.grantedScope == .control)
+        await allowedHost.stop()
+
+        let refused = FakeSyncBridge(capabilities: capabilities)
+        let (refusedHost, _, refusedClient, refusedRecorder, _) = try await makePaired(
+            bridge: refused, deviceID: "approver", scopeClaim: .approve,
+            clientCaps: clientCaps)
+        _ = await refusedRecorder.waitFor {
+            if case .ready = $0 { return true } else { return false }
+        }
+        await refusedClient.send(.appRequest(namespace: "com.example.fixture", body: body))
+        let error = await refusedRecorder.waitFor {
+            if case .wireError = $0 { return true } else { return false }
+        }
+        guard case .wireError(let wire) = error else {
+            Issue.record("expected appRequest scope refusal")
+            return
+        }
+        #expect(wire.code == .unauthorized)
+        #expect(await refused.appRequests.isEmpty)
+        await refusedHost.stop()
+    }
+
+    @Test func appEventSurfacesOnTheTypedClientStream() async throws {
+        let bridge = FakeSyncBridge(
+            capabilities: WireCapabilities(
+                canModifyToolInput: true, allowAlwaysScopes: [], canRouteAppMessages: true))
+        let (host, _, _, recorder, _) = try await makePaired(
+            bridge: bridge, deviceID: "event-client",
+            clientCaps: WireClientCapabilities(canRouteAppMessages: true))
+        _ = await recorder.waitFor { if case .ready = $0 { return true } else { return false } }
+        _ = await poll {
+            await bridge.appEventSubscriberCount() == 1 ? [true] : []
+        }
+
+        let body = JSONValue.object(["opaque": .string("unchanged")])
+        await bridge.pushAppEvent(
+            SyncAppMessage(namespace: "com.example.fixture", body: body),
+            to: "event-client")
+        let event = await recorder.waitFor {
+            if case .appEvent = $0 { return true } else { return false }
+        }
+        guard case .appEvent(let namespace, let receivedBody) = event else {
+            Issue.record("expected app event")
+            return
+        }
+        #expect(namespace == "com.example.fixture")
+        #expect(receivedBody == body)
+        await host.stop()
+    }
+
+    @Test func appNamespaceValidationIsBoundedAsWellAsCharsetChecked() {
+        // The charset rule is unchanged.
+        #expect(SyncAppMessage.isValidNamespace("com.example.fixture"))
+        #expect(!SyncAppMessage.isValidNamespace("Com.example"))
+        #expect(!SyncAppMessage.isValidNamespace("com.exámple"))
+        #expect(!SyncAppMessage.isValidNamespace("single"))
+
+        // A namespace is a dictionary key on both sides, so its size is bounded too: exactly at
+        // the limit is fine, one byte past it is not.
+        let limit = SyncAppMessage.namespaceByteLimit
+        #expect(SyncAppMessage.isValidNamespace(
+            String(repeating: "a", count: limit - 4) + ".bcd"))
+        #expect(!SyncAppMessage.isValidNamespace(
+            String(repeating: "a", count: limit - 3) + ".bcd"))
+
+        let labels = SyncAppMessage.namespaceLabelLimit
+        #expect(SyncAppMessage.isValidNamespace(
+            (1...labels).map { "l\($0)" }.joined(separator: ".")))
+        #expect(!SyncAppMessage.isValidNamespace(
+            (1...(labels + 1)).map { "l\($0)" }.joined(separator: ".")))
+    }
+
+    @Test func workerSessionTreeToleratesADuplicateSessionInAPeerList() {
+        let root = summary("root")
+        let child = summary(
+            "child", workerParentSessionID: root.sessionID, workerRootSessionID: root.sessionID)
+        // The input is a wire list, not a local invariant: a duplicate must not trap the host.
+        let tree = WorkerSessionTree([root, child, child])
+        #expect(tree.contains(child.sessionID, inSubtreeOf: root.sessionID))
+    }
+
+    @Test func treeApprovalFanOutBuildsTheTreeOncePerBroadcast() async throws {
+        let root = SessionID(rawValue: "root")
+        let branches = ["branch-a", "branch-b", "branch-c"].map { SessionID(rawValue: $0) }
+        let rootSummary = summary("root")
+        let branchSummaries = branches.map {
+            summary($0.rawValue, workerParentSessionID: root, workerRootSessionID: root)
+        }
+        let leafSummary = summary(
+            "leaf", status: .awaitingApproval,
+            workerParentSessionID: branches[0], workerRootSessionID: root)
+        let all = [rootSummary] + branchSummaries + [leafSummary]
+        var snapshots: [SessionID: SessionSnapshot] = [:]
+        for value in all {
+            snapshots[value.sessionID] = SessionSnapshot(
+                summary: value, recentEvents: [], pendingApprovals: [], cursor: 1)
+        }
+        let bridge = FakeSyncBridge(
+            capabilities: WireCapabilities(
+                canModifyToolInput: true, allowAlwaysScopes: [],
+                canServeTreeApprovals: true),
+            sessions: all,
+            snapshots: snapshots)
+        let (host, _, client, recorder, _) = try await makePaired(
+            bridge: bridge,
+            clientCaps: WireClientCapabilities(canServeTreeApprovals: true))
+        _ = await recorder.waitFor { if case .ready = $0 { return true } else { return false } }
+
+        for branch in branches {
+            await client.send(.subscribe(Subscribe(
+                sessionID: branch, sinceSeq: nil, verbosity: .full)))
+            _ = await recorder.waitFor {
+                if case .snapshot = $0 { return true } else { return false }
+            }
+        }
+
+        // Three subscriptions on one connection, one approval to fan out.
+        let baseline = await bridge.sessionSummariesCalls
+        let request = ApprovalRequest(
+            id: ApprovalID(rawValue: "leaf-approval"),
+            sessionID: SessionID(rawValue: "leaf"),
+            toolCallID: nil, toolName: "Write", input: .object([:]),
+            title: "Leaf", risk: .write, createdAt: Date(timeIntervalSince1970: 4))
+        await bridge.push(.approvalRequested(request))
+        _ = await recorder.waitFor {
+            if case .approvalRequested(let value) = $0 { return value.id == request.id }
+            return false
+        }
+
+        // One tree per broadcast, not one per subscription.
+        #expect(await bridge.sessionSummariesCalls - baseline == 1)
+        await host.stop()
+    }
+
+    @Test func queuedStatusDownConversionIsConnectionLocal() async throws {
+        let queuedID = SessionID(rawValue: "queued")
+        let queuedSummary = summary("queued", status: .queued)
+        let runningSummary = summary("queued", status: .running)
+        let bridge = FakeSyncBridge(
+            capabilities: WireCapabilities(
+                canModifyToolInput: true, allowAlwaysScopes: [],
+                canServeUnifiedProjection: true),
+            sessions: [queuedSummary],
+            snapshots: [queuedID: SessionSnapshot(
+                summary: queuedSummary, recentEvents: [], pendingApprovals: [], cursor: 0)])
+        let hostIdentity = DeviceIdentity()
+        let host = SyncHost(identity: hostIdentity, bridge: bridge)
+        let listener = ManualListener()
+        try await host.start(listener: listener)
+
+        let (legacyChannel, legacyServer) = MemoryChannel.pair()
+        listener.push(legacyServer)
+        let legacyPairing = await host.beginPairing()
+        let legacyClient = SyncClient(
+            channel: legacyChannel, identity: DeviceIdentity(),
+            hostStaticKey: legacyPairing.hostStaticKey,
+            mode: .pair(secret: legacyPairing.pairingSecret),
+            deviceID: "legacy", deviceLabel: "Legacy",
+            clientCaps: WireClientCapabilities(canServeUnifiedProjection: false))
+        let legacyRecorder = EventRecorder()
+        await legacyRecorder.consume(legacyClient.start())
+        _ = await legacyRecorder.waitFor {
+            if case .ready = $0 { return true } else { return false }
+        }
+
+        let (capableChannel, capableServer) = MemoryChannel.pair()
+        listener.push(capableServer)
+        let capablePairing = await host.beginPairing()
+        let capableClient = SyncClient(
+            channel: capableChannel, identity: DeviceIdentity(),
+            hostStaticKey: capablePairing.hostStaticKey,
+            mode: .pair(secret: capablePairing.pairingSecret),
+            deviceID: "capable", deviceLabel: "Capable",
+            clientCaps: WireClientCapabilities(canServeUnifiedProjection: true))
+        let capableRecorder = EventRecorder()
+        await capableRecorder.consume(capableClient.start())
+        _ = await capableRecorder.waitFor {
+            if case .ready = $0 { return true } else { return false }
+        }
+
+        await legacyClient.send(.listSessions)
+        await capableClient.send(.listSessions)
+        let legacyList = await legacyRecorder.waitFor {
+            if case .sessionList = $0 { return true } else { return false }
+        }
+        let capableList = await capableRecorder.waitFor {
+            if case .sessionList = $0 { return true } else { return false }
+        }
+        guard case .sessionList(let legacySessions) = legacyList,
+              case .sessionList(let capableSessions) = capableList
+        else {
+            Issue.record("expected both session lists")
+            return
+        }
+        #expect(legacySessions.first == runningSummary)
+        #expect(capableSessions.first == queuedSummary)
+
+        await legacyClient.send(.subscribe(Subscribe(
+            sessionID: queuedID, sinceSeq: nil, verbosity: .full)))
+        await capableClient.send(.subscribe(Subscribe(
+            sessionID: queuedID, sinceSeq: nil, verbosity: .full)))
+        let legacySnapshotEvent = await legacyRecorder.waitFor {
+            if case .snapshot = $0 { return true } else { return false }
+        }
+        let capableSnapshotEvent = await capableRecorder.waitFor {
+            if case .snapshot = $0 { return true } else { return false }
+        }
+        guard case .snapshot(let legacySnapshot) = legacySnapshotEvent,
+              case .snapshot(let capableSnapshot) = capableSnapshotEvent
+        else {
+            Issue.record("expected both snapshots")
+            return
+        }
+        #expect(legacySnapshot.summary == runningSummary)
+        #expect(capableSnapshot.summary == queuedSummary)
+
+        await bridge.push(.sessionUpdated(queuedSummary))
+        let legacyUpdateEvent = await legacyRecorder.waitFor {
+            if case .sessionUpdated = $0 { return true } else { return false }
+        }
+        let capableUpdateEvent = await capableRecorder.waitFor {
+            if case .sessionUpdated = $0 { return true } else { return false }
+        }
+        guard case .sessionUpdated(let legacyUpdate) = legacyUpdateEvent,
+              case .sessionUpdated(let capableUpdate) = capableUpdateEvent
+        else {
+            Issue.record("expected both live updates")
+            return
+        }
+        #expect(legacyUpdate == runningSummary)
+        #expect(capableUpdate == queuedSummary)
+        await host.stop()
+    }
+
+    @Test func treeApprovalsMatchSupervisorWorkerAndBothWithoutDuplicateFrames() async throws {
+        let supervisor = SessionID(rawValue: "supervisor")
+        let worker = SessionID(rawValue: "worker")
+        let own = ApprovalRequest(
+            id: ApprovalID(rawValue: "approval-supervisor"), sessionID: supervisor,
+            toolCallID: nil, toolName: "Read", input: .object([:]),
+            title: "Supervisor", risk: .readOnly,
+            createdAt: Date(timeIntervalSince1970: 1))
+        let child = ApprovalRequest(
+            id: ApprovalID(rawValue: "approval-worker"), sessionID: worker,
+            toolCallID: "tool-worker", toolName: "Write", input: .object([:]),
+            title: "Worker", risk: .write,
+            createdAt: Date(timeIntervalSince1970: 2))
+        let supervisorSummary = summary("supervisor", status: .awaitingApproval)
+        let workerSummary = summary(
+            "worker", status: .awaitingApproval,
+            workerParentSessionID: supervisor, workerRootSessionID: supervisor)
+        let bridge = FakeSyncBridge(
+            capabilities: WireCapabilities(
+                canModifyToolInput: true, allowAlwaysScopes: [],
+                canServeTreeApprovals: true),
+            sessions: [supervisorSummary, workerSummary],
+            snapshots: [
+                supervisor: SessionSnapshot(
+                    summary: supervisorSummary, recentEvents: [],
+                    pendingApprovals: [own], cursor: 1),
+                worker: SessionSnapshot(
+                    summary: workerSummary, recentEvents: [],
+                    pendingApprovals: [child], cursor: 1),
+            ])
+        let (host, _, client, recorder, _) = try await makePaired(
+            bridge: bridge,
+            clientCaps: WireClientCapabilities(canServeTreeApprovals: true))
+        _ = await recorder.waitFor { if case .ready = $0 { return true } else { return false } }
+
+        await client.send(.subscribe(Subscribe(
+            sessionID: supervisor, sinceSeq: nil, verbosity: .full)))
+        let initial = await recorder.waitFor {
+            if case .snapshot = $0 { return true } else { return false }
+        }
+        guard case .snapshot(let snapshot) = initial else {
+            Issue.record("expected tree snapshot")
+            return
+        }
+        #expect(snapshot.treePendingApprovals?.map(\.id) == [own.id, child.id])
+
+        let supervisorOnly = ApprovalRequest(
+            id: ApprovalID(rawValue: "live-supervisor"), sessionID: worker,
+            toolCallID: nil, toolName: "Write", input: .object([:]),
+            title: "Supervisor subscription", risk: .write,
+            createdAt: Date(timeIntervalSince1970: 3))
+        await bridge.push(.approvalRequested(supervisorOnly))
+        _ = await recorder.waitFor {
+            if case .approvalRequested(let value) = $0 { return value.id == supervisorOnly.id }
+            return false
+        }
+
+        await client.send(.unsubscribe(supervisor))
+        await client.send(.subscribe(Subscribe(
+            sessionID: worker, sinceSeq: nil, verbosity: .full)))
+        _ = await recorder.waitFor { if case .snapshot = $0 { return true } else { return false } }
+        let workerOnly = ApprovalRequest(
+            id: ApprovalID(rawValue: "live-worker"), sessionID: worker,
+            toolCallID: nil, toolName: "Write", input: .object([:]),
+            title: "Worker subscription", risk: .write,
+            createdAt: Date(timeIntervalSince1970: 4))
+        await bridge.push(.approvalRequested(workerOnly))
+        _ = await recorder.waitFor {
+            if case .approvalRequested(let value) = $0 { return value.id == workerOnly.id }
+            return false
+        }
+
+        await client.send(.subscribe(Subscribe(
+            sessionID: supervisor, sinceSeq: nil, verbosity: .full)))
+        _ = await recorder.waitFor { if case .snapshot = $0 { return true } else { return false } }
+        let both = ApprovalRequest(
+            id: ApprovalID(rawValue: "live-both"), sessionID: worker,
+            toolCallID: nil, toolName: "Write", input: .object([:]),
+            title: "Both subscriptions", risk: .write,
+            createdAt: Date(timeIntervalSince1970: 5))
+        await bridge.push(.approvalRequested(both))
+        _ = await recorder.waitFor {
+            if case .approvalRequested(let value) = $0 { return value.id == both.id }
+            return false
+        }
+        await bridge.push(.sessionUpdated(workerSummary))
+        _ = await recorder.waitFor {
+            if case .sessionUpdated = $0 { return true } else { return false }
+        }
+        #expect(await recorder.hasBuffered {
+            if case .approvalRequested(let value) = $0 { return value.id == both.id }
+            return false
+        } == false)
+
+        await client.send(.approvalRespond(child.id, .deny(reason: "owner decides")))
+        let resolved = await poll { await bridge.resolvedOwnedApprovals }
+        #expect(resolved.first?.0 == child.id)
+        #expect(await bridge.respondedApprovals.isEmpty)
         await host.stop()
     }
 

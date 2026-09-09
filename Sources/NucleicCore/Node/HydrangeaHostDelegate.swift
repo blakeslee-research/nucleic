@@ -127,11 +127,30 @@ public protocol HydrangeaHostControlDelegate: Sendable {
         by responder: String
     ) async throws
 
+    /// Control: resolves only an approval owned by this host, independent of viewer state.
+    func resolveOwnedApproval(
+        _ id: ApprovalID,
+        _ decision: Decision,
+        by responder: String
+    ) async throws
+
     /// Control: submits input to a running agent.
     func sendInput(_ id: SessionID, _ input: AgentInput) async throws
 
     /// Control: interrupts a running agent.
-    func interrupt(_ id: SessionID) async throws
+    func interrupt(_ id: SessionID, reason: String?) async throws
+
+    /// Control: skips one outstanding tool call.
+    func skipToolCall(_ id: SessionID, toolCallID: String) async throws
+
+    /// Control: truncates a session to a prior sequence.
+    func revert(_ id: SessionID, toSeq: UInt64) async throws
+
+    /// Control: stops every background watch owned by a session.
+    func stopBackgroundWatches(_ id: SessionID) async throws
+
+    /// Control: releases every lock owned by a session; viewer-provided paths are never accepted.
+    func releaseLocks(_ id: SessionID) async throws
 
     /// Control: withdraws a message the app has queued but not yet sent.
     func cancelQueuedMessage(_ id: SessionID, _ messageID: UUID) async throws
@@ -210,6 +229,10 @@ public protocol HydrangeaHostDelegate:
     HydrangeaHostObservationDelegate, HydrangeaHostControlDelegate {}
 
 public extension HydrangeaHostControlDelegate {
+    func interrupt(_ id: SessionID) async throws {
+        try await interrupt(id, reason: nil)
+    }
+
     @available(*, deprecated, message: "Implement HydrangeaCredentialDelegate instead")
     func beginAgentLogin(
         _ request: WireAgentLoginBegin,

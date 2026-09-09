@@ -400,8 +400,8 @@ public struct NoteLock: Sendable, Codable, Equatable {
     }
 }
 
-/// Payload for a "this host command looks hung" alert note (and its later resolution). The harness
-/// raises one when a running host command goes silent with near-zero CPU (see `ProcessStallMonitor`);
+/// Payload for a "this command looks hung" alert note (and its later resolution). The harness
+/// raises one when a running platform command goes silent with near-zero CPU (see `ProcessStallMonitor`);
 /// `resolution == nil` is the live alert (the transcript renders it with a Kill button), and a
 /// non-nil `resolution` ("killed" / "dismissed" / "exited" / "resumed") is the follow-up marker that
 /// closes it out. `id` correlates the two so the UI can retire the alert's button once resolved.
@@ -414,14 +414,21 @@ public struct ProcessStallNote: Sendable, Codable, Equatable {
     public let pidCount: Int
     /// Seconds of silence observed when the alert fired.
     public let idleSeconds: Int
+    /// User-facing execution location (`"Host"`, `"Linux container"`). Nil decodes legacy host
+    /// alerts and keeps old transcript exports wire-compatible.
+    public let location: String?
     /// `nil` for the live alert; otherwise how it ended.
     public let resolution: String?
 
-    public init(id: String, label: String, pidCount: Int, idleSeconds: Int, resolution: String? = nil) {
+    public init(
+        id: String, label: String, pidCount: Int, idleSeconds: Int,
+        location: String? = nil, resolution: String? = nil
+    ) {
         self.id = id
         self.label = label
         self.pidCount = pidCount
         self.idleSeconds = idleSeconds
+        self.location = location
         self.resolution = resolution
     }
 }
@@ -465,7 +472,7 @@ public struct NoteEvent: Sendable, Codable, Equatable {
     /// card and keeps this line (see `TranscriptProjection.dropNarratedToolCards`). `false` for
     /// every note that isn't standing in for a tool card.
     public let narratesTool: Bool
-    /// Set when this note is a "host command looks hung" alert (or its resolution) — the transcript
+    /// Set when this note is a "command looks hung" alert (or its resolution) — the transcript
     /// renders it as a distinct alert row with a Kill button while `resolution == nil`, instead of a
     /// plain log line. `nil` for every other note.
     public let processStall: ProcessStallNote?

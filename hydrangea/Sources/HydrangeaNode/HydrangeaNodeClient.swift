@@ -16,6 +16,7 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
     public let remotePeers: [PeerSummary]
     public let sessions: [WireSessionSummary]
     public let dashboard: DashboardSnapshot?
+    public let appFacets: [String: JSONValue]?
     public let canReceiveSessionTransfer: Bool
     public let canAcknowledgeDispatch: Bool
     public let canTransferOnRequest: Bool
@@ -25,6 +26,14 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
     /// Whether this peer answers `ClientMsg.resolveProcessStall` — what lets a viewer press
     /// Kill / Keep waiting on a hung-command card in one of *this peer's* chats.
     public let canResolveProcessStall: Bool
+    public let canSkipToolCall: Bool
+    public let canRevertSession: Bool
+    public let canStopBackgroundWatches: Bool
+    public let canReleaseLocks: Bool
+    public let canServeTreeApprovals: Bool
+    public let canRouteAppMessages: Bool
+    public let canServeUnifiedProjection: Bool
+    public let hydrangeaStorage: WireHydrangeaStoragePresence?
     public let lastError: String?
 
     public init(
@@ -37,11 +46,20 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
         remotePeers: [PeerSummary] = [],
         sessions: [WireSessionSummary] = [],
         dashboard: DashboardSnapshot? = nil,
+        appFacets: [String: JSONValue]? = nil,
         canReceiveSessionTransfer: Bool = false,
         canAcknowledgeDispatch: Bool = false,
         canTransferOnRequest: Bool = false,
         canStartChatDirect: Bool = false,
         canResolveProcessStall: Bool = false,
+        canSkipToolCall: Bool = false,
+        canRevertSession: Bool = false,
+        canStopBackgroundWatches: Bool = false,
+        canReleaseLocks: Bool = false,
+        canServeTreeApprovals: Bool = false,
+        canRouteAppMessages: Bool = false,
+        canServeUnifiedProjection: Bool = false,
+        hydrangeaStorage: WireHydrangeaStoragePresence? = nil,
         lastError: String? = nil
     ) {
         self.deviceID = deviceID
@@ -53,13 +71,100 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
         self.remotePeers = remotePeers
         self.sessions = sessions
         self.dashboard = dashboard
+        self.appFacets = appFacets
         self.canReceiveSessionTransfer = canReceiveSessionTransfer
         self.canAcknowledgeDispatch = canAcknowledgeDispatch
         self.canTransferOnRequest = canTransferOnRequest
         self.canStartChatDirect = canStartChatDirect
         self.canResolveProcessStall = canResolveProcessStall
+        self.canSkipToolCall = canSkipToolCall
+        self.canRevertSession = canRevertSession
+        self.canStopBackgroundWatches = canStopBackgroundWatches
+        self.canReleaseLocks = canReleaseLocks
+        self.canServeTreeApprovals = canServeTreeApprovals
+        self.canRouteAppMessages = canRouteAppMessages
+        self.canServeUnifiedProjection = canServeUnifiedProjection
+        self.hydrangeaStorage = hydrangeaStorage
         self.lastError = lastError
     }
+    private enum CodingKeys: String, CodingKey {
+        case deviceID, label, kind, connected, transport, grantedScope, remotePeers, sessions
+        case dashboard, appFacets, canReceiveSessionTransfer, canAcknowledgeDispatch
+        case canTransferOnRequest, canStartChatDirect, canResolveProcessStall
+        case canSkipToolCall, canRevertSession, canStopBackgroundWatches, canReleaseLocks
+        case canServeTreeApprovals, canRouteAppMessages, canServeUnifiedProjection, hydrangeaStorage
+        case lastError
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.deviceID = try c.decode(String.self, forKey: .deviceID)
+        self.label = try c.decode(String.self, forKey: .label)
+        self.kind = try c.decode(PeerKind.self, forKey: .kind)
+        self.connected = try c.decode(Bool.self, forKey: .connected)
+        self.transport = try c.decodeIfPresent(SyncTransportHint.self, forKey: .transport)
+        self.grantedScope = try c.decodeIfPresent(DeviceScope.self, forKey: .grantedScope)
+        self.remotePeers = try c.decode([PeerSummary].self, forKey: .remotePeers)
+        self.sessions = try c.decode([WireSessionSummary].self, forKey: .sessions)
+        self.dashboard = try c.decodeIfPresent(DashboardSnapshot.self, forKey: .dashboard)
+        self.appFacets = try c.decodeIfPresent([String: JSONValue].self, forKey: .appFacets)
+        self.canReceiveSessionTransfer =
+            try c.decodeIfPresent(Bool.self, forKey: .canReceiveSessionTransfer) ?? false
+        self.canAcknowledgeDispatch =
+            try c.decodeIfPresent(Bool.self, forKey: .canAcknowledgeDispatch) ?? false
+        self.canTransferOnRequest =
+            try c.decodeIfPresent(Bool.self, forKey: .canTransferOnRequest) ?? false
+        self.canStartChatDirect =
+            try c.decodeIfPresent(Bool.self, forKey: .canStartChatDirect) ?? false
+        self.canResolveProcessStall =
+            try c.decodeIfPresent(Bool.self, forKey: .canResolveProcessStall) ?? false
+        self.canSkipToolCall =
+            try c.decodeIfPresent(Bool.self, forKey: .canSkipToolCall) ?? false
+        self.canRevertSession =
+            try c.decodeIfPresent(Bool.self, forKey: .canRevertSession) ?? false
+        self.canStopBackgroundWatches =
+            try c.decodeIfPresent(Bool.self, forKey: .canStopBackgroundWatches) ?? false
+        self.canReleaseLocks =
+            try c.decodeIfPresent(Bool.self, forKey: .canReleaseLocks) ?? false
+        self.canServeTreeApprovals =
+            try c.decodeIfPresent(Bool.self, forKey: .canServeTreeApprovals) ?? false
+        self.canRouteAppMessages =
+            try c.decodeIfPresent(Bool.self, forKey: .canRouteAppMessages) ?? false
+        self.canServeUnifiedProjection =
+            try c.decodeIfPresent(Bool.self, forKey: .canServeUnifiedProjection) ?? false
+        self.hydrangeaStorage =
+            try c.decodeIfPresent(WireHydrangeaStoragePresence.self, forKey: .hydrangeaStorage)
+        self.lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(deviceID, forKey: .deviceID)
+        try c.encode(label, forKey: .label)
+        try c.encode(kind, forKey: .kind)
+        try c.encode(connected, forKey: .connected)
+        try c.encodeIfPresent(transport, forKey: .transport)
+        try c.encodeIfPresent(grantedScope, forKey: .grantedScope)
+        try c.encode(remotePeers, forKey: .remotePeers)
+        try c.encode(sessions, forKey: .sessions)
+        try c.encodeIfPresent(dashboard, forKey: .dashboard)
+        try c.encodeIfPresent(appFacets, forKey: .appFacets)
+        try c.encode(canReceiveSessionTransfer, forKey: .canReceiveSessionTransfer)
+        try c.encode(canAcknowledgeDispatch, forKey: .canAcknowledgeDispatch)
+        try c.encode(canTransferOnRequest, forKey: .canTransferOnRequest)
+        try c.encode(canStartChatDirect, forKey: .canStartChatDirect)
+        try c.encode(canResolveProcessStall, forKey: .canResolveProcessStall)
+        try c.encode(canSkipToolCall, forKey: .canSkipToolCall)
+        try c.encode(canRevertSession, forKey: .canRevertSession)
+        try c.encode(canStopBackgroundWatches, forKey: .canStopBackgroundWatches)
+        try c.encode(canReleaseLocks, forKey: .canReleaseLocks)
+        try c.encode(canServeTreeApprovals, forKey: .canServeTreeApprovals)
+        try c.encode(canRouteAppMessages, forKey: .canRouteAppMessages)
+        try c.encode(canServeUnifiedProjection, forKey: .canServeUnifiedProjection)
+        try c.encodeIfPresent(hydrangeaStorage, forKey: .hydrangeaStorage)
+        try c.encodeIfPresent(lastError, forKey: .lastError)
+    }
+
 }
 
 /// One complete, generation-scoped peer view. `sequence` is monotonic within its generation;

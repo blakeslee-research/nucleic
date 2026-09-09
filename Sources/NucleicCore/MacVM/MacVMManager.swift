@@ -752,6 +752,36 @@ public actor MacVMManager {
     /// Where the VM engine keeps its clones and caches, for reclamation byte accounting.
     public nonisolated var storageRoot: URL { engine.localStorageRoot }
 
+    /// Power off every VM this process is running, so the VM storage root can be moved out from
+    /// under the engine.
+    ///
+    /// A hard stop rather than a suspend, deliberately. Suspending writes the guest's runtime state
+    /// into the very tree that's about to be copied, and a saved state restored beside a disk image
+    /// that moved underneath it is a guest that resumes into a machine that isn't there. Cutting
+    /// power costs the user in-guest state — which is what stopping a VM costs anyway — and leaves
+    /// only disk images to move, which are just files.
+    ///
+    /// The pending-clone list comes from the engine, not this manager's bookkeeping: a VM booted
+    /// before this process started holds the root open too.
+    public func stopAllForRelocation() async {
+        let tracked = Set(active.keys)
+            .union(idleTimeouts.keys)
+            .union(idleTimers.keys)
+            .union(pinned)
+            .union(suspendWhenIdle)
+        for name in tracked { cancelIdleTimer(name) }
+        active.removeAll()
+        idleTimeouts.removeAll()
+        pinned.removeAll()
+        suspendWhenIdle.removeAll()
+
+        var names = tracked
+        names.formUnion(await engine.runningVMs().map(\.name))
+        for name in names.sorted() {
+            await engine.stop(name: name)
+        }
+    }
+
     /// On launch, force a re-provision of any engine-built base whose provisioning recipe is older than
     /// the one this app version ships — i.e. a base whose baked-in toolchain/agent an app update has
     /// since changed. Long-running when it fires (it re-runs the provisioning pass), so callers run it

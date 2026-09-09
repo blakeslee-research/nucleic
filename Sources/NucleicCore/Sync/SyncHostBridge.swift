@@ -9,6 +9,54 @@ public enum MacPairingApprovalOutcome: Sendable, Equatable {
     case busy
 }
 
+public struct SyncAppMessage: Sendable, Equatable {
+    public let namespace: String
+    public let body: JSONValue
+
+    public init(namespace: String, body: JSONValue) {
+        self.namespace = namespace
+        self.body = body
+    }
+
+    /// A namespace is a routing key, never content: it is used as a dictionary key on both sides
+    /// and echoed in diagnostics, so it is bounded as well as charset-checked. An unbounded
+    /// (or thousand-label) namespace from a peer is an allocation lever, not a use case.
+    public static let namespaceByteLimit = 128
+    public static let namespaceLabelLimit = 8
+
+    public static func isValidNamespace(_ namespace: String) -> Bool {
+        guard namespace.utf8.count <= namespaceByteLimit else { return false }
+        let labels = namespace.split(separator: ".", omittingEmptySubsequences: false)
+        guard labels.count >= 2, labels.count <= namespaceLabelLimit else { return false }
+        return labels.allSatisfy { label in
+            let bytes = label.utf8
+            guard let first = bytes.first, let last = bytes.last,
+                  isASCIILowercaseOrDigit(first), isASCIILowercaseOrDigit(last)
+            else { return false }
+            return bytes.allSatisfy {
+                isASCIILowercaseOrDigit($0) || $0 == UInt8(ascii: "-")
+            }
+        }
+    }
+
+    private static func isASCIILowercaseOrDigit(_ byte: UInt8) -> Bool {
+        (UInt8(ascii: "a")...UInt8(ascii: "z")).contains(byte)
+            || (UInt8(ascii: "0")...UInt8(ascii: "9")).contains(byte)
+    }
+}
+
+public struct SyncAppMessagePeer: Sendable, Equatable {
+    public let deviceID: String
+    public let deviceName: String
+    public let grantedScope: DeviceScope
+
+    public init(deviceID: String, deviceName: String, grantedScope: DeviceScope) {
+        self.deviceID = deviceID
+        self.deviceName = deviceName
+        self.grantedScope = grantedScope
+    }
+}
+
 /// The authority seam between the sync server and the running host (RUNTIME §1; the phone is
 /// "another renderer of the same authority"). `SyncHost` depends only on this, so it's
 /// testable with a fake and the real `AppStore` conformance stays thin.
@@ -40,17 +88,40 @@ public protocol SyncHostBridge: Sendable {
     /// Snapshot for a cold/warm subscribe: status + pending approvals + a tail (cold) or
     /// the events after `sinceSeq` (warm). Returns nil if the session is unknown.
     func snapshot(_ id: SessionID, sinceSeq: UInt64?) async -> SessionSnapshot?
+    func snapshot(
+        _ id: SessionID,
+        sinceSeq: UInt64?,
+        includeDescendantApprovals: Bool
+    ) async -> SessionSnapshot?
+    func descendantSessions(of id: SessionID) async -> [SessionID]
+
+    /// The pending approvals of one session, without the transcript tail, tool summaries, or
+    /// cursor that a snapshot carries. Tree-approval fan-out asks this once per descendant; a
+    /// full cold `snapshot` per descendant is the same answer at many times the cost, and that
+    /// is exactly what the default below degrades to for a host that doesn't implement it.
+    func pendingApprovals(for id: SessionID) async -> [ApprovalRequest]
 
     /// First-responder-wins approval (SYNC §5.4). Throws `WireError(.alreadyResolved)` if the
     /// race was lost, `.unknownSession` if gone. `responder` is the `ResponderLabel` of the
     /// remote device answering (recorded as `ApprovalResolved.decidedBy`).
     func respondToApproval(_ id: ApprovalID, _ decision: Decision, by responder: String) async throws
+    func resolveOwnedApproval(
+        _ id: ApprovalID,
+        _ decision: Decision,
+        by responder: String
+    ) async throws
 
     /// Queue a follow-up user turn (scope ≥ approve).
     func sendInput(_ id: SessionID, _ input: AgentInput) async throws
 
     /// Cooperative interrupt (scope ≥ control).
-    func interrupt(_ id: SessionID) async throws
+    func interrupt(_ id: SessionID, reason: String?) async throws
+    func skipToolCall(_ id: SessionID, toolCallID: String) async throws
+    func revert(_ id: SessionID, toSeq: UInt64) async throws
+    func stopBackgroundWatches(_ id: SessionID) async throws
+    func releaseLocks(_ id: SessionID) async throws
+    func handleAppRequest(_ message: SyncAppMessage, from peer: SyncAppMessagePeer) async throws
+    func appEvents(for peer: SyncAppMessagePeer) -> AsyncStream<SyncAppMessage>
 
     /// Cancel one queued (not-yet-sent) follow-up by id (scope ≥ control).
     func cancelQueuedMessage(_ id: SessionID, _ messageID: UUID) async throws
@@ -360,6 +431,10 @@ public protocol SyncHostBridge: Sendable {
 }
 
 extension SyncHostBridge {
+    public func interrupt(_ id: SessionID) async throws {
+        try await interrupt(id, reason: nil)
+    }
+
     /// Default host kind: a Mac. A runner host overrides this to `.cloud`.
     public var hostKind: PeerKind { get async { .mac } }
     /// Default: this host doesn't route Intelligence, so it advertises no ladder and a remote
@@ -368,6 +443,68 @@ extension SyncHostBridge {
     public func setSessionIntelligence(_ id: SessionID, level: Int) async throws {}
     public func resolveProcessStall(_ id: SessionID, stallID: String, kill: Bool) async throws {}
     public func markSessionDoneRemote(_ id: SessionID) async throws {}
+    public func resolveOwnedApproval(
+        _ id: ApprovalID, _ decision: Decision, by responder: String
+    ) async throws {
+        throw WireError(code: .unsupported, message: "owner-only approval resolver unavailable")
+    }
+    public func interrupt(_ id: SessionID, reason: String?) async throws {
+        throw WireError(code: .unsupported, message: "interrupt unavailable", sessionID: id)
+    }
+    public func skipToolCall(_ id: SessionID, toolCallID: String) async throws {
+        throw WireError(code: .unsupported, message: "skip tool call unavailable", sessionID: id)
+    }
+    public func revert(_ id: SessionID, toSeq: UInt64) async throws {
+        throw WireError(code: .unsupported, message: "revert unavailable", sessionID: id)
+    }
+    public func stopBackgroundWatches(_ id: SessionID) async throws {
+        throw WireError(code: .unsupported, message: "background-watch stop unavailable", sessionID: id)
+    }
+    public func releaseLocks(_ id: SessionID) async throws {
+        throw WireError(code: .unsupported, message: "lock release unavailable", sessionID: id)
+    }
+    public func handleAppRequest(
+        _ message: SyncAppMessage, from peer: SyncAppMessagePeer
+    ) async throws {
+        throw WireError(code: .unsupported, message: "app messages unavailable")
+    }
+    public func appEvents(for peer: SyncAppMessagePeer) -> AsyncStream<SyncAppMessage> {
+        AsyncStream { $0.finish() }
+    }
+    public func snapshot(
+        _ id: SessionID,
+        sinceSeq: UInt64?,
+        includeDescendantApprovals: Bool
+    ) async -> SessionSnapshot? {
+        guard let own = await snapshot(id, sinceSeq: sinceSeq) else { return nil }
+        guard includeDescendantApprovals else {
+            return SessionSnapshot(
+                summary: own.summary, recentEvents: own.recentEvents,
+                pendingApprovals: own.pendingApprovals, cursor: own.cursor,
+                toolSummaries: own.toolSummaries, treePendingApprovals: nil)
+        }
+        var byID = Dictionary(
+            own.pendingApprovals.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        for descendant in await descendantSessions(of: id) {
+            for request in await pendingApprovals(for: descendant) { byID[request.id] = request }
+        }
+        let tree = byID.values.sorted {
+            if $0.createdAt != $1.createdAt { return $0.createdAt < $1.createdAt }
+            return $0.id.rawValue < $1.id.rawValue
+        }
+        return SessionSnapshot(
+            summary: own.summary, recentEvents: own.recentEvents,
+            pendingApprovals: own.pendingApprovals, cursor: own.cursor,
+            toolSummaries: own.toolSummaries, treePendingApprovals: tree)
+    }
+    public func descendantSessions(of id: SessionID) async -> [SessionID] {
+        WorkerSessionTree(await sessionSummaries()).descendants(of: id)
+    }
+    /// Legacy conformers answer through the snapshot they already implement — identical content,
+    /// so behavior is unchanged; a host that can read its approval table directly overrides this.
+    public func pendingApprovals(for id: SessionID) async -> [ApprovalRequest] {
+        await snapshot(id, sinceSeq: nil)?.pendingApprovals ?? []
+    }
     public func sessionDiff(_ id: SessionID) async -> WireSessionDiff? { nil }
     public func transcriptEvents(_ id: SessionID, afterSeq: UInt64) async
         -> (header: SessionHeader?, revertEpoch: UInt64?, events: [AgentEvent])? { nil }
@@ -469,6 +606,38 @@ extension SyncHostBridge {
     public func providerAuthStatuses() async -> [WireProviderAuthStatus] { [] }
 }
 
+public struct WorkerSessionTree: Sendable {
+    private let summaries: [SessionID: WireSessionSummary]
+
+    /// The input is a wire list from a peer, not a local invariant: a duplicated session id must
+    /// not trap the whole host. Last one wins, matching how a mirrored list is applied elsewhere.
+    public init(_ summaries: [WireSessionSummary]) {
+        self.summaries = Dictionary(
+            summaries.map { ($0.sessionID, $0) }, uniquingKeysWith: { _, latest in latest })
+    }
+
+    public func contains(_ sessionID: SessionID, inSubtreeOf ancestorID: SessionID) -> Bool {
+        if sessionID == ancestorID { return true }
+        var cursor: SessionID? = sessionID
+        var visited: Set<SessionID> = []
+        while let current = cursor, visited.insert(current).inserted,
+              let summary = summaries[current]
+        {
+            if summary.workerRootSessionID == ancestorID || summary.workerParentSessionID == ancestorID {
+                return true
+            }
+            cursor = summary.workerParentSessionID
+        }
+        return false
+    }
+
+    public func descendants(of ancestorID: SessionID) -> [SessionID] {
+        summaries.keys
+            .filter { $0 != ancestorID && contains($0, inSubtreeOf: ancestorID) }
+            .sorted { $0.rawValue < $1.rawValue }
+    }
+}
+
 /// The wire `SessionSummary` lives in NucleicProtocol but collides by name with the app's
 /// own view-model `SessionSummary`; alias it so host code is unambiguous.
 public typealias WireSessionSummary = NucleicProtocol.SessionSummary
@@ -523,6 +692,9 @@ public enum HostBroadcast: Sendable {
     /// runners; never phones, D13). Mirrors pull-fetch what they lack; a missed push is healed
     /// by the reconcile pass (heads are state).
     case hydrangeaHeadAdvanced(HydrangeaHead)
+    /// This host's Hydrangea storage posture changed. Mirror-capable clients use it to refresh
+    /// their live peer presence and durable offline observation.
+    case hydrangeaStorageChanged(WireHydrangeaStoragePresence)
     /// This host — as a lock authority — appended to a project's lock ledger (HYDRANGEA_SHARDING
     /// §17.5): fanned out as `HostMsg.hydrangeaLockLedgerAdvanced` to `canMirrorHydrangea` clients,
     /// which chain-sync the `lock` stream and re-fold. A missed push heals on reconcile.

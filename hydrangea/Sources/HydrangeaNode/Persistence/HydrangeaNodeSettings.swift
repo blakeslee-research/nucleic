@@ -36,24 +36,6 @@ public enum HydrangeaNodeSettings {
 
     public static let diskCapGiBRange = 1...512
     public static let snapshotSecondsRange = 5...300
-
-    private static let runtimeNotification = Notification.Name(
-        "org.hydrangea.node.settings-runtime-changed")
-    private static let runtimeRootKey = "durabilityStoreRoot"
-    private static let runtimeSnapshotSecondsKey = "snapshotSeconds"
-
-    static func publishRuntimeSnapshot(
-        _ snapshot: HydrangeaSettingsSnapshot,
-        durabilityStoreRoot: URL
-    ) {
-        NotificationCenter.default.post(
-            name: runtimeNotification,
-            object: nil,
-            userInfo: [
-                runtimeRootKey: durabilityStoreRoot.standardizedFileURL.path,
-                runtimeSnapshotSecondsKey: snapshot.snapshotSeconds,
-            ])
-    }
 }
 
 public struct HydrangeaSettingsSnapshot: Codable, Sendable, Equatable {

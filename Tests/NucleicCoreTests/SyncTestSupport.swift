@@ -79,8 +79,16 @@ actor FakeSyncBridge: SyncHostBridge {
     private var broadcastContinuation: AsyncStream<HostBroadcast>.Continuation?
 
     private(set) var respondedApprovals: [(ApprovalID, Decision, String)] = []
+    private(set) var resolvedOwnedApprovals: [(ApprovalID, Decision, String)] = []
     private(set) var sentInputs: [(SessionID, AgentInput)] = []
-    private(set) var interrupts: [SessionID] = []
+    private(set) var interrupts: [(SessionID, String?)] = []
+    private(set) var skippedToolCalls: [(SessionID, String)] = []
+    private(set) var revertedSessions: [(SessionID, UInt64)] = []
+    private(set) var stoppedBackgroundWatches: [SessionID] = []
+    private(set) var releasedLocks: [SessionID] = []
+    private(set) var appRequests: [(SyncAppMessage, SyncAppMessagePeer)] = []
+    private var appEventContinuations:
+        [String: AsyncStream<SyncAppMessage>.Continuation] = [:]
     var failApprovalWith: WireError?
 
     // Mesh P4 remainder instrumentation.
@@ -91,6 +99,7 @@ actor FakeSyncBridge: SyncHostBridge {
     private(set) var macPairingRequests:
         [(deviceID: String, label: String, staticPublicKey: Data)] = []
     private(set) var peerSummariesCalls = 0
+    private(set) var sessionSummariesCalls = 0
     private(set) var meshPeersChangedCount = 0
 
     /// When set, this bridge serves Hydrangea replication from a real `HydrangeaShardStore`
@@ -175,7 +184,10 @@ actor FakeSyncBridge: SyncHostBridge {
         return true
     }
 
-    func sessionSummaries() async -> [WireSessionSummary] { sessions }
+    func sessionSummaries() async -> [WireSessionSummary] {
+        sessionSummariesCalls += 1
+        return sessions
+    }
     func snapshot(_ id: SessionID, sinceSeq: UInt64?) async -> SessionSnapshot? { snapshots[id] }
     func peerSummaries() async -> [PeerSummary] {
         peerSummariesCalls += 1
@@ -222,8 +234,44 @@ actor FakeSyncBridge: SyncHostBridge {
         if let failApprovalWith { throw failApprovalWith }
         respondedApprovals.append((id, decision, responder))
     }
+    func resolveOwnedApproval(
+        _ id: ApprovalID, _ decision: Decision, by responder: String
+    ) async throws {
+        if let failApprovalWith { throw failApprovalWith }
+        resolvedOwnedApprovals.append((id, decision, responder))
+    }
     func sendInput(_ id: SessionID, _ input: AgentInput) async throws { sentInputs.append((id, input)) }
-    func interrupt(_ id: SessionID) async throws { interrupts.append(id) }
+    func interrupt(_ id: SessionID, reason: String?) async throws { interrupts.append((id, reason)) }
+    func skipToolCall(_ id: SessionID, toolCallID: String) async throws {
+        skippedToolCalls.append((id, toolCallID))
+    }
+    func revert(_ id: SessionID, toSeq: UInt64) async throws {
+        revertedSessions.append((id, toSeq))
+    }
+    func stopBackgroundWatches(_ id: SessionID) async throws {
+        stoppedBackgroundWatches.append(id)
+    }
+    func releaseLocks(_ id: SessionID) async throws { releasedLocks.append(id) }
+    func handleAppRequest(
+        _ message: SyncAppMessage, from peer: SyncAppMessagePeer
+    ) async throws {
+        appRequests.append((message, peer))
+    }
+    nonisolated func appEvents(for peer: SyncAppMessagePeer) -> AsyncStream<SyncAppMessage> {
+        AsyncStream { continuation in
+            Task { await self.installAppEventContinuation(continuation, for: peer.deviceID) }
+        }
+    }
+    private func installAppEventContinuation(
+        _ continuation: AsyncStream<SyncAppMessage>.Continuation,
+        for deviceID: String
+    ) {
+        appEventContinuations[deviceID] = continuation
+    }
+    func pushAppEvent(_ message: SyncAppMessage, to deviceID: String) {
+        appEventContinuations[deviceID]?.yield(message)
+    }
+    func appEventSubscriberCount() -> Int { appEventContinuations.count }
     private(set) var cancelledQueued: [(SessionID, UUID)] = []
     func cancelQueuedMessage(_ id: SessionID, _ messageID: UUID) async throws {
         cancelledQueued.append((id, messageID))

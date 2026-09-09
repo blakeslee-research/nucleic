@@ -812,7 +812,8 @@ final class HostConnection {
             // Collapsed Bash summary lines the owner pushes to peer *Macs* (mesh session sync).
             // The phone renders its own deterministic command summaries, so it ignores these.
             break
-        case .hydrangeaHeads, .hydrangeaHeadAdvanced, .hydrangeaManifestData, .hydrangeaManifestUnavailable,
+        case .hydrangeaHeads, .hydrangeaHeadAdvanced, .hydrangeaStorageChanged,
+            .hydrangeaManifestData, .hydrangeaManifestUnavailable,
             .hydrangeaShardData, .hydrangeaShardUnavailable:
             // Hydrangea shard replication (docs/HYDRANGEA_SHARDING.md §8.6, D13): phones hold no
             // Hydrangea store, no key custody, and never mirror — every case is inert here. The
@@ -921,6 +922,8 @@ final class HostConnection {
                 let refreshed = statuses.filter(\.authenticated).map(\.provider)
                 if !refreshed.isEmpty { callbacks.agentAuthRefreshed(refreshed) }
             }
+        case .appEvent:
+            break // Phase 1 placeholder
         case .directAnswer(let offer):
             directBox?.deliver(.answer(offer))
         case .directGo:

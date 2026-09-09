@@ -1,17 +1,20 @@
 import Foundation
 import NucleicProtocol
 
-/// Whether a new chat cuts its own worktree — the composer's tri-state control.
+/// Whether a new chat cuts its own worktree.
 ///
-/// `auto` is the default: the chat gets a worktree unless the prompt is unambiguously read-only
-/// (see `WorktreeNecessity`). `always`/`never` are the user saying they know better, and are
-/// honored without consulting any signal.
+/// `always`/`never` are someone saying outright, and are honored without consulting any signal —
+/// which is all the Mac composer sends now that its control is a plain on/off button. `auto` says
+/// "decide for me": the chat gets a worktree unless the prompt is unambiguously read-only (see
+/// `WorktreeNecessity`). It stays because it is a wire value — an older peer, or a client whose
+/// control is still the tri-state menu, can put it on a `StartChatRequest`, and
+/// `AppStore.remoteStartChat` resolves it on arrival.
 public enum WorktreeMode: String, Codable, Sendable, CaseIterable {
     case auto
     case always
     case never
 
-    /// Short label for the composer's menu.
+    /// Short label for a control that offers the mode as a choice.
     public var displayName: String {
         switch self {
         case .auto: return "Auto"

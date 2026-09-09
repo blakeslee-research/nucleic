@@ -156,4 +156,27 @@ struct KnowledgeGraphLabelsTests {
         ])
         #expect(chosen == ["Fine"])
     }
+
+    // MARK: - Depth and context
+
+    /// In the turned picture, a node in the half nearer the reader wins its patch over a better
+    /// connected one behind it: a name floating over what is actually in front of its node
+    /// captions the wrong thing.
+    @Test func theNearerBandWinsOverImportance() {
+        var hub = candidate("FarHub", 400, 300, relations: 20)
+        hub.depthRank = 1
+        let near = candidate("NearLeaf", 410, 305, relations: 1)
+        #expect(visible([hub, near]) == ["NearLeaf"])
+    }
+
+    /// The selection's neighbors are the context it is read in, so they come before everything
+    /// but the selection itself — yet still keep their spacing, unlike a forced label.
+    @Test func contextOutranksTheCrowdButStillKeepsSpacing() {
+        var neighbor = candidate("Neighbor", 400, 300, relations: 1)
+        neighbor.isContext = true
+        var otherNeighbor = candidate("OtherNeighbor", 405, 302, relations: 1)
+        otherNeighbor.isContext = true
+        let chosen = visible([candidate("Hub", 410, 305, relations: 30), neighbor, otherNeighbor])
+        #expect(chosen == ["Neighbor"], "\(chosen)")
+    }
 }

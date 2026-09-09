@@ -643,7 +643,7 @@ public actor SyncHost {
             }
         case .events, .dashboard, .toolSummaries, .transcriptReverted, .macPairRequested,
              .macPairResolved, .casts, .settings, .intelligenceCatalog, .hydrangeaHeadAdvanced,
-             .hydrangeaLockLedgerAdvanced:
+             .hydrangeaStorageChanged, .hydrangeaLockLedgerAdvanced:
             break
         }
     }

@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
+import NucleicProjection
 import NucleicCore
 
 /// Transcript display preferences.
@@ -3338,20 +3339,26 @@ private struct OrchestrationPlanCard: View {
     }
     private var workers: [PlanWorker] { (batches ?? []).flatMap(\.workers) }
 
-    /// Live state per worker, resolved from the store — a plan's tool result never carries it.
+    /// Live state per worker, resolved from the open chat's projected worker tree — a plan's tool
+    /// result never carries it. The derivation lives in the projection, so a peer-owned supervisor's
+    /// plan card reads its fan-out exactly as a local one does.
     ///
-    /// Built ONCE per render in `body` and threaded down, never re-derived per row: it scans every
-    /// session summary, so evaluating it inside a row (or worse, inside a filter closure) would cost
-    /// O(workers x summaries) on every streaming update. Same discipline as `Subagent.hasReport`'s
+    /// Built ONCE per render in `body` and threaded down, never re-derived per row: it walks the
+    /// whole tree, so evaluating it inside a row (or worse, inside a filter closure) would cost
+    /// O(workers x tree) on every streaming update. Same discipline as `Subagent.hasReport`'s
     /// O(1) probe — these cards re-render constantly while a fan-out runs.
+    ///
+    /// Every worker the plan names gets an entry, including ones the projection carries no row for:
+    /// those resolve `.unknown` rather than inheriting the "assume running" default, which is what
+    /// left a card claiming Working forever for a worker that was never going to report.
     private var workerStates: [SessionID: WorkerRunState] {
         let wanted = Set(workers.map(\.sessionID))
         guard !wanted.isEmpty else { return [:] }
-        let queued = store.orchestraQueuedWorkers
-        var out: [SessionID: WorkerRunState] = [:]
-        for summary in store.summaries where wanted.contains(summary.id) {
-            out[summary.id] = WorkerRunState(
-                summary: summary, isQueued: queued.contains(summary.id))
+        var out = [SessionID: WorkerRunState](
+            uniqueKeysWithValues: wanted.map { ($0, WorkerRunState.unknown) })
+        for node in store.openProjection?.workerTree.workers ?? []
+        where wanted.contains(node.row.sessionID) {
+            out[node.row.sessionID] = WorkerRunState(node.runState)
         }
         return out
     }
@@ -3372,6 +3379,12 @@ private struct OrchestrationPlanCard: View {
         // A queued step hasn't reported, so the plan as a whole is still in flight — the card must
         // not fall through to Done just because nothing has started moving yet.
         if resolved.contains(where: \.isWaiting) { return .waiting }
+        // Nothing is known about at least one worker — the projection carries no row for it at all.
+        // Say that, rather than falling through to Done and claiming the plan landed on the
+        // strength of a worker that never reported either way.
+        if resolved.contains(where: { if case .unknown = $0 { true } else { false } }) {
+            return .unknown
+        }
         return resolved.isEmpty ? .running : .done
     }
 
@@ -3482,11 +3495,14 @@ private struct OrchestrationPlanCard: View {
         }
         .padding(.horizontal, 12).padding(.vertical, 6)
         .contentShape(Rectangle())
+        // Opened through the projected tree, so the worker is addressed with its owner's host — a
+        // peer's plan card opens its worker on that Mac instead of missing it in the local list.
         .onTapGesture {
-            guard let summary = store.summaries.first(where: { $0.id == worker.sessionID }) else {
-                return
-            }
-            store.openSession(summary)
+            guard let node = store.openProjection?.workerTree.workers
+                .first(where: { $0.row.sessionID == worker.sessionID })
+            else { return }
+            store.openSession(
+                SessionSummary(row: node.row, localHostID: store.projectionLocalHostID))
         }
         .help("Open this worker's session")
     }

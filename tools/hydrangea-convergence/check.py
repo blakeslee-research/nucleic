@@ -119,6 +119,7 @@ PROTOCOL_TEST_FILES = (
     "PairingPayloadTransportTests.swift",
     "ProtocolABIFixtureTests.swift",
     "ProtocolJSONTests.swift",
+    "ProtocolProjectionVectorTests.swift",
     "PunchEngineTests.swift",
     "RUDPTests.swift",
     "RelayEnrollmentTests.swift",
@@ -134,6 +135,8 @@ PROTOCOL_TEST_FILES = (
 CORE_FILES = (
     "HydrangeaCadence.swift",
     "HydrangeaCrypto.swift",
+    "HydrangeaEvictionPlanner.swift",
+    "HydrangeaHoldingLedger.swift",
     "HydrangeaKeyCustody.swift",
     "HydrangeaLockFence.swift",
     "HydrangeaLockLedger.swift",
@@ -145,19 +148,30 @@ CORE_FILES = (
     "HydrangeaService.swift",
     "HydrangeaShardStore.swift",
     "HydrangeaSnapshotter.swift",
+    "HydrangeaStoragePolicy.swift",
     "HydrangeaSyncCoordinator.swift",
 )
 
 CORE_TEST_FILES = (
     "HydrangeaCadenceTests.swift",
     "HydrangeaCryptoTests.swift",
+    "HydrangeaEvictionPlannerTests.swift",
+    "HydrangeaHoldingLedgerTests.swift",
     "HydrangeaLockFenceTests.swift",
     "HydrangeaLockLedgerTests.swift",
     "HydrangeaManifestTests.swift",
     "HydrangeaPlacementTests.swift",
+    "HydrangeaServiceRestoreTests.swift",
     "HydrangeaServiceTests.swift",
+    "HydrangeaShardStoreEvictionTests.swift",
     "HydrangeaShardStoreTests.swift",
     "HydrangeaSnapshotRestoreTests.swift",
+    "HydrangeaStorageBudgetTests.swift",
+    "HydrangeaStorageModeLoopbackSupport.swift",
+    "HydrangeaStorageModeLoopbackTests.swift",
+    "HydrangeaStoragePolicyTests.swift",
+    "HydrangeaStoreSnapshotTests.swift",
+    "HydrangeaSyncCoordinatorAdmissionTests.swift",
     "HydrangeaSyncCoordinatorTests.swift",
 )
 
@@ -249,6 +263,7 @@ NODE_FILES = (
     "HydrangeaDispatchDelegate.swift",
     "HydrangeaDurabilityDataSource.swift",
     "HydrangeaHostDelegate.swift",
+    "HydrangeaAppMessageDelegate.swift",
     "HydrangeaNode.swift",
     "HydrangeaNodeClient.swift",
     "HydrangeaNodeConfiguration.swift",
@@ -273,6 +288,7 @@ NODE_FILES = (
 
 NODE_TEST_FILES = (
     "HydrangeaDispatchSeamTests.swift",
+    "HydrangeaDurabilityPolicyTests.swift",
     "HydrangeaIdentitySecretImportTests.swift",
     "HydrangeaPairedDeviceImportTests.swift",
     "HydrangeaPersistenceDocumentStoreTests.swift",
@@ -285,6 +301,7 @@ NODE_TEST_FILES = (
     "HydrangeaNodeClientRaceTests.swift",
     "HydrangeaNodeCorrelationRaceTests.swift",
     "HydrangeaNodeDTOCodingTests.swift",
+    "HydrangeaNodeEvictionPassTests.swift",
     "HydrangeaNodeLockAuthorityRaceTests.swift",
     "HydrangeaNodeLockAuthorityTests.swift",
     "HydrangeaNodeOutboundPairingRaceTests.swift",
@@ -295,7 +312,10 @@ NODE_TEST_FILES = (
     "HydrangeaRebalanceTests.swift",
     "HydrangeaRendezvousRevocationTests.swift",
     "HydrangeaNodeReplicationProducerRaceTests.swift",
+    "HydrangeaNodeRebuildTests.swift",
     "HydrangeaNodeServerTests.swift",
+    "HydrangeaNodeStorageAdvertisementTests.swift",
+    "HydrangeaManualReclamationPortTests.swift",
     "HydrangeaNodeTestSupport.swift",
     "Fixtures/Persistence/phase6-import-markers.json",
     "Fixtures/Persistence/phase7-import-markers.json",
@@ -344,6 +364,20 @@ PROJECTION_TEST_FILES = (
     "TranscriptDisplayRowsTests.swift",
 )
 
+PROJECTION_STORE_FILES = (
+    "HydrangeaProjectionDerivation.swift",
+    "HydrangeaProjectionStore.swift",
+    "HydrangeaProjectionTypes.swift",
+    "HydrangeaSessionContentStore.swift",
+)
+
+PROJECTION_STORE_TEST_FILES = (
+    "HydrangeaProjectionStoreFixtures.swift",
+    "HydrangeaProjectionStoreTests.swift",
+    "HydrangeaProjectionTreeTests.swift",
+    "HydrangeaSessionContentStoreTests.swift",
+)
+
 PROTOCOL_RENAMES = (("HydrangeaProtocol", "NucleicProtocol"),)
 CORE_TEST_RENAMES = PROTOCOL_RENAMES + (("HydrangeaCore", "NucleicCore"),)
 MESH_RENAMES = PROTOCOL_RENAMES + (
@@ -367,6 +401,9 @@ MIRROR_RENAMES = PROTOCOL_RENAMES + (
 PROJECTION_RENAMES = PROTOCOL_RENAMES + (
     ("HydrangeaRemoteProjection", "NucleicRemoteProjection"),
 )
+# The projection store keeps its Hydrangea name on both sides — the monorepo links the very same
+# target — so the protocol import is the only rename either tree needs.
+PROJECTION_STORE_RENAMES = PROTOCOL_RENAMES
 
 
 @dataclass(frozen=True)
@@ -598,6 +635,20 @@ TREE_MAPPINGS = (
         PROJECTION_TEST_FILES,
         module_renames=PROJECTION_RENAMES,
     ),
+    TreeMapping(
+        "projection store sources",
+        "hydrangea/Sources/HydrangeaProjectionStore",
+        "Sources/HydrangeaProjectionStore",
+        PROJECTION_STORE_FILES,
+        module_renames=PROJECTION_STORE_RENAMES,
+    ),
+    TreeMapping(
+        "projection store tests",
+        "hydrangea/Tests/HydrangeaProjectionStoreTests",
+        "Tests/HydrangeaProjectionStoreTests",
+        PROJECTION_STORE_TEST_FILES,
+        module_renames=PROJECTION_STORE_RENAMES,
+    ),
 )
 
 # These helpers are byte-for-byte shared, but their locations do not have a common tree root.
@@ -765,6 +816,18 @@ PINNED_FILE_DIFFERENCES = {
         ),
     ),
     (
+        "hydrangea/Tests/HydrangeaMeshTests/PeerClientTests.swift",
+        "Tests/NucleicCoreTests/PeerClientTests.swift",
+    ): (
+        (
+            "import Foundation\nimport Testing\nimport HydrangeaProtocol\n"
+            "import HydrangeaCore\n\n@testable import HydrangeaMesh\n",
+            "import Foundation\nimport Testing\nimport NucleicProtocol\n\n"
+            "@testable import NucleicCore\n",
+            "package protocol, core, and mesh test imports collapse inside NucleicCore",
+        ),
+    ),
+    (
         "hydrangea/Sources/HydrangeaMesh/PeerClient.swift",
         "Sources/NucleicCore/Sync/PeerClient.swift",
     ): (
@@ -919,7 +982,7 @@ PINNED_FILE_DIFFERENCES = {
         "Sources/NucleicCore/Node/Client/HydrangeaClientLifecycle.swift",
     ): (
         (
-            "import HydrangeaProtocol\nimport HydrangeaMesh\nimport HydrangeaTransfer\n",
+            "import HydrangeaProtocol\nimport HydrangeaCore\nimport HydrangeaMesh\nimport HydrangeaTransfer\n",
             "import NucleicProtocol\n",
             "package protocol and mesh imports collapse to protocol inside NucleicCore",
         ),
@@ -1377,6 +1440,48 @@ PINNED_FILE_DIFFERENCES = {
             "package protocol, mesh, continuity, and node test imports collapse inside NucleicCore",
         ),
     ),
+    **{
+        (
+            f"hydrangea/Tests/HydrangeaNodeTests/{filename}",
+            f"Tests/NucleicHydrangeaTests/Node/{filename}",
+        ): (
+            (
+                "import HydrangeaProtocol\nimport HydrangeaCore\n@testable import HydrangeaNode\n",
+                "import NucleicProtocol\n@testable import NucleicCore\n",
+                "package protocol, core, and node test imports collapse inside NucleicCore",
+            ),
+        )
+        for filename in (
+            "HydrangeaDurabilityPolicyTests.swift",
+            "HydrangeaNodeEvictionPassTests.swift",
+        )
+    },
+    **{
+        (
+            f"hydrangea/Tests/HydrangeaNodeTests/{filename}",
+            f"Tests/NucleicHydrangeaTests/Node/{filename}",
+        ): (
+            (
+                "import HydrangeaProtocol\nimport HydrangeaMesh\nimport HydrangeaCore\n@testable import HydrangeaNode\n",
+                "import NucleicProtocol\n@testable import NucleicCore\n",
+                "package protocol, mesh, core, and node test imports collapse inside NucleicCore",
+            ),
+        )
+        for filename in (
+            "HydrangeaNodeRebuildTests.swift",
+            "HydrangeaNodeStorageAdvertisementTests.swift",
+        )
+    },
+    (
+        "hydrangea/Tests/HydrangeaNodeTests/HydrangeaManualReclamationPortTests.swift",
+        "Tests/NucleicHydrangeaTests/Node/HydrangeaManualReclamationPortTests.swift",
+    ): (
+        (
+            "import HydrangeaProtocol\nimport HydrangeaCore\n@testable import HydrangeaNode\n",
+            "import NucleicProtocol\n@testable import NucleicCore\n",
+            "package protocol, core, and node test imports collapse inside NucleicCore",
+        ),
+    ),
     (
         "hydrangea/Tests/HydrangeaNodeTests/HydrangeaNodeTestSupport.swift",
         "Tests/NucleicHydrangeaTests/Node/HydrangeaNodeTestSupport.swift",
@@ -1392,21 +1497,23 @@ PINNED_FILE_DIFFERENCES = {
 EXPECTED_GROUP_COUNTS = {
     "protocol sources": 71,
     "tailnet sources": 4,
-    "protocol tests": 33,
-    "core sources": 14,
-    "core tests": 10,
+    "protocol tests": 34,
+    "core sources": 17,
+    "core tests": 20,
     "continuity sources": 10,
     "continuity tests": 7,
     "mesh sources": 24,
     "mesh tests": 18,
     "mirror sources": 2,
     "mirror tests": 1,
-    "node sources": 36,
-    "node tests": 27,
+    "node sources": 37,
+    "node tests": 32,
     "transfer sources": 12,
     "transfer tests": 4,
     "projection sources": 5,
     "projection tests": 3,
+    "projection store sources": 4,
+    "projection store tests": 4,
 }
 
 

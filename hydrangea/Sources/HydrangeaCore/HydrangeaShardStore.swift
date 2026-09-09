@@ -51,6 +51,11 @@ public actor HydrangeaShardStore {
     /// Counted across complete multi-call operations. The increment/check contain no suspension
     /// point, so either an operation has acquired its lease or GC has begun its synchronous pass.
     private var projectActivityCounts: [UUID: Int] = [:]
+    /// Projects whose heads have been durably retracted for a prepared whole-project eviction.
+    /// The token ties a commit/cancel request to the journal record that authorized it.
+    private var pendingEvictions: [UUID: UUID] = [:]
+    /// Bytes promised to admitted downloads but not yet reflected in a fresh disk measurement.
+    private var budgetReservations: [UUID: UInt64] = [:]
     private let removeItem: @Sendable (URL) throws -> Void
     private let writeHeads: @Sendable (Data, URL) throws -> Void
 
@@ -90,34 +95,41 @@ public actor HydrangeaShardStore {
     /// Store one shard blob. Verifies `SHA256(ciphertext) == expectedID` before anything
     /// touches disk; rejects on mismatch (spec §7.2). Idempotent for an already-held ID.
     public func putShard(ciphertext: Data, expectedID: String, projectUUID: UUID) throws {
+        try refuseWhileEvicting(projectUUID)
         try put(ciphertext, expectedID: expectedID, in: objectsDir(projectUUID))
     }
 
     /// A verified shard blob, or nil when absent — including when the on-disk copy fails
     /// verification, in which case it is quarantined so this holder honestly stops claiming it.
     public func shard(id: String, projectUUID: UUID) -> Data? {
-        verifiedRead(id: id, in: objectsDir(projectUUID))
+        guard pendingEvictions[projectUUID] == nil else { return nil }
+        return verifiedRead(id: id, in: objectsDir(projectUUID))
     }
 
     /// Whether a verified-on-write shard blob is present (no read/verify — presence only).
     public func hasShard(id: String, projectUUID: UUID) -> Bool {
-        FileManager.default.fileExists(atPath: blobURL(id, in: objectsDir(projectUUID)).path)
+        guard pendingEvictions[projectUUID] == nil else { return false }
+        return FileManager.default.fileExists(
+            atPath: blobURL(id, in: objectsDir(projectUUID)).path)
     }
 
     // MARK: - Manifests
 
     public func putManifest(ciphertext: Data, expectedID: String, projectUUID: UUID) throws {
+        try refuseWhileEvicting(projectUUID)
         try put(ciphertext, expectedID: expectedID, in: manifestsDir(projectUUID))
     }
 
     /// The verified ciphertext of a manifest (what a mirror serves to a peer — no key needed).
     public func manifestBlob(id: String, projectUUID: UUID) -> Data? {
-        verifiedRead(id: id, in: manifestsDir(projectUUID))
+        guard pendingEvictions[projectUUID] == nil else { return nil }
+        return verifiedRead(id: id, in: manifestsDir(projectUUID))
     }
 
     /// Decrypt + decode a held manifest. nil when not held (or quarantined on failed verify);
     /// throws `.keyMissing` when the blob is held but this member has no project key.
     public func manifest(id: String, projectUUID: UUID) throws -> HydrangeaManifest? {
+        guard pendingEvictions[projectUUID] == nil else { return nil }
         guard let blob = verifiedRead(id: id, in: manifestsDir(projectUUID)) else { return nil }
         guard let key = keyProvider(projectUUID) else {
             throw HydrangeaStoreError.keyMissing(projectUUID)
@@ -128,6 +140,9 @@ public actor HydrangeaShardStore {
     /// Shard IDs referenced by `manifest` that this store does not hold — what a mirror
     /// fetches before it may advance its head (the honest-head rule, spec §8.2 step 3).
     public func missingShards(for manifest: HydrangeaManifest) -> [String] {
+        guard pendingEvictions[manifest.project.uuid] == nil else {
+            return manifest.shards.map(\.id)
+        }
         let dir = objectsDir(manifest.project.uuid)
         return manifest.shards.map(\.id).filter {
             !FileManager.default.fileExists(atPath: blobURL($0, in: dir).path)
@@ -137,13 +152,15 @@ public actor HydrangeaShardStore {
     // MARK: - Heads
 
     public func heads(projectUUID: UUID) -> [HydrangeaStreamKey: HydrangeaHead] {
-        loadHeads(projectUUID)
+        guard pendingEvictions[projectUUID] == nil else { return [:] }
+        return loadHeads(projectUUID)
     }
 
     /// Advance a stream head, enforcing the §10 fencing rule with no exceptions: a head moves
     /// only to a strictly higher `(ownerGeneration, snapshotSeq)`. A stale-generation manifest
     /// may be *stored* (as a chain ancestor) but can never become a head.
     public func advanceHead(_ head: HydrangeaHead) throws {
+        try refuseWhileEvicting(head.key.projectUUID)
         // Mutations always start from the durable map. A convenience-read cache entry must never
         // authorize replacing a heads file that is currently unreadable or malformed.
         var heads = try loadHeadsStrict(head.key.projectUUID)
@@ -221,6 +238,7 @@ public actor HydrangeaShardStore {
     public func advanceHeadWithRetention(
         _ head: HydrangeaHead
     ) throws -> HydrangeaRetentionStreamLedger {
+        try refuseWhileEvicting(head.key.projectUUID)
         guard let declared = Self.recognisedRetention(head) else {
             throw HydrangeaStoreError.retentionRequired(key: head.key)
         }
@@ -313,6 +331,8 @@ public actor HydrangeaShardStore {
 
     /// Hold a counted activity lease across a complete operation that may make several store calls.
     /// GC observes the count synchronously on this actor and skips rather than racing a partial write.
+    /// A lease acquired while eviction is pending sees the project as empty through the serving
+    /// APIs; eviction commit rechecks this count and will not remove a directory under a live lease.
     public func withProjectActivity<Result: Sendable>(
         project: UUID,
         operation: @escaping @Sendable () async throws -> Result
@@ -341,6 +361,10 @@ public actor HydrangeaShardStore {
             startedAt: now, completedAt: now)
 
         if projectActivityCounts[project, default: 0] > 0 {
+            report.outcome = .skippedBusy
+            return report
+        }
+        if pendingEvictions[project] != nil {
             report.outcome = .skippedBusy
             return report
         }
@@ -983,14 +1007,575 @@ public actor HydrangeaShardStore {
         return dirs.compactMap { UUID(uuidString: $0.lastPathComponent) }
     }
 
-    /// Drop everything held for a project — a directory drop (spec §7.1).
-    public func evict(project: UUID) throws {
+    /// Strict counterpart to ``knownProjects()``. The store root and every UUID-named entry must
+    /// be readable directories; an inventory failure is never reported as an empty store.
+    public func strictKnownProjects() throws -> [UUID] {
+        let rootValues = try root.resourceValues(forKeys: [.isDirectoryKey])
+        guard rootValues.isDirectory == true else {
+            throw HydrangeaStoreError.io("store root is not a directory: \(root.path)")
+        }
+        let entries = try FileManager.default.contentsOfDirectory(
+            at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])
+        var projects: [UUID] = []
+        for entry in entries {
+            guard let project = UUID(uuidString: entry.lastPathComponent) else { continue }
+            let values = try entry.resourceValues(forKeys: [.isDirectoryKey])
+            guard values.isDirectory == true else {
+                throw HydrangeaStoreError.io("project inventory entry is not a directory: \(entry.path)")
+            }
+            projects.append(project)
+        }
+        return projects.sorted { $0.uuidString < $1.uuidString }
+    }
+
+    /// Uncached logical bytes for every regular file below every project directory. This includes
+    /// quarantine and all per-project bookkeeping, and fails closed on an incomplete walk.
+    public func strictTotalUsage() throws -> HydrangeaStoreTotalUsage {
+        var bytesByProject: [UUID: UInt64] = [:]
+        var bytesTotal: UInt64 = 0
+        for project in try strictKnownProjects() {
+            let bytes = try strictLogicalSize(of: projectDir(project))
+            bytesByProject[project] = bytes
+            let sum = bytesTotal.addingReportingOverflow(bytes)
+            guard !sum.overflow else {
+                throw HydrangeaStoreError.io("project usage exceeds UInt64")
+            }
+            bytesTotal = sum.partialValue
+        }
+        return HydrangeaStoreTotalUsage(bytesTotal: bytesTotal, bytesByProject: bytesByProject)
+    }
+
+    /// Digest of the strict durable head set, independent of JSON object or stream ordering.
+    /// Gated on a pending eviction exactly as ``strictHeads(projectUUID:)`` is: while heads are
+    /// retracted the store serves none, and the digest must describe the same head set the rest of
+    /// the API answers with.
+    public func headsDigest(project: UUID) throws -> String {
+        guard pendingEvictions[project] == nil else { return try canonicalHeadsDigest([:]) }
+        return try canonicalHeadsDigest(loadHeadsStrict(project))
+    }
+
+    /// The canonical digest of an arbitrary head map, so callers that already hold a head set do
+    /// not have to reimplement the store's own tuple ordering and encoding to compare against
+    /// ``headsDigest(project:)`` or to pass ``prepareEviction(project:expectedHeadsDigest:)``.
+    public func headsDigest(of heads: [HydrangeaStreamKey: HydrangeaHead]) throws -> String {
+        try canonicalHeadsDigest(heads)
+    }
+
+    /// Strict durable head-map access for destructive policy decisions. Unlike
+    /// ``heads(projectUUID:)``, this never consults or populates the convenience cache and
+    /// propagates every decode/read error.
+    public func strictHeads(projectUUID: UUID) throws -> [HydrangeaStreamKey: HydrangeaHead] {
+        guard pendingEvictions[projectUUID] == nil else { return [:] }
+        return try loadHeadsStrict(projectUUID)
+    }
+
+    public func reserve(
+        bytes: UInt64, capBytes: UInt64?, countedBytes: UInt64
+    ) -> HydrangeaCapacityAdmission {
+        let reservation = HydrangeaBudgetReservation(id: UUID(), bytes: bytes)
+        if bytes == 0 || capBytes == nil {
+            budgetReservations[reservation.id] = bytes
+            return .admitted(reservation)
+        }
+        let cap = capBytes!
+        let outstanding = outstandingReservedBytes()
+        let countedAndReserved = countedBytes.addingReportingOverflow(outstanding)
+        let committed = countedAndReserved.overflow ? UInt64.max : countedAndReserved.partialValue
+        let available = cap > committed ? cap - committed : 0
+        guard bytes <= available else {
+            return .deferredDiskCap(requiredBytes: bytes, availableBytes: available)
+        }
+        budgetReservations[reservation.id] = bytes
+        return .admitted(reservation)
+    }
+
+    public func release(_ reservation: HydrangeaBudgetReservation) {
+        budgetReservations[reservation.id] = nil
+    }
+
+    public func commit(_ reservation: HydrangeaBudgetReservation) {
+        budgetReservations[reservation.id] = nil
+    }
+
+    public func outstandingReservedBytes() -> UInt64 {
+        budgetReservations.values.reduce(0) { total, bytes in
+            let sum = total.addingReportingOverflow(bytes)
+            return sum.overflow ? UInt64.max : sum.partialValue
+        }
+    }
+
+    public func holdingLedger(project: UUID) -> HydrangeaHoldingLedgerState {
+        do {
+            guard let ledger = try loadHoldingLedgerStrict(project) else { return .absent }
+            return .present(ledger)
+        } catch {
+            return .unreadable(String(describing: error))
+        }
+    }
+
+    public func writeHoldingLedger(_ ledger: HydrangeaHoldingLedger) throws {
+        let validated = try ledger.validated()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        try writeHeads(try encoder.encode(validated), holdingLedgerURL(validated.projectUUID))
+        usageCache[validated.projectUUID] = nil
+    }
+
+    public func evictionHistory() -> HydrangeaEvictionHistoryState {
+        do {
+            guard let history = try loadEvictionHistoryStrict() else { return .absent }
+            return .present(history)
+        } catch {
+            return .unreadable(String(describing: error))
+        }
+    }
+
+    public func locallyEvictedProjects() -> Set<UUID>? {
+        let state = evictionHistory()
+        guard case .present(let history) = state else {
+            if case .absent = state { return [] }
+            return nil
+        }
+        return Set(history.records.compactMap { record in
+            record.state == .completed && record.backfilledAt == nil
+                ? record.projectUUID : nil
+        })
+    }
+
+    public func markBackfilled(project: UUID, at: Date) throws {
+        guard var history = try loadEvictionHistoryStrict() else {
+            throw HydrangeaStoreError.io("no eviction history for \(project.uuidString)")
+        }
+        let candidates = history.records.indices.filter {
+            history.records[$0].projectUUID == project && history.records[$0].state == .completed
+        }
+        guard let newest = candidates.max(by: {
+            let lhs = history.records[$0]
+            let rhs = history.records[$1]
+            return (lhs.completedAt ?? lhs.preparedAt) < (rhs.completedAt ?? rhs.preparedAt)
+        }) else {
+            throw HydrangeaStoreError.io("no completed eviction for \(project.uuidString)")
+        }
+        history.records[newest].backfilledAt = at
+        try persistEvictionHistory(history)
+    }
+
+    /// Refuse a write while a journaled eviction is pending for the project. Reads already answer
+    /// empty behind the same gate; a write that slipped through would either be destroyed by the
+    /// commit without the writer ever learning, or survive a cancel as content the restored heads
+    /// do not describe.
+    private func refuseWhileEvicting(_ projectUUID: UUID) throws {
+        guard pendingEvictions[projectUUID] != nil else { return }
+        throw HydrangeaStoreError.evictionPending(projectUUID)
+    }
+
+    /// Begin a journaled whole-project eviction. Heads are retracted only after the prepared
+    /// record is durable. A lease acquired afterward observes an empty project, and commit will
+    /// refuse to remove the directory until that lease ends.
+    public func prepareEviction(
+        project: UUID, expectedHeadsDigest: String
+    ) -> HydrangeaEvictionPreparation {
+        guard projectActivityCounts[project, default: 0] == 0,
+              pendingEvictions[project] == nil
+        else { return .busy }
+        do {
+            guard try projectDirectoryExists(project) else { return .missing }
+            var currentHeads = try loadHeadsStrict(project)
+            guard try canonicalHeadsDigest(currentHeads) == expectedHeadsDigest else {
+                return .changed
+            }
+            let savedHeadsData: Data
+            do {
+                let data = try Data(contentsOf: headsURL(project))
+                let rereadHeads = try decodeHeads(data, project: project)
+                guard try canonicalHeadsDigest(rereadHeads) == expectedHeadsDigest else {
+                    return .changed
+                }
+                currentHeads = rereadHeads
+                savedHeadsData = data
+            } catch {
+                guard isMissingFileError(error), currentHeads.isEmpty else { throw error }
+                savedHeadsData = try encodedHeads([:])
+            }
+            if case .unreadable(let message) = holdingLedger(project: project) {
+                return .unreadable(message)
+            }
+            let bytesBefore = try strictLogicalSize(of: projectDir(project))
+            var history = try loadEvictionHistoryStrict()
+                ?? HydrangeaEvictionHistory(v: HydrangeaEvictionHistory.version, records: [])
+            let token = UUID()
+            history.records.append(HydrangeaEvictionRecord(
+                id: token, projectUUID: project, preparedAt: Date(), completedAt: nil,
+                bytesBefore: bytesBefore, bytesFreed: nil, state: .prepared,
+                backfilledAt: nil))
+            try persistEvictionHistory(history)
+            pendingEvictions[project] = token
+            do {
+                try writeHeads(savedHeadsData, evictingHeadsURL(project))
+                try persistHeads([:], projectUUID: project)
+            } catch {
+                headsCache[project] = nil
+                return .unreadable(String(describing: error))
+            }
+            headsCache[project] = nil
+            return .prepared(HydrangeaPreparedProjectEviction(
+                token: token, projectUUID: project,
+                headsDigest: expectedHeadsDigest, bytesBefore: bytesBefore))
+        } catch {
+            return .unreadable(String(describing: error))
+        }
+    }
+
+    public func commitEviction(
+        _ prepared: HydrangeaPreparedProjectEviction
+    ) throws -> HydrangeaProjectEvictionResult {
+        guard pendingEvictions[prepared.projectUUID] == prepared.token else {
+            throw HydrangeaStoreError.invalidEvictionPreparation(prepared.projectUUID)
+        }
+        guard projectActivityCounts[prepared.projectUUID, default: 0] == 0 else {
+            throw HydrangeaStoreError.projectBusy(prepared.projectUUID)
+        }
+        guard var history = try loadEvictionHistoryStrict(),
+              let index = history.records.firstIndex(where: {
+                  $0.id == prepared.token && $0.projectUUID == prepared.projectUUID
+                      && $0.state == .prepared && $0.bytesBefore == prepared.bytesBefore
+              })
+        else {
+            throw HydrangeaStoreError.invalidEvictionPreparation(prepared.projectUUID)
+        }
+
+        let dir = projectDir(prepared.projectUUID)
+        if try projectDirectoryExists(prepared.projectUUID) {
+            // Synchronous actor-isolated check + removal: no lease can be admitted between them.
+            try removeItem(dir)
+        }
+        headsCache[prepared.projectUUID] = nil
+        retentionLedgerCache[prepared.projectUUID] = nil
+        usageCache[prepared.projectUUID] = nil
+
+        history.records[index].state = .completed
+        history.records[index].completedAt = Date()
+        history.records[index].bytesFreed = prepared.bytesBefore
+        try persistEvictionHistory(history)
+        pendingEvictions[prepared.projectUUID] = nil
+        return HydrangeaProjectEvictionResult(
+            projectUUID: prepared.projectUUID, bytesFreed: prepared.bytesBefore)
+    }
+
+    /// Cancel a preparation this process is still holding.
+    ///
+    /// Live cancellation is not crash recovery and must not be audited like it. The store is one
+    /// actor and `prepareEviction` touches no manifest and no shard, so between the preparation and
+    /// this call nothing in this process can have removed the bytes the parked heads name. The
+    /// audit exists for the *other* case — a crash during `commitEviction`, where a partially
+    /// removed directory really can outlive the sidecar. Running it here destroyed key-less
+    /// mirrors: a project whose key this device does not hold fails the audit by construction, so
+    /// an eviction that was merely *unconfirmed* finalized as evicted although nothing was deleted.
+    ///
+    /// The parked bytes are therefore restored exactly, byte for byte. Only a sidecar that is
+    /// missing outright — which means something outside this store removed it — falls back to the
+    /// audited path, because then there is nothing to restore exactly *from*.
+    public func cancelEviction(_ prepared: HydrangeaPreparedProjectEviction) throws {
+        guard pendingEvictions[prepared.projectUUID] == prepared.token else {
+            throw HydrangeaStoreError.invalidEvictionPreparation(prepared.projectUUID)
+        }
+        guard var history = try loadEvictionHistoryStrict(),
+              let index = history.records.firstIndex(where: {
+                  $0.id == prepared.token && $0.projectUUID == prepared.projectUUID
+                      && $0.state == .prepared
+              })
+        else {
+            throw HydrangeaStoreError.invalidEvictionPreparation(prepared.projectUUID)
+        }
+        let project = prepared.projectUUID
+        let saved = evictingHeadsURL(project)
+        guard let parked = try loadOptionalDataStrict(from: saved) else {
+            switch try restoreOrFinalize(record: history.records[index], history: &history) {
+            case .restored:
+                return
+            case .finalized(let reason):
+                throw HydrangeaStoreError.evictionRestoreUnsafe(project: project, reason: reason)
+            }
+        }
+        try writeHeads(parked, headsURL(project))
+        history.records.remove(at: index)
+        try persistEvictionHistory(history)
+        pendingEvictions[project] = nil
+        headsCache[project] = nil
+        // Ordering is load-bearing: the prepared record is gone before the sidecar is. A crash
+        // between the two leaves a sidecar with no record, which recovery sweeps as stale residue.
+        // The reverse order left a record with no sidecar, and the next recovery read that as
+        // "prepare crashed before parking the heads" and finalized an intact project.
+        if FileManager.default.fileExists(atPath: saved.path) {
+            try FileManager.default.removeItem(at: saved)
+        }
+    }
+
+    /// Resolve every prepared record left behind by a crash. Each record is resolved on its own:
+    /// one that cannot be resolved keeps its serving gate on and is reported, and the loop moves to
+    /// the next rather than abandoning the store to a half-recovered state.
+    public func recoverPendingEvictions() throws -> HydrangeaEvictionRecoveryReport {
+        var report = HydrangeaEvictionRecoveryReport()
+        if var history = try loadEvictionHistoryStrict() {
+            let preparedRecords = history.records.filter { $0.state == .prepared }
+            for record in preparedRecords {
+                pendingEvictions[record.projectUUID] = record.id
+            }
+            for record in preparedRecords {
+                do {
+                    guard let index = history.records.firstIndex(where: { $0.id == record.id })
+                    else { continue }
+                    if try projectDirectoryExists(record.projectUUID) {
+                        switch try restoreOrFinalize(
+                            record: history.records[index], history: &history)
+                        {
+                        case .restored: report.restored.append(record.projectUUID)
+                        case .finalized: report.finalized.append(record.projectUUID)
+                        }
+                    } else {
+                        history.records[index].state = .completed
+                        history.records[index].completedAt = Date()
+                        history.records[index].bytesFreed = record.bytesBefore
+                        try persistEvictionHistory(history)
+                        pendingEvictions[record.projectUUID] = nil
+                        headsCache[record.projectUUID] = nil
+                        retentionLedgerCache[record.projectUUID] = nil
+                        usageCache[record.projectUUID] = nil
+                        report.finalized.append(record.projectUUID)
+                    }
+                } catch {
+                    // The gate stays on for this project: nothing proved its heads are serveable.
+                    report.unresolved.append(.init(
+                        projectUUID: record.projectUUID, message: String(describing: error)))
+                    history = (try? loadEvictionHistoryStrict()) ?? history
+                }
+            }
+        }
+        sweepStaleEvictionSidecars()
+        return report
+    }
+
+    /// A `heads.evicting.json` with no prepared record behind it is residue, not a pending
+    /// eviction: it is what a cancellation that crashed after removing its record and before
+    /// removing the file leaves on disk. The heads it parked are already back in `heads.json`, so
+    /// the file describes nothing. Sweeping it keeps the sidecar's presence meaningful — every one
+    /// that survives recovery belongs to a record that is still prepared.
+    ///
+    /// Best-effort by construction: an unreadable project list or an undeletable file must not
+    /// fail a recovery whose real work already succeeded.
+    private func sweepStaleEvictionSidecars() {
+        for project in (try? strictKnownProjects()) ?? [] where pendingEvictions[project] == nil {
+            let saved = evictingHeadsURL(project)
+            guard FileManager.default.fileExists(atPath: saved.path) else { continue }
+            try? FileManager.default.removeItem(at: saved)
+        }
+    }
+
+    private enum EvictionRestoreOutcome {
+        case restored
+        case finalized(String)
+    }
+
+    /// Restore or finalize one prepared record whose project directory is still on disk. This is
+    /// the **crash-recovery** path; a live cancel restores exactly and does not come through here
+    /// (see ``cancelEviction``).
+    ///
+    /// The saved heads are audited before they are restored: every head's manifest must be present
+    /// and verify, decode for this project, and hold all of its shards. `commitEviction` removes
+    /// the directory in one `removeItem`, but a partial removal can leave the directory standing
+    /// with blobs already gone while `heads.evicting.json` survives — restoring such a head would
+    /// republish a durable claim this store cannot serve.
+    ///
+    /// When the audit fails, or the sidecar is missing entirely (prepare crashed before writing it,
+    /// or something removed it), the record is finalized as `.completed` with empty heads instead:
+    /// the project then reads as locally evicted, the producer's capture gate applies, and back-fill
+    /// refills it from the mesh. That is the only outcome that is honest about what is on disk.
+    private func restoreOrFinalize(
+        record: HydrangeaEvictionRecord,
+        history: inout HydrangeaEvictionHistory
+    ) throws -> EvictionRestoreOutcome {
+        let project = record.projectUUID
+        guard let index = history.records.firstIndex(where: { $0.id == record.id }) else {
+            throw HydrangeaStoreError.invalidEvictionPreparation(project)
+        }
+        let saved = evictingHeadsURL(project)
+        var restorable: Data?
+        var unsafeReason = "eviction heads sidecar is missing"
+        if let data = try loadOptionalDataStrict(from: saved) {
+            let heads = try decodeHeads(data, project: project)
+            if savedHeadsAreServeable(heads, project: project) {
+                restorable = data
+            } else {
+                unsafeReason = "saved heads name manifests or shards this store no longer holds"
+            }
+        }
+
+        if let restorable {
+            try writeHeads(restorable, headsURL(project))
+            // Same ordering rule as `cancelEviction`: the record is removed before the sidecar, so
+            // a crash in between leaves stale residue (swept) rather than a prepared record with
+            // nothing parked behind it (which the next recovery would finalize).
+            history.records.remove(at: index)
+            try persistEvictionHistory(history)
+            pendingEvictions[project] = nil
+            headsCache[project] = nil
+            if FileManager.default.fileExists(atPath: saved.path) {
+                try FileManager.default.removeItem(at: saved)
+            }
+            return .restored
+        }
+
+        try persistHeads([:], projectUUID: project)
+        if FileManager.default.fileExists(atPath: saved.path) {
+            try FileManager.default.removeItem(at: saved)
+        }
+        history.records[index].state = .completed
+        history.records[index].completedAt = Date()
+        // Nothing was reclaimed: the directory is still on disk, only the dishonest heads are gone.
+        history.records[index].bytesFreed = 0
+        try persistEvictionHistory(history)
+        pendingEvictions[project] = nil
         headsCache[project] = nil
         retentionLedgerCache[project] = nil
-        usageCache[project] = nil  // the directory is about to go; never serve its old tally
+        usageCache[project] = nil
+        return .finalized(unsafeReason)
+    }
+
+    /// The audit's walk bounds, mirroring the coordinator's segment bounds. Every byte the audit
+    /// reads counts, manifests and shards alike, so the work one crash recovery can do is capped.
+    private static let evictionAuditManifestLimit = 4_096
+    private static let evictionAuditCiphertextLimit: UInt64 = 64 * 1024 * 1024
+
+    /// Whether every saved head is still backed by blobs this store actually holds. Deliberately
+    /// bypasses the public accessors: the serving gate is on while a preparation is pending, so
+    /// `manifestBlob`/`missingShards` would answer nil/everything-missing by design.
+    ///
+    /// Presence is not the question — *integrity* is. Every blob in the closure is taken through
+    /// ``verifiedRead``, which re-derives the content address and quarantines bytes that no longer
+    /// match. A half-written or truncated shard is exactly what an interrupted removal leaves
+    /// behind, and `fileExists` called that serveable.
+    ///
+    /// The closure is each head's target manifest **and its ancestors** (`parentManifest`), plus
+    /// every retained restore root the head advertises and every root this member's retention
+    /// ledger still marks. Those roots are the durable promise a restored head republishes, so a
+    /// root whose manifest is gone makes the head just as unservable as a missing shard does.
+    ///
+    /// Without a project key the manifests cannot be opened and their shard lists cannot be
+    /// checked, so a non-empty head set fails: an unverifiable claim is not restored. That is also
+    /// why only *crash recovery* audits — a live cancel restores the parked bytes exactly, because
+    /// nothing could have removed them (see ``cancelEviction``).
+    private func savedHeadsAreServeable(
+        _ heads: [HydrangeaStreamKey: HydrangeaHead], project: UUID
+    ) -> Bool {
+        guard !heads.isEmpty else { return true }
+        guard let key = keyProvider(project) else { return false }
+        let crypto = HydrangeaCrypto(projectKey: key)
+        let manifests = manifestsDir(project)
+        let objects = objectsDir(project)
+
+        var pending: [String] = []
+        for head in heads.values {
+            pending.append(head.manifestID)
+            for root in Self.recognisedRetention(head)?.retainedRestoreRoots ?? [] {
+                pending.append(root.manifestID)
+            }
+        }
+        pending.append(
+            contentsOf: (try? loadRetentionLedgerStrict(project))?.markedRootManifestIDs ?? [])
+
+        var visited = Set<String>()
+        var manifestCount = 0
+        var bytesRead: UInt64 = 0
+        while let id = pending.popLast() {
+            guard visited.insert(id).inserted else { continue }
+            guard manifestCount < Self.evictionAuditManifestLimit,
+                  bytesRead < Self.evictionAuditCiphertextLimit
+            else {
+                // The bound is a stopping point, not a verdict. A chain deeper or fatter than the
+                // walk allows is not evidence of loss, and finalizing an intact project for being
+                // large would be the more destructive of the two mistakes.
+                return true
+            }
+            manifestCount += 1
+            guard let blob = verifiedRead(id: id, in: manifests),
+                  let manifest = try? HydrangeaManifest.open(blob, with: crypto),
+                  manifest.project.uuid == project
+            else { return false }
+            bytesRead = bytesRead.addingReportingOverflow(UInt64(blob.count)).partialValue
+            for shard in manifest.shards {
+                guard let payload = verifiedRead(id: shard.id, in: objects) else { return false }
+                bytesRead = bytesRead.addingReportingOverflow(UInt64(payload.count)).partialValue
+            }
+            if let parent = manifest.parentManifest { pending.append(parent) }
+        }
+        return true
+    }
+
+    /// Immediate administrative drop. Policy-driven callers must use ``prepareEviction`` and
+    /// ``commitEviction(_:)`` so heads retract and the deletion is crash recoverable.
+    public func evict(project: UUID) throws {
+        guard projectActivityCounts[project, default: 0] == 0 else {
+            throw HydrangeaStoreError.projectBusy(project)
+        }
+        guard pendingEvictions[project] == nil else {
+            throw HydrangeaStoreError.evictionPending(project)
+        }
         let dir = projectDir(project)
         if FileManager.default.fileExists(atPath: dir.path) {
             try FileManager.default.removeItem(at: dir)
+        }
+        headsCache[project] = nil
+        retentionLedgerCache[project] = nil
+        usageCache[project] = nil
+    }
+
+    private func strictLogicalSize(of directory: URL) throws -> UInt64 {
+        let directoryValues = try directory.resourceValues(forKeys: [.isDirectoryKey])
+        guard directoryValues.isDirectory == true else {
+            throw HydrangeaStoreError.io("usage root is not a directory: \(directory.path)")
+        }
+        var total: UInt64 = 0
+        let entries = try FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey, .fileSizeKey],
+            options: [])
+        for entry in entries {
+            let values = try entry.resourceValues(
+                forKeys: [.isDirectoryKey, .isRegularFileKey, .fileSizeKey])
+            let bytes: UInt64
+            if values.isDirectory == true {
+                bytes = try strictLogicalSize(of: entry)
+            } else if values.isRegularFile == true, let fileSize = values.fileSize, fileSize >= 0 {
+                bytes = UInt64(fileSize)
+            } else {
+                throw HydrangeaStoreError.io("usage entry has unsupported type: \(entry.path)")
+            }
+            let sum = total.addingReportingOverflow(bytes)
+            guard !sum.overflow else { throw HydrangeaStoreError.io("project usage exceeds UInt64") }
+            total = sum.partialValue
+        }
+        return total
+    }
+
+    private func projectDirectoryExists(_ project: UUID) throws -> Bool {
+        do {
+            let values = try projectDir(project).resourceValues(forKeys: [.isDirectoryKey])
+            guard values.isDirectory == true else {
+                throw HydrangeaStoreError.io("project path is not a directory")
+            }
+            return true
+        } catch {
+            if isMissingFileError(error) { return false }
+            throw error
+        }
+    }
+
+    private func loadOptionalDataStrict(from url: URL) throws -> Data? {
+        do {
+            return try Data(contentsOf: url)
+        } catch {
+            if isMissingFileError(error) { return nil }
+            throw error
         }
     }
 
@@ -1071,6 +1656,18 @@ public actor HydrangeaShardStore {
         projectDir(uuid).appendingPathComponent("manifests", isDirectory: true)
     }
 
+    private func holdingLedgerURL(_ uuid: UUID) -> URL {
+        projectDir(uuid).appendingPathComponent("holding-ledger.json")
+    }
+
+    private func evictingHeadsURL(_ uuid: UUID) -> URL {
+        projectDir(uuid).appendingPathComponent("heads.evicting.json")
+    }
+
+    private func evictionHistoryURL() -> URL {
+        root.appendingPathComponent("eviction-history.json")
+    }
+
     private func blobURL(_ id: String, in dir: URL) -> URL {
         dir.appendingPathComponent(String(id.prefix(2)), isDirectory: true)
             .appendingPathComponent(id)
@@ -1147,22 +1744,28 @@ public actor HydrangeaShardStore {
     ) throws -> [HydrangeaStreamKey: HydrangeaHead] {
         do {
             let data = try Data(contentsOf: headsURL(uuid))
-            let list = try JSONDecoder().decode([HydrangeaHead].self, from: data)
-            var map: [HydrangeaStreamKey: HydrangeaHead] = [:]
-            for head in list {
-                guard head.key.projectUUID == uuid else {
-                    throw HydrangeaStoreError.io("heads.json contains another project")
-                }
-                guard map[head.key] == nil else {
-                    throw HydrangeaStoreError.io("heads.json contains a duplicate stream key")
-                }
-                map[head.key] = head
-            }
-            return map
+            return try decodeHeads(data, project: uuid)
         } catch {
             if isMissingFileError(error) { return [:] }
             throw error
         }
+    }
+
+    private func decodeHeads(
+        _ data: Data, project uuid: UUID
+    ) throws -> [HydrangeaStreamKey: HydrangeaHead] {
+        let list = try JSONDecoder().decode([HydrangeaHead].self, from: data)
+        var map: [HydrangeaStreamKey: HydrangeaHead] = [:]
+        for head in list {
+            guard head.key.projectUUID == uuid else {
+                throw HydrangeaStoreError.io("heads.json contains another project")
+            }
+            guard map[head.key] == nil else {
+                throw HydrangeaStoreError.io("heads.json contains a duplicate stream key")
+            }
+            map[head.key] = head
+        }
+        return map
     }
 
     private func garbageCollectionHeads(
@@ -1185,14 +1788,136 @@ public actor HydrangeaShardStore {
         return isMissing(error as NSError)
     }
 
-    private func persistHeads(_ heads: [HydrangeaStreamKey: HydrangeaHead], projectUUID: UUID) throws {
+    private func encodedHeads(
+        _ heads: [HydrangeaStreamKey: HydrangeaHead]
+    ) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        let list = heads.values.sorted {
-            ($0.key.stream.rawValue, $0.key.sessionID ?? "")
-                < ($1.key.stream.rawValue, $1.key.sessionID ?? "")
+        return try encoder.encode(heads.values.sorted(by: headsSort))
+    }
+
+    private func persistHeads(
+        _ heads: [HydrangeaStreamKey: HydrangeaHead], projectUUID: UUID
+    ) throws {
+        try writeHeads(try encodedHeads(heads), headsURL(projectUUID))
+    }
+
+    private func headsSort(_ lhs: HydrangeaHead, _ rhs: HydrangeaHead) -> Bool {
+        if lhs.key.stream.rawValue != rhs.key.stream.rawValue {
+            return lhs.key.stream.rawValue < rhs.key.stream.rawValue
         }
-        try writeHeads(try encoder.encode(list), headsURL(projectUUID))
+        switch (lhs.key.sessionID, rhs.key.sessionID) {
+        case (nil, .some): return true
+        case (.some, nil): return false
+        case let (.some(left), .some(right)) where left != right: return left < right
+        default: return lhs.manifestID < rhs.manifestID
+        }
+    }
+
+    private struct HeadDigestTuple: Encodable {
+        let key: HydrangeaStreamKey
+        let manifestID: String
+        let ownerGeneration: UInt64
+        let snapshotSeq: UInt64
+        let retention: HydrangeaHeadRetention?
+    }
+
+    private func canonicalHeadsDigest(
+        _ heads: [HydrangeaStreamKey: HydrangeaHead]
+    ) throws -> String {
+        let tuples = heads.values.sorted(by: headsSort).map {
+            HeadDigestTuple(
+                key: $0.key, manifestID: $0.manifestID,
+                ownerGeneration: $0.ownerGeneration, snapshotSeq: $0.snapshotSeq,
+                retention: $0.retention)
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return HydrangeaCrypto.blobID(try encoder.encode(tuples))
+    }
+
+    // MARK: - Holding and eviction ledgers
+
+    private func loadHoldingLedgerStrict(_ project: UUID) throws -> HydrangeaHoldingLedger? {
+        let data: Data
+        do {
+            data = try Data(contentsOf: holdingLedgerURL(project))
+        } catch {
+            if isMissingFileError(error) { return nil }
+            throw error
+        }
+        let ledger = try JSONDecoder().decode(HydrangeaHoldingLedger.self, from: data)
+        guard ledger.projectUUID == project else {
+            throw HydrangeaStoreError.io("holding-ledger.json contains another project")
+        }
+        return try ledger.validated()
+    }
+
+    private func loadEvictionHistoryStrict() throws -> HydrangeaEvictionHistory? {
+        let data: Data
+        do {
+            data = try Data(contentsOf: evictionHistoryURL())
+        } catch {
+            if isMissingFileError(error) { return nil }
+            throw error
+        }
+        let history = try JSONDecoder().decode(HydrangeaEvictionHistory.self, from: data)
+        guard history.v == HydrangeaEvictionHistory.version else {
+            throw HydrangeaStoreError.io(
+                "eviction-history.json speaks unknown version \(history.v)")
+        }
+        var recordIDs = Set<UUID>()
+        var preparedProjects = Set<UUID>()
+        for record in history.records {
+            guard recordIDs.insert(record.id).inserted else {
+                throw HydrangeaStoreError.io("eviction-history.json contains a duplicate record")
+            }
+            guard record.preparedAt.timeIntervalSinceReferenceDate.isFinite,
+                  record.completedAt?.timeIntervalSinceReferenceDate.isFinite != false,
+                  record.backfilledAt?.timeIntervalSinceReferenceDate.isFinite != false
+            else {
+                throw HydrangeaStoreError.io("eviction-history.json contains an invalid timestamp")
+            }
+            switch record.state {
+            case .prepared:
+                guard record.completedAt == nil, record.bytesFreed == nil,
+                      record.backfilledAt == nil,
+                      preparedProjects.insert(record.projectUUID).inserted
+                else {
+                    throw HydrangeaStoreError.io(
+                        "eviction-history.json contains an invalid prepared record")
+                }
+            case .completed:
+                guard record.completedAt != nil, record.bytesFreed != nil
+                else {
+                    throw HydrangeaStoreError.io(
+                        "eviction-history.json contains an invalid completed record")
+                }
+            }
+        }
+        return history
+    }
+
+    private func persistEvictionHistory(_ history: HydrangeaEvictionHistory) throws {
+        var history = history
+        // A completed record with no `backfilledAt` *is* the locally-evicted marker: it is what
+        // `locallyEvictedProjects()` reads and what stops the producer capturing a project whose
+        // data this store deliberately dropped. Trimming one would silently re-admit capture, so
+        // the cap applies only to records that have already been back-filled (prepared records are
+        // live state and are never trimmed either).
+        let trimmable = history.records
+            .filter { $0.state == .completed && $0.backfilledAt != nil }
+            .sorted {
+                ($0.completedAt ?? $0.preparedAt) > ($1.completedAt ?? $1.preparedAt)
+            }
+        let retainedCompleted = Set(trimmable.prefix(32).map(\.id))
+        history.records.removeAll {
+            $0.state == .completed && $0.backfilledAt != nil
+                && !retainedCompleted.contains($0.id)
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        try writeHeads(try encoder.encode(history), evictionHistoryURL())
     }
 
     // MARK: - Retention ledger persistence
@@ -1648,6 +2373,75 @@ public struct HydrangeaStoreUsage: Codable, Sendable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case shardCount, manifestCount, quarantinedCount, bytes
+    }
+}
+
+public struct HydrangeaStoreTotalUsage: Sendable, Equatable {
+    public let bytesTotal: UInt64
+    public let bytesByProject: [UUID: UInt64]
+}
+
+public struct HydrangeaBudgetReservation: Sendable, Equatable {
+    public let id: UUID
+    public let bytes: UInt64
+}
+
+public enum HydrangeaCapacityAdmission: Sendable, Equatable {
+    case admitted(HydrangeaBudgetReservation)
+    case deferredDiskCap(requiredBytes: UInt64, availableBytes: UInt64)
+}
+
+public enum HydrangeaEvictionPreparation: Sendable {
+    case prepared(HydrangeaPreparedProjectEviction)
+    case busy
+    case missing
+    case changed
+    case unreadable(String)
+}
+
+public struct HydrangeaPreparedProjectEviction: Sendable {
+    public let token: UUID
+    public let projectUUID: UUID
+    public let headsDigest: String
+    public let bytesBefore: UInt64
+}
+
+public struct HydrangeaProjectEvictionResult: Sendable, Equatable {
+    public let projectUUID: UUID
+    public let bytesFreed: UInt64
+}
+
+/// What crash recovery did with each prepared eviction record it found. `unresolved` is the part
+/// that must not be swallowed: those projects still have their serving gate on and still have a
+/// prepared record on disk, so the next recovery — not silence — is what clears them.
+public struct HydrangeaEvictionRecoveryReport: Sendable, Equatable {
+    public struct Failure: Sendable, Equatable {
+        public let projectUUID: UUID?
+        public let message: String
+
+        public init(projectUUID: UUID?, message: String) {
+            self.projectUUID = projectUUID
+            self.message = message
+        }
+    }
+
+    /// Projects whose saved heads audited clean and were put back.
+    public var restored: [UUID]
+    /// Projects finalized as locally evicted, either because the directory was already gone or
+    /// because the saved heads could not be honestly restored.
+    public var finalized: [UUID]
+    public var unresolved: [Failure]
+
+    public init(
+        restored: [UUID] = [], finalized: [UUID] = [], unresolved: [Failure] = []
+    ) {
+        self.restored = restored
+        self.finalized = finalized
+        self.unresolved = unresolved
+    }
+
+    public var isEmpty: Bool {
+        restored.isEmpty && finalized.isEmpty && unresolved.isEmpty
     }
 }
 
@@ -2183,6 +2977,18 @@ public enum HydrangeaStoreError: Error {
     case retentionRequired(key: HydrangeaStreamKey)
     /// The ledger could not be built or read during a transaction that requires one.
     case retentionLedgerUnavailable(UUID)
+    /// A whole-project drop cannot race an admitted multi-call operation.
+    case projectBusy(UUID)
+    /// Immediate eviction is forbidden once the project's heads have been retracted, and so is
+    /// every write to a project with a pending preparation: the commit would destroy it and a
+    /// cancel would restore heads that do not describe it.
+    case evictionPending(UUID)
+    /// A prepared eviction could not be rolled back honestly — the saved heads name blobs the
+    /// store no longer holds, or the sidecar itself is gone. The record was finalized as locally
+    /// evicted with empty heads instead of restored.
+    case evictionRestoreUnsafe(project: UUID, reason: String)
+    /// A two-phase token did not identify the durable prepared record for this project.
+    case invalidEvictionPreparation(UUID)
     /// A checkpoint's assertion did not name the head it displaces (with this checkpoint as that
     /// root's successor). Advertisement is what makes every *mirror* keep the severed segment too,
     /// so a severance nobody is told about is refused rather than kept only here.

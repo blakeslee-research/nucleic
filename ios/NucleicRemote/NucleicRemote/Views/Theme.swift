@@ -227,7 +227,7 @@ enum Palette {
         if status == .awaitingInput, disposition == .waitingBackground { return active }
         switch status {
         case .idle, .provisioning: return neutral
-        case .running: return active
+        case .queued, .running: return active
         case .awaitingApproval: return attention
         case .awaitingInput: return accent
         case .finished: return success
@@ -261,7 +261,7 @@ enum StatusStyle {
         switch status {
         case .idle: return "circle"
         case .provisioning: return "circle.dotted"
-        case .running: return "circle.lefthalf.filled"
+        case .queued, .running: return "circle.lefthalf.filled"
         case .awaitingApproval: return "exclamationmark.triangle.fill"
         case .awaitingInput: return "bubble.left.fill"
         case .finished: return "checkmark.circle.fill"
@@ -285,7 +285,7 @@ enum StatusStyle {
         case .awaitingInput:
             return (summary.disposition == .completed || summary.disposition == .waitingBackground)
                 ? 4 : 1
-        case .running, .provisioning: return 2
+        case .queued, .running, .provisioning: return 2
         case .idle: return 3
         case .finished, .interrupted, .error: return 5
         }

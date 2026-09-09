@@ -259,25 +259,46 @@ struct HydrangeaFleetGateSummaryTests {
     /// Nothing else would catch it: the bit is advertised, never acted on, so a `false` looks
     /// exactly like a peer that hasn't updated.
     @Test func nodeCapabilityOverlayForcesSealedV2Advertisement() {
+        // A non-nil posture on the receiver, so an overlay that drops it is visible below. `nil`
+        // here would let the bug this pins — an omitted argument silently *retracting* a live
+        // advertisement — read as a pass.
+        let posture = WireHydrangeaStoragePresence(
+            hydrangeaStorageMode: .optimize,
+            hydrangeaRemainingBudgetBytes: 4_096,
+            hydrangeaAcceptsNewPlacements: true,
+            hydrangeaAlwaysOn: false)
         let advertised = WireCapabilities(
             canModifyToolInput: true, allowAlwaysScopes: [],
+            hydrangeaStorage: posture,
             canOpenSealedV2: true, maxDecodableWireDialect: HydrangeaWireDialect.v2.rawValue)
         let overlaid = advertised.replacingNodeCapabilities(
             directPathEnabled: true, transferEnabled: true)
+        // Omitting `hydrangeaStorage` means "leave it alone", not "advertise nothing" — the
+        // overlay's job is the transport flags, and a caller that says nothing about storage must
+        // not retract a posture the durability runtime is actively publishing.
+        #expect(overlaid.hydrangeaStorage == advertised.hydrangeaStorage)
         #expect(overlaid.canOpenSealedV2)
         #expect(overlaid.maxDecodableWireDialect == HydrangeaWireDialect.v2.rawValue)
 
         // An embedder that never sets the bit is still advertised as opening v2, because this
         // module links `HydrangeaCore` and the claim is about *our* binary, not their policy.
         // Forgetting the literal must not flap a capable host into the gate's `regressed` list.
-        let silent = WireCapabilities(canModifyToolInput: true, allowAlwaysScopes: [])
+        let silent = WireCapabilities(
+            canModifyToolInput: true, allowAlwaysScopes: [], hydrangeaStorage: posture)
         #expect(silent.canOpenSealedV2 == false)  // the memberwise default stays honest-false…
         let forced = silent.replacingNodeCapabilities(
             directPathEnabled: true, transferEnabled: true)
         #expect(forced.canOpenSealedV2)  // …and the node path is the only thing that makes it true.
+        #expect(forced.hydrangeaStorage == silent.hydrangeaStorage)
         // The transfer-only overlay routes through the same rebuild, so it forces it identically —
         // a second door into the same advertisement is a second place for it to drift.
         #expect(silent.replacingTransferEnabled(true).canOpenSealedV2)
+        #expect(silent.replacingTransferEnabled(true).hydrangeaStorage == silent.hydrangeaStorage)
+        #expect(advertised.replacingTransferEnabled(true).hydrangeaStorage == posture)
+        // And an overlay that *does* speak still gets the last word, including a retraction.
+        #expect(
+            advertised.replacingTransferEnabled(true, hydrangeaStorage: .replaced(nil))
+                .hydrangeaStorage == nil)
         // The decode ceiling genuinely *is* the embedder's, and stays a pass-through.
         #expect(forced.maxDecodableWireDialect == silent.maxDecodableWireDialect)
 

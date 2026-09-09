@@ -30,6 +30,17 @@
 > system** — [LOCKING.md](LOCKING.md)'s `LockManager` moves into Hydrangea and becomes
 > mesh-native (§17), and every lock release is **fenced on Hydrangea propagation**: no device
 > observes a lock as released until it holds the updated project files via Hydrangea (§17.4).
+>
+> **Amended 2026-09-03 (owner sign-off): storage modes.** Every Mac now runs Hydrangea in one of
+> two per-Mac **storage modes** — **All Copies** (`all`) or **Optimized storage** (`optimize`, the
+> default) — persisted under `nucleic.carbon.storageMode` (D20). All Copies makes the Mac a pinned
+> always-on member of every project whose key it holds or can receive and carries **no Hydrangea
+> policy cap**; Optimized makes it an ordinary rendezvous member under a **per-Mac total cap** on
+> the bytes it holds *for peers*. Members advertise a bucketed remaining budget and an
+> accepts-new-placements bit (D21); eligibility for *new* placement follows that advertisement, and
+> a budgeted Mac may **evict whole projects** it is not assigned to hold, under holder confirmation
+> and a grace period (D22). Retention coupling is unchanged behavior, now written down (D23). The
+> normative text is the new §5.4, with eviction in §7.3.
 
 ---
 
@@ -45,17 +56,21 @@
 | D6 | At-rest crypto | **Encrypted from day one**: per-project key, deterministic (SIV-equivalent) AEAD, shard ID = SHA-256 of ciphertext, dedup preserved, mirrors verify without decrypting | §4 |
 | D7 | Key escrow | **iCloud Keychain** (synchronizable item) escrow of each project key at enrollment; Linux runners receive keys via the credential mesh, never iCloud | §4.4 |
 | D8 | Snapshot cadence | **20 s while dirty + exponential backoff to 2 min on identical trees + always at turn boundaries** | §6.4 |
-| D9 | `localOnly` projects | **Enroll and shard the full graph** (first `history` manifest = entire object graph), bounded by the per-project disk cap; oversize ⇒ "not protected" warning, not silent skip | §3.2 |
+| D9 | `localOnly` projects | **Enroll and shard the full graph** (first `history` manifest = entire object graph), bounded by the Optimized Mac's per-Mac disk cap (D20); oversize ⇒ "not protected" warning, not silent skip | §3.2 |
 | D10 | Index fidelity | **Two trees per snapshot**: worktree tree *and* index tree, so restore reproduces staged-vs-unstaged exactly | §6.2–6.3, §9.1 |
 | D11 | GC authority | **Mirror-autonomous** (pure local rules, no delete verbs on the wire), retention **K = 8** snapshot manifests per session | §7.3 |
 | D12 | Sequencing | **Parallel tracks** with the resuscitation plan: Hydrangea phases 1–3 have no fence dependency; integration happens at Hydrangea phase 4 | §15 |
-| D13 | Platforms | **Mac + Linux runner from day one**; iOS is a viewer, every new wire case inert on phones | §8.6, §16 |
+| D13 | Platforms | **Mac + Linux runner from day one**; iOS is a viewer. Shard replication/key/restore cases are inert on phones; unified-projection list/update/facet/tree-approval/app-event cases are active viewer input. | §8.1, §8.6, HYDRANGEA_SDK_DESIGN §10 |
 | D14 | R2 / off-mesh sink | **Design the `ShardSink` interface, do not build the R2 implementation** in this effort | §11 |
 | D15 | Wave-1 UI | **Full surface**: durability chip, Settings pane, **and the per-session snapshot/restore browser** | §12 |
 | D16 | Origin-trust mode | Default: negatives may assume origin holds previously-fetched SHAs; per-project **paranoid mode** shards everything and trusts origin for nothing | §6.6, §13 |
 | D17 | Mandatory status *(2026-07-21)* | **Hydrangea is mandatory**: no master toggle, no per-project opt-out (repo-shape / disk-cap remain honest inabilities); the Hydrangea mesh stack always runs | §12, §17.6 |
 | D18 | Locking *(2026-07-21)* | The [LOCKING.md](LOCKING.md) system **moves into Hydrangea**: per-domain single-writer **lock ledger** stream arbitrated by a fenced **lock authority**; LOCKING's acquisition/queue/grant semantics stay normative | §17 |
 | D19 | Release fence *(2026-07-21)* | A lock release names the Hydrangea heads carrying the landed files (autoship/worktree: base-branch `history` head; nvrsion: trunk `history` head); **no device observes "released" until it holds them** | §3.2, §17.4 |
+| D20 | Storage modes *(2026-09-03)* | **Two per-Mac modes**, persisted under `nucleic.carbon.storageMode`. **All Copies** (`all`): a **pinned always-on member** (D4 pinning) for every project whose key it holds or can receive, pulling every such project's chains, with **no Hydrangea policy cap** — physical disk exhaustion is surfaced honestly and never solved by placement. **Optimized storage** (`optimize`, the **default**): an ordinary rendezvous member (R = 2, D2/D3) under a **per-Mac total cap** (`nucleic.carbon.diskCapGiB`, default **2 GiB**, range **1–512**) bounding the bytes this Mac holds **for peers**; the Mac's own projects' snapshots are **exempt** from the cap and never pause (D3 never-block), but do count in displayed usage | §5.4, §7.3, §12 |
+| D21 | Budget advertisement *(2026-09-03)* | Members advertise `hydrangeaStorage` in presence (both dialects, additive): mode, **remaining budget rounded DOWN to 256 MiB buckets**, `acceptsNewPlacements`, `alwaysOn`; **raw disk size is never sent**, and a live `hydrangeaStorageChanged` host→client message republishes on change. `acceptsNewPlacements` carries **advertiser-side hysteresis** (false below 256 MiB effective remaining, true again only at ≥ 512 MiB); **observers never recompute hysteresis**, and the bucket is **diagnostic only — never a placement weight**. A member with **no** advertisement is ineligible for **new** placement | §5.1, §5.4 |
+| D22 | Eviction *(2026-09-03)* | A budgeted Mac may release **whole projects** it is not assigned to hold — never individual objects (that stays the §7.3 object GC, unchanged). Requires: idle 14 days, a **known** hold decision outside {pinned, replica}, absence from every current head's replica set, complete strict-loaded heads, **holder confirmation from ≥ min(2, replica-set size) other connected devices via a live full head fetch at the decision edge**, and either the 14-day unassigned grace or **store pressure**. **Owner-held projects are candidates only under pressure** — the per-Mac cap exceeded by peer-held bytes, or the volume's effective remaining below the **256 MiB low-water mark** on an **Optimized** Mac — **never on elapsed time**, and never without the same never-evict checks and the same holder confirmation. Two-phase (**prepare — journal, park heads, retract, stop serving and refuse writes — → live holder confirmation → commit**, cancel on any failure), at most one project per hourly pass, cancel/crash restores after a parked-head audit. **No "evict now" and no "heads changed" verbs** — D11 preserved | §7.3 |
+| D23 | Retention coupling *(2026-09-03)* | Unchanged behavior, now normative: **All Copies compresses** expired archived chats; **Optimized deletes** them past the user's retention setting | §7.3, §12 |
 
 ---
 
@@ -270,15 +285,25 @@ proceeds but the durability chip shows "key not escrowed" (§12).
 ```
 eligible(project) = members m where:
     m.capabilities.canMirrorHydrangea           // Macs + runners only; never phones
-  ∧ m holds (or is queued to receive) hydrangeaProjectKey(project)
+  ∧ m holds (or can receive) hydrangeaProjectKey(project)   // §2, §5.4.2 — custody/escrow
+  ∧ ( m.hydrangeaStorageMode == all             // §5.4: All Copies never declines placement
+    ∨ m.hydrangeaAcceptsNewPlacements )         //   otherwise the advertiser's own bit;
+                                                //   absent advertisement ⇒ false
   ∧ m is not the project's current owner-of-record for this computation
-pinned(project)   = { m ∈ eligible : m.alwaysOn }   // runners default alwaysOn=true;
-                                                    // user may pin Macs in Settings
+pinned(project)   = { m ∈ eligible : m.alwaysOn ∨ m.hydrangeaStorageMode == all }
+                                                    // runners default alwaysOn=true;
+                                                    // user may pin Macs in Settings;
+                                                    // All Copies Macs are pinned by mode (§5.4.1)
 ```
 
 Membership comes from the existing mesh-roster gossip (`PeerClient` roster,
 `PeerClient.swift:840-843,908-912`). `alwaysOn` is a new roster flag, additive/decode-default
-false.
+false. `hydrangeaStorageMode` and `hydrangeaAcceptsNewPlacements` come from the additive
+`hydrangeaStorage` presence block (§5.4.3): the **advertiser** computes
+`acceptsNewPlacements`, hysteresis and all, and an observer takes it verbatim — never
+recomputing it and never treating the advertised remaining-budget bucket as a weight
+(§5.4.4). A member advertising nothing is ineligible for **new** placement; it is not thereby
+told to drop anything it already holds (that is §7.3's eviction pass, on its own rules).
 
 ### 5.2 The replica set (hybrid rendezvous, D4)
 
@@ -288,8 +313,13 @@ base         = top-R of (eligible \ pinned) by descending score, R = 2
 replicaSet   = pinned ∪ base
 ```
 
-Deterministic: every member computes the same set from the same roster; no placement map is
-gossiped or persisted (cache it in `placement.json`, §7.1, but it is always recomputable).
+`score` is unchanged by the 2026-09-03 amendment: storage mode and budget gate *eligibility*,
+never the ordering within it.
+
+Deterministic: every member computes the same set from the same roster. **Placement is a pure
+function of the roster snapshot** — no placement map is gossiped, and none is persisted. There
+is no on-disk placement cache (the former `placement.json` never existed as anything but a
+cache and is removed from §7.1); every member recomputes on demand.
 Membership change ⇒ recompute:
 
 - **New winner** ⇒ it back-fills (§8.5).
@@ -307,6 +337,235 @@ is **mesh-durable** when `count ≥ min(2, |replicaSet|)`. Surfacing (never bloc
 | exactly 1 replica holds it | `reduced redundancy` (amber) |
 | `replicaSet` empty (mesh of one, or no key-holders) | `not protected` (red) + first-run nudge "pair a second device or add a runner" |
 | enrolled but repo-shape-blocked / over disk cap / key not escrowed | `not protected: <reason>` |
+
+### 5.4 Storage modes, budget eligibility, and local holding state *(added 2026-09-03; D20–D23)*
+
+Everything above says *whether* a member holds a project. It never said **how much** a Mac is
+willing to hold. This section says that, and it is normative.
+
+#### 5.4.1 The two modes (D20)
+
+Storage mode is **per Mac, not per project**, persisted under the frozen key
+`nucleic.carbon.storageMode`:
+
+| Mode | Value | Placement role | Cap |
+|---|---|---|---|
+| **All Copies** | `all` | a **pinned always-on member** (D4 pinning) of **every** project whose key it holds or can receive; it pulls every such project's chains | **none** — Hydrangea imposes no policy cap in this mode |
+| **Optimized storage** *(default)* | `optimize` | an ordinary **rendezvous** member (R = 2, D2/D3) | a **per-Mac total cap**: `nucleic.carbon.diskCapGiB`, default **2 GiB**, range **1–512** |
+
+- All Copies is a *placement* statement, not a fetch-everything special case: the Mac enters
+  `pinned(project)` for every eligible project (§5.1) and the ordinary §8 coordinator does the
+  rest. Because Hydrangea imposes no cap in this mode, All Copies can exhaust the physical disk.
+  That is **surfaced honestly** (§13) and is **never** solved by quietly declining placement,
+  evicting, or trimming — a mode the user chose to mean "keep everything" does not get to keep
+  less and stay silent about it.
+- The Optimized cap is a **total for this Mac**, across every project, and it bounds **only the
+  bytes this Mac holds for peers**. The Mac's **own** projects' snapshots are **exempt**: they
+  are never paused, deferred, or declined for cap — D3's never-block rule is not weakened by
+  this amendment — though they **do** count in the usage figure shown to the user, because the
+  disk they occupy is real and a usage number that hid them would be a lie.
+
+#### 5.4.2 Key eligibility
+
+Read §2's "holds (or can receive)" literally: **any paired member advertising
+`canMirrorHydrangea` is treated as holding, or able to receive, the project key**, because key
+delivery is a custody/escrow matter (§4.3 credential mesh, §4.4 iCloud escrow) that is *queued*
+rather than negotiated. No extra probe exists and none is added; a member that turns out to lack
+the key still serves opaque blobs and reports `keyMissing` (§4.3), which is a durability surface,
+not an eligibility input.
+
+#### 5.4.3 Advertisement (D21)
+
+Presence gains one **additive** block, in **both dialects**, under the JSON key
+`hydrangeaStorage`:
+
+```
+hydrangeaStorage {
+  hydrangeaStorageMode:            "all" | "optimize"
+  hydrangeaRemainingBudgetBytes:   UInt64      // bucketed, see below
+  hydrangeaAcceptsNewPlacements:   Bool        // advertiser-computed, hysteresis applied (§5.4.4)
+  hydrangeaAlwaysOn:               Bool        // the §5.1 pin, restated here so one block answers
+}                                              //   the whole placement question
+```
+
+Remaining budget:
+
+```
+effectiveRemaining = storageMode == optimize
+                   ? min(diskCapGiB·2^30 − bytesHeldForPeers, filesystemFreeBytes)
+                   : filesystemFreeBytes                      // All Copies: only the disk bounds it
+advertised         = floor(effectiveRemaining / 256 MiB) · 256 MiB       // rounded DOWN
+```
+
+- Only the *bucket* travels. **Raw disk size is never sent** — not the capacity, not the exact
+  free bytes. Bucketing down means the advertisement never overstates what a peer can place.
+- The block is **republished only when `(mode, bucket, acceptsNewPlacements, alwaysOn)`
+  changes**, so ordinary write traffic does not turn presence into a byte-counter feed.
+- A live **`hydrangeaStorageChanged`** host→client message carries the same block when it
+  changes mid-connection, so peers do not wait for the next presence round. It is a `HostMsg`
+  and follows the §8.1 checklist verbatim (envelope tag, `SyncClient.Event` case, all four
+  exhaustive switches; the iOS cases **inert**, D13).
+
+#### 5.4.4 Eligibility filter and hysteresis (D21)
+
+`acceptsNewPlacements` is computed **on the advertiser** and flips with hysteresis:
+
+```
+acceptsNewPlacements := false   when effectiveRemaining <  256 MiB
+                     := true    when effectiveRemaining ≥  512 MiB
+                     := unchanged otherwise                     // the band is deliberate
+```
+
+Two rules that make this safe to reason about:
+
+- **Observers never recompute hysteresis.** A peer reads the advertised bit and uses it. If
+  observers re-derived the bit from the bucket, two members watching the same Mac across a
+  bucket boundary could disagree about eligibility and compute different replica sets — the one
+  thing §5.2's determinism must not permit.
+- **The bucket is diagnostic only.** It is shown in the viewer and logged; it is **never** a
+  placement weight, never a tiebreak, and never enters `score`. Placement remains rendezvous
+  hashing over a *set*, which is what makes it stable and minimally-reshuffling (D4).
+
+The resulting formulas (restating §5.1–5.2 in one place):
+
+```
+eligible = canMirrorHydrangea
+         ∧ holds-or-can-receive the project key
+         ∧ (storageMode == all ∨ acceptsNewPlacements)
+         ∧ not the project's owner
+pinned   = eligible ∧ (alwaysOn ∨ storageMode == all)
+score    = SHA256(projectUUID_bytes ‖ hostID_bytes)            // unchanged
+```
+
+A member with **no** advertisement is ineligible for **new** placement (fail closed: we do not
+place on a Mac whose budget we cannot see). It is not thereby asked to give anything up.
+
+The `not the project's owner` term and the `alwaysOn ∨ all` term compose in one direction only:
+**pinning never rescues an ineligible member.** In particular an **always-on member in Optimized
+mode whose `acceptsNewPlacements` is false is *not* eligible**, and therefore not pinned — the
+`alwaysOn` bit chooses *how* an eligible member is held, never *whether* it is.
+
+**Staged rollout.** While the mesh is mixed, a peer on a build that predates the `hydrangeaStorage`
+advertisement (§5.4.3) has **no** advertisement and is therefore ineligible for new placement by
+the rule above. Its replica slots are filled by the members that do advertise, and they reshuffle
+again as it upgrades and starts advertising — so a project can show a transient **`reduced
+redundancy`** during the rollout window. This is expected and self-clearing; it is not a durability
+regression, and nothing is deleted on account of it (eviction requires live holder confirmation,
+§7.3.1).
+
+#### 5.4.5 Owner, and why decisions are per (project, owner)
+
+**The owner of a head is the encrypted manifest's `ownerDeviceID` (§6.3) — never the sender.**
+A blob arrives over a connection; the connection says who *relayed* it, and relaying is exactly
+what mirrors do (§8.2 step 2). Trusting the sender would let any member's fetch path rewrite
+who is thought to own a chain.
+
+A project can carry heads from **several** owners at once — different sessions on different
+hosts, plus the project-base chain. So every holding decision is per **(project, owner)**, and
+the project-level answer **aggregates conservatively**. The aggregation is an **ordered** rule —
+the first row that fires is the project's answer:
+
+| Order | Project-level answer | Fires when |
+|---|---|---|
+| 1 | **unknown** | any head's owner cannot be determined. Fail closed: unknown wins over every row below, for any decision that could delete data |
+| 2 | **pinned** / **replica** | this Mac is pinned for, or in the replica set of, **any *other* owner's** chain in this project. An assignment to hold someone else's data **outranks owning data here**, because dropping the project would drop a copy the mesh is counting on. Report **pinned** when every such assignment is pinned, **replica** otherwise |
+| 3 | **owner** | this Mac owns **any** of the project's heads and no row above fired |
+| 4 | **not assigned** | none of the above |
+
+Owning a head is therefore *not* the top of the order: a Mac that owns one session's chain and is
+also a placed replica for a peer's chain in the same project reads as **replica**, and is held to
+the replica's obligations. `owner` is the answer only when this Mac carries no one else's
+assignment in the project — which is exactly when releasing it can only cost this Mac's own copy
+(§7.3.1 rule 6).
+
+#### 5.4.6 Accept gate (pull side)
+
+A member deciding whether to accept an incoming head runs these checks **in order**, and stops
+at the first that declines:
+
+1. **Stale** — the §10 head-advance rule. A lower `(ownerGeneration, snapshotSeq)` never
+   advances a head; nothing further is evaluated.
+2. **Key** — no project key ⇒ the blobs are opaque; serve, report `keyMissing` (§4.3), do not
+   pretend to a durability ack.
+3. **Concurrency** — the §8.2 caps (`maxConcurrentChains = 3`, one in-flight fetch per stream
+   key, reserved synchronously before awaiting).
+4. **Owner preflight** — resolve `ownerDeviceID` from the manifest (§5.4.5). Unresolvable ⇒
+   unknown ⇒ decline, keep what is already held.
+5. **Hold decision** — should this Mac hold this (project, owner) at all? `declined: not
+   assigned` is the **expected** answer for a project this Mac was never placed on. It is
+   **not** a durability failure, is not counted as one, and never colors a chip red; the owner's
+   own accounting (§5.3) already measures durability against the *replica set*.
+6. **Segment preflight** — bound the work before starting it: the manifest's declared
+   `shards[].byteCount` total is checked against what this accept is willing to pull, so an
+   oversized chain is declined up front rather than half-fetched.
+7. **Relay check (D5)** — steady-state deltas ride any transport iff the manifest total is
+   ≤ 4 MiB; otherwise defer for a direct link (§8.4) and surface
+   `reduced redundancy (awaiting direct link)`.
+8. **Capacity reservation (atomic)** — in Optimized, reserve the manifest's bytes against the
+   per-Mac cap in one atomic step, so two concurrent chains cannot both "fit" into the same
+   remaining budget. Failure ⇒ `deferred: disk cap` on this accept, surfaced as
+   `not protected: disk cap` on the affected head. **Own ingest is exempt: when the step-5 hold
+   decision is `owner`, this step is skipped entirely** — the cap bounds bytes held *for peers*
+   (D20), and this Mac's own snapshots never pause on it (D3 never-block).
+9. **Persist, then advance the head — in that order, last.** Shards, then manifests, then the
+   head (§8.2 step 3). The gossiped head stays an honest "I hold everything reachable" claim;
+   every check above happens *before* anything is claimed.
+
+#### 5.4.7 Local holding state
+
+Two additive files (§7.1 shows where they live):
+
+- **`holding-ledger.json`** — per project, why this Mac holds it:
+  `reason ∈ { owner, pinned, replica, unassigned, unknown }`, plus `previousAssignedReason` (the
+  last of owner/pinned/replica this Mac had, for diagnostics and for restoring state on a
+  cancelled eviction), `unassignedSince` (the instant `reason` first became `unassigned`) and
+  `lastAcceptedHeadAt` (the instant this Mac last advanced a head for the project — the idle
+  clock of §7.3.1 rule 1 reads it, so a project still receiving chains is never idle).
+  **Staying unassigned never restarts the clock** — only a transition *into* `unassigned` from
+  an assigned reason sets `unassignedSince`; recomputing the same answer leaves it alone, so a
+  Mac that recomputes placement hourly cannot postpone its own grace forever.
+  **Absent or unreadable ⇒ `unknown` ⇒ never evict** (§13). A parse failure is not license to
+  delete.
+- **`eviction-history.json`** — one file at the store root: **every completed record not yet
+  back-filled**, plus the newest **32** that *have* been back-filled, plus **any prepared**
+  record. The trim is deliberately not a flat "newest 32": a completed record doubles as the
+  **"locally evicted"** marker for that project until a back-fill clears it (§5.4.8), so trimming
+  a not-yet-back-filled record by age would erase the very marker the back-fill path reads. Only
+  once a project has been back-filled does its record become ordinary history, subject to the
+  32-record cap. **Unreadable** ⇒ the store cannot tell evicted from never-held, so capture is
+  blocked for the projects where that distinction matters — those with **no local store directory
+  or no honest local heads** — and the condition is surfaced as `evictionHistoryUnreadable` in
+  diagnostics (§13). Projects with real local heads are unaffected; their own store is the
+  evidence.
+
+#### 5.4.8 Back-fill and restore of an evicted or partial project
+
+On demand only — nothing here runs on a timer:
+
+- **Direct (LAN/tailnet) holders: no limit.** This is the §8.5 bulk path, unchanged.
+- **Over the relay:** permitted **only while every manifest that still needs shards is ≤ 4 MiB
+  of shard bytes** (D5). Otherwise the answer is an honest **`needs a direct link`** and **no
+  head is advanced** — a partially back-filled project must never look complete.
+- **Partial local chains are re-audited, never trusted as stop points.** A chain walk that
+  meets locally-present objects re-verifies them rather than assuming an earlier interrupted
+  fetch left a valid frontier; **heads advance only after a full closure audit**. The walk is
+  bounded so a corrupt or adversarial chain cannot run forever: **4,096 manifests** when a local
+  honest head exists (the walk only has to close the gap behind it), and **65,536** for a fully
+  evicted project, which is rebuilding its history from nothing.
+- **A locally evicted project's producer must back-fill before its first new snapshot.**
+  `ownerGeneration` is currently constant `1`, so a fresh chain starting at `snapshotSeq = 1`
+  would sit *below* the surviving heads under the §10 rule and could never converge. Back-fill
+  first, then produce.
+
+Product entry points: the Store Viewer's **"Fetch Copies"** (whole project) and **"Rebuild
+here"** (one session), and the **unarchive** path when the preserved branch is missing.
+
+#### 5.4.9 Diagnostics
+
+Per project: the holding reason (§5.4.7), the holder count, the durability state of the **worst**
+head — `protected` / `reduced redundancy` / `not protected` (§5.3) — and, when unassigned, the
+grace deadline. Store-level: bytes used, cap, whether over cap, how many accepts were
+`declined: disk cap`, and the last evictions (from `eviction-history.json`).
 
 ---
 
@@ -478,13 +737,27 @@ manifest (full pack, `parentManifest = nil`) for each affected chain.
 Actor, sibling of `TranscriptMirrorStore`, rooted beside the mirror root:
 
 ```
-<root>/hydrangea/<projectUUID>/
-  objects/<aa>/<shardID>            # aa = first two hex chars; ciphertext blobs; write-once
-  manifests/<aa>/<manifestID>       # ciphertext CBOR; write-once
-  heads.json                        # this member's head per stream + durability ack cache (plaintext:
+<root>/hydrangea/
+  eviction-history.json             # store-wide (§5.4.7): every completed eviction record not yet
+                                    #   back-filled + the newest 32 that have been + any prepared
+                                    #   record; a completed record is also the "locally evicted"
+                                    #   marker until back-fill clears it (§5.4.8)
+  <projectUUID>/
+    objects/<aa>/<shardID>          # aa = first two hex chars; ciphertext blobs; write-once
+    manifests/<aa>/<manifestID>     # ciphertext CBOR; write-once
+    heads.json                      # this member's head per stream + durability ack cache (plaintext:
                                     #   contains only IDs/seqs/generations — no content, no secrets)
-  placement.json                    # cached replica-set computation; always recomputable
+    heads.evicting.json             # present only during a pending eviction (§7.3.1): the parked
+                                    #   heads, retracted from heads.json but not yet dropped, so a
+                                    #   cancel or crash can put them back after the audit
+    holding-ledger.json             # why this member holds this project (§5.4.7): reason,
+                                    #   previousAssignedReason, unassignedSince. Additive; absent
+                                    #   or unreadable ⇒ unknown ⇒ never evict
 ```
+
+There is **no** placement file. Placement is a pure function of the roster snapshot (§5.2): it
+is neither gossiped nor persisted, and the former `placement.json` cache is removed — a stale
+cache of a recomputable set is only a way to disagree with the rest of the mesh.
 
 *(Since Phase 5 that mirror root is the **app-owned, node-borrowed** one — a single filesystem
 owner constructed once at `AppStore.swift:1428` and lent to `HydrangeaNode` under
@@ -538,9 +811,169 @@ Run per project on the existing sweep cadence (piggyback the 60 s auto-archive t
 6. **Producer-side**: on session archive, delete `refs/nucleic/hydrangea/<sessionID>/*` so the
    repo's own `git gc` can reclaim snapshot objects.
 
-Disk budget: per-project cap (default 2 GiB, Settings). At cap: stop accepting/producing new
-manifests for that project, surface `not protected: disk cap` — never silently drop old data
-first (rollback depth is the product promise; the user raises the cap or opts out).
+**Disk budget *(amended 2026-09-03, D20 — this replaces the former per-project cap)*.** The cap
+is now **per Mac and total**, not per project: `nucleic.carbon.diskCapGiB` (default **2 GiB**,
+range **1–512**) bounds the bytes this Mac holds **for peers**, across every project, and applies
+**only in Optimized storage**. All Copies has no Hydrangea policy cap at all. The Mac's **own**
+projects' snapshots are exempt and never pause (D3), but count in displayed usage (§5.4.1).
+
+**Which bytes count against the cap.** A project's bytes count **only** when its holding ledger
+(§5.4.7) is **present** and its reason is `pinned`, `replica` or `unassigned` — the three ways
+this Mac is holding bytes on the mesh's behalf. Bytes are **not** counted when the reason is
+`owner` (own data, exempt by D20) or `unknown`, and not when the ledger is **absent or
+unreadable**: an unreadable ledger is already a never-evict condition, and charging it to the cap
+would let a parse failure push the Mac into pressure and start dropping *other*, legible projects.
+Uncounted bytes are still shown in usage (§5.4.9) — they are simply not what the policy cap
+bounds.
+
+At cap, in Optimized: the accept gate declines with `deferred: disk cap` (§5.4.6 step 8) and the
+affected head surfaces `not protected: disk cap`. **Never trim retained data to make room** —
+rollback depth is the product promise. What store pressure *may* do is let the eviction pass below
+release a whole project — normally one this Mac is not assigned to hold, and under pressure
+(cap exceeded by peer-held bytes, or effective remaining below the **256 MiB low-water mark** on
+an Optimized Mac) also one this Mac merely **owns**, under the same never-evict checks and the
+same holder confirmation (§7.3.1 rule 6). It never deletes objects out from under a project it is
+still assigned to hold for a peer.
+
+### 7.3.1 Project eviction *(added 2026-09-03, D22)*
+
+Eviction is **whole projects only**, and it is a different mechanism from the object GC above:
+rules 1–6 collect unreachable *objects* within a project this Mac keeps, and they are
+**unchanged**. Eviction releases a project this Mac was never assigned to hold in the first
+place — or, **only under store pressure**, one it merely owns a copy of. Neither one ever deletes
+an object that a retained manifest or live head reaches.
+
+A project is an eviction **candidate** iff **all** of the following hold:
+
+1. **Idle** — not open, and no session active in the last **14 days**.
+2. **Known hold decision** — the (project, owner) aggregate of §5.4.5 is *known* and is **not**
+   `pinned` or `replica`. `unknown` never qualifies (§5.4.7). `owner` qualifies **only under
+   pressure** (rule 6) — never on elapsed time.
+3. **Not in any replica set** — this Mac is absent from **every current head's** replica set.
+   The planner checks this **independently of the hold decision**: it is recomputed against the
+   live roster snapshot (§5.2) for every current head, not read off the ledger, so a stale or
+   merely-agreeable decision can never stand in for it. Both rule 2 and rule 3 must pass.
+4. **Complete inventory** — **all** current heads load strictly and are **non-empty**. A head
+   this Mac cannot fully read is a reason to keep the project, not to drop it.
+5. **Holder confirmation** — see below.
+6. **Grace or pressure** — for a project that is *not assigned*, `unassignedSince + 14 days ≤
+   now`, **or** store pressure. For an **owner-held** project, **store pressure only**. Store
+   pressure means either: the per-Mac cap is exceeded by **peer-held bytes** (§7.3), or the
+   volume's **effective remaining bytes are below the 256 MiB low-water mark** on a Mac in
+   **Optimized** storage. The disk-pressure trigger is **Optimized-only** — All Copies has no cap
+   and never evicts to hide exhaustion (§13). **Free space this Mac cannot read is *not*
+   pressure**: an unknown remaining figure fails the test closed, exactly like an unreadable
+   ledger, rather than being treated as zero.
+
+**Relinquished projects.** A project that is **absent from this Mac's complete inventory of
+projects** but whose heads **this Mac produced** is treated as **unassigned** for eviction
+purposes — the honest reading is that the user deleted the project locally and this Mac is now
+holding the leavings of something it no longer has. It is *not* treated as `owner`, so it does
+not need pressure to become a candidate; it does need everything else, including holder
+confirmation. Its **grace clock starts when the condition is first observed**, not when the
+project was last active, so a Mac that has just noticed a relinquished project waits the full
+grace before releasing it. Manual **Clean Up** runs this same pass against the **currently
+connected peers** — it does not lower the bar, it just runs the pass now rather than on the hour.
+
+**Holder confirmation (the load-bearing check).** At least **min(2, |replica set|) *other*
+connected devices** must confirm, via a **live full head fetch issued at the decision edge**
+(not a cached roster answer, not a stale gossip snapshot), that their heads are **identical** to
+every current local head — same `key`, `manifestID`, `ownerGeneration`, `snapshotSeq`, and
+retention. `keyMissing` is ignored in that comparison (it says nothing about who holds bytes).
+A `nil` reply and a conflicting reply **never count as confirmation**; neither does a shard ack,
+ever — an ack says a blob moved, not that a peer holds the chain this Mac is about to drop.
+
+Each decision-edge fetch is **bounded by a deadline** (20 s by default) and the loser of that race
+is cancelled. Confirmation runs *between* the phases, with this Mac's heads already parked, so an
+unbounded fetch would let one peer that accepts a request and then goes silent hold a project
+retracted for as long as it stays silent — the pass never returns, never reaches its cancel, and
+the project serves nothing until the next launch's crash recovery. **A peer that misses the
+deadline is not a holder**: silence is unknown, and unknown never counts toward the threshold.
+Likewise, a confirmation that **throws or is cancelled** (a quit, a stopped producer) is
+*unproven*, which is *unconfirmed* — it cancels the preparation and restores the heads before the
+pass returns, rather than unwinding and leaving the project parked.
+
+Head presence is compared on the **ciphertext manifest** (§4.2 IDs are content addresses over
+sealed bytes), so the comparison **needs no project key**. A key-less mirror (§4.3 `keyMissing`)
+can therefore still confirm holders and still be reclaimed — not holding the key is a reason it
+cannot *restore*, never a reason its bytes are stranded on disk forever.
+
+**Store pressure skips only the grace** — and, for an owner-held project, is what makes it a
+candidate at all (rule 6). It never skips holder confirmation, never skips the never-evict checks,
+and never trims assigned history: a Mac over its cap with nothing safely droppable stays over its
+cap and says so (§13). At most **one project per pass**, and passes rotate **hourly** — eviction
+is a slow, reversible trickle, not a sweep.
+
+**Two-phase, so a crash cannot half-evict — and confirmation happens *between* the phases:**
+
+1. **Prepare** — write the journal record into `eviction-history.json` (§5.4.7); **park the
+   current heads in `heads.evicting.json`** and write an **empty `heads.json`** (§7.1); stop
+   serving the project; and **refuse writes as well as reads** for it — no new activity lease, and
+   no accept advances a head for a project with a pending record. The project is now inert but
+   still on disk.
+2. **Confirm** — run the live holder confirmation above, at this edge, against the now-retracted
+   local state.
+3. **Commit** — remove the project directory (`TranscriptMirrorStore.removeSource` shape, §7.1)
+   and mark the record **completed**.
+
+**Any failure at any step cancels** rather than continuing. Ordering confirmation *after* the
+retraction is the whole point: two Macs that decide to evict the same project in the same window
+cannot both confirm each other, because each one asks *after* it has already parked its own heads,
+so each sees the other's retracted (empty) heads and reads them as a non-confirmation. Confirming
+first and retracting second would let both pass and delete the last two copies.
+
+Cancelling **restores** the parked heads and the prior state from the prepared record (including
+`previousAssignedReason`). A **live cancel restores exactly what it parked, with no audit**:
+nothing was deleted between prepare and cancel, so the bytes are the same bytes, and auditing
+there could only *lose* an intact project to a transient read error — the failure the audit
+prescribes is finalization, which is irreversible. The audit exists for the other case.
+
+**Crash recovery is audited.** For a project found **prepared but still present**, restoration is
+gated on **verified reads** — the content address is re-derived from the bytes, so a blob left
+half-written by an interrupted removal is caught (and quarantined) rather than counted as present
+— across the **whole closure the parked heads reach**: every shard of every manifest reachable
+through `parentManifest`, plus every **retained restore root** the heads promise (§10). Any miss
+finalizes. Republishing a head whose closure this Mac no longer holds would be a dishonest "I hold
+everything reachable" claim (§5.4.6 step 9), and republishing a *retained root* it no longer holds
+is worse: the mesh would stop keeping its own copies of a segment nobody can serve. The audit is
+**key-gated** — a key-less mirror can verify nothing, so it finalizes rather than guessing. The
+record is then **finalized as completed** and the project is treated as **locally evicted**, which
+back-fill (§5.4.8) can clear honestly. Recovery processes **every prepared record independently**
+— one project's failed audit neither blocks nor decides another's — and a record it **cannot
+resolve keeps its serving gate on**, so an ambiguous project stays refused rather than
+half-served. A **completed** record is the "locally evicted" marker until a back-fill clears it
+(§5.4.8).
+
+**Cancel writes in one order, and recovery cleans up after it.** A cancel puts the heads back,
+then removes the journal record, then removes `heads.evicting.json` — **record before sidecar**. A
+crash in that window leaves a sidecar with no record, which is inert residue describing heads that
+are already live again; recovery **sweeps** it. The reverse order would leave a *record with no
+sidecar*, which the next recovery reads as "prepare crashed before parking the heads" and
+finalizes — retracting an intact project. So a sidecar that survives a crash always belongs to a
+record that is still prepared.
+
+**Capture is gated on the same marker.** A locally-evicted project must not be re-populated by
+this Mac's own snapshot capture before back-fill clears it, so **both** the periodic pass and the
+**turn-boundary capture** ask one shared admission predicate before producing. When the eviction
+history itself is unreadable the predicate fails closed, with one narrow exception: capture is
+admitted for a project whose current head this Mac can **verify as self-owned** (decrypt the head
+manifest and read its own device ID). No verifiable self-owned head — including on a key-less
+mirror, which can verify nothing — means no capture.
+
+**No new wire verbs — D11 is preserved.** There is **no "heads changed" push** and **no "evict
+now" message**. Peers learn that this Mac no longer holds the project the same two ways they
+already learn everything else: their own live head fetch, and full-snapshot replacement on
+reconcile (§8.2 step 4, heads are state, not events).
+
+Manual **Clean Up** routes through this same pass — same candidacy rules, same confirmation, same
+two phases. There is no manual path that deletes a project the automatic pass would refuse to.
+
+### 7.3.2 Retention coupling *(documented 2026-09-03, D23)*
+
+Behavior is unchanged; it was simply never written down here. Expired archived chats follow the
+Mac's storage mode: **All Copies compresses** them; **Optimized deletes** them past the user's
+retention setting. The Settings copy must say so plainly (§12) — a user in Optimized is choosing
+deletion, and must be told that in the same place they choose it.
 
 ### 7.4 Store API (as built, phase 1 — `Sources/NucleicCore/Hydrangea/HydrangeaShardStore.swift`)
 
@@ -602,7 +1035,10 @@ ClientMsg.hydrangeaShardAck(ids: [String])                        // window ack,
 Checklist per new case (copy of the HYDRANGEA_RUNNER §11.4 recipe): envelope tag +
 `SyncClient.Event` case + branches in `ConnectionHandler.messageLoop`,
 `SyncClient.messageLoop`, iOS `RemoteStore` (×2), iOS `HostConnection` — the iOS ones compile
-only under `xcodebuild` and every case there is **inert**.
+only under `xcodebuild`. “Inert on iOS” applies to the shard replication cases listed above, not
+to the unified-projection additions in HYDRANGEA_SDK_DESIGN §10: `sessionList`,
+`sessionUpdated`, tree approvals, `appEvent`, facets, `.queued` and projection capabilities are
+active inputs to the iOS store/router and require behavior tests, not empty switch arms.
 
 ### 8.2 Steady-state flow (push-notify, pull-fetch)
 
@@ -652,8 +1088,11 @@ restored when its heads match; the chip returns to `protected`.
 
 Producer + mirror + restore all compile and run on macOS and Linux (`nucleicd`) from day one.
 Runners ship `alwaysOn = true` by default (⇒ pinned into every replica set they're eligible
-for, §5.2). iOS: no Hydrangea store, no key custody, every wire case inert; phones may *display*
-durability state carried on existing session gossip.
+for, §5.2). iOS: no **shard** store, no key custody, no producer/replica/restore/lock authority;
+those cases remain inert. It does link the separate schema-blind `HydrangeaProjectionStore` and
+`NucleicProjection`, so projection cases are not inert: phones consume owner-authored
+projects/sessions/facets, worker trees and approvals and may route capability-gated intents.
+Durability state remains display-only projection data.
 
 ---
 
@@ -782,13 +1221,38 @@ Viewer window is likewise the sibling of the Hydrangea Mesh Viewer
   project enrolls; the only non-enrolled states are honest *inabilities* (repo shape, disk
   cap), surfaced per §5.3/§13, never a preference. (The former `nucleic.hydrangea.enabled`
   toggle and per-project opt-out are removed; §17.6 explains why locking requires this.)
-- Per-project: paranoid mode (D16), disk cap (default 2 GiB), relay policy + 4 MiB
-  threshold.
+- **Storage mode (per Mac, D20, 2026-09-03)** — a two-way choice persisted under
+  `nucleic.carbon.storageMode`: **All Copies** (`all`) or **Optimized storage** (`optimize`,
+  the default). All Copies must say what it means — this Mac becomes a pinned always-on holder
+  of every project whose key it holds or can receive, there is **no Hydrangea cap**, and the
+  physical disk is the only bound (§13's exhaustion row is the honest consequence).
+- **Optimized cap (per Mac)** — `nucleic.carbon.diskCapGiB`, default **2 GiB**, range
+  **1–512**, shown only in Optimized. Copy must state the two facts users get wrong: the cap is
+  a **total for this Mac across all projects**, and it bounds **only what this Mac holds for
+  peers** — this Mac's **own** projects' snapshots are never paused by it (D3), though they do
+  appear in the usage figure.
+- **Advertisement (read-only, D21)** — what this Mac tells the mesh: mode, remaining budget
+  **as a 256 MiB bucket**, whether it currently accepts new placements, and `alwaysOn`. State
+  that the exact free space and the raw disk size are **never** sent, and that the bucket is
+  diagnostic only — it never influences where anything is placed (§5.4.4).
+- **Retention warning (D23)** — wherever the archived-chat retention setting appears: in
+  **All Copies** expired archived chats are **compressed**; in **Optimized** they are
+  **deleted** past the retention setting. Say "deleted," not a euphemism.
+- Per-project: paranoid mode (D16), relay policy + 4 MiB threshold. *(The per-project disk cap
+  is gone — superseded 2026-09-03 by the per-Mac cap above, D20.)*
 - Cadence `nucleic.hydrangea.snapshotSeconds` (default 20, clamp 5…300).
-- Pinned members editor (surface `alwaysOn`; runners pre-checked).
+- Pinned members editor (surface `alwaysOn`; runners pre-checked). All Copies Macs show as
+  pinned **by mode** and cannot be unpinned there — the mode is the control.
 - Read-only: per-project replica set + per-member sync lag; per-session durability chip
   (states table §5.3); key-escrow status.
 - The restore browser (§9.4) on every session's detail pane.
+- **Store Viewer additions (2026-09-03)** — per project: holding reason, holder count, the
+  worst head's durability state, and the grace deadline when unassigned; store-level: used /
+  cap / over-cap, the count of accepts `declined: disk cap`, and the last evictions (§5.4.9).
+  Actions: **"Fetch Copies"** (back-fill a whole project) and **"Rebuild here"** (one session),
+  both on-demand and both subject to §5.4.8's relay rule — over the relay they say
+  `needs a direct link` rather than advancing a head. **Clean Up** routes through the §7.3.1
+  pass and can drop nothing that pass would refuse.
 - All copy rules from §13 (never promise losslessness; always name the reason a thing is
   unprotected).
 
@@ -801,7 +1265,15 @@ Viewer window is likewise the sibling of the Hydrangea Mesh Viewer
 | `write-tree` unmerged index | `indexUnavailable = true`, single-tree snapshot, amber note |
 | Branch tip moved mid-snapshot | Abort tick; tip-move trigger re-enters |
 | `pack-objects` non-zero | Log + retry next tick; 3 consecutive failures ⇒ chip `not protected: snapshot failing` + notification |
-| Disk cap reached (producer or mirror) | Stop new manifests for that project; chip `not protected: disk cap`; never evict old data to make room |
+| Per-Mac disk cap reached, Optimized *(2026-09-03, replaces the per-project cap row)* | Peer-held bytes only: the accept gate answers `deferred: disk cap` (§5.4.6 step 8) and the head chips `not protected: disk cap`. This Mac's **own** projects' snapshots continue unpaused (D3). Never trim retained data to make room; store pressure may only let the §7.3.1 pass release a whole project — an **unassigned** one, or under pressure an **owner-held** one — always under full holder confirmation |
+| Volume nearly full, Optimized (effective remaining < 256 MiB) | A store-level **`diskPressure`** diagnostic, with the byte figures. It is the second §7.3.1 rule-6 pressure trigger: owner-held projects become eviction candidates, still under every never-evict check and live holder confirmation. Free space this Mac **cannot read** is not pressure (fail closed) |
+| Physical disk exhaustion in All Copies | Surfaced as a store-level **`diskPressure`** diagnostic with the byte figures. All Copies **never** declines placement, evicts, or trims on account of it — the mode means "keep everything," and there is no cap to raise. The user frees space or switches this Mac to Optimized |
+| Holding ledger absent or unreadable | Hold reason is **unknown**; diagnostics say `holding: unknown`; the project is **never** an eviction candidate (§7.3.1 rule 2), and its bytes do **not** count against the cap (§7.3). A parse failure is never license to delete |
+| A current head cannot be read (not strict-loaded) | Never an eviction candidate (§7.3.1 rule 4); the hold reason reads `holding: unknown` and the pass reports keep reason **`headsUnreadable`**. Keep the project and let back-fill (§5.4.8) re-audit and close the chains |
+| `eviction-history.json` unreadable | Capture is blocked **only** for projects with **no local store directory or no honest local heads** — the cases where the file was the sole evidence of a prior eviction. Surfaced as **`evictionHistoryUnreadable`** in diagnostics (§5.4.7). Projects with real local heads are unaffected |
+| Missing or stale holder evidence at the eviction decision edge | Eviction declines and the project stays. Only a **live** full head fetch from ≥ min(2, replica-set size) *other* connected devices, returning heads identical to every current local head, confirms; `nil`/conflicting replies and shard acks never count |
+| Parked heads fail the restore audit (cancel or crash recovery) | The heads are **not** republished — a head whose closure is missing would be a dishonest claim. The record is finalized **completed** and the project treated as locally evicted, clearable by back-fill (§5.4.8). An unresolved record keeps its serving gate **on** |
+| No eligible replica members for a project | Degrade per §5.3 — `reduced redundancy`, or `not protected: no eligible replica members` when none exist. Never block the session (D3); the nudge names the fix (raise a Mac's cap, switch one to All Copies, or add a runner) |
 | Shard fails verify on read | Quarantine, reply `notHeld`, schedule re-fetch from another holder |
 | Replica member missing project key | Serves blobs it has, reports `keyMissing = true`; owner surfaces "replica cannot restore (no key)" |
 | No replica ack for a head after 10 min of connectivity | Chip degrades per §5.3; no retries beyond the coordinator's normal cadence |
@@ -1076,8 +1548,9 @@ This is what lets locking live here: behind a feature flag, flipping the flag wo
   **single-host exactly as today** (LOCKING applies locally; no ledger), the chip says
   `not mesh-protected: <reason>`, and Hydrangea dispatch of its sessions to other hosts is
   refused — running them elsewhere without mesh locks would reintroduce the unlocked race.
-- **Paranoid mode, disk caps, relay thresholds** stay per-project knobs — they tune transport
-  and trust, never whether Hydrangea runs.
+- **Paranoid mode and relay thresholds** stay per-project knobs, and the **disk cap is per Mac**
+  (D20, 2026-09-03 — it was per-project when this section was written) — they tune transport,
+  trust and how much a given Mac holds for peers, never whether Hydrangea runs.
 - Locking remains **Nucleic-Control-only** (LOCKING §4.4 scope note) — unchanged by the move.
 
 ### 17.7 What moves, what retires

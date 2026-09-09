@@ -212,8 +212,9 @@ the only surface that delivers a real push notification (UX_IOS §5.1).
 ## 8. Mapping to the runtime
 
 > **Status note (2026-08-07):** §8 and §9 describe the original three-column app and are
-> *incomplete*, not wrong — the surfaces they map still exist and still hold no canonical state,
-> but the shipped app has grown several more that this doc has never covered: the panel system
+> superseded for projection ownership by the approved unified-projection design
+> (HYDRANGEA_SDK_DESIGN §10). The surfaces still hold no canonical state, but the shipped app has
+> grown several more that this doc had never covered: the panel system
 > (Orchestra/subagents, VM monitor + PiP, terminal, editor, file explorer, plan, Shell Viewer,
 > Hydrangea and mesh viewers — `Sources/NucleicApp/Panels/`), the **Intelligence rail/slider**
 > (`IntelligenceSlider.swift`; see UX_IOS §4.1 for the phone port), **quota cards**
@@ -222,15 +223,38 @@ the only surface that delivers a real push notification (UX_IOS §5.1).
 
 | UI surface | Source | Intent it sends |
 | --- | --- | --- |
-| Session list / dashboard | `AppStore` session summaries (`@Observable`) | select, inline-approve |
-| Transcript tab | scoped event stream from `SessionController` | scroll only (read) |
-| Diff tab | `WorktreeManager.diff` (on demand, debounced) | — |
-| Approval bar | `approval` queue + `BackendCapabilities` | `respondToApproval(id, Decision)` |
-| Prompt composer | — | `sendInput(AgentInput)` |
-| Integrate sheet | `WorktreeManager.status` | `requestIntegrate(strategy, target, commit)` |
+| Session list / dashboard | `NucleicUIProjection.sessionRows/projects` | select; owner-routed inline approve |
+| Transcript tab | `foldContent` over the generic session-content store, fed by the scoped transcript stream | scroll only (read) |
+| Diff tab | projected diff summary + capability-gated owner fetch | fetch/read |
+| Approval bar | `presentedApprovals` (open row plus descendant workers) | owner router → `approvalRespond` |
+| Prompt composer | open-session projection, projected capabilities | owner router → `sendInput` |
+| Composer worker pop-up (`WorkersWorkingBar`) | worker tree + supervisor rollup | open worker; answer worker approval |
+| Workers / Orchestra panel | worker tree, batch/sequence placement, queued/monitoring run states | owner-routed worker controls |
+| Plan panel | open-session transcript + presented approvals | approval/input intents |
+| Version / nvrsion panel | project projection + Nucleic project facet | Nucleic app commands through owner router |
+| Build/Run controls | project facet availability | Nucleic `buildRun` app command |
+| Knowledge graph | project facet availability | Nucleic app commands; no viewer-local project lookup |
+| Integrate sheet | open-session/project projection | typed generic integrate intent |
 
-UI holds **no canonical state** — it observes the `SessionController` and sends intents
-(RUNTIME §3). This keeps Mac and iPhone as two renderers of the same authority.
+UI holds **no canonical state** and no owner-only controller/project handles. It observes
+`NucleicProjection` and sends host-qualified intents through one owner router (RUNTIME §3,
+HYDRANGEA_SDK_DESIGN §10.11). Local sessions use the same loopback DTO/store/fold as peer sessions.
+
+The scoped transcript stream this section has always described is not an exception to that; it is
+the second generic input. Row projection and detail content are two Layer-1 stores and two folds:
+`fold` produces lists, lineage, badges and affordances from rows, while `foldContent` produces the
+transcript, tool summaries, readiness and revert epoch for the keys the UI actually has open
+(HYDRANGEA_SDK_DESIGN §10.8.1). Splitting them is what keeps a mesh-wide `sessionList` replacement
+from re-deriving an open 20 000-event transcript, preserving today's incremental behavior at
+`Sources/NucleicCore/AppStore.swift:16032–16045`. Both halves are origin-neutral, so the rule that
+the UI renders only projection output still holds without qualification.
+The only physical-owner exception is explicit: Terminal, Finder, Copy Path and Obsidian-vault
+configuration remain disabled for a peer worktree and name its owning Mac. A host lacking
+`canServeUnifiedProjection` contributes one update-required row and no partial projects/sessions.
+
+> **Owner decision (2026-09-03).** Every Mac surface above has local/peer renderer parity. Branches
+> are capability or product-policy decisions, not `openHostID`/`isRemote` tests; the curated PRODUCT
+> allowlist and 162-site migration ledger live in `UI_PARITY_AUDIT.md`.
 
 ---
 

@@ -2997,7 +2997,7 @@ final class RemoteStore: ObservableObject {
             // Hydrangea lock verbs (HYDRANGEA_SHARDING §17.5): phones never acquire (D13) — the
             // lock viewer stays a read-only sync-protocol surface. Inert by contract.
             break
-        case .unsubscribe(let id), .interrupt(let id), .deleteSession(let id), .discard(let id),
+        case .unsubscribe(let id), .interrupt(let id, _), .deleteSession(let id), .discard(let id),
              .integrate(let id, _), .renameSession(let id, _), .setFavorite(let id, _),
              .setArchived(let id, _), .markSessionDone(let id),
              .setSessionModel(let id, _), .setSessionEffort(let id, _),
@@ -3045,6 +3045,7 @@ final class RemoteStore: ObservableObject {
         // `createProject` (CLOUD_RUNTIME §4.3) will go straight to a user-chosen host when the
         // phone grows that UI — a brand-new project has no owner to route by.
         case .hello, .ping, .listPeers, .addressUpdate, .meshRoster,
+             .skipToolCall, .revert, .stopBackgroundWatches, .releaseLocks, .appRequest,
              .registerLiveActivity, .endLiveActivity, .registerPushToStartToken, .setForeground,
              .transferOffer, .transferChunk, .transferCommit, .transferCancel, .fetchTranscript,
              .requestPairingCode, .cancelPairingCode, .respondMacPair,
@@ -3238,7 +3239,7 @@ final class RemoteStore: ObservableObject {
         case .discard(let id):
             sessions.removeAll { $0.sessionID == id }
             NotificationRouter.shared.updateBadge(needsYouCount)
-        case .interrupt(let id):
+        case .interrupt(let id, _):
             demoUpdateSession(id) { $0.demoCopy(status: .interrupted, disposition: .some(nil)) }
         case .integrate(let id, _):
             demoAppend(id, .note(NoteEvent(text: "nvrsion: Landed to trunk.", icon: "arrow.triangle.branch")))
@@ -3273,6 +3274,7 @@ final class RemoteStore: ObservableObject {
         case .hello, .listSessions, .listDashboard, .subscribe, .unsubscribe,
              .ping, .cancelQueuedMessage, .fetchDiff, .fetchTranscript, .listPeers,
              .addressUpdate, .meshRoster,
+             .skipToolCall, .revert, .stopBackgroundWatches, .releaseLocks, .appRequest,
              // Live Activity push registration is a real-connection concern (there's no host to
              // push in demo), so it's inert here.
              .registerLiveActivity, .endLiveActivity, .registerPushToStartToken, .setForeground,

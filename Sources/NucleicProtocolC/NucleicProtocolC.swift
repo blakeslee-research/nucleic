@@ -699,6 +699,7 @@ private final class NPClientHandle: @unchecked Sendable {
         case .transcriptUnavailable(let value): .transcriptUnavailable(value)
         case .hydrangeaHeads(let value): .hydrangeaHeads(value)
         case .hydrangeaHeadAdvanced(let value): .hydrangeaHeadAdvanced(value)
+        case .hydrangeaStorageChanged(let value): .hydrangeaStorageChanged(value)
         case .hydrangeaManifestData(let value): .hydrangeaManifestData(value)
         case .hydrangeaManifestUnavailable(let value): .hydrangeaManifestUnavailable(value)
         case .hydrangeaShardData(let value): .hydrangeaShardData(value)
@@ -725,6 +726,7 @@ private final class NPClientHandle: @unchecked Sendable {
         case .agentLoginChallenge(let value): .agentLoginChallenge(value)
         case .agentLoginResult(let value): .agentLoginResult(value)
         case .agentAuthStatus(let value): .agentAuthStatus(value)
+        case .appEvent: nil // Phase 1 placeholder
         case .directAnswer(let value): .directAnswer(value)
         case .directGo: .directGo
         case .directDecline(let value): .directDecline(value)

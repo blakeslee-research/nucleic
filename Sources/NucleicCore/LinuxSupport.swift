@@ -173,6 +173,8 @@ public actor ContainerManager {
 
     let onSharedContainerRemoved: @Sendable (String) async -> Void
 
+    public nonisolated var sandboxStorageRoot: URL? { nil }
+
     public init(onSharedContainerRemoved: @Sendable @escaping (String) async -> Void = { _ in }) {
         self.onSharedContainerRemoved = onSharedContainerRemoved
     }
@@ -195,6 +197,7 @@ public actor ContainerManager {
     public func releaseBackgroundWait(_ session: SessionID) {}
     public func isRunning(name: String) async -> Bool { false }
     public func stopAgentContainer(name: String) async {}
+    public func stopAllForRelocation() async {}
     public func removeAgentContainer(name: String) async -> Bool { false }
     public func teardown(_ session: SessionID, waitForActive: Bool = false) async -> String? { nil }
     public func teardownShared() async {}
@@ -405,6 +408,10 @@ public actor MacVMManager {
     public func setBaseProvisionObserver(visible: Bool) async {}
     public func presentOperatorAssist(name: String, visible: Bool) async {}
     public func reconcile(activeSessions: [SessionID]) async {}
+    /// Deliberately `URL?` (Darwin is non-optional): the stub owns no engine and no local store, and the only caller (`AppStore.runStorageReclamation`) optional-chains it into a measurement that treats nil as zero.
+    public nonisolated var storageRoot: URL? { nil }
+    public func stopAllForRelocation() async {}
+    public func reclaimIdleClones(keepSessions: [SessionID]) async {}
     public func reprovisionStaleBaseImagesIfNeeded() async {}
 }
 #endif

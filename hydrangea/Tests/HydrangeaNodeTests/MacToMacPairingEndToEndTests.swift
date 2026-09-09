@@ -487,6 +487,9 @@ private struct PairingEndToEndPeerRuntime: HydrangeaPeerClientRuntime {
     func setProjectCreatedHandler(
         _ handler: @escaping @Sendable (WireProjectCreated, String) async -> Void
     ) async { await client.setProjectCreatedHandler(handler) }
+    func setAppMessageHandler(
+        _ handler: @escaping @Sendable (String, JSONValue, String) async -> Void
+    ) async { await client.setAppMessageHandler(handler) }
     func setLocalAddresses(_ addresses: PeerAddresses?) async {
         await client.setLocalAddresses(addresses)
     }

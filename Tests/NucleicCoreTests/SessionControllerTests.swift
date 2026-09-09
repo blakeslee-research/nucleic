@@ -1395,10 +1395,34 @@ struct SessionControllerTests {
         let (controller, url, cleanup) = try makeController(backend: backend, conversational: true)
         defer { cleanup() }
 
+        // Waiting on the *status* alone can't sequence this test. It is already `awaitingInput`
+        // when the follow-up is sent, and a follow-up that lands while the finished run's stream is
+        // still closing is queued rather than injected — its text enters the transcript only when
+        // the queued turn actually starts (`sendInput`/`finishRun`). `waitForStatus` also returns
+        // silently when its 3s deadline expires, so under bundle-wide load the reads below ran
+        // against a turn that had not begun. Wait for the transcript fact each step needs, and fail
+        // loudly on a timeout instead of continuing against a half-finished turn.
+        func userTextsSoFar() async -> [String] {
+            await controller.transcriptSoFar().compactMap { e in
+                if case .userText(let c) = e.kind { return c.text } else { return nil }
+            }
+        }
+        func settle(_ what: String, until condition: () async -> Bool) async throws {
+            let deadline = Date().addingTimeInterval(30)
+            while !(await condition()), Date() < deadline {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            try #require(await condition(), "timed out waiting for \(what)")
+        }
+        func awaitingInput() async -> Bool {
+            await controller.snapshot.session.status == .awaitingInput
+        }
+
         await controller.start(prompt: AgentInput(text: "q1"))
-        await waitForStatus(controller, .awaitingInput)
+        try await settle("the first turn") { await awaitingInput() }
         try await controller.sendInput(AgentInput(text: "q2"))
-        await waitForStatus(controller, .awaitingInput)
+        try await settle("q2 to enter the transcript") { await userTextsSoFar() == ["q1", "q2"] }
+        try await settle("the second turn") { await awaitingInput() }
 
         // The seq of the second user message ("q2").
         let q2Seq = try #require(await controller.transcriptSoFar().first { e in
@@ -1428,11 +1452,11 @@ struct SessionControllerTests {
 
         // The next message reuses the freed turn id and runs as a normal resumed turn.
         try await controller.sendInput(AgentInput(text: "q2 edited"))
-        await waitForStatus(controller, .awaitingInput)
-        let after = await controller.transcriptSoFar().compactMap { e -> String? in
-            if case .userText(let c) = e.kind { return c.text } else { return nil }
+        try await settle("the edited message to enter the transcript") {
+            await userTextsSoFar() == ["q1", "q2 edited"]
         }
-        #expect(after == ["q1", "q2 edited"])
+        try await settle("the resumed turn") { await awaitingInput() }
+        #expect(await userTextsSoFar() == ["q1", "q2 edited"])
     }
 
     @Test func revertToFirstUserMessageClearsNativeSession() async throws {

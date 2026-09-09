@@ -42,13 +42,19 @@ struct MeshUnifiedSidebarTests {
             updatedAt: updatedAt ?? t0, lastUserMessageAt: lastUserMessageAt)
     }
 
+    /// A connected peer that advertises unified-projection readiness (§10.7). Since Phase 3 a peer
+    /// contributes session rows, transfer destinations and dispatch candidacy only when both halves
+    /// of the gate are positively observed, so these fixtures mint a *current* build's card — the
+    /// case each test was written to pin. The deliberately-unready peer lives in
+    /// `UnifiedProjectionEndToEndTests`, where the hard block is the subject.
     private func peer(
         _ deviceID: String = "peer-A", label: String = "Studio",
+        kind: PeerKind = .mac,
         sessions: [WireSessionSummary] = [], projects: [WireProject] = [],
         activity: [ActivityDay] = []
     ) -> PeerClient.PeerPresence {
-        PeerClient.PeerPresence(
-            deviceID: deviceID, label: label, connected: true,
+        MeshReadinessFixture.readyPeer(
+            deviceID, label: label, kind: kind,
             sessions: sessions,
             dashboard: projects.isEmpty && activity.isEmpty ? nil : DashboardSnapshot(
                 counts: DashboardCounts(
@@ -65,7 +71,7 @@ struct MeshUnifiedSidebarTests {
         let firstDay = calendar.startOfDay(for: t0)
         let secondDay = try #require(calendar.date(byAdding: .day, value: 1, to: firstDay))
 
-        store.setMeshPeersForTesting([
+        await store.applyMeshPeersForTesting([
             peer("peer-A", activity: [
                 ActivityDay(day: firstDay, count: 2, tokens: 120),
             ]),
@@ -82,7 +88,7 @@ struct MeshUnifiedSidebarTests {
         #expect(store.meshDashboard.activeDays == 2)
 
         // A peer leaving removes its contribution from the cross-device Home projection.
-        store.setMeshPeersForTesting([
+        await store.applyMeshPeersForTesting([
             peer("peer-A", activity: [ActivityDay(day: firstDay, count: 2, tokens: 120)]),
         ])
         #expect(store.meshActivityByDay[firstDay] == 2)
@@ -125,7 +131,7 @@ struct MeshUnifiedSidebarTests {
         let store = makeStore(repo: repo)
         _ = await store.addProject(name: "bravo", rootPath: repo.root, defaultBranch: "main")
 
-        store.setMeshPeersForTesting([peer(
+        await store.applyMeshPeersForTesting([peer(
             sessions: [wireSession("s-1", project: "remote-p1", projectName: "alpha")],
             projects: [
                 WireProject(id: ProjectID(rawValue: "remote-p1"), name: "alpha",
@@ -151,7 +157,7 @@ struct MeshUnifiedSidebarTests {
         #expect(store.projectSummary(bravo.id)?.hostID == nil)
 
         // A disconnected peer takes its projects with it.
-        store.setMeshPeersForTesting([])
+        await store.applyMeshPeersForTesting([])
         #expect(store.sidebarProjects.map(\.name) == ["bravo"])
     }
 
@@ -159,7 +165,7 @@ struct MeshUnifiedSidebarTests {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
         let store = makeStore(repo: repo)
-        store.setMeshPeersForTesting([peer(
+        await store.applyMeshPeersForTesting([peer(
             sessions: [wireSession("s-1", project: "remote-p1", projectName: "alpha")])])
         let alpha = try #require(store.sidebarProjects.first { $0.name == "alpha" })
         #expect(alpha.isRemote)
@@ -172,7 +178,7 @@ struct MeshUnifiedSidebarTests {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
         let store = makeStore(repo: repo)
-        store.setMeshPeersForTesting([peer(sessions: [
+        await store.applyMeshPeersForTesting([peer(sessions: [
             wireSession("s-old", title: "old", updatedAt: t0.addingTimeInterval(-100)),
             wireSession("s-new", title: "new", updatedAt: t0),
             wireSession("s-fav", title: "fav", favorite: true, updatedAt: t0.addingTimeInterval(-500)),
@@ -199,7 +205,7 @@ struct MeshUnifiedSidebarTests {
         let store = makeStore(repo: repo)
         // "chatty" has the newest activity but the oldest user message; "quiet" is the reverse.
         // Ordering by activity would put chatty first; ordering by last turn puts quiet first.
-        store.setMeshPeersForTesting([peer(sessions: [
+        await store.applyMeshPeersForTesting([peer(sessions: [
             wireSession("s-chatty", title: "chatty",
                         updatedAt: t0, lastUserMessageAt: t0.addingTimeInterval(-500)),
             wireSession("s-quiet", title: "quiet",
@@ -220,7 +226,7 @@ struct MeshUnifiedSidebarTests {
         let store = makeStore(repo: repo)
         let project = try #require(await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
         let localID = try await store.createSession(in: project, title: "local chat", prompt: "")
-        store.setMeshPeersForTesting([peer(sessions: [
+        await store.applyMeshPeersForTesting([peer(sessions: [
             wireSession("s-remote", project: project.id.rawValue, projectName: "demo"),
         ])])
 
@@ -244,7 +250,7 @@ struct MeshUnifiedSidebarTests {
         let project = try #require(await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
         let localID = try await store.createSession(in: project, title: "local chat", prompt: "")
 
-        store.setMeshPeersForTesting([peer(sessions: [
+        await store.applyMeshPeersForTesting([peer(sessions: [
             wireSession("s-remote", title: "remote chat"),
             // The same id as a local record (a moved session mirrored back): local row wins.
             wireSession(localID.rawValue, title: "shadowed twin"),
@@ -266,7 +272,7 @@ struct MeshUnifiedSidebarTests {
         let project = try #require(await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
         let localID = try await store.createSession(in: project, title: "mine", prompt: "")
 
-        store.setMeshPeersForTesting([peer(sessions: [wireSession("s-remote")])])
+        await store.applyMeshPeersForTesting([peer(sessions: [wireSession("s-remote")])])
 
         // The one selection path: assigning the id routes remotely on its own.
         store.openSessionID = SessionID(rawValue: "s-remote")
@@ -283,7 +289,7 @@ struct MeshUnifiedSidebarTests {
         #expect(store.openHostID == "peer-A")
 
         // A local record with the same id shadows the remote copy (tombstone guard).
-        store.setMeshPeersForTesting([peer(sessions: [wireSession(localID.rawValue, title: "imposter")])])
+        await store.applyMeshPeersForTesting([peer(sessions: [wireSession(localID.rawValue, title: "imposter")])])
         store.openSessionID = localID
         #expect(store.openHostID == nil)
         #expect(store.remoteSessionLocation(localID) == nil)
@@ -305,7 +311,7 @@ struct MeshUnifiedSidebarTests {
             lastSeq: tombstone.lastSeq, diffStat: nil, archived: true, updatedAt: t0,
             movedTo: MovedDestination(deviceID: "peer-B", deviceName: "Studio"))
         // "Air" sorts before "Studio", so a naive first-match lookup would pick the tombstone.
-        store.setMeshPeersForTesting([
+        await store.applyMeshPeersForTesting([
             peer("peer-A", label: "Air", sessions: [tombstone]),
             peer("peer-B", label: "Studio", sessions: [wireSession("s-x", title: "live twin")]),
         ])
@@ -330,7 +336,7 @@ struct MeshUnifiedSidebarTests {
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
         let store = makeStore(repo: repo)
-        store.setMeshPeersForTesting([])  // mesh not yet reconnected after a relaunch
+        await store.applyMeshPeersForTesting([])  // mesh not yet reconnected after a relaunch
 
         // No cached wire summary: the row itself carries enough to open read-only.
         let row = SessionSummary(wire: wireSession("s-cached", title: "cloud chat"), hostID: "runner-1")
@@ -408,25 +414,28 @@ struct MeshUnifiedSidebarTests {
             PeerSummary(deviceID: "peer-C", label: "Mini", kind: .mac, online: false),
             PeerSummary(deviceID: "phone-1", label: "iPhone", kind: .iphone, online: true),
         ]
-        store.setMeshPeersForTesting([owner])
+        await store.applyMeshPeersForTesting([owner])
 
         let remote = SessionSummary(wire: wireSession("s-1"), hostID: "peer-A")
         let destinations = store.transferDestinations(for: remote)
-        #expect(destinations.map(\.deviceID) == [me, "runner-1"])
+        // §10.7: a second-hand `PeerSummary` carries neither readiness half. This viewer has not
+        // positively observed the runner itself, so readiness fails closed and only this Mac is
+        // offered; the online summary alone no longer makes a transfer destination safe.
+        #expect(destinations.map(\.deviceID) == [me])
         #expect(destinations.first?.isThisMac == true)
         #expect(destinations.first?.label == "Laptop (this Mac)")
 
         // An owner that predates the verb gets no menu at all, rather than a move it would reject.
         var legacy = owner
         legacy.canTransferOnRequest = false
-        store.setMeshPeersForTesting([legacy])
+        await store.applyMeshPeersForTesting([legacy])
         #expect(store.transferDestinations(for: remote).isEmpty)
 
         // A moved-away tombstone is already gone — nothing left here to transfer.
         var tombstone = SessionSummary(wire: wireSession("s-2"), hostID: "peer-A")
         tombstone.hostID = nil
         tombstone.movedTo = MovedDestination(deviceID: "peer-A", deviceName: "Studio")
-        store.setMeshPeersForTesting([owner])
+        await store.applyMeshPeersForTesting([owner])
         #expect(store.transferDestinations(for: tombstone).isEmpty)
     }
 
@@ -447,7 +456,7 @@ struct MeshUnifiedSidebarTests {
             activeSessionCount: 1, backends: [.claudeCode], projects: [], updatedAt: t0)
         // The arrived chat, as the runner now reports it: same session id, the runner's own copy of
         // the project — a distinct ProjectID under a name that doesn't match ours either.
-        store.setMeshPeersForTesting([peer(
+        await store.applyMeshPeersForTesting([peer(
             "runner-1", label: "Cloud",
             sessions: [wireSession("s-moved", project: "runner-p1", projectName: "bravo-clone")])])
 
@@ -476,7 +485,7 @@ struct MeshUnifiedSidebarTests {
         defer { repo.cleanup() }
         let store = makeStore(repo: repo)
 
-        store.setMeshPeersForTesting([peer(
+        await store.applyMeshPeersForTesting([peer(
             sessions: [wireSession("s-1", project: "remote-p1", projectName: "alpha")],
             projects: [WireProject(
                 id: ProjectID(rawValue: "remote-p1"), name: "alpha", defaultBranch: "dev",
@@ -496,7 +505,7 @@ struct MeshUnifiedSidebarTests {
 
         // A host that predates the fields publishes none of them. The composer then falls back to
         // the picker holding the default branch alone — the old behaviour, not an empty one.
-        store.setMeshPeersForTesting([peer(
+        await store.applyMeshPeersForTesting([peer(
             sessions: [wireSession("s-1", project: "remote-p1", projectName: "alpha")],
             projects: [WireProject(
                 id: ProjectID(rawValue: "remote-p1"), name: "alpha", defaultBranch: "main",
@@ -545,7 +554,7 @@ struct MeshUnifiedSidebarTests {
         let store = makeStore(repo: repo)
         _ = await store.addProject(name: "bravo", rootPath: repo.root, defaultBranch: "main")
         // The peer registered the same repo separately, so it carries its own ProjectID.
-        store.setMeshPeersForTesting([peer(
+        await store.applyMeshPeersForTesting([peer(
             sessions: [wireSession("s-peer", project: "peer-p1", projectName: "bravo")],
             projects: [WireProject(id: ProjectID(rawValue: "peer-p1"), name: "bravo",
                                    defaultBranch: "main", sessionCount: 1, activeCount: 1)])])
@@ -561,7 +570,7 @@ struct MeshUnifiedSidebarTests {
 
         // A project the peer holds and we genuinely don't keeps its own header, so its chats
         // aren't lost.
-        store.setMeshPeersForTesting([peer(
+        await store.applyMeshPeersForTesting([peer(
             sessions: [wireSession("s-other", project: "peer-p2", projectName: "zulu")])])
         #expect(store.sidebarProjects.map(\.name) == ["bravo", "zulu"])
     }
@@ -585,12 +594,34 @@ struct MeshUnifiedSidebarTests {
                 projectID: ProjectID(rawValue: "peer-p1"), name: "bravo-on-studio",
                 rootCommitSHA: identity, normalizedRemote: nil, defaultBranch: "main")],
             updatedAt: t0)
-        store.setMeshPeersForTesting([peer(
+        await store.applyMeshPeersForTesting([peer(
             sessions: [wireSession("s-peer", project: "peer-p1", projectName: "bravo-on-studio")])])
 
         #expect(store.sidebarProjects.map(\.name) == ["bravo"])
         let bravo = try #require(store.sidebarProjects.first)
         #expect(store.summaries(for: bravo).map(\.id.rawValue) == ["s-peer"])
+    }
+}
+
+/// Apply the fake roster through both steps of the live peer feed. Kept in this fixture file so
+/// `Support.swift` contains only the shared READY-presence builder requested by the Phase-3 audit.
+@MainActor
+private extension AppStore {
+    func applyMeshPeersForTesting(
+        _ peers: [PeerClient.PeerPresence], timeoutMs: Int = 8000
+    ) async {
+        setMeshPeersForTesting(peers)
+        await projectionFoldPeers(peers)
+        let expected = Set(
+            peers.filter { $0.connected && $0.deviceID != projectionLocalHostID }.map(\.deviceID))
+        let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000)
+        while Date() < deadline {
+            await projectionPublish()
+            let actual = Set(projection.hosts
+                .filter { $0.id != projectionLocalHostID }.map(\.id))
+            if actual == expected { return }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
     }
 }
 

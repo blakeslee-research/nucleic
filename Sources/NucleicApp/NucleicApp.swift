@@ -51,17 +51,28 @@ struct NucleicApp: App {
         // Show a Dock icon + foreground window when launched from the terminal.
         NSApplication.shared.setActivationPolicy(.regular)
 
+        let support = Self.supportDirectory()
+        // Where the user's data actually lives. Roots the user moved to another drive (an external
+        // disk for Hydrangea's "All Copies", typically) are resolved here, before anything opens a
+        // store — and an interrupted move from a previous run is finished or rolled back first.
+        // If a relocated root isn't reachable, this parks on a modal until the drive is back or the
+        // user reverts that root, which is why it runs *before* the hang reporter starts: a dialog
+        // the user leaves sitting is not a wedged main thread.
+        let locations = StorageLaunchGate.resolveLocations(support: support)
+        // Publish them for the static path oracle, so code that resolves a path without an
+        // `AppStore` in hand (`NucleicPaths.projectsDirectory` and friends) agrees with the store.
+        NucleicPaths.install(locations)
+
         // Watch for main-thread hangs from launch on: a wedged main thread self-samples into
         // Application Support/Nucleic/hang-reports so a beach-ball leaves a stack to diagnose
         // instead of vanishing with the force-quit (see MainThreadHangReporter).
         MainThreadHangReporter.shared.start()
 
-        let support = Self.supportDirectory()
         do {
             let database = try GRDBMetadataStore(
                 path: support.appendingPathComponent("nucleic.sqlite").path)
             let worktrees = GitWorktreeManager()
-            let transcriptsDir = support.appendingPathComponent("sessions", isDirectory: true)
+            let transcriptsDir = locations.sessions
             // Shared approval-server registry: sessions that share a Nucleic Control container share
             // one token-multiplexed approval server (so they share that container's single relayed
             // control socket). Handed to every Claude backend; host/per-session runs ignore it.
@@ -74,6 +85,7 @@ struct NucleicApp: App {
             // container is permanently removed, drop its approval server + control socket so the next
             // session in a freshly-created container binds a clean one.
             let containerManager = ContainerManager(
+                engine: ContainerEngine(storageRoot: locations.containers),
                 onSharedContainerRemoved: { name in
                     await approvalServerRegistry.teardown(containerName: name)
                 })
@@ -103,7 +115,8 @@ struct NucleicApp: App {
                 openURL: { url in
                     Task { @MainActor in NSWorkspace.shared.open(url) }
                 })
-            let macVMManager = MacVMManager()
+            let macVMManager = MacVMManager(
+                engine: MacVMEngine(storageRoot: locations.virtualMachines))
             // Shared conflict coordinator: every backend consults it from the edit gate.
             // MCP tool; the store registers itself as its arbiter at startup (see `.task`).
             let conflictCoordinator = ConflictCoordinator()
@@ -116,6 +129,7 @@ struct NucleicApp: App {
             let obsidianManager = ObsidianManager(projectOverrides: obsidianProjectOverrides)
             let store = AppStore(
                 database: database, worktrees: worktrees, transcriptsDir: transcriptsDir,
+                storageLocations: locations,
                 containerManager: containerManager,
                 claudeCredentialBroker: claudeCredentialBroker,
                 codexCredentialBroker: codexCredentialBroker,
@@ -376,6 +390,11 @@ struct NucleicApp: App {
                     // no turn can run against unreconciled lock state), and the orphan/GC
                     // maintenance waits for runDeferredStartupMaintenanceOnce() below.
                     await store.loadSessions(deferringStartupMaintenance: true)
+                    // Start the unified projection deterministically, right after the sessions it
+                    // folds are installed — rather than leaving it to whichever view happens to
+                    // read it first. Idempotent, so the lazy start behind every accessor stays a
+                    // safety net instead of the thing that decides when the pipeline begins.
+                    store.startUnifiedProjection()
                     // Warm the Systems sidebar before it is opened and retain its VM, container,
                     // and Hydrangea snapshots on AppStore across sidebar-mode switches.
                     store.startSystemsPolling()

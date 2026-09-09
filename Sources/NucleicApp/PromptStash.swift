@@ -714,13 +714,13 @@ private struct PromptStashRow: View {
                     chip("folder", project)
                 }
                 if let branch = settings.branch { chip("arrow.triangle.branch", branch) }
-                // Auto is the default and decides itself at send, so it earns no chip; only a
-                // deliberate pin is worth repeating back. Entries stashed before the tri-state
-                // existed carry the plain Bool instead.
+                // A worktree is what a chat gets unless it's told otherwise, so only the "off"
+                // side earns a chip — like Auto and Ship, the default is not worth repeating back.
+                // Entries stashed before the composer's control was binary carry `auto`, which read
+                // as on for anything that might write; those get no chip either.
                 switch settings.worktreeMode ?? (settings.useWorktree == false ? .never : nil) {
                 case .never: chip("point.3.connected.trianglepath.dotted", "no worktree")
-                case .always: chip("arrow.triangle.branch", "worktree")
-                case .auto, nil: EmptyView()
+                case .always, .auto, nil: EmptyView()
                 }
                 if settings.orchestra == true {
                     chip(OrchestraStyle.symbol, "Orchestra")

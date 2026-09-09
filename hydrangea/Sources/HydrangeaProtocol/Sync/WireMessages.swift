@@ -136,11 +136,35 @@ public struct HostInfo: Sendable, Codable, Equatable {
     public let hostName: String
     /// The host's Ed25519 key, authenticated by the Noise session carrying this welcome.
     public let signingPublicKey: Data?
+    /// Schema-blind, reverse-DNS-namespaced application projection data for this peer.
+    public let appFacets: [String: JSONValue]?
 
-    public init(hostID: String, hostName: String, signingPublicKey: Data? = nil) {
+    public init(
+        hostID: String, hostName: String, signingPublicKey: Data? = nil,
+        appFacets: [String: JSONValue]? = nil
+    ) {
         self.hostID = hostID
         self.hostName = hostName
         self.signingPublicKey = signingPublicKey
+        self.appFacets = appFacets
+    }
+
+    private enum CodingKeys: String, CodingKey { case hostID, hostName, signingPublicKey, appFacets }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.hostID = try c.decode(String.self, forKey: .hostID)
+        self.hostName = try c.decode(String.self, forKey: .hostName)
+        self.signingPublicKey = try c.decodeIfPresent(Data.self, forKey: .signingPublicKey)
+        self.appFacets = try c.decodeIfPresent([String: JSONValue].self, forKey: .appFacets)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(hostID, forKey: .hostID)
+        try c.encode(hostName, forKey: .hostName)
+        try c.encodeIfPresent(signingPublicKey, forKey: .signingPublicKey)
+        try c.encodeIfPresent(appFacets, forKey: .appFacets)
     }
 }
 
@@ -276,6 +300,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// verbs). A mirror must not send any of the four unless this is set; an older peer throws
     /// on the unknown tag (same gating contract as `canTransferOnRequest`). Omitted ⇒ `false`.
     public let canServeHydrangea: Bool
+    /// The host's current Hydrangea storage posture. Omitted by hosts that do not own a store.
+    public let hydrangeaStorage: WireHydrangeaStoragePresence?
     /// Whether this host accepts `ClientMsg.markSessionDone` — a remote surface hand-marking a chat
     /// "Done" (its last turn's disposition flips to `.completed`), the wire counterpart of the Mac
     /// sidebar's "Mark Done". A client must not send it unless this is set; an older host throws on
@@ -331,6 +357,17 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// for the same asymmetry reason as `canOpenSealedV2`. Encoded unconditionally in both
     /// dialects. Omitted ⇒ `false`.
     public let canRestoreHydrangeaRetainedRootsV1: Bool
+    /// Generic owner-session controls. Each bit gates only its matching client verb.
+    public let canSkipToolCall: Bool
+    public let canRevertSession: Bool
+    public let canStopBackgroundWatches: Bool
+    public let canReleaseLocks: Bool
+    /// Whether descendant approval state can be carried for a supervisor subscription.
+    public let canServeTreeApprovals: Bool
+    /// Whether this host routes schema-blind application request/event envelopes.
+    public let canRouteAppMessages: Bool
+    /// Whether this host serves the unified generic projection contract.
+    public let canServeUnifiedProjection: Bool
 
     public init(
         canModifyToolInput: Bool, allowAlwaysScopes: [AlwaysScope],
@@ -350,12 +387,20 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         canResolveProcessStall: Bool = false,
         canTransferOnRequest: Bool = false,
         canServeHydrangea: Bool = false,
+        hydrangeaStorage: WireHydrangeaStoragePresence? = nil,
         canMarkSessionDone: Bool = false,
         canRouteIntelligence: Bool = false,
         canStartChatDirect: Bool = false,
         canOpenSealedV2: Bool = false,
         maxDecodableWireDialect: Int = SyncProtocol.version,
-        canRestoreHydrangeaRetainedRootsV1: Bool = false
+        canRestoreHydrangeaRetainedRootsV1: Bool = false,
+        canSkipToolCall: Bool = false,
+        canRevertSession: Bool = false,
+        canStopBackgroundWatches: Bool = false,
+        canReleaseLocks: Bool = false,
+        canServeTreeApprovals: Bool = false,
+        canRouteAppMessages: Bool = false,
+        canServeUnifiedProjection: Bool = false
     ) {
         self.canModifyToolInput = canModifyToolInput
         self.allowAlwaysScopes = allowAlwaysScopes
@@ -382,12 +427,20 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canResolveProcessStall = canResolveProcessStall
         self.canTransferOnRequest = canTransferOnRequest
         self.canServeHydrangea = canServeHydrangea
+        self.hydrangeaStorage = hydrangeaStorage
         self.canMarkSessionDone = canMarkSessionDone
         self.canRouteIntelligence = canRouteIntelligence
         self.canStartChatDirect = canStartChatDirect
         self.canOpenSealedV2 = canOpenSealedV2
         self.maxDecodableWireDialect = maxDecodableWireDialect
         self.canRestoreHydrangeaRetainedRootsV1 = canRestoreHydrangeaRetainedRootsV1
+        self.canSkipToolCall = canSkipToolCall
+        self.canRevertSession = canRevertSession
+        self.canStopBackgroundWatches = canStopBackgroundWatches
+        self.canReleaseLocks = canReleaseLocks
+        self.canServeTreeApprovals = canServeTreeApprovals
+        self.canRouteAppMessages = canRouteAppMessages
+        self.canServeUnifiedProjection = canServeUnifiedProjection
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -406,6 +459,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         // Pinned to its pre-Hydrangea spelling — hosts already advertise this key.
         case canServeHydrangea = "canServeCarbon"
         case canServeHydrangeaV2 = "canServeHydrangea"
+        case hydrangeaStorage
         case canMarkSessionDone
         case canRouteIntelligence
         case canStartChatDirect
@@ -413,6 +467,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         case canOpenSealedV2
         case maxDecodableWireDialect
         case canRestoreHydrangeaRetainedRootsV1
+        case canSkipToolCall, canRevertSession, canStopBackgroundWatches, canReleaseLocks
+        case canServeTreeApprovals, canRouteAppMessages, canServeUnifiedProjection
     }
 
     public init(from decoder: Decoder) throws {
@@ -463,6 +519,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canServeHydrangea = try c.decodeIfPresent(Bool.self, forKey: .canServeHydrangeaV2)
             ?? c.decodeIfPresent(Bool.self, forKey: .canServeHydrangea)
             ?? false
+        self.hydrangeaStorage =
+            try c.decodeIfPresent(WireHydrangeaStoragePresence.self, forKey: .hydrangeaStorage)
         self.canMarkSessionDone =
             try c.decodeIfPresent(Bool.self, forKey: .canMarkSessionDone) ?? false
         self.canRouteIntelligence =
@@ -476,6 +534,17 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
             ?? HydrangeaWireDialect.v1.rawValue
         self.canRestoreHydrangeaRetainedRootsV1 =
             try c.decodeIfPresent(Bool.self, forKey: .canRestoreHydrangeaRetainedRootsV1) ?? false
+        self.canSkipToolCall = try c.decodeIfPresent(Bool.self, forKey: .canSkipToolCall) ?? false
+        self.canRevertSession = try c.decodeIfPresent(Bool.self, forKey: .canRevertSession) ?? false
+        self.canStopBackgroundWatches =
+            try c.decodeIfPresent(Bool.self, forKey: .canStopBackgroundWatches) ?? false
+        self.canReleaseLocks = try c.decodeIfPresent(Bool.self, forKey: .canReleaseLocks) ?? false
+        self.canServeTreeApprovals =
+            try c.decodeIfPresent(Bool.self, forKey: .canServeTreeApprovals) ?? false
+        self.canRouteAppMessages =
+            try c.decodeIfPresent(Bool.self, forKey: .canRouteAppMessages) ?? false
+        self.canServeUnifiedProjection =
+            try c.decodeIfPresent(Bool.self, forKey: .canServeUnifiedProjection) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -508,6 +577,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         if encoder.hydrangeaWireDialect == .v2 {
             try c.encode(canServeHydrangea, forKey: .canServeHydrangeaV2)
         }
+        try c.encodeIfPresent(hydrangeaStorage, forKey: .hydrangeaStorage)
         try c.encode(canMarkSessionDone, forKey: .canMarkSessionDone)
         try c.encode(canRouteIntelligence, forKey: .canRouteIntelligence)
         try c.encode(canStartChatDirect, forKey: .canStartChatDirect)
@@ -515,6 +585,13 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         try c.encode(maxDecodableWireDialect, forKey: .maxDecodableWireDialect)
         try c.encode(
             canRestoreHydrangeaRetainedRootsV1, forKey: .canRestoreHydrangeaRetainedRootsV1)
+        try c.encode(canSkipToolCall, forKey: .canSkipToolCall)
+        try c.encode(canRevertSession, forKey: .canRevertSession)
+        try c.encode(canStopBackgroundWatches, forKey: .canStopBackgroundWatches)
+        try c.encode(canReleaseLocks, forKey: .canReleaseLocks)
+        try c.encode(canServeTreeApprovals, forKey: .canServeTreeApprovals)
+        try c.encode(canRouteAppMessages, forKey: .canRouteAppMessages)
+        try c.encode(canServeUnifiedProjection, forKey: .canServeUnifiedProjection)
     }
 }
 
@@ -774,6 +851,17 @@ public struct SessionSummary: Sendable, Codable, Equatable {
     /// for a subtle "Arrived from <Mac>" note. `nil` for a session created here. (Optional so
     /// summaries from a host that predates the field decode as "not transferred in".)
     public let arrivedFrom: ArrivedFrom?
+    /// Direct and root spawn ancestry for generic worker-tree projection.
+    public let workerParentSessionID: SessionID?
+    public let workerRootSessionID: SessionID?
+    /// Worktree/lock dependency ancestry, kept distinct from worker spawn ancestry.
+    public let dependencyParentSessionID: SessionID?
+    /// Filesystem path and source ref on the owning host.
+    public let worktreePath: String?
+    public let createdAt: Date?
+    public let parentRef: String?
+    /// Schema-blind, reverse-DNS-namespaced application projection data.
+    public let appFacets: [String: JSONValue]?
 
     public init(
         sessionID: SessionID, projectID: String, projectName: String, backend: BackendID,
@@ -789,7 +877,11 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         auto: Bool = false, autoShip: Bool = false,
         shipBranch: String? = nil, contextInputTokens: Int? = nil,
         updatedAt: Date, lastUserMessageAt: Date? = nil,
-        movedTo: MovedDestination? = nil, arrivedFrom: ArrivedFrom? = nil
+        movedTo: MovedDestination? = nil, arrivedFrom: ArrivedFrom? = nil,
+        workerParentSessionID: SessionID? = nil, workerRootSessionID: SessionID? = nil,
+        dependencyParentSessionID: SessionID? = nil, worktreePath: String? = nil,
+        createdAt: Date? = nil, parentRef: String? = nil,
+        appFacets: [String: JSONValue]? = nil
     ) {
         self.sessionID = sessionID
         self.projectID = projectID
@@ -822,6 +914,13 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         self.lastUserMessageAt = lastUserMessageAt
         self.movedTo = movedTo
         self.arrivedFrom = arrivedFrom
+        self.workerParentSessionID = workerParentSessionID
+        self.workerRootSessionID = workerRootSessionID
+        self.dependencyParentSessionID = dependencyParentSessionID
+        self.worktreePath = worktreePath
+        self.createdAt = createdAt
+        self.parentRef = parentRef
+        self.appFacets = appFacets
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -833,6 +932,8 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         case routedLevel, routedPurpose
         case lastUserMessageAt
         case movedTo, arrivedFrom
+        case workerParentSessionID, workerRootSessionID, dependencyParentSessionID
+        case worktreePath, createdAt, parentRef, appFacets
     }
 
     public init(from decoder: Decoder) throws {
@@ -869,10 +970,49 @@ public struct SessionSummary: Sendable, Codable, Equatable {
         self.lastUserMessageAt = try c.decodeIfPresent(Date.self, forKey: .lastUserMessageAt)
         self.movedTo = try c.decodeIfPresent(MovedDestination.self, forKey: .movedTo)
         self.arrivedFrom = try c.decodeIfPresent(ArrivedFrom.self, forKey: .arrivedFrom)
+        self.workerParentSessionID =
+            try c.decodeIfPresent(SessionID.self, forKey: .workerParentSessionID)
+        self.workerRootSessionID =
+            try c.decodeIfPresent(SessionID.self, forKey: .workerRootSessionID)
+        self.dependencyParentSessionID =
+            try c.decodeIfPresent(SessionID.self, forKey: .dependencyParentSessionID)
+        self.worktreePath = try c.decodeIfPresent(String.self, forKey: .worktreePath)
+        self.createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt)
+        self.parentRef = try c.decodeIfPresent(String.self, forKey: .parentRef)
+        self.appFacets = try c.decodeIfPresent([String: JSONValue].self, forKey: .appFacets)
     }
 }
 
 extension SessionSummary {
+    /// This summary with `status` replaced and every other stored property carried over verbatim.
+    ///
+    /// The one supported way to re-status a summary in flight. Per-connection down-conversion
+    /// (a host that must present `.queued` as `.running` to a client that predates the case) used
+    /// to open-code the full memberwise copy at the call site, which silently dropped any field
+    /// added afterwards and spelled product vocabulary into a transport module. Every field lives
+    /// here once instead, beside the initializer it has to track.
+    public func withStatus(_ status: SessionStatus) -> SessionSummary {
+        SessionSummary(
+            sessionID: sessionID, projectID: projectID, projectName: projectName,
+            backend: backend, status: status, disposition: disposition, title: title,
+            branch: branch, lastSeq: lastSeq, revertEpoch: revertEpoch, diffStat: diffStat,
+            pendingApprovalCount: pendingApprovalCount,
+            pendingQuestionCount: pendingQuestionCount,
+            firstApprovalID: firstApprovalID,
+            firstApprovalIsHighRisk: firstApprovalIsHighRisk,
+            favorite: favorite, archived: archived, queuedMessage: queuedMessage,
+            queuedMessages: queuedMessages, model: model, effort: effort,
+            routedLevel: routedLevel, routedPurpose: routedPurpose,
+            auto: auto, autoShip: autoShip, shipBranch: shipBranch,
+            contextInputTokens: contextInputTokens, updatedAt: updatedAt,
+            lastUserMessageAt: lastUserMessageAt, movedTo: movedTo, arrivedFrom: arrivedFrom,
+            workerParentSessionID: workerParentSessionID,
+            workerRootSessionID: workerRootSessionID,
+            dependencyParentSessionID: dependencyParentSessionID,
+            worktreePath: worktreePath, createdAt: createdAt, parentRef: parentRef,
+            appFacets: appFacets)
+    }
+
     /// Whether this session's turn *ended* — a completed/finished chat with nothing required from
     /// the user. Mirrors the Mac sidebar's "Done" (`AppStore.SessionSummary.isCompleted`): a run
     /// that finished normally, or an interactive turn classified `.completed`. A session asking a
@@ -915,21 +1055,25 @@ public struct SessionSnapshot: Sendable, Codable, Equatable {
     /// open (that's the only session it summarizes); empty otherwise. Wire-optional, defaulted
     /// `[]`, so an older owner that omits it still decodes.
     public let toolSummaries: [ToolSummaryLine]
+    /// Negotiated replacement state containing this session's and its worker descendants' requests.
+    public let treePendingApprovals: [ApprovalRequest]?
 
     public init(
         summary: SessionSummary, recentEvents: [AgentEvent],
         pendingApprovals: [ApprovalRequest], cursor: UInt64,
-        toolSummaries: [ToolSummaryLine] = []
+        toolSummaries: [ToolSummaryLine] = [],
+        treePendingApprovals: [ApprovalRequest]? = nil
     ) {
         self.summary = summary
         self.recentEvents = recentEvents
         self.pendingApprovals = pendingApprovals
         self.cursor = cursor
         self.toolSummaries = toolSummaries
+        self.treePendingApprovals = treePendingApprovals
     }
 
     private enum CodingKeys: String, CodingKey {
-        case summary, recentEvents, pendingApprovals, cursor, toolSummaries
+        case summary, recentEvents, pendingApprovals, cursor, toolSummaries, treePendingApprovals
     }
 
     public init(from decoder: Decoder) throws {
@@ -940,6 +1084,8 @@ public struct SessionSnapshot: Sendable, Codable, Equatable {
         self.cursor = try c.decode(UInt64.self, forKey: .cursor)
         self.toolSummaries =
             try c.decodeIfPresent([ToolSummaryLine].self, forKey: .toolSummaries) ?? []
+        self.treePendingApprovals =
+            try c.decodeIfPresent([ApprovalRequest].self, forKey: .treePendingApprovals)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -950,6 +1096,7 @@ public struct SessionSnapshot: Sendable, Codable, Equatable {
         try c.encode(cursor, forKey: .cursor)
         // Omit an empty set so the common no-summaries snapshot stays byte-for-byte as before.
         if !toolSummaries.isEmpty { try c.encode(toolSummaries, forKey: .toolSummaries) }
+        try c.encodeIfPresent(treePendingApprovals, forKey: .treePendingApprovals)
     }
 }
 

@@ -1,50 +1,53 @@
 import SwiftUI
 import NucleicCore
+import NucleicProjection
 
 /// Lists the Orchestra workers this chat spawned via the `nucleic_worker`
-/// MCP tool. These are ordinary sessions kept out of the sidebar (`SessionSummary.isWorker`)
+/// MCP tool. These are ordinary sessions kept out of the sidebar (`NucleicSessionRow.isWorker`)
 /// and surfaced here instead, treated as subsessions of their parent chat: each row opens the
 /// worker in the detail view, and each row's chevron expands in place to the detail that doesn't
-/// fit on one line — what it's doing, how long it's been at it, what it has changed. Reads
-/// straight off the observable store, so it fills in and updates status live as workers spawn
-/// and finish.
+/// fit on one line — what it's doing, how long it's been at it, what it has changed.
+///
+/// The list itself is the open chat's `NucleicWorkerTree` (design §10): the lineage, its grouping,
+/// each worker's run state and the header's counts are all derived once, in the projection, from
+/// rows the owner published. So a fan-out running on a *peer* Mac lists here exactly as one running
+/// on this Mac does — the only things that stay local reads are the two this Mac genuinely owns,
+/// the live activity line and the lock trail, which are simply absent for a peer's worker.
 struct WorkersPanel: View {
     let session: Session?
     @Environment(AppStore.self) private var store
 
-    /// Which worker rows are expanded. Keyed by session id rather than index so the open row
-    /// stays open as workers spawn above and below it.
-    @State private var expanded: Set<SessionID> = []
+    /// Which worker rows are expanded. Keyed by origin-qualified session key rather than index so
+    /// the open row stays open as workers spawn above and below it — and so two Macs' workers can't
+    /// collide on a shared raw id.
+    @State private var expanded: Set<NucleicProjectionSessionKey> = []
 
     /// Whose workers this panel lists: the open chat's, or — when the open chat is itself a worker
-    /// — its whole lineage, so drilling into a worker keeps the fan-out (and its siblings) in
-    /// view instead of emptying the panel out. Mirrors `AppStore.workerAnchor(for:)`, which the
-    /// auto-hide driver asks the same question of.
-    private var anchor: SessionID? {
-        guard let session else { return nil }
-        return session.rootSpawnedBySessionID ?? session.spawnedBySessionID ?? session.id
-    }
+    /// — its whole lineage, so drilling into a worker keeps the fan-out (and its siblings) in view
+    /// instead of emptying the panel out. The projection already anchors the tree that way, so this
+    /// is one read rather than a lineage walk repeated per surface.
+    private var tree: NucleicWorkerTree? { store.openProjection?.workerTree }
 
-    private var workers: [SessionSummary] {
-        guard let anchor else { return [] }
-        return store.workerSummaries(for: anchor)
-    }
+    private var workers: [NucleicWorkerNode] { tree?.workers ?? [] }
 
-    private var groups: [WorkerPanelGroup] { WorkerPanelGroup.arrange(workers) }
+    private var groups: [NucleicWorkerGroup] { tree?.groups ?? [] }
+
+    /// Whether there's a chat to list workers for at all. A peer-owned chat has no local `Session`
+    /// record, so the projection's open row is what answers this for either origin.
+    private var hasOpenChat: Bool { session != nil || store.openProjection != nil }
 
     /// The chat that owns this fan-out, when the open session is one of its workers. Every *other*
     /// session in the lineage is a row in the list below; the chat at its root is the one thing the
     /// list can't take you to, which is what the bar at the top is for.
-    private var parentChat: SessionSummary? {
-        guard let session, session.spawnedBySessionID != nil, let anchor, anchor != session.id
-        else { return nil }
-        return store.summaries.first { $0.id == anchor }
+    private var parentRow: NucleicSessionRow? {
+        guard let tree, tree.anchorSession != tree.requestedSession else { return nil }
+        return store.projection.sessionRows.first { $0.id == tree.anchorSession }
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            if let parentChat {
-                backBar(to: parentChat)
+            if let parentRow {
+                backBar(to: parentRow)
                 Divider()
             }
             content
@@ -52,15 +55,14 @@ struct WorkersPanel: View {
     }
 
     @ViewBuilder private var content: some View {
-        if session == nil {
+        if !hasOpenChat {
             placeholder("No chat open", systemImage: "person.2")
         } else if workers.isEmpty {
             placeholder("No workers yet", systemImage: "person.2")
         } else {
-            let workers = self.workers
-            let progress = WorkerProgress(workers, queued: store.orchestraQueuedWorkers)
+            let groups = self.groups
             VStack(spacing: 0) {
-                tally(progress)
+                tally(tree?.progress ?? NucleicWorkerProgress(workers: []))
                 Divider()
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
@@ -77,7 +79,7 @@ struct WorkersPanel: View {
     }
 
     @ViewBuilder
-    private func groupView(_ group: WorkerPanelGroup) -> some View {
+    private func groupView(_ group: NucleicWorkerGroup) -> some View {
         switch group {
         case .worker(let worker):
             workerRow(worker, waitingOn: nil)
@@ -88,27 +90,30 @@ struct WorkersPanel: View {
         }
     }
 
-    private func workerRow(_ sub: SessionSummary, waitingOn: String?) -> some View {
-        WorkerPanelRow(
-            summary: sub,
-            activity: store.activity(for: sub.id),
-            isSelected: store.openSessionID == sub.id && store.openHostID == sub.hostID,
-            isExpanded: expanded.contains(sub.id),
-            parentTitle: parentTitle(of: sub),
+    private func workerRow(_ node: NucleicWorkerNode, waitingOn: String?) -> some View {
+        // The shared row chrome (and `openSession`) still speak `SessionSummary`; the row's *state*
+        // comes from the node, and the bridge below is a pure re-shaping of the same projected row.
+        let summary = SessionSummary(row: node.row, localHostID: store.projectionLocalHostID)
+        return WorkerPanelRow(
+            node: node,
+            summary: summary,
+            activity: store.activity(for: node.row.sessionID),
+            // Origin-qualified: two Macs' workers can share a raw id, and matching on id alone
+            // would highlight both.
+            isSelected: store.openProjection?.key == node.id,
+            isExpanded: expanded.contains(node.id),
+            parentTitle: parentTitle(of: node),
             waitingOnTitle: waitingOn,
-            toggle: { toggle(sub.id) },
-            open: { store.openSession(sub) })
+            toggle: { toggle(node.id) },
+            open: { store.openSession(summary) })
     }
 
     /// An independent plan batch is the unit the supervisor can wait on and act upon. Keep its
     /// workers together even when later plan submissions interleave them in creation-time order.
     private func batchGroup(
-        name: String, purpose: String?, workers: [SessionSummary]
+        name: String, purpose: String?, workers: [NucleicWorkerNode]
     ) -> some View {
-        let done = workers.filter {
-            if case .done = state(of: $0) { return true }
-            return false
-        }.count
+        let done = workers.filter { $0.runState == .done }.count
         return VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Image(systemName: "rectangle.3.group.fill")
@@ -149,11 +154,11 @@ struct WorkersPanel: View {
     /// names the chain and its progress, and a numbered vertical rail makes dependency order clear
     /// without turning the narrow panel into a node graph.
     private func sequenceGroup(
-        name: String, purpose: String?, workers: [SessionSummary]
+        name: String, purpose: String?, workers: [NucleicWorkerNode]
     ) -> some View {
         // Settled, not "not running": a step still queued behind its predecessor has neither run
         // nor reported, so counting it as a completed step overstated the chain's progress.
-        let settled = workers.filter { state(of: $0).isSettled }.count
+        let settled = workers.filter { $0.runState.isSettled }.count
         return VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Image(systemName: "link")
@@ -183,8 +188,8 @@ struct WorkersPanel: View {
             ForEach(Array(workers.enumerated()), id: \.element.id) { index, worker in
                 HStack(alignment: .top, spacing: 0) {
                     sequenceRail(
-                        step: worker.orchestraSequence?.step ?? index + 1,
-                        state: state(of: worker),
+                        step: worker.row.orchestraSequence?.step ?? index + 1,
+                        state: WorkerRunState(worker.runState),
                         isFirst: index == 0, isLast: index == workers.count - 1)
                     workerRow(worker, waitingOn: waitingOnTitle(for: worker, in: workers))
                 }
@@ -195,24 +200,20 @@ struct WorkersPanel: View {
         }
     }
 
-    /// A worker's state, with the store's answer to whether its turn has actually started — a
-    /// prepared step and a cap-parked spawn both carry a `.running` session status they never
-    /// earned, so the queued set is what tells them apart from real work.
-    private func state(of worker: SessionSummary) -> WorkerRunState {
-        WorkerRunState(summary: worker, isQueued: store.orchestraQueuedWorkers.contains(worker.id))
-    }
-
+    /// The projection names each sequence step's predecessor unconditionally; the panel shows that
+    /// name only while it's still an *explanation*. Neither end has reported: this step is still
+    /// gated, and its predecessor is whatever it is gated on — running, or itself queued further
+    /// back up the chain.
     private func waitingOnTitle(
-        for worker: SessionSummary, in sequence: [SessionSummary]
+        for worker: NucleicWorkerNode, in sequence: [NucleicWorkerNode]
     ) -> String? {
-        // Neither end has reported: this step is still gated, and its predecessor is whatever it
-        // is gated on — running, or itself queued further back up the chain.
-        guard !state(of: worker).isSettled,
-            let dependency = worker.orchestraSequence?.dependsOnWorkerID,
-            let predecessor = sequence.first(where: { $0.id == dependency }),
-            !state(of: predecessor).isSettled
+        guard !worker.runState.isSettled,
+            let waitingOn = worker.waitingOn,
+            let dependency = worker.row.orchestraSequence?.dependsOnWorkerID,
+            let predecessor = sequence.first(where: { $0.row.sessionID == dependency }),
+            !predecessor.runState.isSettled
         else { return nil }
-        return predecessor.title
+        return waitingOn
     }
 
     private func sequenceRail(
@@ -244,8 +245,9 @@ struct WorkersPanel: View {
     /// Out of a worker and back to the chat that dispatched it. The detail view's header carries the
     /// same escape, but while you're switching between siblings your attention is in this panel —
     /// and the panel is where the whole lineage is, so the way out belongs at the top of it.
-    private func backBar(to parent: SessionSummary) -> some View {
-        Button { store.openSession(parent) } label: {
+    private func backBar(to parent: NucleicSessionRow) -> some View {
+        let summary = SessionSummary(row: parent, localHostID: store.projectionLocalHostID)
+        return Button { store.openSession(summary) } label: {
             HStack(spacing: 6) {
                 Image(systemName: "chevron.backward")
                     .font(.caption2.weight(.semibold))
@@ -267,8 +269,9 @@ struct WorkersPanel: View {
     }
 
     /// The panel's one-line progress line — the same counts the composer's working bar shows,
-    /// so the two never disagree about how the fan-out is going.
-    private func tally(_ progress: WorkerProgress) -> some View {
+    /// so the two never disagree about how the fan-out is going. Both read the projection's
+    /// `NucleicWorkerProgress` for the same lineage, so agreeing is structural now.
+    private func tally(_ progress: NucleicWorkerProgress) -> some View {
         HStack(spacing: 6) {
             Image(systemName: "person.2.fill")
                 .font(.caption2)
@@ -287,16 +290,17 @@ struct WorkersPanel: View {
         .padding(.vertical, 6)
     }
 
-    /// The title of the session that spawned `summary`, but only when that's *another worker* —
+    /// The title of the session that spawned `node`, but only when that's *another worker* —
     /// naming the chat you're already looking at on every row would be noise. Non-nil is what
     /// makes a nested worker (one a worker spawned in turn) legible in a flat list.
-    private func parentTitle(of summary: SessionSummary) -> String? {
-        guard let parent = summary.spawnedBySessionID, parent != anchor else { return nil }
-        return store.summaries.first { $0.id == parent }?.title
+    private func parentTitle(of node: NucleicWorkerNode) -> String? {
+        guard let parent = node.parentSessionID, parent != tree?.anchorSession.sessionID
+        else { return nil }
+        return workers.first { $0.row.sessionID == parent }?.row.title
     }
 
-    private func toggle(_ id: SessionID) {
-        if expanded.contains(id) { expanded.remove(id) } else { expanded.insert(id) }
+    private func toggle(_ key: NucleicProjectionSessionKey) {
+        if expanded.contains(key) { expanded.remove(key) } else { expanded.insert(key) }
     }
 
     private func placeholder(_ text: String, systemImage: String) -> some View {
@@ -308,62 +312,6 @@ struct WorkersPanel: View {
     }
 }
 
-/// Stable display grouping for the Workers panel. Batch and sequence workers may be interleaved
-/// with other workers in creation-time order (several plans can be submitted over a chat's life),
-/// so group by durable placement ids rather than relying on adjacency.
-enum WorkerPanelGroup: Identifiable {
-    case worker(SessionSummary)
-    case batch(
-        id: String, name: String, purpose: String?, workers: [SessionSummary])
-    case sequence(
-        id: String, name: String, purpose: String?, workers: [SessionSummary])
-
-    var id: String {
-        switch self {
-        case .worker(let worker): "worker-\(worker.id.rawValue)"
-        case .batch(let id, _, _, _): "batch-\(id)"
-        case .sequence(let id, _, _, _): "sequence-\(id)"
-        }
-    }
-
-    static func arrange(_ workers: [SessionSummary]) -> [WorkerPanelGroup] {
-        var seenSequences: Set<String> = []
-        var seenBatches: Set<String> = []
-        var result: [WorkerPanelGroup] = []
-        for worker in workers {
-            if let placement = worker.orchestraSequence {
-                guard seenSequences.insert(placement.id).inserted else { continue }
-                let steps = workers
-                    .filter { $0.orchestraSequence?.id == placement.id }
-                    .sorted {
-                        let lhs = $0.orchestraSequence?.step ?? .max
-                        let rhs = $1.orchestraSequence?.step ?? .max
-                        if lhs != rhs { return lhs < rhs }
-                        return $0.createdAt < $1.createdAt
-                    }
-                result.append(
-                    .sequence(
-                        id: placement.id, name: placement.name, purpose: placement.purpose,
-                        workers: steps))
-                continue
-            }
-            if let placement = worker.orchestraBatch {
-                guard seenBatches.insert(placement.id).inserted else { continue }
-                let members = workers
-                    .filter { $0.orchestraBatch?.id == placement.id }
-                    .sorted { $0.createdAt < $1.createdAt }
-                result.append(
-                    .batch(
-                        id: placement.id, name: placement.name, purpose: placement.purpose,
-                        workers: members))
-                continue
-            }
-            result.append(.worker(worker))
-        }
-        return result
-    }
-}
-
 /// One worker in the panel: the shared sidebar row (so a worker reads like any other chat),
 /// a disclosure chevron, and — when open — the detail a one-line row can't carry.
 private struct WorkerPanelRow: View {
@@ -371,9 +319,13 @@ private struct WorkerPanelRow: View {
     @Environment(AppStore.self) private var store
     @AppStorage(TranscriptDisplay.showLockEventsKey) private var showLockEvents = true
     @State private var lockEvents: [NoteLock] = []
+    /// The projected worker — its row, its run state, and its place in the lineage.
+    let node: NucleicWorkerNode
+    /// The same row in the summary shape the shared `SessionRow` chrome still takes.
     let summary: SessionSummary
     /// What this worker is doing right now, if it's mid-turn — the whole point of the row's
-    /// second line. Nil between turns and for a finished worker.
+    /// second line. Nil between turns, for a finished worker, and for a peer's worker (live
+    /// activity is folded from this Mac's own event stream and isn't published on the mesh).
     let activity: SessionActivity?
     let isSelected: Bool
     let isExpanded: Bool
@@ -385,16 +337,16 @@ private struct WorkerPanelRow: View {
     let toggle: () -> Void
     let open: () -> Void
 
-    private var state: WorkerRunState {
-        WorkerRunState(
-            summary: summary, isQueued: store.orchestraQueuedWorkers.contains(summary.id))
-    }
+    private var row: NucleicSessionRow { node.row }
+
+    private var state: WorkerRunState { WorkerRunState(node.runState) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 0) {
                 SessionRow(
                     summary: summary,
+                    projected: row,
                     isSelected: isSelected,
                     showsAttention: state.isRunning && waitingOnTitle == nil,
                     showsUnseenCompletion: false,
@@ -425,8 +377,11 @@ private struct WorkerPanelRow: View {
             if showLockEvents, !lockEvents.isEmpty { lockEventList }
             if isExpanded { detail }
         }
-        .task(id: summary.updatedAt) {
-            lockEvents = await store.workerLockEvents(for: summary.id)
+        .task(id: row.updatedAt) {
+            // A local read by construction: lock lifecycle is persisted in *this* Mac's worker
+            // transcripts and isn't published on the mesh, so `workerLockEvents` answers `[]` for
+            // a worker it doesn't hold and the trail is simply absent for a peer's fan-out.
+            lockEvents = await store.workerLockEvents(for: row.sessionID)
         }
     }
 
@@ -454,8 +409,8 @@ private struct WorkerPanelRow: View {
     /// the one that needs an answer.
     private var blockedLine: String? {
         guard state.isRunning else { return nil }
-        if (summary.pendingQuestionCount ?? 0) > 0 { return "Waiting on your answer" }
-        if summary.pendingApprovalCount > 0 { return "Waiting for approval" }
+        if (row.pendingQuestionCount ?? 0) > 0 { return "Waiting on your answer" }
+        if row.pendingApprovalCount > 0 { return "Waiting for approval" }
         return nil
     }
 
@@ -515,11 +470,11 @@ private struct WorkerPanelRow: View {
                 } else {
                     WorkerStatusChip(state: state)
                 }
-                if summary.isOrchestra {
+                if row.isOrchestra {
                     Image(systemName: "music.note.list")
                         .font(.system(size: 9)).foregroundStyle(AppTheme.orchestra)
                         .help("Orchestra")
-                } else if let effort = summary.effort, !effort.isEmpty {
+                } else if let effort = row.effort, !effort.isEmpty {
                     Text(effort).font(.caption2).foregroundStyle(AppTheme.softText)
                 }
                 Spacer()
@@ -529,11 +484,11 @@ private struct WorkerPanelRow: View {
                     .foregroundStyle(palette.accent)
             }
             // "Needs you" first: it's the only line here that's asking for something.
-            if state.isRunning, (summary.pendingQuestionCount ?? 0) > 0 {
+            if state.isRunning, (row.pendingQuestionCount ?? 0) > 0 {
                 field("Blocked", "asked you a question")
-            } else if state.isRunning, summary.pendingApprovalCount > 0 {
-                field("Blocked", "\(summary.pendingApprovalCount) approval"
-                    + (summary.pendingApprovalCount == 1 ? "" : "s") + " pending")
+            } else if state.isRunning, row.pendingApprovalCount > 0 {
+                field("Blocked", "\(row.pendingApprovalCount) approval"
+                    + (row.pendingApprovalCount == 1 ? "" : "s") + " pending")
             }
             // What it's in the middle of, with the room a one-line row can't give a long command.
             if let activity, state.isRunning {
@@ -542,17 +497,16 @@ private struct WorkerPanelRow: View {
             }
             if let waitingOnTitle { field("Depends on", waitingOnTitle) }
             if let parentTitle { field("Spawned by", parentTitle) }
-            field("Started", relativeTime(summary.createdAt))
+            field("Started", relativeTime(row.createdAt))
             // For a settled worker `updatedAt` is when it finished; while it runs it's the last
             // thing it did. Same field, and in both readings it answers "is this thing moving?".
-            field(state.isSettled ? "Finished" : "Last activity", relativeTime(summary.updatedAt))
-            if let diff = summary.diffStat, diff.filesChanged > 0 {
+            field(state.isSettled ? "Finished" : "Last activity", relativeTime(row.updatedAt))
+            if let diff = row.diffStat, diff.filesChanged > 0 {
                 field("Changes", "\(diff.filesChanged) file"
                     + (diff.filesChanged == 1 ? "" : "s") + " · +\(diff.added) −\(diff.removed)")
             }
-            if let keywords = summary.keywords?.trimmingCharacters(in: .whitespacesAndNewlines),
-                !keywords.isEmpty {
-                field("Topics", keywords)
+            if !row.keywords.isEmpty {
+                field("Topics", row.keywords.joined(separator: ", "))
             }
         }
         .padding(.horizontal, 10)

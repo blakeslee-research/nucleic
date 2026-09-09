@@ -142,6 +142,8 @@ public extension HydrangeaNode {
         /// Nil declines every control requirement. Reads still answer; acts and decisions fail
         /// closed rather than being satisfied by a silent default.
         public var hostControl: (any HydrangeaHostControlDelegate)?
+        /// Nil refuses opaque application requests and emits no application events.
+        public var appMessages: (any HydrangeaAppMessageDelegate)?
         public var durability: any HydrangeaDurabilityDataSource
         /// Nil offers and lands no credential material. Node-owned tombstones are still retained
         /// and gossiped so a later delegate cannot resurrect a deleted revision.
@@ -160,12 +162,14 @@ public extension HydrangeaNode {
             host: any HydrangeaHostDelegate,
             durability: any HydrangeaDurabilityDataSource,
             dispatch: (any HydrangeaDispatchDelegate)?,
+            appMessages: (any HydrangeaAppMessageDelegate)? = nil,
             credentials: (any HydrangeaCredentialDelegate)? = nil,
             intelligence: (any HydrangeaIntelligenceExecutor)? = nil,
             transferPayloads: (any HydrangeaTransferPayloadDelegate)? = nil
         ) {
             self.hostObservation = host
             self.hostControl = host
+            self.appMessages = appMessages
             self.durability = durability
             self.dispatch = dispatch
             self.credentials = credentials
@@ -180,12 +184,14 @@ public extension HydrangeaNode {
             hostControl: (any HydrangeaHostControlDelegate)? = nil,
             durability: any HydrangeaDurabilityDataSource,
             dispatch: (any HydrangeaDispatchDelegate)?,
+            appMessages: (any HydrangeaAppMessageDelegate)? = nil,
             credentials: (any HydrangeaCredentialDelegate)? = nil,
             intelligence: (any HydrangeaIntelligenceExecutor)? = nil,
             transferPayloads: (any HydrangeaTransferPayloadDelegate)? = nil
         ) {
             self.hostObservation = hostObservation
             self.hostControl = hostControl
+            self.appMessages = appMessages
             self.durability = durability
             self.dispatch = dispatch
             self.credentials = credentials

@@ -3,7 +3,7 @@ import Testing
 
 @testable import NucleicCore
 
-/// The canvas layout. The property that matters most here is **determinism**: the viewer re-reads
+/// The seed layout. The property that matters most here is **determinism**: the viewer re-reads
 /// the store every two seconds, so a layout that answered differently for the same graph would make
 /// the picture jitter continuously even when nothing changed.
 @Suite("KnowledgeGraphLayout — deterministic node placement")
@@ -65,35 +65,40 @@ struct KnowledgeGraphLayoutTests {
             totalObservations: nodes.count)
     }
 
-    /// The middle of a group and how far its outermost member sits from it — the disc the group
-    /// occupies on the canvas.
-    private func disc(
-        _ prefix: String, in positions: [String: KnowledgeGraphPoint]
+    /// The middle of a group and how far its outermost member sits from it — the ball the group
+    /// occupies in the picture.
+    static func ball(
+        _ prefix: String, in positions: [String: KnowledgeGraphPoint], expecting count: Int = 6
     ) -> (center: KnowledgeGraphPoint, radius: Double) {
-        let members = positions.filter { $0.key.hasPrefix(prefix) }.map(\.value)
-        #expect(members.count == 6)
+        ball(in: positions, expecting: count) { $0.hasPrefix(prefix) }
+    }
+
+    static func ball(
+        in positions: [String: KnowledgeGraphPoint], expecting count: Int,
+        where belongs: (String) -> Bool
+    ) -> (center: KnowledgeGraphPoint, radius: Double) {
+        let members = positions.filter { belongs($0.key) }.map(\.value)
+        #expect(members.count == count)
+        let divisor = Double(max(members.count, 1))
         let center = KnowledgeGraphPoint(
-            x: members.reduce(0) { $0 + $1.x } / Double(max(members.count, 1)),
-            y: members.reduce(0) { $0 + $1.y } / Double(max(members.count, 1)))
-        let radius = members.reduce(0.0) { max($0, Self.distance($1, center)) }
+            x: members.reduce(0) { $0 + $1.x } / divisor,
+            y: members.reduce(0) { $0 + $1.y } / divisor,
+            z: members.reduce(0) { $0 + $1.z } / divisor)
+        let radius = members.reduce(0.0) { max($0, $1.distance(to: center)) }
         return (center, radius)
     }
 
-    static func distance(_ a: KnowledgeGraphPoint, _ b: KnowledgeGraphPoint) -> Double {
-        ((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y)).squareRoot()
-    }
-
     /// The point of laying out per component: two groups that share no relation must occupy separate
-    /// patches of canvas. Packed side by side they read as the distinct things they are; relaxed
+    /// regions of the volume. Packed side by side they read as the distinct things they are; relaxed
     /// together around one center they interleave, and the picture says everything is related to
     /// everything.
-    @Test func separateGroupsGetSeparatePatchesOfCanvas() {
+    @Test func separateGroupsGetSeparateRegions() {
         let positions = KnowledgeGraphLayout.positions(for: clustered())
-        let discs = ["alpha", "beta", "gamma"].map { disc($0, in: positions) }
-        for (i, one) in discs.enumerated() {
-            for other in discs[(i + 1)...] {
-                let gap = Self.distance(one.center, other.center) - one.radius - other.radius
-                #expect(gap > 0, "two unrelated groups overlap on the canvas")
+        let balls = ["alpha", "beta", "gamma"].map { Self.ball($0, in: positions) }
+        for (i, one) in balls.enumerated() {
+            for other in balls[(i + 1)...] {
+                let gap = one.center.distance(to: other.center) - one.radius - other.radius
+                #expect(gap > 0, "two unrelated groups overlap in the picture")
             }
         }
     }
@@ -102,11 +107,26 @@ struct KnowledgeGraphLayoutTests {
     /// the space between groups however many of them there are.
     @Test func aGroupIsTighterThanTheGapToTheNextOne() {
         let positions = KnowledgeGraphLayout.positions(for: clustered())
-        let discs = ["alpha", "beta", "gamma"].map { disc($0, in: positions) }
-        for (i, one) in discs.enumerated() {
-            for other in discs[(i + 1)...] {
-                #expect(Self.distance(one.center, other.center) > max(one.radius, other.radius))
+        let balls = ["alpha", "beta", "gamma"].map { Self.ball($0, in: positions) }
+        for (i, one) in balls.enumerated() {
+            for other in balls[(i + 1)...] {
+                #expect(one.center.distance(to: other.center) > max(one.radius, other.radius))
             }
+        }
+    }
+
+    /// A relaxed group uses all three axes: a cluster that came out flat would be a plane layout
+    /// wearing a camera, with all of a plane's crowding once it is turned edge-on.
+    @Test func aGroupIsLaidOutInDepthNotOnAPlane() {
+        let positions = KnowledgeGraphLayout.positions(for: clustered())
+        let members = positions.filter { $0.key.hasPrefix("alpha") }.map(\.value)
+        let center = Self.ball("alpha", in: positions).center
+        for axis in 0..<3 {
+            let spread = members.reduce(0.0) {
+                let d = axis == 0 ? $1.x - center.x : axis == 1 ? $1.y - center.y : $1.z - center.z
+                return max($0, abs(d))
+            }
+            #expect(spread > 0.01, "the group is flat along axis \(axis)")
         }
     }
 
@@ -137,10 +157,10 @@ struct KnowledgeGraphLayoutTests {
             == KnowledgeGraphLayout.positions(for: snapshot))
     }
 
-    @Test func everyPointStaysInsideTheUnitDisc() {
+    @Test func everyPointStaysInsideTheUnitBall() {
         for point in KnowledgeGraphLayout.positions(for: sample()).values {
             #expect(point.radius <= 1.0)
-            #expect(point.x.isFinite && point.y.isFinite)
+            #expect(point.x.isFinite && point.y.isFinite && point.z.isFinite)
         }
     }
 
@@ -148,9 +168,9 @@ struct KnowledgeGraphLayoutTests {
         let positions = KnowledgeGraphLayout.positions(for: sample())
         for (name, point) in positions {
             for (other, otherPoint) in positions where other != name {
-                let distance = ((point.x - otherPoint.x) * (point.x - otherPoint.x)
-                    + (point.y - otherPoint.y) * (point.y - otherPoint.y)).squareRoot()
-                #expect(distance > 0.01, "\(name) and \(other) landed on top of each other")
+                #expect(
+                    point.distance(to: otherPoint) > 0.01,
+                    "\(name) and \(other) landed on top of each other")
             }
         }
     }
@@ -162,24 +182,34 @@ struct KnowledgeGraphLayoutTests {
     @Test func aSingleNodeSitsAtTheCenter() {
         let snapshot = KnowledgeGraphSnapshot(nodes: [node("Only")], totalEntities: 1)
         let positions = KnowledgeGraphLayout.positions(for: snapshot)
-        #expect(positions == ["Only": KnowledgeGraphPoint(x: 0, y: 0)])
+        #expect(positions == ["Only": KnowledgeGraphPoint(x: 0, y: 0, z: 0)])
     }
 
     /// A young graph is mostly unconnected entities — the common case, and the one that would look
-    /// worst if repulsion alone decided where they went.
-    @Test func isolatedNodesRingTheCanvas() throws {
-        let names = ["A", "B", "C", "D", "E", "F"]
+    /// worst if repulsion alone decided where they went. They form one evenly filled cloud: distinct
+    /// places, spread through a volume rather than pinned to a shell, and centered when they are the
+    /// whole picture.
+    @Test func isolatedNodesGatherIntoOneCloud() throws {
+        let names = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"]
         let snapshot = KnowledgeGraphSnapshot(
             nodes: names.map { node($0) }, totalEntities: names.count)
         let positions = KnowledgeGraphLayout.positions(for: snapshot)
         #expect(positions.count == names.count)
-        // All at the same radius, none at the origin.
-        let radii = try names.map { try #require(positions[$0]).radius }
-        let first = try #require(radii.first)
-        #expect(first > 0.1)
-        for radius in radii {
-            #expect(abs(radius - first) < 0.0001)
+        let points = try names.map { try #require(positions[$0]) }
+        for (i, point) in points.enumerated() {
+            for other in points[(i + 1)...] {
+                #expect(point.distance(to: other) > 0.05, "two loose entities coincide")
+            }
         }
+        let centroid = KnowledgeGraphPoint(
+            x: points.reduce(0) { $0 + $1.x } / Double(points.count),
+            y: points.reduce(0) { $0 + $1.y } / Double(points.count),
+            z: points.reduce(0) { $0 + $1.z } / Double(points.count))
+        #expect(centroid.radius < 0.3, "the cloud is not centered when it is the whole graph")
+        // Filled, not hollow: the cloud has members well inside its outer radius.
+        let radii = points.map { $0.distance(to: centroid) }
+        let outer = try #require(radii.max())
+        #expect(try #require(radii.min()) < outer * 0.6, "the loose entities sit on a shell")
     }
 
     /// A self-relation is the only edge a single entity can own; it must not be mistaken for a
@@ -195,20 +225,23 @@ struct KnowledgeGraphLayoutTests {
         #expect(point.radius < 0.0001)
     }
 
-    /// The connected part of the graph gets the middle and the unconnected entities get the border,
-    /// so a graph that is mostly loose facts still reads as "here is what's linked, here is what
-    /// isn't" rather than as undifferentiated scatter.
-    @Test func connectedNodesGetTheMiddleAndIsolatedNodesTheBorder() throws {
+    /// The connected part of the graph is the structure; the unconnected entities are packed beside
+    /// it as a cloud of their own, clear of every group — so a graph that is mostly loose facts still
+    /// reads as "here is what's linked, here is what isn't" rather than as undifferentiated scatter,
+    /// and from no angle does a loose one sit inside a group it has nothing to do with.
+    @Test func theLooseCloudSitsBesideTheConnectedGroups() throws {
         let snapshot = sample()
         let positions = KnowledgeGraphLayout.positions(for: snapshot)
-        let connected = Set(snapshot.edges.flatMap { [$0.from, $0.to] })
-        for node in snapshot.nodes {
-            let radius = try #require(positions[node.name]).radius
-            if connected.contains(node.name) {
-                #expect(radius <= 0.89, "\(node.name) escaped the simulated area")
-            } else {
-                #expect(radius > 0.89, "\(node.name) is unconnected but not on the ring")
-            }
+        let hub = Self.ball(in: positions, expecting: 5) { $0 == "Hub" || $0.hasPrefix("Spoke") }
+        let pair = Self.ball("Pair", in: positions, expecting: 2)
+        let loose = Self.ball(in: positions, expecting: 2) { $0.hasSuffix("Lonely") }
+        for name in ["Lonely", "AlsoLonely"] {
+            let point = try #require(positions[name])
+            #expect(point.distance(to: hub.center) > hub.radius, "\(name) landed inside the hub group")
+            #expect(point.distance(to: pair.center) > pair.radius, "\(name) landed inside the pair")
         }
+        // And the cloud is a region of its own, not scattered through the structure.
+        #expect(loose.center.distance(to: hub.center) > hub.radius + loose.radius)
+        #expect(loose.center.distance(to: pair.center) > pair.radius + loose.radius)
     }
 }
