@@ -270,13 +270,24 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
     /// cannot see whether the owner's main checkout is busy, so it sends the mode too and lets
     /// the owner re-decide with that half in hand. `nil` ⇒ take `useWorktree` at face value.
     public let worktreeMode: String?
+    /// The dispatching device's "SSH over cloudflared" setting for this project
+    /// (``ProjectSandbox/sshOverCloudflared``, see `CloudflaredSSH`). The toggle describes whether
+    /// the project's `origin` host is only reachable through a Cloudflare tunnel — a fact about the
+    /// user's infrastructure, not about one Mac — so the origin device is authoritative for it and
+    /// states it here; the accepting host adopts it onto its own copy of the project before
+    /// starting the session, so the sandbox it builds gets the same `ProxyCommand` stanza.
+    ///
+    /// `nil` ⇒ the sender says nothing (a peer that predates the field, or a phone's
+    /// `startChatDirect`, which has no such setting) and the accepting host keeps its own value —
+    /// the behaviour every client had before this field existed.
+    public let sshOverCloudflared: Bool?
 
     public init(
         projectID: ProjectID, message: String, model: String? = nil, effort: String? = nil,
         baseBranch: String? = nil, useWorktree: Bool = true, auto: Bool? = nil,
         attachments: [WireAttachment] = [], requestID: String? = nil,
         hydrangeaOriginDeviceID: String? = nil, intelligence: Int? = nil,
-        ship: Bool? = nil, worktreeMode: String? = nil
+        ship: Bool? = nil, worktreeMode: String? = nil, sshOverCloudflared: Bool? = nil
     ) {
         self.projectID = projectID
         self.message = message
@@ -291,11 +302,12 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
         self.intelligence = intelligence
         self.ship = ship
         self.worktreeMode = worktreeMode
+        self.sshOverCloudflared = sshOverCloudflared
     }
 
     private enum CodingKeys: String, CodingKey {
         case projectID, message, model, effort, baseBranch, useWorktree, auto, attachments
-        case requestID, intelligence, ship, worktreeMode
+        case requestID, intelligence, ship, worktreeMode, sshOverCloudflared
         // Pinned to its pre-Hydrangea spelling — the wire key predates the rename.
         case hydrangeaOriginDeviceID = "covalenceOriginDeviceID"
         // Older wire key still emitted by peers from two renames ago. Decoded as a fallback and
@@ -320,6 +332,9 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
         intelligence = try c.decodeIfPresent(Int.self, forKey: .intelligence)
         ship = try c.decodeIfPresent(Bool.self, forKey: .ship)
         worktreeMode = try c.decodeIfPresent(String.self, forKey: .worktreeMode)
+        // Absent stays `nil` — distinct from `false`, which is the origin device telling this host
+        // to turn the tunnel off.
+        sshOverCloudflared = try c.decodeIfPresent(Bool.self, forKey: .sshOverCloudflared)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -339,6 +354,7 @@ public struct StartChatRequest: Sendable, Codable, Equatable {
         try c.encodeIfPresent(intelligence, forKey: .intelligence)
         try c.encodeIfPresent(ship, forKey: .ship)
         try c.encodeIfPresent(worktreeMode, forKey: .worktreeMode)
+        try c.encodeIfPresent(sshOverCloudflared, forKey: .sshOverCloudflared)
         // Dual-emit the legacy key so pre-rename peers still read the origin marker.
         try c.encodeIfPresent(hydrangeaOriginDeviceID, forKey: .legacyHydrangeaOriginDeviceID)
     }

@@ -193,6 +193,45 @@ struct HydrangeaDispatchSeamTests {
         await node.stop()
     }
 
+    @Test("The origin's SSH-over-cloudflared setting reaches the start request on the wire")
+    func cloudflaredFlagRidesTheStartRequest() async throws {
+        let runtime = NodeTestRuntime(
+            durabilityRuntimeFactory: .nodeTestInert,
+            dispatchDelegate: FakeDispatchDelegate(dispatchStore: InMemoryMeshDispatchStore()))
+        let node = runtime.makeNode(enabled: [.lan])
+        await node.start()
+        await runtime.clientCommitSignal.waitUntilCount()
+        runtime.client(generation: 1).emitPresence([
+            PeerClient.PeerPresence(
+                deviceID: "peer-a",
+                label: "Peer A",
+                connected: true,
+                canReceiveSessionTransfer: true,
+                canAcknowledgeDispatch: true),
+        ])
+        while await node.diagnostics.clientSnapshot().peerCount != 1 { await Task.yield() }
+        await runtime.client(generation: 1).emitCast(
+            .live([Self.presenceCast(hostID: "peer-a", sequence: 1)]),
+            from: "peer-a")
+
+        let task = Task {
+            await node.dispatch(chat: Self.nodeOwnedChat(sshOverCloudflared: true))
+        }
+        await runtime.sendSignal.waitUntilCount(1)
+        let sent = try #require(runtime.client(generation: 1).snapshot().sentStartChats.first)
+        // The origin device is authoritative for whether this project's `origin` is only
+        // reachable through a Cloudflare tunnel, so it states the value rather than letting the
+        // accepting host guess (see `CloudflaredSSH`).
+        #expect(sent.sshOverCloudflared == true)
+        await runtime.client(generation: 1).emitChatStarted(
+            WireChatStarted(
+                requestID: try #require(sent.requestID),
+                sessionID: SessionID(rawValue: "tunnelled-session")),
+            from: "peer-a")
+        _ = await task.value
+        await node.stop()
+    }
+
     private static let projectID = ProjectID(rawValue: "project-local")
     private static let targetProjectID = ProjectID(rawValue: "project-peer")
     private static let originID = "origin-device"
@@ -242,14 +281,15 @@ struct HydrangeaDispatchSeamTests {
                 originDeviceID: originID))
     }
 
-    private static func nodeOwnedChat() -> HydrangeaChatDispatch {
+    private static func nodeOwnedChat(sshOverCloudflared: Bool? = nil) -> HydrangeaChatDispatch {
         HydrangeaChatDispatch(
             projectID: projectID,
             projectName: "Demo",
             project: descriptor(),
             cloneURL: "https://example.test/repo.git",
             cloneBranch: "main",
-            message: "run the suite")
+            message: "run the suite",
+            sshOverCloudflared: sshOverCloudflared)
     }
 
     private static func presenceCast(hostID: String, sequence: UInt64) -> WireCast {

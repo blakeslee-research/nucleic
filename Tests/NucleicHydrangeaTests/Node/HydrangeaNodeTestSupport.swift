@@ -740,6 +740,9 @@ final class NodeTestPeerClientRuntime: HydrangeaPeerClientRuntime, @unchecked Se
         let committedPins: [String]
         let reconcileCalls: Int
         let sentCommands: [NodeTestSentCommand]
+        /// The `startChat` payloads as sent, in order — `sentCommands` keeps only the request id,
+        /// so this is where a test reads a field the node is supposed to carry onto the wire.
+        let sentStartChats: [StartChatRequest]
         let localAddressUpdates: [PeerAddresses?]
         let pathChanges: Int
         let headObserverInstallCalls: Int
@@ -778,6 +781,7 @@ final class NodeTestPeerClientRuntime: HydrangeaPeerClientRuntime, @unchecked Se
     private var committedPins: [String] = []
     private var reconcileCalls = 0
     private var sentCommands: [NodeTestSentCommand] = []
+    private var sentStartChats: [StartChatRequest] = []
     private var localAddressUpdates: [PeerAddresses?] = []
     private var pathChanges = 0
     private var headObserverInstallCalls = 0
@@ -992,6 +996,7 @@ final class NodeTestPeerClientRuntime: HydrangeaPeerClientRuntime, @unchecked Se
                 deviceID: deviceID,
                 chatWaitersAtSend: counts.0,
                 projectWaitersAtSend: counts.1))
+            if case .startChat(let request) = message { sentStartChats.append(request) }
         }
         await sendSignal.record()
         return sendShouldSucceed()
@@ -1144,6 +1149,7 @@ final class NodeTestPeerClientRuntime: HydrangeaPeerClientRuntime, @unchecked Se
                 committedPins: committedPins,
                 reconcileCalls: reconcileCalls,
                 sentCommands: sentCommands,
+                sentStartChats: sentStartChats,
                 localAddressUpdates: localAddressUpdates,
                 pathChanges: pathChanges,
                 headObserverInstallCalls: headObserverInstallCalls,

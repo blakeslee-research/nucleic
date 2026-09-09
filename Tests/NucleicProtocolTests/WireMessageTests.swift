@@ -949,6 +949,27 @@ import Testing
         #expect(legacy.worktreeMode == nil)
     }
 
+    /// Whether a project's `origin` is only reachable through a Cloudflare tunnel is a fact about
+    /// the user's infrastructure, not about one Mac, so the dispatching device states it and the
+    /// accepting host adopts it (see `CloudflaredSSH`). Three-state on purpose.
+    @Test func startChatRequestCarriesSSHOverCloudflared() throws {
+        for want in [true, false] {
+            let request = StartChatRequest(
+                projectID: ProjectID(rawValue: "p1"), message: "go", requestID: "req-1",
+                sshOverCloudflared: want)
+            #expect(try roundTrip(ClientMsg.startChat(request)) == .startChat(request))
+            #expect(try CBORDecoder().decode(
+                StartChatRequest.self,
+                from: CBOREncoder().encode(request)).sshOverCloudflared == want)
+        }
+        // Silence is NOT `false`: a peer that predates the field — or a phone's own composer,
+        // which has no such setting — omits the key, and the accepting host must then keep its
+        // own value rather than read an instruction to turn the tunnel off.
+        let legacy = try CBORDecoder().decode(StartChatRequest.self, from: CBOREncoder().encode(
+            StartChatRequest(projectID: ProjectID(rawValue: "p1"), message: "go")))
+        #expect(legacy.sshOverCloudflared == nil)
+    }
+
     @Test func transferRecordCarriesHydrangeaOriginWithLegacyTolerance() throws {
         var offer = transferOffer
         #expect(try roundTrip(ClientMsg.transferOffer(offer)) == .transferOffer(offer))
