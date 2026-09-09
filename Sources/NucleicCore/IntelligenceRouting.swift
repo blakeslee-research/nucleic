@@ -31,9 +31,9 @@ public enum EffortLadder {
     public static let gradedReasoningModels: Set<String> = ["grok-4.5", "grok-build"]
 
     /// The effort levels `sku` actually supports for this account. ACP wrappers expose only
-    /// "Auto" (except `gradedReasoningModels`); GPT-5.6 models support "max"; a ChatGPT Pro
-    /// account additionally gets Sol's `ultra` wire mode; older Codex models top out at
-    /// "xhigh"; Grok 4.5 tops out at "high".
+    /// "Auto" (except `gradedReasoningModels`); GPT-5.6-and-later models support "max"
+    /// (`supportsMaxEffort`); a ChatGPT Pro account additionally gets Sol's `ultra` wire mode;
+    /// older Codex models top out at "xhigh"; Grok 4.5 tops out at "high".
     public static func efforts(for sku: String, codexPro: Bool = false) -> [String] {
         if !gradedReasoningModels.contains(sku), let backend = BackendID.forModel(sku),
             autoReasoningBackends.contains(backend)
@@ -49,9 +49,20 @@ public enum EffortLadder {
         return Array(efforts[...idx])
     }
 
+    /// Whether `sku` is a Codex model whose reasoning ladder reaches `max`, rather than stopping
+    /// at the older generation's `xhigh` cap: the GPT-5.6 family and everything after it.
+    ///
+    /// Public because `CodexAppServerBackend.acceptedReasoningEffort` gates the same wire value on
+    /// the same rule — the two used to spell the prefix separately, so a new SKU could be offered
+    /// `max` in the picker and then have it dropped on the way to Codex.
+    public static func supportsMaxEffort(_ sku: String?) -> Bool {
+        guard let sku else { return false }
+        return sku.hasPrefix("gpt-5.6-") || sku.hasPrefix("gpt-6")
+    }
+
     /// Highest effort `sku` supports, or `nil` for the full range.
     private static func effortCap(for sku: String) -> String? {
-        if sku.hasPrefix("gpt-5.6-") { return "max" }
+        if supportsMaxEffort(sku) { return "max" }
         // Grok 4.5's ladder stops at "high" — the ceiling the routing matrix uses for the
         // lane, and past which xAI exposes no deeper reasoning mode.
         if BackendID.forModel(sku) == .grok { return "high" }

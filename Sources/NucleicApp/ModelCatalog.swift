@@ -30,6 +30,31 @@ enum ModelCatalog {
         "cursor-agent",
         "acp-agent",
     ]
+
+    /// SKUs that are **reachable but unlisted**: real, runnable models deliberately kept out of
+    /// `models`, so they appear in no picker, no Settings scope list, no wire catalog, and no
+    /// Intelligence routing cell. The only way to select one is to type the `/override:` directive
+    /// (see `ComposerModelOverride`), which parses against `overrideModels` rather than `models`.
+    ///
+    /// This is the escape hatch for a model we want to be able to *reach* without endorsing it as a
+    /// route the router may pick on its own — a new frontier SKU we haven't characterized against
+    /// the routing matrix's competence scores yet. Everything keyed off the SKU string (backend
+    /// inference, effort ladder, display name, context window) still has to be correct for these,
+    /// because a chat started on one is an ordinary chat from that point on.
+    ///
+    /// `gpt-6-astra` runs on Codex (`BackendID.forModel` infers `.codex` from the `gpt` prefix).
+    static let overrideOnlyModels: [String] = ["gpt-6-astra"]
+
+    /// Every SKU the `/override:` directive may name — the picker's models plus the unlisted ones.
+    static var overrideModels: [String] { models + overrideOnlyModels }
+
+    /// The SKUs `/override:` may name **inside an existing chat**, whose backend is fixed at
+    /// creation: `models(for:)` plus any unlisted SKU that runs on the same backend. The
+    /// counterpart of `overrideModels` for the in-session composer.
+    static func overrideModels(for backend: BackendID) -> [String] {
+        models(for: backend) + overrideOnlyModels.filter { runs($0, on: backend) }
+    }
+
     /// Ordinary effort levels, ordered lowest → highest. A given model supports a *prefix* of
     /// these (see `efforts(for:codexPro:)`); the picker should only ever offer supported ones.
     /// The capability rules themselves live in Core's `EffortLadder` (shared with the
@@ -95,21 +120,26 @@ enum ModelCatalog {
     /// fixed at creation and can't change. (The home composer offers all SKUs, since the model
     /// chooses the backend.)
     static func models(for backend: BackendID) -> [String] {
-        models.filter { sku in
-            let modelBackend = BackendID.forModel(sku) ?? .claudeCode
-            switch backend {
-            case .claudeCode:
-                return modelBackend == .claudeCode
-                    || (modelBackend == .codex && HarnessRouting.gptViaClaudeEnabled)
-                    || (modelBackend == .grok && HarnessRouting.grokViaClaudeEnabled)
-            case .codex, .codexExec: return modelBackend == .codex
-            case .grok: return modelBackend == .grok
-            case .opencode: return modelBackend == .opencode
-            case .openclaw: return modelBackend == .openclaw
-            case .hermes: return modelBackend == .hermes
-            case .cursorAgent: return modelBackend == .cursorAgent
-            case .acp: return modelBackend == .acp
-            }
+        models.filter { runs($0, on: backend) }
+    }
+
+    /// Whether `sku` can run on a session pinned to `backend`. Shared by `models(for:)` (the
+    /// in-session picker) and `overrideModels(for:)` (the `/override:` directive) so the listed
+    /// and unlisted SKUs can never disagree about which backend they belong to.
+    private static func runs(_ sku: String, on backend: BackendID) -> Bool {
+        let modelBackend = BackendID.forModel(sku) ?? .claudeCode
+        switch backend {
+        case .claudeCode:
+            return modelBackend == .claudeCode
+                || (modelBackend == .codex && HarnessRouting.gptViaClaudeEnabled)
+                || (modelBackend == .grok && HarnessRouting.grokViaClaudeEnabled)
+        case .codex, .codexExec: return modelBackend == .codex
+        case .grok: return modelBackend == .grok
+        case .opencode: return modelBackend == .opencode
+        case .openclaw: return modelBackend == .openclaw
+        case .hermes: return modelBackend == .hermes
+        case .cursorAgent: return modelBackend == .cursorAgent
+        case .acp: return modelBackend == .acp
         }
     }
 
@@ -175,6 +205,9 @@ enum ModelCatalog {
         case "gpt-5.5": return "GPT-5.5"
         case "gpt-5.4": return "GPT-5.4"
         case "gpt-5.4-mini": return "GPT-5.4 Mini"
+        // Unlisted (`overrideOnlyModels`) — named here anyway, because a chat started through
+        // `/override:` renders its model everywhere a listed one does.
+        case "gpt-6-astra": return "GPT-6 Astra"
         case "grok-4.5": return "Grok 4.5"
         case "grok-build": return "Grok Build"
         case "opencode": return "OpenCode"
@@ -359,6 +392,9 @@ enum ModelCatalog {
         if sku.hasPrefix("claude-opus-5") { return 1_000_000 }  // Opus 5: 1M
         if sku.hasPrefix("claude-opus-4-8") { return 256_000 }
         if sku.hasPrefix("gpt-5") { return 350_000 }  // codex gpt-5.x window (~353K observed)
+        // GPT-6 Astra is unlisted and hasn't been measured; inherit the gpt-5.x window rather than
+        // the 200K floor, and rather than assuming a larger one the indicator would then overstate.
+        if sku.hasPrefix("gpt-6") { return 350_000 }
         if sku.hasPrefix("grok") { return 256_000 }  // grok-build window (inferred)
         // ACP wrapper agents are model-agnostic; use a conservative default window for the
         // composer's usage indicator until a live capture pins each one.

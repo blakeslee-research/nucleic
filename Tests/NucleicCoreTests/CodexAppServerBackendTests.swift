@@ -55,6 +55,17 @@ import Testing
             "unknown", model: "gpt-5.6-sol", codexPro: true) == nil)
     }
 
+    /// GPT-6 Astra reaches Codex only through `/override:`, so nothing else would catch it
+    /// silently losing `max` on the wire. It shares Sol's ceiling but not Sol's Pro mode.
+    @Test func carriesMaxButNotProForGPT6Astra() {
+        #expect(CodexAppServerBackend.acceptedReasoningEffort(
+            "max", model: "gpt-6-astra", codexPro: false) == "max")
+        #expect(CodexAppServerBackend.acceptedReasoningEffort(
+            "xhigh", model: "gpt-6-astra", codexPro: false) == "xhigh")
+        #expect(CodexAppServerBackend.acceptedReasoningEffort(
+            "ultra", model: "gpt-6-astra", codexPro: true) == nil)
+    }
+
     @Test func classifiesConcreteSandboxDNSFailureForNetworkRecovery() {
         let captured: JSONValue = [
             "error": [

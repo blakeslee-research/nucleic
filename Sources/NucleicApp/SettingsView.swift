@@ -2276,6 +2276,7 @@ private struct GitHubSignInSection: View {
 /// Managed Git always uses its own key. Applies to host and sandbox ssh alike, and only in the SSH /
 /// Nucleic-managed-key modes (it's inert for token/none).
 private struct ManagedGitSSHConfigSection: View {
+    @Environment(AppStore.self) private var store
     @AppStorage(GitHubCredentialSettings.sshConfigKey) private var sshConfig = ""
 
     var body: some View {
@@ -2285,6 +2286,8 @@ private struct ManagedGitSSHConfigSection: View {
                 .frame(minHeight: 80)
                 .overlay(RoundedRectangle(cornerRadius: 4).stroke(.quaternary))
         }
+        // Part of the Managed Git configuration that converges across the user's Macs.
+        .onChange(of: sshConfig) { _, _ in store.managedGitDidChange() }
     }
 }
 
@@ -2358,11 +2361,26 @@ private struct GitHubAccessSection: View {
                 commitIdentityEntry
                 sshOptions
             }
+            Text("This configuration — including the Nucleic-managed key — is kept in step with "
+                + "your other Macs, sealed end-to-end so only your devices can read it.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
         .onAppear {
             refreshStoredFlags()
             managedPublicKey = ManagedSSHKey.publicKey
         }
+        // Every Managed Git preference is part of the identity that converges across the user's
+        // Macs, so each edit mints a new revision and fans it out. `managedGitDidChange` is
+        // debounced (these fire per keystroke) and content-gated, so the write a *landing* peer
+        // bundle makes to these same defaults finds the fingerprint already current and stops
+        // there rather than bouncing a "newer" revision back.
+        .onChange(of: modeRaw) { _, _ in store.managedGitDidChange() }
+        .onChange(of: signCommits) { _, _ in store.managedGitDidChange() }
+        .onChange(of: ghForceSSH) { _, _ in store.managedGitDidChange() }
+        .onChange(of: gitForceSSH) { _, _ in store.managedGitDidChange() }
+        .onChange(of: commitName) { _, _ in store.managedGitDidChange() }
+        .onChange(of: commitEmail) { _, _ in store.managedGitDidChange() }
     }
 
     // MARK: Token
@@ -2386,6 +2404,7 @@ private struct GitHubAccessSection: View {
             storedRow(label: "Token saved") {
                 GitHubCredentialStore.deleteToken()
                 store.githubCredentialsDidChange()
+                store.managedGitDidChange()
                 refreshStoredFlags()
             }
         } else {
@@ -2393,6 +2412,7 @@ private struct GitHubAccessSection: View {
             Button("Save token") {
                 GitHubCredentialStore.saveToken(tokenDraft.trimmingCharacters(in: .whitespacesAndNewlines))
                 store.githubCredentialsDidChange()
+                store.managedGitDidChange()
                 // A hand-pasted token supersedes whatever sign-in left behind, so the GitHub section
                 // must stop claiming an account connection for it.
                 signedIn = false
@@ -2410,6 +2430,7 @@ private struct GitHubAccessSection: View {
             storedRow(label: passphraseStored ? "SSH key saved (with passphrase)" : "SSH key saved") {
                 GitHubCredentialStore.deleteSSHPrivateKey()
                 GitHubCredentialStore.deleteSSHPassphrase()
+                store.managedGitDidChange()
                 refreshStoredFlags()
             }
         } else {
@@ -2459,6 +2480,7 @@ private struct GitHubAccessSection: View {
         keyDraft = ""
         passphraseDraft = ""
         pathDraft = ""
+        store.managedGitDidChange()
         refreshStoredFlags()
     }
 
@@ -2510,6 +2532,7 @@ private struct GitHubAccessSection: View {
                 Button("Remove", role: .destructive) {
                     ManagedSSHKey.delete()
                     managedPublicKey = nil
+                    store.managedGitDidChange()
                 }
             }
         } else {
@@ -2550,6 +2573,9 @@ private struct GitHubAccessSection: View {
         do {
             managedPublicKey = try ManagedSSHKey.generate()
             managedError = nil
+            // The new key is the identity; the user's other Macs adopt it rather than each
+            // holding a different one GitHub has never seen.
+            store.managedGitDidChange()
         } catch {
             managedError = "Couldn't generate a key: \(error.localizedDescription)"
         }
